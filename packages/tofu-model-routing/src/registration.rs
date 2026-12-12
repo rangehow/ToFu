@@ -282,6 +282,16 @@ pub fn model_registration_ready(model: &Value) -> bool {
     }
 }
 
+/// Decouples catalog metadata completeness from route callability:
+/// `ready`, `pending_metadata`, `pending_validation`, and legacy unmarked
+/// models are all callable; only an explicit `disabled` state blocks routing.
+pub fn model_registration_callable(model: &Value) -> bool {
+    let Some(obj) = as_plain_object(model) else {
+        return true;
+    };
+    obj.get("registration_state").and_then(Value::as_str) != Some("disabled")
+}
+
 fn positive_list_pricing(pricing: Option<&Value>) -> bool {
     let Some(obj) = pricing.and_then(as_plain_object) else {
         return false;
@@ -608,18 +618,9 @@ pub fn prepare_registration_document(
                 );
                 continue;
             }
-            let old_was_ready = old
-                .and_then(as_plain_object)
-                .and_then(|o| o.get("registration_state"))
-                .and_then(Value::as_str)
-                == Some("ready");
-            if !missing.is_empty()
-                && (requested == Some("ready")
-                    || (old_was_ready
-                        && !matches!(requested, Some("pending_metadata" | "pending_validation"))))
-            {
+            if !missing.is_empty() && requested == Some("ready") {
                 return Err(RoutingError::routing(format!(
-                    "Cannot activate incomplete model {}/{}: {}. Search official documentation and resubmit verified metadata.",
+                    "Cannot mark incomplete model {}/{} as ready: {}. Leave registration_state unset or pending_metadata to use it without verified official metadata.",
                     key.0,
                     key.1,
                     missing.join("; ")
@@ -775,23 +776,7 @@ pub fn prepare_registration_document(
                 computed
             };
             if !issues.is_empty() {
-                let old_dep = prior_deployments.get(&dep_id).copied();
-                let old_dep_clean =
-                    old_dep.is_some_and(|d| !py_truthy(d.get("registration_issues")));
-                let old_model_ready = prior
-                    .get(&mkey)
-                    .and_then(|m| m.get("registration_state"))
-                    .and_then(Value::as_str)
-                    == Some("ready");
-                let offering_enabled = py_truthy(offering.get("enabled"));
-                if old_dep_clean && old_model_ready && offering_enabled {
-                    return Err(RoutingError::routing(format!(
-                        "Provider inference metadata is incomplete; disable the Offering to stage this change: {}",
-                        issues.join("; ")
-                    ))
-                    .with_kind("model_registration_incomplete")
-                    .with_field("deployments"));
-                }
+                let _ = (&prior_deployments, &dep_id, &prior, &offering);
                 dep_obj.insert(
                     "registration_issues".into(),
                     Value::Array(issues.into_iter().map(Value::String).collect()),

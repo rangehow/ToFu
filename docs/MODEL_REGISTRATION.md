@@ -33,9 +33,51 @@ Provider ── ProviderAccess ── Offering
 | `Deployment` | Exactly one Offering on one Connection under one real upstream `wire_model_id`. Probe status and identity confidence are diagnostic evidence, not enablement gates; optional `max_output_tokens` records the verified output ceiling. |
 
 One provider-scoped wire id identifies one Deployment. Aliases and request
-id arrays are rejected in v2 documents. A pending identity remains inspectable
-through an explicit `{provider_id, offering_id}` selection but cannot execute
-until identity and registration are complete.
+id arrays are rejected in v2 documents.
+
+## Catalog completeness vs callability (owner decision 2026-12-12)
+
+- **Problem.** Coupling catalog completeness (`registration_state == "ready"`,
+  confirmed official identity, full price/reasoning/release facts) to execution
+  eligibility blocked newly released, limited-time free, local CLI, and custom
+  gateway models (`pending_metadata` / `pending_validation` / `pending_identity`)
+  as `no_route` until manual catalog curation landed.
+- **Decision.** Decouple metadata completeness from callability:
+  1. Models in `pending_metadata` or `pending_validation` and Offerings in
+     `pending_identity` are **immediately callable** when enabled and authorized
+     by the owner. Only explicit `registration_state == "disabled"`, disabled
+     ProviderAccess/Offering/Credential, or explicit revocation blocks execution.
+  2. Unknown facts are **never fabricated**: missing prices remain absent (not
+     `$0`), unknown reasoning support omits non-strict reasoning wire controls
+     cleanly, and undeclared context windows use the conservative admission
+     budget. The UI surfaces an informational "未注册 / 待补全资料" badge.
+  3. Per-credential authorization supports optional `authorization.offering_ids`
+     for explicit grant/revocation control over `pending_identity` Offerings
+     (absent = allowed by default for enabled credentials; array = allow-list).
+- **Alternatives considered.** Keeping `pending_*` non-callable and requiring
+  quick auto-registration of guesses was rejected because inventing prices or
+  reasoning dialects violates catalog truthfulness; keeping hard-blocking
+  forced users off new/free/custom models until catalog PRs landed.
+
+## `local_cli` providers and canonical CLI catalog reconciliation
+
+- Connections accept `protocol: "local_cli"` with `external_runtime: {runtime, subscription}`
+  (e.g. `local_cli:opencode` for `opencode_acp`, `local_cli:antigravity` for
+  `acp`). Offerings and Deployments may carry `free_tier: true`, and
+  Deployments may carry `effort_wire_ids` (`effort -> wire_model_id`) so
+  effort-suffixed CLI variants (such as Antigravity's `-low/-medium/-high/-xhigh`)
+  fold into one canonical Model with a standard `local_cli_effort_wire`
+  reasoning ladder instead of flooding the picker.
+- `packages/tofu-model-routing/src/cli_catalog.rs` reconciles CLI catalogs
+  idempotently into `tofu.model-routing/v2`, collapsing channel duplicates
+  (such as `opencode/*-free` and `opencode-go/*`) under one canonical
+  `(creator_id, model_id)` while preserving owner switches and revocations.
+- **Auto-provider routing policy**: when `preferred_provider_id` is empty
+  ("自动服务商"), native HTTP/OAuth routes ALWAYS take priority over
+  `local_cli` routes; `local_cli` is auto-selected only when it is the sole
+  available route (for example limited-time free `muse-ember-1.1`). Explicit
+  provider selection (either in the picker popover or via `model_defaults.default_provider_id`)
+  always honors the chosen `local_cli:*` provider.
 
 ## Prices, capabilities and limits
 
@@ -114,10 +156,12 @@ Registration is a revisioned compare-and-swap write. Admission:
 
 1. validates the document against `contracts/model_routing_v2.schema.json`;
 2. requires official creator/model facts from a maintained exact catalog or
-   cited creator/provider documentation;
+   cited creator/provider documentation before marking `registration_state: "ready"`;
 3. rejects invented prices, contexts, capabilities, release dates or reasoning
    controls;
-4. keeps an incomplete fact set as a non-callable draft;
+4. persists incomplete fact sets honestly as `pending_metadata` /
+   `pending_validation` (callable with non-fabricated fallbacks and surfaced
+   with an informational badge, never fabricated into `"ready"`);
 5. never writes runtime storage directly to bypass admission.
 
 For each new model, collect: creator and exact model id, release date, official
@@ -148,8 +192,9 @@ not a guessed model specification.
   not from a blind provider list.
 - A route snapshot is revalidated at admission; a stale health fact cannot
   authorize a route.
-- An Offering without a confirmed identity cannot execute; an explicit
-  provider-scoped selection only makes it inspectable.
+- A `pending_identity` Offering is callable when enabled and authorized by the
+  credential (`authorization.offering_ids` absent or containing the offering id),
+  and selectable via either `{provider_id, offering_id}` or `pending_model_id`.
 - Output ceilings are applied after slot selection.
 - Provider-error learning is scoped by Provider, Offering, Deployment and
   protocol, not globally by model name.

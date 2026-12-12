@@ -74,6 +74,81 @@ pub(super) fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     );
 }
 
+/// Immediately settle a worker job whose thread panicked so the conversation
+/// receives a terminal error instead of stalling until lease expiry.
+pub(super) fn settle_panicked_job(ctx: &ServeContext, job: &Value, detail: &str) {
+    let Some(task_id) = str_field(job, "taskId")
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let Ok(claim) = WorkerClaim::from_job_document(job, &ctx.worker_id) else {
+        return;
+    };
+    let Some(payload) = job.get("payload").and_then(Value::as_object) else {
+        finish_worker_job(
+            &ctx.client,
+            &task_id,
+            &claim,
+            "failed",
+            json!({"code": "execution_thread_panicked", "detail": detail}),
+        );
+        return;
+    };
+    let conversation_id = payload
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let turn_id = payload.get("turnId").and_then(Value::as_str).unwrap_or("");
+    let attempt_id = payload
+        .get("attemptId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if conversation_id.is_empty() || turn_id.is_empty() || attempt_id.is_empty() {
+        finish_worker_job(
+            &ctx.client,
+            &task_id,
+            &claim,
+            "failed",
+            json!({"code": "execution_thread_panicked", "detail": detail}),
+        );
+        return;
+    }
+    let identity = StorageIdentity {
+        owner_user_id: ctx.owner_user_id,
+        conversation_id: conversation_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+        attempt_id: attempt_id.to_owned(),
+        task_id: task_id.clone(),
+    };
+    settle_attempt_refusal(
+        ctx,
+        &identity,
+        &claim,
+        "error",
+        "execution_thread_panicked",
+        detail,
+        "execution_thread_panicked",
+    );
+    if let Ok(attempt) = read_attempt(&ctx.client, ctx.owner_user_id, attempt_id, true) {
+        if let Some(worker_scope) = attempt.get("config").and_then(|c| {
+            c.get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+        }) {
+            super::super::tools::coordination_runtime::settle_delegated_worker_turn(
+                &ctx.client,
+                ctx.owner_user_id,
+                conversation_id,
+                worker_scope,
+                "failed",
+                "",
+                Some("execution_thread_panicked"),
+                &ctx.data_root,
+            );
+        }
+    }
+}
+
 fn execute_coordinator_deadline_job(ctx: &ServeContext, task_id: &str, claim: &WorkerClaim) {
     let delivery = tofu_contracts::coordinator_deadline::Delivery {
         user_id: ctx.owner_user_id,
@@ -3861,6 +3936,8 @@ fn hydrate_queued_turn_config(
         "provider_id",
         "preferredProviderId",
         "modelRef",
+        "externalRuntime",
+        tofu_oauth::antigravity::ATTEMPT_ACCOUNT,
         "thinkingDepth",
         "projectPath",
         "projectPaths",
@@ -4089,6 +4166,8 @@ pub(super) fn drain_next_queued_turn(
     for key in [
         "model",
         "fallbackModel",
+        "externalRuntime",
+        tofu_oauth::antigravity::ATTEMPT_ACCOUNT,
         "sessionRole",
         "projectPath",
         "workspace",
@@ -4101,7 +4180,19 @@ pub(super) fn drain_next_queued_turn(
     ] {
         if !next_config.contains_key(key) {
             if let Some(val) = settled_config.get(key) {
-                next_config.insert(key.to_owned(), val.clone());
+                if key == "_conversationExecutionIdentity" {
+                    // Inherited execution identities from a settled turn carry
+                    // a capabilityBinding pinned to the previous (turnId, attemptId);
+                    // clear it back to null so `turn.create_pair` binds it to
+                    // the newly created turn/attempt.
+                    let mut unbound = val.clone();
+                    if let Some(obj) = unbound.as_object_mut() {
+                        obj.insert("capabilityBinding".into(), Value::Null);
+                    }
+                    next_config.insert(key.to_owned(), unbound);
+                } else {
+                    next_config.insert(key.to_owned(), val.clone());
+                }
             }
         }
     }

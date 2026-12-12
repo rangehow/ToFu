@@ -7,7 +7,6 @@ import { DOMPurify, marked } from './markdown-vendors';
 // projection re-highlights mounted blocks once the shared chunk arrives.
 import hljs from 'highlight.js/lib/core';
 import hljsBash from 'highlight.js/lib/languages/bash';
-import hljsDiff from 'highlight.js/lib/languages/diff';
 import hljsJavascript from 'highlight.js/lib/languages/javascript';
 import hljsJson from 'highlight.js/lib/languages/json';
 import hljsPlaintext from 'highlight.js/lib/languages/plaintext';
@@ -15,7 +14,6 @@ import hljsPython from 'highlight.js/lib/languages/python';
 import hljsShell from 'highlight.js/lib/languages/shell';
 import hljsTypescript from 'highlight.js/lib/languages/typescript';
 import hljsXml from 'highlight.js/lib/languages/xml';
-import hljsYaml from 'highlight.js/lib/languages/yaml';
 // The code-highlight theme rides the main chunk alongside hljs itself; this
 // replaces the legacy static/vendor/github-dark.min.css stylesheet link.
 import 'highlight.js/styles/github-dark.css';
@@ -26,16 +24,14 @@ hljs.registerLanguage('typescript', hljsTypescript);
 hljs.registerLanguage('bash', hljsBash);
 hljs.registerLanguage('shell', hljsShell);
 hljs.registerLanguage('json', hljsJson);
-hljs.registerLanguage('yaml', hljsYaml);
 hljs.registerLanguage('xml', hljsXml);
-hljs.registerLanguage('diff', hljsDiff);
 hljs.registerLanguage('plaintext', hljsPlaintext);
 
 const lazyHljsLanguageNames = new Set([
-  'c', 'cpp', 'csharp', 'css', 'go', 'graphql', 'ini', 'java', 'kotlin',
-  'latex', 'less', 'lua', 'makefile', 'markdown', 'objectivec', 'perl', 'php',
-  'php-template', 'python-repl', 'r', 'ruby', 'rust', 'scala', 'scss', 'sql',
-  'swift', 'vbnet', 'wasm',
+  'c', 'cpp', 'csharp', 'css', 'diff', 'go', 'graphql', 'ini', 'java', 'kotlin',
+  'latex', 'less', 'lua', 'makefile', 'markdown', 'objectivec', 'patch', 'perl',
+  'php', 'php-template', 'python-repl', 'r', 'ruby', 'rust', 'scala', 'scss',
+  'sql', 'swift', 'vbnet', 'wasm', 'yaml', 'yml',
 ]);
 
 let lazyHljsChunkPromise: Promise<typeof import('./hljs-lazy-langs')> | undefined;

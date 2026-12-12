@@ -80,6 +80,10 @@ pub(super) fn default_conversation_model(routes: &NativeRoutes) -> String {
     server_config::default_conversation_model(&read_saved_server_config(routes))
 }
 
+pub(super) fn default_conversation_provider(routes: &NativeRoutes) -> String {
+    server_config::default_conversation_provider(&read_saved_server_config(routes))
+}
+
 fn value_as_trimmed_str(v: Option<&Value>) -> String {
     match v {
         Some(Value::String(s)) => s.trim().to_owned(),
@@ -400,6 +404,12 @@ async fn handle_get_server_config(
             model_defaults.insert(k.clone(), v.clone());
         }
     }
+    model_defaults
+        .entry("default_provider_id".to_owned())
+        .or_insert_with(|| Value::String(String::new()));
+    model_defaults
+        .entry("fallback_provider_id".to_owned())
+        .or_insert_with(|| Value::String(String::new()));
 
     let skip_domains: Vec<Value> = saved
         .get("search")

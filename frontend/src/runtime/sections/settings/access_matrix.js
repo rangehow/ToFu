@@ -301,10 +301,18 @@ function _matrixGrant(credentialRow, entry) {
   return null;
 }
 
-/** Cell state for one (credential × wire id): the model grant must exist
- *  AND this wire id must not sit in its exclusion list. When ``id`` is
- *  omitted (header aggregation), the grant alone decides. */
+/** Cell state for one (credential × wire id): confirmed rows check the
+ *  model grant + wire exclusion list; pending_identity rows check
+ *  credential.authorization.offering_ids (absent = allowed by default,
+ *  array = explicit allow-list of pending offering IDs). */
 function _matrixCellOn(credentialRow, entry, id) {
+  if (entry.pending || !entry.offering || !entry.offering.model) {
+    var auth = credentialRow && credentialRow.authorization;
+    if (auth && auth.codex_account_grants) return false;
+    var oids = auth && auth.offering_ids;
+    if (!Array.isArray(oids)) return true;
+    return oids.indexOf(String(entry.offering && entry.offering.offering_id || '')) >= 0;
+  }
   var grant = _matrixGrant(credentialRow, entry);
   if (!grant) return false;
   if (id === undefined || id === null) return true;
@@ -321,17 +329,21 @@ function _mxFilterChip(providerId, active, value, label, count) {
     escapeHtml(label) + ' <em>' + count + '</em></button>';
 }
 
-/** 待确认 / 已下线 state chip for a root row (empty string when neither). */
+/** 待确认 / 免费 / 已下线 state chips for a root row. */
 function _mxStateChips(entry) {
+  var out = '';
+  if (entry.offering && entry.offering.free_tier) {
+    out += '<span class="stg-mx-chip free">' + escapeHtml(t('modelPicker.freeBadge')) + '</span>';
+  }
   if (entry.pending) {
-    return '<span class="stg-mx-chip pending" title="' + escapeHtml(t('settings.matrixPendingHint')) + '">' +
+    out += '<span class="stg-mx-chip pending" title="' + escapeHtml(t('settings.matrixPendingHint')) + '">' +
       escapeHtml(t('settings.matrixPendingChip')) + '</span>';
   }
   if (entry.retired) {
-    return '<span class="stg-mx-chip retired" title="' + escapeHtml(t('settings.matrixRetiredHint')) + '">' +
+    out += '<span class="stg-mx-chip retired" title="' + escapeHtml(t('settings.matrixRetiredHint')) + '">' +
       escapeHtml(t('settings.matrixRetiredChip')) + '</span>';
   }
-  return '';
+  return out;
 }
 
 /** Compact meta line under a root row's id: capability chips + context
@@ -398,11 +410,13 @@ function _renderAccessMatrix(providerId, context) {
   context = context || _modelRoutingProviderContext(providerId);
   if (!context) return '';
   var credentials = _matrixCredentials(context);
+  var isLocalCli = String(providerId || '').indexOf('local_cli:') === 0
+    || (context.connections || []).some(function(c) { return c.row && c.row.protocol === 'local_cli'; });
   var allRows = _matrixModelRows(context);
 
   // Lazily re-attach to a persisted/running probe the first time we render
   // this provider's matrix in a session.
-  if (!_stgMatrixProbeAttached[providerId]) {
+  if (!isLocalCli && !_stgMatrixProbeAttached[providerId]) {
     _stgMatrixProbeAttached[providerId] = true;
     setTimeout(function() { _resumeMatrixProbe(providerId); }, 0);
   }
@@ -477,7 +491,7 @@ function _renderAccessMatrix(providerId, context) {
     return html + '<p class="stg-mx-empty">' + escapeHtml(t('settings.matrixEmptyModels')) + '</p></div>';
   }
 
-  if (credentials.length) {
+  if (credentials.length && !isLocalCli) {
     html += '<div class="stg-matrix-toolbar">' +
       '<div class="stg-matrix-legend">' +
         '<span class="stg-mx-leg on"><span class="stg-mx-dot"></span>' + escapeHtml(t('settings.matrixLegendOn')) + '</span>' +
@@ -503,15 +517,16 @@ function _renderAccessMatrix(providerId, context) {
       '</div>' +
     '</div>' +
     (statusTxt ? '<div class="stg-mx-status' + (running ? ' running' : (probe.status === 'error' ? ' error' : '')) + '">' + escapeHtml(statusTxt) + '</div>' : '');
-  } else {
+  } else if (!isLocalCli) {
     html += '<p class="stg-mx-nokeys">' + escapeHtml(t('settings.matrixNoKeysHint')) + '</p>';
   }
 
+  var visibleCredentials = isLocalCli ? [] : credentials;
   html += '<div class="stg-matrix-scroll"><table class="stg-matrix-table"><thead><tr>' +
-    '<th class="stg-mx-corner">' + escapeHtml(t(credentials.length ? 'settings.matrixModelCol' : 'settings.matrixModelColSolo')) + '</th>';
+    '<th class="stg-mx-corner">' + escapeHtml(t(visibleCredentials.length ? 'settings.matrixModelCol' : 'settings.matrixModelColSolo')) + '</th>';
 
-  for (var ci = 0; ci < credentials.length; ci++) {
-    var cred = credentials[ci].row;
+  for (var ci = 0; ci < visibleCredentials.length; ci++) {
+    var cred = visibleCredentials[ci].row;
     var credKind = String(cred.kind || 'api_key');
     // The masked recognition hint (sk-…•••…wxyz) is the only way to tell two
     // same-kind credentials apart; fall back to the bare kind for hint-less
@@ -531,7 +546,7 @@ function _renderAccessMatrix(providerId, context) {
   html += '</tr></thead><tbody>';
 
   if (!rows.length) {
-    html += '<tr><td class="stg-mx-nomatch" colspan="' + (credentials.length + 1) + '">' +
+    html += '<tr><td class="stg-mx-nomatch" colspan="' + (visibleCredentials.length + 1) + '">' +
       escapeHtml(t('settings.matrixNoMatch')) + '</td></tr>';
   }
 
@@ -541,13 +556,13 @@ function _renderAccessMatrix(providerId, context) {
     var displayCount = pool.length;
     var groupOpen = displayCount > 0; // only bracket offerings that HAVE a pool
     if (_matrixIsPureLogical(entry)) {
-      html += _renderMatrixRow(providerId, entry, entry.canonical, -1, displayCount, credentials, groupOpen);
+      html += _renderMatrixRow(providerId, entry, entry.canonical, -1, displayCount, visibleCredentials, groupOpen);
       for (var li = 0; li < pool.length; li++) {
-        html += _renderMatrixRow(providerId, entry, pool[li], li + 1, displayCount, credentials, groupOpen);
+        html += _renderMatrixRow(providerId, entry, pool[li], li + 1, displayCount, visibleCredentials, groupOpen);
       }
     } else {
       for (var wi = 0; wi < pool.length; wi++) {
-        html += _renderMatrixRow(providerId, entry, pool[wi], wi, displayCount, credentials, groupOpen);
+        html += _renderMatrixRow(providerId, entry, pool[wi], wi, displayCount, visibleCredentials, groupOpen);
       }
     }
   }
@@ -735,15 +750,15 @@ function _renderMatrixCell(providerId, entry, credIdx, credentialRow, id) {
       'title="' + escapeHtml(t('settings.matrixProbeCellHint')) + '">' + _MX_BOLT + '</button>';
   }
 
-  return '<td class="stg-mx-cell' + (entry.pending ? ' provider-model' : (on ? ' on' : ' off')) +
+  return '<td class="stg-mx-cell' + (entry.pending ? ' provider-model' : '') + (on ? ' on' : ' off') +
       '" data-offering="' + entry.offeringIndex + '" data-key-idx="' + credIdx + '" data-id="' + escapeHtml(id) + '">' +
-    (entry.pending ? '' : '<button type="button" class="stg-mx-toggle" ' +
+    '<button type="button" class="stg-mx-toggle" ' +
       'data-provider-id="' + escapeHtml(providerId) + '"' +
       ' data-wire-id="' + escapeHtml(String(id)) + '"' +
       ' data-tofu-action="_toggleMatrixAccess(this.dataset.providerId,' + entry.offeringIndex + ',' + credIdx + ',this.dataset.wireId)" ' +
       'title="' + escapeHtml(on ? t('settings.matrixClickDisable') : t('settings.matrixClickEnable')) + '">' +
       '<span class="stg-mx-dot"></span>' +
-    '</button>') +
+    '</button>' +
     pip +
     cellProbe +
   '</td>';
@@ -768,8 +783,31 @@ function _toggleMatrixAccess(providerId, offeringIndex, credIdx, wireId) {
   // DIFFERENT provider's credential and its own dot never flips.
   var credItem = context.credentials[credIdx];
   var credential = credItem && credItem.row;
-  if (!offering || !credential || !offering.model) return;
+  if (!offering || !credential) return;
   if (!credential.authorization) credential.authorization = { connection_ids: [], models: [] };
+  if (!offering.model || offering.identity_state === 'pending_identity') {
+    var oid = String(offering.offering_id || '');
+    if (!oid) return;
+    var allPendingIds = (context.offerings || [])
+      .filter(function(item) { return item.row && (item.row.identity_state === 'pending_identity' || !item.row.model); })
+      .map(function(item) { return String(item.row.offering_id || ''); })
+      .filter(Boolean);
+    var currentOids = Array.isArray(credential.authorization.offering_ids)
+      ? credential.authorization.offering_ids.slice()
+      : allPendingIds.slice();
+    var idx = currentOids.indexOf(oid);
+    if (idx >= 0) {
+      currentOids.splice(idx, 1);
+      credential.authorization.offering_ids = currentOids;
+    } else {
+      currentOids.push(oid);
+      var coversAll = allPendingIds.every(function(pid) { return currentOids.indexOf(pid) >= 0; });
+      if (coversAll) delete credential.authorization.offering_ids;
+      else credential.authorization.offering_ids = currentOids;
+    }
+    _rerenderMatrix(providerId);
+    return;
+  }
   var grants = credential.authorization.models || [];
   var creator = String(offering.model.creator_id || '');
   var modelId = String(offering.model.model_id || '');

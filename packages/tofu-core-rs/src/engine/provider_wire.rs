@@ -2839,13 +2839,29 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             lineage: &self.lineage,
             working_dir: &self.working_dir,
         };
+        // For unregistered / unprofiled models whose reasoning support is absent
+        // or "unknown", omit non-strict reasoning controls instead of crashing in
+        // legacy family name checks; strict explicit intents still flow through.
+        let reasoning_support = target
+            .inference_profile
+            .as_ref()
+            .and_then(|p| p.get("reasoning"))
+            .and_then(|r| r.get("support"))
+            .and_then(Value::as_str);
+        let effective_reasoning = self.reasoning.as_ref().filter(|r| {
+            let strict = r.get("strict").and_then(Value::as_bool).unwrap_or(false);
+            let mode = r.get("mode").and_then(Value::as_str).unwrap_or("default");
+            strict
+                || mode == "default"
+                || matches!(reasoning_support, Some("supported" | "unsupported"))
+        });
         let options = RequestOptions {
             protocol: target.protocol,
             route,
             max_tokens: output_cap.map_or(target.max_tokens, |cap| cap.min(target.max_tokens)),
             temperature: self.temperature,
             tools: self.tools.as_deref(),
-            reasoning: self.reasoning.as_ref(),
+            reasoning: effective_reasoning,
         };
         let mut merged_extras = self.wire_extras.clone().unwrap_or_default();
         if !self.lineage.is_empty()

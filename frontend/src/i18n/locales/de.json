@@ -7850,5 +7850,14 @@
   "projectMemory.supersedeReasonPlaceholder": "Warum ersetzt dies den bisherigen Eintrag?",
   "projectMemory.confirmSupersede": "Ersetzung erstellen",
   "projectMemory.trashEmpty": "Der Papierkorb ist leer.",
-  "projectMemory.empty": "Keine passenden Einträge vorhanden. Klicke auf „Vom Lead synchronisieren“ oder füge einen hinzu."
+  "projectMemory.empty": "Keine passenden Einträge vorhanden. Klicke auf „Vom Lead synchronisieren“ oder füge einen hinzu.",
+  "settings.defaultProviderFull": "Standard-Anbieter",
+  "settings.fallbackProviderFull": "Fallback-Anbieter",
+  "settings.vdProviderAuto": "Automatisch (API zuerst, sonst CLI)",
+  "settings.providerBadgeLocalCli": "Lokale CLI",
+  "settings.providerRefreshCliModels": "Modelle aktualisieren",
+  "settings.oauthManageCliModels": "Modelle unter Anbieter verwalten",
+  "settings.subscriptionCliTileChip": "+ CLI",
+  "modelPicker.freeBadge": "Kostenlos",
+  "modelPicker.unregisteredBadge": "Nicht registriert"
 }

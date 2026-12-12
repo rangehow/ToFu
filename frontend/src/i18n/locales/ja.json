@@ -7850,5 +7850,14 @@
   "projectMemory.supersedeReasonPlaceholder": "以前の記録を置き換える理由は？",
   "projectMemory.confirmSupersede": "置き換えを作成",
   "projectMemory.trashEmpty": "ゴミ箱は空です。",
-  "projectMemory.empty": "一致するプロジェクトメモリはまだありません。「リードから同期」または追加を行ってください。"
+  "projectMemory.empty": "一致するプロジェクトメモリはまだありません。「リードから同期」または追加を行ってください。",
+  "settings.defaultProviderFull": "デフォルトプロバイダー",
+  "settings.fallbackProviderFull": "フォールバックプロバイダー",
+  "settings.vdProviderAuto": "自動（API優先、単独時はCLI）",
+  "settings.providerBadgeLocalCli": "ローカル CLI",
+  "settings.providerRefreshCliModels": "モデル一覧を更新",
+  "settings.oauthManageCliModels": "プロバイダーでモデルを管理",
+  "settings.subscriptionCliTileChip": "+ CLI",
+  "modelPicker.freeBadge": "無料",
+  "modelPicker.unregisteredBadge": "未登録"
 }

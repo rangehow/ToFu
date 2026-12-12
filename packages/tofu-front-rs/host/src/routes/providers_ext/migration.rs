@@ -918,6 +918,7 @@ pub(super) async fn handle_listed_models_import(
     let mut incoming_models: Vec<Value> = Vec::new();
     let mut new_offerings: Vec<Value> = Vec::new();
     let mut new_deployments: Vec<Value> = Vec::new();
+    let mut imported_model_refs: Vec<(String, String)> = Vec::new();
 
     for raw_model_id in &model_ids {
         if existing_wires.contains(raw_model_id.as_str()) {
@@ -1016,6 +1017,7 @@ pub(super) async fn handle_listed_models_import(
             "probe_status": "unprobed",
             "enabled": true,
         }));
+        imported_model_refs.push((creator_id, model_id));
         existing_wires.insert(raw_model_id.clone());
     }
 
@@ -1058,6 +1060,58 @@ pub(super) async fn handle_listed_models_import(
             .as_array_mut()
         {
             arr.extend(new_deployments);
+        }
+        // Grant newly imported models on this provider's enabled credentials
+        // (respecting explicit owner revocations) so imported models are
+        // immediately callable without manual matrix toggling.
+        let mut revoked: HashSet<(String, String, String)> = HashSet::new();
+        if let Some(revs) = obj.get("revocation_history").and_then(Value::as_array) {
+            for r in revs.iter().filter_map(Value::as_object) {
+                if r.get("model_revoked").and_then(Value::as_bool) == Some(true) {
+                    if let (Some(cid), Some(cr), Some(mid)) = (
+                        r.get("credential_id").and_then(Value::as_str),
+                        r.get("creator_id").and_then(Value::as_str),
+                        r.get("model_id").and_then(Value::as_str),
+                    ) {
+                        revoked.insert((cid.to_owned(), cr.to_owned(), mid.to_owned()));
+                    }
+                }
+            }
+        }
+        if let Some(creds) = obj.get_mut("credentials").and_then(Value::as_array_mut) {
+            for cred in creds.iter_mut().filter_map(Value::as_object_mut) {
+                if cred.get("provider_access_id").and_then(Value::as_str)
+                    != Some(access_id.as_str())
+                    || cred.get("enabled").and_then(Value::as_bool) != Some(true)
+                {
+                    continue;
+                }
+                let cred_id = cred
+                    .get("credential_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let Some(models_arr) = cred
+                    .get_mut("authorization")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|a| a.get_mut("models"))
+                    .and_then(Value::as_array_mut)
+                else {
+                    continue;
+                };
+                for (cr, mid) in &imported_model_refs {
+                    if revoked.contains(&(cred_id.clone(), cr.clone(), mid.clone())) {
+                        continue;
+                    }
+                    let already = models_arr.iter().filter_map(Value::as_object).any(|g| {
+                        g.get("creator_id").and_then(Value::as_str) == Some(cr.as_str())
+                            && g.get("model_id").and_then(Value::as_str) == Some(mid.as_str())
+                    });
+                    if !already {
+                        models_arr.push(json!({"creator_id": cr, "model_id": mid}));
+                    }
+                }
+            }
         }
     }
 

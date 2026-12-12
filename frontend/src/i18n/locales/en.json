@@ -7850,5 +7850,14 @@
   "projectMemory.supersedeReasonPlaceholder": "Why does this supersede the previous record?",
   "projectMemory.confirmSupersede": "Create replacement",
   "projectMemory.trashEmpty": "Trash is empty.",
-  "projectMemory.empty": "No project memories match this view yet. Click \"Sync from Lead\" or add one."
+  "projectMemory.empty": "No project memories match this view yet. Click \"Sync from Lead\" or add one.",
+  "settings.defaultProviderFull": "Default Provider",
+  "settings.fallbackProviderFull": "Fallback Provider",
+  "settings.vdProviderAuto": "Auto provider (API first, CLI fallback)",
+  "settings.providerBadgeLocalCli": "Local CLI",
+  "settings.providerRefreshCliModels": "Refresh models",
+  "settings.oauthManageCliModels": "Manage models in Providers",
+  "settings.subscriptionCliTileChip": "+ CLI",
+  "modelPicker.freeBadge": "Free",
+  "modelPicker.unregisteredBadge": "Unregistered"
 }

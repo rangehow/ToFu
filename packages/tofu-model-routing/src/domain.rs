@@ -1071,6 +1071,46 @@ pub fn normalize_document(
                 );
             }
         }
+        if let Some(ext_val) = connection.get("external_runtime").cloned() {
+            if !ext_val.is_null() {
+                let Some(ext) = as_plain_object(&ext_val) else {
+                    return Err(RoutingError::routing(format!(
+                        "connections[{index}].external_runtime must contain only runtime and subscription"
+                    ))
+                    .with_field(format!("connections[{index}].external_runtime")));
+                };
+                if ext.len() != 2
+                    || !ext.contains_key("runtime")
+                    || !ext.contains_key("subscription")
+                {
+                    return Err(RoutingError::routing(format!(
+                        "connections[{index}].external_runtime must contain only runtime and subscription"
+                    ))
+                    .with_field(format!("connections[{index}].external_runtime")));
+                }
+                if connection.get("protocol").and_then(Value::as_str) != Some("local_cli") {
+                    return Err(RoutingError::routing(
+                        "connections.external_runtime requires protocol local_cli",
+                    )
+                    .with_field(format!("connections[{index}].external_runtime")));
+                }
+                let runtime = validate_identifier(
+                    ext.get("runtime"),
+                    &format!("connections[{index}].external_runtime.runtime"),
+                )?;
+                let subscription = validate_identifier(
+                    ext.get("subscription"),
+                    &format!("connections[{index}].external_runtime.subscription"),
+                )?;
+                connection.insert(
+                    "external_runtime".into(),
+                    json!({
+                        "runtime": runtime,
+                        "subscription": subscription,
+                    }),
+                );
+            }
+        }
         if let Some(adapter_val) = connection.get("adapter").cloned() {
             if !adapter_val.is_null() {
                 let Some(adapter) = as_plain_object(&adapter_val) else {
@@ -1329,6 +1369,19 @@ pub fn normalize_document(
             Value::Array(connection_ids.into_iter().map(Value::String).collect()),
         );
         new_auth.insert("models".into(), Value::Array(sorted_models));
+        if let Some(raw_offering_ids) = authorization.get("offering_ids") {
+            if !raw_offering_ids.is_null() {
+                let offering_ids = validate_string_set(
+                    Some(raw_offering_ids),
+                    &format!("credentials[{index}].authorization.offering_ids"),
+                    None,
+                )?;
+                new_auth.insert(
+                    "offering_ids".into(),
+                    Value::Array(offering_ids.into_iter().map(Value::String).collect()),
+                );
+            }
+        }
         if let Some(cag) = authorization.get("codex_account_grants") {
             let field = format!("credentials[{index}].authorization.codex_account_grants");
             let access_provider = accesses[access_idx]
@@ -1527,11 +1580,50 @@ pub fn normalize_document(
         let stale = py_truthy(offering.get("stale"));
         offering.insert("enabled".into(), Value::Bool(enabled));
         offering.insert("stale".into(), Value::Bool(stale));
+        if let Some(ft) = offering.get("free_tier") {
+            let Some(ft_bool) = ft.as_bool() else {
+                return Err(RoutingError::routing(format!(
+                    "offerings[{index}].free_tier must be a boolean"
+                ))
+                .with_field(format!("offerings[{index}].free_tier")));
+            };
+            offering.insert("free_tier".into(), Value::Bool(ft_bool));
+        }
         let priority = match offering.get("priority") {
             None => 100,
             Some(v) => validate_non_negative_int(Some(v), &format!("offerings[{index}].priority"))?,
         };
         offering.insert("priority".into(), Value::Number(priority.into()));
+    }
+
+    for (index, credential) in credentials.iter().enumerate() {
+        let access_id = credential
+            .get("provider_access_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(offering_ids) = credential
+            .get("authorization")
+            .and_then(as_plain_object)
+            .and_then(|a| a.get("offering_ids"))
+            .and_then(Value::as_array)
+        {
+            for oid_val in offering_ids {
+                let oid = oid_val.as_str().unwrap_or("");
+                let valid = offering_by_id.get(oid).is_some_and(|&oidx| {
+                    offerings[oidx]
+                        .get("provider_access_id")
+                        .and_then(Value::as_str)
+                        == Some(access_id)
+                });
+                if !valid {
+                    return Err(RoutingError::routing(format!(
+                        "credential authorization references unknown or cross-access offering {oid}"
+                    ))
+                    .with_kind("credential_authorization_scope_violation")
+                    .with_field(format!("credentials[{index}].authorization.offering_ids")));
+                }
+            }
+        }
     }
 
     unique_index(&mut deployments, "deployment_id", "deployments")?;
@@ -1585,6 +1677,57 @@ pub fn normalize_document(
         deployment.insert("offering_id".into(), Value::String(offering_id));
         deployment.insert("connection_id".into(), Value::String(connection_id));
         deployment.insert("wire_model_id".into(), Value::String(wire_model_id));
+        if let Some(ft) = deployment.get("free_tier") {
+            let Some(ft_bool) = ft.as_bool() else {
+                return Err(RoutingError::routing(format!(
+                    "deployments[{index}].free_tier must be a boolean"
+                ))
+                .with_field(format!("deployments[{index}].free_tier")));
+            };
+            deployment.insert("free_tier".into(), Value::Bool(ft_bool));
+        }
+        if let Some(ew_val) = deployment.get("effort_wire_ids").cloned() {
+            if ew_val.is_null() {
+                deployment.shift_remove("effort_wire_ids");
+            } else {
+                let Some(ew_obj) = as_plain_object(&ew_val) else {
+                    return Err(RoutingError::routing(format!(
+                        "deployments[{index}].effort_wire_ids must be an object"
+                    ))
+                    .with_field(format!("deployments[{index}].effort_wire_ids")));
+                };
+                if ew_obj.len() > 16 {
+                    return Err(RoutingError::routing(format!(
+                        "deployments[{index}].effort_wire_ids exceeds maximum 16 entries"
+                    ))
+                    .with_field(format!("deployments[{index}].effort_wire_ids")));
+                }
+                let mut normalized_ew = Map::new();
+                for (ek, ev) in ew_obj {
+                    let valid_key = !ek.is_empty()
+                        && ek.len() <= 64
+                        && ek
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+                    if !valid_key {
+                        return Err(RoutingError::routing(format!(
+                            "deployments[{index}].effort_wire_ids key is invalid"
+                        ))
+                        .with_field(format!("deployments[{index}].effort_wire_ids")));
+                    }
+                    let wire = validate_identifier(
+                        Some(ev),
+                        &format!("deployments[{index}].effort_wire_ids.{ek}"),
+                    )?;
+                    normalized_ew.insert(ek.clone(), Value::String(wire));
+                }
+                if normalized_ew.is_empty() {
+                    deployment.shift_remove("effort_wire_ids");
+                } else {
+                    deployment.insert("effort_wire_ids".into(), Value::Object(normalized_ew));
+                }
+            }
+        }
         if let Some(mot) = deployment.get("max_output_tokens").cloned() {
             if !mot.is_null() {
                 let v = validate_positive_int(

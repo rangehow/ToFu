@@ -30,20 +30,33 @@ let prepareDetail: (() => void) | null = null;
 
 export function prepareOpencodeDetail(): void { prepareDetail?.(); }
 
+function notifyModelRoutingChanged(): void {
+  const registry = featureRegistry as unknown as {
+    _loadModelRoutingAuthority?: (preserveDraft?: boolean) => Promise<unknown>;
+    _refreshSubscriptionModelCatalog?: () => Promise<unknown>;
+  };
+  try {
+    void registry._loadModelRoutingAuthority?.(true);
+  } catch { /* non-fatal when Providers tab is closed */ }
+  try {
+    void registry._refreshSubscriptionModelCatalog?.();
+  } catch { /* non-fatal */ }
+}
+
 function createCard() {
   const card = document.createElement('section');
   card.className = 'oauth-provider-card';
-  card.setAttribute('aria-label', 'OpenCode');
+  card.setAttribute('aria-label', 'OpenCode CLI');
   const header = document.createElement('div');
   header.className = 'oauth-provider-header';
   const icon = document.createElement('span');
   icon.className = 'oauth-provider-icon';
   icon.setAttribute('aria-hidden', 'true');
   icon.innerHTML = brandIconHtml('opencode', 20);
-  const name = document.createElement('h3');
+  const name = document.createElement('h4');
   name.className = 'oauth-provider-name';
   name.tabIndex = -1;
-  name.textContent = 'OpenCode';
+  name.textContent = 'OpenCode CLI';
   const method = document.createElement('span');
   method.className = 'oauth-account-method';
   const status = document.createElement('span');
@@ -53,9 +66,11 @@ function createCard() {
   const install = createButton({label: t('settings.oauthOpencodeInstallRetry'), variant: 'primary', size: 'sm', wrap: true});
   const updateRuntime = createButton({label: t('settings.oauthOpencodeUpdateRuntime'), variant: 'primary', size: 'sm', wrap: true});
   const refresh = createButton({label: t('settings.oauthOpencodeRefresh'), size: 'sm', wrap: true});
+  const manageModels = createButton({label: t('settings.oauthManageCliModels'), size: 'sm', wrap: true});
   install.hidden = true;
   updateRuntime.hidden = true;
-  actions.append(install, updateRuntime, refresh);
+  manageModels.hidden = true;
+  actions.append(install, updateRuntime, refresh, manageModels);
   header.append(icon, name, method, status, actions);
 
   const account = document.createElement('p');
@@ -69,12 +84,12 @@ function createCard() {
   const stale = document.createElement('p');
   stale.className = 'oauth-provider-desc';
   card.append(header, account, installNotice, setup, stale);
-  return {card, status, method, account, installNotice, setup, stale, install, updateRuntime, refresh};
+  return {card, status, method, account, installNotice, setup, stale, install, updateRuntime, refresh, manageModels};
 }
 
-function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleScope {
+export function mountOpencodeCliCard(panel: HTMLElement, session: SettingsReadSession): LifecycleScope {
   const scope = createLifecycleScope();
-  const {card, status, method, account, installNotice, setup, stale, install, updateRuntime, refresh} = createCard();
+  const {card, status, method, account, installNotice, setup, stale, install, updateRuntime, refresh, manageModels} = createCard();
   const current = () => !scope.signal.aborted && session.isCurrent() && card.isConnected;
   const api = () => (featureRegistry.Api as {oauth: ReturnType<typeof createOauthEndpoints>}).oauth;
   let state: CardState = 'unavailable';
@@ -106,6 +121,8 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
     updateRuntime.hidden = !engineStale;
     updateRuntime.disabled = pending !== null;
     refresh.disabled = pending !== null;
+    manageModels.hidden = state !== 'ready';
+    manageModels.disabled = pending !== null;
     account.hidden = state !== 'ready';
     if (state === 'ready') {
       account.textContent = t('settings.oauthOpencodeModelsReady', {
@@ -121,6 +138,7 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
   function translate() {
     method.textContent = t('settings.subscriptionAccountMethodCli');
     refresh.textContent = t('settings.oauthOpencodeRefresh');
+    manageModels.textContent = t('settings.oauthManageCliModels');
     install.textContent = t('settings.oauthOpencodeInstallRetry');
     updateRuntime.textContent = t('settings.oauthOpencodeUpdateRuntime');
     if (installMessage) installNotice.textContent = installMessage();
@@ -160,12 +178,15 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
     if (usable && current()) void run('status');
   }
 
-  async function run(action: 'status'): Promise<void> {
+  async function run(action: 'status', forceRefresh = false): Promise<void> {
     if (!current() || pending) return;
     pending = action;
     render();
     try {
-      const result = await api().opencodeStatus({signal: scope.signal});
+      const result = await api().opencodeStatus({
+        signal: scope.signal,
+        ...(forceRefresh ? {query: {refresh: '1'}} : {}),
+      });
       if (!current()) return;
       state = (Object.hasOwn(stateLabels, result.state) ? result.state : 'unavailable') as CardState;
       engineReady = result.engineReady !== false;
@@ -182,6 +203,7 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
             models,
           },
         }));
+        notifyModelRoutingChanged();
       }
     } catch {
       if (!current()) return;
@@ -203,15 +225,19 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
   scope.add(() => { prepareDetail = null; card.remove(); });
   scope.listen(session.scope.signal, 'abort', () => scope.destroy(), {once: true});
   scope.listen(window, 'tofu:language-change', translate);
-  scope.listen(refresh, 'click', () => { void run('status'); });
+  scope.listen(refresh, 'click', () => { void run('status', true); });
+  scope.listen(manageModels, 'click', () => {
+    (featureRegistry as unknown as {_openProviderFromSubscription?: (id: string) => void})
+      ._openProviderFromSubscription?.('local_cli:opencode');
+  });
   scope.listen(install, 'click', () => { void installCli(); });
   scope.listen(updateRuntime, 'click', () => {
     (globalThis as {restartServer?: () => void}).restartServer?.();
   });
   setInstallNotice(null);
   translate();
-  panel.prepend(card);
-  void run('status');
+  panel.replaceChildren(card);
+  void run('status', false);
   return scope;
 }
 
@@ -221,6 +247,6 @@ export function syncOpencodeAccountTab(tab: string): void {
   const session = currentSettingsReadSession();
   const panel = document.getElementById('oauthDetailOpencode');
   if (!session?.isCurrent() || !panel) return;
-  active = mountCard(panel, session);
+  active = mountOpencodeCliCard(panel, session);
   active.add(() => { active = null; });
 }

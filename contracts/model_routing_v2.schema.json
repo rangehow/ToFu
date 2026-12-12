@@ -487,7 +487,8 @@
         "connection_id": {"$ref": "#/$defs/identifier"},
         "provider_access_id": {"$ref": "#/$defs/identifier"},
         "base_url": {"type": "string", "minLength": 1, "maxLength": 2048},
-        "protocol": {"enum": ["openai", "openai_responses", "anthropic", "local", "custom"]},
+        "protocol": {"enum": ["openai", "openai_responses", "anthropic", "local", "local_cli", "custom"]},
+        "external_runtime": {"$ref": "#/$defs/externalRuntimeBinding"},
         "enabled": {"type": "boolean"},
         "priority": {"type": "integer", "minimum": 0, "maximum": 1000000},
         "region": {"type": "string", "maxLength": 128},
@@ -511,6 +512,16 @@
         }
       }
     },
+    "externalRuntimeBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runtime", "subscription"],
+      "properties": {
+        "runtime": {"$ref": "#/$defs/identifier"},
+        "subscription": {"$ref": "#/$defs/identifier"}
+      },
+      "description": "Local CLI external-runtime binding for connections whose protocol is local_cli."
+    },
     "desktopAdapter": {
       "type": "object",
       "additionalProperties": false,
@@ -530,6 +541,10 @@
           "type": "array",
           "uniqueItems": true,
           "items": {"$ref": "#/$defs/wireGrant"}
+        },
+        "offering_ids": {
+          "description": "Explicit owner authorization for pending_identity Offerings (which do not yet bind an official Model).",
+          "$ref": "#/$defs/identifierList"
         },
         "codex_account_grants": {
           "description": "Server-issued managed Codex grants keyed by the exact bearer account fingerprint. Each row grants only one exact wire; manual grants and revocations are independent.",
@@ -619,6 +634,10 @@
         "pending_model_id": {"type": "string", "maxLength": 256},
         "enabled": {"type": "boolean"},
         "stale": {"type": "boolean"},
+        "free_tier": {
+          "type": "boolean",
+          "description": "Supply evidence that this Offering is zero-cost/free-tier without fabricating official Model list pricing."
+        },
         "capabilities": {"$ref": "#/$defs/capabilities"},
         "context_window": {"type": "integer", "minimum": 1},
         "actual_pricing": {"$ref": "#/$defs/pricing"},
@@ -656,6 +675,22 @@
         "offering_id": {"$ref": "#/$defs/identifier"},
         "connection_id": {"$ref": "#/$defs/identifier"},
         "wire_model_id": {"$ref": "#/$defs/identifier"},
+        "free_tier": {
+          "type": "boolean",
+          "description": "Supply evidence that this upstream wire_model_id is zero-cost/free-tier."
+        },
+        "effort_wire_ids": {
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9_.-]+$"
+          },
+          "additionalProperties": {"$ref": "#/$defs/identifier"},
+          "description": "Optional reasoning-depth to upstream wire_model_id mapping for providers that encode effort as distinct request names."
+        },
         "max_output_tokens": {
           "type": "integer",
           "minimum": 1,

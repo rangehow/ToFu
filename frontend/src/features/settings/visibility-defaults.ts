@@ -15,11 +15,19 @@ interface VisibilityModel {
   model_id: string;
   display_name?: string;
   capabilities?: string[];
+  pending_identity?: boolean;
+  unregistered?: boolean;
+  free_tier?: boolean;
+  is_local_cli?: boolean;
 }
 
 interface VisibilityProvider {
+  id?: string;
+  provider_id?: string;
   name?: string;
   enabled?: boolean;
+  free_tier?: boolean;
+  is_local_cli?: boolean;
 }
 
 interface VisibilityModelEntry {
@@ -86,20 +94,44 @@ function modelEntryLabel(model: VisibilityModel): string {
   return declared;
 }
 
+interface DefaultProviderOption {
+  provider_id: string;
+  provider_name: string;
+  free_tier: boolean;
+  is_local_cli: boolean;
+}
+
+function modelDefaultOptionLabel(
+  entry: VisibilityModelEntry,
+  providers: readonly DefaultProviderOption[] | undefined,
+): string {
+  const base = modelEntryLabel(entry.model);
+  const tags: string[] = [];
+  const hasFree = Boolean(entry.model.free_tier || providers?.some(p => p.free_tier));
+  const allCli = Boolean(providers?.length && providers.every(p => p.is_local_cli));
+  if (hasFree) tags.push(t('modelPicker.freeBadge'));
+  if (allCli) tags.push('CLI');
+  if (entry.model.pending_identity || entry.model.unregistered) {
+    tags.push(t('modelPicker.unregisteredBadge'));
+  }
+  return tags.length ? `${base} · ${tags.join(' · ')}` : base;
+}
+
 function setSelectOptions(
   select: HTMLElement,
   emptyLabel: string,
   uniqueModels: VisibilityModelEntry[],
   seen: Record<string, boolean>,
   savedVal: string,
+  providersByModel?: Map<string, DefaultProviderOption[]>,
 ): void {
   const sel = select as HTMLSelectElement;
-  sel.innerHTML = '<option value="">' + emptyLabel + '</option>';
+  sel.innerHTML = '<option value="">' + escapeHtml(emptyLabel) + '</option>';
   for (const entry of uniqueModels) {
     const modelId = entry.model.model_id;
     const opt = document.createElement('option');
     opt.value = modelId;
-    opt.textContent = modelEntryLabel(entry.model);
+    opt.textContent = modelDefaultOptionLabel(entry, providersByModel?.get(modelId));
     if (modelId === savedVal) opt.selected = true;
     sel.appendChild(opt);
   }
@@ -110,6 +142,42 @@ function setSelectOptions(
     customOpt.textContent = t('settings.vdUnregistered', { model: savedVal });
     customOpt.selected = true;
     sel.appendChild(customOpt);
+  }
+}
+
+function setProviderSelectOptions(
+  select: HTMLElement | null,
+  providers: readonly DefaultProviderOption[],
+  savedProviderId: string,
+): void {
+  if (!(select instanceof HTMLSelectElement)) return;
+  const autoLabel = t('settings.vdProviderAuto');
+  const freeLabel = t('modelPicker.freeBadge');
+  select.innerHTML = '';
+  const autoOpt = document.createElement('option');
+  autoOpt.value = '';
+  autoOpt.textContent = autoLabel;
+  if (!savedProviderId) autoOpt.selected = true;
+  select.appendChild(autoOpt);
+  let matched = !savedProviderId;
+  for (const provider of providers) {
+    const opt = document.createElement('option');
+    opt.value = provider.provider_id;
+    opt.textContent = provider.free_tier
+      ? `${provider.provider_name} · ${freeLabel}`
+      : provider.provider_name;
+    if (provider.provider_id === savedProviderId) {
+      opt.selected = true;
+      matched = true;
+    }
+    select.appendChild(opt);
+  }
+  if (savedProviderId && !matched) {
+    const customOpt = document.createElement('option');
+    customOpt.value = savedProviderId;
+    customOpt.textContent = savedProviderId;
+    customOpt.selected = true;
+    select.appendChild(customOpt);
   }
 }
 
@@ -283,11 +351,21 @@ function renderDropdownVisibility(): void {
     return;
   }
 
+  const seenDropdown: Record<string, boolean> = {};
+  const uniqueDropdownModels: VisibilityModelEntry[] = [];
+  for (const entry of allModels) {
+    const mid = entry.model.model_id;
+    if (!seenDropdown[mid]) {
+      seenDropdown[mid] = true;
+      uniqueDropdownModels.push(entry);
+    }
+  }
+
   // Load hidden set from server config (synced at openSettings)
   const cfg = serverConfig();
   const hidden = new Set((cfg && cfg.hidden_models) || []);
 
-  renderVisibilityGroups(container, allModels, hidden, (m, isVisible) => {
+  renderVisibilityGroups(container, uniqueDropdownModels, hidden, (m, isVisible) => {
     const mid = m.model_id;
     const shortName = modelEntryLabel(m);
     let h = '<div class="stg-dv-item">';
@@ -351,15 +429,37 @@ function populateModelDefaults(cfg?: VisibilityServerConfig | null): void {
     return hasCapsDef && bridge.isChatModel ? bridge.isChatModel(entry.model) : true;
   });
 
-  // Deduplicate by model_id
+  // Deduplicate by model_id while collecting all supplying providers per model
   const seen: Record<string, boolean> = {};
   const uniqueModels: VisibilityModelEntry[] = [];
+  const providersByModel = new Map<string, DefaultProviderOption[]>();
   for (const entry of chatModels) {
     const mid = entry.model.model_id;
+    const pid = String(entry.provider.provider_id || entry.provider.id || '').trim();
+    const pname = String(entry.provider.name || pid).trim();
+    if (pid) {
+      let list = providersByModel.get(mid);
+      if (!list) providersByModel.set(mid, list = []);
+      if (!list.some(item => item.provider_id === pid)) {
+        list.push({
+          provider_id: pid,
+          provider_name: pname,
+          free_tier: Boolean(entry.provider.free_tier || entry.model.free_tier),
+          is_local_cli: Boolean(entry.provider.is_local_cli || entry.model.is_local_cli || pid.startsWith('local_cli:')),
+        });
+      }
+    }
     if (!seen[mid]) {
       seen[mid] = true;
       uniqueModels.push(entry);
     }
+  }
+  for (const list of providersByModel.values()) {
+    list.sort((a, b) => {
+      const cliRank = (a.is_local_cli ? 1 : 0) - (b.is_local_cli ? 1 : 0);
+      if (cliRank !== 0) return cliRank;
+      return a.provider_name.localeCompare(b.provider_name, undefined, { numeric: true, sensitivity: 'base' });
+    });
   }
 
   // Order the options by the DISPLAY name shown in the <select>, via the ONE
@@ -373,17 +473,41 @@ function populateModelDefaults(cfg?: VisibilityServerConfig | null): void {
   // Read saved model_defaults from config
   const defaults = (cfg && cfg.model_defaults) || {};
 
-  // Populate each select element
+  // Populate each select element and keep its companion provider selector synced
   const selectors = [
-    { id: 'settingFallbackModel', key: 'fallback_model', emptyLabel: t('settings.vdFallbackEmpty') },
-    { id: 'settingDefaultModel', key: 'default_model', emptyLabel: t('settings.vdDefaultEmpty') },
+    {
+      id: 'settingFallbackModel',
+      key: 'fallback_model',
+      providerId: 'settingFallbackProvider',
+      providerKey: 'fallback_provider_id',
+      emptyLabel: t('settings.vdFallbackEmpty'),
+    },
+    {
+      id: 'settingDefaultModel',
+      key: 'default_model',
+      providerId: 'settingDefaultProvider',
+      providerKey: 'default_provider_id',
+      emptyLabel: t('settings.vdDefaultEmpty'),
+    },
   ];
 
   for (const selector of selectors) {
     const sel = document.getElementById(selector.id);
     if (!sel) continue;
     const savedVal = defaults[selector.key] || '';
-    setSelectOptions(sel, selector.emptyLabel, uniqueModels, seen, savedVal);
+    const savedProv = defaults[selector.providerKey] || '';
+    setSelectOptions(sel, selector.emptyLabel, uniqueModels, seen, savedVal, providersByModel);
+    const provSel = document.getElementById(selector.providerId);
+    setProviderSelectOptions(provSel, providersByModel.get(savedVal) || [], savedProv);
+    if (sel instanceof HTMLSelectElement) {
+      sel.onchange = () => {
+        const nextModel = sel.value || '';
+        const nextProviders = providersByModel.get(nextModel) || [];
+        const currentProv = provSel instanceof HTMLSelectElement ? provSel.value : '';
+        const keepProv = nextProviders.some(p => p.provider_id === currentProv) ? currentProv : '';
+        setProviderSelectOptions(provSel, nextProviders, keepProv);
+      };
+    }
   }
 }
 
@@ -394,7 +518,9 @@ function collectModelDefaults(): Record<string, string> {
   const result: Record<string, string> = {};
   const fields = [
     { id: 'settingFallbackModel', key: 'fallback_model' },
+    { id: 'settingFallbackProvider', key: 'fallback_provider_id' },
     { id: 'settingDefaultModel', key: 'default_model' },
+    { id: 'settingDefaultProvider', key: 'default_provider_id' },
   ];
   for (const field of fields) {
     const el = document.getElementById(field.id);

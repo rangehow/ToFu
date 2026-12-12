@@ -1138,6 +1138,104 @@ pub(super) fn compile_record(
                 },
             )
         }
+        "record.put"
+            if payload.get("expected_version").and_then(Value::as_str)
+                == Some(tofu_contracts::research_ideate::PROTOCOL) =>
+        {
+            use tofu_contracts::research_ideate::DispatchCommand;
+            let logical_key = required_text(&payload, "key", 512)?;
+            let task =
+                tofu_contracts::research_review_dispatch::scoped_task(owner_user_id, logical_key)
+                    .filter(|task| task.starts_with("research-"))
+                    .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
+            if namespace != tofu_contracts::research_discovery::RUNS
+                || payload
+                    .get("user_id")
+                    .is_some_and(|user| user.as_u64() != Some(owner_user_id))
+            {
+                return Err(SemanticExecutionError::AuthorityScopeMismatch);
+            }
+            let command: DispatchCommand = serde_json::from_value(
+                payload
+                    .get("research_ideate")
+                    .cloned()
+                    .ok_or(SemanticExecutionError::InvalidPayload)?,
+            )
+            .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            let claim = crate::worker_job::PublicationClaim::parse(payload.get("worker_claim"))
+                .map_err(map_storage_error)?
+                .ok_or(SemanticExecutionError::InvalidPayload)?;
+            (
+                vec![TransactionIrStep::ResearchIdeateTransition {
+                    task: task.to_owned(),
+                    claim,
+                    command,
+                    updated_at_ms: now_unix_ms,
+                    slot: 0,
+                }],
+                TransactionIrResult::SlotOrLiteral {
+                    slot: 0,
+                    missing: Vec::new(),
+                },
+            )
+        }
+        "record.put"
+            if payload.get("expected_version").and_then(Value::as_str)
+                == Some(tofu_contracts::research_discovery_birth::SEEDS_PROTOCOL) =>
+        {
+            let logical_key = required_text(&payload, "key", 512)?;
+            let task =
+                tofu_contracts::research_review_dispatch::scoped_task(owner_user_id, logical_key)
+                    .filter(|task| task.starts_with("research-"))
+                    .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
+            if namespace != tofu_contracts::research_discovery::RUNS
+                || payload
+                    .get("user_id")
+                    .is_some_and(|user| user.as_u64() != Some(owner_user_id))
+            {
+                return Err(SemanticExecutionError::AuthorityScopeMismatch);
+            }
+            let seeds_payload = payload
+                .get("research_discovery_seeds")
+                .ok_or(SemanticExecutionError::InvalidPayload)?;
+            let version = seeds_payload
+                .get("version")
+                .and_then(Value::as_u64)
+                .ok_or(SemanticExecutionError::InvalidPayload)?;
+            let seeds: Vec<String> = seeds_payload
+                .get("seed_arxiv_ids")
+                .and_then(Value::as_array)
+                .ok_or(SemanticExecutionError::InvalidPayload)?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            if seeds.is_empty() {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            let rounds = seeds_payload
+                .get("rounds")
+                .cloned()
+                .unwrap_or(Value::Array(Vec::new()));
+            let claim = crate::worker_job::PublicationClaim::parse(payload.get("worker_claim"))
+                .map_err(map_storage_error)?
+                .ok_or(SemanticExecutionError::InvalidPayload)?;
+            (
+                vec![TransactionIrStep::ResearchDiscoverySeeds {
+                    task: task.to_owned(),
+                    claim,
+                    version,
+                    seeds,
+                    rounds,
+                    updated_at_ms: now_unix_ms,
+                    slot: 0,
+                }],
+                TransactionIrResult::SlotOrLiteral {
+                    slot: 0,
+                    missing: Vec::new(),
+                },
+            )
+        }
         "record.put" if namespace == "channels.v1" && payload.contains_key("channels_approval") => {
             compile_channel_approval_records(&payload, tenant_id, owner_user_id, now_unix_ms)?
         }

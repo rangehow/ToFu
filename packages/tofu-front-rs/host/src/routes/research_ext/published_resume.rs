@@ -11,6 +11,9 @@ use crate::BoxBody;
 use http::{Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::research_ideate::{
+    ideate_job_id, snapshot as ideate_snapshot, JOB_KIND as IDEATE_JOB_KIND,
+};
 use tofu_contracts::research_review_dispatch::{review_job_id, JOB_KIND};
 use tofu_contracts::research_survey_map::{self as survey_map, Phase as SurveyPhase};
 use tofu_research::research::evaluation_resume::{retained_review_progress, ReviewProgress};
@@ -95,7 +98,44 @@ pub(super) async fn resume(
         return conflict(method, path, request_id, "Research record identity changed");
     }
     if survey_map::admission(task, &record).is_some() {
-        return resume_survey(routes, method, path, request_id, owner, task, &record).await;
+        if survey_map::retained_synthesis_candidate(task, &record).is_none() {
+            return resume_survey(routes, method, path, request_id, owner, task, &record).await;
+        }
+        // Survey synthesis is settled. Until the ideate stage materializes,
+        // resume stays a recorded replay unless ideation can dispatch; an
+        // unbudgeted/legacy record keeps the recorded response instead of
+        // falling into publication recovery.
+        if record["checkpoint"]["stages"]["ideate"].is_null() && !ideate_snapshot(&record).finalized
+        {
+            let budget_key_early = format!("{owner}:{:x}", Sha256::digest(task.as_bytes()));
+            let budgeted_early = match routes
+                .query("record.get", lookup(BUDGET_NAMESPACE, &budget_key_early))
+                .await
+            {
+                Ok(row) => !row.is_null(),
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            };
+            if let Some(response) = maybe_enqueue_ideate(
+                routes,
+                method,
+                path,
+                request_id,
+                owner,
+                task,
+                &record,
+                budgeted_early,
+            )
+            .await
+            {
+                return response;
+            }
+            return v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({"task_id":task,"stage":"survey","survey_synthesis":"recorded","deduped":true}),
+                request_id,
+            );
+        }
     }
     match record["status"].as_str() {
         Some("error" | "aborted" | "interrupted" | "pending" | "running") => {}
@@ -127,6 +167,13 @@ pub(super) async fn resume(
         || (active && !budgeted && publish["ok"] != true)
     {
         return unsupported(method, path, request_id);
+    }
+    if let Some(response) = maybe_enqueue_ideate(
+        routes, method, path, request_id, owner, task, &record, budgeted,
+    )
+    .await
+    {
+        return response;
     }
     if budgeted && record["checkpoint"]["stages"]["evaluate"].is_null() {
         match retained_review_progress(&record) {
@@ -384,6 +431,145 @@ pub(super) async fn resume(
             }
         }
     }
+}
+
+/// Survey is complete (retained synthesis exists) but the ideate stage has
+/// no artifact yet: dispatch the resident ideation job. Returns `None` when
+/// ideation does not apply (no budget binding, already finalized, or the
+/// survey has not synthesized yet) so the caller falls through to review /
+/// publication recovery.
+#[allow(clippy::too_many_arguments)]
+async fn maybe_enqueue_ideate(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    owner: i64,
+    task: &str,
+    record: &Value,
+    budgeted: bool,
+) -> Option<Response<BoxBody>> {
+    if !budgeted
+        || !record["checkpoint"]["stages"]["ideate"].is_null()
+        || !record["checkpoint"]["stages"]["evaluate"].is_null()
+        || survey_map::retained_synthesis_candidate(task, record).is_none()
+    {
+        return None;
+    }
+    let snap = ideate_snapshot(record);
+    if snap.finalized {
+        return None;
+    }
+    if snap.generation_pending || snap.pending_judge.is_some() {
+        return Some(conflict(
+            method,
+            path,
+            request_id,
+            "The Research ideate has an intent with unconfirmed usage",
+        ));
+    }
+    let queued = |deduped: bool| {
+        v4_json_response(
+            method,
+            StatusCode::ACCEPTED,
+            &json!({"task_id":task,"stage":"ideate","queued":true,"deduped":deduped}),
+            request_id,
+        )
+    };
+    let job_id = ideate_job_id(owner as u64, task);
+    let list_payload = Map::from_iter([
+        ("user_id".into(), json!(owner)),
+        ("task_kinds".into(), json!([IDEATE_JOB_KIND])),
+    ]);
+    match routes.query("worker_job.active.list", list_payload).await {
+        Ok(active) => {
+            if active.as_array().is_some_and(|jobs| {
+                jobs.iter().any(|job| {
+                    job["userId"] == owner
+                        && job["taskKind"] == IDEATE_JOB_KIND
+                        && job["taskId"] == job_id
+                })
+            }) {
+                return Some(queued(true));
+            }
+        }
+        Err(error) => {
+            return Some(v4_storage_problem(method, &error, path, request_id, false));
+        }
+    }
+    let availability = match routes.task_execution().cloned() {
+        Some(port) => {
+            tokio::task::spawn_blocking(move || port.research_ideate_worker_availability(owner))
+                .await
+                .unwrap_or(DurableJobAvailability::ProbeUnavailable)
+        }
+        None => DurableJobAvailability::Unsupported,
+    };
+    match availability {
+        DurableJobAvailability::Available => {}
+        DurableJobAvailability::Unsupported => return Some(unsupported(method, path, request_id)),
+        DurableJobAvailability::ProbeUnavailable => {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "research_ideate_runtime_unavailable",
+                "Cannot confirm the live Research ideate execution owner. Resume can be retried.",
+                path,
+                request_id,
+            ));
+        }
+    }
+    let payload = json!({
+        "task_id":job_id,"user_id":owner,"task_kind":IDEATE_JOB_KIND,"idempotency_key":job_id,
+        "now_ms":now_millis(),"payload":{"researchTaskId":task}
+    });
+    let command = match random_hex(16) {
+        Ok(nonce) => format!("research-ideate-enqueue:{nonce}"),
+        Err(_) => {
+            return Some(v4_internal_error(
+                method,
+                "Cannot identify Research ideate dispatch",
+                path,
+                request_id,
+            ));
+        }
+    };
+    match routes
+        .command(
+            "worker_job.enqueue",
+            payload.as_object().cloned().expect("job payload"),
+            Some(command),
+        )
+        .await
+    {
+        Ok(receipt)
+            if receipt["job"]["taskId"] == job_id
+                && matches!(
+                    receipt["job"]["status"].as_str(),
+                    Some("queued" | "running")
+                ) =>
+        {
+            Some(queued(receipt["created"] == false))
+        }
+        Ok(_) => Some(conflict(
+            method,
+            path,
+            request_id,
+            "The resident Research ideate has no active job",
+        )),
+        Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
+    }
+}
+
+pub(in crate::routes) fn ideate_resume_ready(task: &str, record: &Value) -> bool {
+    record["schema_version"] == 1
+        && record["checkpoint"]["stages"]["ideate"].is_null()
+        && record["checkpoint"]["stages"]["evaluate"].is_null()
+        && survey_map::retained_synthesis_candidate(task, record).is_some()
+        && {
+            let snap = ideate_snapshot(record);
+            !snap.finalized && !snap.generation_pending && snap.pending_judge.is_none()
+        }
 }
 
 async fn resume_survey(

@@ -11,6 +11,10 @@ publish = false
 name = "tofu_research"
 crate-type = ["rlib"]
 
+[[bin]]
+name = "tofu-research-quality-compare"
+path = "src/bin/research_quality_compare.rs"
+
 
 [dependencies]
 tofu-bytes-util = { path = "../tofu-bytes-util" }

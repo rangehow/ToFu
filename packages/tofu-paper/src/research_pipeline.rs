@@ -930,7 +930,17 @@ pub fn judge_evidence_prompt(idea: &Value, prior_set: &Value, gap: Option<&Value
                 let aid = m.get("arxiv_id").and_then(Value::as_str).unwrap_or("");
                 let title = m.get("title").and_then(Value::as_str).unwrap_or("");
                 let summary = m.get("summary").and_then(Value::as_str).unwrap_or("");
-                neigh_lines.push(format!("- arXiv:{aid}  {title}\n    {summary}"));
+                let method = m
+                    .get("method_excerpt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if method.trim().is_empty() {
+                    neigh_lines.push(format!("- arXiv:{aid}  {title}\n    {summary}"));
+                } else {
+                    neigh_lines.push(format!(
+                        "- arXiv:{aid}  {title}\n    abstract: {summary}\n    method excerpt: {method}"
+                    ));
+                }
             }
         }
     }
@@ -1882,6 +1892,34 @@ pub fn plan_novelty_retrieval_ladder(payload: &Value) -> PaperResult<Value> {
     }))
 }
 
+/// Extract a bounded method-section excerpt from parsed paper text so novelty
+/// judging compares mechanisms, not only abstracts. Prefers the first short
+/// heading line mentioning method/approach/algorithm/proposal; falls back to
+/// the head of the text (abstract + introduction region).
+pub fn method_excerpt(text: &str, max_chars: usize) -> String {
+    let markers = [
+        "method",
+        "approach",
+        "algorithm",
+        "proposed",
+        "architecture",
+    ];
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        let lowered = trimmed.to_lowercase();
+        let is_heading = trimmed.len() <= 90
+            && !trimmed.is_empty()
+            && markers.iter().any(|marker| lowered.contains(marker))
+            && trimmed.chars().filter(|c| c.is_alphabetic()).count() >= 3;
+        if is_heading {
+            return slice_chars(&text[offset..], 0, max_chars);
+        }
+        offset += line.len();
+    }
+    slice_chars(text, 0, max_chars)
+}
+
 /// Op: `finalize_novelty_prior_set`
 pub fn finalize_novelty_prior_set(payload: &Value) -> PaperResult<Value> {
     let idea = payload.get("idea").unwrap_or(&Value::Null);
@@ -1935,10 +1973,15 @@ pub fn finalize_novelty_prior_set(payload: &Value) -> PaperResult<Value> {
             }
             let title = h.get("title").and_then(Value::as_str).unwrap_or("");
             let summary = h.get("summary").and_then(Value::as_str).unwrap_or("");
+            let method_excerpt = h
+                .get("method_excerpt")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             normalized_rows.push(json!({
                 "arxiv_id": aid,
                 "title": title,
-                "summary": slice_chars(summary, 0, 400),
+                "summary": slice_chars(summary, 0, 1200),
+                "method_excerpt": slice_chars(method_excerpt, 0, 1500),
             }));
         }
 
@@ -3353,6 +3396,29 @@ pub fn build_video_abstract_dedup_key(payload: &Value) -> PaperResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn method_excerpt_prefers_method_heading() {
+        let text = "Abstract text about things.\n\n1 Introduction\nHello world intro.\n\n3 Method\nWe propose a cache.\nMore method details follow here.";
+        let excerpt = method_excerpt(text, 80);
+        assert!(excerpt.contains("Method"), "excerpt={excerpt}");
+        assert!(excerpt.contains("We propose a cache"), "excerpt={excerpt}");
+    }
+
+    #[test]
+    fn judge_prompt_includes_method_excerpt_when_present() {
+        let idea = json!({"title":"T","core_mechanism":"new mech"});
+        let prior = json!({"retrieved":[{"arxiv_id":"2401.00001","title":"Neigh","summary":"abs","method_excerpt":"METHODBODY"}]});
+        let prompt = judge_evidence_prompt(&idea, &prior, None);
+        assert!(
+            prompt.contains("method excerpt: METHODBODY"),
+            "prompt={prompt}"
+        );
+        let prior2 =
+            json!({"retrieved":[{"arxiv_id":"2401.00001","title":"Neigh","summary":"abs"}]});
+        let prompt2 = judge_evidence_prompt(&idea, &prior2, None);
+        assert!(!prompt2.contains("method excerpt"), "prompt={prompt2}");
+    }
 
     #[test]
     fn sanitize_query_keeps_arxiv_dot_strips_stars() {

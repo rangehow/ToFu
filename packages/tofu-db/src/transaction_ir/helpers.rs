@@ -123,6 +123,8 @@ pub(super) fn step_domain(step: &TransactionIrStep) -> StepDomain {
         | TransactionIrStep::ResearchDiscoveryHarvest { .. }
         | TransactionIrStep::ResearchSurveyMap { .. }
         | TransactionIrStep::ResearchReviewTransition { .. }
+        | TransactionIrStep::ResearchIdeateTransition { .. }
+        | TransactionIrStep::ResearchDiscoverySeeds { .. }
         | TransactionIrStep::ResearchDiscoveryPublication { .. }
         | TransactionIrStep::Paper { .. }
         | TransactionIrStep::PaperBuildArtifact { .. }

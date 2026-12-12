@@ -159,6 +159,30 @@ pub(super) fn validate_step(
             }
             validate_worker_job_slot(&mut ctx.initialized_slots, *slot)?;
         }
+        TransactionIrStep::ResearchIdeateTransition {
+            task, claim, slot, ..
+        } => {
+            if ctx.ir.operation != "record.put"
+                || !task.starts_with("research-")
+                || task.len() > 160
+            {
+                return Err(invalid_input("Invalid Research ideate transition"));
+            }
+            claim.validate()?;
+            validate_worker_job_slot(&mut ctx.initialized_slots, *slot)?;
+        }
+        TransactionIrStep::ResearchDiscoverySeeds {
+            task, claim, slot, ..
+        } => {
+            if ctx.ir.operation != "record.put"
+                || !task.starts_with("research-")
+                || task.len() > 160
+            {
+                return Err(invalid_input("Invalid Research discovery seeds"));
+            }
+            claim.validate()?;
+            validate_worker_job_slot(&mut ctx.initialized_slots, *slot)?;
+        }
         TransactionIrStep::ResearchDiscoveryPublication { task, .. } => {
             if ctx.ir.operation != "record.put"
                 || task.is_empty()
@@ -191,6 +215,21 @@ pub(super) fn validate_step(
         }
         TransactionIrStep::ResearchReviewTransition { task, command, .. } => {
             task.len() + serde_json::to_vec(command).map_err(io::Error::other)?.len()
+        }
+        TransactionIrStep::ResearchIdeateTransition {
+            task,
+            claim,
+            command,
+            ..
+        } => {
+            task.len()
+                + claim.worker_id.len()
+                + serde_json::to_vec(command).map_err(io::Error::other)?.len()
+        }
+        TransactionIrStep::ResearchDiscoverySeeds {
+            task, claim, seeds, ..
+        } => {
+            task.len() + claim.worker_id.len() + seeds.iter().map(|seed| seed.len()).sum::<usize>()
         }
         TransactionIrStep::ResearchDiscoveryPublication { task, evidence } => {
             task.len() + evidence.request_digest.len() + evidence.stages_digest.len()

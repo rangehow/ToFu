@@ -1024,6 +1024,22 @@ pub enum TransactionIrStep {
         updated_at_ms: u64,
         slot: usize,
     },
+    ResearchIdeateTransition {
+        task: String,
+        claim: crate::worker_job::PublicationClaim,
+        command: tofu_contracts::research_ideate::DispatchCommand,
+        updated_at_ms: u64,
+        slot: usize,
+    },
+    ResearchDiscoverySeeds {
+        task: String,
+        claim: crate::worker_job::PublicationClaim,
+        version: u64,
+        seeds: Vec<String>,
+        rounds: serde_json::Value,
+        updated_at_ms: u64,
+        slot: usize,
+    },
     ResearchDiscoveryPublication {
         task: String,
         evidence: tofu_contracts::research_discovery::PublicationEvidence,

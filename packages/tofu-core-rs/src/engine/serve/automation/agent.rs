@@ -191,7 +191,7 @@ pub(super) fn progress(
             "require_new_conversation":create,"require_lane_idle":true,"reject_if_human_queued":true,
             "expected_conversation_revision":conversation_state["metadata"]["rev"],
             "conversation_defaults":{"allowCreate":create,"title":"Automation","settings":{"model":model}},
-            "dispatch_mode":"conversation_executor","dispatch_worker":true,"dispatch_principal":principal,
+            "dispatch_mode":tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,"dispatch_worker":true,"dispatch_principal":principal,
             "config":{"model":model,"tools":[],"streamingToolExec":false,"autoTurnRetryMax":0,
                 (ATTEMPT_FIELD):binding,(BUDGET_FIELD):budget},
             (QUEUE_FIELD):claim,

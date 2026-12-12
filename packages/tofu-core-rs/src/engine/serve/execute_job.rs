@@ -1285,76 +1285,25 @@ fn execute_conversation_attempt(
         .is_some())
             || (ctx.client.backend() == StorageBackend::TofuDb
                 && attempt_config.contains_key("_conversationExecutionIdentity")));
+    // The Coordinator binding of *this* Turn is resolved from the calling
+    // conversation/turn plus `project.coordination.binding.v1`; the same resolution is
+    // used by `attach_embedded_coordinator_report`. Ordinary project chats, rebound old
+    // coordinators, worker/DAG Turns, and settled Turns fail closed, and the refusal
+    // names the conversation, the attempt sought, the state found, and how to bind it.
+    let mut coordinator_binding_refusal: Option<String> = None;
     let mut coordinator_report = if ctx.coordinator_report_available
         && standard_turn_tools_allowed
         && !attended_checkpoint
     {
-        attempt_config
-            .get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE)
-            .and_then(|scope| {
-                serde_json::from_value::<tofu_contracts::coordinator_report::ReportScope>(
-                    scope.clone(),
-                )
-                .ok()
-            })
-            .filter(|scope| {
-                scope.owner == ctx.owner_user_id && scope.coordinator_id == conversation_id
-            })
-            .or_else(|| {
-                // Any Turn running on the project's currently bound Coordinator
-                // conversation (including Worker settlement notices, project
-                // message wakes, route_to_project forwards, Watchdog resumes,
-                // and DAG wakes) inherits its live binding directly from
-                // `project.coordination.binding.v1`, matching
-                // `attach_embedded_coordinator_report`. Ordinary project chats
-                // and rebound old coordinators fail closed on `conversationId`.
-                let project = attempt_config
-                    .get("projectPath")
-                    .or_else(|| attempt_config.get("workspace"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())?;
-                let norm = project.trim_end_matches('/');
-                let digest = format!("{:x}", Sha256::digest(norm.as_bytes()));
-                let key = format!("{}:{digest}", ctx.owner_user_id);
-                let row = ctx
-                    .client
-                    .query(
-                        "record.get",
-                        json!({
-                            "namespace": "project.coordination.binding.v1",
-                            "user_id": ctx.owner_user_id,
-                            "key": key,
-                        })
-                        .as_object(),
-                        None,
-                        None,
-                    )
-                    .ok()?;
-                let version = row
-                    .get("version")
-                    .and_then(Value::as_u64)
-                    .filter(|&v| v > 0)?;
-                let val = row.get("value")?;
-                if val["conversationId"].as_str() != Some(conversation_id) {
-                    return None;
-                }
-                let project_path = val["projectPath"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(norm)
-                    .to_owned();
-                let scope = tofu_contracts::coordinator_report::ReportScope {
-                    owner: ctx.owner_user_id,
-                    project_path,
-                    coordinator_id: conversation_id.to_owned(),
-                    binding_revision: version,
-                };
-                scope
-                    .authorizes_attempt_config(&Value::Object(attempt_config.clone()))
-                    .then_some(scope)
-            })
-            .map(|scope| super::super::tools::coordinator_report::Binding {
+        match super::coordinator_binding::resolve_scope(
+            &ctx.client,
+            ctx.owner_user_id,
+            conversation_id,
+            turn_id,
+            attempt_id,
+            &attempt_config,
+        ) {
+            Ok(scope) => Some(super::super::tools::coordinator_report::Binding {
                 accepts_files: false,
                 accepts_board_updates: ctx.coordinator_board_available,
                 accepts_board_deadlines: ctx.coordinator_deadline_available,
@@ -1365,8 +1314,23 @@ fn execute_conversation_attempt(
                     worker_id: claim.worker_id.clone(),
                     fencing_token: claim.fencing_token,
                 },
-            })
+            }),
+            Err(reason) => {
+                coordinator_binding_refusal = Some(reason);
+                None
+            }
+        }
     } else {
+        coordinator_binding_refusal = Some(format!(
+            "conversation {conversation_id}, turn {turn_id}, attempt {attempt_id}: {}",
+            if !ctx.coordinator_report_available {
+                "the storage authority does not report the owner-scoped Coordinator report capability"
+            } else if attended_checkpoint {
+                "an attended Continue/checkpoint Turn never owns the Coordinator board"
+            } else {
+                "this planner or restricted-project Turn never owns the Coordinator board"
+            }
+        ));
         None
     };
     if let Some(specs) = attempt_config
@@ -2191,6 +2155,9 @@ fn execute_conversation_attempt(
     }
     if let Some(scratch) = ctx.scratch.clone() {
         tools = tools.with_scratch(scratch);
+    }
+    if let Some(reason) = coordinator_binding_refusal {
+        tools = tools.with_coordinator_binding_refusal(reason);
     }
     if let Some(binding) = coordinator_report {
         tools = tools.with_coordinator_report(binding);

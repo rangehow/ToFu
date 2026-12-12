@@ -2696,3 +2696,332 @@ fn deliverable_9_a_free_text_only_cancel_records_an_explicit_unspecified_cause()
         })
     );
 }
+
+/// Claim the durable attempt job for `conv_id` and start the attempt with that claim,
+/// returning `(task_id, fencing_token)` — the worker lease a board commit must prove.
+fn claim_and_start_attempt(
+    client: &StorageV2Client,
+    owner: u64,
+    conv_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    worker_id: &str,
+) -> (String, u64) {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let mut claimed = None;
+    for round in 0..8 {
+        let claim = client
+            .command(
+                "worker_job.claim_next",
+                json!({
+                    "user_id": owner,
+                    "task_kinds": ["conversation-attempt"],
+                    "worker_id": worker_id,
+                    "lease_ms": 300_000,
+                    "now_ms": now_ms + round,
+                })
+                .as_object(),
+                Some(format!("board-claim-{conv_id}-{round}").as_str()),
+                None,
+            )
+            .expect("claim_next");
+        if claim["payload"]["conversationId"] == json!(conv_id) {
+            claimed = Some(claim);
+            break;
+        }
+    }
+    let claim = claimed.unwrap_or_else(|| panic!("no durable attempt job claim for {conv_id}"));
+    let task_id = claim["taskId"].as_str().unwrap().to_owned();
+    let fence = claim["fencingToken"].as_u64().unwrap();
+    client
+        .command(
+            "turn.attempt.start",
+            json!({
+                "user_id": owner,
+                "attempt_id": attempt_id,
+                "task_id": task_id,
+                "worker_claim": {"worker_id": worker_id, "fencing_token": fence},
+            })
+            .as_object(),
+            Some(format!("board-start-{conv_id}").as_str()),
+            None,
+        )
+        .expect("turn.attempt.start");
+    let turn = client
+        .query(
+            "turn.list",
+            json!({"conversation_id": conv_id, "user_id": owner, "include_projection": false})
+                .as_object(),
+            None,
+            None,
+        )
+        .expect("turn.list");
+    let live = turn
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["turnId"] == json!(turn_id))
+        .expect("live turn");
+    assert_eq!(
+        live["currentAttemptId"],
+        json!(attempt_id),
+        "the started attempt must stay the Turn's live attempt: {live}"
+    );
+    (task_id, fence)
+}
+
+/// The Coordinator board write path must resolve its own attempt from the calling
+/// Turn — never from a value the caller crafts — keep refusing dead Turns, workers
+/// and DAG nodes, and name the conversation, the attempt sought, the state found and
+/// the way to bind it when it cannot resolve one.
+#[test]
+fn coordinator_board_write_resolves_its_attempt_from_the_calling_turn() {
+    let owner = 181u64;
+    let db = IsolatedTofuDb::start("d-board-live", owner);
+    let client = db.client();
+    let root = temp_dir("d-board-live-data");
+    let proj = root.join("repo-board");
+    init_git_repo(&proj);
+    let proj_str = normalize_project_path(&proj.to_string_lossy());
+    create_conv(
+        &client,
+        owner,
+        "coord-board",
+        &proj_str,
+        "project_coordinator_l1",
+    );
+    let binding_rev = bind_project(&client, owner, &proj_str, "coord-board");
+
+    // Exactly the config the `conversation_executor` persists for a Coordinator Turn on
+    // the bound conversation: projectPath + model, no `sessionRole`, no
+    // `dagCoordinatorWake`, no `_coordinatorReportScope`.
+    let mut config = Map::new();
+    config.insert("model".into(), json!("test-model"));
+    config.insert("projectPath".into(), json!(proj_str.clone()));
+    super::coordination_runtime::enqueue_live_turn(
+        &client,
+        owner,
+        "coord-board",
+        "Post progress on the plan",
+        "virtual_user",
+        config.clone(),
+        None,
+        None,
+        false,
+        false,
+        "board-live-turn",
+    )
+    .expect("live Coordinator turn");
+    let turns = client
+        .query(
+            "turn.list",
+            json!({"conversation_id": "coord-board", "user_id": owner, "include_projection": false})
+                .as_object(),
+            None,
+            None,
+        )
+        .expect("turn.list");
+    let reply = turns
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["kind"] == json!("reply"))
+        .expect("reply turn on the bound Coordinator conversation");
+    let turn_id = reply["turnId"].as_str().unwrap().to_owned();
+    let attempt_id = reply["currentAttemptId"].as_str().unwrap().to_owned();
+
+    // (i) The binding comes from the calling conversation/turn, with no caller-crafted scope.
+    let resolve = || {
+        crate::engine::serve::coordinator_binding::resolve_scope(
+            &client,
+            owner,
+            "coord-board",
+            &turn_id,
+            &attempt_id,
+            &config,
+        )
+    };
+    let scope = resolve().unwrap_or_else(|reason| {
+        panic!(
+            "a live Coordinator Turn MUST resolve its own attempt from the calling turn: {reason}"
+        )
+    });
+    assert_eq!(scope.owner, owner);
+    assert_eq!(scope.coordinator_id, "coord-board");
+    assert_eq!(scope.project_path, proj_str);
+    assert_eq!(
+        scope.binding_revision, binding_rev,
+        "the resolved scope must carry the project's live binding revision"
+    );
+
+    let (task_id, fence) = claim_and_start_attempt(
+        &client,
+        owner,
+        "coord-board",
+        &turn_id,
+        &attempt_id,
+        "board-live",
+    );
+    let mut port = ProductionToolPort::new(proj.clone(), owner, task_id, None, None)
+        .with_storage(Arc::clone(&client), "coord-board".to_owned())
+        .with_data_root(root.clone())
+        .with_session_role(SessionRole::ProjectCoordinatorL1);
+    port = port.with_coordinator_report(super::coordinator_report::Binding {
+        accepts_files: false,
+        accepts_board_updates: true,
+        accepts_board_deadlines: false,
+        scope: scope.clone(),
+        turn_id: turn_id.clone(),
+        attempt_id: attempt_id.clone(),
+        worker_claim: tofu_contracts::coordinator_report::WorkerClaim {
+            worker_id: "board-live".to_owned(),
+            fencing_token: fence,
+        },
+    });
+    let (refused, board) = call_tool(
+        &port,
+        "update_task_progress",
+        json!({
+            "summary": "Plan accepted",
+            "tasks": [
+                {"title": "Build backend", "status": "in_progress", "progress": "schema settled"},
+                {"title": "Ship UI", "status": "in_progress"},
+            ],
+        }),
+    );
+    assert!(
+        !refused,
+        "the live bound Coordinator Turn MUST commit its board: {board}"
+    );
+    // The exact write the owner reported failing: an incremental `changes` update.
+    let (refused, changed) = call_tool(
+        &port,
+        "update_task_progress",
+        json!({"changes": [{"title": "Build backend", "progress": "40%", "status": "in_progress"}]}),
+    );
+    assert!(
+        !refused,
+        "the live bound Coordinator Turn MUST commit a `changes` update: {changed}"
+    );
+
+    // A settled/replaced attempt is not the Turn's live attempt, so it must stay refused.
+    let stale = crate::engine::serve::coordinator_binding::resolve_scope(
+        &client,
+        owner,
+        "coord-board",
+        &turn_id,
+        "attempt-not-live-000000000000",
+        &config,
+    )
+    .expect_err("a Turn that is not the live attempt MUST be refused");
+    assert!(
+        stale.contains("not the live main-lane attempt"),
+        "the refusal must name the state found: {stale}"
+    );
+
+    // A worker attempt config never inherits the project board.
+    let mut worker_config = config.clone();
+    worker_config.insert("sessionRole".into(), json!("task_worker_l2"));
+    let worker = crate::engine::serve::coordinator_binding::resolve_scope(
+        &client,
+        owner,
+        "coord-board",
+        &turn_id,
+        &attempt_id,
+        &worker_config,
+    )
+    .expect_err("a delegated worker Turn MUST NOT inherit the Coordinator board");
+    assert!(
+        worker.contains("delegated worker or a DAG node"),
+        "{worker}"
+    );
+
+    // (ii) An unresolvable Turn refuses with the conversation, the attempt sought, the
+    // state found, and how to bind it — surfaced verbatim through the tool.
+    create_conv(
+        &client,
+        owner,
+        "chat-elsewhere",
+        &proj_str,
+        "project_coordinator_l1",
+    );
+    super::coordination_runtime::enqueue_live_turn(
+        &client,
+        owner,
+        "chat-elsewhere",
+        "Status?",
+        "human",
+        config.clone(),
+        None,
+        None,
+        false,
+        false,
+        "board-elsewhere-turn",
+    )
+    .expect("live turn on an unbound conversation");
+    let elsewhere_turns = client
+        .query(
+            "turn.list",
+            json!({"conversation_id": "chat-elsewhere", "user_id": owner, "include_projection": false})
+                .as_object(),
+            None,
+            None,
+        )
+        .expect("turn.list");
+    let elsewhere = elsewhere_turns
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["kind"] == json!("reply"))
+        .expect("reply turn on the unbound conversation");
+    let elsewhere_turn = elsewhere["turnId"].as_str().unwrap().to_owned();
+    let elsewhere_attempt = elsewhere["currentAttemptId"].as_str().unwrap().to_owned();
+    let reason = crate::engine::serve::coordinator_binding::resolve_scope(
+        &client,
+        owner,
+        "chat-elsewhere",
+        &elsewhere_turn,
+        &elsewhere_attempt,
+        &config,
+    )
+    .expect_err("a conversation that is not the bound Coordinator MUST be refused");
+    for required in [
+        "chat-elsewhere",
+        &elsewhere_attempt,
+        "coord-board",
+        "Bind conversation chat-elsewhere",
+        tofu_contracts::project_dispatch::COORDINATION_BINDING_NAMESPACE,
+    ] {
+        assert!(
+            reason.contains(required),
+            "the refusal must name {required:?}: {reason}"
+        );
+    }
+    let portless =
+        ProductionToolPort::new(proj.clone(), owner, format!("task-{owner}"), None, None)
+            .with_storage(Arc::clone(&client), "coord-board".to_owned())
+            .with_data_root(root.clone())
+            .with_session_role(SessionRole::ProjectCoordinatorL1)
+            .with_coordinator_binding_refusal(reason.clone());
+    let (refused, out) = call_tool(
+        &portless,
+        "update_task_progress",
+        json!({"changes": [{"title": "Build backend", "progress": "90%"}]}),
+    );
+    assert!(
+        refused,
+        "an unbound Turn MUST refuse the board write: {out}"
+    );
+    let surfaced = out["refused"].as_str().unwrap_or_default();
+    assert!(
+        surfaced.contains("requires the current bound Coordinator Attempt")
+            && surfaced.contains("chat-elsewhere")
+            && surfaced.contains(&elsewhere_attempt)
+            && surfaced.contains("Bind conversation chat-elsewhere"),
+        "the tool refusal must name the conversation, the attempt sought, the state found \
+         and how to bind it: {surfaced}"
+    );
+}

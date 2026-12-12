@@ -118,8 +118,15 @@ impl Write {
             && history_delta(&self.head, &self.scope).is_some()
     }
 
+    /// Whether the attempt config may act under this board scope.
+    ///
+    /// Every authority reaches this only after `current_main_attempt` proved the attempt
+    /// *is* the conversation's live main-lane attempt (running, dispatched by the
+    /// `conversation_executor` for this Turn), so a config without wake provenance is
+    /// authorised by that storage proof — the same identity the engine resolves, which no
+    /// caller can invent. A worker or DAG-node config stays refused.
     pub fn authorized_attempt(&self, config: &Value) -> bool {
-        self.scope.authorizes_attempt_config(config)
+        self.scope.authorizes_live_turn(config, true)
     }
 
     pub fn prior_scope(

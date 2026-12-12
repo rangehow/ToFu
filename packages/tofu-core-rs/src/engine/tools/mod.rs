@@ -149,6 +149,9 @@ pub struct ProductionToolPort {
     pub(super) managed_file_write: Option<managed_file_write::Binding>,
     pub(super) attended_tool_limit: Option<u64>,
     coordinator_report: Option<coordinator_report::Binding>,
+    /// Why this Turn has no Coordinator binding, resolved when the port was built so a
+    /// board/report refusal can name the conversation, attempt, state found, and fix.
+    coordinator_binding_refusal: Option<String>,
     device_wait: Option<device_wait::Binding>,
     timer_creation: Option<timer_create::Binding>,
     pub(super) client_tools: HashMap<String, ClientTool>,
@@ -234,6 +237,7 @@ impl ProductionToolPort {
             managed_file_write: None,
             attended_tool_limit: None,
             coordinator_report: None,
+            coordinator_binding_refusal: None,
             device_wait: None,
             timer_creation: None,
             client_tools: HashMap::new(),
@@ -621,6 +625,11 @@ impl ProductionToolPort {
                 tofu_contracts::timer_management::specification()["function"]["parameters"].clone(),
             );
         }
+        self
+    }
+
+    pub(super) fn with_coordinator_binding_refusal(mut self, reason: impl Into<String>) -> Self {
+        self.coordinator_binding_refusal = Some(reason.into());
         self
     }
 
@@ -1909,8 +1918,18 @@ impl ProductionToolPort {
                 }),
                 coordinator_board::NAME => {
                     let Some(binding) = self.coordinator_report.as_ref().filter(|binding| binding.accepts_board_updates) else {
+                        // Name what was looked for and what was found, so the model can act.
+                        let detail = match &self.coordinator_binding_refusal {
+                            Some(reason) => reason.clone(),
+                            None if self.coordinator_report.is_some() => {
+                                "the storage authority does not report the owner-scoped Coordinator board capability".into()
+                            }
+                            None => "this Turn resolved no Coordinator attempt".into(),
+                        };
                         return ToolRun::RefusedBeforeEntry {
-                            reason: "Task progress requires the current bound Coordinator Attempt".into(),
+                            reason: format!(
+                                "Task progress requires the current bound Coordinator Attempt: {detail}"
+                            ),
                         };
                     };
                     self.run_storage_tool(call, |ctx| {

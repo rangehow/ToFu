@@ -2048,6 +2048,7 @@ fn retained_swarm_and_artifact_tools_work_against_real_tofudb() {
         owner_user_id: OWNER_ID,
         conversation_id: "conv-swarm",
         task_id: "t-swarm",
+        turn_id: "t-swarm",
         call_id: "retained-roster",
         frame_id: 0,
         pending_subframe_folds: None,

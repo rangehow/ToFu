@@ -147,6 +147,15 @@ pub const ABORT_CAUSES: &[(&str, AbortCause)] = &[
             error_kind: Some("bad_request"),
         },
     ),
+    // Cancellation causes (`engine::cancel_cause`). Cancelling project work
+    // ends the attempt as a person-owned stop — interrupted, resumable by
+    // redispatch, never an internal fault — so the settlement verdict matches
+    // the free-text-only contract these rows replace.
+    (crate::engine::cancel_cause::COORDINATOR_CANCEL, PERSON),
+    (crate::engine::cancel_cause::SUPERSEDED, PERSON),
+    (crate::engine::cancel_cause::USER_STOP, PERSON),
+    (crate::engine::cancel_cause::BUDGET, PERSON),
+    (crate::engine::cancel_cause::UNSPECIFIED, PERSON),
 ];
 
 /// The answer of `abort_cause`. `unregistered` is true for a non-empty reason
@@ -161,8 +170,20 @@ pub struct AbortLookup {
 
 /// The registered cause of an abort reason; a person's Stop when none was
 /// stamped or the stamp has no row.
+///
+/// A structured cancellation (`engine::cancel_cause`, e.g.
+/// `cancelled (coordinator_cancel) by conversation=c turn=t tool=x`) carries
+/// its cause plus the actor; the cause is a registered row, so the reason is
+/// attributed rather than flagged as unregistered.
 pub fn abort_cause(reason: &str) -> AbortLookup {
-    match ABORT_CAUSES.iter().find(|(name, _)| *name == reason) {
+    let structured = crate::engine::cancel_cause::cause_of(reason);
+    let row = ABORT_CAUSES
+        .iter()
+        .find(|(name, _)| *name == reason)
+        .or_else(|| {
+            structured.and_then(|cause| ABORT_CAUSES.iter().find(|(name, _)| *name == cause))
+        });
+    match row {
         Some((_, cause)) => AbortLookup {
             cause: *cause,
             unregistered: false,
@@ -387,7 +408,12 @@ mod tests {
             | "human_stop"
             | "superseded_by_human"
             | "real_message_preempts_vu"
-            | "user_abort" => fixed(PERSON_ROW),
+            | "user_abort"
+            | "coordinator_cancel"
+            | "superseded"
+            | "user_stop"
+            | "budget"
+            | "unspecified" => fixed(PERSON_ROW),
             "server_shutdown" | "restart_recovery" => fixed(RESTART_ROW),
             "planned_restart" => fixed((
                 ("interrupted", "server_restart", "system_recovery"),
@@ -477,7 +503,9 @@ mod tests {
     fn the_table_has_one_row_per_reason_with_no_duplicates() {
         let names: HashSet<&str> = ABORT_CAUSES.iter().map(|(n, _)| *n).collect();
         assert_eq!(names.len(), ABORT_CAUSES.len());
-        assert_eq!(ABORT_CAUSES.len(), 23);
+        // 23 rows of the pre-existing vocabulary plus the 5 cancellation
+        // causes of `engine::cancel_cause`.
+        assert_eq!(ABORT_CAUSES.len(), 28);
     }
 
     /// Row "an unknown reason reads as a person's Stop and logs ERROR once";
@@ -530,6 +558,40 @@ mod tests {
         assert_eq!(
             envelope.raw,
             "abort_reason=dispatch_grant_revoked finish=stop"
+        );
+    }
+
+    /// A structured cancellation carries its cause plus actor and reads as a
+    /// registered person-owned stop, so the settlement records an attributed
+    /// interruption instead of flagging an unregistered reason.
+    #[test]
+    fn a_structured_cancellation_reads_as_a_registered_person_stop() {
+        let reason = crate::engine::cancel_cause::CancelRecord::new(
+            crate::engine::cancel_cause::COORDINATOR_CANCEL,
+            crate::engine::cancel_cause::CancelActor::new(
+                "conv-a",
+                "turn-1",
+                crate::engine::cancel_cause::CANCEL_TOOL,
+            ),
+            "we changed our mind",
+        )
+        .encode();
+        let lookup = abort_cause(&reason);
+        assert_eq!(lookup.cause, abort_cause("user_abort").cause);
+        assert!(
+            !lookup.unregistered,
+            "{reason:?} must be a registered reason"
+        );
+        assert_eq!(system_abort_label(&reason), "");
+        let verdict = stop_verdict(&reason);
+        assert_eq!(
+            (verdict.status, verdict.cause.as_str()),
+            (TurnStatus::Interrupted, "user_abort")
+        );
+        assert_eq!(post_loop_stop(&reason, "stop", "").finish_reason, "aborted");
+        assert!(
+            !UnregisteredAbortReasons::default().first_report(&lookup, &reason),
+            "an attributed cancellation must not be reported as unregistered"
         );
     }
 

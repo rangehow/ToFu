@@ -315,6 +315,10 @@ static/posters/
 
 # Vite production output is content-addressed and rebuilt from frontend/src.
 # No trailing slash: a symlink to another checkout's build is ignored too.
+# This covers manifest.json too: it is published by a build, so a tracked copy
+# only ever recorded one machine's serialization of the same graph (identical
+# chunks, arbitrary key order). `npm run build:frontend`, or
+# `tofu ctl prepare-frontend` in a source checkout, regenerates it in place.
 /static/vite
 # Interrupted Vite builds leave temporary siblings beside the final output.
 /static/.vite-build-*/

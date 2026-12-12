@@ -125,6 +125,14 @@ location-specific graph into a delivery. Task capture also restores
 enter a task delta at all; the receiving checkout rebuilds the graph after the
 source change lands.
 
+Nothing under `static/vite` is tracked, including `manifest.json`: the manifest
+is published by `scripts/vite_asset_publication.mjs` from a build, and the
+serving host reads it from disk (`packages/tofu-front-rs/host/src/lib.rs`),
+never from Git. A checkout that needs to serve therefore builds once with
+`npm run build:frontend` (or `tofu ctl prepare-frontend`, which validates the
+published graph and rebuilds it when stale); without that step the graph is
+absent, not stale.
+
 ## Background agent dock
 
 **Problem:** composer popovers obscured agent execution evidence.

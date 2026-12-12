@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 
 use crate::git_landing_engine::{publication, queue::LandingQueue};
 use crate::git_lanes_engine::{prepare_managed_folder, ManagedFolderOptions};
+use crate::landing_source_pin::{self, SourcePin};
 use crate::rpc::{dispatch_op, RpcState};
 
 const USAGE: &str = "\
@@ -21,6 +22,7 @@ USAGE:
   tofu-project-cli prepare-landing <BRANCH> --resolution-dir <NEW_DIRECTORY> [--into <CHECKOUT>]
   tofu-project-cli prepare-folder <PATH> [--apply | --hash] [--nested-projects shared|versioned] [--shared-folder <DIRECTORY>]
   tofu-project-cli recover-landing [--into <CHECKOUT>]
+  tofu-project-cli landing-source-pin [--into <CHECKOUT>]
   tofu-project-cli queue-landing <BRANCH> --into <CHECKOUT> --owner <CONVERSATION> --user-id <ID>
   tofu-project-cli landing-queue-status --into <CHECKOUT>
   tofu-project-cli drain-landing-queue --into <CHECKOUT>
@@ -219,6 +221,48 @@ fn run_landing(args: &[String]) -> Result<bool, String> {
     ))
 }
 
+/// Report whether this binary contains the landing fixes the checkout's own
+/// source declares. The replacement for grepping a literal out of
+/// `target/release/tofu-project-cli` by hand.
+fn run_landing_source_pin(args: &[String]) -> Result<Value, String> {
+    let mut checkout = None;
+    let mut options = args.chunks_exact(2);
+    for pair in &mut options {
+        match pair[0].as_str() {
+            "--into" => {
+                if checkout
+                    .replace(std::path::PathBuf::from(&pair[1]))
+                    .is_some()
+                {
+                    return Err("duplicate landing option: --into".into());
+                }
+            }
+            option => return Err(format!("unexpected landing option: {option}")),
+        }
+    }
+    if !options.remainder().is_empty() {
+        return Err("landing option requires a path".into());
+    }
+    let checkout =
+        checkout.map_or_else(|| env::current_dir().map_err(|error| error.to_string()), Ok)?;
+    let top = worktree_top(&checkout)?;
+    landing_source_pin::verify(&top, &SourcePin::running()).map_err(|error| error.to_json_string())
+}
+
+fn worktree_top(path: &Path) -> Result<std::path::PathBuf, String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|error| format!("running git: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("{} is not inside a Git checkout", path.display()));
+    }
+    let top = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+    Ok(std::path::PathBuf::from(top.trim_end()))
+}
+
 fn run_prepare_folder(args: &[String]) -> Result<Value, String> {
     let Some((root, args)) = args.split_first() else {
         return Err("prepare-folder requires a project path".into());
@@ -348,6 +392,18 @@ pub fn run_from_args(args: &[String]) -> ExitCode {
     ) {
         return match run_landing_queue(args) {
             Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args[0] == "landing-source-pin" {
+        return match run_landing_source_pin(&args[1..]) {
+            Ok(report) => {
+                println!("{report}");
+                ExitCode::SUCCESS
+            }
             Err(error) => {
                 eprintln!("{error}");
                 ExitCode::FAILURE

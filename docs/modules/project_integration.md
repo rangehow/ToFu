@@ -126,10 +126,30 @@ before changing the checkout.
 ### Rust publication and recovery
 
 From the chosen target checkout, run `tofu-project-cli land <branch>`.
-Build it with `cargo build --release --manifest-path
-packages/tofu-project/Cargo.toml` when absent; the executable is under the
-workspace `target/release/` directory. `--into <checkout>` selects the target
-explicitly from another directory.
+Build it with `cargo build --locked --release -p tofu-project --bin
+tofu-project-cli` when absent; the executable is under the workspace
+`target/release/` directory. `--into <checkout>` selects the target explicitly
+from another directory.
+
+### The landing tool is a binary, so a stale one reinstates fixed behavior
+
+The landing tool is the executed artifact, not the source tree beside it. On
+2026-12-12 `target/release/tofu-project-cli` built at 14:25 reproduced the
+byte-level `recover-landing` refusal that merge `7b0483e45` removed at 15:30,
+because nothing compared the running bytes with the source. `land`,
+`prepare-landing` and `recover-landing` now verify the binary before they plan,
+lock or write, and refuse with `tool-stale: landings would run pre-fix
+behavior; ...; rebuild with: cargo build --locked --release -p tofu-project
+--bin tofu-project-cli` (exit 1, nothing touched: refs, journal, index and
+working files unchanged). `build.rs` embeds `TOFU_PROJECT_SOURCE_FINGERPRINT`
+over the crate's `src/`, `Cargo.toml`, `build.rs` and the workspace
+`Cargo.toml`/`Cargo.lock`; a mismatch with the target checkout refuses when the
+binary was built from that same checkout, and otherwise falls to the landing
+fixes' `// landing-fix: <commit> <literal>` declarations, each counted in the
+running binary's own bytes (zero occurrences = stale). A worktree-built binary
+landing into canonical is therefore not blocked, while one missing a merge's
+literal is. `tofu-project-cli landing-source-pin --into <checkout>` prints the
+verdict and counts, replacing a hand grep of `target/release/tofu-project-cli`.
 
 The publisher plans the committed merge and local carry-forward outside the
 index lock. Under `index.lock` it rechecks `HEAD`, the affected index entries

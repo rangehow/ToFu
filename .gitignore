@@ -123,6 +123,10 @@
 !/scripts/vite_asset_retention.mjs
 !/scripts/vite_asset_manifest.mjs
 !/scripts/vite_asset_publication.mjs
+# The deploy's frontend-bundle measurement (manifest + tree digests). The
+# retained release scripts above refuse a bundle that is absent, unusable or not
+# the audited one, and this is the one implementation of that measurement.
+!/scripts/frontend_bundle_digest.mjs
 !/scripts/gen_vite_conflict_outputs.mjs
 !/scripts/frontend_vendor_assets.mjs
 !/scripts/rootless_egress_bridge.c

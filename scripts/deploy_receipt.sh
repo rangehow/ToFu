@@ -36,6 +36,23 @@
 #  not the executing one describes a manager that is not reading receipts,
 #  not projecting `releaseVerification`/`workerRuntime`, and not warning.
 #
+#  Terminal states are not a sentence. `confirm` refuses a receipt that already
+#  ended `failed`/`rolled-back` (an abort is not a confirmation), so a deploy
+#  that aborted on a bookkeeping defect AFTER the restart really succeeded could
+#  never record the smoke that actually passed: the only route to an honest
+#  `verified` receipt was another full deploy, i.e. another restart of a release
+#  that was already serving. `reverify` closes that hole by re-deriving the
+#  verdict from live facts instead of trusting the path that produced the
+#  receipt: it re-runs every gate itself (published server digest vs
+#  `/api/health`, published engine digest vs the manager's
+#  `execution-service.json`, the manager prover, and the smoke gate), and writes
+#  `verified` only when all of them pass NOW. It never deletes or rewrites the
+#  earlier `history`: the `failed` entry stays, and the new entry records
+#  `reverified`, every measured digest and which gates the aborted run had not
+#  proven. A failing gate writes nothing terminal, names the gate and exits 6,
+#  and a published slot whose `sourceRevision` is not the receipt's is refused
+#  outright (smoke evidence must not be attached to the wrong build).
+#
 #  Usage:
 #    deploy_receipt.sh begin   --release-dir DIR [--revision REV]
 #                              [--server-sha SHA] [--manager-sha SHA]
@@ -52,6 +69,11 @@
 #                              published but not proven to be executing
 #    deploy_receipt.sh fail    --release-dir DIR [--state failed|rolled-back]
 #                              [--detail TEXT]
+#    deploy_receipt.sh reverify --release-dir DIR [--server URL]
+#                              [--supervisor URL] [--smoke-script PATH]
+#                              [--prover PATH] [--execution-service PATH]
+#                              [--project DIR] [--detail TEXT]
+#                              exit 0 verified from live gates, 6 a gate failed
 #    deploy_receipt.sh show    [--release-root DIR | --release-dir DIR] [--json]
 #                              exit 0 verified, 3 unverified/absent, 1 no release root
 #
@@ -94,6 +116,12 @@ EVIDENCE=""
 ACTIVATION=""
 PREVIOUS_SHA=""
 DEPLOY_ID=""
+PROJECT_ARG=""
+SERVER_URL=""
+SUPERVISOR_URL=""
+SMOKE_SCRIPT=""
+PROVER=""
+EXECUTION_SERVICE=""
 JSON=0
 
 while [ "$#" -gt 0 ]; do
@@ -115,6 +143,12 @@ while [ "$#" -gt 0 ]; do
         --activation|--manager-activation) ACTIVATION="${2:-}"; shift 2 ;;
         --previous-sha) PREVIOUS_SHA="${2:-}"; shift 2 ;;
         --deploy-id) DEPLOY_ID="${2:?--deploy-id needs a value}"; shift 2 ;;
+        --project) PROJECT_ARG="${2:?--project needs a directory}"; shift 2 ;;
+        --server) SERVER_URL="${2:?--server needs a URL}"; shift 2 ;;
+        --supervisor) SUPERVISOR_URL="${2:?--supervisor needs a URL}"; shift 2 ;;
+        --smoke-script) SMOKE_SCRIPT="${2:?--smoke-script needs a path}"; shift 2 ;;
+        --prover) PROVER="${2:?--prover needs a path}"; shift 2 ;;
+        --execution-service) EXECUTION_SERVICE="${2:?--execution-service needs a path}"; shift 2 ;;
         --json) JSON=1; shift ;;
         -h|--help)
             usage
@@ -125,7 +159,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$COMMAND" in
-    begin|stage|manager|confirm|fail|show) ;;
+    begin|stage|manager|confirm|fail|reverify|show) ;;
     "")
         usage >&2
         exit 2
@@ -133,16 +167,40 @@ case "$COMMAND" in
     *) echo "deploy_receipt: unknown command $COMMAND" >&2; exit 2 ;;
 esac
 
+if [ -n "$PROJECT_ARG" ]; then
+    PROJECT="$(cd "$PROJECT_ARG" && pwd -P)"
+fi
+
 if [ -z "$RELEASE_ROOT" ]; then
     RELEASE_ROOT="$PROJECT/data/releases"
 fi
+
+# `reverify` re-runs the gates against the live host, so it needs the addresses
+# and the gate scripts the deploy itself uses. They default exactly where
+# `deploy_local.sh` finds them and can be pointed elsewhere (that is how the
+# tests substitute a stub server, prover and smoke gate).
+SERVER_URL="${SERVER_URL:-http://127.0.0.1:${PORT:-15000}}"
+SUPERVISOR_URL="${SUPERVISOR_URL:-http://127.0.0.1:${TOFU_SUPERVISOR_PORT:-15001}}"
+SMOKE_SCRIPT="${SMOKE_SCRIPT:-$PROJECT/scripts/smoke_server.sh}"
+PROVER="${PROVER:-$PROJECT/scripts/manager_activation.sh}"
+EXECUTION_SERVICE="${EXECUTION_SERVICE:-$PROJECT/data/execution-service.json}"
+DEPLOY_RECEIPT_PROJECT="$PROJECT"
+DEPLOY_RECEIPT_SERVER="$SERVER_URL"
+DEPLOY_RECEIPT_SUPERVISOR="$SUPERVISOR_URL"
+DEPLOY_RECEIPT_SMOKE="$SMOKE_SCRIPT"
+DEPLOY_RECEIPT_PROVER="$PROVER"
+DEPLOY_RECEIPT_EXECUTION_SERVICE="$EXECUTION_SERVICE"
+export DEPLOY_RECEIPT_PROJECT DEPLOY_RECEIPT_SERVER DEPLOY_RECEIPT_SUPERVISOR \
+    DEPLOY_RECEIPT_SMOKE DEPLOY_RECEIPT_PROVER DEPLOY_RECEIPT_EXECUTION_SERVICE
 
 exec node - "$COMMAND" "$JSON" "$RELEASE_DIR" "$RELEASE_ROOT" "$STATE" "$DETAIL" \
     "$HTTP_STATUS" "$LIVE_DIGEST" "$REVISION" "$SERVER_SHA" "$MANAGER_SHA" \
     "$PREVIOUS_SHA" "$DEPLOY_ID" "$PUBLISHED_SHA" "$RUNNING_SHA" "$RUNNING_PID" \
     "$RUNNING_EXE" "$EVIDENCE" "$ACTIVATION" <<'NODE'
+const childProcess = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 
 const [
@@ -342,7 +400,13 @@ function describe(verdict) {
   if (verdict.trust === "verified") {
     const finished = str(verdict.receipt.finishedAt);
     const smoke = verdict.receipt.smoke && str(verdict.receipt.smoke.detail);
-    return `release ${shortSlot(verdict.slot)} is VERIFIED (deploy ${str(verdict.receipt.deployId)} finished ${finished}, smoke ok: ${smoke || "ok"}${managerLine(verdict.receipt)})`;
+    const reverified = trusty(verdict.receipt.reverified)
+      ? `, reverified ${str(verdict.receipt.reverifiedAt) || "unknown"} by re-running every gate`
+        + `${verdict.receipt.previousFailure && str(verdict.receipt.previousFailure.state)
+          ? ` (the original receipt had ended '${str(verdict.receipt.previousFailure.state)}')`
+          : ""}`
+      : "";
+    return `release ${shortSlot(verdict.slot)} is VERIFIED (deploy ${str(verdict.receipt.deployId)} finished ${finished}, smoke ok: ${smoke || "ok"}${managerLine(verdict.receipt)}${reverified})`;
   }
   if (verdict.trust === "absent") {
     return "no published release: data/releases/current does not resolve";
@@ -361,12 +425,14 @@ function historyOf(document) {
   return history.slice(-HISTORY_LIMIT);
 }
 
-function transition(dir, state, extra = {}, note = "") {
+function transition(dir, state, extra = {}, note = "", historyExtra = null) {
   const existing = readReceipt(dir);
   const document = existing.document ? { ...existing.document } : {};
   const at = formatLocalIso();
+  // Append only: an earlier entry is evidence of what the deploy measured at
+  // the time and is never rewritten or dropped.
   document.history = historyOf(document);
-  document.history.push({ state, at, detail: note });
+  document.history.push({ state, at, detail: note, ...(historyExtra || {}) });
   document.state = state;
   document.updatedAt = at;
   Object.assign(document, extra);
@@ -396,6 +462,8 @@ if (command === "show") {
         managerRunningPid: Number(verdict.receipt.managerRunningPid) || 0,
         managerActive: verdict.receipt.managerActive === true,
         managerActivation: str(verdict.receipt.managerActivation),
+        reverified: verdict.receipt.reverified === true,
+        reverifiedAt: str(verdict.receipt.reverifiedAt),
         summary: human,
       })}\n`,
     );
@@ -539,6 +607,479 @@ if (command === "fail") {
   const state = stateArg || "failed";
   const at = formatLocalIso();
   const written = transition(dir, state, { finishedAt: at }, detail || `deploy ended as ${state}`);
+  process.stdout.write(`${written}\n`);
+  process.exit(0);
+}
+
+// ── reverify ────────────────────────────────────────────────────────────────
+// `confirm` records what a running deploy observed, and it refuses a receipt
+// that already ended `failed`/`rolled-back` — an abort is not a confirmation.
+// That refusal is correct, but it made a bookkeeping abort permanent: a deploy
+// that stamped `failed` for a defect in its own plumbing (`curl: (23)` after
+// the supervisor had already restarted the worker onto the published binary)
+// could never record the smoke gate that was later run by hand against the
+// release that really was serving. The only way back to an honest `verified`
+// receipt was another full deploy — i.e. another restart of a live release, for
+// a bookkeeping reason. `reverify` re-derives the verdict from live facts
+// instead: it measures every gate itself, against the published bytes and the
+// running processes, and it never invents a measurement it did not take.
+//
+// The `failed` history entry is evidence and stays exactly as written; the new
+// entry records `reverified`, each measured digest and which gates the aborted
+// run had not proven. A gate that fails writes nothing and names itself.
+if (command === "reverify") {
+  const setting = (name, fallback) => {
+    const value = process.env[name];
+    return value === undefined || value === "" ? fallback : value;
+  };
+  const project = setting("DEPLOY_RECEIPT_PROJECT", path.resolve("."));
+  const serverUrl = setting("DEPLOY_RECEIPT_SERVER", "http://127.0.0.1:15000").replace(/\/+$/, "");
+  const supervisorUrl = setting("DEPLOY_RECEIPT_SUPERVISOR", "http://127.0.0.1:15001").replace(/\/+$/, "");
+  const smokeScript = setting("DEPLOY_RECEIPT_SMOKE", path.join(project, "scripts", "smoke_server.sh"));
+  const proverScript = setting("DEPLOY_RECEIPT_PROVER", path.join(project, "scripts", "manager_activation.sh"));
+  const executionServicePath = setting(
+    "DEPLOY_RECEIPT_EXECUTION_SERVICE",
+    path.join(project, "data", "execution-service.json"),
+  );
+  const curlBinary = setting("DEPLOY_RECEIPT_CURL", "curl");
+
+  const slot = path.basename(dir);
+  const gates = {};
+
+  // Writing nothing is the point of a refusal: no terminal state, no partial
+  // receipt, and the recorded state stays exactly what it was.
+  const refuse = (gate, why) => {
+    process.stderr.write(`deploy_receipt: reverify refused at gate '${gate}': ${why}\n`);
+    const recorded = readReceipt(dir).document;
+    process.stderr.write(
+      `deploy_receipt: release ${shortSlot(slot)} keeps its recorded state `
+      + `'${str(recorded && recorded.state) || "none"}' — nothing was written\n`,
+    );
+    process.exit(6);
+  };
+
+  const sha256Of = (file) => {
+    try {
+      return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+    } catch {
+      return "";
+    }
+  };
+
+  const runScript = (file, args) => {
+    const result = childProcess.spawnSync(file, args, { encoding: "utf8", env: process.env });
+    return {
+      status: result.status === null ? (result.error ? 127 : 1) : result.status,
+      stdout: String(result.stdout || ""),
+      stderr: String(result.stderr || ""),
+      error: result.error ? String(result.error.message || result.error) : "",
+    };
+  };
+
+  const tail = (text) => {
+    const lines = String(text || "").split("\n").map((line) => line.trim()).filter(Boolean);
+    return lines.length ? lines.slice(-3).join(" | ") : "no output";
+  };
+
+  // The live server's own digest, through the same transport the deploy uses.
+  // curl's exit status is read separately from its status capture and the body
+  // is spooled into a private directory this process created: the 2026-12-12
+  // deploy lost its verdict to `curl: (23) Failure writing output to
+  // destination` next to a captured `200`, and a body sink decides nothing here.
+  const readHealth = (() => {
+    let memo = null;
+    return () => {
+      if (memo) return memo;
+      const work = fs.mkdtempSync(path.join(os.tmpdir(), "tofu-reverify-"));
+      const bodyFile = path.join(work, "health.json");
+      try {
+        const result = childProcess.spawnSync(
+          curlBinary,
+          ["-sS", "-m", "10", "-o", bodyFile, "-w", "%{http_code}", `${serverUrl}/api/health`],
+          { encoding: "utf8", env: process.env },
+        );
+        if (result.error) {
+          memo = { ok: false, detail: `curl could not run (${result.error.message})` };
+          return memo;
+        }
+        const status = String(result.stdout || "").trim();
+        if (result.status !== 0) {
+          memo = {
+            ok: false,
+            detail: `curl exited ${result.status} for ${serverUrl}/api/health`
+              + `${result.stderr ? ` (${String(result.stderr).trim()})` : ""}`,
+          };
+          return memo;
+        }
+        if (status !== "200") {
+          memo = { ok: false, detail: `GET ${serverUrl}/api/health -> HTTP ${status || "none"}` };
+          return memo;
+        }
+        let body;
+        try {
+          body = JSON.parse(fs.readFileSync(bodyFile, "utf8"));
+        } catch {
+          memo = { ok: false, detail: `GET ${serverUrl}/api/health did not return JSON` };
+          return memo;
+        }
+        const digest = str(body && body.codeFingerprint && body.codeFingerprint.digest);
+        if (!digest) {
+          memo = { ok: false, detail: "GET /api/health carries no codeFingerprint.digest" };
+          return memo;
+        }
+        memo = { ok: true, digest };
+        return memo;
+      } finally {
+        fs.rmSync(work, { recursive: true, force: true });
+      }
+    };
+  })();
+
+  const existing = readReceipt(dir);
+  if (!existing.document) {
+    refuse("receipt", `no readable receipt at ${existing.file}${existing.error ? ` (${existing.error})` : ""}`);
+  }
+  const document = existing.document;
+  const schema = str(document.schema);
+  if (schema !== SCHEMA && schema !== SCHEMA_V1) {
+    refuse("receipt", `${existing.file} declares schema '${schema || "none"}', not ${SCHEMA}`);
+  }
+  gates.receipt = { ok: true, schema, recordedState: str(document.state) };
+
+  // The evidence must belong to the build that is published: a slot that is no
+  // longer `current` would attach today's smoke to a different release.
+  const publishedSlot = resolveDir("", releaseRootArg);
+  if (!publishedSlot || publishedSlot !== dir) {
+    refuse(
+      "release-slot",
+      `${dir} is not the published slot (data/releases/current resolves to ${publishedSlot || "nothing"}); `
+      + "refusing to attach live evidence to a release that is no longer published",
+    );
+  }
+  gates["release-slot"] = { ok: true, slot, published: publishedSlot };
+  const manifest = readManifest(dir);
+
+  // The published bytes the receipt describes, hashed now rather than trusted.
+  const serverFile = path.join(dir, "tofu-server");
+  const publishedServerSha = sha256Of(serverFile);
+  if (!publishedServerSha) {
+    refuse("receipt-binding", `the published server binary is missing or unreadable: ${serverFile}`);
+  }
+  if (str(document.releaseSha256) !== slot) {
+    refuse(
+      "receipt-binding",
+      `the receipt describes release '${str(document.releaseSha256) || "none"}' but lives in slot ${slot}`,
+    );
+  }
+  if (str(document.serverSha256) && str(document.serverSha256) !== publishedServerSha) {
+    refuse(
+      "receipt-binding",
+      `the receipt records server ${shortSlot(str(document.serverSha256))} but ${serverFile} is `
+      + `${shortSlot(publishedServerSha)}`,
+    );
+  }
+  if (str(manifest.sha256) && str(manifest.sha256) !== publishedServerSha) {
+    refuse(
+      "receipt-binding",
+      `manifest.sha256 ${shortSlot(str(manifest.sha256))} is not the published binary `
+      + `${shortSlot(publishedServerSha)}`,
+    );
+  }
+
+  // Source revision: smoke evidence is only meaningful for the build it was
+  // run against, so a published slot built from another revision is refused.
+  const receiptRevision = str(document.sourceRevision);
+  const publishedRevision = str(manifest.sourceRevision);
+  if (!receiptRevision) {
+    refuse("source-revision", "the receipt records no sourceRevision, so no build can be named by this evidence");
+  }
+  if (!publishedRevision) {
+    refuse(
+      "source-revision",
+      `the published slot ${shortSlot(slot)} records no manifest.sourceRevision, so it cannot be bound to `
+      + `the receipt's ${receiptRevision}`,
+    );
+  }
+  if (publishedRevision !== receiptRevision) {
+    refuse(
+      "source-revision",
+      `the published slot ${shortSlot(slot)} was built from ${publishedRevision} but the receipt describes `
+      + `${receiptRevision}; refusing to attach smoke evidence to the wrong build`,
+    );
+  }
+
+  // Gate: the live worker serves the exact published binary.
+  const health = readHealth();
+  if (!health.ok) refuse("server-identity", health.detail);
+  if (health.digest !== publishedServerSha) {
+    refuse(
+      "server-identity",
+      `/api/health serves ${shortSlot(health.digest)} but the published binary ${serverFile} is `
+      + `${shortSlot(publishedServerSha)}`,
+    );
+  }
+
+  // Gate: the engine the manager started is the published engine. The manager
+  // publishes `plan.binarySha256` in `data/execution-service.json` (resident.rs).
+  const engineFile = path.join(dir, "tofu-engine");
+  const publishedEngineSha = sha256Of(engineFile);
+  let executingEngineSha = "";
+  if (publishedEngineSha) {
+    let service = {};
+    try {
+      service = JSON.parse(fs.readFileSync(executionServicePath, "utf8"));
+    } catch (error) {
+      refuse(
+        "engine-identity",
+        `the release publishes an engine (${shortSlot(publishedEngineSha)}) but the manager's `
+        + `${executionServicePath} cannot be read (${error.code || error.message})`,
+      );
+    }
+    const plan = service && typeof service.plan === "object" && service.plan ? service.plan : {};
+    executingEngineSha = str(service && service.binarySha256) || str(plan.binarySha256);
+    if (!executingEngineSha) {
+      refuse(
+        "engine-identity",
+        `${executionServicePath} records no engine digest, so it cannot be shown to execute `
+        + `${shortSlot(publishedEngineSha)}`,
+      );
+    }
+    if (executingEngineSha !== publishedEngineSha) {
+      refuse(
+        "engine-identity",
+        `the manager executes engine ${shortSlot(executingEngineSha)} but the release published `
+        + `${shortSlot(publishedEngineSha)} (${engineFile})`,
+      );
+    }
+    gates["engine-identity"] = {
+      ok: true,
+      published: publishedEngineSha,
+      executing: executingEngineSha,
+      source: executionServicePath,
+    };
+  } else {
+    gates["engine-identity"] = { ok: true, skipped: "no published engine in this slot" };
+  }
+
+  // Gate: the published manager is the EXECUTING manager, measured by the
+  // prover — never reimplemented here, so the deploy and the re-derivation
+  // cannot disagree. `active` reported from argv alone is not proof: a /reload
+  // re-exec keeps argv[0] on the slot the process was launched from
+  // (manager_activation.sh), so this refuses it even if the prover regresses.
+  const receiptManagerSha = str(document.managerSha256);
+  let managerPublishedSha = "";
+  let managerExecutingSha = "";
+  let managerEvidence = "";
+  let managerPid = 0;
+  let managerExe = "";
+  if (receiptManagerSha) {
+    const managerPath = path.resolve(releaseRootArg, "manager-current", "tofu-manager");
+    managerPublishedSha = sha256Of(managerPath);
+    if (!managerPublishedSha) {
+      refuse(
+        "manager-identity",
+        `the receipt published manager ${shortSlot(receiptManagerSha)} but ${managerPath} is missing`,
+      );
+    }
+    if (managerPublishedSha !== receiptManagerSha) {
+      refuse(
+        "manager-identity",
+        `manager-current is ${shortSlot(managerPublishedSha)} but the receipt published `
+        + `${shortSlot(receiptManagerSha)}; a manager this release did not publish proves nothing about it`,
+      );
+    }
+    if (!fs.existsSync(proverScript)) {
+      refuse("manager-identity", `the manager prover is missing: ${proverScript}`);
+    }
+    const run = runScript(proverScript, [
+      "measure",
+      "--project", project,
+      "--published", managerPath,
+      "--supervisor", supervisorUrl,
+      "--json",
+    ]);
+    let verdict = {};
+    try {
+      verdict = JSON.parse(run.stdout);
+    } catch {
+      verdict = {};
+    }
+    const reason = str(verdict.reason);
+    managerExecutingSha = str(verdict.runningSha256);
+    managerEvidence = str(verdict.evidence);
+    managerPid = Number(verdict.runningPid) || 0;
+    managerExe = str(verdict.runningExe);
+    if (run.status !== 0 || verdict.active !== true || reason !== MANAGER_ACTIVE) {
+      refuse(
+        "manager-identity",
+        `the prover ${proverScript} reports '${reason || "no verdict"}'`
+        + `${verdict.active === true && reason !== MANAGER_ACTIVE ? ` with active=${verdict.active}` : ""}`
+        + ` for published ${shortSlot(receiptManagerSha)}: `
+        + `${str(verdict.detail) || tail(run.stdout + run.stderr)}`,
+      );
+    }
+    if (managerEvidence === "argv-launch-path") {
+      refuse(
+        "manager-identity",
+        `the prover reports 'active' from argv-launch-path only for ${shortSlot(receiptManagerSha)}: `
+        + "argv[0] keeps the slot the process was originally launched from (a /reload re-exec does not "
+        + "rewrite it), so it cannot prove which image executes — treating this as NOT proven",
+      );
+    }
+    if (str(verdict.publishedSha256) && str(verdict.publishedSha256) !== managerPublishedSha) {
+      refuse(
+        "manager-identity",
+        `the prover hashed the published manager as ${shortSlot(str(verdict.publishedSha256))}, but `
+        + `${managerPath} is ${shortSlot(managerPublishedSha)}`,
+      );
+    }
+    if (managerExecutingSha && managerExecutingSha !== managerPublishedSha) {
+      refuse(
+        "manager-identity",
+        `the prover reports the executing manager ${shortSlot(managerExecutingSha)}, not the published `
+        + `${shortSlot(managerPublishedSha)}`,
+      );
+    }
+    managerExecutingSha = managerPublishedSha;
+    gates["manager-identity"] = {
+      ok: true,
+      published: managerPublishedSha,
+      executing: managerExecutingSha,
+      evidence: managerEvidence,
+      pid: managerPid,
+      prover: proverScript,
+    };
+  } else {
+    gates["manager-identity"] = { ok: true, skipped: "this release published no manager" };
+  }
+
+  // Gate: the smoke suite, re-run now against the live server.
+  if (!fs.existsSync(smokeScript)) {
+    refuse("smoke", `the smoke gate is missing: ${smokeScript}`);
+  }
+  const smoke = runScript(smokeScript, [serverUrl]);
+  if (smoke.status !== 0) {
+    refuse("smoke", `${smokeScript} ${serverUrl} exited ${smoke.status}: ${tail(smoke.stdout + smoke.stderr)}`);
+  }
+
+  // Every gate passed NOW. Record the measurement, keep the earlier trail.
+  gates["receipt-binding"] = { ok: true, published: publishedServerSha };
+  gates["source-revision"] = { ok: true, revision: receiptRevision };
+  gates["server-identity"] = {
+    ok: true,
+    published: publishedServerSha,
+    live: health.digest,
+    server: serverUrl,
+  };
+  gates["smoke"] = { ok: true, exit: 0, script: smokeScript, server: serverUrl };
+
+  const history = historyOf(document);
+  const previousState = str(document.state);
+  const terminal = previousState === "failed" || previousState === "rolled-back";
+  const lastEntry = history.length ? history[history.length - 1] : {};
+  // The phase the aborted run stopped in (`started`/`published`/`restarting`).
+  let phase = "";
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const state = str(history[index].state);
+    if (state && state !== "failed" && state !== "rolled-back") {
+      phase = state;
+      break;
+    }
+  }
+  // Gates the earlier receipt carried no passing evidence for. This is what
+  // "which gate previously failed" means for a deploy that aborted on its own
+  // bookkeeping rather than on a measurement.
+  const unproven = [];
+  if (!str(document.sourceRevision)) unproven.push("source-revision");
+  if (str(document.liveDigest) !== publishedServerSha) unproven.push("server-identity");
+  if (receiptManagerSha && !managerExecuting(document)) unproven.push("manager-identity");
+  if (!(document.smoke && trusty(document.smoke.ran) && trusty(document.smoke.ok))) unproven.push("smoke");
+  const previousFailure = terminal
+    ? {
+      state: previousState,
+      at: str(document.updatedAt),
+      detail: str(lastEntry.detail),
+      phase,
+      unproven,
+    }
+    : null;
+
+  const at = formatLocalIso();
+  const measured = {
+    serverSha256: publishedServerSha,
+    healthDigest: health.digest,
+    engineSha256: publishedEngineSha,
+    engineExecutingSha256: executingEngineSha,
+    managerPublishedSha256: managerPublishedSha,
+    managerExecutingSha256: managerExecutingSha,
+    sourceRevision: receiptRevision,
+  };
+  const note = detail || (
+    `reverified from live gates: server ${shortSlot(publishedServerSha)} serving, `
+    + `engine ${publishedEngineSha ? shortSlot(publishedEngineSha) : "not-published"} executing, `
+    + `${managerPublishedSha
+      ? `manager ${shortSlot(managerPublishedSha)} executing (${managerEvidence})`
+      : "no manager published"}, `
+    + `smoke exit 0`
+    + `${previousFailure ? `; the original receipt had ended '${previousFailure.state}': ${previousFailure.detail}` : ""}`
+  );
+  const extra = {
+    finishedAt: at,
+    liveDigest: health.digest,
+    smoke: {
+      ran: true,
+      ok: true,
+      at,
+      detail: `reverify re-ran ${smokeScript} against ${serverUrl}: exit 0`,
+    },
+    reverified: true,
+    reverifiedAt: at,
+    reverify: {
+      at,
+      gates,
+      measured,
+      previousState,
+      previousFailure,
+      server: serverUrl,
+      supervisor: supervisorUrl,
+      prover: proverScript,
+      smokeScript,
+      executionService: executionServicePath,
+    },
+    previousFailure,
+  };
+  if (receiptManagerSha) {
+    // The measurement is fresh, so it replaces the recorded activation fields;
+    // the earlier history entry that recorded the old measurement stays.
+    extra.managerRunningSha256 = managerExecutingSha;
+    extra.managerRunningPid = managerPid;
+    extra.managerRunningExe = managerExe;
+    extra.managerActive = true;
+    extra.managerActivation = MANAGER_ACTIVE;
+    extra.managerEvidence = {
+      pid: managerPid,
+      exe: managerExe,
+      evidence: managerEvidence,
+      measuredAt: at,
+    };
+  }
+  const written = transition(
+    dir,
+    VERIFIED,
+    extra,
+    note,
+    { reverified: true, measured, previousFailure },
+  );
+  const verdict = classify(dir);
+  if (verdict.trust !== "verified") {
+    // Reverting is the safe direction: never leave a terminal `verified` that
+    // the reader (the same predicate `show` and the manager use) rejects.
+    writeReceipt(dir, document);
+    fail(
+      `reverify wrote a receipt its own reader rejects (${verdict.reason}); the previous receipt was restored`,
+      1,
+    );
+  }
   process.stdout.write(`${written}\n`);
   process.exit(0);
 }

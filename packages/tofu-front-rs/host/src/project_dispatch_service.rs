@@ -2302,54 +2302,125 @@ async fn has_pending_queued_source_prefix(
     })
 }
 
+async fn record_list_all(
+    routes: &NativeRoutes,
+    user_id: i64,
+    namespace: &str,
+    prefix: &str,
+) -> Vec<Value> {
+    const PROTOCOL_MAX_PAGE: usize = 1000;
+    let mut out = Vec::new();
+    let mut after_key: Option<String> = None;
+    loop {
+        let mut q = Map::new();
+        q.insert("namespace".to_owned(), json!(namespace));
+        q.insert("user_id".to_owned(), json!(user_id));
+        if !prefix.is_empty() {
+            q.insert("prefix".to_owned(), json!(prefix));
+        }
+        if let Some(cursor) = after_key.as_deref() {
+            q.insert("after_key".to_owned(), json!(cursor));
+        }
+        q.insert("limit".to_owned(), json!(PROTOCOL_MAX_PAGE));
+        let Ok(raw) = routes.query("record.list", q).await else {
+            break;
+        };
+        let rows = match raw {
+            Value::Array(items) => items,
+            Value::Object(obj) => obj
+                .get("records")
+                .or_else(|| obj.get("items"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let count = rows.len();
+        let last_key = rows
+            .last()
+            .and_then(|r| r.get("key"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.extend(rows);
+        if count < PROTOCOL_MAX_PAGE {
+            break;
+        }
+        match last_key {
+            Some(next) if after_key.as_deref() != Some(next.as_str()) => after_key = Some(next),
+            _ => break,
+        }
+    }
+    out
+}
+
+async fn has_active_conversation_job(routes: &NativeRoutes, user_id: i64, conv_id: &str) -> bool {
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(user_id));
+    payload.insert(
+        "task_kinds".to_owned(),
+        json!(["conversation-attempt", "conversation-plan"]),
+    );
+    let Ok(raw) = routes.query("worker_job.active.list", payload).await else {
+        return false;
+    };
+    let rows = match raw {
+        Value::Array(items) => items,
+        Value::Object(obj) => obj
+            .get("items")
+            .or_else(|| obj.get("jobs"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    rows.iter().any(|row| {
+        row.get("conversationId")
+            .or_else(|| row.get("convId"))
+            .or_else(|| row.pointer("/payload/conversationId"))
+            .or_else(|| row.pointer("/payload/conversation_id"))
+            .and_then(Value::as_str)
+            == Some(conv_id)
+    })
+}
+
 async fn count_open_watchdog_signals(routes: &NativeRoutes, user_id: i64) -> usize {
-    let mut live_q = Map::new();
-    live_q.insert("namespace".to_owned(), json!("watchdog.signals.v1"));
-    live_q.insert("user_id".to_owned(), json!(user_id));
-    live_q.insert("prefix".to_owned(), json!("sig:"));
-    let mut open_q = Map::new();
-    open_q.insert("namespace".to_owned(), json!("router.watchdog.open.v1"));
-    open_q.insert("user_id".to_owned(), json!(user_id));
-    open_q.insert("prefix".to_owned(), json!(format!("{user_id}:")));
+    let open_prefix = format!("{user_id}:");
     let (live_rows, open_rows) = tokio::join!(
-        routes.query("record.list", live_q),
-        routes.query("record.list", open_q),
+        record_list_all(routes, user_id, "watchdog.signals.v1", "sig:"),
+        record_list_all(routes, user_id, "router.watchdog.open.v1", &open_prefix),
     );
     let mut seen = std::collections::HashSet::new();
-    if let Ok(Value::Array(rows)) = live_rows {
-        for row in rows {
-            if let Some(val) = row.get("value").and_then(Value::as_object) {
-                if val.get("status").and_then(Value::as_str) == Some("open") {
-                    if let Some(id) = val
-                        .get("id")
-                        .or_else(|| val.get("signalId"))
-                        .and_then(Value::as_str)
-                        .or_else(|| row.get("key").and_then(Value::as_str))
-                        .filter(|s| !s.is_empty())
-                    {
-                        seen.insert(id.to_owned());
-                    }
+    for row in live_rows {
+        if let Some(val) = row.get("value").and_then(Value::as_object) {
+            if val.get("status").and_then(Value::as_str) == Some("open") {
+                if let Some(id) = val
+                    .get("id")
+                    .or_else(|| val.get("signalId"))
+                    .and_then(Value::as_str)
+                    .or_else(|| row.get("key").and_then(Value::as_str))
+                    .filter(|s| !s.is_empty())
+                {
+                    seen.insert(id.to_owned());
                 }
             }
         }
     }
-    if let Ok(Value::Array(rows)) = open_rows {
-        for row in rows {
-            if let Some(val) = row.get("value").and_then(Value::as_object) {
-                let owner_ok = val
-                    .get("owner")
-                    .and_then(Value::as_i64)
-                    .is_none_or(|o| o == user_id);
-                if owner_ok && val.get("status").and_then(Value::as_str) != Some("resolved") {
-                    if let Some(id) = val
-                        .get("signalId")
-                        .or_else(|| val.get("id"))
-                        .and_then(Value::as_str)
-                        .or_else(|| row.get("key").and_then(Value::as_str))
-                        .filter(|s| !s.is_empty())
-                    {
-                        seen.insert(id.to_owned());
-                    }
+    for row in open_rows {
+        if let Some(val) = row.get("value").and_then(Value::as_object) {
+            let owner_ok = val
+                .get("owner")
+                .and_then(Value::as_i64)
+                .is_none_or(|o| o == user_id);
+            if owner_ok && val.get("status").and_then(Value::as_str) != Some("resolved") {
+                if let Some(id) = val
+                    .get("signalId")
+                    .or_else(|| val.get("id"))
+                    .and_then(Value::as_str)
+                    .or_else(|| row.get("key").and_then(Value::as_str))
+                    .filter(|s| !s.is_empty())
+                {
+                    seen.insert(id.to_owned());
                 }
             }
         }
@@ -2358,16 +2429,11 @@ async fn count_open_watchdog_signals(routes: &NativeRoutes, user_id: i64) -> usi
 }
 
 async fn count_active_portfolio_opportunities(routes: &NativeRoutes, user_id: i64) -> usize {
-    let mut q = Map::new();
-    q.insert(
-        "namespace".to_owned(),
-        json!("router.portfolio.opportunity.v1"),
-    );
-    q.insert("user_id".to_owned(), json!(user_id));
-    q.insert("prefix".to_owned(), json!(format!("{user_id}:")));
-    let Ok(Value::Array(rows)) = routes.query("record.list", q).await else {
+    let prefix = format!("{user_id}:");
+    let rows = record_list_all(routes, user_id, "router.portfolio.opportunity.v1", &prefix).await;
+    if rows.is_empty() {
         return 0;
-    };
+    }
     rows.iter()
         .filter(|row| {
             row.get("value")
@@ -2835,11 +2901,16 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                                 &format!("sched-wake:{task_id}:"),
                             )
                             .await;
-                            if already_queued {
-                                skip_reason = Some(
+                            let already_running =
+                                has_active_conversation_job(routes, user_id, &id).await;
+                            if already_queued || already_running {
+                                skip_reason = Some(if already_running {
+                                    "Watchdog review already running; skipped duplicate wake"
+                                        .to_owned()
+                                } else {
                                     "Watchdog review already queued; skipped duplicate wake"
-                                        .to_owned(),
-                                );
+                                        .to_owned()
+                                });
                                 (None, watchdog_home.clone())
                             } else if open_signals == 0 {
                                 skip_reason = Some(
@@ -3316,6 +3387,7 @@ mod tests {
         tasks: std::sync::Mutex<Vec<Value>>,
         conversations: std::sync::Mutex<BTreeMap<String, Value>>,
         records: std::sync::Mutex<BTreeMap<(String, String), (i64, Value)>>,
+        active_jobs: std::sync::Mutex<Vec<Value>>,
         commands: std::sync::Mutex<Vec<(String, Map<String, Value>)>>,
     }
 
@@ -3326,6 +3398,7 @@ mod tests {
                 tasks: Default::default(),
                 conversations: Default::default(),
                 records: Default::default(),
+                active_jobs: Default::default(),
                 commands: Default::default(),
             }
         }
@@ -3369,17 +3442,50 @@ mod tests {
                     })
                 }
                 "record.list" => {
-                    let ns = payload["namespace"].as_str().unwrap_or("");
-                    let prefix = payload["prefix"].as_str().unwrap_or("");
+                    let ns = payload
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let prefix = payload.get("prefix").and_then(Value::as_str).unwrap_or("");
+                    let after_key = payload.get("after_key").and_then(Value::as_str);
+                    let limit =
+                        payload.get("limit").and_then(Value::as_u64).unwrap_or(1000) as usize;
                     let rows: Vec<Value> = self
                         .records
                         .lock()
                         .unwrap()
                         .iter()
-                        .filter(|((r_ns, r_key), _)| r_ns == ns && r_key.starts_with(prefix))
+                        .filter(|((r_ns, r_key), _)| {
+                            r_ns == ns
+                                && r_key.starts_with(prefix)
+                                && after_key.is_none_or(|ak| r_key.as_str() > ak)
+                        })
+                        .take(limit)
                         .map(|((_, r_key), (ver, val))| {
                             json!({"key": r_key, "version": ver, "value": val})
                         })
+                        .collect();
+                    Ok(Value::Array(rows))
+                }
+                "worker_job.active.list" => {
+                    let allowed_kinds: Option<Vec<&str>> = payload
+                        .get("task_kinds")
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().filter_map(Value::as_str).collect());
+                    let rows: Vec<Value> = self
+                        .active_jobs
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|job| {
+                            allowed_kinds.as_ref().is_none_or(|kinds| {
+                                job.get("taskKind")
+                                    .or_else(|| job.get("task_kind"))
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|k| kinds.contains(&k))
+                            })
+                        })
+                        .cloned()
                         .collect();
                     Ok(Value::Array(rows))
                 }
@@ -3925,16 +4031,53 @@ mod tests {
         )
         .await
         .unwrap();
-        let wakes = port.wakes.lock().unwrap();
-        let wd_wake = wakes
+        let wd_wakes_before_active = {
+            let wakes = port.wakes.lock().unwrap();
+            let wd_wake = wakes
+                .iter()
+                .find(|(_, conv, _)| conv == "coordinator-watchdog")
+                .expect("watchdog must wake when an open fault signal exists");
+            assert!(
+                wd_wake.2.contains("1 open fault signal")
+                    && !wd_wake.2.contains("Informational: docstring"),
+                "unexpected watchdog wake brief: {:?}",
+                wd_wake.2
+            );
+            let count = wakes
+                .iter()
+                .filter(|(_, conv, _)| conv == "coordinator-watchdog")
+                .count();
+            assert_eq!(count, 1);
+            count
+        };
+
+        // When Watchdog already has an active running `conversation-attempt` job,
+        // periodic review sweep must NOT enqueue a duplicate overlapping wake!
+        store.active_jobs.lock().unwrap().push(json!({
+            "taskId": "conversation-attempt:wd-live-1",
+            "taskKind": "conversation-attempt",
+            "status": "running",
+            "payload": {"conversationId": "coordinator-watchdog"},
+        }));
+        let _ = sweep_due_router_scheduler_tasks_at(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:07:00",
+            1_796_897_220_000,
+        )
+        .await
+        .unwrap();
+        let wd_wakes_after_active = port
+            .wakes
+            .lock()
+            .unwrap()
             .iter()
-            .find(|(_, conv, _)| conv == "coordinator-watchdog")
-            .expect("watchdog must wake when an open fault signal exists");
-        assert!(
-            wd_wake.2.contains("1 open fault signal")
-                && !wd_wake.2.contains("Informational: docstring"),
-            "unexpected watchdog wake brief: {:?}",
-            wd_wake.2
+            .filter(|(_, conv, _)| conv == "coordinator-watchdog")
+            .count();
+        assert_eq!(
+            wd_wakes_after_active, wd_wakes_before_active,
+            "watchdog periodic review must skip while watchdog already has an active running job"
         );
 
         let _ = std::fs::remove_dir_all(data_dir);

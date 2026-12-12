@@ -46,6 +46,12 @@ export interface ModelPickerPorts {
   text(key: string, params?: Record<string, unknown>): string;
   select(model: PickerModel): unknown; openSettings(): void;
   restartRuntime?: () => void;
+  isCoordinatorConversation?: () => boolean;
+}
+export function isExternalCliOnlyModel(model: PickerModel): boolean {
+  if (model.external_runtime || model.is_local_cli) return true;
+  const opts = model.provider_options;
+  return Boolean(opts && opts.length > 0 && opts.every(option => option.is_local_cli));
 }
 export function isCurrentModel(model: PickerModel, selection: PickerSelection): boolean {
   if (model.model_id !== selection.modelId) return false;

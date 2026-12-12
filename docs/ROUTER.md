@@ -243,6 +243,51 @@ is `contracts/hope_queue_policy_v1.schema.json`.
   - *Alternatives considered*: Adding a second scheduler queue or timer-based retry loop in
     `tofu-server` (rejected: duplicates `tofu-db`/`tofu-sql-authority` queue authority and violates
     Standing Principles 4 and 5).
+- **Project Lead, Watchdog, and Router resilience & authority hardening** (2026-12-12):
+  - *Problem*: Production audit of the Project Lead fleet surfaced four compounding fault classes:
+    (1) **Orphaned zombie running attempts**: when `tofu-engine` failed terminal commit or
+    `retire_dead_source_attempt` failed during recovery, `execute_job` / `bootstrap_turn` marked
+    the `worker_job` `failed` while leaving the Turn attempt `running` on the lane, and
+    `tofu-db`'s `turn.recover` only scanned `active_job_ids`, permanently stranding Coordinators
+    across restarts; zero-round crash/timeout restarts selected `"continue"` without a checkpoint
+    archive (`checkpoint_not_found`); and Coordinator `poll` ignored cancel/steer wakes and
+    returned `Finished` on cancellation.
+    (2) **Coordinator binding & Watchdog observability gaps**: `execute_job` restricted
+    `coordinator_report` binding lookup to `dagCoordinatorWake == true` (breaking
+    `report_to_user` / `update_task_progress` on worker settlement notices, project message wakes,
+    `route_to_project`, and Watchdog resumes); `watchdog_snapshot` read only `watchdog.signals.v1`
+    (missing `router.watchdog.open.v1`), looked up `/tasks` instead of `/board/tasks` (keeping
+    `stalled_board=false`), and `sweep_due_router_scheduler_tasks_at` checked `already_queued`
+    without `has_active_conversation_job`, allowing overlapping Watchdog wakes; several `record.list`
+    scans used fixed 64/100/200 caps instead of cursor pagination.
+    (3) **Standing-delegation & forwarding boundary enforcement**: `owner_settings`,
+    `router_project` writes, and `resume_stalled_continuation` did not uniformly enforce
+    `check_owner_standing_delegation`, audit logging, explicit reversible settings allowlists, or
+    caller `idempotency_key`; `route_to_project` could fall back to `human` authority without a
+    verified source turn/steer or on `instruction_id` forwards; and `send_project_message` allowed
+    cross-project targeting of non-lead conversations without verifying the sender's live binding.
+    (4) **Model & memory boundaries**: native delegated workers accepted LLM-supplied `args["model"]`
+    instead of following R5 (`reviewerModel` / `fastWorkerModel` / `workerModel` -> `modelOverride`
+    -> `model`); `STATE.md` compaction snapshots recursively nested `<project_state>` blocks; and
+    the browser model picker let users select local-CLI-only models (OpenCode / Antigravity) on
+    Coordinator conversations before server-side rejection.
+  - *Decision*: Added a second `TURN_LANE_LIVE_ATTEMPT_NAMESPACE` pass in `tofu-db`
+    `turn.recover` to interrupt any live `conversation-attempt:*` whose `worker_job` is already
+    terminal; retried terminal commits and deferred the `worker_job` instead of failing it when
+    the Turn remains live; selected `"regenerate"` for provably unproduced zero-round restart
+    attempts lacking a checkpoint archive; wired `BackgroundPollEvents` + cancel + steer wakeup
+    into Coordinator `poll`; resolved `coordinator_report` binding unconditionally from live
+    `project.coordination.binding.v1` for all Coordinator Turns; cursor-paginated coordination,
+    Watchdog, and scheduler `record.list` scans (`limit=1000` + `after_key`); unified Watchdog
+    snapshot/resolve across both signal namespaces and `/board/tasks`; gated Watchdog periodic
+    wakes on `has_active_conversation_job`; enforced R2/R4/R5/R9 across `route_to_project`,
+    `owner_settings`, `router_project`, `resume_stalled_continuation`, `send_project_message`, and
+    `delegate_project_work`; stripped injected `<project_state>` blocks during compaction; and
+    disabled local-CLI-only models in the browser model picker on Coordinator conversations.
+  - *Alternatives considered*: Adding ad-hoc TTL timeouts or sweeping running attempts blindly by
+    wall-clock age (rejected: risks interrupting legitimately long-running turns and violates
+    Standing Principle 5); duplicating settings/delegation checks in HTTP middleware only
+    (rejected: leaves direct tool execution from Coordinator/Watchdog turns unguarded).
 
 ## Verification
 

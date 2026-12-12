@@ -125,8 +125,35 @@ pub(super) fn poll(
                 .min(BACKGROUND_POLL_WAIT_CAP_S);
             let mode = args.get("mode").and_then(Value::as_str).unwrap_or("any");
             let deadline = Instant::now() + Duration::from_secs(wait_s);
+            let subscription = (wait_s > 0)
+                .then(|| {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let scope =
+                            crate::engine::resident::BackgroundCommandScope::from_storage(client)?;
+                        port.registry.as_ref().map(|registry| {
+                            registry.background_poll_events.subscribe(
+                                port.owner_user_id,
+                                &port.conversation_id,
+                                scope,
+                                &port.task_id,
+                            )
+                        })
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        None
+                    }
+                })
+                .flatten();
+            let _cancel_wake = subscription
+                .as_ref()
+                .map(|waiter| cancel.on_cancel(waiter.cancel_waker()));
             loop {
-                let snapshot = super::coordination_runtime::poll_delegated_workers(
+                if cancel.is_cancelled() {
+                    return ToolRun::Cancelled { entered: true };
+                }
+                let mut snapshot = super::coordination_runtime::poll_delegated_workers(
                     client,
                     port.owner_user_id,
                     &port.conversation_id,
@@ -162,13 +189,35 @@ pub(super) fn poll(
                         .any(|w| !matches!(w["status"].as_str(), Some("running" | "pending")))
                         || dag_nodes.iter().any(|n| !dag_node_active(n))
                 };
-                if done || Instant::now() >= deadline || cancel.is_cancelled() {
+                let steer_waiting = port.registry.as_ref().is_some_and(|registry| {
+                    registry.has_pending_steer(
+                        port.owner_user_id,
+                        &port.task_id,
+                        &port.conversation_id,
+                    )
+                });
+                if cancel.is_cancelled() {
+                    return ToolRun::Cancelled { entered: true };
+                }
+                if done || steer_waiting || Instant::now() >= deadline {
+                    if steer_waiting {
+                        if let Some(obj) = snapshot.as_object_mut() {
+                            obj.insert("interrupted_by_steer".to_owned(), json!(true));
+                        }
+                    }
                     return ToolRun::Finished {
                         output: snapshot.to_string(),
                         is_error: false,
                     };
                 }
-                thread::sleep(Duration::from_millis(200));
+                let remaining = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(1));
+                if let Some(ref waiter) = subscription {
+                    waiter.wait(remaining);
+                } else {
+                    thread::sleep(remaining);
+                }
             }
         }
     }

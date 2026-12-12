@@ -5019,6 +5019,8 @@
   "settings.oauthOpencodeUpdateRuntime": "Update runtime & restart",
   "modelPicker.runtimeOutdated": "Runtime outdated — update to use",
   "modelPicker.runtimeUpdateAction": "Update runtime",
+  "modelPicker.coordinatorNativeOnly": "Standard chat only",
+  "modelPicker.coordinatorCliNotice": "Local CLI runtimes cannot run in Coordinator conversations yet; choose a native model.",
   "settings.oauthOpencodeMissingCli": "OpenCode CLI がインストールされていません",
   "settings.oauthOpencodeUnavailable": "OpenCode が利用できません",
   "settings.oauthOpencodeUnsupported": "このホストではサポートされていません",

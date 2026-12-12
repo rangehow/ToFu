@@ -409,6 +409,72 @@ fn finish_inner(
             || (index_hash != record.index_before && index_hash != record.index_after)
             || (head == record.commit && index_hash != record.index_after)
         {
+            // If a plain branch landing was superseded by a later commit on the
+            // same target branch that already contains BOTH `record.head` and
+            // `record.source` (e.g. an external `git merge` landed the source
+            // branch after an interrupted attempt) and none of the recorded
+            // step paths have uncommitted modifications, retire the dead
+            // journal safely so subsequent `land` calls are not permanently wedged.
+            if !record.input_snapshot
+                && record.delivery_ref.is_none()
+                && !record.head.is_empty()
+                && !record.source.is_empty()
+                && head != record.head
+                && head != record.commit
+            {
+                let old_head_in_head = cl_git(
+                    root,
+                    &["merge-base", "--is-ancestor", &record.head, &head],
+                    env,
+                    &[],
+                    None,
+                    false,
+                )?
+                .code
+                    == 0;
+                let source_in_head = old_head_in_head
+                    && cl_git(
+                        root,
+                        &["merge-base", "--is-ancestor", &record.source, &head],
+                        env,
+                        &[],
+                        None,
+                        false,
+                    )?
+                    .code
+                        == 0;
+                if source_in_head {
+                    let step_paths: Vec<&str> = record
+                        .steps
+                        .iter()
+                        .filter(|step| step["action"] != "keep")
+                        .filter_map(|step| step["path"].as_str())
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                    let steps_clean = if step_paths.is_empty() {
+                        true
+                    } else {
+                        let mut args = vec!["status", "--porcelain", "--"];
+                        args.extend(step_paths.iter().copied());
+                        cl_git(root, &args, env, &[], None, false)?
+                            .stdout_str()
+                            .trim()
+                            .is_empty()
+                    };
+                    if steps_clean {
+                        fs::remove_file(record_path)
+                            .map_err(|error| landing_err(error.to_string()))?;
+                        sync(record_path.parent().expect("recovery record has a parent"))?;
+                        return Ok(json!({
+                            "status": "already-landed",
+                            "commit": head,
+                            "previous_head": record.head,
+                            "source": record.source,
+                            "carried_paths": [],
+                        }));
+                    }
+                }
+            }
             return Ok(conflicts(Vec::new()));
         }
         let prepared_index = if index_hash != record.index_after {
@@ -1957,5 +2023,67 @@ mod tests {
             fs::read_link(top.join("link.txt")).unwrap(),
             PathBuf::from("batch/file-00.txt")
         );
+    }
+
+    #[test]
+    fn recover_retires_superseded_pending_record_only_when_source_is_ancestor_and_clean() {
+        let directory = fixture();
+        let root = directory.path();
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let (_top, index) = checkout(root, &env).unwrap();
+        let old_head = cl_rev(root, "HEAD", &env).unwrap();
+
+        // Create a feature branch and a separate divergent commit on main.
+        git(root, &["checkout", "-b", "feature"]);
+        fs::write(root.join("feat.txt"), b"feature\n").unwrap();
+        git(root, &["add", "feat.txt"]);
+        git(root, &["commit", "-m", "feature commit"]);
+        let source = cl_rev(root, "HEAD", &env).unwrap();
+
+        git(root, &["checkout", "main"]);
+        fs::write(root.join("other.txt"), b"other\n").unwrap();
+        git(root, &["add", "other.txt"]);
+        git(root, &["commit", "-m", "other commit on main"]);
+
+        let before = read(&index).unwrap();
+        let journal = pending_path(&index);
+        let record = PendingLanding {
+            branch_ref: "refs/heads/main".into(),
+            head: old_head.clone(),
+            commit: "0".repeat(40),
+            source: source.clone(),
+            index_before: hash(&before),
+            index_after: "1".repeat(64),
+            prepared_index: encode_b64(&before),
+            steps: vec![json!({"action": "write", "path": "feat.txt"})],
+            input_snapshot: false,
+            managed_admin: Vec::new(),
+            delivery_ref: None,
+            delivery_mode: DeliveryMode::WorkingTree,
+        };
+        write_atomic(&journal, &serde_json::to_vec(&record).unwrap(), 0o600).unwrap();
+
+        // 1. `source` is NOT yet on `main` -> recover MUST refuse and retain the journal.
+        let refused = recover(root, &env).unwrap();
+        assert_eq!(refused["status"], "refused", "{refused}");
+        assert!(journal.exists());
+
+        // 2. Merge `feature` externally onto `main`, then dirty `feat.txt` -> still refuses!
+        git(
+            root,
+            &["merge", "--no-ff", "feature", "-m", "merge feature"],
+        );
+        fs::write(root.join("feat.txt"), b"local uncommitted edit\n").unwrap();
+        let dirty_refused = recover(root, &env).unwrap();
+        assert_eq!(dirty_refused["status"], "refused", "{dirty_refused}");
+        assert!(journal.exists());
+
+        // 3. Restore clean `feat.txt` -> now both `old_head` and `source` are ancestors of `main`
+        //    and step paths are clean, so `recover` retires the superseded journal cleanly!
+        fs::write(root.join("feat.txt"), b"feature\n").unwrap();
+        let retired = recover(root, &env).unwrap();
+        assert_eq!(retired["status"], "already-landed", "{retired}");
+        assert_eq!(retired["source"], source);
+        assert!(!journal.exists());
     }
 }

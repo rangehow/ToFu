@@ -21,19 +21,26 @@ export function createProviderMenu(ports: ModelPickerPorts, select: (model: Pick
       // Preference targets a Provider, not one of its interchangeable Offerings.
       const freeRaw = ports.text('modelPicker.freeBadge');
       const freeLabel = freeRaw && freeRaw !== 'modelPicker.freeBadge' ? freeRaw : 'Free';
+      const coordinatorMode = Boolean(ports.isCoordinatorConversation?.());
+      const coordRaw = ports.text('modelPicker.coordinatorNativeOnly');
+      const coordLabel = coordRaw && coordRaw !== 'modelPicker.coordinatorNativeOnly' ? coordRaw : 'Standard chat only';
       const first = new Set<string>();
       const options = [{ provider_id: '', provider_name: '自动服务商', offering_id: '', availability: model.availability, free_tier: false, is_local_cli: false }, ...(model.provider_options || []).filter(option => {
         if (first.has(option.provider_id)) return false; first.add(option.provider_id); return true;
       })];
       const buttons = options.map(option => {
+        const cliBlocked = coordinatorMode && Boolean(option.is_local_cli);
         const entry = createMenuItem({ id: option.provider_id, label: '' }, document);
         entry.classList.add('ps-dd-provider-menu-item'); entry.setAttribute('role', 'option');
+        if (cliBlocked) { entry.disabled = true; entry.setAttribute('aria-disabled', 'true'); }
         const active = option.provider_id === selected; entry.classList.toggle('active', active);
         entry.setAttribute('aria-selected', String(active));
         const check = document.createElement('span'); check.className = 'ps-dd-provider-check'; check.setAttribute('aria-hidden', 'true');
         if (active) check.innerHTML = PROVIDER_CHECK;
         const label = document.createElement('span'); label.className = 'ps-dd-provider-menu-label'; label.textContent = option.provider_name;
-        label.title = option.availability === 'no_route'
+        label.title = cliBlocked
+          ? coordLabel
+          : option.availability === 'no_route'
           ? ports.text('mobile.depthNoRoute')
           : (option.provider_id === '' ? '优先使用 API/订阅直连；无直连时自动走本机 CLI' : option.provider_name);
         entry.append(check, label);
@@ -46,9 +53,15 @@ export function createProviderMenu(ports: ModelPickerPorts, select: (model: Pick
           const notice = document.createElement('span'); notice.className = 'ps-dd-provider-tag';
           notice.textContent = ' · ' + ports.text('mobile.depthUnavailable'); notice.title = label.title;
           entry.append(notice);
+        } else if (cliBlocked) {
+          const notice = document.createElement('span'); notice.className = 'ps-dd-provider-tag';
+          notice.textContent = ' · ' + coordLabel; notice.title = coordLabel;
+          entry.append(notice);
         }
         menu.append(entry);
-        scope.listen(entry, 'click', event => { event.stopPropagation(); close(); select(option.provider_id ? { ...model, ...option } : model); });
+        if (!cliBlocked) {
+          scope.listen(entry, 'click', event => { event.stopPropagation(); close(); select(option.provider_id ? { ...model, ...option } : model); });
+        }
         return entry;
       });
       document.body.append(menu); chip.setAttribute('aria-expanded', 'true');

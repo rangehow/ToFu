@@ -32,6 +32,24 @@ pub(crate) fn owns_conversation_task(task_id: &str) -> bool {
     task_id.starts_with("conversation-attempt:")
 }
 
+/// Returns `true` when the owning user's durable worker job for `task_id`
+/// exists and has already reached a terminal state (`succeeded`, `failed`, or
+/// `cancelled`), proving no executor can ever claim or settle its attempt again.
+pub(crate) fn conversation_job_is_terminal(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task_id: &str,
+) -> io::Result<bool> {
+    if !owns_conversation_task(task_id) {
+        return Ok(false);
+    }
+    let Some(job) = read_job(database, transaction, task_id)? else {
+        return Ok(false);
+    };
+    Ok(job.user_id == transaction.owner_user_id()
+        && matches!(job.status.as_str(), "succeeded" | "failed" | "cancelled"))
+}
+
 fn invalid_input(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }

@@ -3967,6 +3967,8 @@
   "settings.oauthOpencodeUpdateRuntime": "更新运行时并重启",
   "modelPicker.runtimeOutdated": "运行时版本过旧，更新后可用",
   "modelPicker.runtimeUpdateAction": "更新运行时",
+  "modelPicker.coordinatorNativeOnly": "仅普通对话可用",
+  "modelPicker.coordinatorCliNotice": "本机 CLI 运行时（OpenCode / Antigravity）暂不支持项目负责人对话，请选择原生模型。",
   "settings.oauthOpencodeMissingCli": "未安装 OpenCode CLI",
   "settings.oauthOpencodeUnavailable": "OpenCode 不可用",
   "settings.oauthOpencodeUnsupported": "此主机不支持",

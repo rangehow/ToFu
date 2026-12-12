@@ -1,6 +1,6 @@
 /** Model row presentation. Native menu/button factories own controls; routing selection and current preference are explicit ports. */
 import { createButton } from '../../ui';
-import { isCurrentModel, preferredProvider, type ModelPickerPorts, type PickerModel, type PickerSelection } from './types';
+import { isCurrentModel, isExternalCliOnlyModel, preferredProvider, type ModelPickerPorts, type PickerModel, type PickerSelection } from './types';
 import { PROVIDER_ARROW } from './glyphs';
 import type { ModelPickerFilter, SearchRow } from './filter';
 export interface ModelRowView { model: PickerModel; element: HTMLElement; chipLabel?: HTMLElement; refresh(selection?: PickerSelection): void }
@@ -25,7 +25,8 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
   const label = options.rawId
     ? model.model_id
     : (declared || ports.shortName(model.model_id));
-  const disabled = Boolean(model.external_runtime) && model.availability === 'no_route';
+  const coordinatorCliBlocked = Boolean(ports.isCoordinatorConversation?.()) && isExternalCliOnlyModel(model);
+  const disabled = (Boolean(model.external_runtime) && model.availability === 'no_route') || coordinatorCliBlocked;
   const choose = createButton({ label: '', variant: 'ghost', size: 'sm', disabled }, document);
   choose.classList.add('ps-dd-model-choice'); choose.removeAttribute('role'); choose.tabIndex = 0;
   const icon = document.createElement('span'); icon.className = 'ps-dd-icon'; icon.innerHTML = ports.icon(ports.brand(model), 14) || '✦';
@@ -53,6 +54,11 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
       ? badgeText('modelPicker.runtimeOutdated', ports.text('mobile.depthUnavailable'))
       : ports.text('mobile.depthUnavailable');
     choose.title = notice.textContent;
+    choose.append(notice);
+  } else if (coordinatorCliBlocked) {
+    const notice = document.createElement('span'); notice.className = 'ps-dd-provider-tag';
+    notice.textContent = badgeText('modelPicker.coordinatorNativeOnly', 'Standard chat only');
+    choose.title = badgeText('modelPicker.coordinatorCliNotice', notice.textContent);
     choose.append(notice);
   }
   row.append(choose);

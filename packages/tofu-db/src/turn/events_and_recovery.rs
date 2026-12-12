@@ -30,6 +30,7 @@ use crate::generated_tofudb_ir::MAX_TIMING_TRACE_PERSISTED_BYTES;
 use crate::generated_tofudb_ir::MAX_TURN_PROJECTION_HEAD_PATCHES;
 use crate::generated_tofudb_ir::MAX_TURN_PROJECTION_INLINE_LIVE_BYTES;
 use crate::generated_tofudb_ir::MAX_TURN_PROJECTION_PATCH_BYTES;
+use crate::generated_tofudb_ir::TURN_LANE_LIVE_ATTEMPT_NAMESPACE;
 
 use super::attempts::{
     compact_timing_trace, json_truthy, load_attempt_for_update, load_current_turn_for_attempt,
@@ -2109,7 +2110,267 @@ pub(crate) fn recover(
         recovered += 1;
         projection_bytes = projection_bytes.saturating_add(row_bytes);
     }
+
+    // Second pass: recover orphaned worker-owned attempts (`conversation-attempt:*`)
+    // that remain live in `TURN_LANE_LIVE_ATTEMPT_NAMESPACE` even though their
+    // durable `worker_job` has already reached a terminal state (`succeeded` /
+    // `failed` / `cancelled`). Because `worker_job.claim_next` never reclaims a
+    // terminal job and legacy `ATTEMPT_RECOVERY_INDEX_NAMESPACE` excludes
+    // worker-owned attempts, leaving them live would wedge the lane forever.
+    let (live_start, live_end) = EntityKey::prefix_range(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        TURN_LANE_LIVE_ATTEMPT_NAMESPACE,
+        b"",
+    )?;
+    let mut live_cursor = live_start;
+    let mut live_entries = Vec::new();
+    while live_entries.len() <= MAX_RECOVERY_INDEX_ROWS_PER_OWNER {
+        let limit = (MAX_RECOVERY_INDEX_ROWS_PER_OWNER + 1 - live_entries.len())
+            .min(crate::generated_tofudb_ir::MAX_ENTITY_RANGE_ROWS);
+        let page = database.entity_scan(transaction, &live_cursor, &live_end, limit)?;
+        if page.is_empty() {
+            break;
+        }
+        let page_len = page.len();
+        live_cursor = after_key(
+            &page.last().expect("nonempty live lane page").0,
+            transaction,
+            TURN_LANE_LIVE_ATTEMPT_NAMESPACE,
+        )?;
+        live_entries.extend(page);
+        if page_len < limit {
+            break;
+        }
+    }
+    for (lane_key, _) in live_entries {
+        let Some((_, _, attempt_id)) = decode_lane_live_attempt_key(&lane_key) else {
+            continue;
+        };
+        let Some(loaded_attempt) = load_attempt_for_update(database, transaction, &attempt_id)?
+        else {
+            continue;
+        };
+        if !attempt_is_live(&loaded_attempt.document) {
+            continue;
+        }
+        let Some(task_id) = loaded_attempt
+            .document
+            .get("taskId")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+        else {
+            continue;
+        };
+        if request.exclude_task_ids.contains(task_id)
+            || !crate::worker_job::conversation_job_is_terminal(database, transaction, task_id)?
+        {
+            continue;
+        }
+        if let Some(cutoff) = request.created_before_ms {
+            let created_at = loaded_attempt
+                .document
+                .get("createdAt")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if created_at >= cutoff {
+                continue;
+            }
+        }
+        let Some(loaded_turn) = load_current_turn_for_attempt(
+            database,
+            transaction,
+            &attempt_id,
+            &loaded_attempt.document,
+            &loaded_attempt.conversation_id,
+        )?
+        else {
+            continue;
+        };
+        let mut projection = loaded_turn
+            .document
+            .get("projection")
+            .and_then(Value::as_object)
+            .cloned()
+            .ok_or_else(|| invalid_data("turn projection is malformed"))?;
+        let row_bytes = serde_json::to_vec(&projection)
+            .map_err(|_| invalid_data("turn projection cannot be encoded"))?
+            .len();
+        if recovered > 0
+            && (recovered >= request.max_rows
+                || projection_bytes.saturating_add(row_bytes) > request.max_bytes)
+        {
+            remaining += 1;
+            continue;
+        }
+        let conversation_id = loaded_attempt.conversation_id.clone();
+        let turn_id = loaded_attempt
+            .document
+            .get("turnId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_data("attempt turn identity is malformed"))?
+            .to_owned();
+        effect_interruption::record_interrupted_file_effects(
+            &mut projection,
+            &conversation_id,
+            &turn_id,
+            &attempt_id,
+            task_id,
+        );
+        let settlement = restart_settlement(&projection);
+        let mut attempt = loaded_attempt.document.clone();
+        attempt.insert("status".to_owned(), Value::String("interrupted".to_owned()));
+        attempt.insert("settledAt".to_owned(), Value::from(request.now_ms));
+        store_attempt_document(
+            database,
+            transaction,
+            &attempt_id,
+            &loaded_attempt,
+            &attempt,
+            request.now_ms,
+        )?;
+        let mut turn = loaded_turn.document.clone();
+        let lane_id = turn
+            .get("laneId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_data("turn lane identity is malformed"))?
+            .to_owned();
+        let ordinal = turn
+            .get("ordinal")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid_data("turn ordinal is malformed"))?;
+        let previous_updated_at_ms = turn
+            .get("updatedAt")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid_data("turn update timestamp is malformed"))?;
+        let previous_revision = turn
+            .get("projectionRevision")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid_data("turn projection revision is malformed"))?;
+        let next_revision = previous_revision
+            .checked_add(1)
+            .ok_or_else(|| invalid_data("turn projection revision overflow"))?;
+        retire_projection_head(
+            database,
+            transaction,
+            &conversation_id,
+            &turn_id,
+            loaded_turn.projection_head.as_ref(),
+        )?;
+        turn.insert("projection".to_owned(), Value::Object(projection.clone()));
+        turn.remove("_projectionHead");
+        turn.insert("status".to_owned(), Value::String("interrupted".to_owned()));
+        turn.insert("settlement".to_owned(), settlement.clone());
+        turn.insert("projectionRevision".to_owned(), Value::from(next_revision));
+        turn.insert("updatedAt".to_owned(), Value::from(request.now_ms));
+        metadata_summary::put_document(
+            database,
+            transaction,
+            crate::versioned_document::PutRequest {
+                key: loaded_turn.key.clone(),
+                namespace: DOCUMENT_IDENTITY.to_owned(),
+                logical_key: turn_logical_key(&conversation_id, &turn_id),
+                value_json: serde_json::to_vec(&Value::Object(turn.clone()))
+                    .map_err(|_| invalid_data("turn cannot be encoded"))?,
+                expected_version: Some(loaded_turn.physical_version),
+                updated_at_ms: request.now_ms,
+            },
+            crate::generated_tofudb_ir::MAX_TURN_SNAPSHOT_BYTES,
+        )?;
+        let staged = database
+            .entity_get(transaction, &loaded_turn.key)?
+            .ok_or_else(|| invalid_data("staged turn document disappeared"))?;
+        store_changed_lane_turn(
+            database,
+            transaction,
+            &conversation_id,
+            &lane_id,
+            ordinal,
+            staged,
+        )?;
+        put_lane_compaction_index(database, transaction, &turn)?;
+        database.entity_delete(
+            transaction,
+            updated_index_key(
+                transaction,
+                &conversation_id,
+                previous_updated_at_ms,
+                &turn_id,
+            )?,
+        )?;
+        database.entity_put(
+            transaction,
+            updated_index_key(transaction, &conversation_id, request.now_ms, &turn_id)?,
+            encode_updated_index_value(&turn_id, next_revision)?,
+        )?;
+        crate::search_dirty::mark_turn(
+            database,
+            transaction,
+            &conversation_id,
+            &turn_id,
+            next_revision,
+        )?;
+        crate::conversation_header::advance_for_turn(
+            database,
+            transaction,
+            &conversation_id,
+            request.now_ms,
+            request.now_ms,
+            false,
+        )?;
+        append_attempt_event(
+            database,
+            transaction,
+            AttemptEventAppend {
+                conversation_id: &conversation_id,
+                turn_id: &turn_id,
+                attempt_id: &attempt_id,
+                projection_revision: next_revision,
+                event_type: "terminal_settlement",
+                payload: json!({
+                    "status": "interrupted",
+                    "settlement": settlement,
+                    "projectionPatch": projection_patch(
+                        &projection,
+                        &projection,
+                        previous_revision,
+                    )?,
+                }),
+                occurred_at_ms: request.now_ms,
+                publish_conversation_sync: true,
+            },
+        )?;
+        crate::engine_log::warn(
+            "integrity_fence",
+            &format!(
+                "operation=turn.recover staged_repair=orphaned_terminal_worker_attempt \
+                 conversationId={conversation_id} turnId={turn_id} attemptId={attempt_id} taskId={task_id}"
+            ),
+        );
+        recovered += 1;
+        projection_bytes = projection_bytes.saturating_add(row_bytes);
+    }
+
     encode_response(&json!({"recovered": recovered, "remaining": remaining}))
+}
+
+fn decode_lane_live_attempt_key(key: &EntityKey) -> Option<(String, String, String)> {
+    let bytes = key.key_bytes();
+    let read_part = |offset: usize| -> Option<(String, usize)> {
+        let len_bytes = bytes.get(offset..offset + 2)?;
+        let len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+        let start = offset + 2;
+        let end = start.checked_add(len)?;
+        let text = std::str::from_utf8(bytes.get(start..end)?).ok()?;
+        Some((text.to_owned(), end))
+    };
+    let (conv_id, next) = read_part(0)?;
+    let (lane_id, next) = read_part(next)?;
+    let (attempt_id, end) = read_part(next)?;
+    if end != bytes.len() || attempt_id.is_empty() {
+        return None;
+    }
+    Some((conv_id, lane_id, attempt_id))
 }
 
 pub(crate) fn events_list(

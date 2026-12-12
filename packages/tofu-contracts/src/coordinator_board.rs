@@ -1,6 +1,6 @@
 //! Owner-scoped Coordinator board write envelope and record transition checks.
 
-use crate::coordinator_report::{ReportScope, WorkerClaim, ATTEMPT_SCOPE};
+use crate::coordinator_report::{ReportScope, WorkerClaim};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -119,7 +119,7 @@ impl Write {
     }
 
     pub fn authorized_attempt(&self, config: &Value) -> bool {
-        config.get(ATTEMPT_SCOPE) == Some(&json!(self.scope))
+        self.scope.authorizes_attempt_config(config)
     }
 
     pub fn prior_scope(

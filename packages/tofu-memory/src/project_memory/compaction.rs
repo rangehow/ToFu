@@ -90,8 +90,35 @@ impl CrystallizeReport {
     }
 }
 
+fn strip_injected_project_state_blocks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<project_state") {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start..];
+        if let Some(close_rel) = after_start.find("</project_state>") {
+            rest = &after_start[close_rel + "</project_state>".len()..];
+        } else {
+            // Unclosed truncated `<project_state ...` fragment (common in clipped
+            // compaction episode narratives): drop the remainder up to the next
+            // `[seq=...]` message marker if present, else the tail.
+            if let Some(next_seq) = after_start[1..].find("[seq=") {
+                rest = &after_start[1 + next_seq..];
+            } else {
+                rest = "";
+            }
+        }
+        if out.ends_with(' ') {
+            rest = rest.trim_start_matches(' ');
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn sanitize_compaction_text(raw: &str) -> String {
-    redact_all_secrets(raw).trim().to_owned()
+    let stripped = strip_injected_project_state_blocks(raw);
+    redact_all_secrets(&stripped).trim().to_owned()
 }
 
 fn extract_relative_paths(workspace_root: &std::path::Path, touched: &[String]) -> Vec<String> {
@@ -729,5 +756,19 @@ mod tests {
         assert_eq!(wm.last_rule_board_revision, 3);
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn sanitize_compaction_text_strips_nested_project_state_blocks() {
+        let closed = "Before <project_state>\n## Recent Compaction Snapshot\nEpisode #1\n</project_state> After";
+        assert_eq!(sanitize_compaction_text(closed), "Before After");
+
+        let unclosed =
+            "Summary line\n<project_state>\ntruncated nested snapshot without closing tag";
+        assert_eq!(sanitize_compaction_text(unclosed), "Summary line");
+
+        let multiple =
+            "<project_state>first</project_state> Keep me <project_state>second</project_state>!";
+        assert_eq!(sanitize_compaction_text(multiple), "Keep me !");
     }
 }

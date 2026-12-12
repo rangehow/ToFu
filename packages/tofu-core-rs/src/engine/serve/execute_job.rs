@@ -699,6 +699,7 @@ fn handle_non_pending_attempt(
             // Entered attempt reclaimed after worker crash/lease expiry: never replay blindly.
             recover_crashed_running_attempt(
                 ctx,
+                job,
                 task_id,
                 claim,
                 attempt,
@@ -1300,9 +1301,13 @@ fn execute_conversation_attempt(
                 scope.owner == ctx.owner_user_id && scope.coordinator_id == conversation_id
             })
             .or_else(|| {
-                if attempt_config.get("dagCoordinatorWake") != Some(&Value::Bool(true)) {
-                    return None;
-                }
+                // Any Turn running on the project's currently bound Coordinator
+                // conversation (including Worker settlement notices, project
+                // message wakes, route_to_project forwards, Watchdog resumes,
+                // and DAG wakes) inherits its live binding directly from
+                // `project.coordination.binding.v1`, matching
+                // `attach_embedded_coordinator_report`. Ordinary project chats
+                // and rebound old coordinators fail closed on `conversationId`.
                 let project = attempt_config
                     .get("projectPath")
                     .or_else(|| attempt_config.get("workspace"))
@@ -1339,12 +1344,15 @@ fn execute_conversation_attempt(
                     .filter(|s| !s.is_empty())
                     .unwrap_or(norm)
                     .to_owned();
-                Some(tofu_contracts::coordinator_report::ReportScope {
+                let scope = tofu_contracts::coordinator_report::ReportScope {
                     owner: ctx.owner_user_id,
                     project_path,
                     coordinator_id: conversation_id.to_owned(),
                     binding_revision: version,
-                })
+                };
+                scope
+                    .authorizes_attempt_config(&Value::Object(attempt_config.clone()))
+                    .then_some(scope)
             })
             .map(|scope| super::super::tools::coordinator_report::Binding {
                 accepts_files: false,
@@ -2553,7 +2561,7 @@ fn execute_conversation_attempt(
                             }),
                             ..runtime_opts
                         };
-                        Ok(run_with_runtime(
+                        let mut outcome = run_with_runtime(
                             &session_cfg,
                             adopted.messages,
                             adopted.committed_content,
@@ -2567,7 +2575,15 @@ fn execute_conversation_attempt(
                             },
                             &adopted_runtime_opts,
                             &cancel,
-                        ))
+                        );
+                        if !outcome.terminal_committed && outcome.pending_terminal.is_some() {
+                            let _ = super::super::session::retry_terminal(
+                                &mut outcome,
+                                &store,
+                                &wake_sink,
+                            );
+                        }
+                        Ok(outcome)
                     }
                 }
             }
@@ -2948,7 +2964,7 @@ fn execute_conversation_attempt(
                                     resumed_accepted_model: None,
                                     auto_turn_retry_max,
                                 };
-                                let outcome = run_with_runtime(
+                                let mut outcome = run_with_runtime(
                                     &session_cfg,
                                     messages,
                                     String::new(),
@@ -2963,6 +2979,14 @@ fn execute_conversation_attempt(
                                     &run_options,
                                     &cancel,
                                 );
+                                if !outcome.terminal_committed && outcome.pending_terminal.is_some()
+                                {
+                                    let _ = super::super::session::retry_terminal(
+                                        &mut outcome,
+                                        &store,
+                                        &wake_sink,
+                                    );
+                                }
                                 if outcome.terminal_committed {
                                     if let Some(marker) = scheduled_scope
                                         .and_then(scheduled_compaction::Scope::into_claimed_marker)
@@ -2988,12 +3012,22 @@ fn execute_conversation_attempt(
     drop(deadline_watch);
     match outcome {
         Ok(session_outcome) => {
+            if !session_outcome.terminal_committed {
+                // The Turn in storage is STILL `running`. Never permanently close
+                // the worker job while the Turn remains unsettled — defer the
+                // job so lease takeover / `recover_crashed_running_attempt` can
+                // cleanly retire it once storage is reachable.
+                eprintln!(
+                    "tofu-engine serve: attempt {attempt_id} returned with terminal_committed=false; deferring worker job {task_id} instead of orphaning live Turn"
+                );
+                ctx.registry.set_status(task_id, "deferred");
+                integration::defer_claimed_effect(ctx, &job, &claim);
+                return;
+            }
             let cancelled = (cancel.is_cancelled()
                 && cancel.reason().as_deref() != Some(attended_deadline::EXCEEDED))
                 || session_outcome.finish_reason.as_deref() == Some("aborted");
-            let mut terminal_status = if !session_outcome.terminal_committed {
-                "failed"
-            } else if cancelled {
+            let mut terminal_status = if cancelled {
                 "cancelled"
             } else if session_outcome.error_kind.is_some() {
                 "failed"

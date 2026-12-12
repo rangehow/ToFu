@@ -28,7 +28,8 @@ process composes the domain crates documented in
 | Process identity proof | `packages/tofu-process-identity/` |
 
 The launch scripts are `supervisor.sh`, `scripts/release_server.sh`,
-`scripts/deploy_receipt.sh`, `scripts/smoke_server.sh`, `install.sh`,
+`scripts/deploy_receipt.sh`, `scripts/supervisor_restart.sh`,
+`scripts/smoke_server.sh`, `install.sh`,
 `Dockerfile` and `docker-compose.yml`. They are thin launchers over the Rust
 binaries; they do not implement lifecycle policy.
 
@@ -280,6 +281,28 @@ caller that performs the restart and the smoke gate (`scripts/deploy_local.sh`)
 owns the `confirm` transition. A deploy that ends without it stays `published`
 — which is exactly what a killed deploy looks like.
 
+### The restart answer is the status, not the transport exit
+
+`POST /restart` answers and then the worker it replaced goes away, so the socket
+is torn down as part of the answer and curl reports the teardown of a response it
+already read: `23` (write error), `18` (closed with outstanding data), `56`
+(reset). The deploy therefore asks for the restart through
+`scripts/supervisor_restart.sh`, which treats a parsed `200`/`202` as the
+supervisor's answer and only an answer that says the restart did not happen as
+fatal — no parsable status (fail-closed), or any status other than
+`200`/`202`/`409`. Two earlier shapes of this call site failed a successful
+restart: `|| echo 000` landed inside the `-w` capture and printed `200000`
+(fixed in `1f940bd0c`), and on 2026-12-12 the deploy of `a358ce01f` recorded
+`state=failed` with `HTTP 200 (curl exit 23)` after the `mktemp` body sink under
+the worker's scratch directory was reaped mid-request. The gate now discards the
+body (`-o /dev/null`), so the request needs no writable path at all, and it
+captures the status and the exit code separately instead of letting one decide
+the other. A `409` is retried once, and only when `/api/health` does not already
+report the published digest. Nothing proceeds on a transport exit alone: the
+live `/api/health` digest must equal the published digest and `smoke_server.sh`
+must pass before the receipt reaches `verified`, so accepting an answered
+restart cannot make an unverified release trusted.
+
 ### A terminal receipt can still be re-derived from live facts
 
 `confirm` refuses a receipt that already ended `failed`/`rolled-back`: an abort
@@ -294,6 +317,8 @@ by hand and passed, and no verb could record that: the receipt read
 receipt was another full deploy — another restart of a release that was already
 serving.
 
+The restart call site itself is fixed (`scripts/supervisor_restart.sh`); this
+verb exists for the receipts that already carry the damage.
 `deploy_receipt.sh reverify --release-dir DIR` re-derives the verdict from live
 facts instead of re-reading the aborted run, re-running every gate itself:
 

@@ -21,7 +21,11 @@
 //!    signal-watcher thread as soon as SIGTERM/SIGINT arrives, so a shutdown
 //!    that is interrupted (killed during drain) still names the signal.
 //!
-//! Only a run with *no* observable evidence at all keeps `"reason": "unclear"`.
+//! The boot marker of the *current* run is not a verdict: it carries
+//! `"inFlight": true` and `"placeholder": true` and no `verdict`/`reason`, so a
+//! healthy, serving engine can never be read as a crash
+//! ([`is_boot_placeholder`]). A successor settles such a record when its process
+//! is gone ([`settle_vanished_run`], reason `"vanished_no_exit_evidence"`).
 //!
 //! Schema compatibility: `verdict` / `reason` keep their meaning and the record
 //! keeps `version` / `recentStartMs`; new keys (`exitCode`, `signal`, `panic`,
@@ -216,6 +220,37 @@ pub(super) fn classify(observation: &ExitObservation) -> Option<ExitClassificati
         Some(code) => Some(crash(format!("exit_code:{code}"))),
         None => None,
     }
+}
+
+/// True when `record` is the boot marker of a run that has not ended yet (it
+/// carries `inFlight` / `placeholder`), not a report about how a run ended.
+///
+/// Such a record has no `verdict` and no `reason` on purpose: a live engine must
+/// never read as a crash. Only a writer with real evidence
+/// ([`record_exit_evidence`], [`record_shutdown_intent`], the clean-shutdown
+/// record, or [`settle_vanished_run`]) may attach a verdict.
+pub(super) fn is_boot_placeholder(record: &Value) -> bool {
+    record.get("inFlight").and_then(Value::as_bool) == Some(true)
+        || record.get("placeholder").and_then(Value::as_bool) == Some(true)
+}
+
+/// Close a previous run's boot placeholder once its process is gone and no
+/// evidence about the end of that run exists anywhere.
+///
+/// The successor observed the one fact that is available: the pid no longer
+/// exists, no exit status / signal / panic was ever recorded. That is a specific
+/// finding (`"vanished_no_exit_evidence"`) rather than the old `"unclear"`
+/// guess, it records who observed it, and the run stops claiming to be in
+/// flight.
+pub(super) fn settle_vanished_run(record: &Value, finished_at_ms: u64) -> Value {
+    let mut settled = record.as_object().cloned().unwrap_or_default();
+    settled.insert("finishedAtMs".into(), json!(finished_at_ms));
+    settled.insert("verdict".into(), json!("crash"));
+    settled.insert("reason".into(), json!("vanished_no_exit_evidence"));
+    settled.insert("observedBy".into(), json!("successor"));
+    settled.remove("inFlight");
+    settled.remove("placeholder");
+    Value::Object(settled)
 }
 
 /// Persist observed exit evidence for `pid`/`started_at_ms` into the restart

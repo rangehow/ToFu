@@ -55,6 +55,10 @@ pub struct StorageToolContext<'a> {
     pub owner_user_id: u64,
     pub conversation_id: &'a str,
     pub task_id: &'a str,
+    /// The Turn this tool call runs on (the bound working-file scope's turn,
+    /// else the job task id). Recorded as the actor of a tool effect, e.g. a
+    /// cancellation, so no caller has to pass it.
+    pub turn_id: &'a str,
     pub call_id: &'a str,
     /// Execution frame of the calling agent. Root conversations use 0; a
     /// sub-agent inherits the `FrameId(k)` returned by `turn.frame.fold`.

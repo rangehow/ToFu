@@ -667,10 +667,25 @@ impl ProductionToolPort {
             owner_user_id: self.owner_user_id,
             conversation_id: &self.conversation_id,
             task_id: &self.task_id,
+            turn_id: self.actor_turn_id(),
             call_id: "",
             frame_id: 0,
             pending_subframe_folds: None,
         })
+    }
+
+    /// The Turn executing this tool call: the bound working-file scope's turn
+    /// when the serve loop bound one, else the job task id (a tool call always
+    /// runs on exactly one Turn). It is the actor recorded for tool effects a
+    /// caller never has to describe, e.g. `cancel_project_work`.
+    fn actor_turn_id(&self) -> &str {
+        #[cfg(unix)]
+        {
+            if let Some(sources) = self.working_files.as_ref() {
+                return sources.turn_id();
+            }
+        }
+        &self.task_id
     }
 
     fn run_storage_tool(
@@ -688,6 +703,7 @@ impl ProductionToolPort {
             owner_user_id: self.owner_user_id,
             conversation_id: &self.conversation_id,
             task_id: &self.task_id,
+            turn_id: self.actor_turn_id(),
             call_id: &call.id,
             frame_id: self.frame_id,
             pending_subframe_folds: Some(&self.pending_subframe_folds),

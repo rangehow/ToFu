@@ -1813,3 +1813,246 @@ fn deliverable_8_coordinator_board_verifies_assignment_blockers_against_storage(
         "verified assignment blocker must NOT be rejected by blocker check: {good_blocker}"
     );
 }
+
+/// Acceptance 1: a cancellation is self-evident. The persisted record carries
+/// a machine-readable cause and the actor (conversation / turn / tool) the
+/// runtime derived from the tool-call context, and the Coordinator-visible
+/// settlement renders that cause instead of the caller's prose.
+#[test]
+fn deliverable_9_cancellation_records_cause_and_actor_and_the_settlement_renders_it() {
+    let owner = 109u64;
+    let db = IsolatedTofuDb::start("d9a", owner);
+    let client = db.client();
+    let root = temp_dir("d9a-data");
+    let proj = root.join("repo-cancel");
+    init_git_repo(&proj);
+    let proj_str = normalize_project_path(&proj.to_string_lossy());
+    create_conv(
+        &client,
+        owner,
+        "coord-cancel",
+        &proj_str,
+        "project_coordinator_l1",
+    );
+    bind_project(&client, owner, &proj_str, "coord-cancel");
+
+    let port = make_port(
+        Arc::clone(&client),
+        owner,
+        proj.clone(),
+        root.clone(),
+        "coord-cancel",
+        SessionRole::ProjectCoordinatorL1,
+    );
+
+    let (del_err, del_out) = call_tool(
+        &port,
+        "delegate_project_work",
+        json!({
+            "objective": "Rewrite the lexer",
+            "title": "Lexer rewrite",
+            "project_path": proj_str,
+            "idempotency_key": "idem-cancel-1",
+        }),
+    );
+    assert!(!del_err, "delegate_project_work failed: {del_out}");
+    let asgn_id = del_out["assignment_id"].as_str().unwrap().to_owned();
+    let worker_conv = del_out["worker_conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // A structured cancellation: a closed cause plus prose kept as a note.
+    let prose = "the stop that is in effect";
+    let (cancel_err, cancel_out) = call_tool(
+        &port,
+        "cancel_project_work",
+        json!({
+            "assignment_id": asgn_id,
+            "cause": "coordinator_cancel",
+            "reason": prose,
+        }),
+    );
+    assert!(!cancel_err, "cancel_project_work failed: {cancel_out}");
+    assert_eq!(cancel_out["cancel_cause"], json!("coordinator_cancel"));
+    assert_eq!(
+        cancel_out["cancel_actor"],
+        json!({
+            "conversation_id": "coord-cancel",
+            "turn_id": "task-coord-cancel",
+            "tool": "cancel_project_work",
+        }),
+        "the actor must be derived from the tool-call context, not passed by the caller"
+    );
+    assert_eq!(cancel_out["cancel_note"], json!(prose));
+    assert_eq!(
+        cancel_out["cancel"]["cancelled_jobs"].as_array().map(|j| !j.is_empty()),
+        Some(true),
+        "the worker attempt must be cancelled: {cancel_out}"
+    );
+
+    // (a) the persisted record carries the machine-readable cause,
+    // (b) it carries the requesting actor, and the prose is a separate note.
+    let (_, doc, _) = find_assignment(&client, owner, &asgn_id).unwrap().unwrap();
+    assert_eq!(doc["status"], json!("cancelled"));
+    assert_eq!(doc["cancel_cause"], json!("coordinator_cancel"));
+    assert_eq!(
+        doc["cancel_actor"],
+        json!({
+            "conversation_id": "coord-cancel",
+            "turn_id": "task-coord-cancel",
+            "tool": "cancel_project_work",
+        })
+    );
+    assert_eq!(doc["cancel_note"], json!(prose));
+    assert_eq!(
+        doc["cancel_reason"],
+        json!(
+            "cancelled (coordinator_cancel) by conversation=coord-cancel \
+             turn=task-coord-cancel tool=cancel_project_work note=the stop that is in effect"
+        ),
+        "the attempt's abort reason must render cause plus actor"
+    );
+
+    // (c) the Coordinator-visible settlement renders the cause, not raw prose.
+    let scope = json!({
+        "owner": owner,
+        "assignmentId": asgn_id,
+        "parentConversationId": "coord-cancel",
+        "projectPath": proj_str,
+        "workspace": del_out["workspace"],
+        "branch": del_out["branch"],
+        "title": "Lexer rewrite",
+    });
+    settle_delegated_worker_turn(
+        &client,
+        owner,
+        &worker_conv,
+        &scope,
+        "cancelled",
+        "",
+        Some("attempt stopped"),
+        &root,
+    );
+    let turns = client
+        .query(
+            "turn.list",
+            json!({
+                "conversation_id": "coord-cancel",
+                "user_id": owner,
+                "include_projection": true,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let notice = turns.to_string();
+    assert!(
+        notice.contains(
+            "Cancellation: cancelled (coordinator_cancel) by conversation=coord-cancel \
+             turn=task-coord-cancel tool=cancel_project_work"
+        ),
+        "the settlement must render the structured cause and actor, got {turns}"
+    );
+    assert!(
+        !notice.contains("Cancellation: cancelled (coordinator_cancel) by conversation=coord-cancel turn=task-coord-cancel tool=cancel_project_work note="),
+        "the settlement reports the cause, not the caller's prose, got {turns}"
+    );
+}
+
+/// Acceptance 2: a call with only a free-text reason still records the prose,
+/// but the cause is present and explicit (`unspecified`) — no silent nulls —
+/// and an unknown cause is refused with the allowed set named.
+#[test]
+fn deliverable_9_a_free_text_only_cancel_records_an_explicit_unspecified_cause() {
+    let owner = 110u64;
+    let db = IsolatedTofuDb::start("d9b", owner);
+    let client = db.client();
+    let root = temp_dir("d9b-data");
+    let proj = root.join("repo-cancel-free");
+    init_git_repo(&proj);
+    let proj_str = normalize_project_path(&proj.to_string_lossy());
+    create_conv(
+        &client,
+        owner,
+        "coord-free",
+        &proj_str,
+        "project_coordinator_l1",
+    );
+    bind_project(&client, owner, &proj_str, "coord-free");
+
+    let port = make_port(
+        Arc::clone(&client),
+        owner,
+        proj.clone(),
+        root.clone(),
+        "coord-free",
+        SessionRole::ProjectCoordinatorL1,
+    );
+
+    let (_, del_out) = call_tool(
+        &port,
+        "delegate_project_work",
+        json!({
+            "objective": "Add lexer fuzz tests",
+            "title": "Lexer fuzz",
+            "project_path": proj_str,
+            "idempotency_key": "idem-cancel-2",
+        }),
+    );
+    let asgn_id = del_out["assignment_id"].as_str().unwrap().to_owned();
+
+    // An unknown cause is refused and names the closed set; nothing is written.
+    let (unknown_err, unknown_out) = call_tool(
+        &port,
+        "cancel_project_work",
+        json!({"assignment_id": asgn_id, "cause": "the stop that is in effect"}),
+    );
+    assert!(unknown_err, "an unknown cause must be refused: {unknown_out}");
+    let refusal = unknown_out["raw"].as_str().unwrap_or("").to_owned();
+    assert!(
+        refusal.contains("unknown cancellation cause")
+            && refusal.contains(
+                "allowed causes: coordinator_cancel, superseded, user_stop, budget, unspecified"
+            ),
+        "refusal must list the allowed causes, got {refusal}"
+    );
+    let (_, pending, _) = find_assignment(&client, owner, &asgn_id).unwrap().unwrap();
+    assert_ne!(
+        pending["status"],
+        json!("cancelled"),
+        "a refused cancellation must not cancel the assignment"
+    );
+
+    // Free-text only: the prose is kept as a note, the cause is explicit.
+    let (cancel_err, cancel_out) = call_tool(
+        &port,
+        "cancel_project_work",
+        json!({"assignment_id": asgn_id, "reason": "owner changed priorities"}),
+    );
+    assert!(!cancel_err, "cancel_project_work failed: {cancel_out}");
+    let (_, doc, _) = find_assignment(&client, owner, &asgn_id).unwrap().unwrap();
+    assert_eq!(doc["status"], json!("cancelled"));
+    assert_eq!(
+        doc["cancel_cause"],
+        json!("unspecified"),
+        "a prose-only cancellation records an explicit cause, never a null"
+    );
+    assert_eq!(doc["cancel_note"], json!("owner changed priorities"));
+    assert_eq!(
+        doc["cancel_reason"],
+        json!(
+            "cancelled (unspecified) by conversation=coord-free turn=task-coord-free \
+             tool=cancel_project_work note=owner changed priorities"
+        )
+    );
+    assert_eq!(
+        doc["cancel_actor"],
+        json!({
+            "conversation_id": "coord-free",
+            "turn_id": "task-coord-free",
+            "tool": "cancel_project_work",
+        })
+    );
+}

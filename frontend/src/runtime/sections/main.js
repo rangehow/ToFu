@@ -55,7 +55,7 @@ function _reasoningOptionsFor(selection) {
   const ref = selection.modelRef;
   return projectReasoningControl(_reasoningControls,
     ref?.model_id && ref.model_id !== selection.model ? null : ref,
-    selection.preferredProviderId || '',
+    selection.preferredProviderId || (selection._modelIsProvisional && typeof serverProvider !== 'undefined' ? serverProvider : '') || '',
     /* The composer can display a model with no confirmed v2 ref yet: a
      * provisional server default painted before modelRef is resolved, or a
      * fresh conversation that never stored one. A null ref would project
@@ -144,11 +144,12 @@ function _applyModelUI(modelId) {
   const _extRuntime = !_provisional && config.externalRuntime && typeof config.externalRuntime === 'object'
     ? config.externalRuntime : null;
   const _matchedRow = _registeredModels.find(m => m.model_id === modelId
-    && Boolean(m.external_runtime) === Boolean(_extRuntime));
+    && Boolean(m.external_runtime) === Boolean(_extRuntime))
+    || _registeredModels.find(m => m.model_id === modelId);
   const brand = _extRuntime
     ? (_matchedRow?.brand || _extRuntime.subscription || 'antigravity')
     : (typeof _modelBrand === 'function'
-      ? _modelBrand(modelId)
+      ? _modelBrand(modelId, _matchedRow?.creator_id)
       : (typeof _detectBrand === 'function' ? _detectBrand(modelId) : 'generic'));
   const shortName = (_matchedRow && _matchedRow.display_name && _matchedRow.display_name !== _matchedRow.model_id)
     ? _matchedRow.display_name

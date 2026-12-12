@@ -316,16 +316,24 @@ impl CompiledAuthority {
                 .map(|(aid, _)| aid.as_str())
                 .collect();
             let mut wire_matches: Vec<&Value> = Vec::new();
+            let mut seen_oids: BTreeSet<&str> = BTreeSet::new();
             if let Some(deps) = self.document.get("deployments").and_then(Value::as_array) {
                 for dep in deps {
                     let wire = dep
                         .get("wire_model_id")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    if wire != text {
+                    let effort_match = dep
+                        .get("effort_wire_ids")
+                        .and_then(Value::as_object)
+                        .is_some_and(|ew| ew.values().any(|v| v.as_str() == Some(text)));
+                    if wire != text && !effort_match {
                         continue;
                     }
                     let oid = dep.get("offering_id").and_then(Value::as_str).unwrap_or("");
+                    if !seen_oids.insert(oid) {
+                        continue;
+                    }
                     if let Some(offering) = self.offerings.get(oid) {
                         let aid = offering
                             .get("provider_access_id")
@@ -334,6 +342,24 @@ impl CompiledAuthority {
                         if access_ids.contains(aid) {
                             wire_matches.push(offering);
                         }
+                    }
+                }
+            }
+            if wire_matches.is_empty() {
+                for offering in self.offerings.values() {
+                    if offering.get("identity_state").and_then(Value::as_str)
+                        != Some("pending_identity")
+                    {
+                        continue;
+                    }
+                    let aid = offering
+                        .get("provider_access_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if access_ids.contains(aid)
+                        && offering.get("pending_model_id").and_then(Value::as_str) == Some(text)
+                    {
+                        wire_matches.push(offering);
                     }
                 }
             }
@@ -405,6 +431,95 @@ impl CompiledAuthority {
             });
         }
         if matches.is_empty() {
+            // Fall back to unique deployment wire_model_id / effort_wire_ids match
+            // (for legacy saved CLI wire IDs such as `opencode/muse-ember-1.1-free`
+            // or `gemini-4-neon-high`) and pending_identity Offerings.
+            let mut fallback_offerings: Vec<(String, &Value)> = Vec::new();
+            let mut seen_fallback_oids: BTreeSet<String> = BTreeSet::new();
+            if let Some(deps) = self.document.get("deployments").and_then(Value::as_array) {
+                for dep in deps {
+                    let wire = dep
+                        .get("wire_model_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let effort_match = dep
+                        .get("effort_wire_ids")
+                        .and_then(Value::as_object)
+                        .is_some_and(|ew| ew.values().any(|v| v.as_str() == Some(text)));
+                    if wire != text && !effort_match {
+                        continue;
+                    }
+                    let oid = dep.get("offering_id").and_then(Value::as_str).unwrap_or("");
+                    if let Some(offering) = self.offerings.get(oid) {
+                        let aid = py_text_or_empty(offering.get("provider_access_id"));
+                        let pid = self
+                            .accesses
+                            .get(&aid)
+                            .map(|a| py_text_or_empty(a.get("provider_id")))
+                            .unwrap_or_default();
+                        if (!preferred.is_empty() && pid != preferred) || pid.is_empty() {
+                            continue;
+                        }
+                        if seen_fallback_oids.insert(oid.to_owned()) {
+                            fallback_offerings.push((pid, offering));
+                        }
+                    }
+                }
+            }
+            if fallback_offerings.is_empty() {
+                for offering in self.offerings.values() {
+                    if offering.get("identity_state").and_then(Value::as_str)
+                        != Some("pending_identity")
+                    {
+                        continue;
+                    }
+                    if offering.get("pending_model_id").and_then(Value::as_str) != Some(text) {
+                        continue;
+                    }
+                    let oid = py_text_or_empty(offering.get("offering_id"));
+                    let aid = py_text_or_empty(offering.get("provider_access_id"));
+                    let pid = self
+                        .accesses
+                        .get(&aid)
+                        .map(|a| py_text_or_empty(a.get("provider_id")))
+                        .unwrap_or_default();
+                    if (!preferred.is_empty() && pid != preferred) || pid.is_empty() {
+                        continue;
+                    }
+                    if seen_fallback_oids.insert(oid) {
+                        fallback_offerings.push((pid, offering));
+                    }
+                }
+            }
+            if fallback_offerings.len() == 1 {
+                let (pid, offering) = fallback_offerings.remove(0);
+                if offering.get("identity_state").and_then(Value::as_str)
+                    == Some("pending_identity")
+                {
+                    return Ok(NativeModelSelection {
+                        model: None,
+                        provider_offering: Some(ProviderOfferingRef {
+                            provider_id: pid.clone(),
+                            offering_id: py_text_or_empty(offering.get("offering_id")),
+                        }),
+                        preferred_provider_id: if preferred.is_empty() {
+                            pid
+                        } else {
+                            preferred.to_owned()
+                        },
+                    });
+                }
+                let mref = ModelRef::from_value(offering.get("model"), "model")?;
+                return Ok(NativeModelSelection {
+                    model: Some(mref),
+                    provider_offering: None,
+                    preferred_provider_id: if preferred.is_empty() {
+                        pid
+                    } else {
+                        preferred.to_owned()
+                    },
+                });
+            }
             return Err(RoutingError::routing(format!(
                 "model {} is not registered",
                 py_repr_str(text)

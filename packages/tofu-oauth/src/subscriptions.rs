@@ -316,6 +316,13 @@ pub fn classify_provider(
     if let Some(sub_id) = subscription_id_from_credit_provider(trimmed) {
         return ("subscription_api_credit", Some(sub_id));
     }
+    if let Some(sub_id) = trimmed.strip_prefix("local_cli:").filter(|s| !s.is_empty()) {
+        let linked = match sub_id {
+            "opencode" => "opencode_go".to_owned(),
+            other => canonical_subscription_id(other),
+        };
+        return ("subscription_primary", Some(linked));
+    }
     if matches!(trimmed, "oauth_codex" | "oauth_claude" | "oauth_kimi") {
         return (
             "subscription_primary",
@@ -627,6 +634,22 @@ pub fn build_plan_specs_from_templates(templates: &[Value]) -> Vec<Value> {
             .and_then(Value::as_object)
             .map(|cs| py_str_or_empty(cs.get("url")))
             .unwrap_or_default();
+        let mut access_methods = vec![json!({
+            "method": PLAN_KEY_METHOD,
+            "supported_runtimes": [TOFU_RUNTIME],
+            "multi_account": true,
+            "credential_owner": CREDENTIAL_PLAN,
+            "availability": AVAILABILITY_AVAILABLE,
+        })];
+        if key == "opencode_go" {
+            access_methods.push(json!({
+                "method": LOCAL_CLI_METHOD,
+                "supported_runtimes": ["opencode_acp"],
+                "multi_account": false,
+                "credential_owner": CREDENTIAL_VENDOR_CLI,
+                "availability": AVAILABILITY_AVAILABLE,
+            }));
+        }
         specs.push(json!({
             "provider_id": key,
             "name": name,
@@ -636,15 +659,7 @@ pub fn build_plan_specs_from_templates(templates: &[Value]) -> Vec<Value> {
             "key_console_url": key_console_url,
             "terms_url": terms_url,
             "account_provider": "",
-            "access_methods": [
-                {
-                    "method": PLAN_KEY_METHOD,
-                    "supported_runtimes": [TOFU_RUNTIME],
-                    "multi_account": true,
-                    "credential_owner": CREDENTIAL_PLAN,
-                    "availability": AVAILABILITY_AVAILABLE,
-                }
-            ]
+            "access_methods": access_methods
         }));
     }
     specs

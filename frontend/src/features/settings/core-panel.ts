@@ -30,6 +30,9 @@ interface ProjectedModelEntry {
     creator_id?: string;
     offering_id?: string;
     pending_identity?: boolean;
+    unregistered?: boolean;
+    free_tier?: boolean;
+    is_local_cli?: boolean;
   };
   provider: {
     id: string;
@@ -37,6 +40,8 @@ interface ProjectedModelEntry {
     name: string;
     brand: string;
     enabled: boolean;
+    free_tier?: boolean;
+    is_local_cli?: boolean;
   };
   provIdx: number;
   modelIdx: number;
@@ -110,8 +115,13 @@ function getAllModels(): ProjectedModelEntry[] {
   const providers = new Map((routing.providers || []).map((row) => [row.provider_id, row] as const));
   const accesses = new Map((routing.provider_accesses || []).map((row) => [row.provider_access_id, row] as const));
   const baseUrls = new Map<string, string[]>();
+  const localCliAccessIds = new Set<string>();
   for (const connection of routing.connections || []) {
-    if (!connection.provider_access_id || !connection.base_url) continue;
+    if (!connection.provider_access_id) continue;
+    if (connection.protocol === 'local_cli' && connection.enabled !== false) {
+      localCliAccessIds.add(connection.provider_access_id);
+    }
+    if (!connection.base_url) continue;
     const urls = baseUrls.get(connection.provider_access_id) || [];
     urls.push(connection.base_url);
     baseUrls.set(connection.provider_access_id, urls);
@@ -119,27 +129,49 @@ function getAllModels(): ProjectedModelEntry[] {
   const models = new Map((routing.models || []).map((row) => [
     (row.creator_id || '') + '\0' + (row.model_id || ''), row,
   ] as const));
-  const suppliedOfferingIds = new Set(
-    (routing.deployments || []).map((row) => row.offering_id),
-  );
+  const suppliedOfferingIds = new Set<string>();
+  const freeDeploymentOfferingIds = new Set<string>();
+  for (const dep of routing.deployments || []) {
+    suppliedOfferingIds.add(dep.offering_id);
+    if (dep.free_tier) freeDeploymentOfferingIds.add(dep.offering_id);
+  }
   (routing.offerings || []).forEach((offering, offeringIndex) => {
     const access = accesses.get(offering.provider_access_id);
     const provider = access && providers.get(access.provider_id);
     if (!access || !provider || access.enabled === false || offering.stale ||
         offering.enabled === false || !suppliedOfferingIds.has(offering.offering_id)) return;
+    const isLocalCli = localCliAccessIds.has(access.provider_access_id)
+      || provider.provider_id.startsWith('local_cli:');
+    const isFree = Boolean(offering.free_tier) || freeDeploymentOfferingIds.has(offering.offering_id);
     const ref = offering.model || {};
-    const official = models.get((ref.creator_id || '') + '\0' + (ref.model_id || ''));
-    // Bare server-config defaults cannot encode a Provider+Offering identity;
-    // pending identity is exposed only by the Provider-scoped quarantine
-    // section of the model-first chat picker.
-    if (!official) return;
-    const projectedModel = Object.assign({}, official, {
-      model_id: official.model_id,
-      creator_id: official.creator_id,
-      capabilities: offering.capabilities || [],
-      offering_id: offering.offering_id,
-      pending_identity: false,
-    });
+    const official = offering.identity_state !== 'pending_identity'
+      ? models.get((ref.creator_id || '') + '\0' + (ref.model_id || ''))
+      : undefined;
+    if (official && official.registration_state === 'disabled') return;
+    const pendingModelId = String(offering.pending_model_id || '').trim();
+    if (!official && !pendingModelId) return;
+    const projectedModel = official
+      ? Object.assign({}, official, {
+          model_id: official.model_id,
+          creator_id: official.creator_id,
+          capabilities: offering.capabilities || [],
+          offering_id: offering.offering_id,
+          pending_identity: false,
+          unregistered: Boolean(official.registration_state && official.registration_state !== 'ready'),
+          free_tier: isFree,
+          is_local_cli: isLocalCli,
+        })
+      : {
+          model_id: pendingModelId,
+          display_name: pendingModelId,
+          creator_id: '',
+          capabilities: offering.capabilities || ['text'],
+          offering_id: offering.offering_id,
+          pending_identity: true,
+          unregistered: true,
+          free_tier: isFree,
+          is_local_cli: isLocalCli,
+        };
     const identity = resolveProviderIdentity({
       providerId: provider.provider_id, name: provider.name,
       displayName: access.display_name, brand: provider.brand,
@@ -151,6 +183,8 @@ function getAllModels(): ProjectedModelEntry[] {
       name: providerIdentityLabel(identity, t),
       brand: identity.brand,
       enabled: (access.enabled as boolean | undefined) !== false,
+      free_tier: isFree,
+      is_local_cli: isLocalCli,
     };
     result.push({
       model: projectedModel,

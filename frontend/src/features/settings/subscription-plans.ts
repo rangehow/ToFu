@@ -13,6 +13,8 @@ import {mountSubscriptionAccounts, unmountSubscriptionAccounts} from './oauth-ac
 import {kimiCodeLogin} from './kimi-code-login';
 import {currentSettingsReadSession} from './panel-read-session';
 import {mountSubscriptionApiCredit, unmountSubscriptionApiCredit} from './subscription-api-credit';
+import {mountOpencodeCliCard, prepareOpencodeDetail} from './opencode-card';
+import type {LifecycleScope} from '../../lifecycle';
 
 interface Globals {
   _stgModelRouting?: {providers: Array<{provider_id: string}>; provider_accesses: Array<{provider_id: string; provider_access_id: string}>; offerings: Array<{provider_access_id: string; identity_state?: string; model?: {creator_id: string; model_id: string}}>};
@@ -28,6 +30,7 @@ let generation = 0;
 let specs: subscription[] = [];
 const directoryByProvider = new Map<string, subscription>();
 const directoryListeners = new Set<() => void>();
+const cliCardScopes = new Map<string, LifecycleScope>();
 let ports: SubscriptionPlanPorts | null = null;
 
 function notifyDirectory(): void {
@@ -138,13 +141,33 @@ function card(spec: subscription): HTMLElement {
   const accounts = document.createElement('div');
   accounts.className = 'oauth-plan-accounts';
   accounts.id = `oauthPlanAccounts-${spec.provider}`;
+  const cliHost = spec.provider === 'opencode_go' ? (() => {
+    const el = document.createElement('section');
+    el.className = 'oauth-cli-host';
+    el.id = `oauthPlanCli-${spec.provider}`;
+    return el;
+  })() : null;
   const creditHost = document.createElement('div');
   creditHost.className = 'oauth-credit-host';
   creditHost.id = `oauthPlanCredit-${spec.provider}`;
-  root.append(accounts, creditHost);
+  if (cliHost) root.append(accounts, cliHost, creditHost);
+  else root.append(accounts, creditHost);
   root.dataset.accountBadge = '1';
   // The inventory is mounted on first open, never for every card in the grid.
   (root as HTMLElement & {prepareAccounts?: () => void}).prepareAccounts = () => {
+    if (cliHost) {
+      if (!cliCardScopes.has(spec.provider)) {
+        const session = currentSettingsReadSession();
+        if (session?.isCurrent()) {
+          const scope = mountOpencodeCliCard(cliHost, session);
+          cliCardScopes.set(spec.provider, scope);
+          scope.add(() => {
+            if (cliCardScopes.get(spec.provider) === scope) cliCardScopes.delete(spec.provider);
+          });
+        }
+      }
+      prepareOpencodeDetail();
+    }
     if (accounts.dataset.mounted === '1') return;
     accounts.dataset.mounted = '1';
     const creditHandle = mountSubscriptionApiCredit(creditHost, {
@@ -180,6 +203,8 @@ function render(next: subscription[]): void {
     if (accounts) unmountSubscriptionAccounts(provider, accounts);
     const creditHost = existing.querySelector<HTMLElement>('.oauth-credit-host');
     if (creditHost) unmountSubscriptionApiCredit(provider, creditHost);
+    cliCardScopes.get(provider)?.destroy();
+    cliCardScopes.delete(provider);
   }
   specs = next;
   host.replaceChildren(...next.map(card));
@@ -241,6 +266,8 @@ function close(): void {
       if (accounts) unmountSubscriptionAccounts(provider, accounts);
       const creditHost = existing.querySelector<HTMLElement>('.oauth-credit-host');
       if (creditHost) unmountSubscriptionApiCredit(provider, creditHost);
+      cliCardScopes.get(provider)?.destroy();
+      cliCardScopes.delete(provider);
     }
   }
   host?.replaceChildren();

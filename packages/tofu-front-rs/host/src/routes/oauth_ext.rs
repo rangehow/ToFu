@@ -226,6 +226,20 @@ async fn update_antigravity_binding(
     }
 
     if ready {
+        if let Some(models) = result.get("models").and_then(Value::as_array) {
+            if !models.is_empty() {
+                super::oauth::sync_local_cli_catalog_into_authority(
+                    routes,
+                    owner,
+                    "acp",
+                    "antigravity",
+                    "Antigravity (CLI)",
+                    "antigravity",
+                    models,
+                )
+                .await;
+            }
+        }
         result["account"] = json!({"account_id":updated["account_id"],"verified_at":verified_at});
         result["quota"] =
             json!({"source":"provider_api","status":"unavailable","reason":"cli_usage_only"});

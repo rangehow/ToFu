@@ -31,28 +31,49 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
   const icon = document.createElement('span'); icon.className = 'ps-dd-icon'; icon.innerHTML = ports.icon(ports.brand(model), 14) || '✦';
   const name = document.createElement('span'); name.className = 'ps-dd-label'; name.textContent = label; name.title = model.model_id;
   choose.append(icon, name);
+  const badgeText = (key: string, fallback: string) => {
+    const value = ports.text(key);
+    return value && value !== key ? value : fallback;
+  };
+  const freeLabel = badgeText('modelPicker.freeBadge', 'Free');
+  const unregLabel = badgeText('modelPicker.unregisteredBadge', 'Unregistered');
+  const addBadge = (cls: string, text: string) => {
+    const el = document.createElement('span');
+    el.className = 'ps-dd-model-badge ' + cls;
+    el.textContent = text;
+    choose.append(el);
+  };
+  if (model.free_tier) addBadge('ps-dd-model-badge--free', freeLabel);
+  if (model.unregistered || model.pending_identity) addBadge('ps-dd-model-badge--unreg', unregLabel);
   if (model.availability === 'no_route') {
     const notice = document.createElement('span'); notice.className = 'ps-dd-provider-tag';
     // External runtimes report no_route when the resident engine predates
     // CLI-backed turns; say so plainly instead of the generic unavailable.
-    const outdated = model.external_runtime ? ports.text('modelPicker.runtimeOutdated') : '';
-    notice.textContent = outdated && outdated !== 'modelPicker.runtimeOutdated'
-      ? outdated : ports.text('mobile.depthUnavailable');
+    notice.textContent = model.external_runtime
+      ? badgeText('modelPicker.runtimeOutdated', ports.text('mobile.depthUnavailable'))
+      : ports.text('mobile.depthUnavailable');
     choose.title = notice.textContent;
     choose.append(notice);
   }
   row.append(choose);
   if (!disabled) row.onclick = () => select(model);
+  const opts = model.provider_options || [];
   const haystack = [label, model.model_id, model.creator_name || '',
     model.provider_name || '', model.external_runtime?.subscription || '',
-    ...(model.provider_options || []).map(option => option.provider_name), options.extraSearch || ''].join(' ').toLowerCase();
+    (model.free_tier || opts.some(o => o.free_tier)) ? `free 免费 ${freeLabel}` : '',
+    (model.is_local_cli || model.external_runtime || opts.some(o => o.is_local_cli)) ? 'cli' : '',
+    (model.unregistered || model.pending_identity) ? `unregistered 未注册 ${unregLabel}` : '',
+    ...opts.map(option => option.provider_name), options.extraSearch || ''].join(' ').toLowerCase();
   row.dataset.search = haystack;
   const view: ModelRowView = { model, element: row, refresh(selection = ports.selection()) {
     const active = isCurrentModel(model, selection);
     row.classList.toggle('active', active); choose.setAttribute('aria-pressed', String(active));
     if (view.chipLabel) {
-      const name = model.provider_options?.find(option => option.provider_id === preferredProvider(model, selection))?.provider_name || '自动服务商';
-      view.chipLabel.textContent = name; view.chipLabel.title = name;
+      const matchedOpt = model.provider_options?.find(option => option.provider_id === preferredProvider(model, selection));
+      const chipText = matchedOpt
+        ? (matchedOpt.free_tier && !model.free_tier ? `${matchedOpt.provider_name} · ${freeLabel}` : matchedOpt.provider_name)
+        : '自动服务商';
+      view.chipLabel.textContent = chipText; view.chipLabel.title = chipText;
     }
   } };
   /* One source surface for every route kind. A registered Model with several

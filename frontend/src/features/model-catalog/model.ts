@@ -151,9 +151,9 @@ export function buildVendorGroups(
 
   const rows: ModelCatalogRow[] = [];
   for (const model of document.models) {
-    // Persisted drafts belong to admission and research, not the official
-    // registry. Legacy unmarked rows remain visible pending classification.
-    if (model.registration_state && model.registration_state !== 'ready') continue;
+    // Surface pending_metadata / pending_validation models with their
+    // informational badge; hide only explicitly disabled models.
+    if (model.registration_state === 'disabled') continue;
     const creator = creators.get(model.creator_id);
     const creatorLabel = creator?.name || model.creator_id;
     const vendor = detectVendor(model.creator_id, creatorLabel, model.model_id);

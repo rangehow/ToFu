@@ -40,3 +40,13 @@ pub fn default_conversation_model(saved: &Map<String, Value>) -> String {
     .unwrap_or_default()
     .to_owned()
 }
+
+pub fn default_conversation_provider(saved: &Map<String, Value>) -> String {
+    saved
+        .get("model_defaults")
+        .and_then(|defaults| defaults.get("default_provider_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned()
+}

@@ -607,9 +607,19 @@ pub(in crate::routes) fn resolve_conv_settings_map(
     let preferred_provider_id = if external_runtime.is_some() {
         String::new()
     } else {
-        py_truthy_str(choice.get("preferredProviderId"))
+        let explicit = py_truthy_str(choice.get("preferredProviderId"))
             .trim()
-            .to_owned()
+            .to_owned();
+        if !explicit.is_empty() {
+            explicit
+        } else if !json_val_truthy(conv.get("model"))
+            && !json_val_truthy(conv.get("modelRef"))
+            && !json_val_truthy(conv.get("externalRuntime"))
+        {
+            py_truthy_str(ov.get("serverProvider")).trim().to_owned()
+        } else {
+            String::new()
+        }
     };
     let legacy_depth = extract_legacy_thinking_depth(raw_model_owned.as_ref());
     let raw_image_count = conv

@@ -145,6 +145,22 @@ setRuntimeService('_openSubscriptionFromProvider', (subscriptionId: string) => {
   switcher?.('oauth');
   openSubscriptionDetail(subscriptionId);
 });
+setRuntimeService('_openProviderFromSubscription', (providerId: string) => {
+  const registry = featureRegistry as unknown as {
+    switchSettingsTab?: (tabId: string) => void;
+    _setProviderSourceFilter?: (role: string) => void;
+    _hydrateModelRoutingProviderCard?: (card: HTMLElement) => void;
+  };
+  registry.switchSettingsTab?.('api');
+  registry._setProviderSourceFilter?.('all');
+  const cards = Array.from(document.querySelectorAll<HTMLDetailsElement>('.stg-provider-card-v2'));
+  const target = cards.find(card => card.dataset.providerId === providerId);
+  if (target) {
+    target.open = true;
+    registry._hydrateModelRoutingProviderCard?.(target);
+    target.scrollIntoView({behavior: 'smooth', block: 'start'});
+  }
+});
 
 // Creator/Model is a lazy, typed, read-only Settings owner. The retained
 // adapter passes only the v2 document; the feature's public type intentionally

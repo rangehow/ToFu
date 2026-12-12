@@ -134,11 +134,9 @@ function renderModelCatalogTab(): void {
       creator_id: creator.creator_id,
       name: creator.name,
     })),
-    // Drafts are persisted for admission/research but are not official
-    // registrations. Do not present provider-derived pending rows as Models.
-    // Older unmarked rows remain visible until their migration classifies them.
-    models: (routing.models || []).filter((model) => !model.registration_state
-      || model.registration_state === 'ready').map((model) => {
+    // Include pending_metadata / pending_validation models with their
+    // informational registration badge; only explicitly disabled models hide.
+    models: (routing.models || []).filter((model) => model.registration_state !== 'disabled').map((model) => {
       // Derived vendor knowledge (release_date, official_pricing) is stamped
       // by the backend at the read boundary; forward both verbatim so the
       // typed feature can fall back to the official price table when the

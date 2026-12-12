@@ -13,10 +13,19 @@ export interface ExternalRuntimeCatalogEntry {
   refreshing?: boolean;
   models?: ReadonlyArray<{ id: string; name?: string; free?: boolean }>;
 }
-export interface ProviderOption { provider_id: string; provider_name: string; offering_id?: string; brand?: string; availability?: ChatAvailability }
+export interface ProviderOption {
+  provider_id: string;
+  provider_name: string;
+  offering_id?: string;
+  brand?: string;
+  availability?: ChatAvailability;
+  free_tier?: boolean;
+  is_local_cli?: boolean;
+}
 export interface PickerModel extends FoldableModelEntry {
   model_id: string; display_name?: string; creator_id?: string; creator_name?: string; provider_id?: string; provider_name?: string;
   offering_id?: string; brand?: string; routing_v2?: boolean; pending_identity?: boolean;
+  unregistered?: boolean; free_tier?: boolean; is_local_cli?: boolean;
   external_runtime?: ExternalRuntimeSelection;
   capabilities?: readonly string[]; thinking_default?: boolean; provider_options?: ProviderOption[];
   availability?: ChatAvailability;

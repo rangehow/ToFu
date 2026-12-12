@@ -3,6 +3,7 @@
 
 pub mod candidate;
 pub mod catalog;
+pub mod cli_catalog;
 pub mod controls;
 pub mod creator_identity;
 pub mod display_names;

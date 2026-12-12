@@ -440,7 +440,7 @@ fn dispatch_v4<'a>(
         "motion" => Some(Box::pin(motion::handle(routes, m, p, q, h, b, auth, rid))),
         "myday" => Some(Box::pin(myday::handle(routes, m, p, h, b, auth, rid))),
         "oauth" => Some(Box::pin(async move {
-            if let Some(resp) = oauth::handle(routes, m, p, h, b, auth, rid).await {
+            if let Some(resp) = oauth::handle(routes, m, p, q, h, b, auth, rid).await {
                 return Some(resp);
             }
             if let Some(resp) = oauth_ext::handle(routes, m, p, q, h, b, auth, rid).await {

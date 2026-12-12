@@ -168,6 +168,20 @@ pub struct AbortLookup {
     pub unregistered: bool,
 }
 
+/// The `cause` a restart stamps on the settlement of an attempt it interrupted
+/// (`stop_verdict`): the value a successor reads back as `_resumeSource.cause`.
+pub const SERVER_RESTART_CAUSE: &str = "server_restart";
+
+/// True when `cause` names a restart: the restart settlement cause above, or
+/// any registered reason a restart stamps (`planned_restart`,
+/// `server_shutdown`, `restart_recovery`). A person's stop is never one, so a
+/// mutating effect it interrupted stays uncertain.
+pub fn names_restart(cause: &str) -> bool {
+    !cause.is_empty()
+        && (cause == SERVER_RESTART_CAUSE
+            || abort_cause(cause).cause.initiator == AbortInitiator::ServerRestart)
+}
+
 /// The registered cause of an abort reason; a person's Stop when none was
 /// stamped or the stamp has no row.
 ///

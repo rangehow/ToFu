@@ -28,9 +28,9 @@ process composes the domain crates documented in
 | Process identity proof | `packages/tofu-process-identity/` |
 
 The launch scripts are `supervisor.sh`, `scripts/release_server.sh`,
-`scripts/smoke_server.sh`, `install.sh`, `Dockerfile` and
-`docker-compose.yml`. They are thin launchers over the Rust binaries; they do
-not implement lifecycle policy.
+`scripts/deploy_receipt.sh`, `scripts/smoke_server.sh`, `install.sh`,
+`Dockerfile` and `docker-compose.yml`. They are thin launchers over the Rust
+binaries; they do not implement lifecycle policy.
 
 ## Assembly and lifecycle
 
@@ -240,6 +240,45 @@ mismatch or smoke failure switches back to the previous release. `--require-clea
 refuses a publication from a modified checkout. `--manager <binary>` publishes
 the manager too; `supervisor.sh` prefers that published manager over
 `target/release` so a concurrent build cannot replace the lifecycle owner.
+
+## Deploy receipts: published is not verified
+
+The publish is a flip of a symlink, and it happens before the restart and
+before the smoke gate. A deploy killed in between (SIGKILL, host restart, an
+operator ^C) used to leave a release that was *live* and *unaudited* with no
+record of it at all: no exit status, no smoke result, no restart, and the only
+recovery was to reconstruct the flow from pids and journald.
+
+Every slot now carries `data/releases/<sha256>/deploy-receipt.json`
+(`scripts/deploy_receipt.sh`, schema `tofu.deploy-receipt/v1`, written
+temp-file + `fsync` + `rename` + directory `fsync` so a reader sees a complete
+document or none). The writer moves the receipt only *after* the step it names:
+
+| state | written after | trusted as verified |
+| --- | --- | --- |
+| `started` | the slot directory is being populated (`current` still old) | no |
+| `published` | `current` was switched to this slot | no |
+| `restarting` | a supervisor restart was requested for this slot | no |
+| `verified` | the live worker served this exact digest and `smoke_server.sh` passed | yes |
+| `failed`, `rolled-back` | the deploy gave up / restored the previous release | no |
+
+`packages/tofu-manager/src/deploy_receipt.rs` reads the receipt of the slot
+`current` names and verifies the binding (slot name, `manifest.sha256`,
+`manifest.sourceRevision`, `finishedAt`, `smoke.ran && smoke.ok`). A slot with
+no receipt — every release published before this contract existed — reads as
+`unverified`/`no-receipt`, not as verified. The verdict is projected as
+`releaseVerification` in the manager `/status` document and inside
+`workerRuntime.releaseVerification`, the manager logs a warning when it is about
+to serve an unverified release, `supervisor.sh` warns when its release pin would
+serve one, and `scripts/deploy_local.sh --status` prints the trust line, so an
+unverified release is visible instead of silently trusted. `scripts/deploy_receipt.sh show`
+prints the same verdict from the shell (exit 0 verified, 3 unverified/absent),
+and the Rust tests drive both readers over the same trees so they cannot drift.
+
+`release_server.sh --no-restart` leaves the slot `published` on purpose; the
+caller that performs the restart and the smoke gate (`scripts/deploy_local.sh`)
+owns the `confirm` transition. A deploy that ends without it stays `published`
+— which is exactly what a killed deploy looks like.
 
 ## Writable path selection
 

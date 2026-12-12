@@ -260,6 +260,38 @@ mod linux {
         };
     }
 
+    /// Standard system roots granted read+exec when a directory cannot be listed.
+    ///
+    /// A parent that refuses `read_dir` (nested Landlock rulesets, containers,
+    /// strict ACLs) must not collapse the whole read allowance to nothing: that
+    /// would make every `run_command` child fail `execve` with `EACCES`. Granting
+    /// these well-known roots individually keeps toolchains usable while still
+    /// withholding the sensitive subpaths.
+    const SYSTEM_READ_ROOTS: &[&str] = &[
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib32",
+        "/lib64",
+        "/etc",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/run",
+        "/var",
+        "/tmp",
+        "/opt",
+        "/nix",
+        "/snap",
+        "/boot",
+        "/srv",
+        "/media",
+        "/mnt",
+        "/home",
+        "/root",
+    ];
+
     /// Add read+exec access to `parent` subtree while withholding `excluded`
     /// children by enumerating non-excluded siblings (one level at a time down
     /// to each excluded target).
@@ -284,8 +316,22 @@ mod linux {
         }
         // Directory contains a sensitive descendant: do NOT grant recursive read on
         // the directory itself; instead recurse into non-excluded children.
-        let Ok(entries) = std::fs::read_dir(&canon_root) else {
-            return;
+        let entries = match std::fs::read_dir(&canon_root) {
+            Ok(entries) => entries,
+            Err(_) => {
+                // The directory cannot be listed (nested Landlock ruleset, container
+                // runtime, or strict ACL). Grant the well-known system roots beneath it
+                // one by one instead of granting nothing, so a host whose `/` is not
+                // listable still gets a usable read+exec allowlist.
+                for candidate in SYSTEM_READ_ROOTS {
+                    let path = Path::new(candidate);
+                    if path == canon_root || !path.starts_with(&canon_root) {
+                        continue;
+                    }
+                    add_read_excluding(ruleset_fd, path, excluded, read_rights);
+                }
+                return;
+            }
         };
         for entry in entries.flatten() {
             let child = entry.path();

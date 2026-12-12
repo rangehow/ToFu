@@ -1,5 +1,24 @@
 # Document writing pipeline
 
+> **Status (2026-12-12): partially restored as a native Rust chain; the
+> long-form design below remains historical.** The Python implementation was
+> removed in the Rust cutover (2026-12-04), and its pure-Rust successor under
+> `packages/tofu-research/src/longform/` was removed in the 2026-12-08 wave6
+> purge (2099d6c00). What runs today:
+> - the research discovery chain in [RESEARCH_CYCLE.md](RESEARCH_CYCLE.md)
+>   (autonomous search -> harvest -> survey -> ideate -> evaluate -> publish,
+>   with cross-run portfolio fingerprinting), and
+> - a native document executor (`research_document` job,
+>   `packages/tofu-core-rs/src/engine/serve/research_document.rs`) running
+>   intake -> dossier -> evidence -> novelty -> outline -> draft -> critique ->
+>   monotonic revise -> render (shared paper build, draft `article` template)
+>   -> blind A/B -> deliver under deterministic gates in
+>   `packages/tofu-research/src/research/document.rs`.
+> Not restored: the venue-template pin registry/conformance gate (verify the
+> current-year kit manually from the official CFP), simulated multi-reviewer
+> PC review, and TikZ figure generation. Do not cite historical paths below
+> (`lib.production.*`, `scripts/document_pipeline.py`) as live entry points.
+
 Authority record for the staged writing pipeline: `packages/tofu-research/src/research/`
 (stages, gates, rules, venue kits, render QA, review calibration),
 `packages/tofu-media-studio/` (shared candidate critic and blind A/B),

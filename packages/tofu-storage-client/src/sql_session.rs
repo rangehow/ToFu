@@ -2567,6 +2567,25 @@ impl SessionTransport for SqlSession {
             && payload.get("worker_claim").is_some_and(Value::is_object)
             && payload.get("tenant_id").is_none_or(|value| value == "")
             && research_keyed_record(self.owner, payload);
+        let discovery_ideate = operation == "record.put"
+            && self.worker_owner_scope
+            && payload.get("namespace") == Some(&crate::contract::research_publication()["runs"])
+            && payload.get("expected_version")
+                == Some(&crate::contract::research_budget()["x-tofu-ideate-dispatch"])
+            && payload.get("research_ideate").is_some_and(Value::is_object)
+            && payload.get("worker_claim").is_some_and(Value::is_object)
+            && payload.get("tenant_id").is_none_or(|value| value == "")
+            && research_keyed_record(self.owner, payload);
+        let discovery_seeds = operation == "record.put"
+            && self.worker_owner_scope
+            && payload.get("namespace") == Some(&crate::contract::research_publication()["runs"])
+            && payload.get("expected_version") == Some(&cached_discovery_protocol["seeds"])
+            && payload
+                .get("research_discovery_seeds")
+                .is_some_and(Value::is_object)
+            && payload.get("worker_claim").is_some_and(Value::is_object)
+            && payload.get("tenant_id").is_none_or(|value| value == "")
+            && research_keyed_record(self.owner, payload);
         use tofu_contracts::desktop_pairing as desktop;
         let desktop_record = desktop_read.is_none()
             && self.desktop_pairing
@@ -3071,6 +3090,8 @@ impl SessionTransport for SqlSession {
             || discovery_review
             || cached_discovery
             || survey_map
+            || discovery_ideate
+            || discovery_seeds
             || (self.turn_event_owner_scope
                 && operation == "turn.attempt.create"
                 && payload
@@ -3293,6 +3314,8 @@ impl SessionTransport for SqlSession {
                 && !discovery_review
                 && !cached_discovery
                 && !survey_map
+                && !discovery_ideate
+                && !discovery_seeds
                 && !tool_archive
                 && !board_write
                 && !deadline_delivery

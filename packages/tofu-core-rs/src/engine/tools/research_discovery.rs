@@ -11,11 +11,12 @@ use tofu_research::research::contracts::normalize_research_request;
 pub(in crate::engine) fn specification() -> Value {
     json!({"type":"function","function":{
         "name":"produce_research",
-        "description":"Start research from at least three already parsed arXiv papers in your library. The resident worker verifies the cached sources and prepares the harvest checkpoint for survey.",
+        "description":"Start research for a direction. Either pass at least three already parsed arXiv papers in your library as seed_arxiv_ids, or omit seeds and set discovery_target (3..200) to let the resident search worker autonomously harvest the field (keyword rounds + citation graph), parse the papers into your library, and pin the discovered corpus before survey.",
         "parameters":{"type":"object","properties":{
             "direction":{"type":"string"},"lang":{"type":"string","enum":["en","zh"]},
-            "n_ideas":{"type":"integer"},"seed_arxiv_ids":{"type":"array","items":{"type":"string"}}
-        },"required":["direction","seed_arxiv_ids"],"additionalProperties":false}
+            "n_ideas":{"type":"integer"},"seed_arxiv_ids":{"type":"array","items":{"type":"string"}},
+            "discovery_target":{"type":"integer","minimum":3,"maximum":200}
+        },"required":["direction"],"additionalProperties":false}
     }})
 }
 
@@ -42,6 +43,28 @@ pub(super) fn produce(ctx: &StorageToolContext<'_>, model: &str, args: &Value) -
     request["conversation_id"] = json!(ctx.conversation_id);
     request["source_tool"] = json!(format!("{:x}", Sha256::digest(command_id.as_bytes())));
     request["primary_judges"] = json!(2);
+    let seeds_empty = request["seed_arxiv_ids"]
+        .as_array()
+        .is_some_and(|seeds| seeds.is_empty());
+    match args.get("discovery_target") {
+        Some(target) => {
+            if !seeds_empty {
+                return error("Provide either seed_arxiv_ids or discovery_target, not both".into());
+            }
+            let Some(target) = target.as_u64().filter(|target| (3..=200).contains(target)) else {
+                return error("discovery_target must be an integer in 3..=200".into());
+            };
+            request["discovery"] = json!({"target_papers": target});
+        }
+        None => {
+            if seeds_empty {
+                return error(
+                    "Research requires at least three unique saved arXiv seeds, or discovery_target for autonomous harvesting"
+                        .into(),
+                );
+            }
+        }
+    }
     let Ok(request) = serde_json::from_value::<BirthRequest>(request) else {
         return error("The Research discovery request is invalid".to_owned());
     };

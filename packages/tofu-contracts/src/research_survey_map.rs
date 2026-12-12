@@ -907,6 +907,7 @@ mod tests {
             source_tool: "0".repeat(64),
             model: "fixture".into(),
             primary_judges: 2,
+            discovery: None,
         };
         let map_intent = Intent {
             request_sha256: "1".repeat(64),

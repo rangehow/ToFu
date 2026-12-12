@@ -54,6 +54,8 @@ pub mod ptc_runtime;
 pub mod registry;
 pub mod repo_map;
 pub(super) mod research_discovery;
+pub(super) mod research_document;
+pub(super) mod research_workspace;
 pub(crate) mod resource_download;
 mod resource_tools;
 pub(super) mod response_documents;
@@ -581,6 +583,14 @@ impl ProductionToolPort {
         self.tool_schemas.insert(
             "produce_research".into(),
             research_discovery::specification()["function"]["parameters"].clone(),
+        );
+        self.tool_schemas.insert(
+            "research_workspace".into(),
+            research_workspace::specification()["function"]["parameters"].clone(),
+        );
+        self.tool_schemas.insert(
+            "research_document".into(),
+            research_document::specification()["function"]["parameters"].clone(),
         );
         self
     }
@@ -1784,6 +1794,14 @@ impl ProductionToolPort {
                 "produce_research" => match self.research_discovery_model.as_deref() {
                     Some(model) => self.run_storage_tool(call, |ctx| research_discovery::produce(ctx, model, &args)),
                     None => ToolRun::RefusedBeforeEntry { reason: "Research discovery requires a resident owner-scoped Turn".into() },
+                },
+                "research_document" => match self.research_discovery_model.as_deref() {
+                    Some(model) => self.run_storage_tool(call, |ctx| research_document::produce(ctx, model, &args)),
+                    None => ToolRun::RefusedBeforeEntry { reason: "research_document requires a resident owner-scoped Turn".into() },
+                },
+                "research_workspace" => match self.research_discovery_model.as_deref() {
+                    Some(_) => self.run_storage_tool(call, |ctx| research_workspace::run(ctx, &args)),
+                    None => ToolRun::RefusedBeforeEntry { reason: "Research workspace requires a resident owner-scoped Turn".into() },
                 },
                 "resource_execute" => match &self.colab_execution {
                     Some((config, host, workspace)) => self.run_storage_tool(call, |ctx| {

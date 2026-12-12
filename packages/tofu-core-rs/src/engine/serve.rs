@@ -1098,10 +1098,36 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         }
     }
 
-    // Graceful shutdown: cancel any still-active turns & swarms, join every worker
-    // thread, reap background commands, close MCP host, close command control server,
-    // publish/clean state & control files, close storage, then release lease fd.
-    registry.cancel_all("server_shutdown");
+    // Graceful shutdown: drain before restart, then cancel any still-active
+    // turns & swarms, join every worker thread, reap background commands, close
+    // MCP host, close command control server, publish/clean state & control
+    // files, close storage, then release lease fd.
+    //
+    // Drain-before-restart: a planned restart quiesces admission (the successor
+    // owns new attempts), gives in-flight attempts a bounded window to settle,
+    // then force-settles the remainder with the explicit `planned_restart`
+    // cause, so an in-flight attempt's settlement names the plan instead of
+    // reading as an arbitrary cancellation, and the loss is countable.
+    let drain = crate::engine::restart_drain::drain_for_planned_restart(
+        &registry,
+        crate::engine::restart_drain::DrainBudget::from_env(),
+    );
+    eprintln!(
+        "tofu-engine serve: planned restart drain reason={} quiesced={} runningAtStart={} settledQuietly={} forceSettled={} stillRunning={} timedOut={} waitedMs={}",
+        drain.reason,
+        drain.quiesced,
+        drain.running_at_start,
+        drain.settled_quietly,
+        drain.force_settled,
+        drain.still_running,
+        drain.timed_out,
+        drain.waited_ms
+    );
+    if drain.still_running > 0 {
+        // Bounded drain could not settle these; keep the restart semantics and
+        // record the loss rather than hanging the restart.
+        registry.cancel_all("server_shutdown");
+    }
     handler.swarms.cancel_all("server_shutdown");
     for handle in worker_threads {
         let _ = handle.join();

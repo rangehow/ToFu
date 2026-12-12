@@ -48,6 +48,7 @@ pub mod provider_wire;
 pub mod recovery;
 pub mod redaction;
 pub mod replay;
+pub mod restart_drain;
 pub mod resident;
 pub mod scratch;
 pub mod seal_codec;

@@ -148,6 +148,12 @@ mod research_review;
 
 mod research_harvest;
 
+mod research_discovery_search;
+
+mod research_document;
+
+mod research_ideate;
+
 mod research_survey_map;
 
 pub(super) mod swarm_native;
@@ -571,6 +577,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         kinds.push(tofu_contracts::research_survey_map::REDUCE_GROUP_JOB);
         kinds.push(tofu_contracts::research_survey_map::SYNTHESIS_JOB);
         kinds.push(tofu_contracts::research_survey_map::MULTI_SYNTHESIS_JOB);
+        kinds.push(tofu_contracts::research_discovery_birth::SEARCH_JOB);
+        kinds.push(tofu_contracts::research_document::JOB_KIND);
+        kinds.push(tofu_contracts::research_ideate::JOB_KIND);
     }
     if authority.backend == StorageBackend::TofuDb
         || storage_health["ownerScopedProjectIntegration"] == 1
@@ -1007,7 +1016,24 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                 ) {
                     Ok(job) if !job.is_null() => {
                         let job_ctx = Arc::clone(&ctx);
-                        let handle = thread::spawn(move || execute_claimed_job(&job_ctx, job));
+                        let handle = thread::spawn(move || {
+                            let job_snapshot = job.clone();
+                            let panicked =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    execute_claimed_job(&job_ctx, job);
+                                }));
+                            if let Err(payload) = panicked {
+                                let detail = payload
+                                    .downcast_ref::<&str>()
+                                    .map(|s| (*s).to_owned())
+                                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                                    .unwrap_or_else(|| "worker thread panicked".to_owned());
+                                eprintln!(
+                                    "tofu-engine serve: worker thread panicked during job execution: {detail}"
+                                );
+                                execute_job::settle_panicked_job(&job_ctx, &job_snapshot, &detail);
+                            }
+                        });
                         worker_threads.push(handle);
                         // Immediately check for additional queued work before waiting.
                         continue;

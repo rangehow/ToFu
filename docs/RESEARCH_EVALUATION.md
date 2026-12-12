@@ -146,9 +146,18 @@ inputs. The report records that requirement; ordinary legacy comparisons remain
 available without it.
 
 ```sh
-python3 benchmarks/research_quality_compare pairs.json \
-  --manifest manifest.json --require-efficiency --output report.json
+cargo run --locked --offline -p tofu-research --bin tofu-research-quality-compare -- \
+  pairs.json --manifest evaluations/research-e2e/tasks.json \
+  --require-efficiency --output report.json
 ```
+
+The maintained offline comparison command is the Rust binary in
+`packages/tofu-research`. It runs the same `compare_quality` authority and
+exit-code contract (0 complete, 3 incomplete diagnostics, 1 malformed),
+checks planned-task coverage and frozen-identity mismatches against the
+manifest, and writes the report atomically. The frozen rolling plan lives in
+`evaluations/research-e2e/tasks.json`; the weekly discovery driver is
+`evaluations/research-radar/definition.json`.
 
 The command is offline and read-only with respect to application state. It
 does not collect measurements, run experiments, call models or validate the

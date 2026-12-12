@@ -44,7 +44,7 @@ pub fn extract_turn_prompt_and_handoff(messages: &[Value]) -> Value {
         return json!({
             "error": {
                 "kind": "external_runtime_empty_prompt",
-                "detail": "没有找到可发送给 Antigravity 的用户消息。",
+                "detail": "没有找到可发送给外部 CLI 运行时的用户消息。",
                 "hint": "",
             }
         });
@@ -54,7 +54,7 @@ pub fn extract_turn_prompt_and_handoff(messages: &[Value]) -> Value {
         return json!({
             "error": {
                 "kind": "external_runtime_empty_prompt",
-                "detail": "Antigravity 当前仅支持发送非空文本消息。",
+                "detail": "外部 CLI 运行时当前仅支持发送非空文本消息。",
                 "hint": "请输入文字说明后再发送。",
             }
         });
@@ -132,8 +132,11 @@ pub fn map_external_runtime_error_for(vendor: &str, kind: &str, message: &str) -
         _ => ("Antigravity", "agy"),
     };
     match kind {
-        "runtime_auth_required" | "antigravity_login_required" | "login_required" => json!({
-            "kind": "antigravity_login_required",
+        "runtime_auth_required"
+        | "antigravity_login_required"
+        | "opencode_login_required"
+        | "login_required" => json!({
+            "kind": format!("{vendor}_login_required"),
             "detail": format!("{name} 本机登录已失效或未完成认证。"),
             "hint": format!("请前往「设置 → 订阅登录 → {name}」重新连接，或在宿主机完成登录后重试。\nReconnect {name} in Settings → Subscription Login, or complete sign-in on the host and retry."),
         }),
@@ -292,6 +295,14 @@ mod tests {
         assert_eq!(
             map_external_runtime_error_for("opencode", "opencode_cli_missing", "")["kind"],
             "opencode_cli_missing"
+        );
+        assert_eq!(
+            map_external_runtime_error_for("opencode", "runtime_auth_required", "")["kind"],
+            "opencode_login_required"
+        );
+        assert_eq!(
+            map_external_runtime_error_for("opencode", "opencode_login_required", "")["kind"],
+            "opencode_login_required"
         );
         assert_eq!(
             map_external_runtime_error_for("opencode", "free_limit_exceeded", "")["kind"],

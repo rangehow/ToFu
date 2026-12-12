@@ -331,7 +331,37 @@ pub struct ModelJournal {
     account_max: u64,
 }
 
+pub struct JournalSummary {
+    pub ordinal: u64,
+    pub total: u64,
+    pub producer_id: String,
+    pub pending: bool,
+    pub account_max: u64,
+}
+
 impl ModelJournal {
+    pub fn new(binding: String, key_prefix: String) -> Self {
+        Self {
+            binding,
+            key_prefix,
+            producer: None,
+            ordinal: 0,
+            pending: None,
+            total: 0,
+            account_max: 0,
+        }
+    }
+
+    pub fn summary(&self) -> Option<JournalSummary> {
+        Some(JournalSummary {
+            ordinal: self.ordinal,
+            total: self.total,
+            producer_id: self.producer.clone()?,
+            pending: self.pending.is_some(),
+            account_max: self.account_max,
+        })
+    }
+
     pub fn key_prefix(&self) -> &str {
         &self.key_prefix
     }

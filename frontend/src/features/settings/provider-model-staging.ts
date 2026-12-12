@@ -95,6 +95,14 @@ function authorizeModel(
   return exists ? current : {...current, models: [...grants, {...ref}]};
 }
 
+function authorizePendingOffering(
+  authorization: ModelRoutingCredentialAuthorization, offeringId: string,
+): ModelRoutingCredentialAuthorization {
+  if (!Array.isArray(authorization.offering_ids)) return authorization;
+  if (authorization.offering_ids.includes(offeringId)) return authorization;
+  return {...authorization, offering_ids: [...authorization.offering_ids, offeringId]};
+}
+
 interface ModelBatch {
   models: ReadonlyArray<ModelRoutingModel>;
   custom: ReadonlyArray<string>;
@@ -150,6 +158,8 @@ function publishModelBatch(
       granted.add(modelKey(model));
       const ref = {creator_id: model.creator_id, model_id: model.model_id};
       authorizations = authorizations.map(value => authorizeModel(value, ref));
+    } else if (!model) {
+      authorizations = authorizations.map(value => authorizePendingOffering(value, offering.offering_id));
     }
   };
   for (const model of batch.models) {

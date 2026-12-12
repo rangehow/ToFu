@@ -7850,5 +7850,14 @@
   "projectMemory.supersedeReasonPlaceholder": "Почему это заменяет предыдущую запись?",
   "projectMemory.confirmSupersede": "Создать замену",
   "projectMemory.trashEmpty": "Корзина пуста.",
-  "projectMemory.empty": "Подходящих записей пока нет. Нажмите «Синхронизировать с Лидом» или добавьте запись."
+  "projectMemory.empty": "Подходящих записей пока нет. Нажмите «Синхронизировать с Лидом» или добавьте запись.",
+  "settings.defaultProviderFull": "Провайдер по умолчанию",
+  "settings.fallbackProviderFull": "Резервный провайдер",
+  "settings.vdProviderAuto": "Авто (сначала API, иначе CLI)",
+  "settings.providerBadgeLocalCli": "Локальный CLI",
+  "settings.providerRefreshCliModels": "Обновить модели",
+  "settings.oauthManageCliModels": "Управлять моделями в провайдерах",
+  "settings.subscriptionCliTileChip": "+ CLI",
+  "modelPicker.freeBadge": "Бесплатно",
+  "modelPicker.unregisteredBadge": "Не зарегистрирован"
 }

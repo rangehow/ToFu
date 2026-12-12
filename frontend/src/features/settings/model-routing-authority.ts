@@ -25,13 +25,18 @@ interface ModelRoutingAccessRow {
 export interface ModelRoutingModelRow {
   creator_id?: string;
   model_id: string;
+  display_name?: string;
   capabilities?: ReadonlyArray<string>;
+  registration_state?: string;
   [key: string]: unknown;
 }
 
 interface ModelRoutingOfferingRow {
   offering_id: string;
   provider_access_id: string;
+  identity_state?: string;
+  pending_model_id?: string;
+  free_tier?: boolean;
   model?: { creator_id?: string; model_id?: string };
   capabilities?: ReadonlyArray<string>;
   enabled?: boolean;
@@ -42,10 +47,10 @@ export interface ModelRoutingDocument {
   contract_version?: string;
   providers?: ReadonlyArray<ModelRoutingProviderRow>;
   provider_accesses?: ReadonlyArray<ModelRoutingAccessRow>;
-  connections?: ReadonlyArray<{ provider_access_id?: string; base_url?: string }>;
+  connections?: ReadonlyArray<{ provider_access_id?: string; base_url?: string; protocol?: string; enabled?: boolean }>;
   models?: ReadonlyArray<ModelRoutingModelRow>;
   offerings?: ReadonlyArray<ModelRoutingOfferingRow>;
-  deployments?: ReadonlyArray<{ offering_id: string }>;
+  deployments?: ReadonlyArray<{ offering_id: string; free_tier?: boolean }>;
   revision?: number;
 }
 

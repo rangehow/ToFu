@@ -1,0 +1,18 @@
+{
+  "format": "tofu.research-e2e-plan/v1",
+  "purpose": "Frozen planned pair set for rolling research-quality evaluation. Arms are added as externally audited receipts in pairs.json; this plan only freezes which pair_ids must be reported (including failures) before any run starts.",
+  "measurement_protocol": {
+    "matching": "task_digest, corpus_digest, model, budget_digest and cost_ceiling identical across arms; system_digest frozen per arm when version-bound",
+    "metrics": ["supported_claim_precision", "counterevidence_recall", "useful_hypothesis_rate", "reproduction_success_rate"],
+    "efficiency": "tofu.research-efficiency/v1 per arm with measurement_protocol_digest and evidence_refs; wall time from accepted intake to terminal outcome, active human seconds measured separately",
+    "adjudication": "independent_evidence_audit with evidence_refs per arm; self-scores are excluded by the comparator"
+  },
+  "tasks": [
+    {"pair_id": "kv-cache-compression@2026-12", "direction": "long-context KV cache compression", "corpus": "arXiv corpus frozen at run start", "model": "<frozen at first run>", "budget": "<frozen at first run>"},
+    {"pair_id": "diffusion-inference-accel@2026-12", "direction": "diffusion model inference acceleration", "corpus": "arXiv corpus frozen at run start", "model": "<frozen at first run>", "budget": "<frozen at first run>"},
+    {"pair_id": "speculative-decoding@2026-12", "direction": "speculative decoding reliability", "corpus": "arXiv corpus frozen at run start", "model": "<frozen at first run>", "budget": "<frozen at first run>"},
+    {"pair_id": "rag-evaluation@2026-12", "direction": "retrieval-augmented generation evaluation", "corpus": "arXiv corpus frozen at run start", "model": "<frozen at first run>", "budget": "<frozen at first run>"},
+    {"pair_id": "moe-routing@2026-12", "direction": "mixture-of-experts routing stability", "corpus": "arXiv corpus frozen at run start", "model": "<frozen at first run>", "budget": "<frozen at first run>"},
+    {"pair_id": "agent-tool-reliability@2026-12", "direction": "LLM agent tool-use reliability", "corpus": "arXiv corpus frozen at run start", "model": "<frozen at first run>", "budget": "<frozen at first run>"}
+  ]
+}

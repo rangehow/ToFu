@@ -403,7 +403,7 @@ import {
 } from '../core/send-startup';
 import { sendFailureToastDetail } from '../conversation/presentation/send-failure-message';
 import {
-  DOMPurify, canEnsureHljsLanguage, ensureHljsLanguage, hljs, loadHtml2Canvas, loadKatex, marked,
+  DOMPurify, canEnsureHljsLanguage, ensureHljsLanguage, highlightCodeInWorker, hljs, loadHtml2Canvas, loadKatex, marked,
 } from '../vendor-runtime';
 // The retained service registry is infrastructure, not a feature initialized
 // in manifest order. Declare it before any eager composition so adding a new
@@ -1617,6 +1617,7 @@ function _safeJsonParse(raw, fallback) {
   try { return JSON.parse(raw); } catch (_) { return fallback; }
 }
 let serverModel = "aws.claude-opus-4.8";
+let serverProvider = "";
 let config = _safeJsonParse(
   (() => {
     try { return localStorage.getItem("claude_client_config"); }
@@ -3143,6 +3144,7 @@ const markdownRenderer = createMarkdownRenderer({
   ensureMath: () => typeof _ensureKatex === 'function' ? _ensureKatex() : undefined,
   ensureHighlightLanguage: typeof ensureHljsLanguage === 'function' ? ensureHljsLanguage : undefined,
   canEnsureHighlightLanguage: typeof canEnsureHljsLanguage === 'function' ? canEnsureHljsLanguage : undefined,
+  highlightCodeAsync: typeof highlightCodeInWorker === 'function' ? highlightCodeInWorker : undefined,
 });
 function renderMarkdown(text, options) {
   return markdownRenderer.render(text, options);
@@ -13261,6 +13263,7 @@ function _buildToolbarOverrides() {
     responses: Object.assign({}, config.responses || {}),
     compaction: Object.assign({}, config.compaction || {}),
     serverModel,
+    serverProvider: typeof serverProvider !== 'undefined' ? serverProvider : '',
   };
 }
 
@@ -13292,7 +13295,10 @@ function _buildConvConfigInputs(conv) {
   return {
     conv_settings: convSettings,
     overrides,
-    server_defaults: { serverModel },
+    server_defaults: {
+      serverModel,
+      serverProvider: typeof serverProvider !== 'undefined' ? serverProvider : '',
+    },
     is_active: isActive,
   };
 }
@@ -14685,15 +14691,16 @@ if (typeof window !== 'undefined') runtimeScope._deriveChatModeFromFlags = _deri
  * search and popup resources belong to one typed owner; persistence stays here. */
 let _modelPickerUi = null;
 let _extRuntimes = [];
-let _extWarmed = false;
-let _extWarmedOpencode = false;
+const _extWarmedSubs = new Set();
 function _getModelPickerUi(list = document.getElementById('presetDropdownList') || document.getElementById('presetDropdown')) {
   if (_modelPickerUi) return _modelPickerUi;
   _modelPickerUi = createModelPicker({
     window, document, list,
     selection: () => ({
       modelId: config.model || serverModel,
-      preferredProviderId: config.preferredProviderId || '',
+      preferredProviderId: config._modelIsProvisional
+        ? (typeof serverProvider !== 'undefined' ? serverProvider : '')
+        : (config.preferredProviderId || ''),
       modelRef: config.modelRef,
       externalRuntime: config.externalRuntime || null,
     }),
@@ -14723,7 +14730,12 @@ function _getModelPickerUi(list = document.getElementById('presetDropdownList') 
   return _modelPickerUi;
 }
 function _modelRoutingDropdownModels(doc) {
-  return (doc ? projectModelPickerCatalog(doc, _reasoningControls) : []).concat(projectExternalRuntimeCatalog(_extRuntimes));
+  const covered = new Set((doc?.providers || []).map(p => p.provider_id));
+  return (doc ? projectModelPickerCatalog(doc, _reasoningControls) : [])
+    .concat(projectExternalRuntimeCatalog(_extRuntimes, covered));
+}
+function _refreshExtRouting() {
+  Api?.modelRouting?.get?.({ timeout: 15000 }).then(r => { if (r) _adoptModelRoutingResponse(r); }).catch(() => {});
 }
 function _setExtRuntime(entry) {
   if (!entry?.subscription) return;
@@ -14732,9 +14744,10 @@ function _setExtRuntime(entry) {
   const rows = _modelRoutingDropdownModels(_modelPickerLastRouting);
   _populateModelDropdown(rows, Boolean(_modelPickerLastRouting || rows.length));
   _applyModelUI(config._modelIsProvisional ? null : config.model);
+  if (entry.connected && entry.models?.length) _refreshExtRouting();
 }
 if (typeof window !== 'undefined') {
-  const onExt = () => _refreshServerConfigAfterSave?.();
+  const onExt = () => { _refreshServerConfigAfterSave?.(); _refreshExtRouting(); };
   window.addEventListener('tofu:ext-models', onExt);
   if (typeof retainedCompositionLifecycle !== 'undefined') retainedCompositionLifecycle.add(() => window.removeEventListener('tofu:ext-models', onExt));
 }
@@ -14785,6 +14798,7 @@ function _adoptModelRoutingResponse(response) {
 }
 let _modelPickerLastRouting = null;
 let _configuredFallbackModelId = '';
+let _configuredFallbackProviderId = '';
 function _registeredFallbackRoute(conversationId) {
   const conv = typeof conversations !== 'undefined'
     ? conversations.find(item => item?.id === conversationId) : null;
@@ -14793,10 +14807,14 @@ function _registeredFallbackRoute(conversationId) {
   const row = _registeredModels.find(model => model.model_id === _configuredFallbackModelId);
   if (!row || (typeof runtimeScope.isChatModel === 'function'
       && !runtimeScope.isChatModel(row))) return null;
+  const preferredId = _configuredFallbackProviderId || row.provider_id || '';
+  const preferredOption = preferredId && Array.isArray(row.provider_options)
+    ? row.provider_options.find(opt => opt.provider_id === preferredId) : null;
+  const preferredName = preferredOption?.provider_name || row.provider_name || '';
   return {
     model: row.model_id,
-    ...(row.provider_id ? { providerId: row.provider_id } : {}),
-    ...(row.provider_name ? { providerName: row.provider_name } : {}),
+    ...(preferredId ? { providerId: preferredId } : {}),
+    ...(preferredName ? { providerName: preferredName } : {}),
   };
 }
 const _modelPickerStartup = createModelPickerStartup({
@@ -14841,18 +14859,17 @@ const _modelPickerStartup = createModelPickerStartup({
       runtimeScope._loadIgModels?.();
       const cfgDefault = data.model_defaults?.default_model;
       if (cfgDefault) serverModel = cfgDefault;
+      if (typeof serverProvider !== 'undefined') serverProvider = String(data.model_defaults?.default_provider_id || '').trim();
       _configuredFallbackModelId = String(data.model_defaults?.fallback_model || '').trim();
+      _configuredFallbackProviderId = String(data.model_defaults?.fallback_provider_id || '').trim();
       if (Array.isArray(data.external_runtimes)) {
         _extRuntimes = data.external_runtimes;
-        const p = !_extWarmed && _extRuntimes.find(e => e?.subscription === 'antigravity' && e.connected && e.availability !== 'no_route' && e.refreshing && !e.models?.length);
-        if (p && Api?.oauth?.antigravityStatus) {
-          _extWarmed = true;
-          Api.oauth.antigravityStatus({}).then(r => r?.state === 'ready' && r.models?.length && _setExtRuntime({ ...p, refreshing: false, models: r.models })).catch(() => {});
-        }
-        const oc = !_extWarmedOpencode && _extRuntimes.find(e => e?.subscription === 'opencode' && e.connected && e.availability !== 'no_route' && e.refreshing && !e.models?.length);
-        if (oc && Api?.oauth?.opencodeStatus) {
-          _extWarmedOpencode = true;
-          Api.oauth.opencodeStatus({}).then(r => r?.state === 'ready' && r.models?.length && _setExtRuntime({ ...oc, refreshing: false, models: r.models })).catch(() => {});
+        for (const [sub, fn] of [['antigravity', Api?.oauth?.antigravityStatus], ['opencode', Api?.oauth?.opencodeStatus]]) {
+          const item = !_extWarmedSubs.has(sub) && _extRuntimes.find(e => e?.subscription === sub && e.connected && e.availability !== 'no_route' && e.refreshing && !e.models?.length);
+          if (item && fn) {
+            _extWarmedSubs.add(sub);
+            fn({}).then(r => r?.state === 'ready' && r.models?.length && _setExtRuntime({ ...item, refreshing: false, models: r.models })).catch(() => {});
+          }
         }
       }
       const _configModels = _modelRoutingDropdownModels(_modelPickerLastRouting);
@@ -16652,7 +16669,7 @@ function _reasoningOptionsFor(selection) {
   const ref = selection.modelRef;
   return projectReasoningControl(_reasoningControls,
     ref?.model_id && ref.model_id !== selection.model ? null : ref,
-    selection.preferredProviderId || '',
+    selection.preferredProviderId || (selection._modelIsProvisional && typeof serverProvider !== 'undefined' ? serverProvider : '') || '',
     /* The composer can display a model with no confirmed v2 ref yet: a
      * provisional server default painted before modelRef is resolved, or a
      * fresh conversation that never stored one. A null ref would project
@@ -16741,11 +16758,12 @@ function _applyModelUI(modelId) {
   const _extRuntime = !_provisional && config.externalRuntime && typeof config.externalRuntime === 'object'
     ? config.externalRuntime : null;
   const _matchedRow = _registeredModels.find(m => m.model_id === modelId
-    && Boolean(m.external_runtime) === Boolean(_extRuntime));
+    && Boolean(m.external_runtime) === Boolean(_extRuntime))
+    || _registeredModels.find(m => m.model_id === modelId);
   const brand = _extRuntime
     ? (_matchedRow?.brand || _extRuntime.subscription || 'antigravity')
     : (typeof _modelBrand === 'function'
-      ? _modelBrand(modelId)
+      ? _modelBrand(modelId, _matchedRow?.creator_id)
       : (typeof _detectBrand === 'function' ? _detectBrand(modelId) : 'generic'));
   const shortName = (_matchedRow && _matchedRow.display_name && _matchedRow.display_name !== _matchedRow.model_id)
     ? _matchedRow.display_name

@@ -410,11 +410,18 @@ fn run_opencode_cli_at(
             .models
             .iter()
             .map(|model| {
-                let base = model.id.rsplit('/').next().unwrap_or(&model.id);
+                // Only `opencode/<slug>` models belong to OpenCode's public
+                // free inference endpoint; do not strip `opencode-go/` prefixes
+                // and mislabel paid Go plan routes as free.
+                let is_free = model
+                    .id
+                    .strip_prefix("opencode/")
+                    .is_some_and(|slug| free_ids.contains(slug))
+                    || free_ids.contains(&model.id);
                 json!({
                     "id": model.id,
                     "name": if model.name.is_empty() { model.id.clone() } else { model.name.clone() },
-                    "free": free_ids.contains(base),
+                    "free": is_free,
                 })
             })
             .collect();
@@ -482,6 +489,172 @@ pub(super) async fn run_opencode_cli(routes: &NativeRoutes) -> Value {
     status
 }
 
+fn cli_models_from_values(rows: &[Value]) -> Vec<tofu_model_routing::cli_catalog::CliCatalogModel> {
+    rows.iter()
+        .filter_map(|row| {
+            let obj = row.as_object()?;
+            let wire_model_id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            let display_name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&wire_model_id)
+                .to_owned();
+            let free = obj.get("free").and_then(Value::as_bool).unwrap_or(false);
+            Some(tofu_model_routing::cli_catalog::CliCatalogModel {
+                wire_model_id,
+                display_name,
+                free,
+            })
+        })
+        .collect()
+}
+
+/// Idempotently reconcile one local CLI catalog into the owner's persisted
+/// `tofu.model-routing/v2` authority. Preserves all owner enablement toggles,
+/// revocations, and official Model rows.
+pub(super) async fn sync_local_cli_catalog_into_authority(
+    routes: &NativeRoutes,
+    owner: i64,
+    runtime: &str,
+    subscription: &str,
+    label: &str,
+    brand: &str,
+    models: &[Value],
+) {
+    let parsed_models = cli_models_from_values(models);
+    let input = tofu_model_routing::cli_catalog::CliCatalogInput {
+        runtime: runtime.to_owned(),
+        subscription: subscription.to_owned(),
+        label: label.to_owned(),
+        brand: brand.to_owned(),
+        models: parsed_models,
+    };
+    let mut boundary = super::model_routing::model_routing_boundary(owner, "");
+    let Ok(stored) = routes.query("model_routing.get", boundary.clone()).await else {
+        return;
+    };
+    let (revision, current_doc) = if stored.is_null() {
+        (0, super::model_routing::empty_model_routing_document(0))
+    } else {
+        let Some((rev, doc)) = super::model_routing::validate_stored_document(&stored) else {
+            return;
+        };
+        (rev, Value::Object(doc.clone()))
+    };
+
+    let inputs = super::model_routing::projection_inputs(routes);
+    let Ok(current_norm) = tofu_model_routing::domain::normalize_document(
+        &current_doc,
+        Some(revision),
+        &inputs.defaults,
+        &[],
+    ) else {
+        return;
+    };
+    let reconciled =
+        tofu_model_routing::cli_catalog::reconcile_local_cli_catalog(&current_norm, &input);
+    let Ok(candidate_norm) = tofu_model_routing::domain::normalize_document(
+        &reconciled,
+        Some(revision),
+        &inputs.defaults,
+        &[],
+    ) else {
+        return;
+    };
+    if candidate_norm == current_norm {
+        return;
+    }
+    let Some(next_revision) = revision.checked_add(1) else {
+        return;
+    };
+    let mut to_commit = candidate_norm;
+    if let Some(obj) = to_commit.as_object_mut() {
+        obj.insert("revision".into(), json!(next_revision));
+    }
+    boundary.insert("expected_revision".into(), json!(revision));
+    boundary.insert("updated_at".into(), json!(now_seconds() as u64));
+    boundary.insert("document".into(), to_commit);
+    let suffix = random_hex(16).unwrap_or_else(|_| subscription.to_owned());
+    if routes
+        .command(
+            "model_routing.commit",
+            boundary,
+            Some(format!("local_cli.sync.{subscription}:{suffix}")),
+        )
+        .await
+        .is_ok()
+    {
+        routes.notify_model_routing_changed(owner);
+    }
+}
+
+/// Lazily reconcile already-cached disk CLI catalogs (`opencode_u1.json` and
+/// `antigravity_u1.json`) into the owner's `model-routing/v2` authority without
+/// ever spawning a CLI subprocess on read endpoints.
+pub(super) async fn sync_cached_local_cli_catalogs(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+) {
+    let Some(ctx) =
+        principal.filter(|ctx| ctx.has_scope("admin") && supports_antigravity(routes, ctx))
+    else {
+        return;
+    };
+    let Some(owner) = ctx.owner_user_id else {
+        return;
+    };
+    if tofu_oauth::opencode::find_cli().is_some() {
+        let models = read_cached_opencode_models(&routes.data_dir()).await;
+        if !models.is_empty() {
+            sync_local_cli_catalog_into_authority(
+                routes,
+                owner,
+                "opencode_acp",
+                "opencode",
+                "OpenCode (CLI)",
+                "opencode",
+                &models,
+            )
+            .await;
+        }
+    }
+    let boundary = super::model_routing::model_routing_boundary(owner, "");
+    if let Ok(routing) = routes.query("model_routing.get", boundary).await {
+        if tofu_oauth::antigravity::verified_account(&routing).is_some() {
+            let models = read_cached_antigravity_models(&routes.data_dir()).await;
+            if !models.is_empty() {
+                sync_local_cli_catalog_into_authority(
+                    routes,
+                    owner,
+                    "acp",
+                    "antigravity",
+                    "Antigravity (CLI)",
+                    "antigravity",
+                    &models,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+fn query_wants_refresh(query: Option<&str>) -> bool {
+    let Some(q) = query else {
+        return false;
+    };
+    q.split('&').any(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        k == "refresh" && matches!(v, "1" | "true" | "yes")
+    })
+}
+
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST && path == EGRESS_AGENT_PATH
 }
@@ -514,6 +687,7 @@ pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
+    query: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
     principal: Option<&AuthContext>,
@@ -539,7 +713,27 @@ pub(crate) async fn handle(
                 request_id,
             ));
         }
+        if query_wants_refresh(query) {
+            routes.ext_cli_probes.invalidate_antigravity().await;
+        }
         let status = routes.ext_cli_probes.antigravity_status(routes).await;
+        if status.get("state").and_then(Value::as_str) == Some("ready") {
+            if let (Some(owner), Some(models)) = (
+                ctx.owner_user_id,
+                status.get("models").and_then(Value::as_array),
+            ) {
+                sync_local_cli_catalog_into_authority(
+                    routes,
+                    owner,
+                    "acp",
+                    "antigravity",
+                    "Antigravity (CLI)",
+                    "antigravity",
+                    models,
+                )
+                .await;
+            }
+        }
         return Some(v4_conditional_read_response(
             method, headers, &status, request_id,
         ));
@@ -565,7 +759,27 @@ pub(crate) async fn handle(
                 request_id,
             ));
         }
+        if query_wants_refresh(query) {
+            routes.ext_cli_probes.invalidate_opencode().await;
+        }
         let status = routes.ext_cli_probes.opencode_status(routes).await;
+        if status.get("state").and_then(Value::as_str) == Some("ready") {
+            if let (Some(owner), Some(models)) = (
+                ctx.owner_user_id,
+                status.get("models").and_then(Value::as_array),
+            ) {
+                sync_local_cli_catalog_into_authority(
+                    routes,
+                    owner,
+                    "opencode_acp",
+                    "opencode",
+                    "OpenCode (CLI)",
+                    "opencode",
+                    models,
+                )
+                .await;
+            }
+        }
         return Some(v4_conditional_read_response(
             method, headers, &status, request_id,
         ));

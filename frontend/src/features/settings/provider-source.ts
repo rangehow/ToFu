@@ -15,10 +15,12 @@ export type ProviderSourceRole =
 export interface ProviderSourceInfo {
   readonly role: ProviderSourceRole;
   readonly subscriptionId: string | null;
+  readonly isLocalCli?: boolean;
 }
 
 const CREDIT_PREFIX = 'sub_credit_';
 const OAUTH_PREFIX = 'oauth_';
+const LOCAL_CLI_PREFIX = 'local_cli:';
 
 const PLAN_PROVIDER_IDS = new Set([
   'ark_coding_plan',
@@ -37,13 +39,22 @@ export function canonicalSubscriptionId(raw: string): string {
   let core = value;
   if (core.startsWith(CREDIT_PREFIX)) core = core.slice(CREDIT_PREFIX.length);
   else if (core.startsWith(OAUTH_PREFIX)) core = core.slice(OAUTH_PREFIX.length);
+  else if (core.startsWith(LOCAL_CLI_PREFIX)) core = core.slice(LOCAL_CLI_PREFIX.length);
   if (core === 'kimi_code') return 'kimi';
+  if (core === 'opencode') return 'opencode_go';
   return core;
 }
 
 export function classifyProviderSource(providerId: string): ProviderSourceInfo {
   const pid = String(providerId || '').trim();
   if (!pid) return {role: 'standalone', subscriptionId: null};
+  if (pid.startsWith(LOCAL_CLI_PREFIX) && pid.length > LOCAL_CLI_PREFIX.length) {
+    return {
+      role: 'subscription_primary',
+      subscriptionId: canonicalSubscriptionId(pid),
+      isLocalCli: true,
+    };
+  }
   if (pid.startsWith(CREDIT_PREFIX) && pid.length > CREDIT_PREFIX.length) {
     return {
       role: 'subscription_api_credit',

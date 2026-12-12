@@ -192,6 +192,20 @@ fn runtime_error_for(vendor: &str, error: RuntimeError) -> StoreError {
     )
 }
 
+fn resolve_workspace_for_handoff(config: &Map<String, Value>) -> Option<&str> {
+    config
+        .get("_delegatedWorkerScope")
+        .and_then(|s| s.get("workspace"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            config
+                .get("projectPath")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+}
+
 fn execute(
     ctx: &ServeContext,
     identity: &StorageIdentity,
@@ -231,22 +245,12 @@ fn execute(
             "The external runtime requires a text prompt",
         )
     })?;
-    let project_workspace_for_handoff = config["_delegatedWorkerScope"]["workspace"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            config["projectPath"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-        });
+    let project_workspace_for_handoff = resolve_workspace_for_handoff(config);
     let project_memory_handoff = project_workspace_for_handoff
         .map(std::path::Path::new)
         .and_then(HandoffSummary::from_project_memory_dir);
-    let handoff = if input["handoff"].is_null() {
+    let mut handoff_summary: Option<HandoffSummary> = if input["handoff"].is_null() {
         project_memory_handoff
-            .as_ref()
-            .map(|pm| render_handoff(pm, Some(4_000)))
-            .unwrap_or_default()
     } else {
         let mut summary: HandoffSummary = serde_json::from_value(input["handoff"].clone())
             .map_err(|_| {
@@ -270,22 +274,49 @@ fn execute(
                 }
             }
         }
-        render_handoff(&summary, None)
+        Some(summary)
     };
+    // OpenCode ACP does not expose a dedicated systemPrompt field, so fold any
+    // explicit conversation systemPrompt into handoff constraints instead of
+    // silently dropping it.
+    if subscription == "opencode" {
+        if let Some(sys) = config
+            .get("systemPrompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let target = handoff_summary.get_or_insert_with(HandoffSummary::default);
+            target.constraints.insert(0, sys.to_owned());
+        }
+    }
+    let handoff = handoff_summary
+        .as_ref()
+        .map(|s| {
+            let max_chars = if input["handoff"].is_null() {
+                Some(4_000)
+            } else {
+                None
+            };
+            render_handoff(s, max_chars)
+        })
+        .unwrap_or_default();
     let text = if handoff.is_empty() {
         prompt.to_owned()
     } else {
         format!("{handoff}\n\n{prompt}")
     };
-    // Workers run in their prepared worktree; chat turns keep the isolated
-    // scratch directory Antigravity has always used.
+    // Workers run in their prepared worktree; ordinary project chats run in the
+    // selected project directory; plain chats use a stable conversation-scoped
+    // local working directory so native sessions can stay anchored across turns.
     let worker = is_worker(&Value::Object(config.clone()));
-    let scratch_directory;
     let cwd_owned: String = if worker {
-        let workspace = config["_delegatedWorkerScope"]["workspace"]
-            .as_str()
+        let workspace = config
+            .get("_delegatedWorkerScope")
+            .and_then(|s| s.get("workspace"))
+            .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| config["projectPath"].as_str())
+            .or_else(|| config.get("projectPath").and_then(Value::as_str))
             .ok_or_else(|| {
                 failure(
                     "external_runtime_unavailable",
@@ -299,30 +330,36 @@ fn execute(
             ));
         }
         workspace.to_owned()
-    } else if let Some(project) = config["projectPath"]
-        .as_str()
+    } else if let Some(project) = config
+        .get("projectPath")
+        .and_then(Value::as_str)
         .filter(|path| !path.trim().is_empty() && Path::new(path).is_dir())
     {
-        // Ordinary project chats run the runtime in the selected project
-        // instead of an anonymous scratch directory.
         project.to_owned()
     } else {
-        let Some(ScratchBinding::Ready(scratch)) = ctx.scratch.as_ref() else {
-            return Err(failure(
+        let safe_conv: String = identity
+            .conversation_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .take(64)
+            .collect();
+        let conv_dir = ctx
+            .data_root
+            .join("scratch")
+            .join("ext-sessions")
+            .join(format!("u{}", identity.owner_user_id))
+            .join(if safe_conv.is_empty() {
+                "default"
+            } else {
+                &safe_conv
+            });
+        std::fs::create_dir_all(&conv_dir).map_err(|_| {
+            failure(
                 "external_runtime_unavailable",
-                "The external runtime requires an isolated local working directory",
-            ));
-        };
-        scratch_directory = scratch
-            .acquire(identity.owner_user_id, &identity.task_id, Path::new("."))
-            .map_err(|_| {
-                failure(
-                    "external_runtime_unavailable",
-                    "Could not prepare the working directory",
-                )
-            })?;
-        scratch_directory
-            .path()
+                "Could not prepare the working directory",
+            )
+        })?;
+        conv_dir
             .to_str()
             .ok_or_else(|| failure("external_runtime_unavailable", "Invalid working directory"))?
             .to_owned()
@@ -364,27 +401,39 @@ fn execute(
         .map_err(|error| runtime_error_for(subscription, error))?;
     require_runtime_for_purpose(&runtime.capabilities(), ExecutionPurpose::AgentTurn)
         .map_err(|error| runtime_error_for(subscription, error))?;
+    let requested_model = config
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     // The vendor catalog is authoritative for model ids: refuse models the
     // CLI did not list instead of letting set_config_option fail obscurely.
     if subscription == "opencode" {
-        let requested = config["model"].as_str().unwrap_or_default();
         let catalog = runtime.models();
-        if !catalog.is_empty() && !catalog.iter().any(|model| model.id == requested) {
+        if !catalog.is_empty() && !catalog.iter().any(|model| model.id == requested_model) {
             return Err(failure(
                 "external_runtime_model_unavailable",
                 "The selected OpenCode model is not in the CLI catalog",
             ));
         }
     }
+    let mut turn_meta = BTreeMap::new();
+    if let Some(depth) = config
+        .get("thinkingDepth")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        turn_meta.insert("thinking_depth".to_owned(), json!(depth));
+    }
     let outcome = runtime
         .run_turn(
             &session,
             &TurnRequest {
                 text,
-                model: config["model"].as_str().unwrap_or_default().into(),
+                model: requested_model.into(),
                 workspace: cwd.into(),
                 approval_policy: "never".into(),
-                metadata: BTreeMap::new(),
+                metadata: turn_meta,
             },
             events,
         )
@@ -493,7 +542,10 @@ pub(super) fn run(
     if let Some(error) = event_error {
         return Err(error);
     }
-    let model = config["model"].as_str().unwrap_or_default();
+    let model = config
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let usage = match &result {
         Ok((_, usage)) => usage.clone(),
         Err(_) => None,
@@ -563,7 +615,8 @@ pub(super) fn run(
             Err(settlement::CommitError::Store(error))
                 if error.transient && !cancel.is_cancelled() =>
             {
-                continue
+                std::thread::yield_now();
+                continue;
             }
             Err(settlement::CommitError::Store(error)) => return Err(error),
             Err(_) => {
@@ -575,4 +628,34 @@ pub(super) fn run(
         }
     }
     Ok((status, error, content))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_worker_config_without_optional_keys_never_panics() {
+        let mut plain = Map::new();
+        plain.insert("model".into(), json!("opencode/muse-ember-1.1-free"));
+        assert_eq!(resolve_workspace_for_handoff(&plain), None);
+        assert!(!is_worker(&Value::Object(plain.clone())));
+
+        let mut project_cfg = plain.clone();
+        project_cfg.insert("projectPath".into(), json!("/tmp/demo-project"));
+        assert_eq!(
+            resolve_workspace_for_handoff(&project_cfg),
+            Some("/tmp/demo-project")
+        );
+
+        let mut worker_cfg = project_cfg;
+        worker_cfg.insert(
+            "_delegatedWorkerScope".into(),
+            json!({"workspace": "/tmp/worker-tree"}),
+        );
+        assert_eq!(
+            resolve_workspace_for_handoff(&worker_cfg),
+            Some("/tmp/worker-tree")
+        );
+    }
 }

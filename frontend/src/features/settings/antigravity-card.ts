@@ -30,6 +30,19 @@ let prepareDetail: (() => void) | null = null;
 
 export function prepareAntigravityDetail(): void { prepareDetail?.(); }
 
+function notifyModelRoutingChanged(): void {
+  const registry = featureRegistry as unknown as {
+    _loadModelRoutingAuthority?: (preserveDraft?: boolean) => Promise<unknown>;
+    _refreshSubscriptionModelCatalog?: () => Promise<unknown>;
+  };
+  try {
+    void registry._loadModelRoutingAuthority?.(true);
+  } catch { /* non-fatal when Providers tab is closed */ }
+  try {
+    void registry._refreshSubscriptionModelCatalog?.();
+  } catch { /* non-fatal */ }
+}
+
 function createCard() {
   const card = document.createElement('section');
   card.className = 'oauth-provider-card';
@@ -54,9 +67,11 @@ function createCard() {
   const cancel = createButton({label: t('common.cancel'), size: 'sm', wrap: true});
   const logout = createButton({label: t('settings.oauthAntigravityDisconnect'), variant: 'danger', size: 'sm', wrap: true});
   const install = createButton({label: t('settings.oauthAntigravityInstallRetry'), size: 'sm', wrap: true});
-  const refresh = createButton({label: t('settings.oauthAntigravityRefresh'), size: 'sm', wrap: true});
+  const refresh = createButton({label: t('settings.providerRefreshCliModels'), size: 'sm', wrap: true});
+  const manageModels = createButton({label: t('settings.oauthManageCliModels'), size: 'sm', wrap: true});
   install.hidden = true;
-  actions.append(connect, cancel, logout, install, refresh);
+  manageModels.hidden = true;
+  actions.append(connect, cancel, logout, install, refresh, manageModels);
   header.append(icon, name, method, status, actions);
 
   const account = document.createElement('p');
@@ -73,13 +88,13 @@ function createCard() {
   setup.className = 'oauth-provider-desc';
   card.append(header, account, quota, installNotice, browserHint, setup);
   return {card, icon, status, method, account, quota, installNotice,
-    browserHint, setup, connect, cancel, logout, install, refresh};
+    browserHint, setup, connect, cancel, logout, install, refresh, manageModels};
 }
 
 function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleScope {
   const scope = createLifecycleScope();
   const {card, status, method, account, quota, installNotice,
-    browserHint, setup, connect, cancel, logout, install, refresh} = createCard();
+    browserHint, setup, connect, cancel, logout, install, refresh, manageModels} = createCard();
   const current = () => !scope.signal.aborted && session.isCurrent() && card.isConnected;
   const api = () => (featureRegistry.Api as {oauth: ReturnType<typeof createOauthEndpoints>}).oauth;
   let state: AntigravityState = 'unavailable';
@@ -122,6 +137,8 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
     install.hidden = !(state === 'missing_cli' && installFailed);
     install.disabled = pending !== null;
     refresh.disabled = pending !== null;
+    manageModels.hidden = state !== 'ready';
+    manageModels.disabled = pending !== null;
     account.hidden = state !== 'ready' && state !== 'login_required';
     account.textContent = state === 'ready'
       ? t('settings.oauthAntigravityAccountReady', {count: models.length})
@@ -135,7 +152,8 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
     connect.textContent = t('settings.oauthAntigravityConnect');
     cancel.textContent = t('common.cancel');
     logout.textContent = t('settings.oauthAntigravityDisconnect');
-    refresh.textContent = t('settings.oauthAntigravityRefresh');
+    refresh.textContent = t('settings.providerRefreshCliModels');
+    manageModels.textContent = t('settings.oauthManageCliModels');
     install.textContent = t('settings.oauthAntigravityInstallRetry');
     if (installMessage) installNotice.textContent = installMessage();
     render();
@@ -209,6 +227,7 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
             models,
           },
         }));
+        notifyModelRoutingChanged();
       }
     } catch {
       if (!current() || request?.signal.aborted) return;
@@ -240,6 +259,10 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
   scope.listen(session.scope.signal, 'abort', () => scope.destroy(), {once: true});
   scope.listen(window, 'tofu:language-change', translate);
   scope.listen(refresh, 'click', () => { void run('verify'); });
+  scope.listen(manageModels, 'click', () => {
+    (featureRegistry as unknown as {_openProviderFromSubscription?: (id: string) => void})
+      ._openProviderFromSubscription?.('local_cli:antigravity');
+  });
   scope.listen(install, 'click', () => { void installCli(); });
   scope.listen(connect, 'click', () => { void run('login'); });
   scope.listen(cancel, 'click', () => actionRequest?.abort());

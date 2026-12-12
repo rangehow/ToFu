@@ -112,8 +112,25 @@ Two vendors are verified against live handshakes:
   `sessionCapabilities.resume/close`, `_meta.antigravity.systemPrompt.append`.
 * **OpenCode** (`opencode_acp`, executable `opencode acp`): protocolVersion 1,
   `sessionCapabilities.resume/close/fork/list/delete`, and its model catalog is
-  returned as `configOptions` (`id/category = model`) rather than
-  `models.availableModels`.
+  returned as `configOptions` (`id/category = model`, including grouped option
+  arrays `{group, name, options}`) rather than `models.availableModels`.
+  OpenCode CLI is surfaced as an access method inside the unified `opencode_go`
+  ("OpenCode") subscription alongside Go plan keys and OpenCode Zen API credit,
+  never as a duplicate standalone subscription tile, and reconciles into
+  `local_cli:opencode` in `tofu.model-routing/v2`.
+* **Runtime hardening & compatibility (2026-12-12)**:
+  - `tofu-agent-runtime` ACP driver (`src/acp.rs`) sends spec-compliant
+    `{"outcome": {"outcome": "cancelled"}}` permission rejections with
+    `reject_always` fallback, captures `usage_update` notifications as usage
+    fallback (`cachedReadTokens`, `thoughtTokens`, `cost.amount`), and treats
+    `max_tokens` / `max_turn_requests` with non-empty output as completed with
+    `metadata.stop_reason` rather than discarding output.
+  - `tofu-core-rs` (`src/engine/serve/antigravity.rs`, `serve.rs`, `execute_job.rs`)
+    eliminates panicking `serde_json::Map` indexing on non-worker configs,
+    guards claimed job execution with `catch_unwind` + durable refusal settlement,
+    folds explicit conversation `systemPrompt` into OpenCode handoff constraints,
+    anchors plain chats on a stable conversation-scoped scratch cwd, and
+    preserves `externalRuntime` across queued-turn hydration and draining.
 
 The adapter uses `session/new`, `session/prompt`, `session/cancel`,
 `session/resume`, conditional `session/fork`, `session/list`, `session/delete`
@@ -510,6 +527,31 @@ notice with an update action; and the update panel's restart button reads
 differs from the running commit. Manager restart remains one approval →
 prepare → atomic switch of server+engine+storage; builds run in the
 background prewarm/monitor while the current generation keeps serving.
+
+**Multi-CLI coordination and runtime hardening (2026-12-12).**
+- **Pure transition planner (`packages/tofu-agent-runtime/src/transition.rs`)**:
+  `decide_session_transition` classifies live session switches (`reuse`,
+  `switch_model_in_session`, `restart_and_resume`, `create_with_handoff`,
+  `reject`) without I/O, enforcing owner and instance isolation.
+- **Incremental delta handoff (`packages/tofu-agent-runtime/src/context.rs`)**:
+  returning to a previously bound native runtime (`Codex -> Claude -> Codex`)
+  uses `HandoffStrategy::DeltaSinceLastSeen` and `project_delta_handoff` to
+  deliver only turns after `last_committed_turn_id`, preserving command output
+  tails (`tail_command_evidence`) where verdicts appear.
+- **Owner-scoped daemon pooling (`packages/tofu-agent-runtime/src/pool.rs`)**:
+  `RuntimeSessionPool` multiplexes conversations of the same
+  `(owner_id, runtime_instance_id, environment_id)` onto one resident daemon
+  (`codex app-server`), detaching individual sessions via `thread/unsubscribe`
+  and retiring instances cleanly on settings/credential changes.
+- **Claude Code CLI adapter (`packages/tofu-agent-runtime/src/claude.rs`)**:
+  first-party `claude_code` driver over `claude -p --output-format stream-json`,
+  stripping ambient API keys, supporting `--resume`/`--fork-session`, MCP
+  config injection, usage accounting, and typed rate-limit/auth errors.
+- **Process-tree scope isolation (`packages/tofu-agent-runtime/src/scope.rs`)**:
+  wraps Linux child agents in transient `systemd-run --user --scope` units with
+  `oom_score_adj=300` (and `OOMPolicy=continue` for shared daemons) when a user
+  bus is present, reaping `setsid` descendants and classifying `Result=oom-kill`,
+  with transparent fallback to POSIX `process_group(0)`.
 
 ## Verification
 

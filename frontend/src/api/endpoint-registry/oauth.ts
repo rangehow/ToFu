@@ -48,8 +48,8 @@ export function createOauthEndpoints(ports: EndpointPorts) {
   const { request, get, post } = ports;
   const oauth = {
     status:      (options: Pick<RequestOptions, 'signal' | 'query'> = {}) => get('/api/v4/oauth/status', { ...options, onError: 'null' }),
-    antigravityStatus: (options: Pick<RequestOptions, 'signal'>) => get<AntigravityStatus>(ANTIGRAVITY_PATH, options),
-    opencodeStatus: (options: Pick<RequestOptions, 'signal'>) => get<OpencodeStatus>(OPENCODE_PATH, options),
+    antigravityStatus: (options: Pick<RequestOptions, 'signal' | 'query'>) => get<AntigravityStatus>(ANTIGRAVITY_PATH, options),
+    opencodeStatus: (options: Pick<RequestOptions, 'signal' | 'query'>) => get<OpencodeStatus>(OPENCODE_PATH, options),
     opencodeInstall: (options: Pick<RequestOptions, 'signal'> = {}) =>
       post<OpencodeInstallResult>(`${OPENCODE_PATH}/install`, undefined, {timeout: 900_000, ...options}),
     antigravityLogin: (options: Pick<RequestOptions, 'signal'>) =>

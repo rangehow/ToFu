@@ -6,9 +6,22 @@ use serde_json::{json, Value};
 pub const BIRTH_PROTOCOL: &str = "research-discovery-birth/v1";
 pub const HARVEST_PROTOCOL: &str = "research-discovery-harvest/v1";
 pub const HARVEST_JOB: &str = "research-discovery-harvest";
+pub const SEARCH_JOB: &str = "research-discovery-search";
+pub const SEEDS_PROTOCOL: &str = "research-discovery-seeds/v1";
 pub const INDEX: &str = "research.run_index.v1";
 pub const PLAN: &str = "native_discovery_plan_v1";
 pub const MIN_HARVEST_PAPERS: usize = 3;
+pub const MAX_DISCOVERED_PAPERS: usize = 200;
+
+/// Autonomous corpus discovery: when present, the run starts with no pinned
+/// seeds; the resident search job harvests the direction into the paper
+/// library and commits the discovered seed set before harvest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoverySpec {
+    /// Target corpus size the search rounds aim for (3..=200).
+    pub target_papers: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +34,12 @@ pub struct BirthRequest {
     pub source_tool: String,
     pub model: String,
     pub primary_judges: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<DiscoverySpec>,
+}
+
+pub fn search_job_id(owner: u64, task: &str) -> String {
+    format!("research-discovery-search:{owner}:{task}")
 }
 
 pub fn valid_request(request: &BirthRequest) -> bool {
@@ -38,7 +57,11 @@ pub fn valid_request(request: &BirthRequest) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         && (1..=3).contains(&request.primary_judges)
-        && (MIN_HARVEST_PAPERS..=200).contains(&request.seed_arxiv_ids.len())
+        && request.discovery.as_ref().is_none_or(|spec| {
+            (MIN_HARVEST_PAPERS as u64..=MAX_DISCOVERED_PAPERS as u64).contains(&spec.target_papers)
+        })
+        && (request.discovery.is_some() && request.seed_arxiv_ids.is_empty()
+            || (MIN_HARVEST_PAPERS..=200).contains(&request.seed_arxiv_ids.len()))
         && request
             .seed_arxiv_ids
             .iter()
@@ -160,10 +183,28 @@ pub fn index(run: &Value) -> Value {
     summary
 }
 
+/// Seeds pinned for this run: the autonomously discovered set when a
+/// discovery search committed one, otherwise the explicit birth seeds.
+pub fn effective_seeds(run: &Value, request: &BirthRequest) -> Vec<String> {
+    if let Some(seeds) = run["checkpoint"][PLAN]["discovered_seed_arxiv_ids"].as_array() {
+        let seeds: Vec<String> = seeds
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        if !seeds.is_empty() {
+            return seeds;
+        }
+    }
+    request.seed_arxiv_ids.clone()
+}
+
 pub fn finish_harvest(run: &mut Value, request: &BirthRequest, rows: &Value, now_ms: u64) -> bool {
     let task = task_id(request);
-    let complete = inputs(&request.seed_arxiv_ids, rows)
-        .is_some_and(|current| current == run["checkpoint"][PLAN]["inputs"]);
+    let seeds = effective_seeds(run, request);
+    let discovered = run["checkpoint"][PLAN]["discovered_seed_arxiv_ids"].is_array();
+    let complete =
+        inputs(&seeds, rows).is_some_and(|current| current == run["checkpoint"][PLAN]["inputs"]);
     run["updated_at"] = json!(now_ms);
     if complete {
         run["status"] = json!("interrupted");
@@ -172,11 +213,11 @@ pub fn finish_harvest(run: &mut Value, request: &BirthRequest, rows: &Value, now
             "ok":true,"checkpoint_version":"",
             "checkpoint_contract":"4abc21ca2565e76363d51ea7f8ed250fc0dfaad7725aee61aab2c52b9e04e090",
             "artifact":{
-                "arxiv_ids":request.seed_arxiv_ids,"admitted":request.seed_arxiv_ids.len(),
-                "harvested":0,"cache_hits":request.seed_arxiv_ids.len(),"errors":0,
+                "arxiv_ids":seeds,"admitted":seeds.len(),
+                "harvested":0,"cache_hits":seeds.len(),"errors":0,
                 "usage":{"total_tokens":0},"inputs_sha256":run["checkpoint"][PLAN]["inputs_sha256"],
-                "discovery":{"stop_reason":"explicit_seeds","coverage_complete":false,
-                    "discovered_count":request.seed_arxiv_ids.len(),"rounds":[]}
+                "discovery":{"stop_reason":if discovered {"autonomous_discovery"} else {"explicit_seeds"},"coverage_complete":false,
+                    "discovered_count":seeds.len(),"rounds":run["checkpoint"][PLAN]["discovery_rounds"].clone()}
             }
         });
     } else {

@@ -5,11 +5,16 @@
 `packages/tofu-agent-runtime/` (binary `tofu-agent-runtime`) owns the Rust
 contracts and adapters that delegate an agent turn to an external vendor
 runtime: `src/contracts.rs` (capabilities, binding, session, turn, events,
-usage), `src/context.rs` (projection and handoff records), `src/routing.rs`
-(purpose gates), `src/session.rs` (conversation-to-native binding records),
-`src/process.rs` (bounded JSON-RPC line transport), `src/codex.rs` (Codex
-app-server), and `src/acp.rs` (generic ACP, verified on Antigravity and
-OpenCode). `src/main.rs` exposes the local stdio JSON service.
+usage), `src/context.rs` (full and incremental delta handoff projection, tail
+command evidence, and content-addressed handoff records), `src/transition.rs`
+(pure multi-CLI session transition planner), `src/routing.rs` (purpose gates),
+`src/session.rs` (conversation-to-native binding records), `src/pool.rs`
+(owner-scoped multiplexed daemon pool for shared runtimes such as Codex
+app-server), `src/scope.rs` (Linux transient systemd user-scope process-tree
+isolation and OOM detection with process-group fallback), `src/process.rs`
+(bounded JSON-RPC line transport), `src/codex.rs` (Codex app-server),
+`src/claude.rs` (Claude Code CLI stream-json adapter), and `src/acp.rs` (generic
+ACP, verified on Antigravity and OpenCode).
 
 This crate owns no conversation, storage, routing, account or billing
 authority. It never reads, copies or refreshes vendor credential files; the

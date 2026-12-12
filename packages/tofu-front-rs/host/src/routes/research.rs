@@ -1149,7 +1149,8 @@ pub(crate) async fn handle(
                 ));
             };
             if row["version"].as_u64().is_some_and(|version| version > 0)
-                && super::research_ext::survey_resume_ready(routes, owner_id, &task_id, val).await
+                && (super::research_ext::survey_resume_ready(routes, owner_id, &task_id, val).await
+                    || super::research_ext::ideate_resume_ready(&task_id, val))
             {
                 projected["resumable"] = Value::Bool(true);
             }

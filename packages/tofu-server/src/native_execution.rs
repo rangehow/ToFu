@@ -1840,6 +1840,20 @@ impl TaskExecutionPort for NativeExecution {
         )
     }
 
+    fn research_ideate_worker_availability(&self, owner: i64) -> DurableJobAvailability {
+        let capability = self
+            .compaction_storage
+            .as_ref()
+            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
+            .map(|_| "ownerScopedWorkerClaims");
+        self.orchestration_job_availability(
+            owner,
+            tofu_front_host::RESEARCH_IDEATE_JOB_KIND,
+            capability,
+            DurableJobAvailability::ProbeUnavailable,
+        )
+    }
+
     fn survey_worker_availability(&self, owner: i64, job_kind: &str) -> DurableJobAvailability {
         let capability = self
             .compaction_storage

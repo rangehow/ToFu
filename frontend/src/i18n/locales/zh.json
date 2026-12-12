@@ -7850,5 +7850,14 @@
   "projectMemory.supersedeReasonPlaceholder": "为什么要替代旧记录？",
   "projectMemory.confirmSupersede": "确认替代",
   "projectMemory.trashEmpty": "回收站为空。",
-  "projectMemory.empty": "当前视图暂无项目记忆。可点击“从负责人同步”或手动新增。"
+  "projectMemory.empty": "当前视图暂无项目记忆。可点击“从负责人同步”或手动新增。",
+  "settings.defaultProviderFull": "默认服务商",
+  "settings.fallbackProviderFull": "回退服务商",
+  "settings.vdProviderAuto": "自动服务商（优先 API，独有走 CLI）",
+  "settings.providerBadgeLocalCli": "本机 CLI",
+  "settings.providerRefreshCliModels": "刷新模型列表",
+  "settings.oauthManageCliModels": "在服务商页管理模型",
+  "settings.subscriptionCliTileChip": "+ CLI",
+  "modelPicker.freeBadge": "免费",
+  "modelPicker.unregisteredBadge": "未注册"
 }

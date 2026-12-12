@@ -19,8 +19,10 @@ export function createProviderMenu(ports: ModelPickerPorts, select: (model: Pick
     try {
       const selected = preferredProvider(model, ports.selection());
       // Preference targets a Provider, not one of its interchangeable Offerings.
+      const freeRaw = ports.text('modelPicker.freeBadge');
+      const freeLabel = freeRaw && freeRaw !== 'modelPicker.freeBadge' ? freeRaw : 'Free';
       const first = new Set<string>();
-      const options = [{ provider_id: '', provider_name: '自动服务商', offering_id: '', availability: model.availability }, ...(model.provider_options || []).filter(option => {
+      const options = [{ provider_id: '', provider_name: '自动服务商', offering_id: '', availability: model.availability, free_tier: false, is_local_cli: false }, ...(model.provider_options || []).filter(option => {
         if (first.has(option.provider_id)) return false; first.add(option.provider_id); return true;
       })];
       const buttons = options.map(option => {
@@ -31,8 +33,15 @@ export function createProviderMenu(ports: ModelPickerPorts, select: (model: Pick
         const check = document.createElement('span'); check.className = 'ps-dd-provider-check'; check.setAttribute('aria-hidden', 'true');
         if (active) check.innerHTML = PROVIDER_CHECK;
         const label = document.createElement('span'); label.className = 'ps-dd-provider-menu-label'; label.textContent = option.provider_name;
-        label.title = option.availability === 'no_route' ? ports.text('mobile.depthNoRoute') : option.provider_name;
+        label.title = option.availability === 'no_route'
+          ? ports.text('mobile.depthNoRoute')
+          : (option.provider_id === '' ? '优先使用 API/订阅直连；无直连时自动走本机 CLI' : option.provider_name);
         entry.append(check, label);
+        if (option.free_tier) {
+          const freeTag = document.createElement('span'); freeTag.className = 'ps-dd-model-badge ps-dd-model-badge--free';
+          freeTag.textContent = freeLabel;
+          entry.append(freeTag);
+        }
         if (option.availability === 'no_route') {
           const notice = document.createElement('span'); notice.className = 'ps-dd-provider-tag';
           notice.textContent = ' · ' + ports.text('mobile.depthUnavailable'); notice.title = label.title;

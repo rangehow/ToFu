@@ -94,7 +94,11 @@ pub(crate) fn admit(
     let owner = tx.owner_user_id();
     let task = birth::task_id(request);
     let key = format!("{owner}:{task}");
-    let job_id = birth::job_id(owner, &task);
+    let job_id = if request.discovery.is_some() {
+        birth::search_job_id(owner, &task)
+    } else {
+        birth::job_id(owner, &task)
+    };
     if let Some((run, _)) = research_action_record(database, tx, RUNS, &key)? {
         if run["checkpoint"][PLAN]["admission"] != json!(request) {
             return Err(conflict("The Research tool request changed"));
@@ -107,8 +111,12 @@ pub(crate) fn admit(
         )
         .map_err(io::Error::other);
     }
-    let inputs = birth::inputs(&request.seed_arxiv_ids, &papers(database, tx, request)?)
-        .ok_or_else(|| conflict("Every Research seed must identify one saved, parsed paper"))?;
+    let inputs = if request.discovery.is_some() {
+        Value::Array(Vec::new())
+    } else {
+        birth::inputs(&request.seed_arxiv_ids, &papers(database, tx, request)?)
+            .ok_or_else(|| conflict("Every Research seed must identify one saved, parsed paper"))?
+    };
     let (run, budget) = birth::record(owner, request, inputs, now_ms, hash);
     let index_key = birth::index_key(owner, &task, &run)
         .ok_or_else(|| invalid_data("The Research timestamp is invalid"))?;
@@ -132,8 +140,13 @@ pub(crate) fn admit(
         now_ms,
     )?;
     let payload = json!({"researchTaskId":task,"conversationId":request.conversation_id});
+    let job_kind = if request.discovery.is_some() {
+        birth::SEARCH_JOB
+    } else {
+        HARVEST_JOB
+    };
     let digest = hash(&birth::sorted_bytes(
-        json!({"tenantId":"","taskKind":HARVEST_JOB,"payload":payload}),
+        json!({"tenantId":"","taskKind":job_kind,"payload":payload}),
     ));
     let queued = worker_job::enqueue(
         database,
@@ -142,7 +155,7 @@ pub(crate) fn admit(
             task_id: job_id.clone(),
             user_id: owner,
             tenant_id: String::new(),
-            task_kind: HARVEST_JOB.to_owned(),
+            task_kind: job_kind.to_owned(),
             payload,
             idempotency_key: job_id,
             request_digest: digest,
@@ -174,29 +187,140 @@ pub(crate) fn harvest(
     if birth::task_id(&request) != task || !birth::valid_request(&request) {
         return Err(conflict("The Research run has no matching admission"));
     }
-    if version != 1 {
-        let completed = run["checkpoint"]["stages"]["harvest"]["ok"] == true;
-        if !completed && run["research_progress"]["activity"] != "stage_failed" {
+    if run["checkpoint"]["stages"]["harvest"]["ok"] == true {
+        return serde_json::to_vec(&json!({"harvested":true})).map_err(io::Error::other);
+    }
+    let discovered = run["checkpoint"][PLAN]["discovered_seed_arxiv_ids"].is_array();
+    if version != 1 && !(version == 2 && discovered) {
+        if run["research_progress"]["activity"] != "stage_failed" {
             return Err(conflict("The Research harvest frontier changed"));
         }
-        return serde_json::to_vec(&json!({"harvested":completed})).map_err(io::Error::other);
+        return serde_json::to_vec(&json!({"harvested":false})).map_err(io::Error::other);
     }
     let index_key = birth::index_key(owner, task, &run)
         .ok_or_else(|| invalid_data("The Research timestamp is invalid"))?;
-    if research_action_record(database, tx, INDEX, &index_key)? != Some((birth::index(&run), 1)) {
+    let (index, index_version) = research_action_record(database, tx, INDEX, &index_key)?
+        .ok_or_else(|| conflict("The Research index changed"))?;
+    if index != birth::index(&run) {
         return Err(conflict("The Research index changed"));
     }
-    let completed =
-        birth::finish_harvest(&mut run, &request, &papers(database, tx, &request)?, now_ms);
-    put(database, tx, RUNS, &key, &run, 1, now_ms)?;
+    let mut effective = request.clone();
+    effective.seed_arxiv_ids = birth::effective_seeds(&run, &request);
+    let completed = birth::finish_harvest(
+        &mut run,
+        &request,
+        &papers(database, tx, &effective)?,
+        now_ms,
+    );
+    put(database, tx, RUNS, &key, &run, version, now_ms)?;
     put(
         database,
         tx,
         INDEX,
         &index_key,
         &birth::index(&run),
-        1,
+        index_version,
         now_ms,
     )?;
     serde_json::to_vec(&json!({"harvested":completed})).map_err(io::Error::other)
+}
+
+/// Commit the autonomously discovered seed set after the resident search job
+/// has ingested and parsed the papers into the library. Storage recomputes
+/// the pinned inputs from the library itself; the executor's seed list is
+/// never trusted as provenance.
+pub(crate) fn commit_seeds(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    task: &str,
+    claim: &worker_job::PublicationClaim,
+    version: u64,
+    seeds: Vec<String>,
+    rounds: Value,
+    now_ms: u64,
+) -> io::Result<Vec<u8>> {
+    let owner = tx.owner_user_id();
+    worker_job::require_research_claim(
+        database,
+        tx,
+        task,
+        &birth::search_job_id(owner, task),
+        birth::SEARCH_JOB,
+        claim,
+        true,
+    )?;
+    let key = format!("{owner}:{task}");
+    let (mut run, current_version) = research_action_record(database, tx, RUNS, &key)?
+        .ok_or_else(|| conflict("The Research run disappeared"))?;
+    if current_version != version || version != 1 {
+        return Err(conflict("The Research seed frontier changed"));
+    }
+    let request: BirthRequest =
+        serde_json::from_value(run["checkpoint"][PLAN]["admission"].clone())
+            .map_err(io::Error::other)?;
+    if birth::task_id(&request) != task
+        || !birth::valid_request(&request)
+        || request.discovery.is_none()
+        || !run["checkpoint"]["stages"]["harvest"].is_null()
+        || run["checkpoint"][PLAN]["discovered_seed_arxiv_ids"].is_array()
+    {
+        return Err(conflict("The Research run has no discovery frontier"));
+    }
+    if seeds.len() < birth::MIN_HARVEST_PAPERS || seeds.len() > birth::MAX_DISCOVERED_PAPERS {
+        return Err(conflict(
+            "Discovered seed count is outside the harvest bounds",
+        ));
+    }
+    let index_key = birth::index_key(owner, task, &run)
+        .ok_or_else(|| invalid_data("The Research timestamp is invalid"))?;
+    let (index, index_version) = research_action_record(database, tx, INDEX, &index_key)?
+        .ok_or_else(|| conflict("The Research index changed"))?;
+    if index != birth::index(&run) {
+        return Err(conflict("The Research index changed"));
+    }
+    let mut effective = request.clone();
+    effective.seed_arxiv_ids = seeds.clone();
+    let inputs = birth::inputs(&seeds, &papers(database, tx, &effective)?)
+        .ok_or_else(|| conflict("Every discovered seed must identify one saved, parsed paper"))?;
+    run["checkpoint"][PLAN]["inputs"] = inputs.clone();
+    run["checkpoint"][PLAN]["inputs_sha256"] = json!(hash(&birth::sorted_bytes(inputs)));
+    run["checkpoint"][PLAN]["discovered_seed_arxiv_ids"] = json!(seeds);
+    run["checkpoint"][PLAN]["discovery_rounds"] = rounds;
+    run["updated_at"] = json!(now_ms);
+    run["research_progress"] = json!({
+        "schema_version":1,"run_id":task,"stage":"harvest","activity":"seeds_committed"
+    });
+    put(database, tx, RUNS, &key, &run, version, now_ms)?;
+    put(
+        database,
+        tx,
+        INDEX,
+        &index_key,
+        &birth::index(&run),
+        index_version,
+        now_ms,
+    )?;
+    let harvest_job_id = birth::job_id(owner, task);
+    let payload = json!({"researchTaskId":task,"conversationId":request.conversation_id});
+    let digest = hash(&birth::sorted_bytes(
+        json!({"tenantId":"","taskKind":HARVEST_JOB,"payload":payload}),
+    ));
+    worker_job::enqueue(
+        database,
+        tx,
+        worker_job::EnqueueRequest {
+            task_id: harvest_job_id.clone(),
+            user_id: owner,
+            tenant_id: String::new(),
+            task_kind: HARVEST_JOB.to_owned(),
+            payload,
+            idempotency_key: harvest_job_id,
+            request_digest: digest,
+            priority: 100,
+            available_at_ms: now_ms,
+            now_ms,
+        },
+    )?;
+    serde_json::to_vec(&json!({"committed":true,"version":version+1,"seed_count":seeds.len()}))
+        .map_err(io::Error::other)
 }

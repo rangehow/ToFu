@@ -13,6 +13,9 @@ export default defineConfig({
   // Quart cannot see after the proxy strips it. An origin-absolute
   // /static/vite/ base bypasses that prefix and never reaches this app.
   base: './',
+  worker: {
+    format: 'es',
+  },
   build: {
     outDir,
     // Never wipe the output directory: the orchestrated build stages into a

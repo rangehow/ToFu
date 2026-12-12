@@ -1243,15 +1243,25 @@ pub(super) async fn probe_provider_bundle(
     let mut seen_creators = std::collections::HashSet::new();
     let mut offerings = Vec::new();
     let mut deployments = Vec::new();
+    let mut authorized_models = Vec::new();
+    let mut seen_authorized = std::collections::HashSet::new();
     for raw_model_id in &model_ids {
         let (creator_id, model_id) = probe_creator_and_model(raw_model_id);
         let existing = known
             .get(model_id.as_str())
             .or_else(|| known.get(raw_model_id.as_str()))
             .copied();
-        let (capabilities, context_window) = existing
+        let (creator_id, model_id, capabilities, context_window) = existing
             .map(|row| {
                 (
+                    row.get("creator_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&creator_id)
+                        .to_owned(),
+                    row.get("model_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&model_id)
+                        .to_owned(),
                     row.get("capabilities")
                         .cloned()
                         .unwrap_or_else(|| json!(["text"])),
@@ -1261,7 +1271,7 @@ pub(super) async fn probe_provider_bundle(
                         .unwrap_or(128_000),
                 )
             })
-            .unwrap_or_else(|| (json!(["text"]), 128_000));
+            .unwrap_or_else(|| (creator_id, model_id, json!(["text"]), 128_000));
         if existing.is_none() {
             if seen_creators.insert(creator_id.clone()) {
                 creators.push(json!({"creator_id": creator_id, "name": creator_id}));
@@ -1273,6 +1283,12 @@ pub(super) async fn probe_provider_bundle(
                 "capabilities": capabilities,
                 "context_window": context_window,
                 "quality_rank": 0.5,
+            }));
+        }
+        if seen_authorized.insert((creator_id.clone(), model_id.clone())) {
+            authorized_models.push(json!({
+                "creator_id": creator_id,
+                "model_id": model_id,
             }));
         }
         let offering_id = format!(
@@ -1292,7 +1308,7 @@ pub(super) async fn probe_provider_bundle(
             "deployment_id": format!("dep_{}", random_hex(8).unwrap_or_else(|_| "probe".to_owned())),
             "offering_id": offering_id,
             "connection_id": connection_id,
-            "wire_model_id": model_id,
+            "wire_model_id": raw_model_id,
             "identity_confidence": "high",
             "probe_status": "unprobed",
             "enabled": true,
@@ -1329,7 +1345,7 @@ pub(super) async fn probe_provider_bundle(
                 "enabled": true,
                 "authorization": {
                     "connection_ids": [connection_id],
-                    "models": [],
+                    "models": authorized_models,
                 },
             }],
             "offerings": offerings,

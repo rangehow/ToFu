@@ -494,6 +494,10 @@ pub trait TaskExecutionPort: Send + Sync {
         DurableJobAvailability::Unsupported
     }
 
+    fn research_ideate_worker_availability(&self, _owner: i64) -> DurableJobAvailability {
+        DurableJobAvailability::Unsupported
+    }
+
     fn survey_worker_availability(&self, _owner: i64, _job_kind: &str) -> DurableJobAvailability {
         DurableJobAvailability::Unsupported
     }

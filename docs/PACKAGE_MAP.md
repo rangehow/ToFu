@@ -87,7 +87,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-oauth` | `account_usage`, `accounts`, `antigravity`, `cloaking`, `codex_native`, `error`, `flow_manager`, `json_util`, … |
 | `tofu-orchestration` | `chat_projection`, `contracts`, `engine_runtime`, `events`, `graph`, `io_plane`, `journal`, `lifecycle`, … |
 | `tofu-overleaf-mcp` | `error`, `overleaf_mcp` |
-| `tofu-paper` | `bib_citations`, `build_ops`, `build_runner`, `error`, `overleaf_build`, `overleaf_ops`, `paper_build`, `paper_tools`, … |
+| `tofu-paper` | `bib_citations`, `build_ops`, `build_runner`, `document_engine`, `error`, `novelty_engine`, `overleaf_build`, `overleaf_ops`, … |
 | `tofu-process-identity` | `checkpoint_writer`, `path_reference` |
 | `tofu-project` | `ansi_normalize`, `command_heredoc`, `command_setup`, `command_structure`, `command_targets`, `context_core`, `copy_plan`, `dag_pump`, … |
 | `tofu-research` | `error`, `json_util`, `research`, `zip_util` |

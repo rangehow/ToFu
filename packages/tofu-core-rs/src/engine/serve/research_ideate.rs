@@ -145,8 +145,27 @@ fn run(
                         task, &record,
                     )
                     .ok_or("research_ideate_unverified_survey")?;
+                let method_matrix = candidate["gap_map"]["method_matrix"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let survey_papers: Vec<Value> = record["checkpoint"][PLAN]["inputs"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let landscape = tofu_paper::novelty_engine::extract_assumption_landscape(
+                    &survey_papers,
+                    &method_matrix,
+                );
+                let reader_context = format!(
+                    "## FIELD ASSUMPTION & BENCHMARK LANDSCAPE (extracted deterministically from the surveyed corpus — target shared assumptions and blind spots)\n{}",
+                    serde_json::to_string_pretty(&landscape).unwrap_or_else(|_| "{}".to_string())
+                );
                 let built = research_pipeline::build_ideate_generation_messages(&json!({
-                    "direction":request.direction,"open_gaps":candidate["gap_map"],"lang":request.lang,
+                    "direction":request.direction,
+                    "open_gaps":candidate["gap_map"],
+                    "reader_context":reader_context,
+                    "lang":request.lang,
                     "n_ideas":request.n_ideas
                 }))
                 .map_err(|_| "research_ideate_unverified_input".to_string())?;
@@ -709,12 +728,17 @@ fn enrich_prior_set(
             .query("paper.library.reader", lookup.as_object(), None, None)
         {
             if let Some(text) = detail["parsedText"].as_str() {
-                let excerpt = research_pipeline::method_excerpt(text, 1500);
-                row["method_excerpt"] = json!(excerpt);
+                let method = research_pipeline::method_excerpt(text, 1500);
+                row["method_excerpt"] = json!(method);
+                let limits = research_pipeline::limitations_excerpt(text, 900);
+                if !limits.is_empty() {
+                    row["limitations_excerpt"] = json!(limits);
+                }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_addition(
         additions: &mut Vec<Value>,
         present: &mut HashSet<String>,
@@ -722,78 +746,203 @@ fn enrich_prior_set(
         aid: String,
         title: &str,
         summary: &str,
+        venue: Option<&str>,
+        year: Option<i64>,
+        citation_count: Option<i64>,
     ) -> bool {
-        if aid.is_empty() || excluded.contains(&aid) || !present.insert(aid.clone()) {
+        let dedup_key = if !aid.is_empty() {
+            if excluded.contains(&aid) {
+                return false;
+            }
+            aid.clone()
+        } else {
+            let norm = title.trim().to_lowercase();
+            if norm.is_empty() {
+                return false;
+            }
+            format!("title:{norm}")
+        };
+        if !present.insert(dedup_key) {
             return false;
         }
-        additions.push(json!({
-            "arxiv_id":aid,"title":title,"summary":summary,"method_excerpt":""
-        }));
+        let mut obj = json!({
+            "arxiv_id": aid,
+            "title": title,
+            "summary": summary,
+            "method_excerpt": ""
+        });
+        if let Some(v) = venue.filter(|s| !s.trim().is_empty()) {
+            obj["venue"] = json!(v);
+        }
+        if let Some(y) = year {
+            obj["year"] = json!(y);
+        }
+        if let Some(c) = citation_count {
+            obj["citation_count"] = json!(c);
+        }
+        additions.push(obj);
         true
     }
 
     let mut additions: Vec<Value> = Vec::new();
     let mut added_count = 0usize;
+    const MAX_ENRICH_ADDITIONS: usize = 8;
 
-    // Citation-graph neighbours of the closest retrieved paper (references
-    // and citations), which keyword retrieval systematically misses.
-    let anchor = retrieved
-        .first()
-        .and_then(|row| row["arxiv_id"].as_str())
-        .map(str::to_owned);
-    if let Some(anchor) = anchor {
-        if let Some(graph) = http_get_json(&format!(
-            "https://api.semanticscholar.org/graph/v1/paper/arXiv:{anchor}?fields=title,abstract,externalIds,references.title,references.abstract,references.externalIds,citations.title,citations.abstract,citations.externalIds"
-        )) {
-            for key in ["references", "citations"] {
-                if let Some(rows) = graph[key].as_array() {
-                    for row in rows {
-                        let aid = row["externalIds"]["ArXiv"].as_str().unwrap_or("").to_string();
-                        if push_addition(
-                            &mut additions,
-                            &mut present,
-                            &excluded,
-                            aid,
-                            row["title"].as_str().unwrap_or(""),
-                            row["abstract"].as_str().unwrap_or(""),
-                        ) {
-                            added_count += 1;
-                        }
-                        if added_count >= 5 {
-                            break;
-                        }
-                    }
-                }
-                if added_count >= 5 {
+    // 1) Adversarial killer queries supplied by the candidate (hit both arXiv and OpenAlex).
+    if let Some(adv_queries) = idea["adversarial_queries"].as_array() {
+        for q_val in adv_queries.iter().take(3) {
+            if added_count >= MAX_ENRICH_ADDITIONS {
+                break;
+            }
+            let Some(raw_q) = q_val.as_str() else {
+                continue;
+            };
+            let cleaned = research_pipeline::sanitize_retrieval_query(Some(raw_q), 120);
+            if cleaned.split_whitespace().count() < 2 {
+                continue;
+            }
+            let wire = cleaned
+                .split_whitespace()
+                .take(6)
+                .map(|t| format!("all:\"{}\"", t.replace('"', " ")))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            for paper in arxiv_search(&wire, 3) {
+                if added_count >= MAX_ENRICH_ADDITIONS {
                     break;
+                }
+                let aid = paper["arxiv_id"].as_str().unwrap_or("").to_string();
+                if push_addition(
+                    &mut additions,
+                    &mut present,
+                    &excluded,
+                    aid,
+                    paper["title"].as_str().unwrap_or(""),
+                    paper["summary"].as_str().unwrap_or(""),
+                    None,
+                    None,
+                    None,
+                ) {
+                    added_count += 1;
+                }
+            }
+            for paper in super::research_discovery_search::openalex_search(&cleaned, 3, false) {
+                if added_count >= MAX_ENRICH_ADDITIONS {
+                    break;
+                }
+                let aid = paper["arxiv_id"].as_str().unwrap_or("").to_string();
+                if push_addition(
+                    &mut additions,
+                    &mut present,
+                    &excluded,
+                    aid,
+                    paper["title"].as_str().unwrap_or(""),
+                    paper["abstract"].as_str().unwrap_or(""),
+                    paper["venue"].as_str(),
+                    paper["year"].as_i64(),
+                    paper["citation_count"].as_i64(),
+                ) {
+                    added_count += 1;
                 }
             }
         }
     }
 
-    // Semantic Scholar keyword search补漏 (non-arXiv-first index coverage).
-    if added_count < 5 {
+    // 2) Citation-graph neighbours of the closest retrieved paper (references
+    // and citations), which keyword retrieval systematically misses.
+    let anchor = retrieved
+        .first()
+        .and_then(|row| row["arxiv_id"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(anchor) = anchor {
+        if added_count < MAX_ENRICH_ADDITIONS {
+            if let Some(graph) = http_get_json(&format!(
+                "https://api.semanticscholar.org/graph/v1/paper/arXiv:{anchor}?fields=title,abstract,externalIds,venue,year,citationCount,references.title,references.abstract,references.externalIds,references.venue,references.year,references.citationCount,citations.title,citations.abstract,citations.externalIds,citations.venue,citations.year,citations.citationCount"
+            )) {
+                for key in ["references", "citations"] {
+                    if let Some(rows) = graph[key].as_array() {
+                        for row in rows {
+                            let aid = row["externalIds"]["ArXiv"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            if push_addition(
+                                &mut additions,
+                                &mut present,
+                                &excluded,
+                                aid,
+                                row["title"].as_str().unwrap_or(""),
+                                row["abstract"].as_str().unwrap_or(""),
+                                row["venue"].as_str(),
+                                row["year"].as_i64(),
+                                row["citationCount"].as_i64(),
+                            ) {
+                                added_count += 1;
+                            }
+                            if added_count >= MAX_ENRICH_ADDITIONS {
+                                break;
+                            }
+                        }
+                    }
+                    if added_count >= MAX_ENRICH_ADDITIONS {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3) OpenAlex + Semantic Scholar keyword search补漏 (non-arXiv-first index & venue/citation metadata).
+    if added_count < MAX_ENRICH_ADDITIONS {
         let (terms, _) = research_pipeline::build_retrieval_query(idea);
         if !terms.is_empty() {
-            if let Some(search) = http_get_json(&format!(
-                "https://api.semanticscholar.org/graph/v1/paper/search?query={}&fields=title,abstract,externalIds&limit=5",
-                percent_encode(&terms)
-            )) {
-                if let Some(rows) = search["data"].as_array() {
-                    for row in rows {
-                        let aid = row["externalIds"]["ArXiv"].as_str().unwrap_or("").to_string();
-                        if push_addition(
-                            &mut additions,
-                            &mut present,
-                            &excluded,
-                            aid,
-                            row["title"].as_str().unwrap_or(""),
-                            row["abstract"].as_str().unwrap_or(""),
-                        ) {
-                            added_count += 1;
-                        }
-                        if added_count >= 5 {
-                            break;
+            for paper in super::research_discovery_search::openalex_search(&terms, 5, true) {
+                if added_count >= MAX_ENRICH_ADDITIONS {
+                    break;
+                }
+                let aid = paper["arxiv_id"].as_str().unwrap_or("").to_string();
+                if push_addition(
+                    &mut additions,
+                    &mut present,
+                    &excluded,
+                    aid,
+                    paper["title"].as_str().unwrap_or(""),
+                    paper["abstract"].as_str().unwrap_or(""),
+                    paper["venue"].as_str(),
+                    paper["year"].as_i64(),
+                    paper["citation_count"].as_i64(),
+                ) {
+                    added_count += 1;
+                }
+            }
+            if added_count < MAX_ENRICH_ADDITIONS {
+                if let Some(search) = http_get_json(&format!(
+                    "https://api.semanticscholar.org/graph/v1/paper/search?query={}&fields=title,abstract,externalIds,venue,year,citationCount&limit=5",
+                    percent_encode(&terms)
+                )) {
+                    if let Some(rows) = search["data"].as_array() {
+                        for row in rows {
+                            let aid = row["externalIds"]["ArXiv"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            if push_addition(
+                                &mut additions,
+                                &mut present,
+                                &excluded,
+                                aid,
+                                row["title"].as_str().unwrap_or(""),
+                                row["abstract"].as_str().unwrap_or(""),
+                                row["venue"].as_str(),
+                                row["year"].as_i64(),
+                                row["citationCount"].as_i64(),
+                            ) {
+                                added_count += 1;
+                            }
+                            if added_count >= MAX_ENRICH_ADDITIONS {
+                                break;
+                            }
                         }
                     }
                 }
@@ -804,7 +953,12 @@ fn enrich_prior_set(
     if !additions.is_empty() {
         let new_ids: Vec<Value> = additions
             .iter()
-            .map(|row| row["arxiv_id"].clone())
+            .filter_map(|row| {
+                row["arxiv_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| json!(s))
+            })
             .collect();
         retrieved.extend(additions);
         if let Some(ids) = prior_set["retrieved_ids"].as_array_mut() {
@@ -812,6 +966,43 @@ fn enrich_prior_set(
         }
         if prior_set["novelty_basis"] == "none" {
             prior_set["novelty_basis"] = json!("retrieved");
+        }
+    }
+
+    // 4) Zero-LLM deterministic lexical overlap audit against retrieved neighbors.
+    let retrieved_snapshot = prior_set["retrieved"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if !retrieved_snapshot.is_empty() {
+        let empty_gaps = HashSet::new();
+        let gate = tofu_paper::novelty_engine::structural_novelty_gate(
+            idea,
+            &empty_gaps,
+            &retrieved_snapshot,
+        );
+        let mut overlap_warnings: Vec<String> = Vec::new();
+        if let Some(arr) = gate["warnings"].as_array() {
+            for w in arr {
+                if let Some(s) = w.as_str() {
+                    overlap_warnings.push(s.to_string());
+                }
+            }
+        }
+        if let Some(arr) = gate["errors"].as_array() {
+            for e in arr {
+                if let Some(s) = e.as_str() {
+                    if s.contains("overlap") {
+                        overlap_warnings.push(format!("HIGH OVERLAP: {s}"));
+                    }
+                }
+            }
+        }
+        if !overlap_warnings.is_empty() {
+            prior_set["overlap_warnings"] = json!(overlap_warnings);
+        }
+        if !gate["closest_corpus_paper"].is_null() {
+            prior_set["closest_lexical_neighbor"] = gate["closest_corpus_paper"].clone();
         }
     }
 }

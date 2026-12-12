@@ -25,6 +25,7 @@ pub const STATUSES: [&str; 5] = [
     "unverified",
 ];
 pub const OWNER_CCF_A: &str = "owner-ccf-a";
+pub const BODY_END_LABEL: &str = "tofu-pipeline-body-end";
 
 fn re_sha64() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -848,6 +849,437 @@ pub fn shipped_catalogue() -> Value {
     serde_json::from_str(include_str!("venue_catalog.json")).expect("venue catalog parses")
 }
 
+/// Safely decode verified official kit files (`members_b64`) into `dest_dir`.
+pub fn extract_verified_kit_files(
+    verified: &Value,
+    dest_dir: &std::path::Path,
+) -> ResearchResult<Vec<String>> {
+    let Some(members) = verified.get("members_b64").and_then(Value::as_object) else {
+        return Ok(Vec::new());
+    };
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut written = Vec::new();
+    for (rel, val) in members {
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.contains("..")
+            || rel.contains('\\')
+            || re_drive_prefix().is_match(rel)
+        {
+            return Err(ResearchError::template_refused(format!(
+                "unsafe kit member path {}",
+                py_repr_str(rel)
+            )));
+        }
+        let Some(encoded) = val.as_str() else {
+            continue;
+        };
+        let bytes = b64.decode(encoded).map_err(|e| {
+            ResearchError::template_refused(format!("invalid base64 for kit member {rel}: {e}"))
+        })?;
+        let target = dest_dir.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ResearchError::template_refused(format!("cannot create kit dir: {e}"))
+            })?;
+        }
+        std::fs::write(&target, bytes).map_err(|e| {
+            ResearchError::template_refused(format!("cannot write kit member {rel}: {e}"))
+        })?;
+        written.push(rel.clone());
+    }
+    written.sort();
+    Ok(written)
+}
+
+fn find_style_stem(kit: &Value, pattern: &str) -> ResearchResult<String> {
+    let re = Regex::new(pattern).expect("valid style stem regex");
+    if let Some(files) = kit.get("files").and_then(Value::as_object) {
+        for key in files.keys() {
+            if let Some(cap) = re.captures(key) {
+                return Ok(cap[1].to_string());
+            }
+        }
+    }
+    if let Some(main_style) = kit.get("main_style_file").and_then(Value::as_str) {
+        if let Some(cap) = re.captures(main_style) {
+            return Ok(cap[1].to_string());
+        }
+        if let Some(stem) = main_style.strip_suffix(".sty") {
+            return Ok(stem.to_string());
+        }
+    }
+    Err(ResearchError::template_refused(format!(
+        "style file matching {pattern} not found in venue kit"
+    )))
+}
+
+const COMMON_CCFA_PKGS: &str = "\
+\\usepackage{amsmath,amssymb,amsthm}\n\
+\\usepackage{booktabs}\n\
+\\usepackage{multirow}\n\
+\\usepackage{graphicx}\n\
+\\usepackage{subcaption}\n\
+\\usepackage{algorithm}\n\
+\\usepackage{algorithmic}\n\
+\\newtheorem{theorem}{Theorem}\n\
+\\newtheorem{proposition}{Proposition}\n\
+\\newtheorem{lemma}{Lemma}\n\
+\\newtheorem{definition}{Definition}\n";
+
+fn plain_conference_body(
+    title: &str,
+    authors: &str,
+    abstract_: &str,
+    body: &str,
+    bib_style: &str,
+    bibfile: &str,
+) -> String {
+    let style_line = if bib_style.is_empty() {
+        String::new()
+    } else {
+        format!("\\bibliographystyle{{{bib_style}}}\n")
+    };
+    format!(
+        "\\title{{{title}}}\n\
+         \\author{{{authors}}}\n\
+         \\date{{}}\n\
+         \\begin{{document}}\n\
+         \\maketitle\n\
+         \\begin{{abstract}}\n{abstract_}\n\\end{{abstract}}\n\n\
+         {body}\n\n\
+         \\label{{{BODY_END_LABEL}}}\n\
+         {style_line}\\bibliography{{{bibfile}}}\n\
+         \\end{{document}}\n"
+    )
+}
+
+/// Assemble a complete `main.tex` framed for an official CCF-A venue kit
+/// (`acl`, `iclr`, `colm`, `neurips`, `icml`, `aaai`, `cvpr`, `ijcai`),
+/// injecting `extra_preamble` (e.g. `figures::figure_preamble_packages`) and
+/// placing `\label{tofu-pipeline-body-end}` immediately before References.
+#[allow(clippy::too_many_arguments)]
+pub fn frame_main_tex(
+    family: &str,
+    kit: &Value,
+    title: &str,
+    authors: &str,
+    abstract_: &str,
+    body: &str,
+    bibfile: &str,
+    extra_preamble: &str,
+) -> ResearchResult<String> {
+    let is_final = kit.get("stage").and_then(Value::as_str) == Some("camera_ready");
+    let extra = if extra_preamble.trim().is_empty() {
+        String::new()
+    } else {
+        format!("{extra_preamble}\n")
+    };
+    match family.trim().to_lowercase().as_str() {
+        "acl" | "emnlp" | "naacl" => {
+            let opt = if is_final { "final" } else { "review" };
+            let pre = format!(
+                "\\documentclass[11pt]{{article}}\n\
+                 \\usepackage[{opt}]{{acl}}\n\
+                 \\usepackage{{times}}\n\
+                 \\usepackage{{latexsym}}\n\
+                 \\usepackage[T1]{{fontenc}}\n\
+                 \\usepackage[utf8]{{inputenc}}\n\
+                 \\usepackage{{microtype}}\n\
+                 \\usepackage{{inconsolata}}\n\
+                 {COMMON_CCFA_PKGS}{extra}"
+            );
+            Ok(format!(
+                "{pre}{}",
+                plain_conference_body(title, authors, abstract_, body, "", bibfile)
+            ))
+        }
+        "iclr" => {
+            let style = find_style_stem(kit, r"(iclr\d{4}_conference)\.sty")?;
+            let fin = if is_final { "\\iclrfinalcopy\n" } else { "" };
+            let math_cmd = if kit
+                .get("files")
+                .and_then(Value::as_object)
+                .is_some_and(|f| f.contains_key("math_commands.tex"))
+            {
+                "\\input{math_commands.tex}\n"
+            } else {
+                ""
+            };
+            let pre = format!(
+                "\\documentclass{{article}}\n\
+                 \\usepackage{{{style},times}}\n\
+                 {math_cmd}\
+                 \\usepackage{{microtype}}\n\
+                 {COMMON_CCFA_PKGS}{extra}\
+                 \\definecolor{{tofuLinkBlue}}{{HTML}}{{0071BC}}\n\
+                 \\usepackage[colorlinks=true,citecolor=tofuLinkBlue,linkcolor=tofuLinkBlue,urlcolor=tofuLinkBlue]{{hyperref}}\n\
+                 \\usepackage{{url}}\n\
+                 {fin}"
+            );
+            Ok(format!(
+                "{pre}{}",
+                plain_conference_body(title, authors, abstract_, body, &style, bibfile)
+            ))
+        }
+        "colm" => {
+            let style = find_style_stem(kit, r"(colm\d{4}_conference)\.sty")?;
+            let opt = if is_final { "final" } else { "submission" };
+            let pre = format!(
+                "\\documentclass{{article}}\n\
+                 \\usepackage[{opt}]{{{style}}}\n\
+                 \\usepackage{{microtype}}\n\
+                 \\usepackage{{hyperref}}\n\
+                 \\usepackage{{url}}\n\
+                 \\usepackage{{lineno}}\n\
+                 {COMMON_CCFA_PKGS}{extra}"
+            );
+            Ok(format!(
+                "{pre}{}",
+                plain_conference_body(title, authors, abstract_, body, &style, bibfile)
+            ))
+        }
+        "neurips" => {
+            let style = find_style_stem(kit, r"(neurips_\d{4})\.sty")?;
+            let mut opts = kit
+                .get("track_option")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("main")
+                .to_string();
+            if is_final {
+                opts.push_str(",final");
+            }
+            let pre = format!(
+                "\\documentclass{{article}}\n\
+                 \\usepackage[{opts}]{{{style}}}\n\
+                 \\usepackage[utf8]{{inputenc}}\n\
+                 \\usepackage[T1]{{fontenc}}\n\
+                 \\usepackage{{microtype}}\n\
+                 {COMMON_CCFA_PKGS}{extra}\
+                 \\definecolor{{tofuLinkBlue}}{{HTML}}{{0071BC}}\n\
+                 \\usepackage[colorlinks=true,citecolor=tofuLinkBlue,linkcolor=tofuLinkBlue,urlcolor=tofuLinkBlue]{{hyperref}}\n\
+                 \\usepackage{{url}}\n"
+            );
+            Ok(format!(
+                "{pre}{}",
+                plain_conference_body(title, authors, abstract_, body, "plainnat", bibfile)
+            ))
+        }
+        "icml" => {
+            let style = find_style_stem(kit, r"(icml\d{4})\.sty")?;
+            let opt = if is_final { "[accepted]" } else { "" };
+            Ok(format!(
+                "\\documentclass{{article}}\n\
+                 \\usepackage{{microtype}}\n\
+                 \\usepackage{{hyperref}}\n\
+                 \\usepackage{opt}{{{style}}}\n\
+                 {COMMON_CCFA_PKGS}{extra}\
+                 \\icmltitlerunning{{{title}}}\n\
+                 \\begin{{document}}\n\
+                 \\twocolumn[\n\
+                   \\icmltitle{{{title}}}\n\
+                   \\begin{{icmlauthorlist}}\n\
+                     \\icmlauthor{{{authors}}}{{anon}}\n\
+                   \\end{{icmlauthorlist}}\n\
+                   \\icmlaffiliation{{anon}}{{Anonymous Institution}}\n\
+                   \\icmlcorrespondingauthor{{{authors}}}{{anonymous@example.com}}\n\
+                   \\vskip 0.3in\n\
+                 ]\n\
+                 \\printAffiliationsAndNotice{{}}\n\
+                 \\begin{{abstract}}\n{abstract_}\n\\end{{abstract}}\n\n\
+                 {body}\n\n\
+                 \\label{{{BODY_END_LABEL}}}\n\
+                 \\bibliography{{{bibfile}}}\n\
+                 \\bibliographystyle{{{style}}}\n\
+                 \\end{{document}}\n"
+            ))
+        }
+        "aaai" => {
+            let style = find_style_stem(kit, r"(aaai\d{4})\.sty")?;
+            let opt = if is_final { "" } else { "[submission]" };
+            Ok(format!(
+                "\\documentclass[letterpaper]{{article}}\n\
+                 \\usepackage{opt}{{{style}}}\n\
+                 \\usepackage[hyphens]{{url}}\n\
+                 \\usepackage{{graphicx}}\n\
+                 \\urlstyle{{rm}}\n\
+                 \\def\\UrlFont{{\\rm}}\n\
+                 \\usepackage{{natbib}}\n\
+                 \\usepackage{{caption}}\n\
+                 \\frenchspacing\n\
+                 {COMMON_CCFA_PKGS}{extra}\
+                 \\title{{{title}}}\n\
+                 \\author{{{authors}}}\n\
+                 \\affiliations{{}}\n\
+                 \\begin{{document}}\n\
+                 \\maketitle\n\
+                 \\begin{{abstract}}\n{abstract_}\n\\end{{abstract}}\n\n\
+                 {body}\n\n\
+                 \\label{{{BODY_END_LABEL}}}\n\
+                 \\bibliography{{{bibfile}}}\n\
+                 \\end{{document}}\n"
+            ))
+        }
+        "cvpr" => {
+            let year = match kit.get("year") {
+                Some(Value::Number(n)) => n.to_string(),
+                Some(Value::String(s)) => s.clone(),
+                _ => "2026".to_string(),
+            };
+            let opt = if is_final { "" } else { "[review]" };
+            let preamble_input = if kit
+                .get("files")
+                .and_then(Value::as_object)
+                .is_some_and(|f| f.contains_key("preamble.tex"))
+            {
+                "\\input{preamble}\n"
+            } else {
+                ""
+            };
+            Ok(format!(
+                "\\documentclass[10pt,twocolumn,letterpaper]{{article}}\n\
+                 \\usepackage{opt}{{cvpr}}\n\
+                 {preamble_input}\
+                 {COMMON_CCFA_PKGS}{extra}\
+                 \\definecolor{{cvprblue}}{{rgb}}{{0.21,0.49,0.74}}\n\
+                 \\usepackage[pagebackref,breaklinks,colorlinks,allcolors=cvprblue]{{hyperref}}\n\
+                 \\def\\confName{{CVPR}}\n\
+                 \\def\\confYear{{{year}}}\n\
+                 \\title{{{title}}}\n\
+                 \\author{{{authors}}}\n\
+                 \\begin{{document}}\n\
+                 \\maketitle\n\
+                 \\begin{{abstract}}\n{abstract_}\n\\end{{abstract}}\n\n\
+                 {body}\n\n\
+                 \\label{{{BODY_END_LABEL}}}\n\
+                 {{\\small\n\\bibliographystyle{{ieeenat_fullname}}\n\\bibliography{{{bibfile}}}\n}}\n\
+                 \\end{{document}}\n"
+            ))
+        }
+        "ijcai" => {
+            let style = find_style_stem(kit, r"(ijcai\d{2,4})\.sty")?;
+            let pre = format!(
+                "\\documentclass{{article}}\n\
+                 \\pdfpagewidth=8.5in\n\
+                 \\pdfpageheight=11in\n\
+                 \\usepackage{{{style}}}\n\
+                 \\usepackage{{times}}\n\
+                 \\usepackage{{soul}}\n\
+                 \\usepackage{{url}}\n\
+                 \\usepackage[hidelinks]{{hyperref}}\n\
+                 \\usepackage[utf8]{{inputenc}}\n\
+                 \\usepackage[small]{{caption}}\n\
+                 {COMMON_CCFA_PKGS}{extra}"
+            );
+            Ok(format!(
+                "{pre}{}",
+                plain_conference_body(title, authors, abstract_, body, "named", bibfile)
+            ))
+        }
+        _ => Err(ResearchError::template_refused(format!(
+            "no fresh-paper frame for the {family} kit"
+        ))),
+    }
+}
+
+/// Publication-grade CCF-A conference fallback frame (used when no external
+/// official `.sty` archive is attached or in offline verification).
+/// Produces clean ICML/CVPR-inspired typography: Times/Palatino metrics,
+/// microtype protrusion, crisp margins, colored academic hyperlinks, theorem
+/// environments, `booktabs`, `pgfplots`/`tikz` palette preamble, and
+/// `natbib`-compatible citations.
+#[allow(clippy::too_many_arguments)]
+pub fn frame_fallback_ccfa_tex(
+    venue_label: &str,
+    title: &str,
+    authors: &str,
+    abstract_: &str,
+    body: &str,
+    bib_block: &str,
+    extra_preamble: &str,
+    two_column: bool,
+) -> String {
+    let col_opt = if two_column {
+        "10pt,twocolumn,letterpaper"
+    } else {
+        "10pt,letterpaper"
+    };
+    let geom = if two_column {
+        "top=0.88in,bottom=0.92in,left=0.72in,right=0.72in,columnsep=0.26in"
+    } else {
+        "top=0.95in,bottom=0.95in,left=1.05in,right=1.05in"
+    };
+    let header_tag = if venue_label.trim().is_empty() {
+        "Conference Preprint".to_string()
+    } else {
+        venue_label.trim().replace(['{', '}', '\\', '%', '_'], " ")
+    };
+    let extra = if extra_preamble.trim().is_empty() {
+        String::new()
+    } else {
+        format!("{extra_preamble}\n")
+    };
+    let abstract_block = if two_column {
+        format!(
+            "\\twocolumn[\n\
+             \\begin{{@twocolumnfalse}}\n\
+             \\maketitle\n\
+             \\vspace{{-1.0em}}\n\
+             \\begin{{center}}\n\
+             \\begin{{minipage}}{{0.92\\textwidth}}\n\
+             \\small\\noindent\\textbf{{Abstract.}} {abstract_}\n\
+             \\end{{minipage}}\n\
+             \\end{{center}}\n\
+             \\vspace{{1.0em}}\n\
+             \\end{{@twocolumnfalse}}\n\
+             ]\n"
+        )
+    } else {
+        format!(
+            "\\maketitle\n\
+             \\begin{{abstract}}\n{abstract_}\n\\end{{abstract}}\n"
+        )
+    };
+
+    format!(
+        "\\documentclass[{col_opt}]{{article}}\n\
+         \\usepackage[utf8]{{inputenc}}\n\
+         \\usepackage[T1]{{fontenc}}\n\
+         \\usepackage{{times}}\n\
+         \\usepackage[{geom}]{{geometry}}\n\
+         \\usepackage{{microtype}}\n\
+         \\usepackage{{titlesec}}\n\
+         \\usepackage{{fancyhdr}}\n\
+         \\usepackage[numbers,sort&compress]{{natbib}}\n\
+         \\usepackage[font=small,labelfont=bf,skip=5pt]{{caption}}\n\
+         {COMMON_CCFA_PKGS}\
+         {extra}\
+         \\definecolor{{tofuLinkBlue}}{{HTML}}{{0071BC}}\n\
+         \\usepackage[colorlinks=true,citecolor=tofuLinkBlue,linkcolor=tofuLinkBlue,urlcolor=tofuLinkBlue]{{hyperref}}\n\
+         \\titlespacing*{{\\section}}{{0pt}}{{1.1ex plus 0.3ex minus 0.1ex}}{{0.6ex plus 0.1ex}}\n\
+         \\titlespacing*{{\\subsection}}{{0pt}}{{0.9ex plus 0.2ex minus 0.1ex}}{{0.4ex plus 0.1ex}}\n\
+         \\titlespacing*{{\\paragraph}}{{0pt}}{{0.65ex plus 0.15ex minus 0.1ex}}{{0.6em}}\n\
+         \\titleformat{{\\section}}{{\\large\\bfseries}}{{\\thesection}}{{0.6em}}{{}}\n\
+         \\titleformat{{\\subsection}}{{\\normalsize\\bfseries}}{{\\thesubsection}}{{0.5em}}{{}}\n\
+         \\pagestyle{{fancy}}\n\
+         \\fancyhf{{}}\n\
+         \\fancyhead[L]{{\\footnotesize\\color{{gray}} {header_tag}}}\n\
+         \\fancyhead[R]{{\\footnotesize\\color{{gray}} \\thepage}}\n\
+         \\renewcommand{{\\headrulewidth}}{{0.3pt}}\n\
+         \\setlength{{\\headheight}}{{13pt}}\n\
+         \\title{{\\vspace{{-1.2em}}\\Large\\bfseries {title}}}\n\
+         \\author{{\\normalsize {authors}}}\n\
+         \\date{{}}\n\
+         \\begin{{document}}\n\
+         {abstract_block}\n\
+         {body}\n\n\
+         \\label{{{BODY_END_LABEL}}}\n\
+         {bib_block}\n\
+         \\end{{document}}\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -907,5 +1339,42 @@ mod tests {
                 .contains("DRAFT"),
             "{draft}"
         );
+    }
+
+    #[test]
+    fn frame_main_tex_and_fallback_emit_body_end_label() {
+        let kit = json!({
+            "stage": "submission",
+            "track_option": "main",
+            "files": { "neurips_2026.sty": "abc" }
+        });
+        let tex = frame_main_tex(
+            "neurips",
+            &kit,
+            "Sample Title",
+            "Anonymous",
+            "Abstract body.",
+            "\\section{Introduction}\nHello.",
+            "refs",
+            "% extra",
+        )
+        .unwrap();
+        assert!(tex.contains("\\usepackage[main]{neurips_2026}"));
+        assert!(tex.contains(BODY_END_LABEL));
+        assert!(tex.contains("\\bibliography{refs}"));
+
+        let fallback = frame_fallback_ccfa_tex(
+            "ICML 2026",
+            "Fallback Title",
+            "Anonymous",
+            "Abstract.",
+            "\\section{Intro}\nHi.",
+            "\\bibliography{refs}",
+            "% extra",
+            true,
+        );
+        assert!(fallback.contains("twocolumn"));
+        assert!(fallback.contains("microtype"));
+        assert!(fallback.contains(BODY_END_LABEL));
     }
 }

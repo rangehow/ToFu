@@ -560,10 +560,16 @@ mod tests {
         .encode();
         let lookup = abort_cause(&reason);
         assert_eq!(lookup.cause, abort_cause("user_abort").cause);
-        assert!(!lookup.unregistered, "{reason:?} must be a registered reason");
+        assert!(
+            !lookup.unregistered,
+            "{reason:?} must be a registered reason"
+        );
         assert_eq!(system_abort_label(&reason), "");
         let verdict = stop_verdict(&reason);
-        assert_eq!((verdict.status, verdict.cause.as_str()), (TurnStatus::Interrupted, "user_abort"));
+        assert_eq!(
+            (verdict.status, verdict.cause.as_str()),
+            (TurnStatus::Interrupted, "user_abort")
+        );
         assert_eq!(post_loop_stop(&reason, "stop", "").finish_reason, "aborted");
         assert!(
             !UnregisteredAbortReasons::default().first_report(&lookup, &reason),

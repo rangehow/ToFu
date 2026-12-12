@@ -39,7 +39,13 @@ pub const BUDGET: &str = "budget";
 pub const UNSPECIFIED: &str = "unspecified";
 
 /// The closed set of cancellation causes. A caller may only send one of these.
-pub const CANCEL_CAUSES: &[&str] = &[COORDINATOR_CANCEL, SUPERSEDED, USER_STOP, BUDGET, UNSPECIFIED];
+pub const CANCEL_CAUSES: &[&str] = &[
+    COORDINATOR_CANCEL,
+    SUPERSEDED,
+    USER_STOP,
+    BUDGET,
+    UNSPECIFIED,
+];
 
 /// The tool whose call performs a cancellation.
 pub const CANCEL_TOOL: &str = "cancel_project_work";
@@ -182,9 +188,7 @@ pub fn parse(raw: &str) -> Option<CancelRecord> {
     };
     let (mut conversation_id, mut turn_id, mut tool) = (None, None, None);
     for token in fields.split_whitespace() {
-        let Some((name, value)) = token.split_once('=') else {
-            return None;
-        };
+        let (name, value) = token.split_once('=')?;
         match name {
             "conversation" => conversation_id = Some(value.to_owned()),
             "turn" => turn_id = Some(value.to_owned()),
@@ -287,7 +291,10 @@ mod tests {
 
     #[test]
     fn only_the_closed_cause_set_is_accepted() {
-        assert_eq!(normalize_cause(Some(COORDINATOR_CANCEL)), Ok(COORDINATOR_CANCEL));
+        assert_eq!(
+            normalize_cause(Some(COORDINATOR_CANCEL)),
+            Ok(COORDINATOR_CANCEL)
+        );
         assert_eq!(normalize_cause(Some(SUPERSEDED)), Ok(SUPERSEDED));
         assert_eq!(normalize_cause(Some(USER_STOP)), Ok(USER_STOP));
         assert_eq!(normalize_cause(Some(BUDGET)), Ok(BUDGET));
@@ -296,7 +303,9 @@ mod tests {
         assert_eq!(normalize_cause(Some("  ")), Ok(UNSPECIFIED));
         let refused = normalize_cause(Some("the stop that is in effect")).unwrap_err();
         assert!(refused.starts_with("unknown cancellation cause"));
-        assert!(refused.contains("allowed causes: coordinator_cancel, superseded, user_stop, budget, unspecified"));
+        assert!(refused.contains(
+            "allowed causes: coordinator_cancel, superseded, user_stop, budget, unspecified"
+        ));
     }
 
     #[test]
@@ -320,8 +329,14 @@ mod tests {
 
     #[test]
     fn a_malformed_structured_string_is_read_as_legacy_instead_of_guessing() {
-        assert_eq!(parse("cancelled (unknown_cause) by conversation=c turn=t tool=x"), None);
-        assert_eq!(parse("cancelled (coordinator_cancel) by conversation=c turn=t"), None);
+        assert_eq!(
+            parse("cancelled (unknown_cause) by conversation=c turn=t tool=x"),
+            None
+        );
+        assert_eq!(
+            parse("cancelled (coordinator_cancel) by conversation=c turn=t"),
+            None
+        );
         assert_eq!(
             parse("cancelled (coordinator_cancel) by garbage"),
             None,

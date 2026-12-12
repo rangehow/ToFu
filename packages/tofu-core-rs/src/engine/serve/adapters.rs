@@ -1862,8 +1862,15 @@ mod attempt_abort_reason_tests {
     #[test]
     fn a_legacy_prose_reason_is_passed_through_and_an_unstamped_one_falls_back() {
         let legacy = "cancelled — the stop that is in effect";
-        assert_eq!(attempt_abort_reason(&json!({"cancelReason": legacy})), legacy);
-        for job in [json!({}), json!({"cancelReason": ""}), json!({"cancelReason": null})] {
+        assert_eq!(
+            attempt_abort_reason(&json!({"cancelReason": legacy})),
+            legacy
+        );
+        for job in [
+            json!({}),
+            json!({"cancelReason": ""}),
+            json!({"cancelReason": null}),
+        ] {
             assert_eq!(attempt_abort_reason(&job), "attempt_stopped_by_user");
         }
     }

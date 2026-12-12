@@ -1886,7 +1886,9 @@ fn deliverable_9_cancellation_records_cause_and_actor_and_the_settlement_renders
     );
     assert_eq!(cancel_out["cancel_note"], json!(prose));
     assert_eq!(
-        cancel_out["cancel"]["cancelled_jobs"].as_array().map(|j| !j.is_empty()),
+        cancel_out["cancel"]["cancelled_jobs"]
+            .as_array()
+            .map(|j| !j.is_empty()),
         Some(true),
         "the worker attempt must be cancelled: {cancel_out}"
     );
@@ -2009,7 +2011,10 @@ fn deliverable_9_a_free_text_only_cancel_records_an_explicit_unspecified_cause()
         "cancel_project_work",
         json!({"assignment_id": asgn_id, "cause": "the stop that is in effect"}),
     );
-    assert!(unknown_err, "an unknown cause must be refused: {unknown_out}");
+    assert!(
+        unknown_err,
+        "an unknown cause must be refused: {unknown_out}"
+    );
     let refusal = unknown_out["raw"].as_str().unwrap_or("").to_owned();
     assert!(
         refusal.contains("unknown cancellation cause")

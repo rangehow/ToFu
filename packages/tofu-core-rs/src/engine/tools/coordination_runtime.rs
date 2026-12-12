@@ -1601,10 +1601,7 @@ fn cancellation_attribution(doc: &Value) -> Option<String> {
             .get("cancel_actor")
             .and_then(CancelActor::from_json)
             .unwrap_or_else(|| CancelActor::new("", "", cancel_cause::CANCEL_TOOL));
-        let note = doc
-            .get("cancel_note")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let note = doc.get("cancel_note").and_then(Value::as_str).unwrap_or("");
         return Some(CancelRecord::new(cause, actor, note).render());
     }
     let raw = doc
@@ -2083,11 +2080,7 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
         .or_else(|| args.get("note"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let record = CancelRecord::new(
-        cause,
-        cc.actor(cancel_cause::CANCEL_TOOL),
-        note,
-    );
+    let record = CancelRecord::new(cause, cc.actor(cancel_cause::CANCEL_TOOL), note);
     // The abort reason the attempt and every reader resolve: cause plus actor,
     // never the caller's sentence.
     let reason = record.encode();

@@ -87,6 +87,7 @@ fn ledger_tools_bind_the_execution_frame_and_hide_the_retired_tool() {
         owner_user_id: 7,
         conversation_id: "conv",
         task_id: "task",
+        turn_id: "turn",
         call_id: "call",
         frame_id: 3,
         pending_subframe_folds: None,

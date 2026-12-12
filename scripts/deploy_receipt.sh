@@ -744,6 +744,7 @@ if (command === "reverify") {
   if (schema !== SCHEMA && schema !== SCHEMA_V1) {
     refuse("receipt", `${existing.file} declares schema '${schema || "none"}', not ${SCHEMA}`);
   }
+  gates.receipt = { ok: true, schema, recordedState: str(document.state) };
 
   // The evidence must belong to the build that is published: a slot that is no
   // longer `current` would attach today's smoke to a different release.
@@ -755,6 +756,7 @@ if (command === "reverify") {
       + "refusing to attach live evidence to a release that is no longer published",
     );
   }
+  gates["release-slot"] = { ok: true, slot, published: publishedSlot };
   const manifest = readManifest(dir);
 
   // The published bytes the receipt describes, hashed now rather than trusted.

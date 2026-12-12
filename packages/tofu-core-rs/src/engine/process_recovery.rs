@@ -33,9 +33,9 @@ use super::ports::{
     DurableStore, EventSink, ProviderPort, ProviderRequest, StoreError, StreamItem, ToolPort,
 };
 use super::recovery::{
-    open_accepted_successor, retire_dead_source_attempt, verify_and_adopt_checkpoint,
-    AdoptRecoveryRequest, CheckpointPolicyExpectations, DeadProcessProof, OpenSuccessorRequest,
-    RetireSourceRequest,
+    interrupted_round, open_accepted_successor, retire_dead_source_attempt,
+    settle_interrupted_effects, verify_and_adopt_checkpoint, AdoptRecoveryRequest,
+    CheckpointPolicyExpectations, DeadProcessProof, OpenSuccessorRequest, RetireSourceRequest,
 };
 use super::redaction::ExactValueRedactor;
 use super::serve::LiveProjection;
@@ -979,6 +979,18 @@ fn run_resume(
     })?
     .with_publication_fence(adopted.claim.to_json(), None);
 
+    // Adoption proved each cut effect's outcome unknown; record it durably (and
+    // put its non-retryable receipt in the resumed transcript) before the
+    // successor's first model round could silently forget the question.
+    let mut resumed_messages = adopted.messages.clone();
+    settle_interrupted_effects(
+        &store,
+        &adopted.interrupted_effects,
+        interrupted_round(&adopted.checkpoint_receipt),
+        &mut resumed_messages,
+    )
+    .map_err(|err| format!("settle_interrupted_effects failed: {}", err.detail))?;
+
     let steps = input
         .get("requests")
         .and_then(Value::as_array)
@@ -1006,7 +1018,7 @@ fn run_resume(
     };
     let outcome = run_with_content(
         &resume_config,
-        adopted.messages.clone(),
+        resumed_messages,
         adopted.committed_content.clone(),
         &Ports {
             provider: &provider,

@@ -18,18 +18,34 @@
 //!    [`std::panic::set_hook`] hook that persists the panic message and location
 //!    before the process dies, so a Rust panic is never reported as `"unclear"`.
 //! 3. **Shutdown intent marker** — [`record_shutdown_intent`] runs on the
-//!    signal-watcher thread as soon as SIGTERM/SIGINT arrives, so a shutdown
-//!    that is interrupted (killed during drain) still names the signal.
+//!    signal-watcher thread as soon as SIGTERM/SIGINT arrives. It records an
+//!    *intent*, never an outcome: the process is still alive and may drain for
+//!    seconds, so the record keeps `"inFlight"` / `"placeholder"` flags plus
+//!    `"shuttingDown": true` and `"intent": "sigterm"`, and carries no
+//!    `verdict` / `finishedAtMs`.
 //!
-//! The boot marker of the *current* run is not a verdict: it carries
+//! The boot marker of the *current* run is not a verdict either: it carries
 //! `"inFlight": true` and `"placeholder": true` and no `verdict`/`reason`, so a
 //! healthy, serving engine can never be read as a crash
 //! ([`is_boot_placeholder`]). A successor settles such a record when its process
-//! is gone ([`settle_vanished_run`], reason `"vanished_no_exit_evidence"`).
+//! is gone, by the one fact it can observe:
+//!
+//! * the run declared a shutdown intent → it stopped because it was asked to
+//!   ([`settle_shutdown_intent_run`], `clean` / `"stopped_for_restart"` or
+//!   `"shutdown_intent_drain_timeout"`);
+//! * it declared nothing → it vanished with no evidence
+//!   ([`settle_vanished_run`], reason `"vanished_no_exit_evidence"`).
+//!
+//! Evidence outranks an intent: an intent is a request written by a live
+//! process, an exit status / signal / panic is a completed fact about how it
+//! ended, so [`record_exit_evidence`] overwrites the intent record (keeping the
+//! intent only as provenance) and a real kill is still a crash.
 //!
 //! Schema compatibility: `verdict` / `reason` keep their meaning and the record
 //! keeps `version` / `recentStartMs`; new keys (`exitCode`, `signal`, `panic`,
-//! `observedBy`, `finishedAtMs`, `hint`, `previousRun`) are additive.
+//! `observedBy`, `finishedAtMs`, `hint`, `previousRun`, `inFlight`,
+//! `placeholder`, `shuttingDown`, `intent`, `shutdownRequestedAtMs`) are
+//! additive.
 
 use super::*;
 
@@ -222,26 +238,36 @@ pub(super) fn classify(observation: &ExitObservation) -> Option<ExitClassificati
     }
 }
 
-/// True when `record` is the boot marker of a run that has not ended yet (it
-/// carries `inFlight` / `placeholder`), not a report about how a run ended.
+/// True when `record` is the marker of a run that has not ended yet (it carries
+/// `inFlight` / `placeholder` / `shuttingDown`), not a report about how a run
+/// ended.
 ///
 /// Such a record has no `verdict` and no `reason` on purpose: a live engine must
-/// never read as a crash. Only a writer with real evidence
-/// ([`record_exit_evidence`], [`record_shutdown_intent`], the clean-shutdown
-/// record, or [`settle_vanished_run`]) may attach a verdict.
+/// never read as a crash, and neither may a live engine that was asked to stop
+/// and is still draining. Only a writer with real evidence
+/// ([`record_exit_evidence`], the clean-shutdown record, or the
+/// successor-side [`settle_vanished_run`] / [`settle_shutdown_intent_run`]) may
+/// attach a verdict.
 pub(super) fn is_boot_placeholder(record: &Value) -> bool {
-    record.get("inFlight").and_then(Value::as_bool) == Some(true)
+    is_shutdown_intent(record)
+        || record.get("inFlight").and_then(Value::as_bool) == Some(true)
         || record.get("placeholder").and_then(Value::as_bool) == Some(true)
 }
 
-/// Close a previous run's boot placeholder once its process is gone and no
-/// evidence about the end of that run exists anywhere.
+/// True when the run declared that it is shutting down
+/// ([`record_shutdown_intent`]) — the marker of a stop that was *asked for*.
+pub(super) fn is_shutdown_intent(record: &Value) -> bool {
+    record.get("shuttingDown").and_then(Value::as_bool) == Some(true)
+}
+
+/// Close a previous run's boot placeholder once its process is gone and the run
+/// had **declared no intent** to stop.
 ///
 /// The successor observed the one fact that is available: the pid no longer
-/// exists, no exit status / signal / panic was ever recorded. That is a specific
-/// finding (`"vanished_no_exit_evidence"`) rather than the old `"unclear"`
-/// guess, it records who observed it, and the run stops claiming to be in
-/// flight.
+/// exists, no exit status / signal / panic was ever recorded, and nobody asked
+/// the process to go away. That is a specific finding
+/// (`"vanished_no_exit_evidence"`) rather than the old `"unclear"` guess, it
+/// records who observed it, and the run stops claiming to be in flight.
 pub(super) fn settle_vanished_run(record: &Value, finished_at_ms: u64) -> Value {
     let mut settled = record.as_object().cloned().unwrap_or_default();
     settled.insert("finishedAtMs".into(), json!(finished_at_ms));
@@ -253,9 +279,52 @@ pub(super) fn settle_vanished_run(record: &Value, finished_at_ms: u64) -> Value 
     Value::Object(settled)
 }
 
+/// Close a previous run's record once its process is gone **and that run had
+/// declared a shutdown intent** ([`record_shutdown_intent`]).
+///
+/// The process stopped because it was asked to (a planned restart, an owner
+/// stop, a supervisor stop), which is not a crash and must never count toward
+/// the restart-storm guard. `drain_budget_ms` is the drain budget the
+/// environment configures (`TOFU_RESTART_DRAIN_MAX_WAIT_S`, 5 s by default, 30 s
+/// ceiling), which is the only way the successor can tell apart a stop that
+/// landed inside its drain window (`"stopped_for_restart"`) from one that blew
+/// the deadline (`"shutdown_intent_drain_timeout"`). Both are `clean`: the run
+/// ended on purpose, only how long the drain was allowed differs.
+pub(super) fn settle_shutdown_intent_run(
+    record: &Value,
+    finished_at_ms: u64,
+    drain_budget_ms: u64,
+) -> Value {
+    let mut settled = record.as_object().cloned().unwrap_or_default();
+    let requested_at_ms = settled.get("shutdownRequestedAtMs").and_then(Value::as_u64);
+    let drain_timed_out = requested_at_ms
+        .is_some_and(|requested| finished_at_ms.saturating_sub(requested) > drain_budget_ms);
+    settled.insert("verdict".into(), json!("clean"));
+    settled.insert(
+        "reason".into(),
+        json!(if drain_timed_out {
+            "shutdown_intent_drain_timeout"
+        } else {
+            "stopped_for_restart"
+        }),
+    );
+    settled.insert("finishedAtMs".into(), json!(finished_at_ms));
+    settled.insert("observedBy".into(), json!("successor"));
+    settled.remove("inFlight");
+    settled.remove("placeholder");
+    settled.remove("shuttingDown");
+    Value::Object(settled)
+}
+
 /// Persist observed exit evidence for `pid`/`started_at_ms` into the restart
 /// history, preserving `version` / `recentStartMs` and any evidence another
 /// writer already recorded for the same run.
+///
+/// Evidence outranks a shutdown intent: [`record_shutdown_intent`] only says the
+/// process *was asked* to stop while it was still alive, whereas an exit status,
+/// terminating signal or captured panic says how it *actually* ended, so the
+/// evidence decides the verdict here and the intent survives only as provenance
+/// (`intent`). A SIGKILL mid-drain is therefore still a crash.
 ///
 /// Returns the recorded `reason`, or `None` when the observation carries no
 /// evidence (the caller must then leave the `"unclear"` placeholder in place).
@@ -270,7 +339,8 @@ pub(super) fn record_exit_evidence(
     let mut state = read_history(&path);
     let previous_last_run = state.get("lastRun").cloned().unwrap_or(Value::Null);
 
-    let mut merged = if same_run(&previous_last_run, pid, started_at_ms) {
+    let same = same_run(&previous_last_run, pid, started_at_ms);
+    let mut merged = if same {
         ExitObservation::from_record(&previous_last_run)
     } else {
         ExitObservation::default()
@@ -288,16 +358,33 @@ pub(super) fn record_exit_evidence(
     for (key, value) in merged.evidence_fields() {
         last_run.insert(key, value);
     }
+    if same {
+        if let Some(intent) = previous_last_run.get("intent").and_then(Value::as_str) {
+            last_run.insert("intent".into(), json!(intent));
+        }
+    }
 
     state.insert("lastRun".into(), Value::Object(last_run));
     let _ = write_control_file_atomic(&path, &Value::Object(state));
     Some(classification.reason)
 }
 
-/// Mark an interrupted shutdown: called on the signal-watcher thread the moment
-/// SIGTERM/SIGINT arrives. If the drain then finishes, the clean-shutdown record
-/// overwrites this marker; if the process is killed mid-drain, the record names
-/// the signal instead of falling back to `"unclear"`.
+/// Record that this run was **asked** to shut down: called on the
+/// signal-watcher thread the moment SIGTERM/SIGINT arrives.
+///
+/// This is an intent, not an outcome. The process is still alive and may drain
+/// for seconds (`TOFU_RESTART_DRAIN_MAX_WAIT_S`, 5 s by default), so the record
+/// keeps the placeholder flags (`inFlight`, `placeholder`) and adds
+/// `shuttingDown: true` + `intent: <signal token>` — and deliberately writes NO
+/// `verdict` and NO `finishedAtMs`, because stamping `crash` here made every
+/// planned restart read as a crash for the whole drain window (health readers,
+/// `jq .lastRun`, and a successor booting mid-drain), tripped the restart-storm
+/// guard, and stood automatic resume down with "the server is in a crash loop".
+///
+/// The outcome is settled later, by whoever observes it: the clean-shutdown
+/// record when the drain finishes, [`record_exit_evidence`] when a supervisor or
+/// the panic hook saw how the process actually died, or
+/// [`settle_shutdown_intent_run`] when a successor finds the pid gone.
 pub(super) fn record_shutdown_intent(
     data_root: &Path,
     pid: u32,
@@ -307,28 +394,28 @@ pub(super) fn record_shutdown_intent(
     let path = data_root.join(RESTART_HISTORY_FILE);
     let mut state = read_history(&path);
     let previous_last_run = state.get("lastRun").cloned().unwrap_or(Value::Null);
-    // Never overwrite another run's record, and never demote a captured panic
-    // (a panic is a more specific cause than "shutdown never finished").
+    // Never overwrite another run's record, and never demote recorded evidence:
+    // a captured panic or a supervisor's exit status is a fact about the end of
+    // the run, while this is only the process's own statement of intent.
     if !same_run(&previous_last_run, pid, started_at_ms) {
         return;
     }
     if previous_last_run
         .get("panic")
         .is_some_and(|value| !value.is_null())
+        || classify(&ExitObservation::from_record(&previous_last_run)).is_some()
     {
         return;
     }
     let mut last_run = Map::new();
     last_run.insert("pid".into(), json!(pid));
     last_run.insert("startedAtMs".into(), json!(started_at_ms));
+    last_run.insert("inFlight".into(), json!(true));
+    last_run.insert("placeholder".into(), json!(true));
+    last_run.insert("shuttingDown".into(), json!(true));
+    last_run.insert("intent".into(), json!(stop_token));
     last_run.insert("shutdownRequestedAtMs".into(), json!(now_unix_ms()));
-    last_run.insert("verdict".into(), json!("crash"));
-    last_run.insert(
-        "reason".into(),
-        json!(format!("{stop_token}_shutdown_unfinished")),
-    );
     last_run.insert("observedBy".into(), json!("self"));
-    last_run.insert("shutdownSignal".into(), json!(stop_token));
     state.insert("lastRun".into(), Value::Object(last_run));
     let _ = write_control_file_atomic(&path, &Value::Object(state));
 }
@@ -416,6 +503,114 @@ mod forensics_tests {
         let started_at_ms = 7_777u64;
         install_panic_recorder(PathBuf::from(dir), std::process::id(), started_at_ms);
         panic!("restart forensics panic probe 0x51");
+    }
+
+    #[test]
+    fn a_declared_intent_settles_clean_and_names_the_drain_outcome() {
+        let record = json!({
+            "pid": 777,
+            "startedAtMs": 5_000u64,
+            "inFlight": true,
+            "placeholder": true,
+            "shuttingDown": true,
+            "intent": "sigterm",
+            "shutdownRequestedAtMs": 10_000u64,
+            "observedBy": "self",
+        });
+
+        // A stop that lands inside the drain budget: named as a planned stop.
+        let settled = settle_shutdown_intent_run(&record, 12_000, 5_000);
+        assert_eq!(settled["verdict"], json!("clean"), "{settled}");
+        assert_eq!(settled["reason"], json!("stopped_for_restart"), "{settled}");
+        assert_eq!(settled["intent"], json!("sigterm"), "{settled}");
+        assert_eq!(settled["pid"], json!(777), "{settled}");
+        assert_eq!(settled["startedAtMs"], json!(5_000), "{settled}");
+        assert_eq!(settled["finishedAtMs"], json!(12_000), "{settled}");
+        assert_eq!(settled["observedBy"], json!("successor"), "{settled}");
+        assert!(settled.get("inFlight").is_none(), "{settled}");
+        assert!(settled.get("placeholder").is_none(), "{settled}");
+        assert!(settled.get("shuttingDown").is_none(), "{settled}");
+        assert!(!is_boot_placeholder(&settled), "{settled}");
+
+        // A drain that blew its deadline is still a planned stop, and says so.
+        let timed_out = settle_shutdown_intent_run(&record, 50_000, 5_000);
+        assert_eq!(timed_out["verdict"], json!("clean"), "{timed_out}");
+        assert_eq!(
+            timed_out["reason"],
+            json!("shutdown_intent_drain_timeout"),
+            "{timed_out}"
+        );
+
+        // An intent marker with no request timestamp cannot claim a completed
+        // drain: it stays a planned stop with the neutral reason, never a crash.
+        let undated = json!({"pid": 778, "startedAtMs": 5_000u64, "shuttingDown": true});
+        let settled = settle_shutdown_intent_run(&undated, 90_000_000, 5_000);
+        assert_eq!(settled["verdict"], json!("clean"), "{settled}");
+        assert_eq!(settled["reason"], json!("stopped_for_restart"), "{settled}");
+    }
+
+    #[test]
+    fn a_kill_after_an_intent_is_still_a_crash_and_the_evidence_wins() {
+        let dir = temp_dir("intent-evidence");
+        let started = 6_100u64;
+        let mut victim = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn SIGKILL victim");
+        // Give the shell a moment to install itself as the sleep parent.
+        thread::sleep(Duration::from_millis(200));
+        let pid = victim.id();
+        write_control_file_atomic(
+            &dir.join(RESTART_HISTORY_FILE),
+            &json!({
+                "version": 1,
+                "recentStartMs": [started],
+                "lastRun": {
+                    "pid": pid,
+                    "startedAtMs": started,
+                    "inFlight": true,
+                    "placeholder": true,
+                }
+            }),
+        )
+        .unwrap();
+        record_shutdown_intent(&dir, pid, started, "sigterm");
+        assert!(
+            is_boot_placeholder(&history_reason(&dir)),
+            "the intent is still only a placeholder"
+        );
+
+        // SAFETY: `kill` with SIGKILL on a child we spawned.
+        let killed = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        assert_eq!(killed, 0, "kill(SIGKILL) must reach the child");
+        let status = victim.wait().expect("wait SIGKILL victim");
+        let reason = record_exit_evidence(
+            &dir,
+            pid,
+            started,
+            &ExitObservation::from_status(status),
+            "supervisor",
+        )
+        .expect("a killed child leaves evidence");
+        let run = history_reason(&dir);
+        // Evidence about how the process *actually* ended outranks the intent it
+        // declared while it was still alive: a decided outcome beats a request.
+        assert_eq!(run["verdict"], json!("crash"), "{run}");
+        assert_eq!(run["reason"], json!(reason), "{run}");
+        assert_eq!(run["reason"], json!("sigkill"), "{run}");
+        assert_eq!(run["signal"], json!(libc::SIGKILL), "{run}");
+        assert_ne!(run["reason"], json!("stopped_for_restart"), "{run}");
+        assert_eq!(
+            run["intent"],
+            json!("sigterm"),
+            "the settled record still names the stop that was requested: {run}"
+        );
+        assert!(!is_boot_placeholder(&run), "{run}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -582,7 +777,7 @@ mod forensics_tests {
     }
 
     #[test]
-    fn shutdown_intent_names_the_signal_for_interrupted_drains() {
+    fn shutdown_intent_records_an_intent_not_a_verdict() {
         let dir = temp_dir("intent");
         let started = 4_242u64;
         // Boot marker for the current run (what `run_serve` writes first).
@@ -595,8 +790,8 @@ mod forensics_tests {
                 "lastRun": {
                     "pid": 555,
                     "startedAtMs": started,
-                    "verdict": "crash",
-                    "reason": "unclear",
+                    "inFlight": true,
+                    "placeholder": true,
                 }
             }),
         )
@@ -604,14 +799,58 @@ mod forensics_tests {
 
         record_shutdown_intent(&dir, 555, started, "sigterm");
         let run = history_reason(&dir);
-        assert_eq!(run["reason"], json!("sigterm_shutdown_unfinished"));
-        assert_eq!(run["verdict"], json!("crash"));
-        assert_eq!(run["shutdownSignal"], json!("sigterm"));
+        // The process is still alive and draining: it states *why* it is going
+        // away and keeps owning no verdict at all.
+        assert_eq!(run["pid"], json!(555), "{run}");
+        assert_eq!(run["startedAtMs"], json!(started), "{run}");
+        assert_eq!(run["inFlight"], json!(true), "{run}");
+        assert_eq!(run["placeholder"], json!(true), "{run}");
+        assert_eq!(run["shuttingDown"], json!(true), "{run}");
+        assert_eq!(run["intent"], json!("sigterm"), "{run}");
+        assert!(run["shutdownRequestedAtMs"].is_u64(), "{run}");
+        assert!(
+            run.get("verdict").is_none(),
+            "an intent is not an outcome, so it must not carry a verdict: {run}"
+        );
+        assert!(
+            run.get("finishedAtMs").is_none(),
+            "a still-live process has not finished: {run}"
+        );
+        assert!(
+            is_boot_placeholder(&run),
+            "a shutting-down record is still a placeholder, never a report: {run}"
+        );
 
         // A foreign run's record is never touched.
         let foreign = temp_dir("intent-foreign");
         record_shutdown_intent(&foreign, 999, started, "sigint");
         assert!(!foreign.join(RESTART_HISTORY_FILE).exists());
+
+        // An intent never demotes a captured panic: the panic is a fact about
+        // how the run ended, the intent is only a request that it should.
+        let panic_dir = temp_dir("intent-panic");
+        write_control_file_atomic(
+            &panic_dir.join(RESTART_HISTORY_FILE),
+            &json!({
+                "version": 1,
+                "recentStartMs": [started],
+                "lastRun": {
+                    "pid": 556,
+                    "startedAtMs": started,
+                    "verdict": "crash",
+                    "reason": "panic",
+                    "panic": {"message": "boom", "location": "src/x.rs:1:1"},
+                }
+            }),
+        )
+        .unwrap();
+        record_shutdown_intent(&panic_dir, 556, started, "sigterm");
+        let panic_run = history_reason(&panic_dir);
+        assert_eq!(panic_run["reason"], json!("panic"), "{panic_run}");
+        assert!(
+            panic_run.get("shuttingDown").is_none(),
+            "an intent must not overwrite recorded evidence: {panic_run}"
+        );
 
         // The clean shutdown that finishes the drain overwrites the marker, so
         // the restart-storm guard still sees an ordinary clean stop.
@@ -622,5 +861,6 @@ mod forensics_tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&foreign);
+        let _ = fs::remove_dir_all(&panic_dir);
     }
 }

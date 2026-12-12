@@ -82,7 +82,7 @@ use tofu_storage_client::{Cancellation, StorageBackend, StorageV2Client};
 
 mod adapters;
 mod bootstrap_turn;
-mod coordinator_binding;
+pub(crate) mod coordinator_binding;
 mod execute_job;
 mod resource_context;
 mod restart_forensics;

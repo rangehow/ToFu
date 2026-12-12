@@ -16,7 +16,7 @@ use crate::json_util::{
     as_exact_i64, as_plain_object, json_f64, py_as_float, py_float_or_zero, py_int_or,
     py_text_or_empty, py_truthy,
 };
-use crate::registration::model_registration_ready;
+use crate::registration::model_registration_callable;
 use crate::selection::CompiledAuthority;
 use crate::subscriptions;
 
@@ -156,6 +156,26 @@ pub fn credential_authorization_val(
     wire_model_id: &str,
     revoked_grants: &BTreeMap<(String, String, String), Value>,
 ) -> Result<(Option<String>, Vec<String>), RoutingError> {
+    credential_authorization_for_offering_val(
+        credential,
+        connection_id,
+        model_ref,
+        "",
+        wire_model_id,
+        revoked_grants,
+    )
+}
+
+/// Credential authorization check supporting explicit `offering_ids` grants on
+/// `pending_identity` Offerings as well as confirmed `(creator_id, model_id)` grants.
+pub fn credential_authorization_for_offering_val(
+    credential: &Value,
+    connection_id: &str,
+    model_ref: Option<(&str, &str)>,
+    offering_id: &str,
+    wire_model_id: &str,
+    revoked_grants: &BTreeMap<(String, String, String), Value>,
+) -> Result<(Option<String>, Vec<String>), RoutingError> {
     let cred_obj = as_plain_object(credential)
         .ok_or_else(|| RoutingError::value_error("credential must be an object"))?;
     let auth = cred_obj
@@ -171,8 +191,15 @@ pub fn credential_authorization_val(
     let account_grants = auth.get("codex_account_grants");
     let account_grants_truthy = py_truthy(account_grants);
     let Some((creator_id, model_id)) = model_ref else {
-        let rejection = account_grants_truthy.then(|| "credential_model_denied".to_owned());
-        return Ok((rejection, Vec::new()));
+        if account_grants_truthy {
+            return Ok((Some("credential_model_denied".to_owned()), Vec::new()));
+        }
+        if let Some(offering_ids) = auth.get("offering_ids") {
+            if !offering_id.is_empty() && !contains_str(Some(offering_ids), offering_id) {
+                return Ok((Some("credential_model_denied".to_owned()), Vec::new()));
+            }
+        }
+        return Ok((None, Vec::new()));
     };
     let models = auth
         .get("models")
@@ -439,16 +466,18 @@ pub fn traverse_candidates(
         let Some(off_obj) = as_plain_object(offering) else {
             continue;
         };
+        let offering_identity_pre = py_text_or_empty(off_obj.get("identity_state"));
         let bound_model = off_obj
             .get("model")
             .and_then(|m| ModelRef::from_value(Some(m), "model").ok())
             .and_then(|r| authority.models.get(&r));
-        let Some(bound_model) = bound_model else {
+        if let Some(bound_model) = bound_model {
+            if !model_registration_callable(bound_model) {
+                inc_rejection(&mut rejections, "model_disabled");
+                continue;
+            }
+        } else if offering_identity_pre != "pending_identity" {
             inc_rejection(&mut rejections, "model_identity_pending");
-            continue;
-        };
-        if !model_registration_ready(bound_model) {
-            inc_rejection(&mut rejections, "model_registration_incomplete");
             continue;
         }
         if !py_truthy(off_obj.get("enabled")) {
@@ -530,17 +559,10 @@ pub fn traverse_candidates(
                 inc_rejection(&mut rejections, "deployment_excluded");
                 continue;
             }
-            if offering_identity == "pending_identity" && provider_scope.is_none() {
-                continue;
-            }
             let connection_id = py_text_or_empty(dep_obj.get("connection_id"));
             let Some(connection) = authority.connections.get(&connection_id) else {
                 continue;
             };
-            if py_truthy(dep_obj.get("registration_issues")) {
-                inc_rejection(&mut rejections, "model_registration_incomplete");
-                continue;
-            }
             if !py_truthy(connection.get("enabled")) {
                 inc_rejection(&mut rejections, "connection_disabled");
                 continue;
@@ -585,13 +607,15 @@ pub fn traverse_candidates(
                         wire_model_id: wire_model_id.clone(),
                     });
                 }
-                let (credential_rejection, account_fingerprints) = credential_authorization_val(
-                    credential,
-                    &connection_id,
-                    model_ref_arg,
-                    &wire_model_id,
-                    &authority.revoked_grants,
-                )?;
+                let (credential_rejection, account_fingerprints) =
+                    credential_authorization_for_offering_val(
+                        credential,
+                        &connection_id,
+                        model_ref_arg,
+                        &offering_id,
+                        &wire_model_id,
+                        &authority.revoked_grants,
+                    )?;
                 if let Some(reason) = credential_rejection {
                     inc_rejection(&mut rejections, &reason);
                     continue;
@@ -682,9 +706,10 @@ pub fn traverse_candidates(
                     let output_price = py_float_or_zero(pricing.and_then(|p| p.get("output")))?;
                     let price_score = input_price + output_price;
 
-                    let preferred_rank = subscriptions::preferred_provider_rank(
+                    let preferred_rank = subscriptions::preferred_provider_rank_for_protocol(
                         &provider_id,
                         preferred_provider_id,
+                        &protocol,
                         &authority.plan_subscription_ids,
                     );
                     let channel_tier =
@@ -736,6 +761,9 @@ pub fn traverse_candidates(
                         },
                     );
                     reasons.extend(health_reasons);
+                    if protocol == "local_cli" {
+                        reasons.push("local_cli_runtime".to_owned());
+                    }
                     if channel_tier == 1 {
                         reasons.push("subscription_api_credit".to_owned());
                     }

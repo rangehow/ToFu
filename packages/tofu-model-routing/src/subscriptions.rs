@@ -24,6 +24,20 @@ pub const COMPANION_CREDIT_PREFIX: &str = "sub_credit_";
 /// OAuth-managed provider prefix in model-routing v2.
 pub const OAUTH_PROVIDER_PREFIX: &str = "oauth_";
 
+/// Local CLI external-runtime provider prefix in model-routing v2.
+pub const LOCAL_CLI_PROVIDER_PREFIX: &str = "local_cli:";
+
+pub fn is_local_cli_provider(provider_id: &str) -> bool {
+    provider_id.trim().starts_with(LOCAL_CLI_PROVIDER_PREFIX)
+}
+
+pub fn local_cli_subscription_id(provider_id: &str) -> Option<&str> {
+    provider_id
+        .trim()
+        .strip_prefix(LOCAL_CLI_PROVIDER_PREFIX)
+        .filter(|s| !s.is_empty())
+}
+
 /// Built-in OAuth/CLI subscription identifiers.
 pub const OAUTH_SUBSCRIPTIONS: &[&str] = &["codex", "claude", "kimi", "antigravity"];
 
@@ -163,6 +177,13 @@ pub fn classify_provider(
     }
     if let Some(sub_id) = subscription_id_from_credit_provider(trimmed) {
         return (ProviderRole::SubscriptionApiCredit, Some(sub_id));
+    }
+    if let Some(sub_id) = local_cli_subscription_id(trimmed) {
+        let linked = match sub_id {
+            "opencode" => "opencode_go".to_owned(),
+            other => canonical_subscription_id(other),
+        };
+        return (ProviderRole::SubscriptionPrimary, Some(linked));
     }
     if matches!(trimmed, "oauth_codex" | "oauth_claude" | "oauth_kimi") {
         return (
@@ -349,6 +370,27 @@ pub fn preferred_provider_rank(
         return 1;
     }
     2
+}
+
+pub fn preferred_provider_rank_for_protocol(
+    provider_id: &str,
+    preferred_provider_id: &str,
+    protocol: &str,
+    plan_subscription_ids: &BTreeSet<String>,
+) -> u8 {
+    let preferred = preferred_provider_id.trim();
+    if protocol == "local_cli" {
+        if !preferred.is_empty() && provider_id == preferred {
+            return 0;
+        }
+        // In auto mode, native HTTP/OAuth routes rank 0 so they always win over
+        // local_cli (rank 1); local_cli wins automatically when it is the sole route.
+        if preferred.is_empty() {
+            return 1;
+        }
+        return 3;
+    }
+    preferred_provider_rank(provider_id, preferred_provider_id, plan_subscription_ids)
 }
 
 pub fn channel_tier(provider_id: &str, plan_subscription_ids: &BTreeSet<String>) -> u8 {

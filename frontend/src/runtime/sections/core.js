@@ -189,6 +189,7 @@ function _safeJsonParse(raw, fallback) {
   try { return JSON.parse(raw); } catch (_) { return fallback; }
 }
 let serverModel = "aws.claude-opus-4.8";
+let serverProvider = "";
 let config = _safeJsonParse(
   (() => {
     try { return localStorage.getItem("claude_client_config"); }

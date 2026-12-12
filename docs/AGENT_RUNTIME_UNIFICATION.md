@@ -112,8 +112,25 @@ Two vendors are verified against live handshakes:
   `sessionCapabilities.resume/close`, `_meta.antigravity.systemPrompt.append`.
 * **OpenCode** (`opencode_acp`, executable `opencode acp`): protocolVersion 1,
   `sessionCapabilities.resume/close/fork/list/delete`, and its model catalog is
-  returned as `configOptions` (`id/category = model`) rather than
-  `models.availableModels`.
+  returned as `configOptions` (`id/category = model`, including grouped option
+  arrays `{group, name, options}`) rather than `models.availableModels`.
+  OpenCode CLI is surfaced as an access method inside the unified `opencode_go`
+  ("OpenCode") subscription alongside Go plan keys and OpenCode Zen API credit,
+  never as a duplicate standalone subscription tile, and reconciles into
+  `local_cli:opencode` in `tofu.model-routing/v2`.
+* **Runtime hardening & compatibility (2026-12-12)**:
+  - `tofu-agent-runtime` ACP driver (`src/acp.rs`) sends spec-compliant
+    `{"outcome": {"outcome": "cancelled"}}` permission rejections with
+    `reject_always` fallback, captures `usage_update` notifications as usage
+    fallback (`cachedReadTokens`, `thoughtTokens`, `cost.amount`), and treats
+    `max_tokens` / `max_turn_requests` with non-empty output as completed with
+    `metadata.stop_reason` rather than discarding output.
+  - `tofu-core-rs` (`src/engine/serve/antigravity.rs`, `serve.rs`, `execute_job.rs`)
+    eliminates panicking `serde_json::Map` indexing on non-worker configs,
+    guards claimed job execution with `catch_unwind` + durable refusal settlement,
+    folds explicit conversation `systemPrompt` into OpenCode handoff constraints,
+    anchors plain chats on a stable conversation-scoped scratch cwd, and
+    preserves `externalRuntime` across queued-turn hydration and draining.
 
 The adapter uses `session/new`, `session/prompt`, `session/cancel`,
 `session/resume`, conditional `session/fork`, `session/list`, `session/delete`

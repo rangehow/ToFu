@@ -845,6 +845,7 @@ function _buildToolbarOverrides() {
     responses: Object.assign({}, config.responses || {}),
     compaction: Object.assign({}, config.compaction || {}),
     serverModel,
+    serverProvider: typeof serverProvider !== 'undefined' ? serverProvider : '',
   };
 }
 
@@ -876,7 +877,10 @@ function _buildConvConfigInputs(conv) {
   return {
     conv_settings: convSettings,
     overrides,
-    server_defaults: { serverModel },
+    server_defaults: {
+      serverModel,
+      serverProvider: typeof serverProvider !== 'undefined' ? serverProvider : '',
+    },
     is_active: isActive,
   };
 }

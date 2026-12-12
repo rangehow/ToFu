@@ -269,6 +269,14 @@ pub(crate) fn project_model_routing_document(
     routes: &NativeRoutes,
     document: &Map<String, Value>,
 ) -> (Map<String, Value>, Vec<Value>) {
+    project_model_routing_document_with_excluded(routes, document, &BTreeSet::new())
+}
+
+pub(crate) fn project_model_routing_document_with_excluded(
+    routes: &NativeRoutes,
+    document: &Map<String, Value>,
+    excluded_connection_ids: &BTreeSet<String>,
+) -> (Map<String, Value>, Vec<Value>) {
     let raw = Value::Object(document.clone());
     let inputs = projection_inputs(routes);
     let release_dates = release_dates_for(document);
@@ -292,17 +300,85 @@ pub(crate) fn project_model_routing_document(
     let mut public_document = projected.as_object().cloned().unwrap_or_default();
     public_document.remove("subscription_accounts");
     public_document.remove("subscription_tiers");
-    let controls = tofu_model_routing::controls::reasoning_controls(
+    let controls = tofu_model_routing::controls::reasoning_controls_with_excluded(
         &raw,
         &inputs.defaults,
         &[],
         &BTreeSet::new(),
         false,
         crate::routes::now_seconds(),
+        excluded_connection_ids,
     )
     .map(|(rows, _resolved)| rows)
     .unwrap_or_default();
     (public_document, controls)
+}
+
+async fn unavailable_local_cli_connections(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+    document: &Map<String, Value>,
+) -> BTreeSet<String> {
+    let mut excluded = BTreeSet::new();
+    let Some(connections) = document.get("connections").and_then(Value::as_array) else {
+        return excluded;
+    };
+    let can_host = principal.is_some_and(|ctx| {
+        ctx.has_scope("admin") && super::oauth::supports_antigravity(routes, ctx)
+    });
+    let mut opencode_ready: Option<bool> = None;
+    let mut antigravity_ready: Option<bool> = None;
+    for conn in connections {
+        let Some(cobj) = conn.as_object() else {
+            continue;
+        };
+        if cobj.get("protocol").and_then(Value::as_str) != Some("local_cli") {
+            continue;
+        }
+        let Some(cid) = cobj.get("connection_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let sub = cobj
+            .get("external_runtime")
+            .and_then(|e| e.get("subscription"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let ready = if !can_host {
+            false
+        } else {
+            match sub {
+                "opencode" => {
+                    if let Some(cached) = opencode_ready {
+                        cached
+                    } else {
+                        let ok = tofu_oauth::opencode::find_cli().is_some()
+                            && super::oauth::opencode_turn_ready(routes).await;
+                        opencode_ready = Some(ok);
+                        ok
+                    }
+                }
+                "antigravity" => {
+                    if let Some(cached) = antigravity_ready {
+                        cached
+                    } else {
+                        let ok = tofu_oauth::antigravity::find_cli().is_some()
+                            && tofu_oauth::antigravity::verified_account(&Value::Object(
+                                document.clone(),
+                            ))
+                            .is_some()
+                            && super::oauth::antigravity_turn_ready(routes).await;
+                        antigravity_ready = Some(ok);
+                        ok
+                    }
+                }
+                _ => false,
+            }
+        };
+        if !ready {
+            excluded.insert(cid.to_owned());
+        }
+    }
+    excluded
 }
 
 fn model_routing_unavailable_response(
@@ -451,6 +527,9 @@ async fn handle_get_model_routing(
         ));
     };
     let tenant_id = tenant_id_str(principal);
+    if tenant_id.is_empty() {
+        super::oauth::sync_cached_local_cli_catalogs(routes, principal).await;
+    }
     let row = match routes
         .query(
             "model_routing.get",
@@ -482,7 +561,9 @@ async fn handle_get_model_routing(
             method, instance, request_id,
         ));
     };
-    let (public_doc, reasoning_controls) = project_model_routing_document(routes, doc);
+    let excluded = unavailable_local_cli_connections(routes, principal, doc).await;
+    let (public_doc, reasoning_controls) =
+        project_model_routing_document_with_excluded(routes, doc, &excluded);
     let data = json!({
         "metadata_inheritance_supported": true,
         "model_routing": Value::Object(public_doc),
@@ -511,6 +592,9 @@ async fn handle_list_providers(
         ));
     };
     let tenant_id = tenant_id_str(principal);
+    if tenant_id.is_empty() {
+        super::oauth::sync_cached_local_cli_catalogs(routes, principal).await;
+    }
     let row = match routes
         .query(
             "model_routing.get",
@@ -575,6 +659,9 @@ async fn handle_get_provider(
         return Some(v4_not_found(method, "Provider not found", path, request_id));
     };
     let tenant_id = tenant_id_str(principal);
+    if tenant_id.is_empty() {
+        super::oauth::sync_cached_local_cli_catalogs(routes, principal).await;
+    }
     let row = match routes
         .query(
             "model_routing.get",

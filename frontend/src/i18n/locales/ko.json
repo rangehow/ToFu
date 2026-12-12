@@ -7850,5 +7850,14 @@
   "projectMemory.supersedeReasonPlaceholder": "이전 기록을 대체하는 이유는 무엇인가요?",
   "projectMemory.confirmSupersede": "대체 생성",
   "projectMemory.trashEmpty": "휴지통이 비어 있습니다.",
-  "projectMemory.empty": "이 보기에 해당하는 프로젝트 메모리가 없습니다. \"리드에서 동기화\"를 누르거나 새로 추가하세요."
+  "projectMemory.empty": "이 보기에 해당하는 프로젝트 메모리가 없습니다. \"리드에서 동기화\"를 누르거나 새로 추가하세요.",
+  "settings.defaultProviderFull": "기본 공급자",
+  "settings.fallbackProviderFull": "대체 공급자",
+  "settings.vdProviderAuto": "자동 (API 우선, 단독 시 CLI)",
+  "settings.providerBadgeLocalCli": "로컬 CLI",
+  "settings.providerRefreshCliModels": "모델 목록 새로고침",
+  "settings.oauthManageCliModels": "공급자 탭에서 모델 관리",
+  "settings.subscriptionCliTileChip": "+ CLI",
+  "modelPicker.freeBadge": "무료",
+  "modelPicker.unregisteredBadge": "미등록"
 }

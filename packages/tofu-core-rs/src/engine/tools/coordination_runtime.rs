@@ -1003,10 +1003,27 @@ pub(super) fn tool_delegate_project_work(
                 is_error: true,
             };
         };
-        if !chosen.starts_with("opencode/") && !chosen.starts_with("opencode-go/") {
+        let cached_ids: Option<Vec<String>> = cc.data_root.and_then(|root| {
+            let path = root
+                .join("runtime-catalog-cache")
+                .join(format!("opencode_u{}.json", cc.storage.owner_user_id));
+            let doc: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+            Some(
+                doc["models"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                    .collect(),
+            )
+        });
+        let valid_model = match cached_ids {
+            Some(ref ids) if !ids.is_empty() => ids.iter().any(|id| id == &chosen),
+            _ => chosen.contains('/') && !chosen.starts_with('/') && !chosen.ends_with('/'),
+        };
+        if !valid_model {
             return ToolRun::Finished {
                 output: format!(
-                    "Error: OpenCode worker model must be an opencode/* or opencode-go/* catalog id, got `{chosen}`"
+                    "Error: OpenCode worker model `{chosen}` is not in the cached OpenCode CLI catalog"
                 ),
                 is_error: true,
             };

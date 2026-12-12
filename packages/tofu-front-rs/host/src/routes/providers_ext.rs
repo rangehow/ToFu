@@ -1142,6 +1142,7 @@ async fn handle_listed_models_import(
     let mut incoming_models: Vec<Value> = Vec::new();
     let mut new_offerings: Vec<Value> = Vec::new();
     let mut new_deployments: Vec<Value> = Vec::new();
+    let mut imported_model_refs: Vec<(String, String)> = Vec::new();
 
     for raw_model_id in &model_ids {
         if existing_wires.contains(raw_model_id.as_str()) {
@@ -1240,6 +1241,7 @@ async fn handle_listed_models_import(
             "probe_status": "unprobed",
             "enabled": true,
         }));
+        imported_model_refs.push((creator_id, model_id));
         existing_wires.insert(raw_model_id.clone());
     }
 
@@ -1282,6 +1284,58 @@ async fn handle_listed_models_import(
             .as_array_mut()
         {
             arr.extend(new_deployments);
+        }
+        // Grant newly imported models on this provider's enabled credentials
+        // (respecting explicit owner revocations) so imported models are
+        // immediately callable without manual matrix toggling.
+        let mut revoked: HashSet<(String, String, String)> = HashSet::new();
+        if let Some(revs) = obj.get("revocation_history").and_then(Value::as_array) {
+            for r in revs.iter().filter_map(Value::as_object) {
+                if r.get("model_revoked").and_then(Value::as_bool) == Some(true) {
+                    if let (Some(cid), Some(cr), Some(mid)) = (
+                        r.get("credential_id").and_then(Value::as_str),
+                        r.get("creator_id").and_then(Value::as_str),
+                        r.get("model_id").and_then(Value::as_str),
+                    ) {
+                        revoked.insert((cid.to_owned(), cr.to_owned(), mid.to_owned()));
+                    }
+                }
+            }
+        }
+        if let Some(creds) = obj.get_mut("credentials").and_then(Value::as_array_mut) {
+            for cred in creds.iter_mut().filter_map(Value::as_object_mut) {
+                if cred.get("provider_access_id").and_then(Value::as_str)
+                    != Some(access_id.as_str())
+                    || cred.get("enabled").and_then(Value::as_bool) != Some(true)
+                {
+                    continue;
+                }
+                let cred_id = cred
+                    .get("credential_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let Some(models_arr) = cred
+                    .get_mut("authorization")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|a| a.get_mut("models"))
+                    .and_then(Value::as_array_mut)
+                else {
+                    continue;
+                };
+                for (cr, mid) in &imported_model_refs {
+                    if revoked.contains(&(cred_id.clone(), cr.clone(), mid.clone())) {
+                        continue;
+                    }
+                    let already = models_arr.iter().filter_map(Value::as_object).any(|g| {
+                        g.get("creator_id").and_then(Value::as_str) == Some(cr.as_str())
+                            && g.get("model_id").and_then(Value::as_str) == Some(mid.as_str())
+                    });
+                    if !already {
+                        models_arr.push(json!({"creator_id": cr, "model_id": mid}));
+                    }
+                }
+            }
         }
     }
 
@@ -3066,15 +3120,25 @@ async fn probe_provider_bundle(
     let mut seen_creators = std::collections::HashSet::new();
     let mut offerings = Vec::new();
     let mut deployments = Vec::new();
+    let mut authorized_models = Vec::new();
+    let mut seen_authorized = std::collections::HashSet::new();
     for raw_model_id in &model_ids {
         let (creator_id, model_id) = probe_creator_and_model(raw_model_id);
         let existing = known
             .get(model_id.as_str())
             .or_else(|| known.get(raw_model_id.as_str()))
             .copied();
-        let (capabilities, context_window) = existing
+        let (creator_id, model_id, capabilities, context_window) = existing
             .map(|row| {
                 (
+                    row.get("creator_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&creator_id)
+                        .to_owned(),
+                    row.get("model_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&model_id)
+                        .to_owned(),
                     row.get("capabilities")
                         .cloned()
                         .unwrap_or_else(|| json!(["text"])),
@@ -3084,7 +3148,7 @@ async fn probe_provider_bundle(
                         .unwrap_or(128_000),
                 )
             })
-            .unwrap_or_else(|| (json!(["text"]), 128_000));
+            .unwrap_or_else(|| (creator_id, model_id, json!(["text"]), 128_000));
         if existing.is_none() {
             if seen_creators.insert(creator_id.clone()) {
                 creators.push(json!({"creator_id": creator_id, "name": creator_id}));
@@ -3096,6 +3160,12 @@ async fn probe_provider_bundle(
                 "capabilities": capabilities,
                 "context_window": context_window,
                 "quality_rank": 0.5,
+            }));
+        }
+        if seen_authorized.insert((creator_id.clone(), model_id.clone())) {
+            authorized_models.push(json!({
+                "creator_id": creator_id,
+                "model_id": model_id,
             }));
         }
         let offering_id = format!(
@@ -3115,7 +3185,7 @@ async fn probe_provider_bundle(
             "deployment_id": format!("dep_{}", random_hex(8).unwrap_or_else(|_| "probe".to_owned())),
             "offering_id": offering_id,
             "connection_id": connection_id,
-            "wire_model_id": model_id,
+            "wire_model_id": raw_model_id,
             "identity_confidence": "high",
             "probe_status": "unprobed",
             "enabled": true,
@@ -3152,7 +3222,7 @@ async fn probe_provider_bundle(
                 "enabled": true,
                 "authorization": {
                     "connection_ids": [connection_id],
-                    "models": [],
+                    "models": authorized_models,
                 },
             }],
             "offerings": offerings,

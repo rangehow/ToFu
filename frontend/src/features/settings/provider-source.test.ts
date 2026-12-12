@@ -28,6 +28,16 @@ describe('provider source classification (mirrors Rust subscriptions authority)'
       role: 'subscription_primary',
       subscriptionId: 'opencode_go',
     });
+    expect(classifyProviderSource('local_cli:opencode')).toEqual({
+      role: 'subscription_primary',
+      subscriptionId: 'opencode_go',
+      isLocalCli: true,
+    });
+    expect(classifyProviderSource('local_cli:antigravity')).toEqual({
+      role: 'subscription_primary',
+      subscriptionId: 'antigravity',
+      isLocalCli: true,
+    });
   });
 
   it('classifies companion API credit providers as subscription_api_credit', () => {

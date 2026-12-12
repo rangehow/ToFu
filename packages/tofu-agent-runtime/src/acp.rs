@@ -392,9 +392,10 @@ impl AcpRuntime {
             ]);
             let mut descriptors = Vec::new();
             let mut responses = BTreeMap::new();
-            let mut allow = json!({"outcome": "cancelled"});
-            let mut allow_for_session = json!({"outcome": "cancelled"});
-            let mut deny = json!({"outcome": "cancelled"});
+            let cancelled_response = json!({"outcome": {"outcome": "cancelled"}});
+            let mut allow = cancelled_response.clone();
+            let mut allow_for_session = cancelled_response.clone();
+            let mut deny = cancelled_response.clone();
             if let Some(options) = params.get("options").and_then(Value::as_array) {
                 for option in options {
                     let Some(option_id) = option.get("optionId").and_then(Value::as_str) else {
@@ -417,20 +418,15 @@ impl AcpRuntime {
                         "allow_once" => allow = response,
                         "allow_always" => allow_for_session = response,
                         "reject_once" => deny = response,
+                        "reject_always" if deny == cancelled_response => deny = response,
                         _ => {}
                     }
                 }
             }
             Ok(ServerReply::Approval(Box::new(
-                ApprovalSpec::new(
-                    method,
-                    allow,
-                    allow_for_session,
-                    deny,
-                    json!({"outcome": "cancelled"}),
-                )
-                .with_summary(summary)
-                .with_options(descriptors, responses),
+                ApprovalSpec::new(method, allow, allow_for_session, deny, cancelled_response)
+                    .with_summary(summary)
+                    .with_options(descriptors, responses),
             )))
         });
         let arguments = self.launch_arguments();
@@ -689,6 +685,7 @@ impl AcpRuntime {
         let turn_id = format!("{}:{}", session.external_session_id, self.sequence + 1);
         let mut text = String::new();
         let mut sequence = 0u64;
+        let mut latest_usage: Option<RuntimeUsage> = None;
         let process = self
             .process
             .as_ref()
@@ -707,6 +704,7 @@ impl AcpRuntime {
                     &turn_id,
                     &mut text,
                     &mut sequence,
+                    &mut latest_usage,
                     events,
                 ),
                 Incoming::Approval(approval) => {
@@ -736,7 +734,7 @@ impl AcpRuntime {
             .get("stopReason")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let usage = parse_usage(&result);
+        let usage = parse_usage(&result).or(latest_usage);
         match stop_reason {
             "end_turn" => {
                 events(&RuntimeEvent::new(
@@ -752,6 +750,22 @@ impl AcpRuntime {
                     usage,
                     error: String::new(),
                     metadata: BTreeMap::new(),
+                })
+            }
+            "max_tokens" | "max_turn_requests" if !text.is_empty() => {
+                events(&RuntimeEvent::new(
+                    EventKind::TurnCompleted,
+                    &turn_id,
+                    self.sequence,
+                ));
+                Ok(RuntimeTurnResult {
+                    session: session.clone(),
+                    turn_id,
+                    status: TurnStatus::Completed,
+                    text,
+                    usage,
+                    error: String::new(),
+                    metadata: BTreeMap::from([("stop_reason".into(), json!(stop_reason))]),
                 })
             }
             "cancelled" => Ok(RuntimeTurnResult {
@@ -942,6 +956,7 @@ fn notification(
     turn_id: &str,
     text: &mut String,
     sequence: &mut u64,
+    latest_usage: &mut Option<RuntimeUsage>,
     events: &mut dyn FnMut(&RuntimeEvent),
 ) {
     if message.get("method").and_then(Value::as_str) != Some("session/update") {
@@ -994,6 +1009,11 @@ fn notification(
         }
         Some("plan") => {
             events(&RuntimeEvent::new(EventKind::Plan, turn_id, *sequence));
+        }
+        Some("usage_update") => {
+            if let Some(parsed) = parse_usage(update) {
+                *latest_usage = Some(parsed);
+            }
         }
         Some("current_mode_update") => {
             events(
@@ -1074,40 +1094,57 @@ fn parse_models(result: &Value) -> Vec<RuntimeModel> {
         .get("currentValue")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    selector
-        .get("options")
-        .and_then(Value::as_array)
-        .map(|choices| {
-            choices
-                .iter()
-                .filter_map(|choice| {
-                    let id = choice.get("value").and_then(Value::as_str)?;
-                    Some(RuntimeModel {
-                        id: id.to_string(),
-                        name: choice
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or(id)
-                            .to_string(),
-                        is_default: id == current,
-                        hidden: false,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let mut flattened = Vec::new();
+    let Some(choices) = selector.get("options").and_then(Value::as_array) else {
+        return flattened;
+    };
+    let push_choice = |choice: &Value, out: &mut Vec<RuntimeModel>| {
+        if let Some(id) = choice.get("value").and_then(Value::as_str) {
+            out.push(RuntimeModel {
+                id: id.to_string(),
+                name: choice
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(id)
+                    .to_string(),
+                is_default: id == current,
+                hidden: false,
+            });
+        }
+    };
+    for choice in choices {
+        if let Some(grouped) = choice.get("options").and_then(Value::as_array) {
+            for item in grouped {
+                push_choice(item, &mut flattened);
+            }
+        } else {
+            push_choice(choice, &mut flattened);
+        }
+    }
+    flattened
 }
 
 fn parse_usage(result: &Value) -> Option<RuntimeUsage> {
-    let usage = result.get("usage")?;
+    let usage = result.get("usage").unwrap_or(result);
     let number = |name: &str| usage.get(name).and_then(Value::as_u64);
+    let cost_usd = usage
+        .get("cost")
+        .and_then(|c| {
+            c.get("amount")
+                .and_then(Value::as_f64)
+                .or_else(|| c.as_f64())
+        })
+        .or_else(|| usage.get("costUsd").and_then(Value::as_f64));
     let usage = RuntimeUsage {
         input_tokens: number("inputTokens").or_else(|| number("input_tokens")),
         output_tokens: number("outputTokens").or_else(|| number("output_tokens")),
-        total_tokens: number("totalTokens").or_else(|| number("total_tokens")),
-        cached_input_tokens: None,
-        reasoning_output_tokens: None,
-        cost_usd: None,
+        total_tokens: number("totalTokens")
+            .or_else(|| number("total_tokens"))
+            .or_else(|| number("used")),
+        cached_input_tokens: number("cachedReadTokens").or_else(|| number("cached_input_tokens")),
+        reasoning_output_tokens: number("thoughtTokens")
+            .or_else(|| number("reasoning_output_tokens")),
+        cost_usd,
         source: "acp:prompt_response".to_string(),
     };
     if usage.is_known() {

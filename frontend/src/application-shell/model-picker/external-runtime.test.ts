@@ -3,10 +3,12 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   createModelPicker,
   projectExternalRuntimeCatalog,
+  projectModelPickerCatalog,
   type ExternalRuntimeCatalogEntry,
   type PickerModel,
   type PickerSelection,
 } from './index';
+import type { ModelRoutingDocument } from '../../api/api-v1-model-routing.generated';
 import { planModelPicker } from './plan';
 import { isCurrentModel } from './types';
 
@@ -39,6 +41,85 @@ describe('external runtime model picker projection', () => {
       capabilities: ['text', 'thinking'],
     });
     expect(rows[0].routing_v2).toBeFalsy();
+  });
+
+  it('skips external runtimes already reconciled into model-routing v2', () => {
+    const covered = new Set(['local_cli:antigravity']);
+    expect(projectExternalRuntimeCatalog([antigravityEntry], covered)).toEqual([]);
+  });
+
+  it('collapses native HTTP and local_cli offerings under one canonical model with API-first order', () => {
+    const doc = {
+      contract_version: 'tofu.model-routing/v2',
+      creators: [{ creator_id: 'deepseek', name: 'DeepSeek' }, { creator_id: 'meta', name: 'Meta' }],
+      models: [
+        {
+          creator_id: 'deepseek',
+          model_id: 'deepseek-v4.1-flash',
+          display_name: 'DeepSeek V4.1 Flash',
+          capabilities: ['text', 'thinking'],
+          context_window: 1_000_000,
+          quality_rank: 1,
+          registration_state: 'ready',
+        },
+        {
+          creator_id: 'meta',
+          model_id: 'muse-ember-1.1',
+          display_name: 'Muse Ember 1.1',
+          capabilities: ['text'],
+          context_window: 128_000,
+          quality_rank: 0.5,
+          registration_state: 'pending_metadata',
+        },
+        {
+          creator_id: 'meta',
+          model_id: 'disabled-model',
+          display_name: 'Disabled Model',
+          capabilities: ['text'],
+          context_window: 128_000,
+          quality_rank: 0.5,
+          registration_state: 'disabled',
+        },
+      ],
+      providers: [
+        { provider_id: 'deepseek_api', name: 'DeepSeek API', scope: 'public' },
+        { provider_id: 'local_cli:opencode', name: 'OpenCode (CLI)', scope: 'public', brand: 'opencode' },
+      ],
+      provider_accesses: [
+        { provider_access_id: 'pa_ds', provider_id: 'deepseek_api', enabled: true, quota_policy: {} },
+        { provider_access_id: 'pa_oc', provider_id: 'local_cli:opencode', enabled: true, quota_policy: {} },
+      ],
+      connections: [
+        { connection_id: 'c_ds', provider_access_id: 'pa_ds', base_url: 'https://api.deepseek.com/v1', protocol: 'openai', enabled: true, priority: 100, extra_headers: {} },
+        { connection_id: 'c_oc', provider_access_id: 'pa_oc', base_url: 'local-cli://opencode', protocol: 'local_cli', external_runtime: { runtime: 'opencode_acp', subscription: 'opencode' }, enabled: true, priority: 100, extra_headers: {} },
+      ],
+      credentials: [],
+      offerings: [
+        { offering_id: 'off_ds', provider_access_id: 'pa_ds', identity_state: 'confirmed', model: { creator_id: 'deepseek', model_id: 'deepseek-v4.1-flash' }, enabled: true, capabilities: ['text', 'thinking'], context_window: 1_000_000, priority: 100 },
+        { offering_id: 'off_oc_ds', provider_access_id: 'pa_oc', identity_state: 'confirmed', model: { creator_id: 'deepseek', model_id: 'deepseek-v4.1-flash' }, enabled: true, free_tier: true, capabilities: ['text'], context_window: 128_000, priority: 100 },
+        { offering_id: 'off_oc_muse', provider_access_id: 'pa_oc', identity_state: 'confirmed', model: { creator_id: 'meta', model_id: 'muse-ember-1.1' }, enabled: true, free_tier: true, capabilities: ['text'], context_window: 128_000, priority: 100 },
+        { offering_id: 'off_oc_disabled', provider_access_id: 'pa_oc', identity_state: 'confirmed', model: { creator_id: 'meta', model_id: 'disabled-model' }, enabled: true, capabilities: ['text'], context_window: 128_000, priority: 100 },
+      ],
+      deployments: [
+        { deployment_id: 'd_ds', offering_id: 'off_ds', connection_id: 'c_ds', wire_model_id: 'deepseek-v4.1-flash', identity_confidence: 'high', probe_status: 'passed', priority: 100 },
+        { deployment_id: 'd_oc_ds', offering_id: 'off_oc_ds', connection_id: 'c_oc', wire_model_id: 'opencode/deepseek-v4.1-flash-free', free_tier: true, identity_confidence: 'medium', probe_status: 'unprobed', priority: 10 },
+        { deployment_id: 'd_oc_muse', offering_id: 'off_oc_muse', connection_id: 'c_oc', wire_model_id: 'opencode/muse-ember-1.1-free', free_tier: true, identity_confidence: 'medium', probe_status: 'unprobed', priority: 10 },
+        { deployment_id: 'd_oc_disabled', offering_id: 'off_oc_disabled', connection_id: 'c_oc', wire_model_id: 'opencode/disabled-model', identity_confidence: 'medium', probe_status: 'unprobed', priority: 10 },
+      ],
+    } as unknown as ModelRoutingDocument;
+
+    const rows = projectModelPickerCatalog(doc, []);
+    expect(rows.map(r => r.model_id)).toEqual(['deepseek-v4.1-flash', 'muse-ember-1.1']);
+    const ds = rows.find(r => r.model_id === 'deepseek-v4.1-flash')!;
+    expect(ds.provider_options?.map(p => p.provider_id)).toEqual(['deepseek_api', 'local_cli:opencode']);
+    expect(ds.provider_options?.[1]).toMatchObject({ free_tier: true, is_local_cli: true });
+    expect(ds.free_tier).toBe(false);
+    expect(ds.unregistered).toBe(false);
+
+    const muse = rows.find(r => r.model_id === 'muse-ember-1.1')!;
+    expect(muse.free_tier).toBe(true);
+    expect(muse.is_local_cli).toBe(true);
+    expect(muse.unregistered).toBe(true);
   });
 
   it('keeps the server execution refusal on bound external models', () => {

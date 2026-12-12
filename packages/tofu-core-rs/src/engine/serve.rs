@@ -1007,7 +1007,24 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                 ) {
                     Ok(job) if !job.is_null() => {
                         let job_ctx = Arc::clone(&ctx);
-                        let handle = thread::spawn(move || execute_claimed_job(&job_ctx, job));
+                        let handle = thread::spawn(move || {
+                            let job_snapshot = job.clone();
+                            let panicked =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    execute_claimed_job(&job_ctx, job);
+                                }));
+                            if let Err(payload) = panicked {
+                                let detail = payload
+                                    .downcast_ref::<&str>()
+                                    .map(|s| (*s).to_owned())
+                                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                                    .unwrap_or_else(|| "worker thread panicked".to_owned());
+                                eprintln!(
+                                    "tofu-engine serve: worker thread panicked during job execution: {detail}"
+                                );
+                                execute_job::settle_panicked_job(&job_ctx, &job_snapshot, &detail);
+                            }
+                        });
                         worker_threads.push(handle);
                         // Immediately check for additional queued work before waiting.
                         continue;

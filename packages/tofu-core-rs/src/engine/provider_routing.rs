@@ -949,7 +949,8 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                         .collect();
                     (Some((cid, mid)), matching_offerings)
                 } else {
-                    // Fallback: check if `lookup.model_id` directly names a deployment `wire_model_id`.
+                    // Fallback: check if `lookup.model_id` directly names a deployment `wire_model_id`
+                    // or a `pending_identity` offering's `pending_model_id`.
                     let mut wire_offering_ids: HashSet<&str> = HashSet::new();
                     for dep in &deployments {
                         if dep.get("wire_model_id").and_then(Value::as_str)
@@ -958,6 +959,15 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                             if let Some(oid) = dep.get("offering_id").and_then(Value::as_str) {
                                 wire_offering_ids.insert(oid);
                             }
+                        }
+                    }
+                    for (oid, off) in &offerings {
+                        if off.get("identity_state").and_then(Value::as_str)
+                            == Some("pending_identity")
+                            && off.get("pending_model_id").and_then(Value::as_str)
+                                == Some(lookup.model_id.as_str())
+                        {
+                            wire_offering_ids.insert(oid);
                         }
                     }
                     if wire_offering_ids.is_empty() {
@@ -1040,6 +1050,8 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             let Some(offering_id) = offering.get("offering_id").and_then(Value::as_str) else {
                 continue;
             };
+            let is_pending_identity =
+                offering.get("identity_state").and_then(Value::as_str) == Some("pending_identity");
             let (creator_id, logical_model_id) = offering
                 .get("model")
                 .and_then(Value::as_object)
@@ -1060,6 +1072,19 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                             .to_owned(),
                     )
                 });
+            // Skip explicitly disabled models while keeping pending_metadata /
+            // pending_validation drafts callable.
+            if !is_pending_identity {
+                if let Some(model_obj) =
+                    models_by_ref.get(&(creator_id.as_str(), logical_model_id.as_str()))
+                {
+                    if model_obj.get("registration_state").and_then(Value::as_str)
+                        == Some("disabled")
+                    {
+                        continue;
+                    }
+                }
+            }
 
             let offering_deployments: Vec<&Map<String, Value>> = deployments
                 .iter()
@@ -1135,6 +1160,8 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                         connection_id,
                         &creator_id,
                         &logical_model_id,
+                        offering_id,
+                        is_pending_identity,
                         wire_model_id,
                         &revocations,
                     ) {
@@ -1521,6 +1548,8 @@ fn check_credential_authorization(
     connection_id: &str,
     creator_id: &str,
     model_id: &str,
+    offering_id: &str,
+    is_pending_identity: bool,
     wire_model_id: &str,
     revocations: &HashMap<(String, String, String), RevocationEntry>,
 ) -> AuthCheck {
@@ -1533,6 +1562,26 @@ fn check_credential_authorization(
         .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(connection_id)));
     if !conn_ok {
         return AuthCheck::Denied;
+    }
+
+    if is_pending_identity {
+        if auth
+            .get("codex_account_grants")
+            .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+        {
+            return AuthCheck::Denied;
+        }
+        if let Some(offering_ids) = auth.get("offering_ids").and_then(Value::as_array) {
+            let allowed = offering_ids
+                .iter()
+                .any(|id| id.as_str() == Some(offering_id));
+            return if allowed {
+                AuthCheck::Allowed
+            } else {
+                AuthCheck::Denied
+            };
+        }
+        return AuthCheck::Allowed;
     }
 
     if let Some(cred_id) = credential.get("credential_id").and_then(Value::as_str) {
@@ -1561,6 +1610,20 @@ fn check_credential_authorization(
             if wire_excluded {
                 return AuthCheck::Revoked;
             }
+            return AuthCheck::Allowed;
+        }
+    }
+    if let Some(acct_map) = auth.get("codex_account_grants").and_then(Value::as_object) {
+        let matched = acct_map.values().any(|rows| {
+            rows.as_array().is_some_and(|arr| {
+                arr.iter().filter_map(Value::as_object).any(|g| {
+                    g.get("creator_id").and_then(Value::as_str) == Some(creator_id)
+                        && g.get("model_id").and_then(Value::as_str) == Some(model_id)
+                        && g.get("wire_model_id").and_then(Value::as_str) == Some(wire_model_id)
+                })
+            })
+        });
+        if matched {
             return AuthCheck::Allowed;
         }
     }

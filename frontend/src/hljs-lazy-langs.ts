@@ -10,6 +10,7 @@ import hljsC from 'highlight.js/lib/languages/c';
 import hljsCpp from 'highlight.js/lib/languages/cpp';
 import hljsCsharp from 'highlight.js/lib/languages/csharp';
 import hljsCss from 'highlight.js/lib/languages/css';
+import hljsDiff from 'highlight.js/lib/languages/diff';
 import hljsGo from 'highlight.js/lib/languages/go';
 import hljsGraphql from 'highlight.js/lib/languages/graphql';
 import hljsIni from 'highlight.js/lib/languages/ini';
@@ -34,12 +35,14 @@ import hljsSql from 'highlight.js/lib/languages/sql';
 import hljsSwift from 'highlight.js/lib/languages/swift';
 import hljsVbnet from 'highlight.js/lib/languages/vbnet';
 import hljsWasm from 'highlight.js/lib/languages/wasm';
+import hljsYaml from 'highlight.js/lib/languages/yaml';
 
 export const lazyHljsGrammars = {
   c: hljsC,
   cpp: hljsCpp,
   csharp: hljsCsharp,
   css: hljsCss,
+  diff: hljsDiff,
   go: hljsGo,
   graphql: hljsGraphql,
   ini: hljsIni,
@@ -51,6 +54,7 @@ export const lazyHljsGrammars = {
   makefile: hljsMakefile,
   markdown: hljsMarkdown,
   objectivec: hljsObjectivec,
+  patch: hljsDiff,
   perl: hljsPerl,
   php: hljsPhp,
   'php-template': hljsPhpTemplate,
@@ -64,4 +68,6 @@ export const lazyHljsGrammars = {
   swift: hljsSwift,
   vbnet: hljsVbnet,
   wasm: hljsWasm,
+  yaml: hljsYaml,
+  yml: hljsYaml,
 } as const;

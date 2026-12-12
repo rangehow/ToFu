@@ -168,7 +168,8 @@ export type ModelRoutingConnection = {
   "connection_id": ModelRoutingIdentifier;
   "provider_access_id": ModelRoutingIdentifier;
   "base_url": string;
-  "protocol": "openai" | "openai_responses" | "anthropic" | "local" | "custom";
+  "protocol": "openai" | "openai_responses" | "anthropic" | "local" | "local_cli" | "custom";
+  "external_runtime"?: ModelRoutingExternalRuntimeBinding;
   "enabled": boolean;
   "priority": number;
   "region"?: string;
@@ -184,6 +185,11 @@ export type ModelRoutingConnection = {
 };
 };
 
+export type ModelRoutingExternalRuntimeBinding = {
+  "runtime": ModelRoutingIdentifier;
+  "subscription": ModelRoutingIdentifier;
+};
+
 export type ModelRoutingDesktopAdapter = {
   "agent_id": ModelRoutingIdentifier;
   "port": number;
@@ -192,6 +198,7 @@ export type ModelRoutingDesktopAdapter = {
 export type ModelRoutingCredentialAuthorization = {
   "connection_ids": ModelRoutingIdentifierList;
   "models": ReadonlyArray<ModelRoutingWireGrant>;
+  "offering_ids"?: ModelRoutingIdentifierList;
   "codex_account_grants"?: {
   [key: string]: ReadonlyArray<ModelRoutingCodexAccountWireGrant>;
 };
@@ -235,6 +242,7 @@ export type ModelRoutingOffering = {
   "pending_model_id"?: string;
   "enabled": boolean;
   "stale"?: boolean;
+  "free_tier"?: boolean;
   "capabilities": ModelRoutingCapabilities;
   "context_window": number;
   "actual_pricing"?: ModelRoutingPricing;
@@ -250,6 +258,10 @@ export type ModelRoutingDeployment = {
   "offering_id": ModelRoutingIdentifier;
   "connection_id": ModelRoutingIdentifier;
   "wire_model_id": ModelRoutingIdentifier;
+  "free_tier"?: boolean;
+  "effort_wire_ids"?: {
+  [key: string]: ModelRoutingIdentifier;
+};
   "max_output_tokens"?: number;
   "extra_headers"?: {
   [key: string]: string;

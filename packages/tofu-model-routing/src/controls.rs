@@ -27,8 +27,15 @@ const BUILTIN_WIRE_FORMATS: &[&str] = &[
     "enable_thinking",
     "chat_template_kwargs",
     "reasoning_split",
+    "local_cli_effort_wire",
 ];
-const CHAT_PROTOCOLS: &[&str] = &["openai", "openai_responses", "anthropic", "local"];
+const CHAT_PROTOCOLS: &[&str] = &[
+    "openai",
+    "openai_responses",
+    "anthropic",
+    "local",
+    "local_cli",
+];
 
 fn ranked_index(depth: &str) -> Option<usize> {
     RANKED_DEPTHS.iter().position(|&d| d == depth)
@@ -406,6 +413,30 @@ pub fn reasoning_controls(
     track_resolved: bool,
     now: f64,
 ) -> Result<(Vec<Value>, Vec<Value>), RoutingError> {
+    reasoning_controls_with_excluded(
+        document,
+        defaults,
+        extra_thinking_formats,
+        registered_dialects,
+        track_resolved,
+        now,
+        &BTreeSet::new(),
+    )
+}
+
+/// Variant of `reasoning_controls` accepting connection IDs that are currently
+/// unavailable on the host (for example, an uninstalled or outdated `local_cli`
+/// runtime) so they project as `no_route` without mutating persisted user switches.
+#[allow(clippy::too_many_arguments)]
+pub fn reasoning_controls_with_excluded(
+    document: &Value,
+    defaults: &ModelDefaultsTable,
+    extra_thinking_formats: &[String],
+    registered_dialects: &BTreeSet<String>,
+    track_resolved: bool,
+    now: f64,
+    excluded_connection_ids: &BTreeSet<String>,
+) -> Result<(Vec<Value>, Vec<Value>), RoutingError> {
     let authority = CompiledAuthority::build(document, false, defaults, extra_thinking_formats)?;
     let raw_doc = as_plain_object(document)
         .ok_or_else(|| RoutingError::routing("model routing document must be an object"))?;
@@ -482,7 +513,7 @@ pub fn reasoning_controls(
         price_currency: "USD".to_owned(),
         cache_affinity_connection_id: String::new(),
         excluded_deployment_ids: BTreeSet::new(),
-        excluded_connection_ids: BTreeSet::new(),
+        excluded_connection_ids: excluded_connection_ids.clone(),
         excluded_credential_ids: BTreeSet::new(),
         one_authorization_witness: true,
         max_candidates: None,
@@ -493,6 +524,8 @@ pub fn reasoning_controls(
     };
 
     let mut groups: BTreeMap<(String, String, String, String), Vec<ChoiceState>> = BTreeMap::new();
+    let mut auto_native: BTreeMap<(String, String), Vec<ChoiceState>> = BTreeMap::new();
+    let mut auto_cli: BTreeMap<(String, String), Vec<ChoiceState>> = BTreeMap::new();
     let mut cache: BTreeMap<String, ChoiceState> = BTreeMap::new();
     let mut resolved_deployments: Vec<Value> = Vec::new();
 
@@ -539,18 +572,22 @@ pub fn reasoning_controls(
             };
             let provider_id = py_text_or_empty(cand.provider.get("provider_id"));
             let off_id = py_text_or_empty(cand.offering.get("offering_id"));
+            let is_local_cli =
+                cand.connection.get("protocol").and_then(Value::as_str) == Some("local_cli");
             if let Some(model) = cand.model.as_ref() {
                 let creator_id = py_text_or_empty(model.get("creator_id"));
                 let model_id = py_text_or_empty(model.get("model_id"));
-                groups
-                    .entry((
-                        creator_id.clone(),
-                        model_id.clone(),
-                        String::new(),
-                        String::new(),
-                    ))
-                    .or_default()
-                    .push(state.clone());
+                if is_local_cli {
+                    auto_cli
+                        .entry((creator_id.clone(), model_id.clone()))
+                        .or_default()
+                        .push(state.clone());
+                } else {
+                    auto_native
+                        .entry((creator_id.clone(), model_id.clone()))
+                        .or_default()
+                        .push(state.clone());
+                }
                 groups
                     .entry((
                         creator_id.clone(),
@@ -571,6 +608,21 @@ pub fn reasoning_controls(
                     .or_default()
                     .push(state);
             }
+        }
+    }
+
+    // In auto mode (`provider_id = ""`), native HTTP/OAuth routes always take
+    // precedence over `local_cli` routes; only models whose sole available
+    // route is `local_cli` project CLI controls into the auto slot.
+    let auto_keys: BTreeSet<(String, String)> =
+        auto_native.keys().chain(auto_cli.keys()).cloned().collect();
+    for (creator_id, model_id) in auto_keys {
+        let states = auto_native
+            .remove(&(creator_id.clone(), model_id.clone()))
+            .or_else(|| auto_cli.remove(&(creator_id.clone(), model_id.clone())))
+            .unwrap_or_default();
+        if !states.is_empty() {
+            groups.insert((creator_id, model_id, String::new(), String::new()), states);
         }
     }
 

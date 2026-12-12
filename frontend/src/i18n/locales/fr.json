@@ -7850,5 +7850,14 @@
   "projectMemory.supersedeReasonPlaceholder": "Pourquoi cela remplace-t-il l’entrée précédente ?",
   "projectMemory.confirmSupersede": "Créer le remplacement",
   "projectMemory.trashEmpty": "La corbeille est vide.",
-  "projectMemory.empty": "Aucune mémoire ne correspond à cette vue. Cliquez sur « Synchroniser depuis le Lead » ou ajoutez-en une."
+  "projectMemory.empty": "Aucune mémoire ne correspond à cette vue. Cliquez sur « Synchroniser depuis le Lead » ou ajoutez-en une.",
+  "settings.defaultProviderFull": "Fournisseur par défaut",
+  "settings.fallbackProviderFull": "Fournisseur de secours",
+  "settings.vdProviderAuto": "Auto (API d’abord, sinon CLI)",
+  "settings.providerBadgeLocalCli": "CLI locale",
+  "settings.providerRefreshCliModels": "Actualiser les modèles",
+  "settings.oauthManageCliModels": "Gérer les modèles dans Fournisseurs",
+  "settings.subscriptionCliTileChip": "+ CLI",
+  "modelPicker.freeBadge": "Gratuit",
+  "modelPicker.unregisteredBadge": "Non enregistré"
 }

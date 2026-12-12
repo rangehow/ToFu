@@ -6,6 +6,14 @@
 //! header for why). One accept loop; each accepted request runs on its own
 //! thread, as `ThreadingHTTPServer` does, so a long restart never queues a
 //! status poll behind it and nothing is sized from the host.
+//!
+//! A `POST /restart` is the trigger that stops the serving worker (a landing
+//! deploys, the deploy restarts, the worker's shutdown path is what decides the
+//! fate of every in-flight Turn). The trigger therefore holds the restart while
+//! the worker still reports live attempts — bounded by
+//! [`RESTART_QUIESCE_MAX_WAIT_ENV`] — and only then hands over to the planned
+//! restart drain (`tofu_core_rs::engine::restart_drain`), which stays the last
+//! line of defence.
 
 use crate::envpolicy::path_is_pytest_owned;
 use crate::fingerprint::{self, SUPERVISOR_PROTOCOL_VERSION, SUPERVISOR_VERSION};
@@ -28,6 +36,15 @@ const DEFER_QUIESCE_DEFAULT_MAX_WAIT_S: f64 = 3600.0;
 const APPLICATION_DEFER_QUIESCE_DEFAULT_MAX_WAIT_S: f64 = 0.0;
 const DEFER_QUIESCE_DEFAULT_POLL_S: f64 = 2.0;
 const APPLICATION_RESTART_SOURCES: [&str; 2] = ["application-update", "application-restart"];
+/// Default bound for holding a source-driven restart while the serving worker
+/// still reports live attempts.
+const RESTART_QUIESCE_DEFAULT_MAX_WAIT_S: f64 = 120.0;
+/// Default poll interval while holding the restart.
+const RESTART_QUIESCE_DEFAULT_POLL_S: f64 = 1.0;
+/// Owner override of the hold budget; `0` restores the unconditional restart.
+pub const RESTART_QUIESCE_MAX_WAIT_ENV: &str = "TOFU_SUPERVISOR_RESTART_QUIESCE_MAX_WAIT_S";
+/// Owner override of the hold poll interval.
+pub const RESTART_QUIESCE_POLL_ENV: &str = "TOFU_SUPERVISOR_RESTART_QUIESCE_POLL_S";
 const MAX_REQUEST_BODY: usize = 1024 * 1024;
 const OWNERSHIP_POLL_SECONDS: f64 = 0.5;
 
@@ -164,6 +181,205 @@ pub fn deferred_quiesce_max_wait_s(source: &str) -> f64 {
         );
     }
     DEFER_QUIESCE_DEFAULT_MAX_WAIT_S
+}
+
+/// How long a `POST /restart` may be held while the worker still reports live
+/// attempts. `TOFU_SUPERVISOR_RESTART_QUIESCE_MAX_WAIT_S=0` disables the hold.
+pub fn restart_quiesce_max_wait_s() -> f64 {
+    match std::env::var(RESTART_QUIESCE_MAX_WAIT_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+    {
+        Some(value) if value.is_finite() && value >= 0.0 => value,
+        _ => RESTART_QUIESCE_DEFAULT_MAX_WAIT_S,
+    }
+}
+
+/// Poll interval used while holding a restart for the worker to go quiet.
+pub fn restart_quiesce_poll_s() -> f64 {
+    env_seconds(RESTART_QUIESCE_POLL_ENV, RESTART_QUIESCE_DEFAULT_POLL_S)
+}
+
+/// One observation of the serving worker's live work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestartTriggerObservation {
+    /// The worker reports no attempt in flight.
+    pub quiet: bool,
+    /// Attempts the worker reports as in flight, when it reports a count.
+    pub in_flight: Option<usize>,
+}
+
+/// What holding a restart for the worker did, and why. Every field is reported:
+/// a restart that waited, a restart released at its deadline with work still
+/// running, and a restart that could not observe the worker at all are three
+/// different, named outcomes — never silence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestartTriggerDecision {
+    /// Why the restart was requested (`source`, e.g. `release-server`).
+    pub cause: String,
+    /// Who requested it (the same `source` string the restart record carries).
+    pub actor: String,
+    /// `disabled` | `cannot-observe` | `quiet-now` | `quiet` | `deadline`.
+    pub outcome: String,
+    /// The restart was held for live work (`outcome == "quiet"`).
+    pub deferred: bool,
+    /// Wall clock spent holding the restart.
+    pub waited_s: f64,
+    /// The configured (or overridden) hold budget.
+    pub max_wait_s: f64,
+    /// Attempts in flight when the hold began, when the worker reported them.
+    pub in_flight_at_start: Option<usize>,
+    /// Attempts in flight at the last observation.
+    pub in_flight_at_release: Option<usize>,
+    /// Worker observations made.
+    pub probes: usize,
+}
+
+impl RestartTriggerDecision {
+    /// The restart proceeds in every outcome: the hold is bounded, never fatal.
+    pub fn proceeds(&self) -> bool {
+        true
+    }
+
+    /// The JSON record attached to the restart result (`triggerQuiesce`).
+    pub fn to_json(&self) -> Value {
+        json!({
+            "cause": self.cause,
+            "actor": self.actor,
+            "outcome": self.outcome,
+            "deferred": self.deferred,
+            "waitedS": (self.waited_s * 1000.0).round() / 1000.0,
+            "maxWaitS": self.max_wait_s,
+            "inFlightAtStart": self.in_flight_at_start,
+            "inFlightAtRelease": self.in_flight_at_release,
+            "probes": self.probes,
+            "settlement": "planned_restart",
+        })
+    }
+
+    /// The one-line record written to the supervisor log and the journal.
+    pub fn log_line(&self) -> String {
+        let start = match self.in_flight_at_start {
+            Some(count) => count.to_string(),
+            None => "unknown".into(),
+        };
+        let release = match self.in_flight_at_release {
+            Some(count) => count.to_string(),
+            None => "unknown".into(),
+        };
+        format!(
+            "cause={} actor={} outcome={} inFlightAtStart={start} inFlightAtRelease={release} waitedS={:.1} maxWaitS={:.1} settlement=planned_restart",
+            self.cause, self.actor, self.outcome, self.waited_s, self.max_wait_s
+        )
+    }
+}
+
+/// Hold a restart while the serving worker still has live attempts, bounded by
+/// `max_wait_s`.
+///
+/// The observation is a closure so the decision is testable without a worker:
+/// `Some(observation)` is a worker answer, `None` is a worker that cannot be
+/// observed (not serving, probing failed, an older build without the endpoint).
+/// A restart is never held on an unobservable worker and never held past the
+/// budget: at the deadline the restart proceeds and the drain
+/// (`tofu_core_rs::engine::restart_drain`) force-settles the remainder with the
+/// explicit `planned_restart` cause.
+pub fn await_restart_quiescence<F>(
+    cause: &str,
+    actor: &str,
+    max_wait_s: f64,
+    poll: std::time::Duration,
+    mut observe: F,
+) -> RestartTriggerDecision
+where
+    F: FnMut() -> Option<RestartTriggerObservation>,
+{
+    let started = std::time::Instant::now();
+    let mut decision = RestartTriggerDecision {
+        cause: cause.to_owned(),
+        actor: actor.to_owned(),
+        outcome: "disabled".into(),
+        deferred: false,
+        waited_s: 0.0,
+        max_wait_s: if max_wait_s.is_finite() {
+            max_wait_s.max(0.0)
+        } else {
+            0.0
+        },
+        in_flight_at_start: None,
+        in_flight_at_release: None,
+        probes: 0,
+    };
+    if decision.max_wait_s <= 0.0 {
+        return decision;
+    }
+    let deadline = Deadline::after(decision.max_wait_s);
+    let poll_s = if poll.is_zero() {
+        0.001
+    } else {
+        poll.as_secs_f64()
+    };
+    loop {
+        decision.probes += 1;
+        match observe() {
+            None => {
+                // Not serving, the probe failed, or an older worker without the
+                // endpoint: nothing to hold for, and never a reason to hang.
+                decision.outcome = "cannot-observe".into();
+                break;
+            }
+            Some(observation) => {
+                if decision.in_flight_at_start.is_none() {
+                    decision.in_flight_at_start = observation.in_flight;
+                }
+                decision.in_flight_at_release = observation.in_flight;
+                if observation.quiet {
+                    decision.outcome = if decision.probes == 1 {
+                        "quiet-now".into()
+                    } else {
+                        decision.deferred = true;
+                        "quiet".into()
+                    };
+                    break;
+                }
+                if deadline.expired() {
+                    decision.outcome = "deadline".into();
+                    break;
+                }
+                sleep(deadline.remaining().min(poll_s).max(0.001));
+            }
+        }
+    }
+    decision.waited_s = started.elapsed().as_secs_f64();
+    decision
+}
+
+/// Write the hold decision where an operator can find it.
+fn log_restart_trigger(decision: &RestartTriggerDecision) {
+    match decision.outcome.as_str() {
+        "quiet" => slog!(
+            Info,
+            "restart held for live attempts: {}",
+            decision.log_line()
+        ),
+        "quiet-now" => slog!(Info, "restart trigger: {}", decision.log_line()),
+        "deadline" => slog!(
+            Warning,
+            "restart trigger released at its deadline with attempts still in flight; proceeding to the planned-restart drain: {}",
+            decision.log_line()
+        ),
+        "cannot-observe" => slog!(
+            Warning,
+            "restart trigger could not observe worker quiescence; proceeding without holding: {}",
+            decision.log_line()
+        ),
+        _ => slog!(
+            Info,
+            "restart trigger hold disabled by {}: {}",
+            RESTART_QUIESCE_MAX_WAIT_ENV,
+            decision.log_line()
+        ),
+    }
 }
 
 /// Python `repr` of a JSON value, for `[audit]` lines written like supervisor's.
@@ -551,15 +767,72 @@ impl Server {
                 &source("http"),
                 true,
             )),
-            "/restart" => status_of(manager.restart(
-                body.get("serverArgs").filter(|v| !v.is_null()),
-                body.get("serverEnv").filter(|v| !v.is_null()),
-                &source("http"),
-                None,
-                body.get("engineOverride").filter(|v| !v.is_null()),
-            )),
+            "/restart" => {
+                // The trigger holds while live attempts are registered: a
+                // landing-driven deploy must not silently discard a working
+                // Turn. Bounded, and never a reason to skip the restart.
+                let source = source("http");
+                let gate = Self::hold_restart_for_live_attempts(&manager, &source);
+                let mut result = manager.restart(
+                    body.get("serverArgs").filter(|v| !v.is_null()),
+                    body.get("serverEnv").filter(|v| !v.is_null()),
+                    &source,
+                    None,
+                    body.get("engineOverride").filter(|v| !v.is_null()),
+                );
+                result.insert("triggerQuiesce".into(), gate.to_json());
+                status_of(result)
+            }
             _ => status_of(manager.stop(&source("http"))),
         }
+    }
+
+    /// Prove the serving worker is quiet before the restart stops it.
+    ///
+    /// The restart record carries the outcome, so a forced restart is visible
+    /// as forced: `outcome=deadline` with `inFlightAtRelease > 0`, next to the
+    /// `planned_restart` settlement the drain publishes for every attempt it
+    /// had to settle.
+    fn hold_restart_for_live_attempts(
+        manager: &Arc<LifecycleManager>,
+        source: &str,
+    ) -> RestartTriggerDecision {
+        let decision = await_restart_quiescence(
+            source,
+            source,
+            restart_quiesce_max_wait_s(),
+            std::time::Duration::from_secs_f64(restart_quiesce_poll_s()),
+            || Self::observe_worker_live_attempts(manager),
+        );
+        log_restart_trigger(&decision);
+        decision
+    }
+
+    /// One observation of the worker's `/health/quiescence` contract.
+    fn observe_worker_live_attempts(
+        manager: &Arc<LifecycleManager>,
+    ) -> Option<RestartTriggerObservation> {
+        let status = manager.status(false);
+        let port = status
+            .get("port")
+            .and_then(Value::as_u64)
+            .and_then(|port| u16::try_from(port).ok())?;
+        if port == 0 {
+            return None;
+        }
+        let (code, payload) = probe::get_json(port, "/health/quiescence", 2.0).ok()?;
+        if code != 200 {
+            return None;
+        }
+        let in_flight = ["in_flight", "inFlight", "activeTurns"]
+            .into_iter()
+            .find_map(|key| payload.get(key).and_then(Value::as_u64))
+            .map(|count| usize::try_from(count).unwrap_or(usize::MAX));
+        let quiet = ["quiet", "quiescent"]
+            .into_iter()
+            .find_map(|key| payload.get(key).and_then(Value::as_bool))
+            .unwrap_or(in_flight == Some(0));
+        Some(RestartTriggerObservation { quiet, in_flight })
     }
 
     fn reload_candidate_executable(&self, expected_fingerprint: Option<&str>) -> PathBuf {

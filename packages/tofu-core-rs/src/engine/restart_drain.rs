@@ -146,7 +146,8 @@ impl RestartDrainReport {
     /// True when nothing is left running or unknown: every attempt the drain
     /// found was settled, quietly or with the explicit planned-restart cause.
     pub fn clean(&self) -> bool {
-        self.still_running == 0 && self.running_at_start == self.settled_quietly + self.force_settled
+        self.still_running == 0
+            && self.running_at_start == self.settled_quietly + self.force_settled
     }
 }
 
@@ -307,7 +308,10 @@ mod tests {
         assert_eq!(settlement["reason"], json!(PLANNED_RESTART));
         assert_eq!(settlement["cause"], json!("server_restart"));
         assert_eq!(settlement["evidence"], json!("system_recovery"));
-        assert_eq!(settlement["status"], json!(TurnStatus::Interrupted.as_str()));
+        assert_eq!(
+            settlement["status"],
+            json!(TurnStatus::Interrupted.as_str())
+        );
         assert_eq!(settlement["finishReason"], json!("aborted"));
         assert_ne!(settlement["cause"], json!("cancelled"));
         assert_ne!(settlement["finishReason"], json!("error"));
@@ -330,7 +334,9 @@ mod tests {
     fn an_attempt_that_settles_inside_the_budget_is_not_force_settled() {
         let registry = ActiveTurnRegistry::new();
         let cancel = CancelToken::new();
-        let guard = registry.register(registration("task-finishing", &cancel)).unwrap();
+        let guard = registry
+            .register(registration("task-finishing", &cancel))
+            .unwrap();
         // The Turn settles on its own (job done); nothing cancels it.
         let finisher = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(60));
@@ -361,7 +367,9 @@ mod tests {
         let registry = ActiveTurnRegistry::new();
         assert!(!registry.is_quiescing());
         let cancel = CancelToken::new();
-        let guard = registry.register(registration("task-before", &cancel)).unwrap();
+        let guard = registry
+            .register(registration("task-before", &cancel))
+            .unwrap();
         let report = drain_for_planned_restart(
             &registry,
             DrainBudget::with_max_wait_s(1.0)

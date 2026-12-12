@@ -33,6 +33,10 @@
 # Asking the server is also the only way to catch "the file is on disk but the
 # route does not answer".
 #
+# Deliberately ignored: `TOFU_FRONT_STATIC` and `TOFU_PROJECT_PATH`. A shell copy
+# of that resolution would be a second definition to drift from `config.rs`, and
+# it would still be a guess about the live process — BASE asks the process itself.
+#
 # Usage: scripts/smoke_server.sh [BASE_URL]
 #   BASE_URL defaults to http://127.0.0.1:${PORT:-15000}
 set -euo pipefail

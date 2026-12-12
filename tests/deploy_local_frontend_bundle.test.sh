@@ -204,6 +204,17 @@ for name in tofu-server tofu-engine tofu-sql-authority tofu-manager; do
 done
 STUB
 
+    # npm: a fixture deploy must NEVER build the frontend. The fixture project has
+    # no package.json and npm walks up to the nearest one — the real repository,
+    # because the scratch root lives under it. The stub turns "this deploy tried to
+    # rebuild the bundle" into a recorded exit 97 that the cases can assert on.
+    cat > "$dir/bin/npm" <<'STUB'
+#!/usr/bin/env bash
+printf 'npm %s\n' "$*" >> "${STUB_NPM_LOG:-/dev/null}"
+echo "stub npm: a fixture deploy must never build the real frontend" >&2
+exit 97
+STUB
+
     # curl: `/api/health` reports the published server's digest, and
     # `/static/vite/manifest.json` serves `STUB_LIVE_MANIFEST` (default: this
     # checkout's), honouring `-o FILE -w '%{http_code}'` the way the deploy calls
@@ -305,7 +316,7 @@ fi
 echo "smoke gate passed (frontend-bundle stub)"
 STUB
 
-    chmod +x "$dir/bin/cargo" "$dir/bin/curl" \
+    chmod +x "$dir/bin/cargo" "$dir/bin/curl" "$dir/bin/npm" \
         "$dir/project/scripts/release_server.sh" \
         "$dir/project/scripts/manager_activation.sh" \
         "$dir/project/scripts/supervisor_restart.sh" \
@@ -328,6 +339,7 @@ run_deploy() { # fixture-dir [deploy args...]
         PATH="$dir/bin:$PATH" TMPDIR="$dir/tmp" PORT=1 TOFU_SUPERVISOR_PORT=2 \
             STUB_PROJECT="$dir/project" STUB_REVISION="$(git -C "$dir/project" rev-parse HEAD)" \
             STUB_SMOKE_RC="${STUB_SMOKE_RC:-0}" STUB_CARGO_LOG="$dir/cargo.log" \
+            STUB_NPM_LOG="$dir/npm.log" \
             STUB_LIVE_MANIFEST="${STUB_LIVE_MANIFEST:-}" \
             bash "$dir/project/scripts/deploy_local.sh" "$@" 2>&1
     )" || DEPLOY_RC=$?
@@ -481,15 +493,21 @@ printf 'deploy exit: %s\n%s\n' "$DEPLOY_RC" "$DEPLOY_OUT" | sed 's/^/    /'
 assert_refused "$CASE4B" "30" "frontend-bundle-mismatch" "case 4b"
 assert_contains "$DEPLOY_OUT" "audited frontend manifest" "case 4b: it names the manifest as the half that moved"
 
-printf '\n== case 4c: --reuse-build never rebuilds the bundle it publishes ==\n'
+printf '\n== case 4c: --reuse-build publishes the audited bundle, never a fresh build ==\n'
 CASE4C="$(new_fixture case4c)"
 install_frontend_bundle "$CASE4C/project"
 RECEIPT4C="$(build_receipt "$CASE4C" case4c)"
+# The shape `build_release_binaries.sh` prints, with no extra flag: it must run. A
+# deploy that demands `--skip-frontend` here hands the operator a dead end, and a
+# deploy that instead rebuilds the bundle would publish bytes the receipt never
+# measured (case 4b proves that is refused by name, exit 30).
 run_deploy "$CASE4C" --reuse-build "$RECEIPT4C" --no-prune
 printf 'deploy exit: %s\n%s\n' "$DEPLOY_RC" "$DEPLOY_OUT" | sed 's/^/    /'
-assert_equals "$DEPLOY_RC" "2" "case 4c: the combination is refused as a usage error"
-assert_contains "$DEPLOY_OUT" "--skip-frontend" "case 4c: it names the flag that makes the tuple audited"
-assert_file_absent "$CASE4C/project/data/releases/current" "case 4c: it published nothing"
+assert_equals "$DEPLOY_RC" "0" "case 4c: the printed shape publishes the audited tuple"
+assert_contains "$DEPLOY_OUT" "implied --skip-frontend" \
+    "case 4c: it says the frontend is asserted against the receipt, not rebuilt"
+assert_file_absent "$CASE4C/npm.log" "case 4c: no frontend build ran"
+assert_file_absent "$CASE4C/cargo.log" "case 4c: no Rust compile ran"
 
 # ════════════════════════════════════════════════════════════════════════════
 # case 5: the live server is serving a different bundle than the one measured

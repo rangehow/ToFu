@@ -405,10 +405,16 @@ receipt.
   source checks: `static/vite` is a generated path in the build plan AND ignored
   by `.gitignore` (`/static/vite`), so the frontend can never become a tracked
   file that a dirty-tree check or a `git merge --ff-only` rewrites mid-deploy.
-- `--reuse-build` is audited as a whole tuple, so it requires `--skip-frontend`:
-  the digests in a build receipt describe one build, and a deploy that compiles a
-  fresh bundle and then publishes would serve bytes the receipt never measured
-  (exit `2`, usage error).
+- `--reuse-build` is audited as a whole tuple. It IMPLIES `--skip-frontend`
+  instead of demanding it: the tuple rule (the frontend digests in the receipt
+  describe the build that was audited) is enforced by comparison — a bundle
+  rebuilt after the audit is refused `frontend-bundle-mismatch` `30` with both
+  digests — so the requirement never needed to be a flag on the operator's
+  command line. Demanding it made the command `build_release_binaries.sh` prints
+  a dead end (`exit 2`, two seconds after the build said to run it);
+  `tests/deploy_local_reuse_build.test.sh` now runs that printed line verbatim.
+  Explicit rebuild requests next to `--reuse-build` stay contradictions and are
+  refused (`--rebuild`, `--no-build`, `--frontend-only`, `--status`).
 - The deploy receipt declares where the served frontend comes from.
   `build.frontend` carries `source` (only `checkout` is accepted — there is no
   silent third option between "audited build" and "built by this deploy"),
@@ -430,6 +436,17 @@ receipt.
   published one. That is what turns "the host rendered the fallback shell" into a
   failed gate instead of a passing page, and it is also what catches the opposite
   mistake: a chunk that exists on disk while the route does not answer it.
+- The shell side deliberately adds NO fourth copy of that resolution. The rule
+  lives in `config.rs`; the two other Rust readings are for other purposes and
+  are named here so nobody mistakes them for the serving rule —
+  `packages/tofu-front-rs/host/src/lib.rs` is a different host with its own
+  simpler `TOFU_FRONT_STATIC`-or-`static` default, and
+  `packages/tofu-cli/src/bootstrap_install/native_source.rs`
+  (`is_packaged_release`) is a packaging predicate that accepts a bundle under
+  either root. `deploy_local.sh` and `smoke_server.sh` ignore
+  `TOFU_FRONT_STATIC`/`TOFU_PROJECT_PATH` on purpose: re-deriving the root in
+  bash would drift from the file silently, whereas comparing the SERVED manifest
+  to the measured one is empirical and fails by name when they disagree.
 
 Named refusals, all fail-closed and all before or at publish:
 `frontend-bundle-missing` `28`, `frontend-bundle-malformed` `29`,

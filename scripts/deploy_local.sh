@@ -9,8 +9,10 @@
 #    ./scripts/deploy_local.sh --status         # check running vs disk drift
 #    ./scripts/deploy_local.sh --skip-frontend  # Rust-only deploy
 #    ./scripts/deploy_local.sh --no-prune       # keep older data/releases/<sha> directories
-#    ./scripts/deploy_local.sh --reuse-build data/releases/build-<rev>-<artifact>.json --skip-frontend
-#                                               # publish an audited build: no cargo compile, no bundle rebuild
+#    ./scripts/deploy_local.sh --reuse-build data/releases/build-<rev>-<artifact>.json
+#                                               # publish an audited build: no cargo
+#                                               # compile, no bundle rebuild (the
+#                                               # frontend is asserted, not built)
 #    ./scripts/deploy_local.sh --rebuild        # explicit: compile in this deploy (the default)
 #    ./scripts/deploy_local.sh --no-build       # publish target/release as-is (nothing proves it)
 #    ./scripts/deploy_local.sh --print-build-plan  # the cargo argv + artifact roles, as JSON
@@ -164,13 +166,20 @@ if [ -n "$BUILD_REUSE_RECEIPT" ] && [ "${BUILD_REUSE_RECEIPT#-}" != "$BUILD_REUS
     exit 2
 fi
 # An audited build is a tuple: the binaries AND the frontend bundle that build
-# produced. Publishing its binaries while rebuilding the bundle in the same
-# command would ship a frontend no receipt ever measured, under a command that
-# says "publish the audited build". So the bundle comes from the audited tree
-# (`--skip-frontend`) or the command is a different one.
+# produced, and a run that recompiles the bundle while publishing that tuple would
+# ship a frontend no receipt ever measured. That used to be prevented by demanding
+# `--skip-frontend` — which turned the command `build_release_binaries.sh` prints
+# into a dead end: it failed two seconds after the build told the operator to run
+# it. The requirement is therefore implied rather than demanded, and the property
+# is enforced where it can be MEASURED instead of declared: the bundle on disk is
+# compared with the digests the receipt recorded (frontend-bundle-mismatch, exit
+# 30), so a bundle rebuilt after the audit is refused by name with both digests.
+# Explicit rebuild requests remain contradictions (--rebuild, --frontend-only,
+# --no-build) and are refused above.
+REUSE_IMPLIED_SKIP=0
 if [ -n "$BUILD_REUSE_RECEIPT" ] && [ "$SKIP_FRONTEND" -eq 0 ] && [ "$MODE" = "full" ]; then
-    echo "--reuse-build publishes the frontend bundle the audited build produced, so it cannot rebuild that bundle in the same command: add --skip-frontend (and build the bundle first with --frontend-only if it changed)." >&2
-    exit 2
+    SKIP_FRONTEND=1
+    REUSE_IMPLIED_SKIP=1
 fi
 
 say() { printf '[deploy %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
@@ -453,6 +462,17 @@ BUILD_ARTIFACT_KINDS=(file file file file tree)
 # 1.9 MB chunk and an entry-graph prologue. Declared here so a receipt says which
 # bytes were on the wire, and so a future slot-served frontend has to name itself
 # instead of silently changing meaning.
+#
+# Inputs this file DELIBERATELY IGNORES: `TOFU_FRONT_STATIC` and
+# `TOFU_PROJECT_PATH`. Re-deriving the served root in bash would be a second
+# definition of a rule that already lives in `config.rs` — and a shell copy cannot
+# follow the file, so it would drift silently and start describing a directory the
+# server does not read. Instead the disagreement is caught where it is measurable:
+# this deploy measures the checkout tree it publishes, then compares the SERVED
+# manifest digest to that measurement after restart (`frontend-bundle-mismatch`,
+# exit 30, and `--reuse-build` refuses the same way before publishing). So the
+# receipt can only reach `verified` when the bytes the server hands out ARE the
+# bytes the receipt names — whatever environment the server happens to run with.
 BUILD_FRONTEND_SOURCE="checkout"
 BUILD_FRONTEND_PATH="static/vite"
 BUILD_FRONTEND_MANIFEST="static/vite/manifest.json"
@@ -1302,6 +1322,14 @@ if [ "$MODE" = "frontend" ]; then
     build_frontend
     say "Done! Open browser tabs will detect the new bundle automatically (no server restart needed)."
     exit 0
+fi
+
+if [ "$REUSE_IMPLIED_SKIP" -eq 1 ]; then
+    # Say it out loud: the operator typed the command the build script printed, and
+    # the frontend is ASSERTED against the receipt rather than rebuilt, which is a
+    # decision worth a line in the run log (a bundle rebuilt since the audit is
+    # refused by name, not silently published).
+    say "--reuse-build publishes the audited tuple, so the frontend is asserted against the receipt, not rebuilt (implied --skip-frontend)"
 fi
 
 if [ "$SKIP_FRONTEND" -eq 0 ]; then

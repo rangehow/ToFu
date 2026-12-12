@@ -203,6 +203,154 @@ pub struct UnsettledEffect {
     pub call_id: String,
     pub tool_name: String,
     pub operation_id: String,
+    /// The `tool_start.toolArgs` the source committed before entry, when it
+    /// committed one: the arguments the lost response belongs to.
+    pub arguments: String,
+    /// The `tool_start.tStart` (unix ms) of the call, when the source wrote it.
+    pub started_at_ms: Option<i64>,
+}
+
+/// A mutating `tool_effect` that entered and never returned, attributed to the
+/// restart that cut it. The outcome stays **unknown**; only the cause is named,
+/// so no reader mistakes a killed call for one that landed or one that did not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptedEffect {
+    pub call_id: String,
+    pub tool_name: String,
+    pub operation_id: String,
+    /// The registered restart reason that cut the source Attempt
+    /// (`planned_restart`, `server_restart`, ...).
+    pub cause: String,
+    pub arguments: String,
+    pub started_at_ms: Option<i64>,
+}
+
+impl InterruptedEffect {
+    /// The settled `tool_effect_unknown` result recorded in place of the
+    /// response the restart destroyed: never success, never silence.
+    pub fn receipt(&self) -> String {
+        let started = match self.started_at_ms {
+            Some(at) => format!(" started at {at}ms"),
+            None => String::new(),
+        };
+        serde_json::json!({
+            "code": "tool_effect_unknown",
+            "status": "error",
+            "cause": self.cause,
+            "operationId": self.operation_id,
+            "message": format!(
+                "The {} restarted while {} (call {}) was inside this tool call{}; \
+                 whether it took effect is unknown. Verify its outcome before repeating it.",
+                interruption_label(&self.cause),
+                self.tool_name,
+                self.call_id,
+                started,
+            ),
+            "nextAction": "verify_effect_before_retry",
+            "retryable": false,
+        })
+        .to_string()
+    }
+
+    /// The settled `tool_effect` event carrying this interruption.
+    pub fn settlement_event(&self, round_num: i64) -> Value {
+        serde_json::json!({
+            "type": "tool_effect",
+            "roundNum": round_num,
+            "toolName": self.tool_name,
+            "toolCallId": self.call_id,
+            "toolArgs": self.arguments,
+            "executionEffect": {
+                "operationId": self.operation_id,
+                "state": "unknown",
+                "recovery": "reconcile",
+                "scope": "attempt",
+            },
+            "toolContent": self.receipt(),
+            "isError": true,
+        })
+    }
+}
+
+/// True when `reason` is a registered restart that stops work resumably
+/// (`engine::abort`): the one interruption that may cut a mutating effect and
+/// still let the committed work continue.
+pub fn is_restart_interruption(reason: &str) -> bool {
+    crate::engine::abort::names_restart(reason)
+}
+
+/// How a named interruption reads in a settlement: `planned_restart` is a plan,
+/// `server_restart` a restart whose plan the dying process never recorded.
+fn interruption_label(cause: &str) -> &'static str {
+    match cause {
+        crate::engine::abort::PLANNED_RESTART => "planned restart",
+        _ => "server restart",
+    }
+}
+
+/// Attribute every unsettled `entered` effect of the source Attempt to the
+/// interruption that cut it.
+///
+/// A mutating call killed inside its handler is never evidence that it took
+/// effect — but it is also not evidence that the Attempt's committed work is
+/// invalid. When the durable interruption record names a restart and the effect
+/// carries its own identity (call id + operation id + committed `tool_start`
+/// arguments), each effect settles `unknown` with that named cause and the
+/// committed prefix continues. Anything less — a person's stop, an unregistered
+/// reason, or an effect with no durable identity — stays a refusal, because
+/// there the outcome is genuinely traceless.
+pub fn attribute_interrupted_effects(
+    source_cause: &str,
+    unsettled: &[UnsettledEffect],
+) -> Result<Vec<InterruptedEffect>, RecoveryError> {
+    if unsettled.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<&str> = unsettled.iter().map(|e| e.call_id.as_str()).collect();
+    if !is_restart_interruption(source_cause) {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::UncertainToolEffect,
+            format!(
+                "source attempt has unsettled entered mutating tool effects: {} \
+                 (no restart names this interruption: cause={:?})",
+                ids.join(", "),
+                source_cause
+            ),
+        ));
+    }
+    let traceless: Vec<&str> = unsettled
+        .iter()
+        .filter(|e| e.call_id.trim().is_empty() || e.operation_id.trim().is_empty())
+        .map(|e| {
+            if e.call_id.trim().is_empty() {
+                e.tool_name.as_str()
+            } else {
+                e.call_id.as_str()
+            }
+        })
+        .collect();
+    if !traceless.is_empty() {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::UncertainToolEffect,
+            format!(
+                "source attempt has unsettled entered mutating tool effects with no durable \
+                 call/operation identity: {} (interrupted by {source_cause}); \
+                 the outcome of these effects is unknown",
+                traceless.join(", ")
+            ),
+        ));
+    }
+    Ok(unsettled
+        .iter()
+        .map(|effect| InterruptedEffect {
+            call_id: effect.call_id.clone(),
+            tool_name: effect.tool_name.clone(),
+            operation_id: effect.operation_id.clone(),
+            cause: source_cause.to_owned(),
+            arguments: effect.arguments.clone(),
+            started_at_ms: effect.started_at_ms,
+        })
+        .collect())
 }
 
 /// A tool call announced in a cut round (`tool_start`) without an `entered` intent.
@@ -234,7 +382,9 @@ pub struct CheckpointPolicyExpectations {
     pub policy_digest: Option<String>,
     pub history_digest: Option<String>,
     pub tool_prefix_digest: Option<String>,
-    /// Refuse adoption when any mutating `tool_effect` entered without settling.
+    /// Refuse adoption when a mutating `tool_effect` entered without settling and
+    /// its outcome cannot be attributed to a restart that cut it. A restart-named
+    /// interruption settles the effect `unknown` instead (`interrupted_effects`).
     pub forbid_uncertain_effects: bool,
 }
 
@@ -250,6 +400,9 @@ pub struct ValidatedCheckpointView {
     pub committed_thinking: String,
     pub settled_tools: Vec<SettledToolEvidence>,
     pub announced_without_entry: Vec<AnnouncedTool>,
+    /// Entered mutating effects the source's restart cut, settled `unknown`
+    /// under that named cause. Empty unless the interruption was a restart.
+    pub interrupted_effects: Vec<InterruptedEffect>,
 }
 
 /// An owner-approved original question and the source model round's actual bill.
@@ -271,6 +424,9 @@ pub struct AdoptedRecoveryView {
     pub committed_thinking: String,
     pub settled_tools: Vec<SettledToolEvidence>,
     pub announced_without_entry: Vec<AnnouncedTool>,
+    /// Entered mutating effects the source's restart cut, settled `unknown`
+    /// under that named cause. Empty unless the interruption was a restart.
+    pub interrupted_effects: Vec<InterruptedEffect>,
     pub source_events: Vec<Value>,
     pub guidance: Option<AdoptedGuidance>,
     pub rolled_back: Vec<Value>,
@@ -687,6 +843,8 @@ pub fn summarize_source_task_log(task_events: &[Value]) -> Result<SourceLogSumma
     let mut entered_effects: Vec<UnsettledEffect> = Vec::new();
     let mut settled_effect_ids: HashMap<String, ()> = HashMap::new();
     let mut announced_in_round: Vec<AnnouncedTool> = Vec::new();
+    // Durable identity of each announced call: what a lost response belongs to.
+    let mut announced_args: HashMap<String, (String, Option<i64>)> = HashMap::new();
     let mut content = String::new();
     let mut thinking = String::new();
     let mut saw_deltas = false;
@@ -722,6 +880,19 @@ pub fn summarize_source_task_log(task_events: &[Value]) -> Result<SourceLogSumma
                     tool_name: str_field(obj, "toolName").unwrap_or("").to_owned(),
                     query: str_field(obj, "query").unwrap_or("").to_owned(),
                 });
+                if let Some(start_call) = str_field(obj, "toolCallId") {
+                    if !start_call.trim().is_empty() {
+                        announced_args.insert(
+                            start_call.to_owned(),
+                            (
+                                str_field(obj, "toolArgs").unwrap_or("").to_owned(),
+                                obj.get("tStart")
+                                    .and_then(Value::as_f64)
+                                    .map(|at| at.round() as i64),
+                            ),
+                        );
+                    }
+                }
             }
             Some("tool_effect") => {
                 let call_id = str_field(obj, "toolCallId").unwrap_or("").to_owned();
@@ -736,10 +907,16 @@ pub fn summarize_source_task_log(task_events: &[Value]) -> Result<SourceLogSumma
                     .unwrap_or("")
                     .to_owned();
                 if state == "entered" {
+                    let (arguments, started_at_ms) = announced_args
+                        .get(&call_id)
+                        .cloned()
+                        .unwrap_or_else(|| (String::new(), None));
                     entered_effects.push(UnsettledEffect {
                         call_id,
                         tool_name,
                         operation_id: op_id,
+                        arguments,
+                        started_at_ms,
                     });
                 } else if matches!(state.as_str(), "returned" | "not_started" | "unknown") {
                     if !call_id.is_empty() {
@@ -1049,21 +1226,16 @@ fn validate_checkpoint_view_for_recovery(
         }
     }
 
-    if expectations.forbid_uncertain_effects && !source_summary.unsettled_entered_effects.is_empty()
-    {
-        let ids: Vec<&str> = source_summary
-            .unsettled_entered_effects
-            .iter()
-            .map(|e| e.call_id.as_str())
-            .collect();
-        return Err(RecoveryError::new(
-            RecoveryRefusalCode::UncertainToolEffect,
-            format!(
-                "source attempt has unsettled entered mutating tool effects: {}",
-                ids.join(", ")
-            ),
-        ));
-    }
+    // A mutating call killed inside its handler settles `unknown` under the
+    // restart that cut it; only a genuinely traceless effect refuses adoption.
+    let interrupted_effects = if expectations.forbid_uncertain_effects {
+        attribute_interrupted_effects(
+            &lineage.source_cause,
+            &source_summary.unsettled_entered_effects,
+        )?
+    } else {
+        Vec::new()
+    };
 
     // Committed presentation-prefix validation.
     let execution_digest = str_field(witness, "executionDigest")
@@ -1134,6 +1306,7 @@ fn validate_checkpoint_view_for_recovery(
         committed_thinking,
         settled_tools: source_summary.settled_tools.clone(),
         announced_without_entry: source_summary.announced_without_entry.clone(),
+        interrupted_effects,
     })
 }
 
@@ -1786,6 +1959,7 @@ pub fn verify_and_adopt_checkpoint(
         },
         settled_tools: validated.settled_tools,
         announced_without_entry: validated.announced_without_entry,
+        interrupted_effects: validated.interrupted_effects,
         source_events,
         guidance,
         rolled_back,
@@ -2032,15 +2206,18 @@ mod tests {
         assert_eq!(err.code, RecoveryRefusalCode::CheckpointBoundaryInvalid);
     }
 
-    #[test]
-    fn unsettled_mutating_tool_effect_fails_closed() {
-        let lineage = sample_lineage();
-        let events = vec![
+    /// The source Attempt of a crash/restart recovery: one mutating call entered
+    /// its handler and the restart destroyed the process before it returned.
+    fn restart_interrupted_source_events(call_id: &str, op_id: &str) -> Vec<Value> {
+        vec![
             json!({"sequence": 1, "event": {"type": "round_start", "roundNum": 1}}),
-            json!({"sequence": 2, "event": {"type": "tool_effect", "roundNum": 1, "toolCallId": "c1", "toolName": "write_file", "executionEffect": {"operationId": "op-1", "state": "entered", "recovery": "reconcile", "scope": "attempt"}}}),
-        ];
-        let summary = summarize_source_task_log(&events).unwrap();
-        let archive = json!({
+            json!({"sequence": 2, "event": {"type": "tool_start", "roundNum": 1, "toolCallId": call_id, "toolName": "run_command", "query": "$ ./deploy", "toolArgs": "{\"command\":\"./deploy\"}", "tStart": 1_700_000_000_000.0f64}}),
+            json!({"sequence": 3, "event": {"type": "tool_effect", "roundNum": 1, "toolCallId": call_id, "toolName": "run_command", "executionEffect": {"operationId": op_id, "state": "entered", "recovery": "reconcile", "scope": "attempt"}}}),
+        ]
+    }
+
+    fn empty_tool_checkpoint() -> Value {
+        json!({
             "archive": {
                 "id": "arch-0",
                 "convId": "conv-1",
@@ -2060,20 +2237,142 @@ mod tests {
                 }
             },
             "postMessages": [message_json(&Message::text(Role::User, "write"))]
-        });
+        })
+    }
+
+    fn uncertain_expectations() -> CheckpointPolicyExpectations {
+        CheckpointPolicyExpectations {
+            forbid_uncertain_effects: true,
+            ..Default::default()
+        }
+    }
+
+    /// The incident: a worker's mutating call was killed by a restart. Its
+    /// committed work must continue, the killed call must settle `unknown`
+    /// under the named restart, and the attempt must not settle `failed`.
+    #[test]
+    fn restart_interrupted_mutating_effect_settles_unknown_and_keeps_committed_work() {
+        for (cause, label) in [
+            ("planned_restart", "planned restart"),
+            ("server_restart", "server restart"),
+        ] {
+            let mut lineage = sample_lineage();
+            lineage.source_cause = cause.into();
+            let summary =
+                summarize_source_task_log(&restart_interrupted_source_events("call-7", "op-7"))
+                    .unwrap();
+            assert_eq!(summary.unsettled_entered_effects.len(), 1);
+
+            let validated = validate_checkpoint_view(
+                &lineage,
+                "arch-0",
+                &empty_tool_checkpoint(),
+                &summary,
+                None,
+                &uncertain_expectations(),
+            )
+            .unwrap_or_else(|err| panic!("{cause} must be attributable, refused: {err:?}"));
+
+            // The killed call is settled `unknown` under the cause that cut it,
+            // with the durable identity the source committed before entry.
+            assert_eq!(validated.interrupted_effects.len(), 1);
+            let interrupted = &validated.interrupted_effects[0];
+            assert_eq!(interrupted.call_id, "call-7");
+            assert_eq!(interrupted.tool_name, "run_command");
+            assert_eq!(interrupted.operation_id, "op-7");
+            assert_eq!(interrupted.cause, cause);
+            assert_eq!(interrupted.arguments, "{\"command\":\"./deploy\"}");
+            assert_eq!(interrupted.started_at_ms, Some(1_700_000_000_000));
+
+            let receipt: Value = serde_json::from_str(&interrupted.receipt()).unwrap();
+            assert_eq!(receipt["code"], json!("tool_effect_unknown"));
+            assert_eq!(receipt["status"], json!("error"));
+            assert_eq!(receipt["cause"], json!(cause));
+            assert_eq!(receipt["operationId"], json!("op-7"));
+            assert_eq!(receipt["retryable"], json!(false));
+            let message = receipt["message"].as_str().unwrap();
+            assert!(message.contains(label), "{message}");
+            assert!(message.contains("run_command"), "{message}");
+            assert!(message.contains("unknown"), "{message}");
+
+            // The committed presentation still continues: nothing was discarded.
+            assert_eq!(validated.messages.len(), 1);
+            assert!(validated.settled_tools.is_empty());
+        }
+    }
+
+    /// Only a restart and a durably identified effect are attributable. A
+    /// person's stop, or an effect with no durable identity, stays a refusal:
+    /// there the outcome is genuinely unknown and must be reported as such.
+    #[test]
+    fn unattributed_or_traceless_mutating_effect_still_fails_closed() {
+        // (a) no restart names the interruption
+        let mut stopped = sample_lineage();
+        stopped.source_cause = "user_abort".into();
+        let summary =
+            summarize_source_task_log(&restart_interrupted_source_events("call-7", "op-7"))
+                .unwrap();
         let err = validate_checkpoint_view(
-            &lineage,
+            &stopped,
             "arch-0",
-            &archive,
+            &empty_tool_checkpoint(),
             &summary,
             None,
-            &CheckpointPolicyExpectations {
-                forbid_uncertain_effects: true,
-                ..Default::default()
-            },
+            &uncertain_expectations(),
         )
         .unwrap_err();
         assert_eq!(err.code, RecoveryRefusalCode::UncertainToolEffect);
+        assert!(
+            err.detail.contains("no restart names this interruption"),
+            "{err:?}"
+        );
+
+        // (b) a restart, but the effect carries no durable call/operation identity
+        let lineage = sample_lineage();
+        let summary =
+            summarize_source_task_log(&restart_interrupted_source_events("call-8", "")).unwrap();
+        assert_eq!(summary.unsettled_entered_effects.len(), 1);
+        let err = validate_checkpoint_view(
+            &lineage,
+            "arch-0",
+            &empty_tool_checkpoint(),
+            &summary,
+            None,
+            &uncertain_expectations(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, RecoveryRefusalCode::UncertainToolEffect);
+        assert!(
+            err.detail.contains("no durable call/operation identity"),
+            "{err:?}"
+        );
+    }
+
+    /// The attribution itself: the receipt never claims the effect landed and
+    /// never claims it did not.
+    #[test]
+    fn interrupted_effect_receipt_names_the_cause_and_never_claims_success() {
+        let effect = InterruptedEffect {
+            call_id: "call-9".into(),
+            tool_name: "write_file".into(),
+            operation_id: "op-9".into(),
+            cause: "planned_restart".into(),
+            arguments: "{\"path\":\"a.txt\"}".into(),
+            started_at_ms: None,
+        };
+        let receipt: Value = serde_json::from_str(&effect.receipt()).unwrap();
+        assert_eq!(receipt["code"], json!("tool_effect_unknown"));
+        assert_eq!(receipt["nextAction"], json!("verify_effect_before_retry"));
+        assert!(!receipt.as_object().unwrap().contains_key("isError"));
+
+        let event = effect.settlement_event(3);
+        assert_eq!(event["executionEffect"]["state"], json!("unknown"));
+        assert_eq!(event["executionEffect"]["operationId"], json!("op-9"));
+        assert_eq!(event["isError"], json!(true));
+        assert_eq!(event["roundNum"], json!(3));
+        assert_eq!(event["toolArgs"], json!("{\"path\":\"a.txt\"}"));
+        // A traceless start time is simply absent, never invented.
+        assert!(receipt["message"].as_str().unwrap().contains("write_file"));
     }
 
     #[test]

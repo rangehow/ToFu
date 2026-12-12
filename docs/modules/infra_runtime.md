@@ -341,6 +341,16 @@ live `/api/health` digest must equal the published digest and `smoke_server.sh`
 must pass before the receipt reaches `verified`, so accepting an answered
 restart cannot make an unverified release trusted.
 
+That answer classification is pinned offline, twice. The gate's own matrix is
+`packages/tofu-manager/tests/deploy_restart_gate.rs` (stub `curl`). The seam the
+live failure actually crossed is `tests/deploy_restart_status_capture.test.cjs`:
+it drives the shipped `deploy_local.sh` with a stub `curl` whose `/restart`
+prints `200` and then exits `7`, and requires the run to end with a `verified`
+receipt and no `200000` anywhere in it — plus a source invariant that no
+`scripts/*.sh` `-w '%{http_code}'` capture closes with an `|| echo` fallback
+inside the substitution, so the concatenating capture cannot reappear at any
+call site, including a new one.
+
 ### A terminal receipt can still be re-derived from live facts
 
 `confirm` refuses a receipt that already ended `failed`/`rolled-back`: an abort

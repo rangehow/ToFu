@@ -19,6 +19,10 @@ pub(crate) mod managed_adoption;
 pub(crate) use input_snapshot::record_working_input;
 
 const PENDING: &str = "tofu-landing-pending.json";
+/// Content identity reported for a checkout with no index file at all. An empty
+/// index stages nothing, so it is the empty tree; the marker is spelled apart
+/// from any object id so it can never collide with a real tree.
+const EMPTY_INDEX_TREE: &str = "tofu-empty-index-tree";
 
 struct IndexLock {
     index: Option<OwnedGitLock>,
@@ -403,11 +407,19 @@ fn finish_inner(
             return Ok(conflicts(Vec::new()));
         }
         let head = cl_rev(root, &record.branch_ref, env)?;
-        let index_hash = hash(&read_index(index, record.input_snapshot)?);
+        let live_bytes = read_index(index, record.input_snapshot)?;
+        let live_index_hash = hash(&live_bytes);
+        // A stat-only rewrite of `.git/index` (`git status`, `git write-tree`,
+        // `git update-index --refresh`) changes the journal's recorded byte
+        // digest without changing a single staged entry, so the comparison is
+        // made on staged content: the tree the index describes. The byte digest
+        // still matches first, so every state the old check accepted stays
+        // accepted, and an unparsable index keeps the byte-level verdict.
+        let matched = match_recorded_index(root, &live_bytes, &live_index_hash, record, env);
         if (record.delivery_ref.is_some() && head != record.head)
             || (head != record.head && head != record.commit)
-            || (index_hash != record.index_before && index_hash != record.index_after)
-            || (head == record.commit && index_hash != record.index_after)
+            || !matched.any()
+            || (head == record.commit && !matched.after)
         {
             // If a plain branch landing was superseded by a later commit on the
             // same target branch that already contains BOTH `record.head` and
@@ -477,15 +489,21 @@ fn finish_inner(
             }
             return Ok(conflicts(Vec::new()));
         }
-        let prepared_index = if index_hash != record.index_after {
-            let bytes = decode_b64(&record.prepared_index)?;
-            if hash(&bytes) != record.index_after {
-                return Err(landing_err("recovery index checksum does not match"));
-            }
-            Some(bytes)
-        } else {
-            None
-        };
+        // The ref CAS publishes `record.commit`, so the checkout's index must
+        // hold the staged content the landing plan prepared. When the live
+        // index is only cosmetically different the content is already right,
+        // but restoring the journal's bytes keeps the published index exactly
+        // the one the plan committed to; the bytes are re-verified first.
+        let prepared_index =
+            if live_index_hash == record.index_after || record.prepared_index.is_empty() {
+                None
+            } else {
+                let bytes = decode_b64(&record.prepared_index)?;
+                if hash(&bytes) != record.index_after {
+                    return Err(landing_err("recovery index checksum does not match"));
+                }
+                Some(bytes)
+            };
         (head, prepared_index, None)
     };
     let prepared_index_bytes = fresh_prepared_index.or(owned_prepared_index.as_deref());
@@ -633,6 +651,114 @@ fn read_index(index: &Path, allow_missing: bool) -> ProjectResult<Vec<u8>> {
         }
         Err(error) => Err(landing_err(format!("reading {}: {error}", index.display()))),
     }
+}
+
+/// Content identity of an index: the object id of the tree its staged entries
+/// describe. `git status`, `git write-tree`, and `git update-index --refresh`
+/// routinely rewrite `.git/index` with byte-different stat data for identical
+/// staged content, so recovery compares this instead of a digest of the file
+/// bytes. The probe is read-only for the checkout: the candidate bytes are
+/// written to a private index, and `--missing-ok` with a private object
+/// directory lets git rebuild every tree it needs from the entries themselves.
+fn index_content_tree(
+    root: &Path,
+    index_bytes: &[u8],
+    env: &HashMap<String, String>,
+) -> Option<String> {
+    if index_bytes.is_empty() {
+        return Some(EMPTY_INDEX_TREE.to_owned());
+    }
+    let scratch = TempDirGuard::new("tofu-landing-index-tree-").ok()?;
+    let staged = scratch.path().join("index");
+    fs::write(&staged, index_bytes).ok()?;
+    let objects = scratch.path().join("objects");
+    fs::create_dir(&objects).ok()?;
+    let staged = staged.to_string_lossy().into_owned();
+    let objects = objects.to_string_lossy().into_owned();
+    let out = cl_git(
+        root,
+        &["write-tree", "--missing-ok"],
+        env,
+        &[
+            ("GIT_INDEX_FILE", staged.as_str()),
+            ("GIT_OBJECT_DIRECTORY", objects.as_str()),
+        ],
+        None,
+        false,
+    )
+    .ok()?;
+    if out.code != 0 {
+        // An index git cannot parse keeps the caller on the byte digest, which
+        // refuses rather than guessing that the content is unchanged.
+        return None;
+    }
+    let tree = out.stdout_str().trim().to_owned();
+    (!tree.is_empty()).then_some(tree)
+}
+
+/// Content identity of the tree `head` committed: the staged content a plain
+/// landing started from before it prepared its index.
+fn committed_tree(root: &Path, head: &str, env: &HashMap<String, String>) -> Option<String> {
+    if head.is_empty() {
+        return None;
+    }
+    let spec = format!("{head}^{{tree}}");
+    let out = cl_git(
+        root,
+        &["rev-parse", "--verify", "--quiet", &spec],
+        env,
+        &[],
+        None,
+        false,
+    )
+    .ok()?;
+    if out.code != 0 {
+        return None;
+    }
+    let tree = out.stdout_str().trim().to_owned();
+    (!tree.is_empty()).then_some(tree)
+}
+
+/// Which journal index state the live index still describes.
+struct IndexMatch {
+    before: bool,
+    after: bool,
+}
+
+impl IndexMatch {
+    fn any(&self) -> bool {
+        self.before || self.after
+    }
+}
+
+fn match_recorded_index(
+    root: &Path,
+    live_bytes: &[u8],
+    live_hash: &str,
+    record: &PendingLanding,
+    env: &HashMap<String, String>,
+) -> IndexMatch {
+    let mut matched = IndexMatch {
+        before: live_hash == record.index_before,
+        after: live_hash == record.index_after,
+    };
+    if matched.after {
+        return matched;
+    }
+    let Some(live_tree) = index_content_tree(root, live_bytes, env) else {
+        return matched;
+    };
+    if !matched.before {
+        matched.before =
+            committed_tree(root, &record.head, env).as_deref() == Some(live_tree.as_str());
+    }
+    if !matched.after {
+        if let Ok(prepared) = decode_b64(&record.prepared_index) {
+            matched.after =
+                index_content_tree(root, &prepared, env).as_deref() == Some(live_tree.as_str());
+        }
+    }
+    matched
 }
 
 fn verify_generated_tree(
@@ -2023,6 +2149,152 @@ mod tests {
             fs::read_link(top.join("link.txt")).unwrap(),
             PathBuf::from("batch/file-00.txt")
         );
+    }
+
+    /// Journal a plain landing that was interrupted before it applied a single
+    /// step: the checkout's index and tree are still the plan's `index_before`
+    /// state, and `record.prepared_index` holds the bytes the plan staged.
+    fn interrupted_landing(top: &Path, env: &HashMap<String, String>) -> (PathBuf, PendingLanding) {
+        let (root, index) = checkout(top, env).unwrap();
+        let head = git(top, &["rev-parse", "HEAD"]);
+        let source = git(top, &["rev-parse", "topic"]);
+        let tree = git(top, &["rev-parse", "topic^{tree}"]);
+        let plan =
+            cl_plan_steps_rust(&root, &head, &tree, true, &[], &Map::new(), None, env).unwrap();
+        let steps = plan["steps"].as_array().unwrap().clone();
+        let prepared = prepare_landing_index(
+            &index,
+            &root,
+            &index_entries(&steps),
+            head.len(),
+            std::process::id(),
+            env,
+        )
+        .unwrap();
+        let index_bytes = read(&prepared.0).unwrap();
+        let commit =
+            bl_commit_tree_rust(&root, &tree, &head, &source, "recovery fixture", env).unwrap();
+        let record = PendingLanding {
+            branch_ref: "refs/heads/main".into(),
+            head,
+            commit,
+            source,
+            index_before: hash(&read(&index).unwrap()),
+            index_after: hash(&index_bytes),
+            prepared_index: encode_b64(&index_bytes),
+            steps,
+            input_snapshot: false,
+            managed_admin: Vec::new(),
+            delivery_ref: None,
+            delivery_mode: DeliveryMode::WorkingTree,
+        };
+        let journal = pending_path(&index);
+        write_atomic(&journal, &serde_json::to_vec(&record).unwrap(), 0o600).unwrap();
+        (index, record)
+    }
+
+    #[test]
+    fn recover_accepts_a_stat_refreshed_index_with_identical_content() {
+        let dir = fixture();
+        let top = dir.path();
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let (root, _) = checkout(top, &env).unwrap();
+        let root = Path::new(&root);
+        let (index, record) = interrupted_landing(top, &env);
+        let journal = pending_path(&index);
+        let planned_tree = committed_tree(root, &record.head, &env).unwrap();
+
+        // The reported trigger: an ordinary `git status` from another process
+        // between the interruption and the recovery. It refreshes the cached
+        // stat data, rewriting `.git/index` bytes while staging exactly the
+        // same content.
+        let stale =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::options()
+            .write(true)
+            .open(top.join("one.txt"))
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(stale))
+            .unwrap();
+        let status = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(top)
+            .env_remove("GIT_OPTIONAL_LOCKS")
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "");
+
+        let refreshed = fs::read(&index).unwrap();
+        assert_ne!(
+            hash(&refreshed),
+            record.index_before,
+            "the stat refresh must rewrite the recorded index bytes"
+        );
+        assert_eq!(
+            index_content_tree(root, &refreshed, &env).as_deref(),
+            Some(planned_tree.as_str()),
+            "the staged content must still be the plan's index_before tree"
+        );
+        assert_eq!(git(top, &["status", "--porcelain"]), "");
+
+        let recovered = recover(top, &env).unwrap();
+        assert_eq!(recovered["status"], "landed", "{recovered}");
+        assert_eq!(recovered["commit"], record.commit);
+        assert_eq!(git(top, &["rev-parse", "HEAD"]), record.commit);
+        assert_eq!(
+            fs::read(&index).unwrap(),
+            decode_b64(&record.prepared_index).unwrap()
+        );
+        assert_eq!(git(top, &["status", "--porcelain"]), "");
+        assert_eq!(fs::read_to_string(top.join("two.txt")).unwrap(), "new\n");
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn recover_refuses_an_index_whose_staged_tree_really_changed() {
+        let dir = fixture();
+        let top = dir.path();
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let (root, _) = checkout(top, &env).unwrap();
+        let root = Path::new(&root);
+        let (index, record) = interrupted_landing(top, &env);
+        let journal = pending_path(&index);
+
+        // A genuine content change: a new path is staged, so the index tree
+        // differs from both the plan's `index_before` and its prepared index.
+        fs::write(top.join("staged.txt"), "unrelated staged content\n").unwrap();
+        git(top, &["add", "--", "staged.txt"]);
+        let staged = fs::read(&index).unwrap();
+        let staged_tree = index_content_tree(root, &staged, &env).unwrap();
+        assert_ne!(
+            Some(staged_tree.as_str()),
+            committed_tree(root, &record.head, &env).as_deref()
+        );
+        assert_ne!(
+            Some(staged_tree.as_str()),
+            index_content_tree(root, &decode_b64(&record.prepared_index).unwrap(), &env).as_deref()
+        );
+
+        let refusal = recover(top, &env).unwrap();
+        assert_eq!(refusal["status"], "refused", "{refusal}");
+        assert_eq!(
+            refusal["reason"],
+            "checkout paths changed since the landing plan"
+        );
+        assert_eq!(git(top, &["rev-parse", "HEAD"]), record.head);
+        assert!(journal.exists());
+        assert_eq!(
+            fs::read(&index).unwrap(),
+            staged,
+            "the refusal must not touch the index"
+        );
+        assert_eq!(git(top, &["diff", "--cached", "--name-only"]), "staged.txt");
+        assert_eq!(fs::read_to_string(top.join("two.txt")).unwrap(), "old\n");
     }
 
     #[test]

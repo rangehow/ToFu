@@ -37,11 +37,15 @@
 #  Verdicts (both commands), from `/proc/self/exe`-derived digests only:
 #    active        a self-exe digest equals sha256(published)
 #    stale         such a digest exists and differs from the published digest
-#    unmeasurable  no such digest can be read (no /health self-report, image
-#                  unreadable, or two sources disagree): never active, never
-#                  stale
-#    no-manager    `/health` names no manager pid, so there is nothing to
-#                  measure
+#    unmeasurable  no such digest can be read (image unreadable, ambiguous
+#                  process census, or the two sources disagree): never active,
+#                  never stale
+#    no-manager    no pid can be named (/health names none and no tofu-manager
+#                  process is running), so there is nothing to measure
+#
+#  Which pid is measured: `--pid`, else `/health` "managerPid", else — when
+#  `/health` is unreachable — the process census, but only if it finds exactly
+#  one `tofu-manager` for this project. `discoveredBy` says which.
 #
 #  `measure` reports the verdict as JSON (or one line). `activate` proves it,
 #  and when the verdict is `stale` it attempts an in-place `POST /reload` on
@@ -362,16 +366,36 @@ function census() {
     verdict.checks.health = healthFailure;
   }
 
-  const targetPid = explicitPid ? Number(explicitPid) : verdict.servingPid;
+  let targetPid = explicitPid ? Number(explicitPid) : verdict.servingPid;
+  let discovered = explicitPid ? "explicit-pid" : verdict.servingPid ? "health" : "";
+  if (!targetPid && !verdict.healthReachable) {
+    // No supervisor surface to name the manager: fall back to the process
+    // census, but only when it names exactly one manager of this project.
+    const found = census();
+    verdict.candidates = found;
+    if (found.length === 1 && found[0].pid) {
+      targetPid = found[0].pid;
+      discovered = "census";
+    } else if (found.length > 1) {
+      verdict.reason = "unmeasurable";
+      verdict.activation = "unmeasured";
+      verdict.detail =
+        `${supervisorUrl}/health is unreachable and ${found.length} tofu-manager processes are `
+        + `running (pids ${found.map((candidate) => candidate.pid).join(", ")}), so the one the `
+        + `supervisor executes cannot be identified`;
+      emit(4);
+    }
+  }
   if (!targetPid) {
-    verdict.candidates = census();
+    if (!verdict.candidates.length) verdict.candidates = census();
     verdict.reason = "no-manager";
     verdict.activation = "no-manager";
     verdict.detail =
-      `${supervisorUrl}/health named no manager pid (${healthFailure || "no managerPid"}), `
-      + `so the image the supervisor executes cannot be measured`;
+      `${supervisorUrl}/health named no manager pid (${healthFailure || "no managerPid"})`
+      + ` and no tofu-manager process is running, so there is nothing to measure`;
     emit(4);
   }
+  verdict.discoveredBy = discovered;
 
   const image = imageOf(targetPid);
   verdict.runningPid = targetPid;
@@ -398,18 +422,18 @@ function census() {
     ppid: image.ppid,
   };
 
-  // The ladder. `/health` is unreachable -> nothing can be measured: a launch
-  // path is not a measurement and /proc/<pid>/exe alone cannot prove the
-  // process is the serving manager.
+  // The ladder: only /proc/self/exe-derived digests. A launch path is never a
+  // rung, so nothing here can turn argv into `active`.
   let authoritative = "";
   let evidence = "none";
   if (selfReported) {
     authoritative = selfReported;
     evidence = "health-self-report";
-  } else if (verdict.healthReachable && procExe) {
-    // `/health` answered but reported no digest for this pid (e.g. an older
-    // manager build, or a pid the supervisor does not own): the kernel link is
-    // still the same /proc/self/exe measurement.
+  } else if (procExe) {
+    // The pid is known (explicitly, from /health, or from a single-process
+    // census) but /health reported no digest for it — an older manager build, a
+    // pid the supervisor does not own, or no /health at all. The kernel link is
+    // the same /proc/self/exe measurement, so it stands on its own.
     authoritative = procExe;
     evidence = "proc-exe";
   }
@@ -450,9 +474,10 @@ function census() {
         + `(/health reported no binarySha256 for this pid, /proc/${targetPid}/exe `
         + `${image.procExeUnreadable || "empty"}); ${argvNote} is not evidence, `
         + `because a /reload re-exec keeps argv[0] on the slot the process was launched from`
-      : `${supervisorUrl}/health is unreachable (${healthFailure || "no response"}), `
-        + `so the image the manager executes cannot be measured; ${argvNote} is not evidence, `
-        + `because a /reload re-exec keeps argv[0] on the slot the process was launched from`;
+      : `${supervisorUrl}/health is unreachable (${healthFailure || "no response"}) and `
+        + `pid ${targetPid} (${discovered}) does not expose the image it executes `
+        + `(/proc/${targetPid}/exe ${image.procExeUnreadable || "empty"}); ${argvNote} is not `
+        + `evidence, because a /reload re-exec keeps argv[0] on the slot the process was launched from`;
     verdict.candidates = census();
     emit(4);
   }
@@ -715,7 +740,11 @@ if [ "$RELOAD_ATTEMPTED" -eq 1 ]; then
 else
     action="could not attempt a reload"
 fi
-RECOVERY+=("recovery.summary=${action}; the manager reports ${AFTER_SHA:0:12}${AFTER_SHA:+ as the executing image, which is NOT} the published ${PUBLISHED_SHA:0:12} (reason: ${AFTER_REASON})")
+if [ -n "$AFTER_SHA" ]; then
+    RECOVERY+=("recovery.summary=${action}; the executing image is ${AFTER_SHA:0:12}, NOT the published ${PUBLISHED_SHA:0:12} (reason: ${AFTER_REASON})")
+else
+    RECOVERY+=("recovery.summary=${action}; the executing image could not be measured, so the published ${PUBLISHED_SHA:0:12} is not proven (reason: ${AFTER_REASON})")
+fi
 case "$AFTER_REASON" in
     active) emit_verdict "$FINAL" 0 "${RECOVERY[@]}" ;;
     stale) emit_verdict "$FINAL" 3 "${RECOVERY[@]}" ;;

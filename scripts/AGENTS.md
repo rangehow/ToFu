@@ -21,6 +21,8 @@ add Python scripts.
   `check_note_presentation_parity.mjs`, `frontend_bundle_canary.mjs`.
 - **Release, lifecycle & sandbox helpers**: `release_open_gates.sh`,
   `release_server.sh`, `deploy_receipt.sh`, `supervisor_restart.sh`,
+  `manager_activation.sh` (proves the published manager is the executing one:
+  `/proc/self/exe` digests only, a launch path is recorded but never evidence),
   `smoke_server.sh`,
   `package_extension.sh`, `verify_macos_dmg.sh`, `native-lifecycle-cli.sh`,
   `bootstrap_rootless_qemu.sh`, `rootless_egress_bridge.c`.

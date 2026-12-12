@@ -372,10 +372,17 @@ published one, and the receipt recorded `managerActive: true`.
 
 `measure` reports `active` only when a digest from the first two rows equals
 `sha256sum manager-current`. Otherwise `stale` (a digest exists and differs),
-`unmeasurable` (no digest can be read: `/health` unreachable, the image
-unreadable, or the two self-`exe` sources disagree — never reported as active
-*or* stale) or `no-manager` (`/health` names no pid). Exit codes: `0` active or
-nothing published, `3` stale, `4` unmeasurable/no manager.
+`unmeasurable` (no digest can be read: the image is unreadable, the process
+census cannot pick one manager, or the two self-`exe` sources disagree — never
+reported as active *or* stale) or `no-manager` (no pid can be named). Exit
+codes: `0` active or nothing published, `3` stale, `4` unmeasurable/no manager.
+
+Which pid is measured is itself evidence, and `discoveredBy` records it:
+`--pid`, else `/health` `managerPid`, else — when `/health` is unreachable —
+the process census, and then only when it finds exactly one `tofu-manager` for
+this project. `/health` is how the *serving* manager is named; when it is down
+the surviving process can still be measured through `/proc/<pid>/exe`, which is
+why an unreachable supervisor alone does not produce `unmeasurable`.
 
 `activate` proves first and only then tries to make it true: on a non-active
 verdict it attempts an in-place `POST /reload` with the fingerprint the

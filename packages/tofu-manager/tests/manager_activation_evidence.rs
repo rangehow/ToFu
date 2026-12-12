@@ -95,7 +95,10 @@ fn published_manager(root: &Path) -> PathBuf {
 /// The image the manager actually executes: different bytes, same idea.
 fn running_image(root: &Path) -> PathBuf {
     let path = root.join("target").join("release").join("tofu-manager");
-    write_executable(&path, "#!/bin/sh\nexit 0\n# the image the manager executes\n");
+    write_executable(
+        &path,
+        "#!/bin/sh\nexit 0\n# the image the manager executes\n",
+    );
     path
 }
 
@@ -176,8 +179,16 @@ fn serve(mut stream: TcpStream, state: &Arc<Mutex<StubState>>) -> std::io::Resul
     if content_length > 0 {
         reader.read_exact(&mut body)?;
     }
-    let method = request_line.split_whitespace().next().unwrap_or("").to_owned();
-    let path = request_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+    let method = request_line
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    let path = request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .to_owned();
 
     let mut guard = state.lock().unwrap();
     let (status, reason, payload) = match (method.as_str(), path.as_str()) {
@@ -209,7 +220,11 @@ fn serve(mut stream: TcpStream, state: &Arc<Mutex<StubState>>) -> std::io::Resul
                 )
             }
         }
-        _ => (404, "Not Found", json!({"ok": false, "error": "not found"}).to_string()),
+        _ => (
+            404,
+            "Not Found",
+            json!({"ok": false, "error": "not found"}).to_string(),
+        ),
     };
     drop(guard);
     write!(
@@ -288,8 +303,12 @@ fn report(out: &Output) -> String {
 }
 
 fn verdict(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|error| panic!("the prover printed no JSON verdict ({error}): {}", report(out)))
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|error| {
+        panic!(
+            "the prover printed no JSON verdict ({error}): {}",
+            report(out)
+        )
+    })
 }
 
 fn text<'a>(document: &'a Value, key: &str) -> &'a str {
@@ -312,7 +331,10 @@ fn a_launch_path_with_the_published_bytes_cannot_make_a_mismatched_manager_activ
     // The image the process actually executes is a different, since-unlinked
     // build: it has no path of its own any more, only its bytes.
     let executing = root.join("executing-image");
-    write_executable(&executing, "#!/bin/sh\nexit 0\n# the image the manager executes\n");
+    write_executable(
+        &executing,
+        "#!/bin/sh\nexit 0\n# the image the manager executes\n",
+    );
     let executing_sha = sha256(&executing);
     assert_ne!(executing_sha, published_sha);
 
@@ -324,17 +346,37 @@ fn a_launch_path_with_the_published_bytes_cannot_make_a_mismatched_manager_activ
     });
     let proc_root = fake_proc(&root, 3724984, &launch_slot, None);
     let out = measure(&root, &stub.url, &proc_root, None);
-    assert_eq!(out.status.code(), Some(3), "a mismatched manager is stale: {}", report(&out));
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "a mismatched manager is stale: {}",
+        report(&out)
+    );
 
     let document = verdict(&out);
     assert_eq!(document["active"], json!(false), "{}", report(&out));
     assert_eq!(document["reason"], json!("stale"), "{}", report(&out));
     assert_eq!(document["activation"], json!("stale"), "{}", report(&out));
-    assert_eq!(text(&document, "runningSha256"), executing_sha, "{}", report(&out));
-    assert_eq!(text(&document, "publishedSha256"), published_sha, "{}", report(&out));
+    assert_eq!(
+        text(&document, "runningSha256"),
+        executing_sha,
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        text(&document, "publishedSha256"),
+        published_sha,
+        "{}",
+        report(&out)
+    );
     // The self-report is the only authority here: /proc/<pid>/exe is refused
     // for a non-dumpable manager.
-    assert_eq!(document["evidence"], json!("health-self-report"), "{}", report(&out));
+    assert_eq!(
+        document["evidence"],
+        json!("health-self-report"),
+        "{}",
+        report(&out)
+    );
     assert_ne!(
         document["evidence"],
         json!("argv-launch-path"),
@@ -347,9 +389,24 @@ fn a_launch_path_with_the_published_bytes_cannot_make_a_mismatched_manager_activ
         "the fixture must reproduce the live shape (launch path has the published bytes): {}",
         report(&out)
     );
-    assert_eq!(document["checks"]["argvStale"], json!(true), "{}", report(&out));
-    assert_eq!(document["checks"]["argvEvidence"], json!("recorded-only"), "{}", report(&out));
-    assert_eq!(document["checks"]["procExeSha256"], json!(""), "{}", report(&out));
+    assert_eq!(
+        document["checks"]["argvStale"],
+        json!(true),
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        document["checks"]["argvEvidence"],
+        json!("recorded-only"),
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        document["checks"]["procExeSha256"],
+        json!(""),
+        "{}",
+        report(&out)
+    );
     assert!(
         !text(&document["checks"], "procExeUnreadable").is_empty(),
         "an unreadable image must be reported, not silently dropped: {}",
@@ -375,9 +432,24 @@ fn a_self_report_equal_to_the_published_digest_is_active() {
     let document = verdict(&out);
     assert_eq!(document["active"], json!(true), "{}", report(&out));
     assert_eq!(document["activation"], json!("active"), "{}", report(&out));
-    assert_eq!(text(&document, "runningSha256"), published_sha, "{}", report(&out));
-    assert_eq!(document["evidence"], json!("health-self-report"), "{}", report(&out));
-    assert_eq!(document["checks"]["argvStale"], json!(false), "{}", report(&out));
+    assert_eq!(
+        text(&document, "runningSha256"),
+        published_sha,
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        document["evidence"],
+        json!("health-self-report"),
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        document["checks"]["argvStale"],
+        json!(false),
+        "{}",
+        report(&out)
+    );
 }
 
 /// (3) No self-report and no readable image: `unmeasurable`. A launch path that
@@ -395,9 +467,24 @@ fn an_unreachable_supervisor_is_unmeasurable_never_active_and_never_stale() {
 
     let document = verdict(&out);
     assert_eq!(document["active"], json!(false), "{}", report(&out));
-    assert_eq!(document["reason"], json!("unmeasurable"), "{}", report(&out));
-    assert_eq!(document["activation"], json!("unmeasured"), "{}", report(&out));
-    assert_eq!(document["healthReachable"], json!(false), "{}", report(&out));
+    assert_eq!(
+        document["reason"],
+        json!("unmeasurable"),
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        document["activation"],
+        json!("unmeasured"),
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        document["healthReachable"],
+        json!(false),
+        "{}",
+        report(&out)
+    );
     assert_eq!(document["evidence"], json!("none"), "{}", report(&out));
     assert_eq!(text(&document, "runningSha256"), "", "{}", report(&out));
     let detail = text(&document, "detail");
@@ -406,6 +493,81 @@ fn an_unreachable_supervisor_is_unmeasurable_never_active_and_never_stale() {
         detail.contains("is not evidence"),
         "the verdict must say why the launch path is not evidence: {}",
         report(&out)
+    );
+}
+
+/// (3b) `/health` down but a pid is known and its image is readable: the kernel
+/// link is a real measurement, so the verdict is still decided (this is the
+/// offline measurement mode the receipt tests use).
+#[test]
+fn an_unreachable_supervisor_still_measures_a_named_pid_from_the_kernel_link() {
+    let root = scratch("unreachable-named-pid");
+    let published = published_manager(&root);
+    let published_sha = sha256(&published);
+    let proc_root = fake_proc(&root, 5353, &published, Some(&published));
+    let out = measure(&root, &dead_url(), &proc_root, Some(5353));
+    assert_eq!(out.status.code(), Some(0), "{}", report(&out));
+    let document = verdict(&out);
+    assert_eq!(
+        document["healthReachable"],
+        json!(false),
+        "{}",
+        report(&out)
+    );
+    assert_eq!(document["active"], json!(true), "{}", report(&out));
+    assert_eq!(document["evidence"], json!("proc-exe"), "{}", report(&out));
+    assert_eq!(
+        document["discoveredBy"],
+        json!("explicit-pid"),
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        text(&document, "runningSha256"),
+        published_sha,
+        "{}",
+        report(&out)
+    );
+}
+
+/// (3c) With `/health` down and no `--pid`, a single `tofu-manager` process of
+/// this project is the one to measure; two of them are ambiguous and therefore
+/// unmeasurable, never a guess.
+#[test]
+fn the_process_census_names_the_manager_when_health_is_unreachable() {
+    let root = scratch("census");
+    let published = published_manager(&root);
+    let proc_root = fake_proc(&root, 5454, &published, Some(&published));
+    let out = measure(&root, &dead_url(), &proc_root, None);
+    assert_eq!(out.status.code(), Some(0), "{}", report(&out));
+    let document = verdict(&out);
+    assert_eq!(
+        document["discoveredBy"],
+        json!("census"),
+        "{}",
+        report(&out)
+    );
+    assert_eq!(document["evidence"], json!("proc-exe"), "{}", report(&out));
+    assert_eq!(document["active"], json!(true), "{}", report(&out));
+
+    // A second manager of the same project makes the choice a guess.
+    let second = fake_proc(&root, 5455, &published, Some(&published));
+    assert_eq!(second, proc_root, "the second entry joins the same census");
+    let ambiguous = measure(&root, &dead_url(), &proc_root, None);
+    assert_eq!(ambiguous.status.code(), Some(4), "{}", report(&ambiguous));
+    let document = verdict(&ambiguous);
+    assert_eq!(
+        document["reason"],
+        json!("unmeasurable"),
+        "{}",
+        report(&ambiguous)
+    );
+    assert_eq!(document["active"], json!(false), "{}", report(&ambiguous));
+    assert_eq!(
+        document["candidates"].as_array().map(|c| c.len()),
+        Some(2),
+        "{}",
+        report(&ambiguous)
     );
 }
 
@@ -422,7 +584,10 @@ fn a_stale_launch_path_does_not_change_an_active_verdict() {
         .join("manager")
         .join("old-slot")
         .join("tofu-manager");
-    write_executable(&old_release, "#!/bin/sh\nexit 0\n# an old published manager\n");
+    write_executable(
+        &old_release,
+        "#!/bin/sh\nexit 0\n# an old published manager\n",
+    );
     assert_ne!(sha256(&old_release), published_sha);
 
     let stub = supervisor(StubState {
@@ -436,14 +601,24 @@ fn a_stale_launch_path_does_not_change_an_active_verdict() {
     assert_eq!(out.status.code(), Some(0), "{}", report(&out));
     let document = verdict(&out);
     assert_eq!(document["active"], json!(true), "{}", report(&out));
-    assert_eq!(document["checks"]["argvStale"], json!(true), "{}", report(&out));
+    assert_eq!(
+        document["checks"]["argvStale"],
+        json!(true),
+        "{}",
+        report(&out)
+    );
     assert_eq!(
         document["checks"]["argvSha256"],
         json!(sha256(&old_release)),
         "{}",
         report(&out)
     );
-    assert_eq!(document["evidence"], json!("health-self-report"), "{}", report(&out));
+    assert_eq!(
+        document["evidence"],
+        json!("health-self-report"),
+        "{}",
+        report(&out)
+    );
 }
 
 /// (5) `/proc/<pid>/exe` is a genuine rung when `/health` answers but reports no
@@ -465,7 +640,12 @@ fn the_kernel_link_is_the_rung_when_health_reports_no_digest() {
     let document = verdict(&out);
     assert_eq!(document["active"], json!(true), "{}", report(&out));
     assert_eq!(document["evidence"], json!("proc-exe"), "{}", report(&out));
-    assert_eq!(text(&document, "runningSha256"), published_sha, "{}", report(&out));
+    assert_eq!(
+        text(&document, "runningSha256"),
+        published_sha,
+        "{}",
+        report(&out)
+    );
 }
 
 /// (6) Two self-`exe` sources that disagree are not a verdict: never active.
@@ -485,9 +665,19 @@ fn two_disagreeing_self_exe_sources_are_unmeasurable() {
     assert_eq!(out.status.code(), Some(4), "{}", report(&out));
     let document = verdict(&out);
     assert_eq!(document["active"], json!(false), "{}", report(&out));
-    assert_eq!(document["reason"], json!("unmeasurable"), "{}", report(&out));
+    assert_eq!(
+        document["reason"],
+        json!("unmeasurable"),
+        "{}",
+        report(&out)
+    );
     assert_eq!(document["evidence"], json!("conflict"), "{}", report(&out));
-    assert_eq!(document["checks"]["evidenceConflict"], json!(true), "{}", report(&out));
+    assert_eq!(
+        document["checks"]["evidenceConflict"],
+        json!(true),
+        "{}",
+        report(&out)
+    );
 }
 
 /// (7) `activate` on a stale manager reloads in place, then RE-MEASURES and
@@ -511,14 +701,54 @@ fn activate_reloads_a_stale_manager_and_reports_the_new_digest() {
     assert_eq!(out.status.code(), Some(0), "{}", report(&out));
     let document = verdict(&out);
     assert_eq!(document["active"], json!(true), "{}", report(&out));
-    assert_eq!(document["recovery"]["reloadAttempted"], json!(true), "{}", report(&out));
-    assert_eq!(document["recovery"]["reloadAccepted"], json!(true), "{}", report(&out));
-    assert_eq!(document["recovery"]["reloadHttpStatus"], json!("202"), "{}", report(&out));
-    assert_eq!(document["recovery"]["reloaded"], json!(true), "{}", report(&out));
-    assert_eq!(text(&document["recovery"], "beforeSha256"), running_sha, "{}", report(&out));
-    assert_eq!(text(&document["recovery"], "afterSha256"), published_sha, "{}", report(&out));
-    assert_eq!(text(&document, "runningSha256"), published_sha, "{}", report(&out));
-    assert_eq!(stub.calls(), 1, "the prover must reload once, not once per poll: {}", report(&out));
+    assert_eq!(
+        document["recovery"]["reloadAttempted"],
+        json!(true),
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        document["recovery"]["reloadAccepted"],
+        json!(true),
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        document["recovery"]["reloadHttpStatus"],
+        json!("202"),
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        document["recovery"]["reloaded"],
+        json!(true),
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        text(&document["recovery"], "beforeSha256"),
+        running_sha,
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        text(&document["recovery"], "afterSha256"),
+        published_sha,
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        text(&document, "runningSha256"),
+        published_sha,
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        stub.calls(),
+        1,
+        "the prover must reload once, not once per poll: {}",
+        report(&out)
+    );
     // The reload request must carry the fingerprint the published binary
     // reported, so a manager built from other sources refuses it.
     let payload = stub.state.lock().unwrap().reload_payload.clone();
@@ -555,18 +785,48 @@ fn activate_reports_both_digests_when_the_reload_does_not_change_the_image() {
     let document = verdict(&out);
     assert_eq!(document["active"], json!(false), "{}", report(&out));
     assert_eq!(document["reason"], json!("stale"), "{}", report(&out));
-    assert_eq!(text(&document, "publishedSha256"), published_sha, "{}", report(&out));
-    assert_eq!(text(&document, "runningSha256"), running_sha, "{}", report(&out));
-    assert_eq!(document["recovery"]["reloadAttempted"], json!(true), "{}", report(&out));
-    assert_eq!(document["recovery"]["reloadHttpStatus"], json!("202"), "{}", report(&out));
+    assert_eq!(
+        text(&document, "publishedSha256"),
+        published_sha,
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        text(&document, "runningSha256"),
+        running_sha,
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        document["recovery"]["reloadAttempted"],
+        json!(true),
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        document["recovery"]["reloadHttpStatus"],
+        json!("202"),
+        "{}",
+        report(&out)
+    );
     assert_eq!(
         document["recovery"]["reloaded"],
         json!(false),
         "an accepted reload is not an effective one: {}",
         report(&out)
     );
-    assert_eq!(text(&document["recovery"], "beforeSha256"), running_sha, "{}", report(&out));
-    assert_eq!(text(&document["recovery"], "afterSha256"), running_sha, "{}", report(&out));
+    assert_eq!(
+        text(&document["recovery"], "beforeSha256"),
+        running_sha,
+        "{}",
+        report(&out)
+    );
+    assert_eq!(
+        text(&document["recovery"], "afterSha256"),
+        running_sha,
+        "{}",
+        report(&out)
+    );
     assert!(
         text(&document["recovery"], "summary").contains("NOT"),
         "the report must say the executing image is not the published one: {}",
@@ -599,12 +859,28 @@ fn a_stale_manager_measurement_cannot_confirm_a_verified_receipt() {
     let out = measure(&root, &stub.url, &proc_root, None);
     assert_eq!(out.status.code(), Some(3), "{}", report(&out));
     let document = verdict(&out);
-    assert_eq!(document["evidence"], json!("health-self-report"), "{}", report(&out));
+    assert_eq!(
+        document["evidence"],
+        json!("health-self-report"),
+        "{}",
+        report(&out)
+    );
 
     let slot = root.join("data").join("releases").join(SERVER_SHA);
-    write_file(&slot.join("manifest.json"), &format!("{{\"sha256\":\"{SERVER_SHA}\"}}"));
+    write_file(
+        &slot.join("manifest.json"),
+        &format!("{{\"sha256\":\"{SERVER_SHA}\"}}"),
+    );
     let slot_arg = slot.to_string_lossy().into_owned();
-    let begun = receipt(&["begin", "--release-dir", &slot_arg, "--server-sha", SERVER_SHA, "--manager-sha", &published_sha]);
+    let begun = receipt(&[
+        "begin",
+        "--release-dir",
+        &slot_arg,
+        "--server-sha",
+        SERVER_SHA,
+        "--manager-sha",
+        &published_sha,
+    ]);
     assert!(begun.status.success(), "{}", report(&begun));
 
     let running_pid = text(&document, "runningPid").to_owned();
@@ -630,7 +906,13 @@ fn a_stale_manager_measurement_cannot_confirm_a_verified_receipt() {
         report(&recorded)
     );
 
-    let confirmed = receipt(&["confirm", "--release-dir", &slot_arg, "--live-digest", SERVER_SHA]);
+    let confirmed = receipt(&[
+        "confirm",
+        "--release-dir",
+        &slot_arg,
+        "--live-digest",
+        SERVER_SHA,
+    ]);
     assert_eq!(
         confirmed.status.code(),
         Some(5),
@@ -648,7 +930,12 @@ fn a_stale_manager_measurement_cannot_confirm_a_verified_receipt() {
     let record: Value = serde_json::from_slice(&shown.stdout).unwrap();
     assert_eq!(record["trust"], json!("unverified"), "{}", report(&shown));
     assert_eq!(record["managerActive"], json!(false), "{}", report(&shown));
-    assert_eq!(record["managerActivation"], json!("stale"), "{}", report(&shown));
+    assert_eq!(
+        record["managerActivation"],
+        json!("stale"),
+        "{}",
+        report(&shown)
+    );
     assert_eq!(
         text(&record, "managerRunningSha256"),
         running_sha,
@@ -676,9 +963,20 @@ fn an_active_measurement_confirms_a_verified_receipt() {
     let document = verdict(&out);
 
     let slot = root.join("data").join("releases").join(SERVER_SHA);
-    write_file(&slot.join("manifest.json"), &format!("{{\"sha256\":\"{SERVER_SHA}\"}}"));
+    write_file(
+        &slot.join("manifest.json"),
+        &format!("{{\"sha256\":\"{SERVER_SHA}\"}}"),
+    );
     let slot_arg = slot.to_string_lossy().into_owned();
-    let begun = receipt(&["begin", "--release-dir", &slot_arg, "--server-sha", SERVER_SHA, "--manager-sha", &published_sha]);
+    let begun = receipt(&[
+        "begin",
+        "--release-dir",
+        &slot_arg,
+        "--server-sha",
+        SERVER_SHA,
+        "--manager-sha",
+        &published_sha,
+    ]);
     assert!(begun.status.success(), "{}", report(&begun));
     let recorded = receipt(&[
         "manager",
@@ -694,11 +992,22 @@ fn an_active_measurement_confirms_a_verified_receipt() {
         text(&document, "evidence"),
     ]);
     assert!(recorded.status.success(), "{}", report(&recorded));
-    let confirmed = receipt(&["confirm", "--release-dir", &slot_arg, "--live-digest", SERVER_SHA]);
+    let confirmed = receipt(&[
+        "confirm",
+        "--release-dir",
+        &slot_arg,
+        "--live-digest",
+        SERVER_SHA,
+    ]);
     assert!(confirmed.status.success(), "{}", report(&confirmed));
     let shown = receipt(&["show", "--release-dir", &slot_arg, "--json"]);
     assert_eq!(shown.status.code(), Some(0), "{}", report(&shown));
     let record: Value = serde_json::from_slice(&shown.stdout).unwrap();
     assert_eq!(record["managerActive"], json!(true), "{}", report(&shown));
-    assert_eq!(record["managerActivation"], json!("active"), "{}", report(&shown));
+    assert_eq!(
+        record["managerActivation"],
+        json!("active"),
+        "{}",
+        report(&shown)
+    );
 }

@@ -14,6 +14,7 @@
 //!    - Tier 0: conversations currently watched by a live client (`is_viewed`)
 //!    - Tier 1: non-delegated primary conversations
 //!    - Tier 2: delegated Swarm / subagent streams
+//!
 //!    Fair round-robin (`served_seq`) rotates streams within each tier, and an
 //!    unviewed tier receives a guaranteed fairness turn after serving a viewed
 //!    burst so background workers never starve.

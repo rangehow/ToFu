@@ -6,6 +6,7 @@
  * total). A single chunk restores the dictionary; the first exotic code block
  * downloads it once and every later grammar registers from the module cache.
  */
+import hljsBash from 'highlight.js/lib/languages/bash';
 import hljsC from 'highlight.js/lib/languages/c';
 import hljsCpp from 'highlight.js/lib/languages/cpp';
 import hljsCsharp from 'highlight.js/lib/languages/csharp';
@@ -25,26 +26,33 @@ import hljsObjectivec from 'highlight.js/lib/languages/objectivec';
 import hljsPerl from 'highlight.js/lib/languages/perl';
 import hljsPhp from 'highlight.js/lib/languages/php';
 import hljsPhpTemplate from 'highlight.js/lib/languages/php-template';
+import hljsPython from 'highlight.js/lib/languages/python';
 import hljsPythonRepl from 'highlight.js/lib/languages/python-repl';
 import hljsR from 'highlight.js/lib/languages/r';
 import hljsRuby from 'highlight.js/lib/languages/ruby';
 import hljsRust from 'highlight.js/lib/languages/rust';
 import hljsScala from 'highlight.js/lib/languages/scala';
 import hljsScss from 'highlight.js/lib/languages/scss';
+import hljsShell from 'highlight.js/lib/languages/shell';
 import hljsSql from 'highlight.js/lib/languages/sql';
 import hljsSwift from 'highlight.js/lib/languages/swift';
+import hljsTypescript from 'highlight.js/lib/languages/typescript';
 import hljsVbnet from 'highlight.js/lib/languages/vbnet';
 import hljsWasm from 'highlight.js/lib/languages/wasm';
+import hljsXml from 'highlight.js/lib/languages/xml';
 import hljsYaml from 'highlight.js/lib/languages/yaml';
 
 export const lazyHljsGrammars = {
+  bash: hljsBash,
   c: hljsC,
+  console: hljsShell,
   cpp: hljsCpp,
   csharp: hljsCsharp,
   css: hljsCss,
   diff: hljsDiff,
   go: hljsGo,
   graphql: hljsGraphql,
+  html: hljsXml,
   ini: hljsIni,
   java: hljsJava,
   kotlin: hljsKotlin,
@@ -58,16 +66,25 @@ export const lazyHljsGrammars = {
   perl: hljsPerl,
   php: hljsPhp,
   'php-template': hljsPhpTemplate,
+  py: hljsPython,
+  python: hljsPython,
   'python-repl': hljsPythonRepl,
   r: hljsR,
   ruby: hljsRuby,
   rust: hljsRust,
   scala: hljsScala,
   scss: hljsScss,
+  sh: hljsBash,
+  shell: hljsShell,
   sql: hljsSql,
+  svg: hljsXml,
   swift: hljsSwift,
+  ts: hljsTypescript,
+  typescript: hljsTypescript,
   vbnet: hljsVbnet,
   wasm: hljsWasm,
+  xml: hljsXml,
   yaml: hljsYaml,
   yml: hljsYaml,
+  zsh: hljsBash,
 } as const;

@@ -6,32 +6,24 @@ import { DOMPurify, marked } from './markdown-vendors';
 // a session may never render. Lazy grammars still highlight: the code-block
 // projection re-highlights mounted blocks once the shared chunk arrives.
 import hljs from 'highlight.js/lib/core';
-import hljsBash from 'highlight.js/lib/languages/bash';
 import hljsJavascript from 'highlight.js/lib/languages/javascript';
 import hljsJson from 'highlight.js/lib/languages/json';
 import hljsPlaintext from 'highlight.js/lib/languages/plaintext';
-import hljsPython from 'highlight.js/lib/languages/python';
-import hljsShell from 'highlight.js/lib/languages/shell';
-import hljsTypescript from 'highlight.js/lib/languages/typescript';
-import hljsXml from 'highlight.js/lib/languages/xml';
 // The code-highlight theme rides the main chunk alongside hljs itself; this
 // replaces the legacy static/vendor/github-dark.min.css stylesheet link.
 import 'highlight.js/styles/github-dark.css';
 
-hljs.registerLanguage('python', hljsPython);
 hljs.registerLanguage('javascript', hljsJavascript);
-hljs.registerLanguage('typescript', hljsTypescript);
-hljs.registerLanguage('bash', hljsBash);
-hljs.registerLanguage('shell', hljsShell);
 hljs.registerLanguage('json', hljsJson);
-hljs.registerLanguage('xml', hljsXml);
 hljs.registerLanguage('plaintext', hljsPlaintext);
 
 const lazyHljsLanguageNames = new Set([
-  'c', 'cpp', 'csharp', 'css', 'diff', 'go', 'graphql', 'ini', 'java', 'kotlin',
-  'latex', 'less', 'lua', 'makefile', 'markdown', 'objectivec', 'patch', 'perl',
-  'php', 'php-template', 'python-repl', 'r', 'ruby', 'rust', 'scala', 'scss',
-  'sql', 'swift', 'vbnet', 'wasm', 'yaml', 'yml',
+  'bash', 'c', 'console', 'cpp', 'csharp', 'css', 'diff', 'go', 'graphql',
+  'html', 'ini', 'java', 'kotlin', 'latex', 'less', 'lua', 'makefile',
+  'markdown', 'objectivec', 'patch', 'perl', 'php', 'php-template', 'py',
+  'python', 'python-repl', 'r', 'ruby', 'rust', 'scala', 'scss', 'sh', 'shell',
+  'sql', 'svg', 'swift', 'ts', 'typescript', 'vbnet', 'wasm', 'xml', 'yaml',
+  'yml', 'zsh',
 ]);
 
 let lazyHljsChunkPromise: Promise<typeof import('./hljs-lazy-langs')> | undefined;

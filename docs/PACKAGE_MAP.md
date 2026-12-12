@@ -63,7 +63,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 
 | Crate | Modules |
 |---|---|
-| `tofu-agent-runtime` | `acp`, `approval`, `codex`, `context`, `contracts`, `process`, `routing`, `session` |
+| `tofu-agent-runtime` | `acp`, `approval`, `claude`, `codex`, `context`, `contracts`, `pool`, `process`, … |
 | `tofu-browser` | `access`, `bridge`, `content`, `content_contract`, `dispatch`, `error`, `network_evidence`, `page`, … |
 | `tofu-business-domains` | `automations`, `billing`, `conv_ref`, `error`, `myday`, `schema` |
 | `tofu-bytes-util` | `zip` |
@@ -82,7 +82,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-mcp` | `bridge`, `browser_credentials`, `callback`, `coerce`, `connector_guidance`, `errors`, `health_probe`, `host`, … |
 | `tofu-media-studio` | `common`, `motion`, `slides` |
 | `tofu-memory` | `contracts`, `frontmatter`, `fs_util`, `project_memory`, `redact`, `storage`, `working_facts` |
-| `tofu-model-routing` | `candidate`, `catalog`, `controls`, `creator_identity`, `display_names`, `domain`, `envelope`, `error`, … |
+| `tofu-model-routing` | `candidate`, `catalog`, `cli_catalog`, `controls`, `creator_identity`, `display_names`, `domain`, `envelope`, … |
 | `tofu-node` | `autostart`, `cli`, `commands`, `config`, `contract`, `host_identity`, `http`, `inventory`, … |
 | `tofu-oauth` | `account_usage`, `accounts`, `antigravity`, `cloaking`, `codex_native`, `error`, `flow_manager`, `json_util`, … |
 | `tofu-orchestration` | `chat_projection`, `contracts`, `engine_runtime`, `events`, `graph`, `io_plane`, `journal`, `lifecycle`, … |

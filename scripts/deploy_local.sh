@@ -439,11 +439,20 @@ BUILD_ARTIFACT_PATHS=(
     static/vite
 )
 BUILD_ARTIFACT_KINDS=(file file file file tree)
-# Where the served frontend comes from, recorded in the receipt. A release slot
-# holds binaries (`scripts/release_server.sh` copies nothing else) and the host
-# serves `$PROJECT/static`, so the truth today is "the checkout" — declared here
-# so a reader of a receipt knows which bytes were on the wire, and so a future
-# slot-served frontend has to name itself instead of silently changing meaning.
+# Where the served frontend comes from, recorded in the receipt. This is the one
+# claim in the deploy about ANOTHER process's configuration, so it is pinned to
+# the code that decides it: `packages/tofu-server/src/config.rs`
+# (`ServerConfig::from_env`) resolves the static root as `TOFU_FRONT_STATIC` ->
+# `<project_root>/static` (if a directory) -> `<project_root>/current/static` ->
+# `<project_root>/static`, with `project_root` = `TOFU_PROJECT_PATH` or the
+# process CWD. A release slot holds binaries only (`scripts/release_server.sh`
+# copies nothing else) and the live server (`data/releases/current/tofu-server
+# serve`) runs with the project CWD, so the directory it serves is the checkout's
+# `static/vite`: measured on the live host, the slot has no `static/`, yet
+# `GET /static/vite/assets/application-CTIoU2KL.js` answers 200 with the real
+# 1.9 MB chunk and an entry-graph prologue. Declared here so a receipt says which
+# bytes were on the wire, and so a future slot-served frontend has to name itself
+# instead of silently changing meaning.
 BUILD_FRONTEND_SOURCE="checkout"
 BUILD_FRONTEND_PATH="static/vite"
 BUILD_FRONTEND_MANIFEST="static/vite/manifest.json"
@@ -1527,7 +1536,10 @@ if [ -n "$EXPECTED_FRONTEND_MANIFEST_SHA" ]; then
         say "REFUSED (frontend-bundle-mismatch) in phase '${DEPLOY_PHASE}' — exit 30"
         say "  published manifest: ${EXPECTED_FRONTEND_MANIFEST_SHA} (${BUILD_FRONTEND_MANIFEST})"
         say "  live manifest:      ${LIVE_FRONTEND_SHA:-none} (HTTP $LIVE_FRONTEND_CODE from $SERVER/static/vite/manifest.json)"
-        say "  the server publishes binaries from the slot and serves static/ from a checkout: this deploy must not be called verified while the live bundle is not the measured one."
+        say "  the slot carries binaries only; the served static root is the server's own resolution"
+        say "  (packages/tofu-server/src/config.rs: TOFU_FRONT_STATIC -> project_root/static -> project_root/current/static)."
+        say "  So this is either another project_root/TOFU_FRONT_STATIC than this checkout, or a bundle rebuilt"
+        say "  under the running server. Nothing is verified while the live bytes are not the measured bytes."
         die "the live server is not serving the published frontend bundle (frontend-bundle-mismatch): live manifest ${LIVE_FRONTEND_SHA:-none} (HTTP $LIVE_FRONTEND_CODE) != published ${EXPECTED_FRONTEND_MANIFEST_SHA}" 30
     fi
     say "Live frontend bundle matches the published one: manifest ${LIVE_FRONTEND_SHA:0:12} (HTTP 200)."

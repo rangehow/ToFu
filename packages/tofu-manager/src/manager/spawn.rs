@@ -216,6 +216,14 @@ impl LifecycleManager {
                 )
             }
         };
+        // The serving binary is chosen by discovery (the published release
+        // wins). Say out loud when that release never finished verifying, so a
+        // deploy killed between publish and smoke cannot pass as a confirmed
+        // one merely because the restart door started it.
+        let release_trust = crate::deploy_receipt::evaluate(&self.project);
+        if let Some(warning) = release_trust.warning() {
+            mlog!(Warning, "{warning}");
+        }
         s.state.insert("workerRuntime".into(), json!({
             "implementation": "rust", "entrypoint": "tofu-server", "replica": false,
             "python": null,
@@ -223,6 +231,7 @@ impl LifecycleManager {
             "binaryPath": server_bin,
             "binarySha256": prepared_server.map(|server| &server.sha256),
             "sourceRevision": prepared_server.and_then(|server| server.source_revision.as_deref()),
+            "releaseVerification": release_trust.status_projection(),
         }));
         let listen = server_binary::listen(
             env.get("BIND_HOST").map(String::as_str),

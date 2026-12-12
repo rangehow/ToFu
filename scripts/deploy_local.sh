@@ -37,7 +37,24 @@ while [ "$#" -gt 0 ]; do
 done
 
 say() { printf '[deploy %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
-die() { printf '[deploy %s] ERROR: %s\n' "$(date +%H:%M:%S)" "$*" >&2; exit 1; }
+
+# The publish step records a durable receipt inside the release slot
+# (`data/releases/<sha>/deploy-receipt.json`, scripts/deploy_receipt.sh). This
+# script performs its own restart and smoke gate (`release_server.sh
+# --no-restart`), so it owns the `confirm` transition: until it runs, the slot
+# is published-but-unverified and the manager reports it as such.
+RECEIPT="$PROJECT/scripts/deploy_receipt.sh"
+RELEASE_DIR=""
+receipt_fail() {
+    [ -n "$RELEASE_DIR" ] || return 0
+    [ -x "$RECEIPT" ] || return 0
+    "$RECEIPT" fail --release-dir "$RELEASE_DIR" --detail "$*" >/dev/null 2>&1 || true
+}
+die() {
+    printf '[deploy %s] ERROR: %s\n' "$(date +%H:%M:%S)" "$*" >&2
+    receipt_fail "deploy aborted: $*"
+    exit 1
+}
 
 show_status() {
     node - "$PROJECT" "$SERVER" "$SUPERVISOR" <<'NODE'
@@ -116,6 +133,19 @@ async function fetchJson(url) {
   }
 })();
 NODE
+    if [ -x "$RECEIPT" ]; then
+        local trust
+        if trust="$("$RECEIPT" show --release-root "$PROJECT/data/releases" 2>/dev/null)"; then
+            printf 'Release trust:      %s\n' "$trust"
+        else
+            printf 'Release trust:      %s\n' "${trust:-unavailable (receipt writer failed)}"
+            printf '\nWarning: the current release is LIVE but has no completed deploy receipt\n'
+            printf '         (a deploy was killed, or failed, between publishing and verification).\n'
+            printf '         Re-run `make deploy` to publish, restart and smoke-verify it.\n'
+        fi
+    else
+        printf 'Release trust:      unknown (missing %s)\n' "$RECEIPT"
+    fi
 }
 
 build_frontend() {
@@ -163,6 +193,8 @@ say "Publishing unified release tuple (server=$EXPECTED_SHA)..."
     --sql-authority "$SQL_BIN" \
     --manager "$MANAGER_BIN" \
     --no-restart
+RELEASE_DIR="$(readlink -f "$PROJECT/data/releases/current" 2>/dev/null || true)"
+say "Release $EXPECTED_SHA is published but NOT yet verified (receipt: ${RELEASE_DIR:-none})."
 
 # Reload or start tofu-manager so it runs the freshly published manager-current binary.
 EXPECTED_FP="$("$MANAGER_BIN" source-fingerprint 2>/dev/null || true)"
@@ -202,6 +234,12 @@ live_binary_sha() {
       });
     ' || true
 }
+
+if [ -n "$RELEASE_DIR" ] && [ -x "$RECEIPT" ]; then
+    "$RECEIPT" stage --release-dir "$RELEASE_DIR" --state restarting \
+        --detail "deploy_local.sh is restarting the managed worker onto $EXPECTED_SHA" >/dev/null \
+        || say "warning: could not record the restart phase in the deploy receipt"
+fi
 
 CURRENT_LIVE_SHA="$(live_binary_sha)"
 if [ "$CURRENT_LIVE_SHA" = "$EXPECTED_SHA" ]; then
@@ -268,6 +306,13 @@ try {
   }
 } catch {}
 NODE
+fi
+
+if [ -n "$RELEASE_DIR" ] && [ -x "$RECEIPT" ]; then
+    "$RECEIPT" confirm --release-dir "$RELEASE_DIR" --live-digest "$EXPECTED_SHA" \
+        --detail "smoke_server.sh passed; /api/health digest matched $EXPECTED_SHA" >/dev/null \
+        || die "could not confirm the deploy receipt for $RELEASE_DIR (the release stays unverified)"
+    say "Deploy receipt confirmed: $EXPECTED_SHA is verified."
 fi
 
 show_status

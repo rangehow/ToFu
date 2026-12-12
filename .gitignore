@@ -113,6 +113,7 @@
 !/scripts/gen_package_manifests.sh
 !/scripts/i18n_html_templates.mjs
 !/scripts/release_server.sh
+!/scripts/deploy_receipt.sh
 !/scripts/deploy_local.sh
 !/scripts/smoke_server.sh
 !/scripts/AGENTS.md

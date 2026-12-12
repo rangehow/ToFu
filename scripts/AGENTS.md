@@ -20,9 +20,9 @@ add Python scripts.
   `check_runtime_reachability.mjs`, `check_conversation_renderer_boundaries.mjs`,
   `check_note_presentation_parity.mjs`, `frontend_bundle_canary.mjs`.
 - **Release, lifecycle & sandbox helpers**: `release_open_gates.sh`,
-  `release_server.sh`, `smoke_server.sh`, `package_extension.sh`,
-  `verify_macos_dmg.sh`, `native-lifecycle-cli.sh`, `bootstrap_rootless_qemu.sh`,
-  `rootless_egress_bridge.c`.
+  `release_server.sh`, `deploy_receipt.sh`, `smoke_server.sh`,
+  `package_extension.sh`, `verify_macos_dmg.sh`, `native-lifecycle-cli.sh`,
+  `bootstrap_rootless_qemu.sh`, `rootless_egress_bridge.c`.
 
 ## Boundaries
 

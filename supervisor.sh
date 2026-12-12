@@ -62,8 +62,9 @@ fi
 
 # Publishing and verification are two steps, and this bounce is what made a
 # killed deploy's release live on 2026-12-12. Read the release receipt
-# (scripts/deploy_receipt.sh, schema tofu.deploy-receipt/v1) and say out loud
-# when the slot `current` names never finished verifying.
+# (scripts/deploy_receipt.sh, schema tofu.deploy-receipt/v2; a v1 receipt that
+# published a manager cannot be verified) and say out loud when the slot
+# `current` names never finished verifying.
 if [[ -e "$BASE_DIR/data/releases/current" ]] && [[ -x "$BASE_DIR/scripts/deploy_receipt.sh" ]] && command -v node >/dev/null 2>&1; then
     if ! _release_trust="$(bash "$BASE_DIR/scripts/deploy_receipt.sh" show \
             --release-root "$BASE_DIR/data/releases" 2>/dev/null)"; then

@@ -10,19 +10,31 @@
 #  the difference between "published" and "confirmed" durable:
 #
 #    data/releases/<sha256>/deploy-receipt.json      (schema
-#    tofu.deploy-receipt/v1, always written temp-file + fsync + rename +
+#    tofu.deploy-receipt/v2, always written temp-file + fsync + rename +
 #    directory fsync, so a reader sees a complete document or none)
 #
 #  States, in order, each written only AFTER the step it names:
 #    started    the slot directory is being populated (current still old)
 #    published  `current` was switched to this slot
 #    restarting a supervisor restart was requested for this slot
-#    verified   the live worker served this exact digest and the smoke gate
-#               passed — the only state the manager reports as trusted
+#    verified   the live worker served this exact digest, the smoke gate
+#               passed, and (when the deploy published a manager) the
+#               published manager is the EXECUTING manager
 #    failed / rolled-back   the deploy gave up; `current` may already be back
 #
 #  A kill leaves the last completed state behind, so a killed deploy reads as
 #  `unverified` with the phase it reached — never as a verified release.
+#
+#  Publishing a manager (`--manager-sha`) is not activating it. The receipt
+#  therefore carries the measurement the deploy made (`manager` command):
+#    managerSha256         the published manager digest
+#    managerRunningSha256  the digest of the image the running manager executes
+#    managerActive         true only when those are the same image
+#    managerActivation     active | stale | unmeasured | not-published | pending
+#  A slot that publishes a manager can never be `confirmed` while
+#  `managerActive` is not true: a `verified` receipt whose published manager is
+#  not the executing one describes a manager that is not reading receipts,
+#  not projecting `releaseVerification`/`workerRuntime`, and not warning.
 #
 #  Usage:
 #    deploy_receipt.sh begin   --release-dir DIR [--revision REV]
@@ -30,8 +42,14 @@
 #                              [--previous-sha SHA] [--deploy-id ID]
 #    deploy_receipt.sh stage   --release-dir DIR --state published|restarting
 #                              [--detail TEXT] [--http-status CODE]
-#    deploy_receipt.sh confirm --release-dir DIR [--live-digest SHA]
+#    deploy_receipt.sh manager --release-dir DIR --published-sha SHA
+#                              --running-sha SHA [--running-pid PID]
+#                              [--running-exe PATH] [--evidence NAME]
+#                              [--activation active|stale|unmeasured]
 #                              [--detail TEXT]
+#    deploy_receipt.sh confirm --release-dir DIR [--live-digest SHA]
+#                              [--detail TEXT]      exit 5 if the manager is
+#                              published but not proven to be executing
 #    deploy_receipt.sh fail    --release-dir DIR [--state failed|rolled-back]
 #                              [--detail TEXT]
 #    deploy_receipt.sh show    [--release-root DIR | --release-dir DIR] [--json]
@@ -39,13 +57,24 @@
 #
 #  `show` reproduces the Rust predicate in
 #  `packages/tofu-manager/src/deploy_receipt.rs`; the tests there drive both
-#  readers over the same trees and fail when they disagree.
+#  readers over the same trees and fail when they disagree. Legacy
+#  `tofu.deploy-receipt/v1` receipts stay readable: one that published a
+#  manager reads as `unverified`/`manager-activation-unrecorded`, because that
+#  schema never asked which image was executing.
 #
 set -euo pipefail
 
 PROJECT="$(cd "$(dirname "$0")/.." && pwd -P)"
 
+# Print the header comment block as the usage text.
+usage() {
+    awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
+}
+
 COMMAND="${1:-}"
+case "$COMMAND" in
+    -h|--help|help) usage; exit 0 ;;
+esac
 if [ -n "$COMMAND" ]; then shift; fi
 
 RELEASE_DIR=""
@@ -57,6 +86,12 @@ LIVE_DIGEST=""
 REVISION=""
 SERVER_SHA=""
 MANAGER_SHA=""
+PUBLISHED_SHA=""
+RUNNING_SHA=""
+RUNNING_PID=""
+RUNNING_EXE=""
+EVIDENCE=""
+ACTIVATION=""
 PREVIOUS_SHA=""
 DEPLOY_ID=""
 JSON=0
@@ -72,11 +107,17 @@ while [ "$#" -gt 0 ]; do
         --revision|--source-revision) REVISION="${2:-}"; shift 2 ;;
         --server-sha) SERVER_SHA="${2:-}"; shift 2 ;;
         --manager-sha) MANAGER_SHA="${2:-}"; shift 2 ;;
+        --published-sha|--manager-published-sha) PUBLISHED_SHA="${2:-}"; shift 2 ;;
+        --running-sha|--manager-running-sha) RUNNING_SHA="${2:-}"; shift 2 ;;
+        --running-pid|--manager-running-pid) RUNNING_PID="${2:-}"; shift 2 ;;
+        --running-exe|--manager-running-exe) RUNNING_EXE="${2:-}"; shift 2 ;;
+        --evidence) EVIDENCE="${2:-}"; shift 2 ;;
+        --activation|--manager-activation) ACTIVATION="${2:-}"; shift 2 ;;
         --previous-sha) PREVIOUS_SHA="${2:-}"; shift 2 ;;
         --deploy-id) DEPLOY_ID="${2:?--deploy-id needs a value}"; shift 2 ;;
         --json) JSON=1; shift ;;
         -h|--help)
-            sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'
+            usage
             exit 0
             ;;
         *) echo "deploy_receipt: unknown option $1" >&2; exit 2 ;;
@@ -84,9 +125,9 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$COMMAND" in
-    begin|stage|confirm|fail|show) ;;
+    begin|stage|manager|confirm|fail|show) ;;
     "")
-        sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//' >&2
+        usage >&2
         exit 2
         ;;
     *) echo "deploy_receipt: unknown command $COMMAND" >&2; exit 2 ;;
@@ -98,7 +139,8 @@ fi
 
 exec node - "$COMMAND" "$JSON" "$RELEASE_DIR" "$RELEASE_ROOT" "$STATE" "$DETAIL" \
     "$HTTP_STATUS" "$LIVE_DIGEST" "$REVISION" "$SERVER_SHA" "$MANAGER_SHA" \
-    "$PREVIOUS_SHA" "$DEPLOY_ID" <<'NODE'
+    "$PREVIOUS_SHA" "$DEPLOY_ID" "$PUBLISHED_SHA" "$RUNNING_SHA" "$RUNNING_PID" \
+    "$RUNNING_EXE" "$EVIDENCE" "$ACTIVATION" <<'NODE'
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -117,13 +159,26 @@ const [
   managerSha,
   previousSha,
   deployId,
+  publishedShaArg,
+  runningShaArg,
+  runningPidArg,
+  runningExeArg,
+  evidenceArg,
+  activationArg,
 ] = process.argv.slice(2);
 
-const SCHEMA = "tofu.deploy-receipt/v1";
+const SCHEMA = "tofu.deploy-receipt/v2";
+// v1 receipts were written before the deploy measured manager activation.
+// They stay readable; a v1 receipt that published a manager cannot be read as
+// verified, because the schema never asked which image was executing.
+const SCHEMA_V1 = "tofu.deploy-receipt/v1";
 const RECEIPT_FILE = "deploy-receipt.json";
 const MANIFEST_FILE = "manifest.json";
 const HISTORY_LIMIT = 40;
 const VERIFIED = "verified";
+const MANAGER_ACTIVE = "active";
+const MANAGER_PENDING = "pending";
+const MANAGER_NOT_PUBLISHED = "not-published";
 
 function formatLocalIso(date = new Date()) {
   const pad = (n) => String(n).padStart(2, "0");
@@ -219,6 +274,17 @@ function trusty(value) {
   return false;
 }
 
+// A receipt that published a manager is only verified when the deploy proved
+// that image is the one executing. `managerActive` alone is not enough: the
+// running digest it recorded must still name the published manager.
+function managerExecuting(document) {
+  const published = str(document.managerSha256);
+  if (!published) return true;
+  if (!trusty(document.managerActive)) return false;
+  const running = str(document.managerRunningSha256);
+  return !running || running === published;
+}
+
 // Kept in the same order and vocabulary as `ReleaseTrust::evaluate` in
 // packages/tofu-manager/src/deploy_receipt.rs.
 function classify(dir) {
@@ -229,7 +295,8 @@ function classify(dir) {
   if (receipt.missing) return verdict("unverified", "no-receipt");
   if (!receipt.document) return verdict("unverified", `unreadable-receipt: ${receipt.error}`);
   const document = receipt.document;
-  if (str(document.schema) !== SCHEMA) return verdict("unverified", "unknown-schema");
+  const schema = str(document.schema);
+  if (schema !== SCHEMA && schema !== SCHEMA_V1) return verdict("unverified", "unknown-schema");
   if (str(document.state) !== VERIFIED) {
     const state = str(document.state);
     return verdict("unverified", state ? `state-${state}` : "state-missing");
@@ -245,6 +312,12 @@ function classify(dir) {
   if (str(manifest.sourceRevision) && str(document.sourceRevision) !== str(manifest.sourceRevision)) {
     return verdict("unverified", "revision-mismatch");
   }
+  if (str(document.managerSha256) && schema === SCHEMA_V1) {
+    return verdict("unverified", "manager-activation-unrecorded");
+  }
+  if (!managerExecuting(document)) {
+    return verdict("unverified", "manager-not-active");
+  }
   return verdict("verified", "");
 }
 
@@ -252,11 +325,24 @@ function shortSlot(slot) {
   return slot.slice(0, 12);
 }
 
+function managerLine(document) {
+  const published = str(document.managerSha256);
+  if (!published) return "";
+  const activation = str(document.managerActivation) || "unrecorded";
+  const running = str(document.managerRunningSha256);
+  const pid = Number(document.managerRunningPid) || 0;
+  if (activation === MANAGER_ACTIVE && running === published) {
+    return `, manager ${shortSlot(published)} executing${pid ? ` as pid ${pid}` : ""}`;
+  }
+  return `, manager ${shortSlot(published)} activation '${activation}'`
+    + `${running ? ` (running ${shortSlot(running)}${pid ? ` pid ${pid}` : ""})` : ""}`;
+}
+
 function describe(verdict) {
   if (verdict.trust === "verified") {
     const finished = str(verdict.receipt.finishedAt);
     const smoke = verdict.receipt.smoke && str(verdict.receipt.smoke.detail);
-    return `release ${shortSlot(verdict.slot)} is VERIFIED (deploy ${str(verdict.receipt.deployId)} finished ${finished}, smoke ok: ${smoke || "ok"})`;
+    return `release ${shortSlot(verdict.slot)} is VERIFIED (deploy ${str(verdict.receipt.deployId)} finished ${finished}, smoke ok: ${smoke || "ok"}${managerLine(verdict.receipt)})`;
   }
   if (verdict.trust === "absent") {
     return "no published release: data/releases/current does not resolve";
@@ -267,7 +353,7 @@ function describe(verdict) {
     : "not-recorded";
   return `release ${shortSlot(verdict.slot)} is LIVE BUT UNVERIFIED (${verdict.reason}): deploy ${str(document.deployId) || "?"} `
     + `last recorded state '${str(document.state) || "none"}' at ${str(document.updatedAt) || "unknown"}, `
-    + `finishedAt=${str(document.finishedAt) || "none"}, smoke=${smoke} — treat it as an unconfirmed publish, not a verified deploy`;
+    + `finishedAt=${str(document.finishedAt) || "none"}, smoke=${smoke}${managerLine(document)} — treat it as an unconfirmed publish, not a verified deploy`;
 }
 
 function historyOf(document) {
@@ -305,6 +391,11 @@ if (command === "show") {
         receiptPath: path.join(verdict.dir, RECEIPT_FILE),
         state: str(verdict.receipt.state),
         deployId: str(verdict.receipt.deployId),
+        managerSha256: str(verdict.receipt.managerSha256),
+        managerRunningSha256: str(verdict.receipt.managerRunningSha256),
+        managerRunningPid: Number(verdict.receipt.managerRunningPid) || 0,
+        managerActive: verdict.receipt.managerActive === true,
+        managerActivation: str(verdict.receipt.managerActivation),
         summary: human,
       })}\n`,
     );
@@ -334,6 +425,11 @@ if (command === "begin") {
     finishedAt: "",
     restart: { requested: false, at: "", httpStatus: "" },
     smoke: { ran: false, ok: false, at: "", detail: "" },
+    // A manager is published by this deploy, not yet proven to execute.
+    managerRunningSha256: "",
+    managerRunningPid: 0,
+    managerActive: null,
+    managerActivation: str(managerSha) ? MANAGER_PENDING : MANAGER_NOT_PUBLISHED,
     history: [{ state: "started", at: now, detail: detail || "publishing release slot" }],
   };
   const written = writeReceipt(dir, document);
@@ -355,11 +451,70 @@ if (command === "stage") {
   process.exit(0);
 }
 
+if (command === "manager") {
+  const existing = readReceipt(dir).document || {};
+  if (!Object.keys(existing).length) {
+    fail(`no receipt to record manager activation in: ${path.join(dir, RECEIPT_FILE)}`, 1);
+  }
+  const published = str(publishedShaArg) || str(existing.managerSha256);
+  if (!published) {
+    fail("manager needs --published-sha: this release published no manager", 2);
+  }
+  const running = str(runningShaArg);
+  const requested = str(activationArg);
+  const allowed = [MANAGER_ACTIVE, "stale", "unmeasured"];
+  if (requested && !allowed.includes(requested)) {
+    fail(`manager --activation accepts ${allowed.join("|")}`, 2);
+  }
+  const state = requested
+    || (running && running === published ? MANAGER_ACTIVE : running ? "stale" : "unmeasured");
+  const active = state === MANAGER_ACTIVE && running === published;
+  const at = formatLocalIso();
+  const evidence = {
+    pid: Number(runningPidArg) || 0,
+    exe: str(runningExeArg),
+    evidence: str(evidenceArg) || "unspecified",
+    measuredAt: at,
+  };
+  const written = transition(
+    dir,
+    str(existing.state) || "published",
+    {
+      // Never rewrite a recorded publish digest: the receipt is evidence.
+      managerSha256: str(existing.managerSha256) || published,
+      managerRunningSha256: running,
+      managerRunningPid: evidence.pid,
+      managerRunningExe: evidence.exe,
+      managerActive: active,
+      managerActivation: state,
+      managerEvidence: evidence,
+    },
+    detail || (active
+      ? `published manager ${published.slice(0, 12)} is executing${evidence.pid ? ` as pid ${evidence.pid}` : ""} (${evidence.evidence})`
+      : `published manager ${published.slice(0, 12)} is NOT proven to execute (${state}): running ${running.slice(0, 12) || "unknown"}`),
+  );
+  process.stdout.write(`${written}\n`);
+  process.exit(active ? 0 : 3);
+}
+
 if (command === "confirm") {
   const at = formatLocalIso();
   const existing = readReceipt(dir).document || {};
   if (str(existing.state) === "rolled-back" || str(existing.state) === "failed") {
     fail(`refusing to confirm a receipt that already ended as '${str(existing.state)}'`, 4);
+  }
+  if (!managerExecuting(existing)) {
+    const published = str(existing.managerSha256);
+    const activation = str(existing.managerActivation) || "unrecorded";
+    const running = str(existing.managerRunningSha256);
+    fail(
+      `refusing to confirm: the published manager ${published.slice(0, 12)} is not the executing manager `
+      + `(activation '${activation}', running ${running.slice(0, 12) || "unknown"}). `
+      + "A verified receipt must not describe a manager that is not reading receipts. "
+      + "Activate it, then record the measurement with 'deploy_receipt.sh manager --release-dir "
+      + `${dir} --published-sha ${published || "<sha>"} --running-sha <executing sha>'`,
+      5,
+    );
   }
   const written = transition(
     dir,

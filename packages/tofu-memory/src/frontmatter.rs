@@ -1,6 +1,6 @@
 //! YAML-like frontmatter parsing, serialization, and package metadata extraction.
 //!
-//! Pure-Rust owner replacing `lib/memory/storage/_frontmatter.py` and the
+//! Pure-Rust owner replacing `packages/tofu-memory/src` and the
 //! `agents/openai.yaml` sidecar policy parser.
 
 use std::sync::LazyLock;

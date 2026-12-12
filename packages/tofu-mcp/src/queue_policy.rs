@@ -1,6 +1,6 @@
 //! Owner off-limits Hope queues: the policy file, its refusal, and the MCP
-//! submission guard (`lib/tools/hope_queue_policy.py` and
-//! `lib/mcp/queue_policy.py`, the Python oracles).
+//! submission guard (`packages/tofu-core-rs/src/tools_catalog` and
+//! `packages/tofu-mcp/src`, the Python oracles).
 //!
 //! Contract: `contracts/hope_queue_policy_v1.schema.json`. Every check reads the
 //! file again (no cache). A missing, unreadable, unparsable or invalid file, or
@@ -638,7 +638,7 @@ pub fn submission_request(argv: &[String], cwd: &str) -> Option<(Vec<String>, bo
     }
 }
 
-// ── MCP submission guard (lib/mcp/queue_policy.py) ─────────────────────────
+// ── MCP submission guard (packages/tofu-mcp/src) ─────────────────────────
 
 /// The tool declared `tofu/queue-policy` version 1 in its `_meta`.
 pub fn declares_capability(meta: Option<&Value>) -> bool {

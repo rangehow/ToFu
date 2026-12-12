@@ -1,4 +1,4 @@
-//! `operations_pkg/_conversations.py::_conversation_search_op`: served by the
+//! `operations_pkg/_conversations::_conversation_search_op`: served by the
 //! turn-search projection (`crate::search`), never the authority session,
 //! exactly as `SQLiteBackend.query` routes `conversation.search`.
 

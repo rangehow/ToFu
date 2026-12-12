@@ -2,7 +2,7 @@
 //!
 //! Combines explicit `network_observations` and observations reported inside
 //! node manifests into a single directed matrix, without owning any retry
-//! timers or circuit breakers (`lib/network_routes.py` remains the transport
+//! timers or circuit breakers (`packages/tofu-core-utils/src` remains the transport
 //! route-health owner).
 
 use crate::domain::Inventory;

@@ -1,6 +1,6 @@
-//! `operation_domains/artifacts.py`: conversation artifacts and retained
-//! tool-result artifacts (`operations_pkg/_artifacts.py`,
-//! `operations_pkg/_tool_result_query.py`).
+//! `operation_domains/artifacts`: conversation artifacts and retained
+//! tool-result artifacts (`operations_pkg/_artifacts`,
+//! `operations_pkg/_tool_result_query`).
 
 mod generated_unicode_casefold;
 pub mod pyjson;
@@ -31,7 +31,7 @@ pub fn register(registry: &mut Registry) {
     add(registry, "tool_result_artifact.prune", OperationSpec::maintenance(tool_result_artifact_prune));
 }
 
-// private port of lib/storage_authority_sql/operations_pkg/_runs.py::_optional_text; shared owner: workflows
+// private port of packages/tofu-sql-authority/src; shared owner: workflows
 fn optional_text(payload: &Payload, field: &str, maximum: usize, scope: &str) -> OpResult<String> {
     match payload.get(field) {
         None => Ok(String::new()),
@@ -40,7 +40,7 @@ fn optional_text(payload: &Payload, field: &str, maximum: usize, scope: &str) ->
     }
 }
 
-// private port of lib/storage_authority_sql/operations_pkg/_runs.py::_json_text; shared owner: workflows
+// private port of packages/tofu-sql-authority/src; shared owner: workflows
 fn json_text(value: &Value) -> OpResult<String> {
     Ok(String::from_utf8(codec::dump(value)?).expect("orjson output is UTF-8"))
 }

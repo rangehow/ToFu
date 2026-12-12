@@ -1,5 +1,5 @@
-//! Coordinator task-board pure logic (`lib/conversations/coordinator_progress.py`
-//! and `lib/conversations/coordinator_board_rebase.py`).
+//! Coordinator task-board pure logic (`packages/tofu-front-rs/host/src/routes/conversations.rs`
+//! and `packages/tofu-front-rs/host/src/routes/conversations.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -362,7 +362,7 @@ pub fn idle_evidence_inputs(
     (running, settled)
 }
 
-/// Validate `coordinator_progress.py::board_from_update`.
+/// Validate `coordinator_progress::board_from_update`.
 pub fn board_from_update(previous: &Value, arguments: &Value) -> Result<Value, RpcError> {
     let args = arguments
         .as_object()
@@ -767,7 +767,7 @@ pub fn attach_board_translation_pure(
     Some(Value::Object(next_head))
 }
 
-// ── coordinator_board_rebase.py pure logic ─────────────────────────────────
+// ── coordinator_board_rebase pure logic ─────────────────────────────────
 
 pub fn check_replacement_removals(snapshot: &Value, request: &Value) -> Result<(), RpcError> {
     let mut before: HashMap<&str, i64> = HashMap::new();

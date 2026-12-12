@@ -171,7 +171,7 @@ pub(crate) fn discover_resident_control(config: &ServerConfig) -> Option<PathBuf
     let owner = config
         .storage
         .as_ref()
-        .and_then(|storage| u64::try_from(storage.owner_id).ok())
+        .map(|storage| storage.owner_id)
         .filter(|id| *id > 0)
         .unwrap_or(1);
     let endpoint =

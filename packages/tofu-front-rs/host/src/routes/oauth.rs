@@ -1,6 +1,6 @@
 //! Native Rust handlers for OAuth egress-agent selection & local Antigravity CLI probe
-//! (mirrors `routes/api_v1/oauth.py` + `lib/desktop/egress.py` +
-//! `lib/desktop/egress_preferences.py` + `lib/oauth/antigravity.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-front-rs/host/src/desktop_domain` +
+//! `packages/tofu-front-rs/host/src/desktop_domain` + `packages/tofu-oauth/src`):
 //! - `GET` / `HEAD` `/api/v4/oauth/egress-agent`
 //! - `POST` `/api/v4/oauth/egress-agent`
 //! - `GET` / `HEAD` `/api/v4/oauth/antigravity` probes the local ACP session.

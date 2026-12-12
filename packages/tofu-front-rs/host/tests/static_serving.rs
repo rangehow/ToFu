@@ -6,7 +6,7 @@
 //! - Declared public root files (`/`, `/index.html`, `/sw.js`, `/manifest.json`,
 //!   `/favicon.ico`, `/favicon.svg`, `/robots.txt`, `/login`, `/signup`,
 //!   `/dashboard`)
-//! - Exact Cache-Control contract matching `compat_middleware.py` and commit
+//! - Exact Cache-Control contract matching `compat_middleware` and commit
 //!   `f4fe7c6f`: `public, max-age=31536000, immutable` ONLY for 200 OK hashed
 //!   `/static/vite/assets/*` and `/vendor/*`; `no-store` for HTML, Vite
 //!   manifest, and ALL 404/error responses; `no-cache` for `/sw.js`

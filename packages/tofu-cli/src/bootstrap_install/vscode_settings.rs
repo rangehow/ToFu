@@ -17,8 +17,7 @@
 //! `data`/`logs` trees expressed relative to `$HOME` when the project lives
 //! under it — new scratch trees are covered without per-instance edits.
 //!
-//! Merge semantics mirror `tofu_core_utils::jsonc_compute_merge` (in
-//! `vault_api_utils`): add absent entries only; existing values — including
+//! Merge semantics are additive-only: add absent entries only; existing values — including
 //! an explicit `false` — are never overwritten. Unlike a re-serialization,
 //! edits here are surgical text insertions, so user comments and unrelated
 //! keys survive byte-for-byte, and an unchanged file is not rewritten.

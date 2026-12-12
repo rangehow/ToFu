@@ -117,7 +117,7 @@ fn run(
     }
     let plan = &run["checkpoint"][PLAN];
     let mut input = match phase {
-        Phase::Map | Phase::MapBatch(_) => prepare_map(ctx, run, &request, phase, &current_claim)?,
+        Phase::Map | Phase::MapBatch(_) => prepare_map(ctx, run, &request, phase, current_claim)?,
         Phase::Reduce(_) => prepare_reduce(task, run, &request, phase, 1)?,
         Phase::ReduceGroup { group, .. } => prepare_reduce(task, run, &request, phase, group)?,
         Phase::Synthesis => prepare_synthesis(task, run, &request)?,
@@ -138,7 +138,7 @@ fn run(
         phase,
         &identity,
         &mut input,
-        &current_claim,
+        current_claim,
     )?;
     let messages = vec![
         Message::text(

@@ -14,7 +14,6 @@
 //! - Dynamic proxy fallthrough verification for live-runtime/bridge/rendering cases.
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -28,11 +27,7 @@ use tofu_front_host::{serve, Config, FrontHost};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-fn sha256_hex(data: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(data);
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 type PaperArtifactMap = HashMap<(i64, String, String), (Value, Vec<String>)>;
 
@@ -2789,8 +2784,14 @@ async fn wave5_provider_template_compile_returns_a_creatable_bundle() {
         .all(|row| row["model"]["model_id"] == "gpt-6.2-astra"
             || row["capabilities"].as_array().is_some_and(|caps| {
                 caps.iter().any(|c| {
-                    ["image_gen", "video_gen", "audio_gen", "tts", "transcription"]
-                        .contains(&c.as_str().unwrap_or_default())
+                    [
+                        "image_gen",
+                        "video_gen",
+                        "audio_gen",
+                        "tts",
+                        "transcription",
+                    ]
+                    .contains(&c.as_str().unwrap_or_default())
                 })
             })));
 

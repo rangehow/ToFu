@@ -1,6 +1,6 @@
 //! Storage-backed SIGKILL/reopen child adapter for `tofu-engine process-recovery`.
 //!
-//! Protocol (`tests/rust_parity_engine/process_faults.py`):
+//! Protocol (`packages/tofu-server/tests`):
 //! - Invoked as `tofu-engine process-recovery --storage-config FILE --data-root ROOT`.
 //! - Reads one JSON line `{id, boundary: "engine_session", input, process: {phase}}`.
 //! - `phase == "initial"`: runs against the parent-owned outliving TofuDB

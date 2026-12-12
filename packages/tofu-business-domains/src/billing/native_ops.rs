@@ -1,9 +1,9 @@
 //! Pure-Rust native billing & request settlement operations:
-//! - Direct-model request invoices (`request_settlement.py`)
-//! - Frozen native cost folding & child fee grants (`native_cost.py`)
-//! - Native actor fee evidence & checkpoint extraction (`native_actor_fees.py`)
-//! - Native aggregate actor debt projection (`native_aggregate_fees.py`)
-//! - Native billing settlement capsule decode & prefix restoration (`native_settlement.py`)
+//! - Direct-model request invoices (`request_settlement`)
+//! - Frozen native cost folding & child fee grants (`native_cost`)
+//! - Native actor fee evidence & checkpoint extraction (`native_actor_fees`)
+//! - Native aggregate actor debt projection (`native_aggregate_fees`)
+//! - Native billing settlement capsule decode & prefix restoration (`native_settlement`)
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -388,7 +388,7 @@ fn aggregate_cost_schema() -> &'static Value {
     })
 }
 
-// ── Exact observed_usage_totals port (`lib/cost.py`) ─────────────────────────
+// ── Exact observed_usage_totals port (`packages/tofu-core-utils/src/cost_engine.rs`) ─────────────────────────
 
 const USAGE_ALIASES: &[(&str, &[&str])] = &[
     ("input", &["prompt_tokens", "input_tokens"]),
@@ -630,7 +630,7 @@ fn observed_usage_totals(usage: &Value, require_valid_cache: bool) -> (i64, bool
     (total_input.max(0) + output.max(0), complete)
 }
 
-// ── Direct-model Request Invoices (`request_settlement.py`) ──────────────────
+// ── Direct-model Request Invoices (`request_settlement`) ──────────────────
 
 fn encode_bounded_invoice(value: &Value) -> RpcResult<String> {
     let encoded = compact_json_ascii(value).map_err(RpcError::value_error)?;
@@ -699,7 +699,7 @@ pub fn request_invoice_decode_op(payload: &Value) -> RpcResult<Value> {
     }))
 }
 
-// ── Frozen Native Fee Digests & Native Cost Folding (`native_cost.py`) ───────
+// ── Frozen Native Fee Digests & Native Cost Folding (`native_cost`) ───────
 
 fn fee_row_digest_hex(row: &Value) -> RpcResult<String> {
     let encoded = py_json_dumps(row, true, true, ", ", ": ").map_err(RpcError::value_error)?;
@@ -1415,7 +1415,7 @@ pub fn recovered_grant_allows_op(payload: &Value) -> RpcResult<Value> {
     child_grant_allows_op(payload)
 }
 
-// ── Native Quote & Actor Fees (`native_actor_fees.py`) ───────────────────────
+// ── Native Quote & Actor Fees (`native_actor_fees`) ───────────────────────
 
 fn validate_model_pricing(price: &Value) -> RpcResult<()> {
     let schema = model_price_schema();
@@ -1772,7 +1772,7 @@ pub fn actor_from_checkpoint_op(payload: &Value) -> RpcResult<Value> {
     )
 }
 
-// ── Native Settlement Capsule (`native_settlement.py`) ───────────────────────
+// ── Native Settlement Capsule (`native_settlement`) ───────────────────────
 
 fn decode_settlement_capsule(
     capsule: &Value,
@@ -2031,7 +2031,7 @@ pub fn settlement_validate_restore_op(payload: &Value) -> RpcResult<Value> {
     }))
 }
 
-// ── Native Aggregate Actor Debt Projection (`native_aggregate_fees.py`) ──────
+// ── Native Aggregate Actor Debt Projection (`native_aggregate_fees`) ──────
 
 pub fn aggregate_project_op(payload: &Value) -> RpcResult<Value> {
     let cut = payload

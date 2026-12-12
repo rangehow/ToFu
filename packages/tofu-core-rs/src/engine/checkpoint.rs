@@ -2,16 +2,16 @@
 //! protocol-valid boundary and resend byte-identically.
 //!
 //! Replaces, for the engine loop:
-//! - `lib/tasks_pkg/compaction/_resume_projection.py`
+//! - `packages/tofu-compaction/src`
 //!   (`_closed_working_view` :272, `_without_repeatable_cut_batch` :320,
 //!   `preserve_suspended_working_view` :366 and its `_not_saved` reasons,
 //!   `compaction_resume_witness` :58, `resume_execution_digest` :53),
-//! - `lib/tasks_pkg/compaction/_handoff.py::has_open_tool_batch` (:162) with
-//!   `lib/tool_results/tool_history_pairing.py::adjacent_tool_call_result_pairs`
-//!   and `_layer2/_anchor.py::_apiform_tool_rounds` (:278),
-//! - `lib/tasks_pkg/orchestrator/_round_checkpoint.py` (a checkpoint at every
+//! - `packages/tofu-compaction/src` (:162) with
+//!   `packages/tofu-core-rs/src/tools_catalog`
+//!   and `_layer2/_anchor::_apiform_tool_rounds` (:278),
+//! - `packages/tofu-core-rs/src/engine` (a checkpoint at every
 //!   round boundary, failure non-fatal),
-//! - `lib/conversations/restart_resume.py::resume_conversation` (:428) and
+//! - `packages/tofu-front-rs/host/src/routes/conversations.rs` (:428) and
 //!   `lane_tail_verdict` (:103): a quiesced Turn resumes once, under command id
 //!   `restart-resume:<interrupted Attempt>`.
 //!
@@ -44,14 +44,14 @@ use super::abort::is_pause;
 use super::types::{Message, Role};
 use crate::pyjson::{compact_string, dumps_spaced};
 
-/// `CHECKPOINT_IMPLEMENTATION` (`_resume_projection.py`).
+/// `CHECKPOINT_IMPLEMENTATION` (`_resume_projection`).
 pub const CHECKPOINT_IMPLEMENTATION: &str = "suspended_working_context";
-/// `lib/agent_core/model_context_limits.py::MAX_MESSAGES`.
+/// `packages/tofu-core-rs/src`.
 pub const MAX_CHECKPOINT_MESSAGES: usize = 16384;
-/// `lib/agent_core/model_context_limits.py::MAX_ENTRY_BYTES` (the 8 MiB
+/// `packages/tofu-core-rs/src` (the 8 MiB
 /// continuation bound).
 pub const MAX_CHECKPOINT_VIEW_BYTES: usize = 8 * 1024 * 1024;
-/// `restart_resume.py` command-id prefix of an automatic restart resume.
+/// `restart_resume` command-id prefix of an automatic restart resume.
 pub const RESTART_RESUME_COMMAND_PREFIX: &str = "restart-resume:";
 /// `restart_resume.RESUME_OPERATIONS`, in preference order.
 pub const RESUME_OPERATIONS: [&str; 2] = ["continue", "checkpoint_resume"];
@@ -518,9 +518,9 @@ mod tests {
 
     /// Row "Interruption recovery rewinds to the last protocol-valid boundary
     /// and resends byte-identically: no prefill, no synthetic continue"
-    /// (TURN_SETTLEMENT.md); pins `tests/llm/test_upstream_turn_replay.py::
+    /// (TURN_SETTLEMENT.md); pins `packages/tofu-core-rs/tests::
     /// test_upstream_outage_recovers_in_the_real_invocation` and
-    /// `test_llm_replay_scenarios.py::test_partial_stream_cut_resends_the_identical_request`
+    /// `test_llm_replay_scenarios::test_partial_stream_cut_resends_the_identical_request`
     /// (the cut attempt and its retry share one request).
     #[test]
     fn a_cut_round_resends_the_identical_request_without_prefill_or_continue() {
@@ -538,9 +538,9 @@ mod tests {
     }
 
     /// Row "rewinds to the last protocol-valid boundary"; pins
-    /// `tests/compaction/test_suspended_working_view.py` (an unfinished
+    /// `packages/tofu-compaction/tests` (an unfinished
     /// trailing tool batch and its partial results are dropped) and
-    /// `tests/llm/test_upstream_turn_replay.py::
+    /// `packages/tofu-core-rs/tests::
     /// test_explicit_retry_opt_out_still_closes_the_failed_model_round`.
     #[test]
     fn rewind_drops_the_unfinished_trailing_batch_and_its_partial_results() {
@@ -653,7 +653,7 @@ mod tests {
     /// themselves"); pins the self-drain fix in CONTEXT_COMPACTION.md ("A Turn
     /// that restarts the server through `execute_tools`": the lead keeps its
     /// checkpoint instead of re-compressing) and
-    /// `tests/compaction/test_suspended_working_view.py::
+    /// `packages/tofu-compaction/tests::
     /// test_turn_that_restarted_the_server_through_execute_tools_resumes_its_view`.
     #[test]
     fn a_drain_or_restart_stop_saves_its_checkpoint_before_settling_paused() {
@@ -718,7 +718,7 @@ mod tests {
     }
 
     /// Row "Quiesced Turns resume exactly once from their checkpoint"; pins
-    /// `tests/conversation/test_restart_resume.py::
+    /// `packages/tofu-front-rs/host/tests::
     /// test_interrupted_chats_resume_from_their_checkpoint_once` and
     /// `test_the_restart_resume_pass_and_project_dispatch_resume_one_interruption_once`.
     #[test]
@@ -746,7 +746,7 @@ mod tests {
         ));
     }
 
-    /// Pins `test_restart_resume.py::
+    /// Pins `test_restart_resume::
     /// test_a_turn_with_a_call_cut_off_mid_effect_waits_for_its_owner`,
     /// `test_a_long_turn_a_queued_input_took_over_is_reported_superseded_and_nothing_is_deleted`,
     /// `test_a_conversation_the_owner_moved_on_from_is_not_resumed` and

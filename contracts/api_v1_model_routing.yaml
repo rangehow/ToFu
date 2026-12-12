@@ -4,7 +4,7 @@ info:
   version: 1.0.0
   description: >-
     Per-endpoint request/response payload authority for the model-routing v2
-    route family owned by routes/api_v1/providers.py. Response schemas describe
+    route family owned by packages/tofu-front-rs/host/src/routes/providers.rs. Response schemas describe
     the success-envelope DATA fields (the fields beside `ok` produced by
     api_ok/api_created); the envelope itself is owned by docs/contracts/API_CONTRACT.md
     section 2. Entity-level field authority for the aggregate document is

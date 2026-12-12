@@ -1460,7 +1460,7 @@ function apiUrl(path) {
  * (`@media(max-width:768px){ … OVERFLOW CONTAINMENT … }`) and the tablet-drawer
  * predicate (`@media(max-width:768px),(max-width:1024px) and (pointer:coarse)`).
  * If you change a number here, change it there too (guarded by
- * tests/agent_core/test_breakpoint_coordination.py).
+ * packages/tofu-core-rs/tests).
  *
  * `mobile` (768px, width-only) governs the phone compact layout + bottom sheet.
  * `tablet` (1024px, PAIRED WITH pointer:coarse) governs the portrait-tablet /
@@ -1585,7 +1585,7 @@ let fetchEnabled = true,
   searchMode = "multi",
   /* Two-tier capability dial (chat/studio). The ONE user-facing toolbar
    * control; setChatMode() expands it into the atomic tool flags above
-   * (mirrors the backend lib/tasks_pkg/chat_mode). 'studio' ⟺ a project is
+   * (mirrors the backend packages/tofu-tasks/src/chat_mode). 'studio' ⟺ a project is
    * attached, so the derived state stays truthful. Default 'chat' matches the
    * everyday all-rounder + DEFAULT_CHAT_MODE on the backend. (The old lean
    * 'air' tier merged into 'chat'; legacy air/pro normalise forward.) */
@@ -1593,11 +1593,11 @@ let fetchEnabled = true,
   /* Plan Mode — orthogonal read-only planning toggle (Codex plan.md
    * analogue). Composes with the chatMode dial instead of being a third
    * tier: planning WITH a project's read-only tools attached is the primary
-   * case. Backend authority: lib/tasks_pkg/plan_mode.py (assembly wire
+   * case. Backend authority: packages/tofu-tasks/src (assembly wire
    * filter + dispatch rejection lane + prompt contract). */
   planMode = false,
   /* Delegate Mode — the root agent only orchestrates; spawn_agents workers do
-   * all tool work. Backend authority: lib/tasks_pkg/delegate_mode.py. */
+   * all tool work. Backend authority: packages/tofu-tasks/src. */
   delegateMode = false,
   /* Per-conversation disabled tool rules (exact tool names, mcp__<server>__*,
    * or namespace:<ns>). Enforced authoritatively on backend with soft wire
@@ -1664,7 +1664,7 @@ function generateId() {
 /* Client-side stable message id (Step 1 of unified chatInner rendering).
  *
  * The server backfills every persisted message with a UUID `_msgId` via
- * lib/tasks_pkg/manager.py:_assign_message_ids.  But a freshly created
+ * packages/tofu-tasks/src.  But a freshly created
  * client-side message (optimistic user push, streaming assistant
  * placeholder, image-gen result, …) is rendered into the DOM *before*
  * persistence — so the DOM has no stable handle for it yet.
@@ -2015,7 +2015,7 @@ if (typeof window !== "undefined") {
     }
     flushing = true;
     // Route through the ONE frontend→backend seam (the api.js isolation rule,
-    // tests/frontend/test_frontend_api_isolation.py): Api.logs.clientRelay carries
+    // frontend/src): Api.logs.clientRelay carries
     // keepalive + silent-drop itself. Api absent = the bundle has not finished
     // evaluating (early pagehide) — drop the batch rather than hand-roll a
     // second channel (the never-amplify doctrine).
@@ -2417,25 +2417,25 @@ let autoApplyWrites = true;
 // NOTE: the old client-side `pricingData` + `loadPricing()` pair was removed
 // (2026-06) — it fetched /api/v4/pricing into a write-only variable and called
 // a `_updatePricingDisplay()` that no longer exists. Cost math is now
-// server-authoritative (lib/cost.py + lib/pricing.py via calcCostCny), and the
+// server-authoritative (packages/tofu-core-utils/src/cost_engine.rs + packages/tofu-core-utils/src/pricing via calcCostCny), and the
 // settings model-picker reads `_modelPricingCache` (from /api/server-config),
 // not this. Nothing consumed `pricingData`.
 
 /* ── Pricing tables (server-side authoritative) ───────────────────────
- * Cost-from-usage math now lives in lib/cost.py (port of the old
+ * Cost-from-usage math now lives in packages/tofu-core-utils/src/cost_engine.rs (port of the old
  * calcCostCny). The ONLY pricing data we still keep client-side is the
  * { model_id → {input, output} } map used by settings.js to render the
  * pricing column in the model picker — settings UI is display-only.
  *
  * The per-provider override map (`_providerPricingCache`) and the
  * per-tier Qwen / Gemini / MiniMax / Doubao tables that previously
- * lived here have all moved server-side (lib/pricing.py).  Removing
+ * lived here have all moved server-side (packages/tofu-core-utils/src/pricing).  Removing
  * them dropped ~70 lines of duplicate state out of the bundle.
  */
 let _modelPricingCache = null;  // populated from /api/server-config (settings.js display)
 // ── Cost calculation (server-authoritative) ──
 //
-// Pricing policy lives in lib/cost.py + lib/pricing.py. The browser uses only:
+// Pricing policy lives in packages/tofu-core-utils/src/cost_engine.rs + packages/tofu-core-utils/src/pricing. The browser uses only:
 //   POST /api/v4/messages/cost/batch  → one batch for synchronous render misses
 //
 // Render paths call calcCostCny(usage, model, provider) synchronously.
@@ -2713,7 +2713,7 @@ retainedCompositionLifecycle.add(() => _responsivenessMonitor.dispose());
    So: do NOT reintroduce a skin list, a Settings picker, or a localStorage
    preference here. Judging brand art still requires seeing it in place — but
    the way to do that is to swap the shipped asset behind a bumped LOGO_VER
-   on a branch, not to ship a wardrobe to users. tests/mcp_protocol/test_brand_mascot_single.py
+   on a branch, not to ship a wardrobe to users. packages/tofu-mcp/tests
    holds this as a ratchet: the module must resolve exactly one URL.
 
    Every render site MUST go through brandLogoImgAttrs() (or, for the two
@@ -2728,7 +2728,7 @@ retainedCompositionLifecycle.add(() => _responsivenessMonitor.dispose());
 (function () {
   /* Bump on every change to the mascot art (defeats the 24h icon cache).
    * index.html's two static tags carry this same token — keep them in sync;
-   * tests/mcp_protocol/test_brand_mascot_single.py asserts they match. */
+   * packages/tofu-mcp/tests asserts they match. */
   var LOGO_VER = '20260729a';
 
   /* The one shipped mascot. */
@@ -3864,7 +3864,7 @@ const _push = (() => {
   /* Per-socket correlation id, minted once per connect attempt.
    *
    * A browser `WebSocket` cannot set custom headers, so the id rides a QUERY
-   * PARAM instead of `X-Request-ID` (server.py::_resolve_inbound_rid honors
+   * PARAM instead of `X-Request-ID` (tofu-server::_resolve_inbound_rid honors
    * both channels, so it is one id space across transports). Reconnects mint
    * a FRESH id on purpose: each socket is its own session in the log, and
    * reusing one id across reconnects would merge unrelated lifetimes.
@@ -5983,7 +5983,7 @@ function _renderConvRefChips() {
 // ═══════════════════════════════════════════════════════════════════
 
 // Known cache-break reason keys stamped by the backend
-// (lib/tasks_pkg/cache_tracking.detect_cache_break). The human-readable label
+// (packages/tofu-tasks/src/cache_tracking.detect_cache_break). The human-readable label
 // for each resolves at render time via t('finishInfo.cb.<key>') so it follows
 // the current UI language (zh/en). Membership in this Set is the "is this a
 // known flag key?" predicate used by _cacheBreakReason. server_side /
@@ -6021,7 +6021,7 @@ const _CACHE_CAUSE_PHRASES = [
   //    match BEFORE that short alias can mangle it. The legacy "most likely …
   //    shared cache pool" rows further down are kept only for old persisted
   //    rounds. FULL sentences precede their shorter substrings. Guarded by
-  //    tests/frontend/test_frontend_cache_verdict_render.py, which DERIVES these
+  //    frontend/src, which DERIVES these
   //    strings from the backend fn so any future drift turns the test red. ──
   // ── Inline-built verdicts (detect_cache_break returns these keys DIRECTLY,
   //    not via _resolve_break_cause, so they were previously missing from the
@@ -6072,7 +6072,7 @@ const _CACHE_CAUSE_PHRASES = [
   ['upstream API key', '上游 API key'],
   ['endpoint', 'endpoint（服务端点）'],
   // ── Byte-identical upstream-miss verdict (2026-07: byte-identical prefix NOT
-  //    read back — see lib/tasks_pkg/cache_tracking/_detect.py). Byte-identity
+  //    read back — see packages/tofu-tasks/src). Byte-identity
   //    proves the miss is NOT a client prefix change THIS round; it does NOT
   //    assert a confident cause (an ordinary gateway miss, a TTL boundary, or
   //    shared-pool contention are all possible). Most misses in this system
@@ -6129,7 +6129,7 @@ const _CACHE_CAUSE_PHRASES = [
   ['likely cause of the miss', '很可能就是本次未命中的原因'],
   ['changed: ', '改动: '],
   // ── Current cause strings (2026-06-23: stochastic server miss, verified
-  //    by identical-prompt live replay — see lib/tasks_pkg/cache_tracking.py) ──
+  //    by identical-prompt live replay — see packages/tofu-tasks/src) ──
   ['stochastic server-side cache miss (body re-billed; static prefix still cached) — a per-request gateway miss reproduced at <5min gaps with identical input',
    '服务端随机性缓存未命中（正文重新计费，静态前缀仍命中）——网关偶发的单次请求未命中，相同输入在 <5 分钟内复现'],
   ['prefix not reused — stochastic server-side cache miss or TTL expiry (prefix bytes unchanged)',
@@ -6181,7 +6181,7 @@ const _CACHE_CAUSE_PHRASES = [
 
 /** Resolve a backend cause string to the CURRENT UI language.
  *
- * The backend (lib/tasks_pkg/cache_tracking) emits the cause as free-form
+ * The backend (packages/tofu-tasks/src/cache_tracking) emits the cause as free-form
  * ENGLISH. On an English UI we therefore return it verbatim; on a Chinese UI
  * we substring-rewrite the known English fragments to their Chinese
  * equivalents (_CACHE_CAUSE_PHRASES). The phrase map is the 'zh' side of the
@@ -6193,7 +6193,7 @@ function _translateCacheCause(s) {
   // pack load leaves _i18nLang undefined and a BARE read throws here — the
   // exact ReferenceError that killed boot in production. 'zh' matches i18n.js's
   // own default, so the guarded path is behaviour-identical when the pack is
-  // present. Enforced by tests/test_i18n_pack_boot_floor.py.
+  // present. Enforced by packages/tofu-server/tests.
   const lang = (typeof _i18nLang !== 'undefined' && _i18nLang) ? _i18nLang : 'zh';
   if (lang !== 'zh') return out;  // English UI: backend string is already English
   for (const [en, zh] of _CACHE_CAUSE_PHRASES) {
@@ -6209,7 +6209,7 @@ const _CP_WARN_SVG = '<svg class="cp-ico" width="11" height="11" viewBox="0 0 24
 
 /** Render the human-readable cache-break reason for one round, or ''.
  *
- * Display-only: the backend (lib/tasks_pkg/cache_tracking) is the single
+ * Display-only: the backend (packages/tofu-tasks/src/cache_tracking) is the single
  * source of truth for the CAUSE. For keys that carry a descriptive value
  * (server_side / no_cache_reuse / prefix_mutation) we render that backend
  * cause VERBATIM (translated word-for-word) and do NOT prepend a fixed
@@ -7003,7 +7003,7 @@ function _renderExecutionLocationPill(round, noColon) {
  * Render the "auto-fixed" badge shown when the harness repaired a tool
  * call's malformed arguments before executing it (e.g. recovered truncated
  * JSON, or coerced a stringified array). `round._repaired` is
- * `{label, detail, patterns}` emitted by lib/tasks_pkg/tool_dispatch/_pipeline.py.
+ * `{label, detail, patterns}` emitted by packages/tofu-tasks/src.
  * The tooltip explains exactly what was corrected.
  */
 function _renderToolRepairedBadge(round) {
@@ -8003,7 +8003,7 @@ async function _recoverTimerPolls(round) {
  * A single LLM turn (one assistant message) can carry several tool_calls
  * that the harness runs together. The backend tags every such round with
  * the SAME `llmRound` (= orchestrator loop index, see
- * lib/tasks_pkg/tool_dispatch/_pipeline.py). Rounds with the same llmRound were
+ * packages/tofu-tasks/src). Rounds with the same llmRound were
  * therefore issued IN PARALLEL; rounds with different llmRound are
  * sequential turns. We group contiguous same-llmRound rounds into one
  * `.ptool-turn` container so the UI reflects the real parallelism instead
@@ -8314,7 +8314,7 @@ function _renderTimelineBatch(batch, rounds, allRounds, idx, renderGroups = _ren
       const _segText = (s.translatedText && s.translatedText.trim()) ? s.translatedText : s.text;
       /* Strip any surviving <notranslate>/<nt> tags or ⟦NT_n⟧ placeholders
        * (incl. the mangled/localized 【NT_n】 forms cheap LLMs leave behind —
-       * see lib/translate/notranslate.py) before rendering, exactly like the
+       * see packages/tofu-core-utils/src) before rendering, exactly like the
        * translation pipeline and typed settled-turn renderer do. Without this
        * the settled tool log was the one
        * translated-content site that leaked the raw marker — a clean→dirty
@@ -14276,7 +14276,7 @@ async function _submitComposerDraft() {
 /**
  * Count of DISPATCHABLE queued messages for a conversation.
  *
- * Mirrors the backend's `_get_queue_depth` (lib/message_queue.py), which
+ * Mirrors the backend's `_get_queue_depth` (packages/tofu-server/src/execution_host), which
  * excludes the legacy autopilot marker (kind='autopilot'). That compatibility
  * row is not dispatchable; the new ``goal_continuation`` command is. Every frontend
  * gate that means "is there pending work the backend will start next?" MUST
@@ -14496,7 +14496,7 @@ function _warnModelCapsMissing() {
 if (typeof window !== 'undefined') runtimeScope._warnModelCapsMissing = _warnModelCapsMissing;
 
 // Everyday chat capabilities; aliases air/pro/studio normalize to chat.
-// Keep this wire-default table in parity with lib/tasks_pkg/chat_mode.py.
+// Keep this wire-default table in parity with packages/tofu-tasks/src.
 const _CHAT_MODE_DEFAULTS = {
   chat: {
     searchMode: 'multi',
@@ -16962,7 +16962,7 @@ function _reflowToolbar() {
    * composer at ~1178px under an 820px message column, i.e. an input box
    * visibly wider than the text it belongs to. Measured desync in every
    * roomy state before this changed; guarded by the composer-alignment
-   * assertion in tests/turn_lifecycle/test_turn_ctx_rail_geometry.py. */
+   * assertion in packages/tofu-turn-lifecycle/tests. */
   let readingFloor = 820;
   const chatInner = document.querySelector('.chat-inner');
   if (chatInner) {
@@ -17022,7 +17022,7 @@ if (document.fonts && document.fonts.ready) {
  * every pixel beyond measure+avatar+gap up to a cap, and squeezes below its
  * 232px floor before the text measure may drop under its 700px floor. The
  * constants mirror the .chat-inner grant comment in 01-shell-navigation.css
- * and the derived floor in tests/turn_lifecycle/test_turn_ctx_rail_geometry.py. */
+ * and the derived floor in packages/tofu-turn-lifecycle/tests. */
 const _RAIL_MIN_PANE = 1056;
 const _RAIL_GAP = 24;
 const _RAIL_CAP = 480;
@@ -17441,7 +17441,7 @@ function captureActiveConversationSettings() {
   conv.codeExecEnabled = !!codeExecEnabled;
   conv.browserEnabled = !!browserEnabled;
   /* Device tools are the Home's decision (Devices page: Home ceiling ∩ device switch;
-   * lib/conv_config/_resolve.py), never a per-conversation browser switch. */
+   * packages/tofu-front-rs/host/src/routes/conversations.rs), never a per-conversation browser switch. */
   conv.memoryEnabled = !!memoryEnabled;
   conv.schedulerEnabled = !!schedulerEnabled;
   conv.autopilotEnabled = !!autopilotEnabled;
@@ -18141,7 +18141,7 @@ function loadCompactionHistory(conversationId) {
   'use strict';
 
   /* ── Context-window policy.  The authoritative limits + compaction
-   *    thresholds live in Python (lib/tasks_pkg/compaction) and are served
+   *    thresholds live in Python (packages/tofu-tasks/src/compaction) and are served
    *    via /api/v4/server-config → cached on `runtimeScope._contextPolicy` by
    *    _loadServerConfigAndPopulate().  We DO NOT re-derive them here — a
    *    hard-coded copy silently drifted (the JS threshold was stuck at 0.82
@@ -18170,7 +18170,7 @@ function loadCompactionHistory(conversationId) {
   function _compactThreshold(limit) {
     const p = _policy();
     if (!p || !limit) return 0.82;
-    /* Mirror lib/tasks_pkg/compaction/_tokens.py::_usable_context — a fixed
+    /* Mirror packages/tofu-compaction/src — a fixed
      * output_reserve can exceed a small window, so usable is floored at
      * min_usable_ratio of the limit.  Keep this in lock-step with the server
      * or the "hot" zone won't line up with the real auto-compact trigger. */
@@ -18241,14 +18241,14 @@ function loadCompactionHistory(conversationId) {
    * Source priority (most → least live):
    *
    *   1. `projection._liveLastRoundUsage.tokensIn` — populated by the
-   *      `round_usage` SSE event (lib/tasks_pkg/llm_fallback.py
+   *      `round_usage` SSE event (packages/tofu-tasks/src
    *      :_emit_round_usage) the moment each LLM round lands.  This is
    *      what makes the gauge move between tool rounds, BEFORE the
    *      `done` event arrives.  Server-side already normalized
    *      Anthropic-vs-OpenAI cache convention into a single number.
    *   1b. `projection.lastRoundUsage.tokensIn` — the durable equivalent of
    *      (1): the round_usage frame's reading folded into the durable turn
-   *      projection (lib/turn_lifecycle.py::_task_projection). This is the
+   *      projection (packages/tofu-turn-lifecycle/src). This is the
    *      ONLY live source under turn-native protocol, where the v1 SSE lane
    *      (and its round_usage handler) never runs.
    *   2. `projection.apiRounds[-1].usage` — populated at settlement.
@@ -18259,7 +18259,7 @@ function loadCompactionHistory(conversationId) {
    *      from a non-empty `apiRounds` (e.g. every round's usage read
    *      zero on stream-anomaly rounds).  `msg.usage` is the
    *      per-message ACCUMULATED sum across all rounds (see
-   *      lib/tasks_pkg/llm_fallback.py:144) — tokens BILLED, not
+   *      packages/tofu-tasks/src) — tokens BILLED, not
    *      tokens currently in the prompt — so with N unknown it must
    *      not be presented as a prompt size. Projections with no apiRounds
    *      show no reading rather
@@ -18311,7 +18311,7 @@ function loadCompactionHistory(conversationId) {
         return liveUsage.tokensIn;
       }
       // 1b. turn-native turn lane: the same per-round reading, folded into the
-      //     durable turn projection by lib/turn_lifecycle.py::_task_projection
+      //     durable turn projection by packages/tofu-turn-lifecycle/src
       //     (stashed as task._lastRoundUsage by llm_fallback._emit_round_usage
       //     on every response-authoring round, so it is fresh BETWEEN tool
       //     rounds — apiRounds only lands at finalize). Riding the projection means it survives
@@ -18668,7 +18668,7 @@ function loadCompactionHistory(conversationId) {
    and lives in the conversation-status strip directly above the composer
    (same in-flow host as the context gauge, inserted before #turnNav).
 
-   Contract: docs/contracts/API_CONTRACT.md §2.19 + routes/api_v1/activity.py. Both
+   Contract: docs/contracts/API_CONTRACT.md §2.19 + packages/tofu-front-rs/host/src/routes. Both
    lists are empty in the steady state — the chip is display:none then
    and the poll backs off to a slow idle cadence.
 
@@ -21039,7 +21039,7 @@ const _SW_SVG = {
   pencil: '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
   chevron: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true"><path d="m4.5 6 3.5 3.5L11.5 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 };
-/* Tool names that mutate files on disk — mirrors lib/swarm/master.py
+/* Tool names that mutate files on disk — mirrors packages/tofu-orchestration/src
    _FILE_WRITE_TOOLS. Used to flag sub-agents that edited the workspace. */
 const _SW_FILE_WRITE_TOOLS = new Set([
   "write_file", "edit_file", "apply_diff", "apply_diffs", "insert_content", "insert_contents",
@@ -21096,7 +21096,7 @@ function _swTokenText(tokens) {
    user expands it. Returns [] when no handle is recoverable. */
 /* Persisted swarm results are bare (legacy), a full tool-result/v2 envelope,
    or the sparse {summary, items} model projection — _model_projection in
-   lib/tools/result_envelope.py intentionally drops contractVersion from that
+   packages/tofu-core-rs/src/tools_catalog intentionally drops contractVersion from that
    projection, so the marker alone cannot gate unwrapping (conv mtgvz7gyrf3pg2:
    the spawn handle WAS persisted, but marker-gated recovery found no agents
    and the reloaded panel rendered 子智能体明细未被持久化). */
@@ -21195,7 +21195,7 @@ function _recoverSwarmAgents(round, allRounds) {
      status/preview/tokens/elapsed/modifiedFiles. Unlike the handle + sibling
      recovery below, it works even when `await_agents` was NEVER called (the
      fire-and-forget case) — so those agents render with their true outcome,
-     not `unknown` stubs. See lib/swarm/snapshot.py. */
+     not `unknown` stubs. See packages/tofu-orchestration/src. */
   const snap = round && round._swarmSnapshot;
   if (snap && Array.isArray(snap.agents) && (snap.settled || snap.agents.length > 0)) {
     return snap.agents.map((a) => {
@@ -21552,7 +21552,7 @@ function _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) {
          result is never clipped. The durable snapshot carries the complete
          text and CSS owns the visual bounding (scroll), not a JS slice. */
       const preview = a.preview || a.error || "";
-      /* Backend log token — matches `[Agent:%s]` in lib/swarm/agent.py
+      /* Backend log token — matches `[Agent:%s]` in packages/tofu-orchestration/src
          (self.agent_id = f'agent-{role}-{spec.id}') so a user copying
          the chip can grep server logs directly. */
       const role = (a.role || "general");
@@ -22920,9 +22920,9 @@ export function setRuntimeService(name, value) {
  * member once here, after all sections have evaluated; browser/node
  * built-ins win (`in` skip). setRuntimeService() re-publishes so late
  * feature-owner registrations keep the invariant. Section-based jsdom
- * tests are structurally blind to this seam (tests/_runtime_sections.py
+ * tests are structurally blind to this seam (packages/tofu-server/tests
  * rebinds runtimeScope to window in the test view) — the honest check is
- * the real-bundle suite: tests/frontend/test_frontend_runtime_scope_global_bridge.py. */
+ * the real-bundle suite: frontend/src. */
 const _globalPublishTarget = /** @type {Record<string, unknown>} */ (globalThis);
 /* Mutable state used by retained classic-script probes/tests must stay live
  * across the ESM boundary.  Publishing a getter's current value would leave

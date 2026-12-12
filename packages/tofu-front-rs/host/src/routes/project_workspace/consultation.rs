@@ -835,7 +835,7 @@ impl Dispatch<'_> {
             return Err(Error::Unsupported);
         }
         let execution = execution_view(&attempt, &turn);
-        tofu_project::deep_retire_part4::pd_svc_check_review_precheck(
+        tofu_project::dispatch_core::pd_svc_check_review_precheck(
             &execution,
             &json!(result_revision),
         )

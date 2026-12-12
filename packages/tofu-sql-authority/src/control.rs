@@ -1,5 +1,5 @@
 //! Commit-owned worker/conversation watch channels and the worker lease
-//! clock (`commit_watch.py`, `worker_control.py`, `worker_lease_clock.py`).
+//! clock (`commit_watch`, `worker_control`, `worker_lease_clock`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Condvar, Mutex};

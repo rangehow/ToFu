@@ -15,6 +15,7 @@ crate-type = ["rlib"]
 default = []
 
 [dependencies]
+tofu-bytes-util = { path = "../tofu-bytes-util" }
 tofu-contracts = { path = "../tofu-contracts" }
 chrono = "0.4"
 chrono-tz = "0.10"

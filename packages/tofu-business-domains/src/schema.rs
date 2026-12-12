@@ -4,7 +4,6 @@
 use std::collections::HashSet;
 
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
 /// Exact Python `json.dumps(val, ensure_ascii=True, separators=(',', ':'), sort_keys=True, allow_nan=False)`.
 pub fn canonical_json_ascii(value: &Value) -> Result<String, String> {
@@ -168,11 +167,7 @@ fn write_canonical_json(
     Ok(())
 }
 
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
+pub use tofu_bytes_util::sha256_hex;
 
 pub fn canonical_sha256_utf8(value: &Value) -> Result<String, String> {
     let encoded = canonical_json_utf8(value)?;
@@ -344,7 +339,7 @@ pub fn resolve_pointer<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> 
 fn match_regex_pattern(pattern: &str, text: &str) -> Result<bool, String> {
     // JSON Schema regexes are ECMA-262 / Python `re.search` semantics; note Python
     // `$` without `(?m)` can match before a trailing `\n`, whereas Rust `regex` `$`
-    // matches end-of-text only (matching our stricter contract tests like `test_definition_contract.py`!).
+    // matches end-of-text only (matching our stricter contract tests like `test_definition_contract`!).
     if let Ok(re) = regex::Regex::new(pattern) {
         return Ok(re.is_match(text));
     }

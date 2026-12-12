@@ -1,4 +1,4 @@
-//! Pure-Rust core for `lib/desktop/adapter.py`.
+//! Pure-Rust core for `packages/tofu-front-rs/host/src/desktop_domain`.
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;

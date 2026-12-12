@@ -142,9 +142,7 @@ pub fn json_f64(v: f64) -> Value {
 }
 
 /// Truncate a string to at most `max_chars` characters.
-pub fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
-}
+pub use tofu_bytes_util::truncate_chars;
 
 /// Redact bearer tokens, Anthropic/OpenAI API keys, JWTs, and OAuth code/refresh values from text.
 pub fn redact_oauth_secrets(input: &str) -> String {

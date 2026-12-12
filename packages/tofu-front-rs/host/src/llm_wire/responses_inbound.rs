@@ -1,6 +1,6 @@
 //! Non-streaming Responses API response → OpenAI ChatCompletion conversion
-//! and shared Responses helper predicates (`lib/llm/responses_outbound/_from_responses.py`,
-//! `_url.py`).
+//! and shared Responses helper predicates (`packages/tofu-core-rs/src/engine`,
+//! `_url`).
 
 use std::collections::{HashMap, HashSet};
 

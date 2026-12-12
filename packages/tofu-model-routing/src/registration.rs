@@ -1,6 +1,6 @@
 //! Model registration metadata validation, public read-boundary projection,
 //! missing-fact assessment, and aggregate admission — ported from
-//! `lib/model_routing/registration.py` and `lib/model_routing/domain.py:public_projection`.
+//! `packages/tofu-model-routing/src` and `packages/tofu-model-routing/src`.
 
 use std::collections::{BTreeMap, BTreeSet};
 

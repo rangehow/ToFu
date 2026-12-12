@@ -1,8 +1,8 @@
 //! Private ports of the worker-publication fence used by turn commands.
 //!
-//! `operations_pkg/_worker_jobs.py::_require_conversation_publication_claim`,
+//! `operations_pkg/_worker_jobs::_require_conversation_publication_claim`,
 //! `_live_claim`, `_starts_tool_effect` and
-//! `lib/storage/worker_process.py::process_claim_protected`; shared owner:
+//! `packages/tofu-storage-client/src`; shared owner:
 //! worker_jobs.
 
 use serde_json::Value;

@@ -214,7 +214,7 @@ Measurement: `.eval-runs/write-amp-20261113/results/ATTRIBUTION.md`.
 **Decision:**
 - The task-event row committed in the same transaction is the frame's single
   durable copy. The Attempt event names it as `eventRef: {taskId, sequence}`
-  (lib/task_replay/task_event_contract.py) instead of storing the frame.
+  (packages/tofu-turn-lifecycle/src) instead of storing the frame.
 - `ConversationSyncService.changes` resolves the name only for
   `diagnosticPayload=full` replay, one task-event point read per named frame
   (`event.list` from `sequence - 1`, limit 1). It never publishes the name.
@@ -222,7 +222,7 @@ Measurement: `.eval-runs/write-amp-20261113/results/ATTRIBUTION.md`.
 - The Attempt-event read API (`turn_lifecycle.read_events`) resolves names the
   same way before rebuilding deltas.
 - A resolved frame is the row's event without the row's persistence envelope
-  (`v`/`ignorable`, lib/event_envelope.py, `without_event_format_envelope`),
+  (`v`/`ignorable`, packages/tofu-contracts/src/generated_events_v1.rs, `without_event_format_envelope`),
   so it equals the inline frame of an unnamed event; a row newer than the
   reader is refused or skipped like any other task-event read.
 - Only frames whose row outlives conversation replay are named: the structural
@@ -267,7 +267,7 @@ payloads, so they cannot fence a paginated diagnostic read.
 
 Decision: `event.bounds` accepts the optional boolean `include_read_guard`.
 The additive `read_guard` has the exact `EVENT_READ_GUARD_CONTRACT` from
-lib/task_replay/task_event_contract.py (exported in the generated storage catalog) and an
+packages/tofu-turn-lifecycle/src (exported in the generated storage catalog) and an
 opaque 64-character hexadecimal `stamp`. Default bounds retain their old shape.
 A stamp binds one task to the selected authority's open lease. Repeat reads and
 identical event replay retain it; changed task events or retention invalidate

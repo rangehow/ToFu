@@ -408,7 +408,7 @@
 
    KEEP IN SYNC with core.js isTabletDrawerViewport() / TOFU_BP.tablet=1024 and
    the paper-mode predicate above (guarded by
-   tests/agent_core/test_breakpoint_coordination.py). */
+   frontend/src/). */
 @media(min-width:769px) and (max-width:1024px) and (pointer:coarse){
   /* Sidebar → fixed slide-over drawer (mirrors the phone drawer geometry, a
    * touch wider since a tablet has the room). */
@@ -548,10 +548,10 @@
    and never hits this, so the fix is gated on pointer:coarse. min-width:1025px
    (not a max-width…coarse predicate) keeps this ADDITIVE above the drawer band
    and preserves the single-source coarse-tablet width the coordination guard
-   (tests/agent_core/test_breakpoint_coordination.py) locks at 1024. Same compaction as the
+   (frontend/src/) locks at 1024. Same compaction as the
    ≤1024 block: move submenus + standalone launchers into the "···" sheet, pin
    the picker, and make the sheet + model dropdown reachable. Guarded by
-   tests/frontend/test_preset_dropdown_coarse_escape.py. */
+   frontend/src/. */
 @media (pointer:coarse) and (min-width:1025px){
   #submenuExtras,#submenuFlow,#submenuMode,
   #imageGenBtn,#projectBtn{display:none!important}

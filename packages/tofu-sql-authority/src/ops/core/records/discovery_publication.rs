@@ -126,7 +126,7 @@ pub(super) fn transition_review(
     read_journal(session, &prefix, |row| review.observe(row))?;
     let (state, write) = match review.transition(command.transition, now_ms().max(0) as u64) {
         Ok(result) => result,
-        Err(error) => return fail("database_conflict", &format!("Research review: {error:?}")),
+        Err(error) => return fail("database_conflict", format!("Research review: {error:?}")),
     };
     let Some(write) = write else {
         return Ok(json!({"version":version,"changed":false}));

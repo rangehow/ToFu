@@ -16,6 +16,7 @@ name = "tofu-overleaf-mcp"
 path = "src/main.rs"
 
 [dependencies]
+tofu-bytes-util = { path = "../tofu-bytes-util" }
 async-trait = "0.1"
 base64.workspace = true
 fancy-regex = "0.17"

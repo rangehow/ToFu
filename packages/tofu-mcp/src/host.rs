@@ -1,4 +1,4 @@
-//! JSON-lines host protocol: the Python binding (`lib/mcp/rust_host.py`) and
+//! JSON-lines host protocol: the Python binding (`packages/tofu-mcp/src`) and
 //! the differential tests drive the Rust MCP client through it.
 //!
 //! One JSON object per line on stdin: `{"id", "method", "params"}`. Each

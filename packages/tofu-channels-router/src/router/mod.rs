@@ -1,4 +1,4 @@
-//! Pure-Rust router domain modules (`lib/router/`).
+//! Pure-Rust router domain modules (`packages/tofu-channels-router/src/router/`).
 
 pub mod autonomy_rpc;
 pub mod decision_gate;

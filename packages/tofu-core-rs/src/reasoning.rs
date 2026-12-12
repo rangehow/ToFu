@@ -1,7 +1,7 @@
 //! Reasoning intent capture and compilation to the selected route's wire
-//! (`lib/llm/reasoning.py`: `capture_intent`, `native_intent`,
+//! (`packages/tofu-core-rs/src/engine`: `capture_intent`, `native_intent`,
 //! `resolve_reasoning_control`, `compile_reasoning`, `_apply_sampling`; the
-//! no-declaration compatibility boundary `lib/llm/_reasoning_legacy.py`).
+//! no-declaration compatibility boundary `packages/tofu-core-rs/src/engine`).
 //!
 //! Every registered catalog profile declares `reasoning.support` and takes
 //! the strict compiler, except the GPT-5.6/6 seeds whose profile only

@@ -1,8 +1,8 @@
 //! Private ports of the task-event row writer a turn frame carries:
-//! `operations_pkg/_records.py::_append_event_row` (with
-//! `turn_publication_checked=True`), `task_event_codec.py`,
-//! `lib/task_replay/persistence_projection.py` usage projection and
-//! `lib/event_envelope.py` stamp/clock. Copied from `ops/core/{codecs,events}.rs`;
+//! `operations_pkg/_records::_append_event_row` (with
+//! `turn_publication_checked=True`), `task_event_codec`,
+//! `packages/tofu-turn-lifecycle/src` usage projection and
+//! `packages/tofu-contracts/src/generated_events_v1.rs` stamp/clock. Copied from `ops/core/{codecs,events}.rs`;
 //! shared owner: core.
 
 use flate2::{Decompress, FlushDecompress, Status};
@@ -15,7 +15,7 @@ use crate::params;
 use crate::payload::{required_text_512, Payload};
 use crate::session::{Session, SqlValue};
 
-/// `lib/storage/protocol.py::MAX_FRAME_BYTES`.
+/// `packages/tofu-storage-client/src`.
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const TASK_STREAM_KIND: &str = "task";
 
@@ -37,7 +37,7 @@ fn zlib_exact(data: &[u8], expected: usize) -> Result<Vec<u8>, bool> {
     Ok(output)
 }
 
-// ── task_event_codec.py ──────────────────────────────────────────────────
+// ── task_event_codec ──────────────────────────────────────────────────
 
 const TASK_EVENT_COMPRESSION_MIN_BYTES: usize = 64 * 1024;
 const MAX_DECODED_TASK_EVENT_BYTES: usize = MAX_FRAME_BYTES;
@@ -107,7 +107,7 @@ fn decode_task_event_payload(value: &crate::session::SqlValue) -> Result<Vec<u8>
     })
 }
 
-// ── persistence_projection.py (usage projection) ─────────────────────────
+// ── persistence_projection (usage projection) ─────────────────────────
 
 const USAGE_TRANSIENT_KEYS: [&str; 3] = ["_wire_fp", "_wire_static", "_wire_routing"];
 const API_ROUND_FIELDS: [&str; 2] = ["apiRounds", "_continueApiRounds"];
@@ -171,7 +171,7 @@ fn project_usage_container(container: &Value) -> Option<Value> {
     projected.map(Value::Object)
 }
 
-// ── event_envelope.py ────────────────────────────────────────────────────
+// ── event_envelope ────────────────────────────────────────────────────
 
 const EVENT_FORMAT_VERSION: i64 = 1;
 

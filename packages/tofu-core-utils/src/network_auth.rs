@@ -1,6 +1,6 @@
 //! Pure-Rust ports for Cluster C:
-//! `lib/trusted_proxy.py`, `lib/private_hosts.py`, `lib/auth_sources.py`,
-//! `lib/netpath.py`, `lib/proxy.py`, `lib/network_routes.py`, `lib/relay_config.py`.
+//! `packages/tofu-front-rs/host/src/auth.rs`, `packages/tofu-core-utils/src/network_auth`, `packages/tofu-front-rs/host/src/routes/auth_sources.rs`,
+//! `packages/tofu-core-utils/src`, `packages/tofu-core-utils/src/network_auth`, `packages/tofu-core-utils/src`, `packages/tofu-front-rs/host/src/routes/billing.rs`.
 
 #![forbid(unsafe_code)]
 
@@ -37,7 +37,7 @@ fn url_quote_strict(s: &str) -> String {
 }
 
 // ============================================================================
-// 1. lib/trusted_proxy.py
+// 1. packages/tofu-front-rs/host/src/auth.rs
 // ============================================================================
 
 pub const MAX_SKEW_SECONDS: f64 = 60.0;
@@ -313,7 +313,7 @@ pub fn verify_principal_claim(
 }
 
 // ============================================================================
-// 2. lib/private_hosts.py
+// 2. packages/tofu-core-utils/src/network_auth
 // ============================================================================
 
 fn extract_netloc_like(raw: &str) -> String {
@@ -415,7 +415,7 @@ pub fn sanitize_private_hosts_store(store: &Value) -> Vec<Value> {
 }
 
 // ============================================================================
-// 3. lib/auth_sources.py
+// 3. packages/tofu-front-rs/host/src/routes/auth_sources.rs
 // ============================================================================
 
 const VALID_AUTH_STRATEGIES: &[&str] = &["browser_first", "cookies_replay", "public"];
@@ -783,7 +783,7 @@ pub fn with_spec_auth_source_row(
 }
 
 // ============================================================================
-// 4. lib/netpath.py
+// 4. packages/tofu-core-utils/src
 // ============================================================================
 
 const NETPATH_FAIL_THRESHOLD: i64 = 2;
@@ -1264,7 +1264,7 @@ pub fn netpath_status_summary(states: &Value, enabled: bool) -> Value {
 }
 
 // ============================================================================
-// 5. lib/proxy.py
+// 5. packages/tofu-core-utils/src/network_auth
 // ============================================================================
 
 pub const SUBSCRIPTION_HOSTS: &[&str] = &[
@@ -1840,7 +1840,7 @@ pub fn describe_proxy_route(
 }
 
 // ============================================================================
-// 6. lib/network_routes.py
+// 6. packages/tofu-core-utils/src
 // ============================================================================
 
 const PREFERRED_HYSTERESIS: f64 = 1.25;
@@ -2121,7 +2121,7 @@ pub fn export_fabric_observations(
 }
 
 // ============================================================================
-// 7. lib/relay_config.py
+// 7. packages/tofu-front-rs/host/src/routes/billing.rs
 // ============================================================================
 
 pub fn merge_relay_settings(

@@ -553,6 +553,28 @@ impl<T, R> From<Option<T>> for PublicWebRead<T, R> {
     }
 }
 
+impl PublicPageReply {
+    /// Adapt a legacy reply only when it contains the complete response.
+    pub fn into_complete_body(self) -> std::io::Result<Option<(PublicPageHead, Vec<u8>)>> {
+        use base64::Engine;
+        if self.truncated {
+            return Ok(None);
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(self.body_b64)
+            .map_err(std::io::Error::other)?;
+        Ok(Some((
+            PublicPageHead {
+                status: self.status,
+                content_type: self.content_type,
+                location: self.location,
+                content_length: Some(bytes.len() as u64),
+            },
+            bytes,
+        )))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,27 +627,5 @@ mod tests {
         ] {
             assert!(PublicPage::parse(url).is_none(), "{url}");
         }
-    }
-}
-
-impl PublicPageReply {
-    /// Adapt a legacy reply only when it contains the complete response.
-    pub fn into_complete_body(self) -> std::io::Result<Option<(PublicPageHead, Vec<u8>)>> {
-        use base64::Engine;
-        if self.truncated {
-            return Ok(None);
-        }
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(self.body_b64)
-            .map_err(std::io::Error::other)?;
-        Ok(Some((
-            PublicPageHead {
-                status: self.status,
-                content_type: self.content_type,
-                location: self.location,
-                content_length: Some(bytes.len() as u64),
-            },
-            bytes,
-        )))
     }
 }

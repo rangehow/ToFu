@@ -2036,7 +2036,7 @@ impl ResidentService {
 
     /// Start a candidate engine on a disposable authority before drain (`probe_generation`).
     ///
-    /// Replaces the retired `scripts/check_tofudb_engine_drift.py`: the
+    /// Replaces the retired `packages/tofu-xtask/src`: the
     /// candidate must initialize an empty authority and publish the current
     /// `storage.ready` protocol. User data is never opened.
     pub fn probe_generation(&self, plan: Option<&Value>, environment: &Env) -> Result<(), String> {

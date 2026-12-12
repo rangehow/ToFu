@@ -1,6 +1,6 @@
 //! Pure-Rust port of the program-view unwrapper, runner grammar engine,
 //! shell-source script extractor, and dangerous-command judge from
-//! `lib/project_mod/command_analysis.py`.
+//! `packages/tofu-project/src`.
 
 use regex::Regex;
 use std::collections::{HashMap, HashSet};

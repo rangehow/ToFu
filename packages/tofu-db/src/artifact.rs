@@ -70,7 +70,7 @@ const TOOL_RESULT_MANIFEST_MEDIA_TYPE: &str = "application/vnd.tofu.tool-result+
 /// still carries the real `resultId`; only the digest input drops it.
 ///
 /// MUST match ``_tool_result_content_digest`` in
-/// ``lib/storage_authority_sql/operations_pkg/_artifacts.py`` byte-for-byte so the
+/// ``packages/tofu-sql-authority/src`` byte-for-byte so the
 /// TofuDB authority and the SQLite sidecar mint the same CAS address for the
 /// same logical result. serde_json's map preserves sorted keys and the default
 /// serializer is compact, matching Python's

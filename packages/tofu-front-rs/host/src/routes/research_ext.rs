@@ -1,5 +1,5 @@
 //! Native Rust handlers for remaining Research Foundry write & resume routes
-//! (mirrors `routes/api_v1/research.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes`):
 //! - `PUT` `/api/v4/research/workspace`
 //! - `POST` `/api/v4/research/manuscript/scaffold`
 //! - `POST` `/api/v4/research/workspace/draft-protocol`

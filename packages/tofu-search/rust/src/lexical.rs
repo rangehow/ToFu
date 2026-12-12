@@ -1,4 +1,4 @@
-//! Port of `tofu_search/lexical.py`: tokens, matching text and query subjects.
+//! Port of `tofu_search/lexical`: tokens, matching text and query subjects.
 //!
 //! Positions are code-point indices, as in the Python oracle.
 

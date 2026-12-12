@@ -71,7 +71,7 @@
       {"id": "own_artifacts", "rule": "An artifact or slide deck the sending conversation published, by its delivery URL."},
       {"id": "owner_project_roots", "rule": "An attachment {path, project} naming one of the owner's registered project roots and a regular file inside it, read with the same no-follow snapshot and limits, recorded on the item with that project as its provenance: how a project's deliverable reaches a chat (docs/CHANNELS.md C7)."},
       {"id": "lead_worker_checkouts", "rule": "An attachment {path, worker} naming the assignment of a Worker the sending lead dispatched and a regular file in that Worker's registered checkout, read with the same no-follow snapshot and limits, recorded with that assignment as its provenance."},
-      {"id": "no_credentials", "rule": "Every file that leaves is refused when it carries a credential: a credential file by name, the exact value of a vault entry, or an issuer-documented credential format (lib/conversations/attachment_secrets.py)."}
+      {"id": "no_credentials", "rule": "Every file that leaves is refused when it carries a credential: a credential file by name, the exact value of a vault entry, or an issuer-documented credential format (packages/tofu-channels-router/src/channels/attachments.rs)."}
     ],
     "supportedPath": "Send it with channel_send from a lead: the Global Router to any thread, a Project Router to the owner's own command chat. Another project conversation reports the file's path to its lead and asks it to send; nothing sends through a platform login of its own."
   },
@@ -117,13 +117,13 @@
     "signal": ["auth_required", "runtime_missing", "rate_limited", "disconnected", "displaced"]
   },
   "x-threadKeyCodecs": {
-    "description": "How the core turns a ThreadRef into today's thread key <channel>:<kind>:<id> (docs/CHANNELS.md Vocabulary). digits: the platform ID verbatim (大象 IDs are digits). github_issue: github:<owner>/<repo>#<number>, lowercased. base32: the platform ID as unpadded lowercase RFC 4648 base32 (lib/channels/bots/ids.py); every channel added after v1 uses it.",
+    "description": "How the core turns a ThreadRef into today's thread key <channel>:<kind>:<id> (docs/CHANNELS.md Vocabulary). digits: the platform ID verbatim (大象 IDs are digits). github_issue: github:<owner>/<repo>#<number>, lowercased. base32: the platform ID as unpadded lowercase RFC 4648 base32 (packages/tofu-channels-router/src/channels/codec.rs); every channel added after v1 uses it.",
     "dx": "digits",
     "github": "github_issue",
     "default": "base32"
   },
   "x-externalIds": {
-    "description": "How the core derives the event's ordered external ID (the store's event key and the thread watermark) from MessageRef, reproducing today's IDs: seq verbatim when the adapter supplies it (大象 snowflakes; GitHub's time-kind-id composite); otherwise <platform epoch seconds, 10 digits><22 digits of sha256(message.id)> (lib/channels/bots/ids.py), recorded under (channel, message.id) at its first sighting (ChannelStore.provider_message_id, CAS create) so that a quote or a change naming the message by that ID finds its record (docs/CHANNEL_PROTOCOL.md P16); when the platform sends no time, that first sighting's time mints it once.",
+    "description": "How the core derives the event's ordered external ID (the store's event key and the thread watermark) from MessageRef, reproducing today's IDs: seq verbatim when the adapter supplies it (大象 snowflakes; GitHub's time-kind-id composite); otherwise <platform epoch seconds, 10 digits><22 digits of sha256(message.id)> (packages/tofu-channels-router/src/channels/codec.rs), recorded under (channel, message.id) at its first sighting (ChannelStore.provider_message_id, CAS create) so that a quote or a change naming the message by that ID finds its record (docs/CHANNEL_PROTOCOL.md P16); when the platform sends no time, that first sighting's time mints it once.",
     "secondsDigits": 10,
     "digestDigits": 22
   },

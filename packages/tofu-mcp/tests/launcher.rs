@@ -1,6 +1,6 @@
 //! Launcher pieces that need no Python: the bridge reads a tool's input schema
 //! under either SDK spelling (`_tool_input_schema`, the 2026-08-06 outage pin
-//! of tests/mcp_protocol/test_mcp_sdk_pin_bounded.py), and the isolated
+//! of packages/tofu-mcp/tests), and the isolated
 //! vendored launch argv with its exact-pin cutoff exemptions.
 
 use serde_json::json;

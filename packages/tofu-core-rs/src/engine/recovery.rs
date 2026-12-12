@@ -171,7 +171,7 @@ pub fn verify_process_dead(pid: u32) -> Result<(), RecoveryError> {
     }
 }
 
-/// Checked storage-issued successor relation (`dispatch_contract.py::AcceptedResumeLineage`).
+/// Checked storage-issued successor relation (`dispatch_contract::AcceptedResumeLineage`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedRecoveryLineage {
     pub owner_user_id: u64,
@@ -530,7 +530,7 @@ pub struct SuccessorLineageTarget<'a> {
 }
 
 /// Validate the storage-issued accepted successor lineage against the source
-/// Attempt and current Turn head (`dispatch_contract.py::read_accepted_resume_lineage`).
+/// Attempt and current Turn head (`dispatch_contract::read_accepted_resume_lineage`).
 pub fn validate_accepted_successor_lineage(
     target: SuccessorLineageTarget<'_>,
     successor_attempt: &Value,

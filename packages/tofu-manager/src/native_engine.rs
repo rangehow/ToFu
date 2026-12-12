@@ -3,13 +3,13 @@
 //!
 //! Ports the manager-owned surface of these historical Python owners; the
 //! Python tree and its engine-certification writer were retired on 2026-12-05:
-//! - `serverctl_pkg/native_engine.py` (`source_fingerprint`,
+//! - `packages/tofu-manager/src` (`source_fingerprint`,
 //!   `storage_contract_sha256`, `retention_refusal`, `engine_input_paths`,
 //!   `managed_engine_destination`)
-//! - `serverctl_pkg/native_storage_service.py` (`retain_known_good`,
+//! - `packages/tofu-manager/src` (`retain_known_good`,
 //!   `restore_known_good`)
-//! - `scripts/deploy_tofudb_engine.py` (`deploy`)
-//! - `serverctl_pkg/store_features.py` (`require_readable`)
+//! - `packages/tofu-xtask/src` (`deploy`)
+//! - `packages/tofu-manager/src` (`require_readable`)
 
 use crate::certification::{self, is_sha256, sha256_file};
 use crate::child::{self, Spec};
@@ -998,7 +998,7 @@ fn append_audit_event(project: &Path, event: &str, details: Value) {
     }
 }
 
-/// Exact port of `serverctl_pkg/store_features.py::require_readable`.
+/// Exact port of `packages/tofu-manager/src`.
 pub fn store_features_require_readable(
     project: &Path,
     binary: &Path,
@@ -1088,7 +1088,7 @@ pub fn store_features_require_readable(
     Err(message)
 }
 
-/// Exact port of `scripts/deploy_tofudb_engine.py::deploy` as invoked by
+/// Exact port of `packages/tofu-xtask/src` as invoked by
 /// `NativeStorageService.deploy_engine`.
 pub fn deploy_engine(
     project: &Path,

@@ -1,6 +1,6 @@
 //! Native Rust handlers for OAuth status, device-login, Antigravity, reset-offer,
-//! and subscription account commands (mirrors `routes/api_v1/oauth.py` +
-//! `routes/api_v1/oauth_accounts.py`):
+//! and subscription account commands (mirrors `packages/tofu-front-rs/host/src/routes` +
+//! `packages/tofu-front-rs/host/src/routes`):
 //! - `GET` / `HEAD` `/api/v4/oauth/status`
 //! - `GET` / `HEAD` `/api/v4/oauth/device-login`
 //! - `POST` `/api/v4/oauth/device-login`

@@ -594,17 +594,7 @@ pub struct SupersedeResult {
     pub superseded: ProjectMemoryItem,
 }
 
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
+pub use tofu_bytes_util::sha256_hex;
 
 pub fn normalize_fingerprint_text(text: &str) -> String {
     text.split_whitespace()

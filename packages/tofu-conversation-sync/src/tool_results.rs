@@ -1,6 +1,6 @@
 //! Snapshot-only lazy read-tool output and exact owner/revision detail decoding,
 //! plus tool-effect row lookup planning. Ported from
-//! `lib/conversation_sync/tool_results.py` and `lib/conversation_sync/tool_effects.py`.
+//! `packages/tofu-conversation-sync/src` and `packages/tofu-conversation-sync/src`.
 
 use std::collections::{HashMap, HashSet};
 

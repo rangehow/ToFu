@@ -1,5 +1,5 @@
 //! Flow child accounting: settled invocation -> phase -> distinct run summary
-//! (`lib/orchestration/usage_accounting.py`).
+//! (`packages/tofu-orchestration/src`).
 
 use serde_json::{json, Map, Value};
 

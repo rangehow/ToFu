@@ -433,7 +433,7 @@ const ACCOUNT_FIELDS: &[&str] = &[
     "subject_fingerprint",
 ];
 
-/// Validate and sort `subscription_accounts` rows (exact parity with `subscription_accounts.py`).
+/// Validate and sort `subscription_accounts` rows (exact parity with `subscription_accounts`).
 pub fn normalize_accounts(rows: &Value) -> Result<Vec<Value>, RoutingError> {
     let invalid =
         || RoutingError::routing("Invalid subscription account metadata").with_field(ACCOUNT_FIELD);

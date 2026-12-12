@@ -1,5 +1,5 @@
 //! Owned Overleaf MCP capability verification, source selection, binding,
-//! chunk planning/verification, and receipt assembly (`overleaf_capabilities.py`, `overleaf.py`).
+//! chunk planning/verification, and receipt assembly (`overleaf_capabilities`, `overleaf`).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;

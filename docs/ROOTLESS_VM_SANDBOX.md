@@ -431,7 +431,7 @@ ratio from observed provider token counts, with an additional fixed 2,048-token
 margin for serialization variance.
 
 ```bash
-python scripts/rootless_terminal_bench_21.py write-config \
+python packages/tofu-runtime-ops/tests write-config \
   --tasks-root /absolute/terminal-bench/tasks \
   --assets-root $TOFU_EVAL_ROOT/tb21/assets \
   --control-root $TOFU_EVAL_ROOT/tb21/control \
@@ -453,7 +453,7 @@ python scripts/rootless_terminal_bench_21.py write-config \
   --top-p 0.95 \
   --runtime-timeout-multiplier 4
 
-python scripts/rootless_terminal_bench_21.py run \
+python packages/tofu-runtime-ops/tests run \
   --harbor /absolute/harbor \
   --config $TOFU_EVAL_ROOT/tb21/control/deepseek-v4-attempt-1.json
 ```
@@ -473,7 +473,7 @@ configs from the current audited ledger instead of maintaining a static retry
 list:
 
 ```bash
-python scripts/rootless_terminal_bench_21.py write-retry-configs \
+python packages/tofu-runtime-ops/tests write-retry-configs \
   $TOFU_EVAL_ROOT/tb21/jobs/deepseek-v4-attempt-* \
   --tasks-root /absolute/terminal-bench/tasks \
   --template $TOFU_EVAL_ROOT/tb21/control/deepseek-v4-attempt-1.json \
@@ -527,7 +527,7 @@ Collect portable, privacy-safe trajectories and matching root-cause records
 after any run:
 
 ```bash
-python scripts/rootless_terminal_bench_21.py collect-trajectories \
+python packages/tofu-runtime-ops/tests collect-trajectories \
   $TOFU_EVAL_ROOT/tb21/jobs/deepseek-v4-attempt-1 \
   --output-root $TOFU_EVAL_ROOT/tb21/trajectory-bundle \
   --expected-model deepseek-v4-flash-meituan

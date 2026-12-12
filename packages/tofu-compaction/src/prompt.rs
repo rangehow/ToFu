@@ -1,4 +1,4 @@
-//! Layer 2 summary prompt templates & input formatting (`_layer2/_prompt.py`).
+//! Layer 2 summary prompt templates & input formatting (`_layer2/_prompt`).
 
 use std::sync::OnceLock;
 

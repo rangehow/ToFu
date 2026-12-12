@@ -33,7 +33,7 @@
       "functions": 48,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-ops-tools"
+        "packages/tofu-runtime-ops"
       ],
       "note": "Android runtime archive/artifact and profile-save suites."
     },
@@ -91,7 +91,7 @@
       "functions": 0,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-channel-stdio"
+        "packages/tofu-channels-router"
       ],
       "note": "Channel-stdio differential oracle replaced by the Rust crate suites."
     },
@@ -154,7 +154,6 @@
       "functions": 963,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-agent-core",
         "packages/tofu-core-rs"
       ],
       "note": "Agent budget, stream and tool-effect suites."
@@ -165,7 +164,7 @@
       "functions": 39,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-lib-tail",
+        "packages/tofu-core-utils",
         "packages/tofu-core-rs"
       ],
       "note": "Agent verdict/execution surfaces in lib-tail and core engine tests."
@@ -209,7 +208,7 @@
       "functions": 11,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-server-platform"
+        "packages/tofu-server"
       ],
       "note": "Application assembly suites."
     },
@@ -219,7 +218,7 @@
       "functions": 33,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-server-platform"
+        "packages/tofu-server"
       ],
       "note": "Boot gates and orchestrator health probes in assembly suites."
     },
@@ -304,7 +303,7 @@
       "functions": 163,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-server-platform",
+        "packages/tofu-server",
         "packages/tofu-core-utils"
       ],
       "note": "Background service supervision and durable-worker suites."
@@ -315,7 +314,7 @@
       "functions": 90,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-ops-tools",
+        "packages/tofu-core-rs",
         "packages/tofu-runtime-ops"
       ],
       "note": "Benchmark usage and harness-profile suites."
@@ -409,7 +408,7 @@
       "decision": "replaced",
       "suites": [
         "packages/tofu-model-routing",
-        "packages/tofu-llm"
+        "packages/tofu-core-rs"
       ],
       "note": "BYO provider admission and routing suites."
     },
@@ -419,7 +418,6 @@
       "functions": 662,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-llm",
         "packages/tofu-core-rs"
       ],
       "note": "Prompt-cache accounting and engine cache-reuse suites."
@@ -438,8 +436,7 @@
       "functions": 386,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-channels-router",
-        "packages/tofu-channel-stdio"
+        "packages/tofu-channels-router"
       ],
       "note": "Channel router, platform sender and stdio differential suites."
     },
@@ -449,7 +446,7 @@
       "functions": 54,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-server-platform",
+        "packages/tofu-server",
         "packages/tofu-manager"
       ],
       "note": "Fault watchdog, restart notice and manager restart suites."
@@ -471,7 +468,7 @@
       "functions": 2,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-ops-tools"
+        "packages/tofu-runtime-ops"
       ],
       "note": "CI/workflow and git-hygiene checks live in ops-tools script suites."
     },
@@ -513,7 +510,7 @@
       "functions": 365,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-tasks-runtime",
+        "packages/tofu-tasks",
         "packages/tofu-core-rs"
       ],
       "note": "Context composer, model-context and tool-context suites."
@@ -524,7 +521,7 @@
       "functions": 18,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-execution-host",
+        "packages/tofu-server",
         "packages/tofu-front-rs"
       ],
       "note": "Execution-host control and HTTP control-route suites."
@@ -589,7 +586,7 @@
       "functions": 66,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-tasks-core",
+        "packages/tofu-tasks",
         "packages/tofu-core-utils"
       ],
       "note": "Cost projection and cost-experiment suites."
@@ -600,7 +597,7 @@
       "functions": 69,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-core-lib"
+        "packages/tofu-core-utils"
       ],
       "note": "Credential vault and atomic staging suites."
     },
@@ -630,7 +627,7 @@
       "functions": 146,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-ops-tools",
+        "packages/tofu-cli",
         "packages/tofu-manager"
       ],
       "note": "Helm/deploy checks and manager lifecycle suites."
@@ -652,8 +649,7 @@
       "decision": "replaced",
       "suites": [
         "packages/tofu-runtime-ops",
-        "packages/tofu-node",
-        "packages/tofu-ops-tools"
+        "packages/tofu-node"
       ],
       "note": "Desktop runtime, node GUI and desktop tooling suites."
     },
@@ -673,7 +669,7 @@
       "functions": 370,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-llm",
+        "packages/tofu-core-rs",
         "packages/tofu-runtime-ops",
         "packages/tofu-cli"
       ],
@@ -685,8 +681,7 @@
       "functions": 40,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-knowledge-studio",
-        "packages/tofu-lib-tail"
+        "packages/tofu-knowledge-studio"
       ],
       "note": "Document parser and docs-PDF suites."
     },
@@ -696,8 +691,7 @@
       "functions": 91,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-server",
-        "packages/tofu-execution-host"
+        "packages/tofu-server"
       ],
       "note": "End-to-end resident and storage-backed integration suites."
     },
@@ -828,7 +822,7 @@
       "functions": 7,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-server-platform"
+        "packages/tofu-server"
       ],
       "note": "Filesystem keepalive is covered by server shutdown/keepalive suites."
     },
@@ -839,7 +833,7 @@
       "decision": "replaced",
       "suites": [
         "packages/tofu-business-domains",
-        "packages/tofu-tasks-runtime"
+        "packages/tofu-tasks"
       ],
       "note": "Goal/checklist domain lives in tofu-business-domains goal_runs and task runtime context tests."
     },
@@ -849,7 +843,7 @@
       "functions": 32,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-ops-tools"
+        "packages/tofu-paper"
       ],
       "note": "Golden-document generation is covered by ops-tools script suites."
     },
@@ -859,7 +853,7 @@
       "functions": 55,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-ops-tools",
+        "packages/tofu-front-rs/host",
         "packages/tofu-knowledge-studio"
       ],
       "note": "Locale generation plus translation/copy suites."
@@ -903,7 +897,7 @@
       "functions": 19,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-llm"
+        "packages/tofu-core-rs"
       ],
       "note": "Image generation facade and LLM image suites."
     },
@@ -924,8 +918,7 @@
       "functions": 52,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-core-utils",
-        "packages/tofu-core-lib"
+        "packages/tofu-core-utils"
       ],
       "note": "Atomic JSON stores and vault API utilities."
     },
@@ -963,7 +956,7 @@
       "functions": 62,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-tasks-runtime",
+        "packages/tofu-tasks",
         "packages/tofu-turn-lifecycle"
       ],
       "note": "Approval gate and persistence suites."
@@ -974,7 +967,7 @@
       "functions": 1481,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-llm"
+        "packages/tofu-core-rs"
       ],
       "note": "LLM adapter, cache and diagnostic suites."
     },
@@ -984,7 +977,7 @@
       "functions": 730,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-llm-dispatch"
+        "packages/tofu-core-rs"
       ],
       "note": "Dispatch contention, pause/escalation and catalog suites."
     },
@@ -994,7 +987,7 @@
       "functions": 68,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-llm"
+        "packages/tofu-core-rs"
       ],
       "note": "LLM error classification and recovery suites."
     },
@@ -1014,7 +1007,7 @@
       "functions": 220,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-server-platform"
+        "packages/tofu-server"
       ],
       "note": "Local-serve discovery, proxy and browser-extension boundary suites."
     },
@@ -1024,7 +1017,7 @@
       "functions": 212,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-server-platform"
+        "packages/tofu-server"
       ],
       "note": "Audit-log rotation and non-blocking logging suites."
     },
@@ -1044,8 +1037,7 @@
       "functions": 733,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-mcp",
-        "packages/tofu-ops-tools"
+        "packages/tofu-mcp"
       ],
       "note": "MCP protocol, managed search and Overleaf MCP suites."
     },
@@ -1066,7 +1058,7 @@
       "functions": 42,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-core-lib",
+        "packages/tofu-core-utils",
         "packages/tofu-front-rs"
       ],
       "note": "Queue state/RPC plus front-host queue-route suites."
@@ -1077,7 +1069,7 @@
       "functions": 1072,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-ops-tools",
+        "packages/tofu-runtime-ops",
         "packages/tofu-contracts",
         "packages/tofu-xtask"
       ],
@@ -1089,7 +1081,7 @@
       "functions": 61,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-ops-tools",
+        "packages/tofu-front-rs/host",
         "tests"
       ],
       "note": "Android proot/profile suites plus retained frontend mobile JS tests."
@@ -1162,8 +1154,8 @@
       "functions": 21,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-server-platform",
-        "packages/tofu-llm"
+        "packages/tofu-server",
+        "packages/tofu-core-rs"
       ],
       "note": "Logging/metrics and LLM diagnostic suites."
     },
@@ -1202,7 +1194,7 @@
       "decision": "replaced",
       "suites": [
         "packages/tofu-orchestration",
-        "packages/tofu-tasks-runtime",
+        "packages/tofu-tasks",
         "packages/tofu-server"
       ],
       "note": "Orchestration engine and control-plane suites, including server orchestration-control tests."
@@ -1222,7 +1214,6 @@
       "decision": "replaced",
       "suites": [
         "packages/tofu-paper",
-        "packages/tofu-paper-build",
         "packages/tofu-front-rs",
         "packages/tofu-server"
       ],
@@ -1244,7 +1235,7 @@
       "functions": 5,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-lib-tail"
+        "packages/tofu-knowledge-studio"
       ],
       "note": "PDF relayout is covered by lib-tail docs_pdf suites."
     },
@@ -1264,7 +1255,7 @@
       "functions": 10,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-ops-tools"
+        "packages/tofu-project"
       ],
       "note": "Performance measurements are now covered by ops-tools benchmark/metrics scripts, not a Python runner."
     },
@@ -1286,7 +1277,7 @@
       "decision": "replaced",
       "suites": [
         "packages/tofu-core-utils",
-        "packages/tofu-tasks-core"
+        "packages/tofu-tasks"
       ],
       "note": "Pricing tables and cost projection suites."
     },
@@ -1296,7 +1287,7 @@
       "functions": 22,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-core-lib",
+        "packages/tofu-core-utils",
         "packages/tofu-front-rs"
       ],
       "note": "Private-host network authorization and config-surface suites."
@@ -1307,7 +1298,7 @@
       "functions": 144,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-server-platform"
+        "packages/tofu-server"
       ],
       "note": "Production assembly and research workflow suites."
     },
@@ -1318,7 +1309,6 @@
       "decision": "replaced",
       "suites": [
         "packages/tofu-project",
-        "packages/tofu-workspace",
         "packages/tofu-node"
       ],
       "note": "Project lanes, workspace isolation and node project-command suites."
@@ -1330,7 +1320,7 @@
       "decision": "replaced",
       "suites": [
         "packages/tofu-front-rs",
-        "packages/tofu-lib-tail"
+        "packages/tofu-core-utils"
       ],
       "note": "Deliverable proof routes and replay/execution suites."
     },
@@ -1361,7 +1351,7 @@
       "decision": "replaced",
       "suites": [
         "packages/tofu-front-rs",
-        "packages/tofu-llm"
+        "packages/tofu-core-rs"
       ],
       "note": "Provider routes and LLM adapter suites."
     },
@@ -1371,7 +1361,7 @@
       "functions": 176,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-server-platform",
+        "packages/tofu-server",
         "packages/tofu-resource-fabric"
       ],
       "note": "Proxy control, network policy and reachability suites."
@@ -1393,7 +1383,7 @@
       "functions": 25,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-server-platform",
+        "packages/tofu-server",
         "packages/tofu-front-rs"
       ],
       "note": "Rate-limit store and request-gate suites."
@@ -1404,7 +1394,7 @@
       "functions": 0,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-server-platform"
+        "packages/tofu-server"
       ],
       "note": "Rate-limit store lives in server-platform/logging_pkg/rate_limit."
     },
@@ -1424,7 +1414,7 @@
       "functions": 144,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-ops-tools",
+        "packages/tofu-cli",
         "packages/tofu-runtime-ops",
         "packages/tofu-manager"
       ],
@@ -1527,7 +1517,7 @@
       "decision": "replaced",
       "suites": [
         "packages/tofu-runtime",
-        "packages/tofu-server-platform"
+        "packages/tofu-server"
       ],
       "note": "Data-layout separation and path-policy suites."
     },
@@ -1553,7 +1543,7 @@
       "functions": 32,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-server-platform"
+        "packages/tofu-server"
       ],
       "note": "Runtime state-store and backend suites."
     },
@@ -1631,8 +1621,7 @@
       "decision": "replaced",
       "suites": [
         "packages/tofu-server",
-        "packages/tofu-front-rs",
-        "packages/tofu-server-platform"
+        "packages/tofu-front-rs"
       ],
       "note": "Server, front-door and platform assembly suites."
     },
@@ -1642,7 +1631,7 @@
       "functions": 40,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-server-platform"
+        "packages/tofu-server"
       ],
       "note": "Instance-lock and boot recovery suites."
     },
@@ -1661,7 +1650,7 @@
       "decision": "replaced",
       "suites": [
         "packages/tofu-manager",
-        "packages/tofu-server-platform"
+        "packages/tofu-server"
       ],
       "note": "Restart/reexec and write-freshness suites."
     },
@@ -1671,7 +1660,7 @@
       "functions": 2,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-server-platform"
+        "packages/tofu-server"
       ],
       "note": "TLS configuration and SAN handling live in server-platform/server/tls."
     },
@@ -1681,7 +1670,7 @@
       "functions": 8,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-server-platform"
+        "packages/tofu-server"
       ],
       "note": "Serving-loop and restart-settlement suites."
     },
@@ -1753,7 +1742,7 @@
       "functions": 36,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-server-platform",
+        "packages/tofu-server",
         "packages/tofu-manager"
       ],
       "note": "Server assembly and startup boundary suites."
@@ -1776,7 +1765,6 @@
       "suites": [
         "packages/tofu-db",
         "packages/tofu-sql-authority",
-        "packages/tofu-storage-ops",
         "packages/tofu-storage-client"
       ],
       "note": "Native TofuDB, SQL authority, migration and storage-client suites."
@@ -1797,7 +1785,7 @@
       "functions": 16,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-core-lib",
+        "packages/tofu-core-utils",
         "packages/tofu-oauth"
       ],
       "note": "Codex quota/usage facts and account-usage suites."
@@ -1816,7 +1804,7 @@
       "functions": 840,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-swarm",
+        "packages/tofu-orchestration",
         "packages/tofu-server"
       ],
       "note": "Swarm DAG, harness store and dispatch suites."
@@ -1827,9 +1815,7 @@
       "functions": 4823,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-tasks-runtime",
-        "packages/tofu-tasks-core",
-        "packages/tofu-tasks-handlers",
+        "packages/tofu-tasks",
         "packages/tofu-server"
       ],
       "note": "Task admission, round loop, handlers and resident routes are covered by the split Rust task crates and server suites."
@@ -1851,7 +1837,7 @@
       "decision": "replaced",
       "suites": [
         "packages/tofu-business-domains",
-        "packages/tofu-agent-core"
+        "packages/tofu-core-rs"
       ],
       "note": "Agent headless producer and protocol suites."
     },
@@ -1872,7 +1858,7 @@
       "decision": "replaced",
       "suites": [
         "packages/tofu-compaction",
-        "packages/tofu-mcp-and-tooling"
+        "packages/tofu-mcp"
       ],
       "note": "Token counting is covered by compaction and MCP/tooling suites."
     },
@@ -1914,7 +1900,7 @@
       "decision": "replaced",
       "suites": [
         "packages/tofu-core-rs",
-        "packages/tofu-mcp-and-tooling"
+        "packages/tofu-mcp"
       ],
       "note": "Tool-result projection and MCP/tooling adapter suites."
     },
@@ -1925,7 +1911,6 @@
       "decision": "replaced",
       "suites": [
         "packages/tofu-core-rs",
-        "packages/tofu-tools",
         "packages/tofu-mcp"
       ],
       "note": "Engine tools, tool registry and MCP bridge suites."
@@ -1937,7 +1922,7 @@
       "decision": "replaced",
       "suites": [
         "packages/tofu-business-domains",
-        "packages/tofu-lib-tail"
+        "packages/tofu-core-utils"
       ],
       "note": "ATIF trajectory and agent execution suites."
     },
@@ -1967,7 +1952,7 @@
       "functions": 21,
       "decision": "replaced",
       "suites": [
-        "packages/tofu-llm"
+        "packages/tofu-core-rs"
       ],
       "note": "Generic Python TTL helper was retired; Rust owners use typed crate-local caches, exercised by LLM cache tests."
     },

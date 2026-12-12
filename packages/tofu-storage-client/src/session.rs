@@ -1,4 +1,4 @@
-//! One authenticated storage.v2 connection (`tofu_db/wire.py::StorageV2Session`).
+//! One authenticated storage.v2 connection (`tofu_db/wire::StorageV2Session`).
 //!
 //! Frames and message types live in `tofu_contracts::storage_protocol`; this
 //! module owns the client half of the session contract: Hello exactly once,
@@ -22,7 +22,7 @@ use tofu_contracts::storage_protocol::{
     MAX_BLOB_CHUNK_BYTES, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
 };
 
-/// A transport-level outcome, classified by the client (`wire.py` exception types).
+/// A transport-level outcome, classified by the client (`wire` exception types).
 #[derive(Debug)]
 pub enum TransportError {
     /// `StorageV2Error`: a classified failure response (here: a refused Hello).
@@ -262,7 +262,7 @@ fn connect_from_alternate_loopback(target: SocketAddr, timeout: Duration) -> io:
     }
 }
 
-/// `tofu_db/_loopback.py::create_connection`: connect once; a Linux loopback
+/// `tofu_db/_loopback::create_connection`: connect once; a Linux loopback
 /// tuple exhaustion retries from 127.0.0.2, whose tuple pool is independent.
 /// No Hello or request has been sent when that recovery runs.
 pub(crate) fn connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
@@ -340,7 +340,7 @@ impl SessionStream {
         }
     }
 
-    fn into_interrupt_socket(&self) -> io::Result<InterruptSocket> {
+    fn clone_interrupt_socket(&self) -> io::Result<InterruptSocket> {
         match self {
             Self::Tcp(s) => Ok(InterruptSocket::Tcp(s.try_clone()?)),
             #[cfg(unix)]
@@ -491,7 +491,7 @@ impl Session {
         stream.set_write_timeout(Some(timeout))?;
         // A cold connect is cancellable too: the caller's Stop must release a
         // peer that accepted the stream but never answered Hello.
-        let interrupt = stream.into_interrupt_socket().ok();
+        let interrupt = stream.clone_interrupt_socket().ok();
         let _binding = match (cancellation, interrupt) {
             (Some(cancellation), Some(handle)) => Some(cancellation.bind(handle)),
             _ => None,
@@ -553,7 +553,7 @@ impl Session {
 
     /// A clone of the socket that `shutdown` wakes an in-flight exchange with.
     pub fn interrupt_handle(&self) -> io::Result<InterruptSocket> {
-        self.stream.into_interrupt_socket()
+        self.stream.clone_interrupt_socket()
     }
 
     /// Idle receive readiness: the daemon never speaks first, so buffered
@@ -574,7 +574,7 @@ impl Session {
         if self.counter == 0 {
             self.counter = 1;
         }
-        // Exactly the bytes wire.py sends: never all-zero, 16 bytes.
+        // Exactly the bytes wire sends: never all-zero, 16 bytes.
         let mut correlation = [0u8; 16];
         correlation[..10].copy_from_slice(b"tofu-diff-");
         correlation[10..14].copy_from_slice(&self.counter.to_be_bytes());

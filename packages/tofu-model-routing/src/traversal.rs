@@ -1,7 +1,7 @@
 //! Pure-Rust candidate authorization, offering × deployment × credential × account
 //! traversal, ranking, and model-fallback compilation — zero CPython dependency.
 //!
-//! Ported from `lib/model_routing/candidate_compiler.py` and `src/traversal_py.rs`.
+//! Ported from `packages/tofu-model-routing/src` and `src/traversal_py.rs`.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};

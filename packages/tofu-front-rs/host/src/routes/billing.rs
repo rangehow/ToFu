@@ -1,5 +1,5 @@
 //! Native Rust handlers for ALL API v4 billing routes (13/13 = 100% of
-//! `routes/api_v1/billing.py` + `lib/billing/`):
+//! `packages/tofu-front-rs/host/src/routes` + `packages/tofu-business-domains/src/billing/`):
 //! - `GET` / `HEAD` `/api/v4/billing/wallet`
 //! - `GET` / `HEAD` `/api/v4/billing/ledger`
 //! - `GET` / `HEAD` `/api/v4/billing/redeem-codes`
@@ -1448,7 +1448,7 @@ async fn handle_put_pricing(
             "models": saved_obj.get("models").cloned().unwrap_or_else(|| json!({})),
             "version": saved_obj.get("version").cloned().unwrap_or_else(|| json!(1)),
             "unit": "micro_credits_per_mtok",
-            "note": "Per-model rates are read-only here; they are authoritative in lib/pricing.py. Only default_margin is editable.",
+            "note": "Per-model rates are read-only here; they are authoritative in packages/tofu-core-utils/src/pricing/. Only default_margin is editable.",
         }),
         request_id,
     )

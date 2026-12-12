@@ -1,7 +1,7 @@
 //! Coordinator continuation context rendering, ownership projection,
-//! subject extraction, wake replay elision (`coordinator_continuation.py`),
-//! work evidence phase derivation (`coordinator_work_evidence.py`), and
-//! progress evidence helpers (`coordinator_progress_evidence.py`).
+//! subject extraction, wake replay elision (`coordinator_continuation`),
+//! work evidence phase derivation (`coordinator_work_evidence`), and
+//! progress evidence helpers (`coordinator_progress_evidence`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -1014,7 +1014,7 @@ pub fn replay_wake_inputs_apply(
     json!({"edits": edits})
 }
 
-// ── coordinator_work_evidence.py & coordinator_progress_evidence.py ────────
+// ── coordinator_work_evidence & coordinator_progress_evidence ────────
 
 pub fn unknown_work_evidence() -> Value {
     json!({

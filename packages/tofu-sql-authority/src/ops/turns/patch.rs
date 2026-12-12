@@ -1,4 +1,4 @@
-//! Private port of `lib/turn_projection_patch.py`: revision patches
+//! Private port of `packages/tofu-core-utils/src/turn_projection.rs`: revision patches
 //! (`build_projection_patch`, `apply_projection_patch`,
 //! `is_text_projection_patch`).
 

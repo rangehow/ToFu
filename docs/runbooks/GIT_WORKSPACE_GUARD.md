@@ -26,7 +26,7 @@ for lease reasons: `run_command` (foreground, interactive and background),
 `write_file`, `edit_file` and the other write tools, uploads, declared local
 paths of MCP tools and project-dispatch file tools. What remains:
 
-- The Git guard (`git_guard.py`, "Git classification and presence" below):
+- The Git guard (`git_guard`, "Git classification and presence" below):
   tree-destroying Git (stash, checkout or switch of branches, reset --hard,
   clean, restore and the other classes) is refused while other conversations
   are active, with the existing receipts and approval flow. It is the only
@@ -34,7 +34,7 @@ paths of MCP tools and project-dispatch file tools. What remains:
 - Access control, which is not locking: read-only roots, path authorization
   and registered roots, the isolated-workspace target refusal
   (`workspace_delivery.workspace_target_refusal`), approvals and sandboxing.
-- Atomicity of one file edit: `file_edit_mutex.py` holds an in-process mutex
+- Atomicity of one file edit: `file_edit_mutex` holds an in-process mutex
   per resolved path for exactly one write call's read-modify-write, never
   across commands or tool calls, so two concurrent edits of one file both
   apply. Write freshness still refuses a stale observed version, and a target
@@ -46,7 +46,7 @@ paths of MCP tools and project-dispatch file tools. What remains:
 
 Removed: claim derivation and fences for commands (`command_write_lease_claims`,
 the `[CommandAdmission] fence` log line), per-command metadata release
-(`command_lease_lifetime.py`, `command_lease_exec.py`), the
+(`command_lease_lifetime`, `command_lease_exec`), the
 `workspace-target-unresolved`, `workspace-cwd-ambiguous`,
 `workspace-lease-background-unsupported` and `workspace-self-blocked`
 refusals, file leases of the write tools, MCP local-path leases, admission
@@ -100,7 +100,7 @@ for 6 s):
 |---|---|---|---|
 | `echo fresh > out.txt && git add out.txt` | another task's `sleep 6 > "$PWD/long.out"` | 6,290 ms | 14 ms |
 | `R=$PWD; git -C $R log --oneline -1` | the same | 6,060 ms | 17 ms |
-| `L=lib; sed -n 1p $L/x1.py` | the same | 6,034 ms | 13 ms |
+| `L=lib; sed -n 1p $L/x1` | the same | 6,034 ms | 13 ms |
 | `edit_file`, one line | the same | 6,096 ms | 273 ms |
 | `edit_file`, one line | internal whole-checkout lease | 6,105 ms | 168 ms |
 | `echo fresh > out.txt && git add out.txt` | none | 328 ms | 14 ms |
@@ -116,10 +116,10 @@ Verification: the owning crate's test suite
 misclassified read shapes and the write tools beside an internal writer, two
 concurrent `edit_file` calls on one file, read-only roots, and the Git guard
 for stash, checkout, switch, reset --hard and clean),
-`test_command_execution_preparation.py`, `test_git_read_hardening.py`,
-`test_network_probe_lease.py` (execution plans), `test_file_scoped_write_lease.py`
-and `test_file_scoped_upload_target.py` (edit mutex), the Git guard suites and
-the internal lease suites (`test_workspace_lease*.py`).
+`test_command_execution_preparation`, `test_git_read_hardening`,
+`test_network_probe_lease` (execution plans), `test_file_scoped_write_lease`
+and `test_file_scoped_upload_target` (edit mutex), the Git guard suites and
+the internal lease suites (`packages/tofu-project/tests/`).
 
 ## Automatic Git maintenance never runs inside commands
 
@@ -136,7 +136,7 @@ Decision: every model command (`run_command`, interactive and frozen-input
 runs) and every internal Git call through `git_policy_environment()` carries
 `'gc.auto=0' 'maintenance.auto=false' 'gc.autoDetach=false'
 'maintenance.autoDetach=false'` in `GIT_CONFIG_PARAMETERS`
-(lib/git_runtime.py). An explicit `git -c gc.auto=N` still wins and stays in
+(packages/tofu-project/src/git_lanes_engine.rs). An explicit `git -c gc.auto=N` still wins and stays in
 the foreground. Pytest drops the inherited value before importing the project
 ([`TESTING_STRATEGY.md`](../TESTING_STRATEGY.md), "Inherited Git selection
 environment"); the server's own environment never carries it, so its admission
@@ -251,7 +251,7 @@ and Git guard classification; none of it decides whether a command may start:
    `cd /abs/$NAME` at the start of a literal loop body for Git target
    resolution.
 5. `GIT_CONFIG_PARAMETERS` holding exactly the maintenance-off entries every
-   Tofu-run shell carries (lib/git_runtime.py) is not helper evidence
+   Tofu-run shell carries (packages/tofu-project/src/git_lanes_engine.rs) is not helper evidence
    (`_git_config_injected`).
 
 Its measurement is part of the evidence for the decision: replaying 2,549
@@ -270,7 +270,7 @@ zero-change scan. Legacy shell preparation could report an old staged view
 after an earlier command changed the index.
 
 Decision: internal integration/checkpoint argv and recognized shell query
-segments share `git_inspection_execution.py`. Status uses optional-lock
+segments share `git_inspection_execution`. Status uses optional-lock
 suppression when supported. Porcelain diff and dirty/broken describe use a
 private index on all versions, because optional-lock suppression does not stop
 their refresh. Legacy index readers use the same mechanism. Copies preserve
@@ -279,7 +279,7 @@ A proven read-only batch with one known execution cwd pins its observation at
 entry; mixed command bodies and queries with multiple possible cwd paths resolve
 Git's current index (including exported/unset index overrides) and refresh each
 independent private index immediately before its query. The shell selects the
-actual cwd; ordered literal `git -C` operands come from `git_command_scope.py`
+actual cwd; ordered literal `git -C` operands come from `git_command_scope`
 and are applied by the snapshot child without changing the parent shell cwd. The
 stdlib-only child replaces itself with Git in the same supervised process
 group. Real writes keep their original index/environment and never replay.
@@ -312,7 +312,7 @@ construction: `status` with `--no-optional-locks` (or from a runner whose
 environment sets `GIT_OPTIONAL_LOCKS=0`), a `diff` that never reads the
 working tree (`--cached`, `--no-index`, two revisions or a range), `describe`
 without `--dirty`/`--broken`. The rule covers every tracked Python module; in
-test directories it covers `conftest.py`, `tests/support/` and any test aimed
+test directories it covers `test harness`, `tests/support/` and any test aimed
 at the checkout under test, because a test's own temporary repository shares
 its index with no other writer. the owning crate's test suite
 enforces it over the tree and against the shapes that stranded locks.
@@ -331,7 +331,7 @@ rejected: assuming `cd` succeeds selects the wrong index on failure; dropping
 index protection permits refresh writes; replaying the batch duplicates prior
 effects. Conditional/pipeline behavior and original index bytes remain intact.
 
-Problem: the server keeps `git_inspection_execution.py` in memory but spawned
+Problem: the server keeps `git_inspection_execution` in memory but spawned
 the snapshot child by path from the live checkout. When 49053ced2 changed the
 child's argv from an execution cwd to JSON `-C` steps, every hardened
 `git diff` of the running server crashed with `JSONDecodeError` until the
@@ -354,7 +354,7 @@ trials per arm after two warmups, pinned baseline `6d5e25397`. Writer-index
 changes fell from 10/10 to 0/10. Median invocation time was 79.297 → 99.149 ms;
 maximum transient index copies were 327,944 bytes with zero retained directories.
 This measures correctness overhead on a local fixture, not production latency.
-Specs: `test_git_internal_inspection.py`, `test_git_inspection_execution.py`
+Specs: `test_git_internal_inspection`, `test_git_inspection_execution`
 (including the caller/child skew cases), integration snapshot/liveness and
 linear-checkpoint suites.
 
@@ -388,9 +388,9 @@ No second owner database or expiry-based lock stealing is introduced.
 
 ### Git classification and presence
 
-`command_analysis.py` owns pure risk/read-effect classification.
-`git_command_scope.py` is the single target resolver used by approval and
-the Git guard; `git_inspection_execution.py` owns execution preparation:
+`command_analysis` owns pure risk/read-effect classification.
+`git_command_scope` is the single target resolver used by approval and
+the Git guard; `git_inspection_execution` owns execution preparation:
 
 | Class | Examples | Policy |
 |---|---|---|
@@ -428,7 +428,7 @@ dynamic shell arguments never borrow ordinary-merge authorization.
 Problem: a flat shared flag allowlist caused message-only false refusals and
 misread verb-specific short options. Decision: parameter-aware per-verb parsing;
 rejected alternative: bypassing presence for all merges.
-Specifications: `test_command_analysis_git_guard.py`, `test_git_guard_pipeline.py`.
+Specifications: `test_command_analysis_git_guard`, `test_git_guard_pipeline`.
 Across the full command chain, `tree_destroying` outranks opaque `None`, and
 opaque `None` outranks `safe_write` (which outranks `readonly`). A known
 high-risk Git segment therefore keeps presence policy even with an opaque
@@ -492,8 +492,8 @@ tests/builds provide no stable-read promise.
 No cleanup nonce, persisted ownership registry or pre-approval status snapshot
 is introduced. Alternatives rejected: allowing every force cleanup, a `/tmp`
 whitelist, or treating project-wide presence as a writer lock.
-Specifications: `test_worktree_cleanup_admission.py`,
-`test_git_guard_presence_targets.py`, `test_command_analysis_git_guard.py`.
+Specifications: `test_worktree_cleanup_admission`,
+`test_git_guard_presence_targets`, `test_command_analysis_git_guard`.
 
 A 100-call local FUSE scope-resolution sample measured median 7.6 ms
 before / 11.4 ms with target configuration inspection (p95 21.8 / 30.6 ms).
@@ -759,10 +759,10 @@ with workspace_read_lease(checkout_or_descendant_path, timeout=0.0):
 
 | Caller | Claims |
 |---|---|
-| Stable integration snapshot (`integration_control.py`) | stable read of the source checkout |
-| Integration submit and delivery publication (`integration_control.py`, `delivery.py`) | checkout write, or metadata plus the reclaimed tree |
-| Task-delta publication and clone reclamation (`task_delta_delivery.py`) | the published files |
-| Linear checkpoint capture (`linear_git_checkpoint.py`; publication writes no checkout file) | checkout write |
+| Stable integration snapshot (`integration_control`) | stable read of the source checkout |
+| Integration submit and delivery publication (`integration_control`, `delivery`) | checkout write, or metadata plus the reclaimed tree |
+| Task-delta publication and clone reclamation (`task_delta_delivery`) | the published files |
+| Linear checkpoint capture (`linear_git_checkpoint`; publication writes no checkout file) | checkout write |
 | Dependency setup (`workspace_delivery.workspace_runtime_setup_lease`) | stable read of the checkout plus its runtime-setup key |
 | Git maintenance (`scripts/ --apply`) | Git metadata |
 
@@ -832,8 +832,8 @@ protect actual shared publication. Same-checkout edits, stable reads, metadata
 operations and destructive tree retirement retain their existing exclusion.
 **Alternatives rejected:** longer waits/model retries preserve false contention;
 dropping all leases loses same-checkout capture and file transaction protection.
-Specs: linked cross-process admission in `test_workspace_lease_precise.py` and
-real checkpoint/submit with staged peer edits in `test_integration_control.py`.
+Specs: linked cross-process admission in `test_workspace_lease_precise` and
+real checkpoint/submit with staged peer edits in `test_integration_control`.
 Local/FUSE admission probe (30 samples after 5 warmups, same host, baseline
 `b6191b736`): median root admission changed 1.480→1.169 / 7.019→6.374 ms;
 held descriptors 12→11 / 26→25, zero descriptors/holders after release.
@@ -1008,7 +1008,7 @@ Specs: the owning crate's test suite.
   `WorkspaceLeaseNamespaceError`, a static scope refusal, not evidence of a
   competing holder. Actual namespace removal remains forbidden.
 - Write tools serialize one call per resolved file in process
-  (`file_edit_mutex.py`): the mutex covers the preimage read, edit,
+  (`file_edit_mutex`): the mutex covers the preimage read, edit,
   publication and undo journaling of that call and is released before
   optional publication callbacks run (`post_commit.defer_publication`). After
   acquiring it, the writer re-resolves every target (a changed target refuses
@@ -1056,7 +1056,7 @@ Specs: the owning crate's test suite.
 Problem: TERM could end the session leader while a descendant ignored it and
 retained inherited lease FDs. Clearing PID fields/local registry did not release
 the OS exclusion, so Stop returned but subsequent writes remained busy.
-Decision: `process_group.py` retires the owned group, not just the leader: TERM,
+Decision: `process_group` retires the owned group, not just the leader: TERM,
 finite leader grace, KILL remaining members, then bounded live-member observation.
 A command that inherited an internal lease holder's descriptors also waits
 for its live group after leader exit; closed output pipes cannot turn that wait into a hot loop. Opaque commands
@@ -1165,7 +1165,7 @@ the owning crate's test suite.
 
 ### Linear checkpoint publication
 
-`linear_git_checkpoint.py` acquires the same lease before its existing Git lock
+`linear_git_checkpoint` acquires the same lease before its existing Git lock
 for capture/baseline activation. Verification runs on a private checkout of the
 captured commit, outside the lease; publication writes no checkout file and
 takes only the Git lock and `index.lock`. Promotion rechecks the symbolic
@@ -1230,7 +1230,7 @@ failure is reported; immutable checkpoint refs remain recoverable.
 | Write entry points | `packages/tofu-project/` |
 | One write call's per-file read-modify-write | `packages/tofu-project/` |
 | Command lifetime / inherited lock FDs of internal holders | `packages/tofu-project/` |
-| Checkpoint capture / publication | lib/linear_git_checkpoint.py |
+| Checkpoint capture / publication | packages/tofu-project/src/git_landing_engine.rs |
 | Dispatch, in-process copy fast path, outer snapshot/journal | `packages/tofu-project/` |
 | Approval / active-peer decision | `packages/tofu-core-rs/src/engine/tools/` |
 
@@ -1265,8 +1265,8 @@ invokes Node. When validating an occupied worktree, run from a private temporary
 cwd with absolute test paths and that worktree on `PYTHONPATH`; put test cache
 and temporary repositories outside the shared checkout.
 
-`test_tool_calls_take_no_workspace_lease.py` is the executable form of the
-owner decision at the top. `test_workspace_lease.py` specifies the lease
+`test_tool_calls_take_no_workspace_lease` is the executable form of the
+owner decision at the top. `test_workspace_lease` specifies the lease
 primitive for Tofu's own operations: exclusion/reentry, realpath aliases,
 independent worktrees, cross-process busy/crash cleanup, explicit-reader
 coexistence and sole-reader upgrade, finite/cancellable waits, accurate local
@@ -1295,7 +1295,7 @@ guarantee; validate flock semantics on deployment volumes.
 Problem: a Conda Git ahead of system Git can require unavailable GLIBC symbols,
 causing workspace admission to fail before the agent starts.
 Decision: internal workspace identification, integration and linear checkpoints
-use lib/git_runtime.py to probe Git candidates with `--version` and cache the
+use packages/tofu-project/src/git_lanes_engine.rs to probe Git candidates with `--version` and cache the
 first runnable executable for the PATH/loader environment. The `--version`
 probe uses the same activity-renewed stall window as metadata admission, not a
 total deadline: a loaded host or slow shared-library filesystem does not turn a

@@ -1,5 +1,5 @@
 //! Hand-ported `re` patterns of the in-stream error classifiers
-//! (`lib/llm/llm_errors.py`, `lib/model_info/_limits.py`). Matching runs on
+//! (`packages/tofu-core-rs/src/engine`, `packages/tofu-core-utils/src/pricing`). Matching runs on
 //! characters with CPython's Unicode `\s`, `\d` and `re.IGNORECASE` rules
 //! (`py::space`, `py::decimal`, `py::ci_eq`).
 

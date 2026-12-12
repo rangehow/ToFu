@@ -305,7 +305,7 @@ path; SQL tests enforce the same storage contract.
 ## Ordinary task-start validation cost
 
 Problem: ordinary task-start admission imported the optional full schema engine
-inside its storage transaction. Decision: `contract.py` evaluates a closed small
+inside its storage transaction. Decision: `contract` evaluates a closed small
 vocabulary directly from `taskStartedContext`; unfamiliar semantics fall back to
 the full validator. Canonical bounds, owner checks and failure behavior remain.
 Alternatives: eager loading taxes startup; copied limits create another authority;
@@ -440,7 +440,7 @@ the detail routes.
 Project rules use the installed owned-binding resolver; missing/retired bindings
 are 404. An explicitly unavailable injected resolver remains 503.
 This API creates no pool/timer. Settings UI remains separate work;
-`test_management*` and `test_api_v1_automations.py` verify native-primary boundaries.
+`test_management*` and `test_api_v1_automations` verify native-primary boundaries.
 
 ## Bounds and verification
 
@@ -598,7 +598,7 @@ local automation capture leaves those ordinary chats unscoped without consulting
 local binding storage. An explicit automation project still requires its owned
 canonical local-root binding. Rejecting remote tool routing as an invalid local
 root would let optional automation metadata prevent otherwise valid chat entry.
-No pool/timer or cache eviction is added. `test_projects.py`, owned project HTTP
+No pool/timer or cache eviction is added. `test_projects`, owned project HTTP
 contracts and conversation/task ownership tests cover replay, isolation and capture.
 
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

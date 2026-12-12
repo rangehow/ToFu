@@ -1,6 +1,6 @@
 //! Report/question relay and forwarded human request verification & rendering.
 //!
-//! Ported from `lib/router/relay.py` and `lib/router/forwarding.py`.
+//! Ported from `packages/tofu-channels-router/src/router` and `packages/tofu-channels-router/src/router`.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::OnceLock;

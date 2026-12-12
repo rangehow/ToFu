@@ -1,5 +1,5 @@
-//! `operation_domains/knowledge.py`: the owner-scoped knowledge corpus
-//! (`operations_pkg/_knowledge.py`): documents, chunks, assets, the term
+//! `operation_domains/knowledge`: the owner-scoped knowledge corpus
+//! (`operations_pkg/_knowledge`): documents, chunks, assets, the term
 //! index, catalogue/search reads, consent settings and enrichment claims.
 
 mod pytext;

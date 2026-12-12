@@ -1208,15 +1208,13 @@ async fn handle_agent_run(
             .as_array()
             .is_some_and(|rows| rows.iter().any(Value::is_object))
     });
-    if client_tools.is_some() {
-        if !is_async && !stream {
-            return v4_bad_request(
-                method,
-                "Client tools require stream=true or async=true.",
-                path,
-                request_id,
-            );
-        }
+    if client_tools.is_some() && !is_async && !stream {
+        return v4_bad_request(
+            method,
+            "Client tools require stream=true or async=true.",
+            path,
+            request_id,
+        );
     }
     let preferred_provider = obj
         .get("routing")

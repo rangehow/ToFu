@@ -72,7 +72,7 @@ without adding another cache or persistent authority.
 
 Verification: native `turn::text_tail::tests`; cross-backend application
 contracts; `TOFUDB_BIN=<matched artifact> the test suite
-tests/tofudb/test_turn_text_backup.py`; native browser stream/tool/abort/reload.
+packages/tofu-db/tests`; native browser stream/tool/abort/reload.
 The bounded workload accepts `--carry-stream-events` to verify reconnect rows
 and `--terminal-barrier` to compare synchronized settlement.
 `settle_scheduled` includes waiting since the scheduled final text frame;

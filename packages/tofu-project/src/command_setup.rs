@@ -1,6 +1,6 @@
 //! Pure, bounded shell-source scanning shared by command analysis owners.
 //!
-//! Pure-Rust port of `lib/project_mod/command_setup.py`.
+//! Pure-Rust port of `packages/tofu-project/src`.
 
 use regex::Regex;
 use std::sync::OnceLock;

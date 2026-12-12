@@ -236,6 +236,37 @@ dedicated linked checkout. Startup binds the queue there and uses the server's
 selected storage authority. The integration branch must already be checked out
 in that checkout; developer checkouts and their branch bindings stay in place.
 
+A repository that was never bound to a queue has no document at all. The first
+`integration_checkpoint` then creates `tofu-merge-queue.json` exactly as
+startup does, binding `targetRef` to the target branch and `targetCheckout` to
+the configured integration checkout (`TOFU_INTEGRATION_CHECKOUTS` /
+`TOFU_INTEGRATION_CHECKOUT`) when one belongs to that repository, otherwise to
+the repository's canonical checkout.
+
+The fallback is a declared degradation, not a success. **Every** checkpoint
+receipt carries `queueDocument`, whether that checkpoint created the document,
+repaired one without target metadata, or found it already bound — an absent
+report would be indistinguishable from a healthy one. It holds:
+
+| field | values |
+| --- | --- |
+| `state` | `created`, `repaired`, `bound` |
+| `source` | `configured-integration-checkout`, `dedicated-checkout`, `canonical-checkout` |
+| `degraded` | `true` only for `canonical-checkout` |
+| `targetCheckout` | the checkout the document binds |
+| `detail` | what that binding means for draining |
+
+A bootstrap additionally writes the same line to stderr. A canonical binding is
+the developer's own checkout, which `open_service` will not drive, so the intent
+is merged only by a driver run on that checkout directly. The document belongs to
+the repository of the writer worktree, and a worker worktree may be a worktree of
+another clone of the project: a document created there is never read by the
+integration service of the checkout it was cloned from, so such an intent waits
+forever. A document that is present and bound is never rewritten. Only a
+bootstrap that genuinely cannot run (no checkout to bind, or a Git directory
+that refuses the write) is refused, and that refusal names the cause instead of
+reporting a missing configuration.
+
 The driver reconciles at startup and rechecks for durable changes after one
 second of idle time, including changes made while it was stopped. Startup
 resumes an interrupted publication. Before publication it checks that its

@@ -1,5 +1,5 @@
 //! Authenticated loopback RPC server for `storage.v1`
-//! (`lib/storage_authority_sql/server.py`, `lib/storage/protocol.py`).
+//! (`packages/tofu-sql-authority/src`, `packages/tofu-storage-client/src`).
 //!
 //! Framing: a 4-byte big-endian length, then one JSON object of at most
 //! 64 MiB. Authentication, protocol version and deadline are inside every

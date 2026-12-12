@@ -1,4 +1,4 @@
-//! Launcher resolution and install jobs (`lib/mcp/client/_install.py`, the
+//! Launcher resolution and install jobs (`packages/tofu-mcp/src`, the
 //! Python oracle): the interpreter-adjacent self-heal (`_resolve_launcher`,
 //! `_prepend_interpreter_bin_to_path`), the user-facing install hint, and the
 //! non-blocking install-job registry. An install job is a task on the host's

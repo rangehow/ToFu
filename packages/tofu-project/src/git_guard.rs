@@ -1,6 +1,6 @@
 //! Pure-Rust port of the pure classification, ack-extraction, force-delete
 //! branch-name parsing, structured diagnostics, and refusal-formatting logic
-//! from `lib/project_mod/git_guard.py`.
+//! from `packages/tofu-project/src`.
 
 use regex::Regex;
 use serde_json::{json, Value};

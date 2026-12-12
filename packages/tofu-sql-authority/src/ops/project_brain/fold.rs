@@ -1,5 +1,5 @@
 //! Project Brain projection load/save, event append and fold
-//! (`operations_pkg/_project_brain.py`: `_load_projection` .. `_command_result`).
+//! (`operations_pkg/_project_brain`: `_load_projection` .. `_command_result`).
 
 use serde_json::{json, Map, Value};
 
@@ -14,7 +14,7 @@ pub const PROJECT_BRAIN_VERSION: i64 = 1;
 pub const NARRATIVE_TEXT_LIMIT_BYTES: usize = 720;
 const EVENT_CHECKPOINT_THRESHOLD: i64 = 1200;
 const EVENT_CHECKPOINT_TAIL: i64 = 600;
-/// `lib/task_replay/task_event_contract.py::PROJECT_BRAIN_STREAM_KIND`.
+/// `packages/tofu-turn-lifecycle/src`.
 const PROJECT_BRAIN_STREAM_KIND: &str = "project_brain";
 pub const WORK_TERMINAL: [&str; 4] = ["completed", "failed", "cancelled", "interrupted"];
 

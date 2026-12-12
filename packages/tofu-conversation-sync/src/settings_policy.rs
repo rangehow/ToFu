@@ -1,5 +1,5 @@
 //! Public conversation-settings filtering policy, ported from
-//! `lib/conversation_sync/settings_policy.py`.
+//! `packages/tofu-conversation-sync/src`.
 
 use std::collections::BTreeSet;
 

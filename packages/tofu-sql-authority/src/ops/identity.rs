@@ -1,6 +1,6 @@
-//! `operation_domains/identity.py`: tenant user accounts
-//! (`operations_pkg/_tenant.py`) and bearer credentials
-//! (`operations_pkg/_credentials.py`).
+//! `operation_domains/identity`: tenant user accounts
+//! (`operations_pkg/_tenant`) and bearer credentials
+//! (`operations_pkg/_credentials`).
 
 use serde_json::{json, Map, Value};
 
@@ -169,7 +169,7 @@ fn tenant_user_status(payload: &Payload, optional: bool) -> OpResult<String> {
     }
 }
 
-/// private port of `operations_pkg/_runs.py::_optional_text`; shared owner: core (runs).
+/// private port of `operations_pkg/_runs::_optional_text`; shared owner: core (runs).
 fn runs_optional_text(payload: &Payload, field: &str, maximum: usize, scope: &str) -> OpResult<String> {
     match payload.get(field) {
         None => Ok(String::new()),
@@ -529,7 +529,7 @@ const CREDENTIAL_COLUMNS: &str = "id, owner_user_id, account_user_id, tenant_id,
 rate_limit_rpm, rate_limit_tpd, created_at, last_used_at, expires_at, \
 disabled, revoked_at, metadata";
 
-/// `_credentials.py::_optional_text`.
+/// `_credentials::_optional_text`.
 fn optional_text(payload: &Payload, key: &str, maximum: usize) -> OpResult<String> {
     match payload.get(key) {
         None => Ok(String::new()),

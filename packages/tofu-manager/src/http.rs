@@ -1,8 +1,8 @@
-//! The supervisor HTTP door (`supervisor.py`), protocol-identical.
+//! The supervisor HTTP door (`supervisor`), protocol-identical.
 //!
 //! Endpoints: `GET /health`, `GET /status?projectPath=&probe=`, `POST /start`,
 //! `/stop`, `/restart`, `/restart-deferred`, `/reload`. No separate auth: the
-//! only guard is the exact-realpath project allow-list (see supervisor.py's
+//! only guard is the exact-realpath project allow-list (see supervisor's
 //! header for why). One accept loop; each accepted request runs on its own
 //! thread, as `ThreadingHTTPServer` does, so a long restart never queues a
 //! status poll behind it and nothing is sized from the host.
@@ -166,7 +166,7 @@ pub fn deferred_quiesce_max_wait_s(source: &str) -> f64 {
     DEFER_QUIESCE_DEFAULT_MAX_WAIT_S
 }
 
-/// Python `repr` of a JSON value, for `[audit]` lines written like supervisor.py's.
+/// Python `repr` of a JSON value, for `[audit]` lines written like supervisor's.
 fn py_repr(value: &Value) -> String {
     match value {
         Value::Null => "None".into(),

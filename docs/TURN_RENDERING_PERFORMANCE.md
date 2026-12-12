@@ -39,7 +39,7 @@ The respective before/after ranges were 136.97–153.64 / 74.98–83.22 ms and
 overlapping ranges, so they establish no small-input speed claim. These clocks
 cover synchronous reducer work, not transport, rendering, paint or whole-page
 latency. Real Chromium stream-to-DOM, reader/focus preservation and terminal
-behavior remain covered by `test_visual_turn_pipeline_performance.py`.
+behavior remain covered by `test_visual_turn_pipeline_performance`.
 The same frozen bundles and producer fixtures in Chromium 148.0.7778.96 gave
 181.55 / 26.55 ms for 1,000 wide-batch reductions, with ranges 172.50–237.80 /
 24.90–52.60 ms across eight alternating pairs. Smaller browser cohorts had
@@ -459,8 +459,8 @@ These memory diagnostics do not measure browser-wide or peak allocation.
 The isolated owning-module graphs add 300 gzip bytes together; the complete
 frontend entry remains within its existing budget. Specs:
 `agent-sidebar-dock-projection.test.ts`, `agent-sidebar-dock.test.ts`, the retained
-`test_background_activity_chip.py`, and real Chromium
-`test_visual_agent_sidebar_dock.py` preserve disclosures, focus, exact Stop
+`test_background_activity_chip`, and real Chromium
+`test_visual_agent_sidebar_dock` preserve disclosures, focus, exact Stop
 authority, switching and disposal in three themes, two languages and two widths.
 
 ## Sidebar conversation switch
@@ -547,7 +547,7 @@ arrival, input-handler-to-animation-frame intervals and supported long tasks.
 Nine round-trip clock bounds before and after the run qualify clock alignment.
 
 Run `TOFU_LIVE_PIPELINE_OUTPUT=/absolute/directory the test suite -q
-tests/visual/test_visual_live_pipeline.py` with a verified engine for the configured
+frontend/src` with a verified engine for the configured
 backend. `python -m benchmarks.live_pipeline receipt.json` recomputes summaries;
 its guard refuses incomplete producer/commit/SSE/DOM evidence or clock drift.
 Set `TOFU_TURN_DELTA_RECORD_MS=300` for the retained fixed-window policy control;
@@ -680,8 +680,8 @@ UTF-8 content, sequence and completion are the invariants.
 Alternatives rejected: relabeling direct Python callbacks as native execution,
 using final text alone to prove streaming, or copying Python batching settings
 before measuring native ACK/lifecycle costs. This evidence changes no native
-batching, admission or cancellation policy. Tests: `test_live_pipeline_measure.py`,
-native text/task execution contracts and `test_visual_live_pipeline.py`.
+batching, admission or cancellation policy. Tests: `test_live_pipeline_measure`,
+native text/task execution contracts and `test_visual_live_pipeline`.
 
 Two fresh native diagnostic processes each ran eight concurrent producers with
 0 and 256 stored historical Turns. All four cases observed partial text before
@@ -898,8 +898,8 @@ coordinator progress board):
 
 Decision: structural concurrency, exact invalidation witnesses, and
 zero-spinner projection (no TTLs, debounce timers, or arbitrary caps):
-- **Stat-witness template/feed caches** (lib/provider/provider_template_recipes.py,
-  lib/provider/provider_template_feed.py): cache parsed templates/feeds keyed
+- **Stat-witness template/feed caches** (packages/tofu-model-routing/src,
+  packages/tofu-model-routing/src): cache parsed templates/feeds keyed
   by exact filesystem `(name, st_mtime_ns, st_size, st_ino)` witnesses and
   return fresh clones (`orjson.loads` with `copy.deepcopy` fallback).
 - **Single-pass indexed OAuth directory & request authority snapshot**
@@ -914,9 +914,9 @@ zero-spinner projection (no TTLs, debounce timers, or arbitrary caps):
   by exact conversation metadata witness, and reuse an exact-witness merged
   result (`cache_identity is` check) with a receipt-disjointness fast path and
   exact tuple-level fallback on cross-conversation receipt collisions.
-- **Parallel upstream OAuth/plan probes** (lib/provider/plan_quota.py,
-  lib/provider/opencode_go_usage.py, lib/provider/command_code_usage.py,
-  lib/provider/subscription_catalog.py, `packages/tofu-oauth/`,
+- **Parallel upstream OAuth/plan probes** (packages/tofu-model-routing/src,
+  packages/tofu-model-routing/src, packages/tofu-model-routing/src,
+  packages/tofu-model-routing/src, `packages/tofu-oauth/`,
   `packages/tofu-front-rs/host/src/routes/`): wrap `oauth_status()` in `token_snapshot()` and
   fan out independent provider/account upstream probes via `ThreadPoolExecutor`
   while keeping authority CAS reconciliation sequential and deterministic.
@@ -967,14 +967,14 @@ Chromium against live `127.0.0.1:15000` via `readonly_proxy.mjs`):
 
 Specs: Vitest `frontend/src/features/{settings,skills,memory,voice,world}/`
 (44 files, 314 tests); the owning crate's test suite,
-`test_settings_tab_activation.py`, `test_settings_mcp_reads.py`,
-`test_settings_import_oauth_lifecycle.py`,
-`test_settings_plan_accounts_browser.py`, `test_frontend_skills_panel_design.py`,
-`test_frontend_tools_panel.py`; the owning crate's test suite,
-`test_provider_template_feed.py`, `test_plan_quota.py`,
-`test_opencode_go_usage.py`, `test_command_code_usage.py`,
-`test_subscription_catalog_baseline.py`, `test_speech_routing_lifecycle.py`;
-the owning crate's test suite, `test_oauth_usage_api.py`;
+`test_settings_tab_activation`, `test_settings_mcp_reads`,
+`test_settings_import_oauth_lifecycle`,
+`test_settings_plan_accounts_browser`, `test_frontend_skills_panel_design`,
+`test_frontend_tools_panel`; the owning crate's test suite,
+`test_provider_template_feed`, `test_plan_quota`,
+`test_opencode_go_usage`, `test_command_code_usage`,
+`test_subscription_catalog_baseline`, `test_speech_routing_lifecycle`;
+the owning crate's test suite, `test_oauth_usage_api`;
 the owning crate's test suite.
 
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

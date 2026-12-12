@@ -2,7 +2,7 @@
 //! integration/apply option evidence, and lease-free Git inspection hardening.
 //!
 //! Pure-Rust port of the Git analysis & classification sections of
-//! `lib/project_mod/command_analysis.py`.
+//! `packages/tofu-project/src`.
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};

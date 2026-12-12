@@ -1,7 +1,7 @@
-//! `operations_pkg/_turns_lifecycle.py::_turn_recover` with private ports of
+//! `operations_pkg/_turns_lifecycle::_turn_recover` with private ports of
 //! what it computes inside the transaction: the restart verdict of
-//! `lib/turn_lifecycle.py::_settlement` (resume options from the tool-round
-//! replay scan) and `lib/tools/effect_interruption.py`.
+//! `packages/tofu-turn-lifecycle/src` (resume options from the tool-round
+//! replay scan) and `packages/tofu-core-rs/src/tools_catalog`.
 
 use std::collections::{BTreeSet, HashMap};
 

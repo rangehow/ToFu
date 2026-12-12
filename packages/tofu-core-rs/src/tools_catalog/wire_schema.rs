@@ -1,6 +1,6 @@
 //! Canonical key order for provider-visible tool definitions.
 //!
-//! Mirrors `lib/tools/wire_schema.py` byte-for-byte. Only reorders keys at the
+//! Mirrors `packages/tofu-core-rs/src/tools_catalog` byte-for-byte. Only reorders keys at the
 //! tool object, `function` object, and root `parameters` / `input_schema`
 //! object levels; nested property schemas keep their producer order.
 

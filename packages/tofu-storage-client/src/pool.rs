@@ -1,5 +1,5 @@
 //! Demand-created exclusive sessions with bounded idle reuse
-//! (`lib/storage/session_pool.py`).
+//! (`packages/tofu-storage-client/src`).
 //!
 //! The size bounds retained idle sockets only, never admission: every caller
 //! immediately claims an idle session or creates one under its own attempt

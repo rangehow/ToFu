@@ -85,7 +85,7 @@ pub const ACKNOWLEDGEMENT_MS: u64 = 2000;
 /// The manager publishes the execution service incarnation under project/data.
 pub const EXECUTION_SERVICE_STATE_NAME: &str = "execution-service.json";
 
-/// `lib/human_gate_contract.py::MAX_HUMAN_GATE_RESPONSE_LENGTH`.
+/// `packages/tofu-core-utils/src`.
 pub const MAX_HUMAN_GATE_RESPONSE_LENGTH: usize = 8000;
 
 /// `contracts/command_control_v1.json::semantics.manualDetectWire`.

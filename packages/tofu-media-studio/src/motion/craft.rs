@@ -1,4 +1,4 @@
-//! Deep craft corpus index & reference lookup (port of `lib/motion_video/_craft.py`).
+//! Deep craft corpus index & reference lookup (port of `packages/tofu-media-studio/src`).
 
 use std::fs;
 use std::path::{Path, PathBuf};

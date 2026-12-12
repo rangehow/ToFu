@@ -13,19 +13,19 @@ removed response aliases live only in Git history.
 
 | Concern | Owner |
 |---|---|
-| Definition schema, defaults, validation, layout | `packages/tofu-orchestration/`, `_defaults.py`, `_validate.py`, `_layout.py` |
+| Definition schema, defaults, validation, layout | `packages/tofu-orchestration/`, `_defaults`, `_validate`, `_layout` |
 | Authoring catalogue, Composer, built-ins, dry-run plans | `packages/tofu-orchestration/` |
 | Stored-definition use cases | `packages/tofu-orchestration/` |
 | Stored-definition repository | `packages/tofu-orchestration/` → Sidecar `orchestration.definition.*` operations |
-| Graph execution | `packages/tofu-orchestration/`, `execution_runtime.py`, optional `native_flow.py` → Rust `flow_graph.rs` ([contract](../NATIVE_FLOW_CONTROL.md)) |
+| Graph execution | `packages/tofu-orchestration/`, `execution_runtime`, optional `native_flow` → Rust `flow_graph.rs` ([contract](../NATIVE_FLOW_CONTROL.md)) |
 | Role invocation execution | `packages/tofu-orchestration/` → shared `packages/tofu-tasks/` |
-| Ephemeral and durable start, boot continuity auto-resume | `packages/tofu-orchestration/`, `continuity.py` |
+| Ephemeral and durable start, boot continuity auto-resume | `packages/tofu-orchestration/`, `continuity` |
 | Durable run application API | `packages/tofu-orchestration/` |
 | Durable run repository | `packages/tofu-orchestration/` → Sidecar orchestration operations |
-| Chat GoalRun contract and lifecycle | `packages/tofu-business-domains/`, `service.py` |
+| Chat GoalRun contract and lifecycle | `packages/tofu-business-domains/`, `service` |
 | Chat GoalRun repository | `packages/tofu-business-domains/` → Sidecar `goal.run.*` operations |
 | Runtime event durability, reduction, and timeline policy | `packages/tofu-orchestration/` |
-| Mutations, human gates and continuations | `packages/tofu-orchestration/`, `human_gate_service.py`, `continuation.py`; Goal checkpoints: `packages/tofu-business-domains/` |
+| Mutations, human gates and continuations | `packages/tofu-orchestration/`, `human_gate_service`, `continuation`; Goal checkpoints: `packages/tofu-business-domains/` |
 | HTTP composition | `packages/tofu-front-rs/host/src/routes/` |
 | Generated browser request contract and endpoint client | `frontend/src/features/orchestration/request-contracts.generated.ts`, `api-client.ts` |
 | Bounded startup saved-Flow catalogue | `frontend/src/features/orchestration/flow-catalog.ts` |
@@ -223,7 +223,7 @@ classifier branches still require their own admission and recovery support.
 `OrchestrationApplicationServices` supplies late-bound ports for definitions, authoring, durable runs, starts, mutations, and human gates. HTTP/chat adapters only parse and project typed results; repositories, SQL, graphs, and outcome classification remain behind those ports. Registration creates the bounded `TaskRuntime`, container, and contract metadata; implementations load on the first authorized operation.
 
 Use-case routes live in `orchestration_{definition,authoring,runtime,task,
-mutation}_routes.py`; sibling `*_http.py` modules own shared parsing and
+mutation}_routes`; sibling HTTP modules in `packages/tofu-front-rs/host/src/routes/orchestrations.rs` own shared parsing and
 projection. OpenAPI comes from `packages/tofu-orchestration/` registries. Registration
 may read lightweight role metadata but must not initialize agents, schedulers,
 integrations, task handlers, or project tools; those APIs remain lazy.
@@ -253,12 +253,12 @@ issuing an unconditional write.
 Wire formats and field registries are defined once under
 `packages/tofu-orchestration/`. Important owners are:
 
-- `definition_contract_registry.py` and `definition_wire_projection.py`;
-- `runtime_wire_contracts.py`;
-- `mutation_contract.py` and `mutation_payload_fields.py`;
-- `outcome_domain.py` and `durable_projection.py`;
-- `inspection_wire_contract.py`;
-- `http_endpoint_registry.py`.
+- `definition_contract_registry` and `definition_wire_projection`;
+- `runtime_wire_contracts`;
+- `mutation_contract` and `mutation_payload_fields`;
+- `outcome_domain` and `durable_projection`;
+- `inspection_wire_contract`;
+- `http_endpoint_registry`.
 
 Responses expose one canonical envelope. Runtime start identity lives under
 `start`; mutation state lives under `mutation`; definition conflicts live
@@ -285,14 +285,14 @@ current backend contracts. It is not permission to accept retired wire shapes.
 ## Runtime flow
 
 1. The ingress resolves exactly one inline or stored definition.
-2. `definition_inspection.py` validates and canonicalizes it before start.
-3. `runtime_start_service.py` creates ephemeral or durable identity and hands
+2. `definition_inspection` validates and canonicalizes it before start.
+3. `runtime_start_service` creates ephemeral or durable identity and hands
    the worker to the shared execution runtime.
 4. The graph engine owns topology, Typed I/O, subflows and bounded convergence;
    role nodes enter the ordinary invocation owner, not a second agent pipeline.
 5. Runtime events are projected once and appended to the durable event log
    when the run is durable.
-6. `outcome_domain.py` classifies terminal meaning once; chat, polling, replay,
+6. `outcome_domain` classifies terminal meaning once; chat, polling, replay,
    and run headers consume that result.
 7. Mutations return the versioned `tofu.orchestration.mutation/v1` envelope.
 
@@ -372,7 +372,7 @@ Stop can also close a supported Run paused on an approval or an input. The owner
 Problem: a Goal/Flow child runs as its own task while the visible Turn belongs
 to the parent. The parent used to rebuild a second copy of the child's output
 from relayed `delta`/`tool_*` events plus periodic `state` snapshots
-(`chat_event_sink.py`). Any child mutation that emits no event diverged: the
+(`chat_event_sink`). Any child mutation that emits no event diverged: the
 pre-tool prose `parse_tool_calls` re-homes onto an early-announced tool row
 vanished for the whole tool execution.
 
@@ -400,19 +400,19 @@ Requests without an owned checkpoint containing metadata return 404.
 
 | Change | Start here | Then verify |
 |---|---|---|
-| Node/control/role field | `_definition_contract.py`, `_defaults.py`, field-spec owners | authoring schema and metadata generators |
-| Validation rule | `_node_validation.py`, `_edge_validation.py`, `_validate.py` | inspection, save, plan, and run tests |
-| Definition persistence | `definition_service.py`, `store.py`, Sidecar operation | owner isolation and CAS integration |
+| Node/control/role field | `_definition_contract`, `_defaults`, field-spec owners | authoring schema and metadata generators |
+| Validation rule | `_node_validation`, `_edge_validation`, `_validate` | inspection, save, plan, and run tests |
+| Definition persistence | `definition_service`, `store`, Sidecar operation | owner isolation and CAS integration |
 | Execution semantics | `packages/tofu-orchestration/` and focused runtime module | engine, outcome, durable replay |
-| HTTP path/body/query | `http_endpoint_registry.py` then route adapter | HTTP contract generator and parity tests |
-| Mutation semantics | `mutation_result.py`, `mutation_contract.py` | mutation HTTP/OpenAPI/frontend reads |
+| HTTP path/body/query | `http_endpoint_registry` then route adapter | HTTP contract generator and parity tests |
+| Mutation semantics | `mutation_result`, `mutation_contract` | mutation HTTP/OpenAPI/frontend reads |
 | Studio behavior | `frontend/src/features/orchestration/` | focused TypeScript/Node workspace tests |
 | Debug exposure or chat workflow selection | application-shell Agent Mode fragments, `main_toolbar_ui.js`, `settings/mcp.js` | the owning crate's test suite, Agent Mode tests |
 
 ## Test map
 
 Run the matching orchestration owner suite and Goal invocation integration, then
-HTTP/OpenAPI and frontend parity. The domain gate is `test_orchestration*.py`
+HTTP/OpenAPI and frontend parity. The domain gate is `cargo test --locked --offline -p tofu-orchestration`
 plus frontend orchestration tests; regenerate artifacts without overwriting unrelated work.
 Dynamic fanout, node model/tool policy and recovery boundaries: [execution modes](../TASK_EXECUTION_MODES.md#dynamic-fanout-and-node-execution-policy).
 
@@ -424,7 +424,7 @@ into the ephemeral child, but the runner and chat adapter previously dropped
 visible phase text is incomplete; absent historical details cannot be
 reconstructed into a bill.
 
-**Decision.** `usage_accounting.py` projects settled accounting through both whitelists. Each compact API row retains the original round/model/provider and available request IDs, plus canonical child `invocationId` and positional `ledgerIndex`. Repeated round numbers (including discarded/retried calls) remain distinct requests. `_finalize.py` stamps child per-request prices through the existing `lib.cost.compute_cost` authority before child release; existing snapshots are never repriced. Missing usage or unavailable pricing stays missing, not an invented zero-cost call. Task totals already include compaction; the compaction breakdown and API rows are **not** added to those totals again.
+**Decision.** `usage_accounting` projects settled accounting through both whitelists. Each compact API row retains the original round/model/provider and available request IDs, plus canonical child `invocationId` and positional `ledgerIndex`. Repeated round numbers (including discarded/retried calls) remain distinct requests. `_finalize` stamps child per-request prices through the existing `lib.cost.compute_cost` authority before child release; existing snapshots are never repriced. Missing usage or unavailable pricing stays missing, not an invented zero-cost call. Task totals already include compaction; the compaction breakdown and API rows are **not** added to those totals again.
 
 `FlowEventAdapter.usage_summary` is a **child-only snapshot**, not an additive delta or complete run bill. It folds one terminal receipt per canonical child, normalizes cache/token conventions per request, and reports coverage separately for usage, recorded token totals, and stamped costs. Exact replay (including a lost persistence ACK or replay after `drain()`) reuses the original phase ID; conflicting terminal output/accounting is rejected. Empty, failed, cancelled, and empty-output children preserve any reported paid usage. Partial costs remain under `usageAccounting.recordedCost` and per-call snapshots rather than being misrepresented as a complete phase `cost`.
 
@@ -438,4 +438,4 @@ Executable boundary specification:
 the owning crate's test suite (real child finalizer → runner
 → adapter → public projection, snapshot aggregation, coverage, and replay).
 
-Problem: the parallel interpreter retained a fixed worker count after the authoring concurrency quota was retired, leaving independent branches queued. Decision: `parallel_runtime.py` uses the shared demand owner; the legacy `max_parallel` argument sizes idle reuse only. Failed unstarted submissions become the existing branch failure outcome, while already published branches drain. Graph-order merging, common barriers, typed aborts and event-durability failures retain their authority. Alternatives: raising the count still queues; detached branch threads lose joined ownership. Real rendezvous and startup-fault tests verify delivery and settlement. Measurement: 32 branches rendezvous with idle hint 1 in 10.12 ms, with zero workers after joined shutdown.
+Problem: the parallel interpreter retained a fixed worker count after the authoring concurrency quota was retired, leaving independent branches queued. Decision: `parallel_runtime` uses the shared demand owner; the legacy `max_parallel` argument sizes idle reuse only. Failed unstarted submissions become the existing branch failure outcome, while already published branches drain. Graph-order merging, common barriers, typed aborts and event-durability failures retain their authority. Alternatives: raising the count still queues; detached branch threads lose joined ownership. Real rendezvous and startup-fault tests verify delivery and settlement. Measurement: 32 branches rendezvous with idle hint 1 in 10.12 ms, with zero workers after joined shutdown.

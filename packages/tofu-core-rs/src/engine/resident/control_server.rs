@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Exact bucket boundaries from `lib/observability.py::_STORAGE_BUCKETS`.
+/// Exact bucket boundaries from `packages/tofu-core-utils/src/key_stats`.
 pub const STORAGE_RPC_BUCKETS: [f64; 13] = [
     0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
 ];

@@ -525,7 +525,7 @@ pub(super) async fn handle_turn_round_directory(
         return stale_round_directory_response(method, sequence, request_id);
     };
 
-    // Match `lib/api_response.py:api_prevalidated_payload` -> `_passthrough_body`:
+    // Match `packages/tofu-front-rs/host/src/routes/envelopes.rs` -> `_passthrough_body`:
     // storage returns the round-directory object without `ok`, and the HTTP
     // boundary defaults `ok: true` for 2xx responses.
     if let Some(obj) = stored.as_object_mut() {

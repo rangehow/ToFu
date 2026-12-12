@@ -1,5 +1,5 @@
 //! Egress executor: `egress_http`, `egress_http_stream`, `egress_cancel`.
-//! Port of `lib/desktop_agent/_egress.py`.
+//! Port of `packages/tofu-node/src`.
 //!
 //! Executes an HTTP request from the user's machine (which has the working
 //! proxy/VPN) for the Tofu server, whose own egress may be geo-blocked. Only
@@ -34,7 +34,7 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Agent-side whitelist; deliberately a second copy of `lib/desktop/egress.py`'s
+/// Agent-side whitelist; deliberately a second copy of `packages/tofu-front-rs/host/src/desktop_domain`'s
 /// so a compromised server cannot widen it.
 const ALLOWED_HOSTS: &[&str] = &[
     "api.anthropic.com",
@@ -242,7 +242,7 @@ fn os_proxy_url() -> String {
         }
         let _ = send.send(text);
     });
-    // `_egress.py` gives scutil five seconds.
+    // `_egress` gives scutil five seconds.
     match receive.recv_timeout(Duration::from_secs(5)) {
         Ok(text) => match child.wait() {
             Ok(status) if status.success() => scutil_proxy_from(&text),

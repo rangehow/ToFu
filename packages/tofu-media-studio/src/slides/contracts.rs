@@ -1,4 +1,4 @@
-//! Request-shape contract for slide production jobs (`lib/slides/contracts.py`).
+//! Request-shape contract for slide production jobs (`packages/tofu-media-studio/src`).
 
 use serde_json::{json, Map, Value};
 

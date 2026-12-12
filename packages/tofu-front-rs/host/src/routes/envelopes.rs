@@ -110,7 +110,7 @@ pub(crate) fn sort_json_value(value: &Value) -> Value {
 }
 
 /// Build a projected API v4 non-conditional response (mutations `POST`/`PUT`/
-/// `PATCH`/`DELETE` and `201 Created`) matching `lib/api_v4.py:translate_v4_envelope`:
+/// `PATCH`/`DELETE` and `201 Created`) matching `packages/tofu-front-rs/host/src/routes/envelopes.rs`:
 /// wraps recursively sorted `data` in `{"data":...,"meta":{"requestId":...,"serverTimeMs":...}}`
 /// without setting `ETag` or `Cache-Control`.
 pub(crate) fn v4_json_response(
@@ -165,7 +165,7 @@ pub(crate) fn escape_json_ascii(json: &str) -> String {
 }
 
 /// Build a projected API v4 conditional GET/HEAD response matching
-/// `lib/api_v4.py:translate_v4_envelope`:
+/// `packages/tofu-front-rs/host/src/routes/envelopes.rs`:
 /// - derives weak ETag `W/"<sha256[:32]>"` from the pre-envelope `api_ok(data)`
 ///   JSON representation (`{"ok":true,...}\n` in recursively sorted-key compact
 ///   ASCII wire order, matching Quart `jsonify` before `success_envelope` strips `ok`);
@@ -222,7 +222,7 @@ pub(crate) fn v4_conditional_read_response(
 }
 
 /// Emit an RFC 7807 `application/problem+json` response matching
-/// `lib/api_v4.py:problem_response`.
+/// `packages/tofu-front-rs/host/src/routes/envelopes.rs`.
 pub(crate) fn v4_problem(
     method: &Method,
     status: StatusCode,
@@ -485,8 +485,8 @@ pub(crate) fn v4_problem_with_headers(
 }
 
 /// Map a [`RouteStorageError`] to an RFC 7807 response on projected v4 routes
-/// (mirroring `routes/common.py:_db_safe` + `lib/api_response.py:_v4_error_response`
-/// + `lib/http_transport/error_handlers.py:handle_uncaught`).
+/// (mirroring `packages/tofu-front-rs/host/src/routes/mod.rs` + `packages/tofu-front-rs/host/src/routes/envelopes.rs`
+/// + `packages/tofu-core-utils/src`).
 pub(crate) fn v4_storage_problem(
     method: &Method,
     error: &RouteStorageError,
@@ -527,7 +527,7 @@ pub(crate) fn v4_storage_problem(
     )
 }
 
-// ── Request JSON body parsing (mirrors `lib/request_parser.py`) ───────
+// ── Request JSON body parsing (mirrors `packages/tofu-front-rs/host/src/routes/mod.rs`) ───────
 
 fn request_is_json(headers: &HeaderMap) -> bool {
     let Some(ct) = headers
@@ -546,7 +546,7 @@ fn request_is_json(headers: &HeaderMap) -> bool {
 }
 
 /// Parse a request JSON body into an object map, mirroring
-/// `lib/request_parser.py:parse_body`.
+/// `packages/tofu-front-rs/host/src/routes/mod.rs`.
 pub(crate) fn parse_json_body(
     body: &[u8],
     headers: &HeaderMap,
@@ -745,7 +745,7 @@ pub(crate) fn optional_list_str(
 // ── Native conversation-sync/v3 error helpers ─────────────────────────
 
 /// Native `tofu.conversation-sync/v3` error JSON matching
-/// `lib/api_response.py` on `NativeContractBlueprint` (sorted keys + trailing `\n`).
+/// `packages/tofu-front-rs/host/src/routes/envelopes.rs` on `NativeContractBlueprint` (sorted keys + trailing `\n`).
 pub(crate) fn native_error_response(
     method: &Method,
     status: StatusCode,
@@ -771,7 +771,7 @@ pub(crate) fn native_error_response(
 }
 
 /// Native `tofu.conversation-sync/v3` storage failure mapping matching
-/// `routes/conversation_turn_errors.py:storage_failure_response`.
+/// `packages/tofu-front-rs/host/src/routes`.
 pub(crate) fn native_storage_error_response(
     method: &Method,
     error: &RouteStorageError,

@@ -1,4 +1,4 @@
-//! Port of the pure helpers inside `search/rerank.py`.
+//! Port of the pure helpers inside `search/rerank`.
 //!
 //! BM25 scoring lives in `bm25.rs`; priors, RRF fusion, logging and the final
 //! result-list assembly stay in Python. These kernels own the text

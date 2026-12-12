@@ -20,8 +20,8 @@
    Extracted from static/styles.css (2026-07-18) so a settings PAGE's
    structure (static/settings_panels/<tab>.html), logic
    (static/js/settings/*.js) and styles (here) live together and are easy to
-   locate. Served hashed + minified by lib/css_bundler.py alongside styles.css;
-   the <link> is injected by routes/common.py right after the styles.css link.
+   locate. Served hashed + minified by scripts/compose_frontend_styles.mjs alongside styles.css;
+   the <link> is injected by packages/tofu-front-rs/host/src/routes/pages.rs right after the styles.css link.
 
    Migration is incremental — rules move here per settings page. Shared
    settings chrome (.settings-tab, .settings-field, .stg-*) stays in styles.css

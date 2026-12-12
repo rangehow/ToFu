@@ -1,7 +1,7 @@
 //! Pure-Rust execution runtime planners, projections, and event builders
-//! (`engine.py`, `role_runtime.py`, `subflow_runtime.py`, `execution_runtime.py`,
-//! `parallel_runtime.py`, `branch_runtime.py`, `fanout_runtime.py`,
-//! `human_gate_runtime.py`, `human_gate_request_identity.py`).
+//! (`engine`, `role_runtime`, `subflow_runtime`, `execution_runtime`,
+//! `parallel_runtime`, `branch_runtime`, `fanout_runtime`,
+//! `human_gate_runtime`, `human_gate_request_identity`).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -67,7 +67,7 @@ fn py_repr_str(s: &str) -> String {
     out
 }
 
-// ── Walk stepper & artifact declaration (engine.py) ─────────────────────
+// ── Walk stepper & artifact declaration (engine) ─────────────────────
 
 pub fn walk_step(
     nodes: &Map<String, Value>,
@@ -171,7 +171,7 @@ pub fn build_artifact_declaration(node: &Value) -> Value {
     })
 }
 
-// ── Role runtime helpers (role_runtime.py) ──────────────────────────────
+// ── Role runtime helpers (role_runtime) ──────────────────────────────
 
 pub fn role_step_start(node: &Value) -> Value {
     let node_id = node.get("id").cloned().unwrap_or(Value::Null);
@@ -259,7 +259,7 @@ pub fn role_step_complete(
     Value::Object(ev)
 }
 
-// ── Subflow runtime helpers (subflow_runtime.py) ────────────────────────
+// ── Subflow runtime helpers (subflow_runtime) ────────────────────────
 
 pub fn subflow_prepare(node: &Value, depth: i64) -> Result<Value, String> {
     let node_id = node.get("id").cloned().unwrap_or(Value::Null);
@@ -392,7 +392,7 @@ pub fn subflow_finalize(
     })
 }
 
-// ── Execution runtime helpers (execution_runtime.py) ────────────────────
+// ── Execution runtime helpers (execution_runtime) ────────────────────
 
 pub fn execution_start_plan(
     definition: &Value,
@@ -1533,7 +1533,7 @@ fn finish_control_flow(
     }
 }
 
-// ── Parallel runtime helpers (parallel_runtime.py) ──────────────────────
+// ── Parallel runtime helpers (parallel_runtime) ──────────────────────
 
 pub fn parallel_merge(context: &str, outputs: &[String]) -> String {
     tofu_contracts::orchestration_parallel_control::merge_outputs(
@@ -1559,7 +1559,7 @@ pub fn parallel_branch_failure(branch_id: &str, error_type: &str, error_msg: &st
     })
 }
 
-// ── Branch runtime helpers (branch_runtime.py) ──────────────────────────
+// ── Branch runtime helpers (branch_runtime) ──────────────────────────
 
 pub fn branch_classifier_spec(
     branch_id: &str,
@@ -1602,7 +1602,7 @@ pub fn branch_classifier_spec(
     })
 }
 
-// ── Fanout runtime helpers (fanout_runtime.py) ──────────────────────────
+// ── Fanout runtime helpers (fanout_runtime) ──────────────────────────
 
 pub fn fanout_prepare(node: &Value, execution_scope: &str, fallback_suffix: &str) -> Value {
     let node_id = node.get("id").and_then(Value::as_str).unwrap_or("");

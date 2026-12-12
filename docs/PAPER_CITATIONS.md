@@ -79,7 +79,7 @@ judgement (`paper.claims-supported`), not this gate.
 eight entries, while unreadable or oversized local sources could disappear from
 the report. Old search-cache results also concealed changed metadata.
 
-**Decision:** `citation_audit_pages.py` reads one bounded complete source set and
+**Decision:** `citation_audit_pages` reads one bounded complete source set and
 binds page positions to the exact file bytes, relative paths, selected main file
 and resolved project root. Every page includes `source_digest`, its half-open
 `coverage.start/end`, `next_cursor` and `retry_cursor`. Re-read source identity
@@ -144,7 +144,7 @@ process cache with per-owner TTL caches and move politeness delays into a
 per-owner request scheduler; the handler already threads `owner_user_id`
 through every entry point.
 
-Verify with the owning crate's test suite, `test_paper_citation_coverage.py`
-and `test_paper_citation_paging.py` (network fully mocked at
+Verify with the owning crate's test suite, `test_paper_citation_coverage`
+and `test_paper_citation_paging` (network fully mocked at
 `lib.paper.citations.http_get`; mutations run against the real journaled
 write tools on tmp roots).

@@ -1,5 +1,5 @@
-//! Frozen pre-Turn transcript reads: `archived_message_codec.py` and the
-//! bounded head/tail JSON window scanners of `operations_pkg/_conversations.py`.
+//! Frozen pre-Turn transcript reads: `archived_message_codec` and the
+//! bounded head/tail JSON window scanners of `operations_pkg/_conversations`.
 //!
 //! Every codec failure is a `ProjectionCodecError` in Python; each caller maps
 //! it to one fixed `StorageError` (or to the full-decode fallback), so the

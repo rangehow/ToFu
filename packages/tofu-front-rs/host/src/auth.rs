@@ -1,6 +1,6 @@
 //! Resolved front-door authentication state and scope vocabulary.
 //!
-//! Ported from `lib/api_keys/_context.py` and `lib/identity.require_user_id`.
+//! Ported from `packages/tofu-front-rs/host/src/auth.rs` and `lib/identity.require_user_id`.
 //! This module owns identity/scope state only; credential lookup and authority
 //! validation still belong to the storage-backed owner until Phase 1 moves
 //! them. The account subject and repository owner are deliberately separate

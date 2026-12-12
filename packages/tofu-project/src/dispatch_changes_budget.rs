@@ -1,12 +1,11 @@
 //! Pure-Rust `lib/project_dispatch/` continuity contract expansion, scope changes,
 //! request budget accounting, and publication views:
-//! - `continuity_contract.py`
-//! - `scope_changes.py`
-//! - `request_budget.py`
-//! - `publication.py`
+//! - `continuity_contract`
+//! - `scope_changes`
+//! - `request_budget`
+//! - `publication`
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::dispatch_core::{
@@ -14,11 +13,7 @@ use crate::dispatch_core::{
 };
 use crate::error::{ProjectError, ProjectResult};
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 /// Pure-Rust RFC 3174 SHA-1 (used solely for RFC 4122 UUIDv5 determinism in `command_identity`).
 pub(crate) fn sha1_bytes(data: &[u8]) -> [u8; 20] {
@@ -164,7 +159,7 @@ fn check_positive_revision(value: &Value) -> ProjectResult<i64> {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Continuity Contract (`continuity_contract.py`)
+//  Continuity Contract (`continuity_contract`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn contract_expand_schema(
@@ -264,7 +259,7 @@ pub fn contract_expand_schema(
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Scope Changes (`scope_changes.py`)
+//  Scope Changes (`scope_changes`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn sc_inline_schema(contract: &Value, name: &str) -> ProjectResult<Value> {
@@ -811,7 +806,7 @@ pub fn sc_record_outcome(
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Request Budget (`request_budget.py`)
+//  Request Budget (`request_budget`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn budget_row<'a>(value: &'a Value, identity: &str) -> ProjectResult<&'a Value> {
@@ -973,7 +968,7 @@ pub fn budget_request_view(source: &Value, usage_val: &Value) -> Value {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Publication (`publication.py`)
+//  Publication (`publication`)
 // ═══════════════════════════════════════════════════════════════════
 
 const UNSETTLED_RECOVERY: &str =

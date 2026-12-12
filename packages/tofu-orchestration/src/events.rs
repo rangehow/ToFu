@@ -263,7 +263,7 @@ pub fn live_event_projection(event: &Value) -> Value {
     event.clone()
 }
 
-// ── Human-gate event constructors (human_gate_events.py) ────────────────
+// ── Human-gate event constructors (human_gate_events) ────────────────
 
 fn str_or(v: &Value, default: &str) -> String {
     match v {
@@ -326,7 +326,7 @@ pub fn human_gate_resolved_event(
     Value::Object(ev)
 }
 
-// ── Run-header projection state machine (runtime_header_projection.py) ──
+// ── Run-header projection state machine (runtime_header_projection) ──
 
 #[derive(Debug, Clone)]
 pub struct RuntimeHeaderProjectionState {
@@ -432,7 +432,7 @@ pub fn header_state_step(state_val: &Value, event_type: &str, event: &Value) -> 
     })
 }
 
-// ── Trace activity, contract, and entry capture (trace.py) ──────────────
+// ── Trace activity, contract, and entry capture (trace) ──────────────
 
 fn non_neg_int(val: &Value) -> i64 {
     match val {

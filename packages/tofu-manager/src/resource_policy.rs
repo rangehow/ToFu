@@ -1,9 +1,9 @@
 //! Launch resource policy and worker environment composition.
 //!
-//! Ports the manager-owned surface of `runtime_guards.py`,
-//! `tofu_workers/resources.py`, `server_manager.managed_worker_environment`,
-//! `serverctl_pkg/execution_service.py::ExecutionService.enabled`, and
-//! `serverctl_pkg/native_storage_service.py::NativeStorageService.shared_environment`.
+//! Ports the manager-owned surface of `runtime_guards`,
+//! `tofu_workers/resources`, `server_manager.managed_worker_environment`,
+//! `packages/tofu-manager/src`, and
+//! `packages/tofu-manager/src`.
 //!
 //! Single source of truth: `contracts/resource_policy_v1.json` is embedded at
 //! compile time, so launch setting names, classes (`unlimited`, `fixed`,
@@ -33,7 +33,7 @@ const FINITE_MEMORY_SENTINEL: u64 = 1u64 << 60;
 const PERSONAL_STORAGE_DEFAULT_BACKEND: &str = "tofudb";
 
 /// `contracts/resource_policy_v1.json`, embedded at compile time as the single
-/// source of truth shared with `scripts/gen_resource_policy.py`.
+/// source of truth shared with `packages/tofu-xtask/src`.
 const RESOURCE_POLICY_CONTRACT_JSON: &str =
     include_str!("../../../contracts/resource_policy_v1.json");
 

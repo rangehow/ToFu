@@ -1,4 +1,4 @@
-//! Manual `/compact` pure planning, folding, rebuilding & fingerprinting (`_manual.py`).
+//! Manual `/compact` pure planning, folding, rebuilding & fingerprinting (`_manual`).
 
 use std::collections::HashSet;
 

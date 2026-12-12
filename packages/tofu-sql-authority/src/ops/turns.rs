@@ -1,4 +1,4 @@
-//! `operation_domains/turns.py`: conversation turn, attempt, sync and raw
+//! `operation_domains/turns`: conversation turn, attempt, sync and raw
 //! archive operations, structured like `operations_pkg/_turns_*.py`.
 //!
 //! Cross-domain steps run in the same Session: background receipt removal

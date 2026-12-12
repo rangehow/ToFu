@@ -1,10 +1,10 @@
 //! Pure safe-Rust Fernet (AES-128-CBC + PKCS#7 + HMAC-SHA256), PBKDF2-HMAC-SHA256,
 //! operator credential vault (`data/config/credentials_vault.json`), and bound secret
-//! envelope (`lib/secret_envelope.py`) helpers.
+//! envelope (`packages/tofu-front-rs/host/src/routes/fernet.rs`) helpers.
 //!
 //! Zero new Cargo crates, `unsafe_code = "forbid"`, MSRV 1.85 compatible, and
 //! byte-for-byte interoperable with Python `cryptography.fernet.Fernet`,
-//! `lib/credentials_vault.py`, `lib/secret_envelope.py`, and `lib/billing/users.py`.
+//! `packages/tofu-front-rs/host/src/routes/credentials.rs`, `packages/tofu-front-rs/host/src/routes/fernet.rs`, and `packages/tofu-business-domains/src/billing`.
 
 use crate::routes::{
     now_seconds, random_hex, sort_json_value, update_json_file_atomic, JsonFileError,
@@ -423,7 +423,7 @@ impl FernetKey {
     }
 }
 
-// ── PBKDF2-HMAC-SHA256 (`lib/billing/users.py`) ───────────────────────
+// ── PBKDF2-HMAC-SHA256 (`packages/tofu-business-domains/src/billing`) ───────────────────────
 
 pub(crate) fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
     let mut mac = <HmacSha256 as Mac>::new_from_slice(password).expect("HMAC accepts any key");
@@ -526,27 +526,6 @@ pub(crate) fn vault_normalize_name(raw: &str) -> Result<String, String> {
         ));
     }
     Ok(name)
-}
-
-#[allow(dead_code)]
-pub(crate) fn is_managed_vault_name(raw: &str) -> bool {
-    let n = raw.trim().to_ascii_lowercase();
-    if n.starts_with("channel.") {
-        return true;
-    }
-    if let Some(rest) = n.strip_prefix("skill.") {
-        if let Some((left, right)) = rest.split_once('_') {
-            return left.len() == 24
-                && right.len() == 32
-                && left
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                && right
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        }
-    }
-    false
 }
 
 pub(crate) fn vault_hint(value: &str) -> String {
@@ -784,16 +763,7 @@ pub(crate) fn vault_list_entries_raw(config_dir: &Path) -> Vec<Value> {
     out
 }
 
-#[allow(dead_code)]
-pub(crate) fn vault_hint_for(config_dir: &Path, name: &str) -> String {
-    vault_list_entries_raw(config_dir)
-        .into_iter()
-        .find(|e| e.get("name").and_then(Value::as_str) == Some(name))
-        .and_then(|e| e.get("hint").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_default()
-}
-
-// ── Bound Secret Envelope (`lib/secret_envelope.py`) ──────────────────
+// ── Bound Secret Envelope (`packages/tofu-front-rs/host/src/routes/fernet.rs`) ──────────────────
 
 pub(crate) fn secret_hint(value: &str) -> String {
     let normalized = value.trim();

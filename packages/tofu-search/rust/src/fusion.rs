@@ -2,9 +2,9 @@
 //! BM25 + RRF + authority + entity/domain-diversity ranking pipeline.
 //!
 //! Pure-Rust port of:
-//! - `tofu_search/search/candidates.py` (`CandidateAccumulator`)
-//! - `tofu_search/search/rerank.py` (`_rank_candidates`, `rerank_by_bm25`, `rerank_by_scores`)
-//! - `tofu_search/search/dedup.py` (`dedup_by_full_content`, `attach_similar_snippets`)
+//! - `tofu_search/search/candidates` (`CandidateAccumulator`)
+//! - `tofu_search/search/rerank` (`_rank_candidates`, `rerank_by_bm25`, `rerank_by_scores`)
+//! - `tofu_search/search/dedup` (`dedup_by_full_content`, `attach_similar_snippets`)
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -629,7 +629,7 @@ pub fn fuse_and_rank_batches(
     let groups = group_candidates_by_content(&pool, opts.snippet_dedup_threshold);
 
     // Keep each group's representative (plus any candidate that independently
-    // carries full_content, preserving fetched evidence as in orchestrator.py).
+    // carries full_content, preserving fetched evidence as in orchestrator).
     let mut representatives: Vec<SearchCandidate> = Vec::new();
     for group in &groups {
         if let Some(&first_idx) = group.first() {

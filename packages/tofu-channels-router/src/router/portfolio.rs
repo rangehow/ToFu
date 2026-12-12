@@ -1,7 +1,7 @@
 //! Deterministic portfolio ranking, ledger, view, capacity evaluation, registry transitions,
 //! and review shaping.
 //!
-//! Ported from `lib/router/portfolio/{ranking,view,capacity,registry,review}.py`.
+//! Ported from `packages/tofu-channels-router/src/router/portfolio/{ranking,view,capacity,registry,review}.py`.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};

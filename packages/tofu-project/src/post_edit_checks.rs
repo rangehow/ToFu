@@ -1,5 +1,5 @@
 //! Pure-Rust report-only post-edit checks for JSON/JSONC and C/C++ diagnostics
-//! (`lib/project_mod/write_tools/_post_edit_checks.py`).
+//! (`packages/tofu-project/src`).
 
 use regex::Regex;
 use serde_json::{json, Value};

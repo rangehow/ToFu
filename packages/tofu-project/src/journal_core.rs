@@ -1,5 +1,5 @@
 //! Pure-Rust project journal parsing, injection budgeting, and rotation planning
-//! (`lib/project_mod/journal.py`).
+//! (`packages/tofu-project/src`).
 
 use regex::Regex;
 use serde_json::{json, Value};

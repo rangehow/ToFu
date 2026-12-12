@@ -11,7 +11,7 @@ fn decode_hex_token(hex: &str) -> Result<Vec<u8>, String> {
         return Err("token_hex must be non-empty even-length hex".into());
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().chunks_exact(2) {
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
         let s = std::str::from_utf8(pair).map_err(|_| "invalid UTF-8 in token_hex")?;
         let byte = u8::from_str_radix(s, 16).map_err(|_| "invalid hex digit in token_hex")?;
         out.push(byte);

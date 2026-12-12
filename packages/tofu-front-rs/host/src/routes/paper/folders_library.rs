@@ -559,9 +559,7 @@ pub(super) async fn handle_library_get(
     ))
 }
 
-pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
-    text.chars().take(max_chars).collect()
-}
+pub(super) use tofu_bytes_util::truncate_chars;
 
 pub(super) fn value_as_py_text(value: Option<&Value>) -> String {
     match value {

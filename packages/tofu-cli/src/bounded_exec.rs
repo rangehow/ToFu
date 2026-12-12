@@ -1,7 +1,7 @@
 //! Bounded pre-boot subprocess execution with secret redaction, process-group
 //! watchdog reaping, and single-retry transient network detection.
 //!
-//! Replaces `bootstrap_pkg/process.py` natively inside `tofu`.
+//! Replaces `bootstrap_pkg/process` natively inside `tofu`.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
@@ -465,7 +465,7 @@ Options:
     );
 }
 
-/// CLI entrypoint for `tofu install exec ...` (replaces `bootstrap_pkg/process.py`).
+/// CLI entrypoint for `tofu install exec ...` (replaces `bootstrap_pkg/process`).
 pub fn run_cli(args: &[String]) -> i32 {
     let mut timeout_secs: f64 = 300.0;
     let mut retry_network = false;

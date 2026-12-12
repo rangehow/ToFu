@@ -21,7 +21,7 @@ function _warnModelCapsMissing() {
 if (typeof window !== 'undefined') runtimeScope._warnModelCapsMissing = _warnModelCapsMissing;
 
 // Everyday chat capabilities; aliases air/pro/studio normalize to chat.
-// Keep this wire-default table in parity with lib/tasks_pkg/chat_mode.py.
+// Keep this wire-default table in parity with packages/tofu-tasks/src.
 const _CHAT_MODE_DEFAULTS = {
   chat: {
     searchMode: 'multi',

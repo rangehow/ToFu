@@ -1,10 +1,10 @@
 //! Catalog projections and generations of the bridge (`MCPBridge`'s catalog
-//! reads in `lib/mcp/client/_bridge.py`).
+//! reads in `packages/tofu-mcp/src`).
 //!
 //! The model-visible projection is the enabled rows of the tool index sorted
 //! by namespaced name; the generation (`State::generation`) advances on every
 //! change of it. Python caches each projection per generation; here they are
-//! derived under one lock, and the binding (`lib/mcp/rust_host.py`) keeps the
+//! derived under one lock, and the binding (`packages/tofu-mcp/src`) keeps the
 //! per-generation objects (`catalog.projection` / `catalog.frozen_defs` answer
 //! only the generation when the caller's is current).
 

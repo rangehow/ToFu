@@ -1,4 +1,4 @@
-//! Port of the shingle and grouping kernels of `tofu_search/search/dedup.py`.
+//! Port of the shingle and grouping kernels of `tofu_search/search/dedup`.
 //!
 //! The Python module keeps request-owned row handling (evidence merges,
 //! logging, listing attachment); these functions only decide group membership.

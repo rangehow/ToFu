@@ -1,4 +1,4 @@
-//! Pure-Rust port of `lib/project_mod/grep_redirect.py`:
+//! Pure-Rust port of `packages/tofu-project/src`:
 //! in-place filesystem grep splice planning (`plan_grep_redirect`).
 
 use serde::{Deserialize, Serialize};

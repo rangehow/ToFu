@@ -121,7 +121,7 @@ impl ControlEndpoint {
     }
 
     /// Extract the authenticated control endpoint from a `tofu.execution-service/v1`
-    /// state file (`--state-file`), matching `lib/tasks_pkg/command_control_runtime.py`.
+    /// state file (`--state-file`), matching `packages/tofu-tasks/src`.
     pub fn from_service_state_file(path: &Path) -> Result<Self, String> {
         Self::read_service_state(path, false, None)?
             .map(|(endpoint, _)| endpoint)

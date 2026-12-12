@@ -1,5 +1,5 @@
 //! General geometric anchor detection & framing lock solver (generalized pure-Rust
-//! port of `zahT3/china/lock.py`).
+//! port of `zahT3/china/lock`).
 //!
 //! Supports three visual anchor constraints:
 //! - `convex_arc` (parabola `y = c + t*u + s*u^2` with `u in [-1, 1]`, crest locked to `target_y`)

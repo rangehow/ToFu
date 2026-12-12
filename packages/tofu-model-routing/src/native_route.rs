@@ -1,6 +1,6 @@
 //! Pure-Rust native route binding, transport validation, capability route listing,
-//! and dispatch candidate finalization — ported from `native_route.py`,
-//! `capability_adapter.py`, and `dispatch_adapter.py`.
+//! and dispatch candidate finalization — ported from `native_route`,
+//! `capability_adapter`, and `dispatch_adapter`.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -613,7 +613,7 @@ pub fn native_route_strip_wire_tools(wire_tools: &Value) -> Result<Value, Routin
 }
 
 // ---------------------------------------------------------------------------
-// Capability adapter (`lib/model_routing/capability_adapter.py`)
+// Capability adapter (`packages/tofu-model-routing/src`)
 // ---------------------------------------------------------------------------
 
 fn protocols_for_capability(cap: &str) -> &'static [&'static str] {

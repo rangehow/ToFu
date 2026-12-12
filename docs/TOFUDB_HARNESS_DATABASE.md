@@ -223,7 +223,7 @@ SQLite 列采用现有 SQL context 算法；其 54.117/1.218≈44.43 倍差异�
 复现入口是 benchmarks/ (retired to git history)；原始进程数据、完整验证、
 同库关闭/重开与首次认证成本见运行机器的
 `data/benchmarks/`。
-`run_progression_matrix.py` 保存本轮的交替调度与起止身份校验，`before/`、`after-final/`
+`run_progression_matrix` 保存本轮的交替调度与起止身份校验，`before/`、`after-final/`
 保存最终比较的冻结构建；原 `after/` 保留前一矩阵构建。这里的最终 `close_ns`
 包含 fixture 清理；纯同库关闭单列在
 `reopen_control.shutdown_ns`。

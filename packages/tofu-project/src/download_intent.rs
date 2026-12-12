@@ -1,4 +1,4 @@
-//! Pure-Rust port of `lib/project_mod/download_intent.py`:
+//! Pure-Rust port of `packages/tofu-project/src`:
 //! cookie-authenticated shell file-download intent recognizer.
 
 use regex::Regex;

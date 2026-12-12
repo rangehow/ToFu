@@ -1,5 +1,5 @@
 //! Native Rust handlers for slide-deck file delivery, page inspection, patch
-//! validation & template import validation (mirrors `routes/api_v1/slides.py`):
+//! validation & template import validation (mirrors `packages/tofu-front-rs/host/src/routes`):
 //! - `GET` / `HEAD` `/api/v4/slides/{task_id}/file` (raw conditional/Range PPTX)
 //! - `GET` / `HEAD` `/api/v4/slides/{task_id}/pages/{n}.png` (raw conditional/Range PNG)
 //! - `GET` / `HEAD` `/api/v4/slides/{task_id}/pages/{n}.html` (editor canvas)

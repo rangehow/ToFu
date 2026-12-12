@@ -1,5 +1,5 @@
-//! Pure-Rust runtime operations engine for `rootless_vm/`, `serverctl_pkg/`,
-//! and `lib/desktop/` (zero CPython / `libpython`). Desktop packaging itself is
+//! Pure-Rust runtime operations engine for `rootless_vm/`, `packages/tofu-manager/src/`,
+//! and `packages/tofu-front-rs/host/src/desktop_domain/` (zero CPython / `libpython`). Desktop packaging itself is
 //! native: `scripts/stage_native_bundle.sh` plus `tofu-cli`'s desktop launcher.
 
 #![forbid(unsafe_code)]

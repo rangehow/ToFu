@@ -172,7 +172,7 @@ fn store_path(routes: &NativeRoutes) -> PathBuf {
     routes.config_dir().join("browser_access.json")
 }
 
-/// Mirror `lib/browser/access.py:normalize_domain`.
+/// Mirror `packages/tofu-browser/src`.
 pub(crate) fn normalize_domain(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed.is_empty() {

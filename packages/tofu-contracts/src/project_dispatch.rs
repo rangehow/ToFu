@@ -541,232 +541,6 @@ fn row_in_scope(row: &Value, id: &str, scope: &DependencyScope<'_>) -> bool {
         && row["request"]["projectPath"] == scope.project
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn imported_binding_preserves_its_explicit_authorization_epoch() {
-        let binding = json!({
-            "user_id":11,"projectPath":"/project","conversationId":"lead",
-            "availability":"available","revision":8,
-        });
-        let matches = |binding: &Value, epoch| {
-            super::coordination_binding_matches(binding, 1, 11, "/project", "lead", &json!(epoch))
-        };
-        assert!(matches(&binding, 8));
-        assert!(!matches(&binding, 1));
-        let mut malformed = binding.clone();
-        malformed["revision"] = Value::Null;
-        assert!(!matches(&malformed, 1));
-        let mut legacy = binding;
-        legacy.as_object_mut().unwrap().remove("revision");
-        assert!(matches(&legacy, 1));
-        legacy["user_id"] = json!(12);
-        assert!(!matches(&legacy, 1));
-    }
-
-    #[test]
-    fn consultation_accepts_only_an_explicit_empty_scope_or_legacy_null() {
-        assert!(tool_free_consultation_profile(&Value::Null));
-        let profile = json!({"mode":"consult","tools":[],"readPaths":[],"writePaths":[]});
-        assert!(tool_free_consultation_profile(&profile));
-        let mut explicit_limits = profile.clone();
-        explicit_limits["maxToolCalls"] = json!(0);
-        explicit_limits["mcpServers"] = json!([]);
-        assert!(tool_free_consultation_profile(&explicit_limits));
-        for (field, invalid) in [
-            ("mode", json!("files")),
-            ("tools", json!(["read_file"])),
-            ("tools", Value::Null),
-            ("readPaths", json!(["src"])),
-            ("writePaths", json!(["src"])),
-            ("maxToolCalls", json!(1)),
-            ("mcpServers", json!(["workspace"])),
-            ("extraScope", json!(true)),
-        ] {
-            let mut widened = profile.clone();
-            widened[field] = invalid;
-            assert!(!tool_free_consultation_profile(&widened), "{field}");
-        }
-    }
-    #[test]
-    fn dispatch_document_keeps_its_storage_address_and_envelope() {
-        use super::{DispatchDocument, DispatchDocumentError};
-        use serde_json::json;
-
-        let stored = json!({
-            "record":{"id":"assignment","execution":null},
-            "sequence":4,
-            "receiptMetadata":{"retained":true},
-        });
-        let mut document =
-            DispatchDocument::resolve("assignment", "hash", None, Some((stored.clone(), 7)))
-                .unwrap()
-                .unwrap();
-        assert_eq!(document.storage_id, "hash");
-        assert_eq!(document.version, 7);
-        document.record_mut()["execution"] = json!({"attemptId":"attempt"});
-        assert_eq!(document.sequence(), Some(4));
-        assert_eq!(
-            document.stored_value()["receiptMetadata"],
-            stored["receiptMetadata"]
-        );
-        assert_eq!(document.into_record()["execution"]["attemptId"], "attempt");
-        assert_eq!(
-            DispatchDocument::resolve(
-                "assignment",
-                "hash",
-                Some((json!({"id":"assignment"}), 7)),
-                Some((stored, 7))
-            )
-            .unwrap_err(),
-            DispatchDocumentError::Duplicate,
-        );
-        assert_eq!(
-            DispatchDocument::resolve(
-                "assignment",
-                "hash",
-                None,
-                Some((json!({"record":{"id":"other"},"sequence":1}), 7))
-            )
-            .unwrap_err(),
-            DispatchDocumentError::Invalid,
-        );
-    }
-    use super::*;
-
-    fn reference(id: &str) -> Value {
-        json!({"assignmentId":id,"grantRevision":1,"resultRevision":2})
-    }
-
-    fn assignment(id: &str, after: Option<&str>) -> Value {
-        json!({
-            "id":id,
-            "grant":{"owner":1,"tenant":null,"revision":1,"bindingRevision":4,"revoked":false},
-            "request":{"projectPath":"/scope","recipientId":id,"coordinatorId":"lead",
-                "dependencies":after.into_iter().map(reference).collect::<Vec<_>>()},
-        })
-    }
-
-    #[test]
-    fn transitive_withdrawal_is_visible_even_when_an_intermediate_result_is_unknown() {
-        let root = assignment("root", Some("middle"));
-        let mut graph = ProjectDependencyGraph::new(&root).unwrap();
-        let scope = DependencyScope {
-            owner: 1,
-            tenant: &Value::Null,
-            project: "/scope",
-        };
-        assert_eq!(graph.next_assignment().as_deref(), Some("middle"));
-        graph.add(
-            "middle".into(),
-            ProjectDependency {
-                assignment: assignment("middle", Some("first")),
-                ..Default::default()
-            },
-            &scope,
-        );
-        assert_eq!(graph.next_assignment().as_deref(), Some("first"));
-        let mut withdrawn = assignment("first", None);
-        withdrawn["grant"]["revoked"] = json!(true);
-        graph.add(
-            "first".into(),
-            ProjectDependency {
-                assignment: withdrawn,
-                ..Default::default()
-            },
-            &scope,
-        );
-        assert!(graph.next_assignment().is_none());
-        let states = graph.states(&scope, &Value::Null);
-        assert_eq!(
-            states,
-            json!([{"reference":reference("middle"),"status":"invalid","reason":"revoked"}])
-                .as_array()
-                .unwrap()
-                .as_slice()
-        );
-        assert!(!dependency_states_permit(&states, false));
-        assert!(!dependency_states_permit(&states, true));
-    }
-
-    #[test]
-    fn linked_rework_requires_the_exact_completed_rework_review() {
-        let binding = json!({
-            "projectPath":"/scope","conversationId":"lead","availability":"available","revision":4
-        });
-        let scope = DependencyScope {
-            owner: 1,
-            tenant: &Value::Null,
-            project: "/scope",
-        };
-        let mut root = assignment("root", None);
-        root["request"]["reworkOf"] = reference("first");
-        let mut predecessor = assignment("first", None);
-        predecessor["execution"] = json!({"attemptId":"attempt","turnId":"result"});
-        predecessor["modelAttempts"] = json!([{
-            "phase":"settled","usage_complete":true,"root_task_id":"task","attempt_task_id":"task"
-        }]);
-        let attempt = json!({
-            "attemptId":"attempt","turnId":"result","conversationId":"first","taskId":"task","status":"completed",
-            "config":{
-                (ADMISSION):{"version":1,"owner":1,"tenant":null,"projectPath":"/scope",
-                    "assignmentId":"first","revision":1,"recipientId":"first"},
-                (CONSULTATION):"frozen","executionLimits":{"max_tool_calls":0}
-            }
-        });
-        let turn = json!({
-            "turnId":"result","currentAttemptId":"attempt","conversationId":"first","actor":"assistant",
-            "status":"completed","projectionRevision":3,"modelContextRevision":2,
-        });
-        let mut graph_for = |decision, review_revision, revoked| {
-            let mut graph = ProjectDependencyGraph::new(&root).unwrap();
-            assert_eq!(graph.next_assignment().as_deref(), Some("first"));
-            predecessor["review"] = json!({"decision":decision,"resultRevision":review_revision});
-            predecessor["grant"]["revoked"] = json!(revoked);
-            graph.add(
-                "first".to_owned(),
-                ProjectDependency {
-                    assignment: predecessor.clone(),
-                    attempt: attempt.clone(),
-                    turn: turn.clone(),
-                    workspace: Value::Null,
-                    stopped: false,
-                    participants_valid: true,
-                },
-                &scope,
-            );
-            graph.states(&scope, &binding)
-        };
-        assert!(dependency_states_permit(
-            &graph_for("rework", 2, false),
-            false
-        ));
-        assert!(!dependency_states_permit(
-            &graph_for("accept", 2, false),
-            false
-        ));
-        assert!(!dependency_states_permit(
-            &graph_for("rework", 3, false),
-            false
-        ));
-        assert!(!dependency_states_permit(
-            &graph_for("rework", 2, true),
-            true
-        ));
-        root["request"]["dependencies"] = json!([reference("first")]);
-        assert!(ProjectDependencyGraph::new(&root).is_none());
-    }
-
-    #[test]
-    fn unavailable_or_revised_results_defer_only_unborn_assignments() {
-        for state in ["unknown", "waiting_review", "invalid"] {
-            let states = [json!({"status":state,"reason":"result_changed"})];
-            assert!(!dependency_states_permit(&states, false));
-            assert!(dependency_states_permit(&states, true));
-        }
-    }
-}
-
 /// A historical linked Attempt requires a live predecessor until birth evidence is present.
 pub fn dependency_evidence_consumed(request: &Value, config: &Value) -> bool {
     request["reworkOf"].is_null() || config[LINKED_REWORK_CONFIG] == true
@@ -1090,4 +864,230 @@ pub fn evaluate_dependency_edge(
         }
     }
     ("ready".into(), "ready".into())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn imported_binding_preserves_its_explicit_authorization_epoch() {
+        let binding = json!({
+            "user_id":11,"projectPath":"/project","conversationId":"lead",
+            "availability":"available","revision":8,
+        });
+        let matches = |binding: &Value, epoch| {
+            super::coordination_binding_matches(binding, 1, 11, "/project", "lead", &json!(epoch))
+        };
+        assert!(matches(&binding, 8));
+        assert!(!matches(&binding, 1));
+        let mut malformed = binding.clone();
+        malformed["revision"] = Value::Null;
+        assert!(!matches(&malformed, 1));
+        let mut legacy = binding;
+        legacy.as_object_mut().unwrap().remove("revision");
+        assert!(matches(&legacy, 1));
+        legacy["user_id"] = json!(12);
+        assert!(!matches(&legacy, 1));
+    }
+
+    #[test]
+    fn consultation_accepts_only_an_explicit_empty_scope_or_legacy_null() {
+        assert!(tool_free_consultation_profile(&Value::Null));
+        let profile = json!({"mode":"consult","tools":[],"readPaths":[],"writePaths":[]});
+        assert!(tool_free_consultation_profile(&profile));
+        let mut explicit_limits = profile.clone();
+        explicit_limits["maxToolCalls"] = json!(0);
+        explicit_limits["mcpServers"] = json!([]);
+        assert!(tool_free_consultation_profile(&explicit_limits));
+        for (field, invalid) in [
+            ("mode", json!("files")),
+            ("tools", json!(["read_file"])),
+            ("tools", Value::Null),
+            ("readPaths", json!(["src"])),
+            ("writePaths", json!(["src"])),
+            ("maxToolCalls", json!(1)),
+            ("mcpServers", json!(["workspace"])),
+            ("extraScope", json!(true)),
+        ] {
+            let mut widened = profile.clone();
+            widened[field] = invalid;
+            assert!(!tool_free_consultation_profile(&widened), "{field}");
+        }
+    }
+    #[test]
+    fn dispatch_document_keeps_its_storage_address_and_envelope() {
+        use super::{DispatchDocument, DispatchDocumentError};
+        use serde_json::json;
+
+        let stored = json!({
+            "record":{"id":"assignment","execution":null},
+            "sequence":4,
+            "receiptMetadata":{"retained":true},
+        });
+        let mut document =
+            DispatchDocument::resolve("assignment", "hash", None, Some((stored.clone(), 7)))
+                .unwrap()
+                .unwrap();
+        assert_eq!(document.storage_id, "hash");
+        assert_eq!(document.version, 7);
+        document.record_mut()["execution"] = json!({"attemptId":"attempt"});
+        assert_eq!(document.sequence(), Some(4));
+        assert_eq!(
+            document.stored_value()["receiptMetadata"],
+            stored["receiptMetadata"]
+        );
+        assert_eq!(document.into_record()["execution"]["attemptId"], "attempt");
+        assert_eq!(
+            DispatchDocument::resolve(
+                "assignment",
+                "hash",
+                Some((json!({"id":"assignment"}), 7)),
+                Some((stored, 7))
+            )
+            .unwrap_err(),
+            DispatchDocumentError::Duplicate,
+        );
+        assert_eq!(
+            DispatchDocument::resolve(
+                "assignment",
+                "hash",
+                None,
+                Some((json!({"record":{"id":"other"},"sequence":1}), 7))
+            )
+            .unwrap_err(),
+            DispatchDocumentError::Invalid,
+        );
+    }
+    use super::*;
+
+    fn reference(id: &str) -> Value {
+        json!({"assignmentId":id,"grantRevision":1,"resultRevision":2})
+    }
+
+    fn assignment(id: &str, after: Option<&str>) -> Value {
+        json!({
+            "id":id,
+            "grant":{"owner":1,"tenant":null,"revision":1,"bindingRevision":4,"revoked":false},
+            "request":{"projectPath":"/scope","recipientId":id,"coordinatorId":"lead",
+                "dependencies":after.into_iter().map(reference).collect::<Vec<_>>()},
+        })
+    }
+
+    #[test]
+    fn transitive_withdrawal_is_visible_even_when_an_intermediate_result_is_unknown() {
+        let root = assignment("root", Some("middle"));
+        let mut graph = ProjectDependencyGraph::new(&root).unwrap();
+        let scope = DependencyScope {
+            owner: 1,
+            tenant: &Value::Null,
+            project: "/scope",
+        };
+        assert_eq!(graph.next_assignment().as_deref(), Some("middle"));
+        graph.add(
+            "middle".into(),
+            ProjectDependency {
+                assignment: assignment("middle", Some("first")),
+                ..Default::default()
+            },
+            &scope,
+        );
+        assert_eq!(graph.next_assignment().as_deref(), Some("first"));
+        let mut withdrawn = assignment("first", None);
+        withdrawn["grant"]["revoked"] = json!(true);
+        graph.add(
+            "first".into(),
+            ProjectDependency {
+                assignment: withdrawn,
+                ..Default::default()
+            },
+            &scope,
+        );
+        assert!(graph.next_assignment().is_none());
+        let states = graph.states(&scope, &Value::Null);
+        assert_eq!(
+            states,
+            json!([{"reference":reference("middle"),"status":"invalid","reason":"revoked"}])
+                .as_array()
+                .unwrap()
+                .as_slice()
+        );
+        assert!(!dependency_states_permit(&states, false));
+        assert!(!dependency_states_permit(&states, true));
+    }
+
+    #[test]
+    fn linked_rework_requires_the_exact_completed_rework_review() {
+        let binding = json!({
+            "projectPath":"/scope","conversationId":"lead","availability":"available","revision":4
+        });
+        let scope = DependencyScope {
+            owner: 1,
+            tenant: &Value::Null,
+            project: "/scope",
+        };
+        let mut root = assignment("root", None);
+        root["request"]["reworkOf"] = reference("first");
+        let mut predecessor = assignment("first", None);
+        predecessor["execution"] = json!({"attemptId":"attempt","turnId":"result"});
+        predecessor["modelAttempts"] = json!([{
+            "phase":"settled","usage_complete":true,"root_task_id":"task","attempt_task_id":"task"
+        }]);
+        let attempt = json!({
+            "attemptId":"attempt","turnId":"result","conversationId":"first","taskId":"task","status":"completed",
+            "config":{
+                (ADMISSION):{"version":1,"owner":1,"tenant":null,"projectPath":"/scope",
+                    "assignmentId":"first","revision":1,"recipientId":"first"},
+                (CONSULTATION):"frozen","executionLimits":{"max_tool_calls":0}
+            }
+        });
+        let turn = json!({
+            "turnId":"result","currentAttemptId":"attempt","conversationId":"first","actor":"assistant",
+            "status":"completed","projectionRevision":3,"modelContextRevision":2,
+        });
+        let mut graph_for = |decision, review_revision, revoked| {
+            let mut graph = ProjectDependencyGraph::new(&root).unwrap();
+            assert_eq!(graph.next_assignment().as_deref(), Some("first"));
+            predecessor["review"] = json!({"decision":decision,"resultRevision":review_revision});
+            predecessor["grant"]["revoked"] = json!(revoked);
+            graph.add(
+                "first".to_owned(),
+                ProjectDependency {
+                    assignment: predecessor.clone(),
+                    attempt: attempt.clone(),
+                    turn: turn.clone(),
+                    workspace: Value::Null,
+                    stopped: false,
+                    participants_valid: true,
+                },
+                &scope,
+            );
+            graph.states(&scope, &binding)
+        };
+        assert!(dependency_states_permit(
+            &graph_for("rework", 2, false),
+            false
+        ));
+        assert!(!dependency_states_permit(
+            &graph_for("accept", 2, false),
+            false
+        ));
+        assert!(!dependency_states_permit(
+            &graph_for("rework", 3, false),
+            false
+        ));
+        assert!(!dependency_states_permit(
+            &graph_for("rework", 2, true),
+            true
+        ));
+        root["request"]["dependencies"] = json!([reference("first")]);
+        assert!(ProjectDependencyGraph::new(&root).is_none());
+    }
+
+    #[test]
+    fn unavailable_or_revised_results_defer_only_unborn_assignments() {
+        for state in ["unknown", "waiting_review", "invalid"] {
+            let states = [json!({"status":state,"reason":"result_changed"})];
+            assert!(!dependency_states_permit(&states, false));
+            assert!(dependency_states_permit(&states, true));
+        }
+    }
 }

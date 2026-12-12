@@ -1,6 +1,6 @@
 //! `logs/server-manager.log` lines, byte-compatible with the Python manager.
 //!
-//! `supervisor.py` configures `%(asctime)s %(levelname)s [%(name)s] %(message)s`
+//! `supervisor` configures `%(asctime)s %(levelname)s [%(name)s] %(message)s`
 //! on stderr and `supervisor.sh` redirects stderr into
 //! `logs/server-manager.log`; restart and lifecycle outcomes are recorded only
 //! there (AGENTS.md). This writer emits the same layout so every existing

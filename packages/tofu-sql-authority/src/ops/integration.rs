@@ -1,4 +1,4 @@
-//! `operation_domains/integration.py`: deterministic Git integration-control
+//! `operation_domains/integration`: deterministic Git integration-control
 //! storage operations (workspace registry, checkpoint queue, delivery
 //! receipts and the bounded per-project event log).
 

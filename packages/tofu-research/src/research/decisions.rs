@@ -1,5 +1,5 @@
 //! Derive bounded research decisions and audit gates from current run receipts
-//! (ports `lib/research/decisions.py`).
+//! (ports `packages/tofu-research/src/research`).
 
 use crate::json_util::truncate_chars;
 use crate::research::observation_audit::CHECKS as AUDIT_CHECKS;

@@ -1,4 +1,4 @@
-//! `operations_pkg/_turns_lifecycle.py`: compaction, deletion and cleanup.
+//! `operations_pkg/_turns_lifecycle`: compaction, deletion and cleanup.
 
 use std::collections::{BTreeMap, BTreeSet};
 

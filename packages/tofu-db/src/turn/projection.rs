@@ -994,7 +994,7 @@ fn is_superseded_provider_attempt_round(round: &Map<String, Value>) -> bool {
 }
 
 pub(crate) fn visible_tool_segment(round: &Map<String, Value>, position: usize) -> Value {
-    // Match the public segment constructor in tasks_pkg/segments/_assemble.py.
+    // Match the public segment constructor in tasks_pkg/segments/_assemble.
     // Missing/non-string verdicts are omitted, never serialized as status:null.
     // The segment is thin: when the round carries `toolContent`, the body
     // lives only there (the browser's rich-body authority) and readers
@@ -1565,8 +1565,8 @@ fn visible_seal_projection(
     result
 }
 
-// Mirror of lib/turn_initiation.py VALID_INITIATORS and the origin fields of
-// lib/turn_projection_patch.py: an initiator missing here falls back to legacy
+// Mirror of packages/tofu-front-rs/host/src/routes/conversations_ext VALID_INITIATORS and the origin fields of
+// packages/tofu-core-utils/src/turn_projection.rs: an initiator missing here falls back to legacy
 // flags and would surface a nonhuman input as human.
 const VALID_INITIATORS: &[&str] = &[
     "human",
@@ -1662,7 +1662,7 @@ fn visible_origin_legacy_initiator(message: &Map<String, Value>) -> String {
     "human".to_owned()
 }
 
-/// Port of the sidecar's `_normalize_origin` (turn_projection_patch.py): the
+/// Port of the sidecar's `_normalize_origin` (turn_projection_patch): the
 /// projection origin block is synthesized from the legacy message flags so a
 /// visible phase surfaces its true initiator on both authorities.
 pub(super) fn normalize_visible_origin(message: &Map<String, Value>) -> Option<Map<String, Value>> {

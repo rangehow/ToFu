@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "tofu.device-routing/v1",
   "title": "Device routing and Home permission ceilings",
-  "description": "Authority for where a device tool call runs and what it may do (docs/MULTI_DEVICE_NETWORK_DESIGN.md decisions 6 and 7; docs/modules/remote_execution.md, 'Device routing and permissions'). The Home resolves every device tool call to exactly one of the owner's devices before enqueue (lib/desktop/routing.py) and admits it only when the command's tier is in the effective grant: the Home ceiling stored here AND the tiers the device declared in its latest poll. The node re-checks the same intersection from the home_tiers the command carries (contracts/desktop_bridge_v3.schema.json Command). One owner-scoped policy record per owner lives in the storage authority's portable record namespace below; its record version is the policy rev.",
+  "description": "Authority for where a device tool call runs and what it may do (docs/MULTI_DEVICE_NETWORK_DESIGN.md decisions 6 and 7; docs/modules/remote_execution.md, 'Device routing and permissions'). The Home resolves every device tool call to exactly one of the owner's devices before enqueue (packages/tofu-front-rs/host/src/routes/devices.rs) and admits it only when the command's tier is in the effective grant: the Home ceiling stored here AND the tiers the device declared in its latest poll. The node re-checks the same intersection from the home_tiers the command carries (contracts/desktop_bridge_v3.schema.json Command). One owner-scoped policy record per owner lives in the storage authority's portable record namespace below; its record version is the policy rev.",
   "type": "object",
   "x-namespace": "desktop.device_policy.v1",
   "x-record-key": "The owner user id as a decimal string.",
@@ -22,7 +22,7 @@
   "x-permission-semantics": {
     "ceiling": "The Home ceiling per node: tiers the owner allows on this Home. A node with no stored ceiling is read-only (default deny), so a newly paired device starts read-only. read is the floor of every grant and cannot be removed.",
     "device": "The tiers the node declared in its latest poll (its own switch, set only on the device). The Home never raises them.",
-    "effective": "ceiling AND device, tier by tier. Enqueue refuses a command whose tier is outside it (lib.desktop.bridge._tier_enqueue_error, the one Home boundary); a command already queued is checked again when the node claims it; the node refuses it again from home_tiers.",
+    "effective": "ceiling AND device, tier by tier. Enqueue refuses a command whose tier is outside it (packages/tofu-runtime-ops/src/desktop/bridge.rs, the one Home boundary); a command already queued is checked again when the node claims it; the node refuses it again from home_tiers.",
     "change": "A ceiling or default change commits to the record, invalidates the policy cache of the API process at once and of the execution incarnation and every execution shard through the owner command control device_policy_reconcile (contracts/command_control_v1.json), then publishes the notify wake hint devices.changed. Running Turns observe it on their next device call; no restart."
   },
   "x-errors": {
@@ -37,7 +37,7 @@
   },
   "$defs": {
     "Tiers": {
-      "description": "Identical to contracts/desktop_node_v1.schema.json $defs/Tiers (tests/desktop/test_device_routing.py pins the equality).",
+      "description": "Identical to contracts/desktop_node_v1.schema.json $defs/Tiers (packages/tofu-contracts/tests/api_contract.rs pins the equality).",
       "type": "object",
       "required": ["read", "write", "exec", "gui", "egress", "codex_login"],
       "properties": {

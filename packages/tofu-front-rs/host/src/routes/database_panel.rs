@@ -1,6 +1,6 @@
 //! Native Rust handlers for database-panel admin endpoints and lifecycle
-//! restart/shutdown approval gates (mirrors `routes/api_v1/database_panel.py`
-//! and `routes/api_v1/update.py:{update_restart,update_shutdown}`):
+//! restart/shutdown approval gates (mirrors `packages/tofu-front-rs/host/src/routes`
+//! and `packages/tofu-front-rs/host/src/routes:{update_restart,update_shutdown}`):
 //! - `GET` / `HEAD` `/api/v4/database/status`
 //! - `GET` / `HEAD` `/api/v4/database/paths`
 //! - `POST` `/api/v4/database/paths`
@@ -620,7 +620,7 @@ fn compute_paths_state(
             .get("TOFU_STORAGE_FASTPATH_DIR")
             .map(|s| s.trim().to_owned())
             .unwrap_or_default();
-        let saved_enabled = panel_fp_enabled.unwrap_or_else(|| {
+        let saved_enabled = panel_fp_enabled.unwrap_or({
             matches!(
                 dotenv_mode.as_str(),
                 "auto" | "required" | "on" | "1" | "true"

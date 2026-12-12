@@ -251,7 +251,7 @@ old `13c5ce98624bd53283d3357bcce3d236f00b69dade10d8f7073649737eb20061`, new
 # tmpfs is the measured medium: a private directory, removed at exit
 # (docs/RESOURCE_CONTROL.md, "Local scratch disk").
 d=$(mktemp -d /dev/shm/tofu-context-XXXXXX) && trap 'rm -rf "$d"' EXIT
-python3 benchmarks/tofudb_context_read.py --engine tofudb \
+python3 benchmarks/tofudb_context_read --engine tofudb \
   --binary /pinned/build/tofu-db --directory "$d" --history 20000 \
   --payload-bytes 512 --pattern escaped --count 20 --output /scratch/native.json
 ```
@@ -419,10 +419,10 @@ Run fresh processes in old/native/SQLite/SQLite/native/old order, using matching
 release executable/library pairs and the same fixture and measurement script:
 
 ```sh
-python3 benchmarks/tofudb_context_read.py --engine tofudb \
+python3 benchmarks/tofudb_context_read --engine tofudb \
   --binary /pinned/build/tofu-db --history 64 --payload-bytes 65536 \
   --count 200 --output /scratch/native.json
-python3 benchmarks/tofudb_context_read.py --engine sqlite \
+python3 benchmarks/tofudb_context_read --engine sqlite \
   --history 64 --payload-bytes 65536 --count 200 --output /scratch/sqlite.json
 ```
 
@@ -498,7 +498,7 @@ multi-page history, continuation invalidation and reopen. These checks admitted
 the experiment for measurement, not adoption.
 
 Decision: reject the production change. Three fresh-process ABBA cohorts used
-the retained `tofudb_context_controls.py` exact-content/history-proof oracle,
+the retained `tofudb_context_controls` exact-content/history-proof oracle,
 strict durability and graceful authority reopen. Each leg measured 200 full
 and 200 continuation reads: 12 legs and 4,800 verified responses in 146 seconds.
 All other coordinated compilation/testing stopped during this window. Both
@@ -578,7 +578,7 @@ do not certify 1,000-conversation latency, complete Harness performance,
 real-task success rates, real-provider capacity, sustained soak, or
 browser-visible responsiveness. The context optimization is not a
 change to the measured stream-write path. Reproduce the separate capacity
-comparison with `benchmarks/conversation_compare.py --native-client application
+comparison with `benchmarks/conversation_compare --native-client application
 --conversations 1000 --rounds 4 --chunk-bytes 8192 --repeats 2
 --carry-stream-events --binary /pinned/build/tofu-db --directory /tmp
 --output /scratch/capacity.json`; its nonzero acceptance is retained.

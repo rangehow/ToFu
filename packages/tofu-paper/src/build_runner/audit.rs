@@ -1,6 +1,6 @@
 //! Source-level citation/reference audit of one frozen build snapshot
-//! (`lib/paper/builds/citation_audit.py` with the entry scan of
-//! `lib/paper/bib.py`).
+//! (`packages/tofu-paper/src` with the entry scan of
+//! `packages/tofu-paper/src`).
 //!
 //! Cross-references `\cite`/`\nocite` keys with .bib entries and `\ref` keys
 //! with `\label` definitions. Advisory: a scan failure never changes the

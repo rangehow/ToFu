@@ -1,6 +1,6 @@
 //! Static model-facing contracts for durable, reusable Swarm identities.
 //!
-//! Mirrors `lib/tools/retained_agents.py`; the Python module fetches this
+//! Mirrors `packages/tofu-core-rs/src/tools_catalog`; the Python module fetches this
 //! catalog over RPC so the tool descriptions only have one owner.
 
 use serde_json::Value;

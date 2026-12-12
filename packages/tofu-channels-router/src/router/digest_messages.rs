@@ -1,6 +1,6 @@
 //! Owner-facing copy for the deterministic daily digest, in every UI language.
 //!
-//! Ported from `lib/router/proactive/digest_messages.py`.
+//! Ported from `packages/tofu-channels-router/src/router`.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;

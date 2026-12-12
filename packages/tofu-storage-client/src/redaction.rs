@@ -1,5 +1,5 @@
 //! Write-time redaction of known credential values
-//! (`lib/tool_results/credential_redaction.py`).
+//! (`packages/tofu-core-rs/src/tools_catalog`).
 //!
 //! The known set is exact, never guessed: every credential-vault entry, every
 //! provider key in `server_config.json`, and for an explicit owner every
@@ -369,7 +369,7 @@ impl KnownCredentialRedactor {
     }
 }
 
-/// `lib/credentials_vault.py::env_var_name`: `[^A-Z0-9]+` → `_`, trimmed.
+/// `packages/tofu-front-rs/host/src/routes/credentials.rs`: `[^A-Z0-9]+` → `_`, trimmed.
 pub fn env_var_name(entry: &str) -> String {
     let mut out = String::new();
     let mut in_run = false;
@@ -593,7 +593,7 @@ impl CredentialFiles {
         Ok(open_vault_entry(key.trim().as_bytes(), row))
     }
 
-    /// `lib/model_routing/change_notifications.model_routing_secrets_stamp_path`:
+    /// `packages/tofu-model-routing/src/change_notifications.model_routing_secrets_stamp_path`:
     /// replaced after every commit or secret write of that owner.
     pub fn model_routing_stamp(&self, owner_user_id: u64) -> PathBuf {
         self.config_dir
@@ -620,7 +620,7 @@ impl CredentialFiles {
 }
 
 /// The model-routing owner's decrypting read of one owner's credential keys
-/// (`lib/model_routing/known_secrets.owner_credential_keys`): every
+/// (`packages/tofu-model-routing/src/known_secrets.owner_credential_keys`): every
 /// `(credential_id, key)` of that owner, enabled or not. The production
 /// implementation is [`crate::ModelRoutingKnownSecrets`]; callers keep only
 /// the fingerprints built from it.

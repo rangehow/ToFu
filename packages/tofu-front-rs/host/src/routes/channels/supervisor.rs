@@ -291,7 +291,8 @@ async fn wait_until(target_ms: Option<i64>) {
 async fn reap_finished_sessions(sessions: &mut HashMap<(i64, String), ActiveSession>) {
     let finished_keys: Vec<(i64, String)> = sessions
         .iter()
-        .filter_map(|(k, s)| s.task.is_finished().then(|| k.clone()))
+        .filter(|&(_k, s)| s.task.is_finished())
+        .map(|(k, _s)| k.clone())
         .collect();
     for key in finished_keys {
         if let Some(session) = sessions.remove(&key) {

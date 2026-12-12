@@ -87,7 +87,21 @@ const DYNAMIC_PREFIXES = [
 
 // Historical Turn events retain their original localization keys on replay.
 const HISTORICAL_EVENT_KEYS = new Set([
+  'activity.compaction.failed',
+  'activity.compaction.resumeReason.earlierRestored',
+  'activity.compaction.resumeReason.historyChanged',
+  'activity.compaction.resumeReason.ineligible',
+  'activity.compaction.resumeReason.mediaUnavailable',
+  'activity.compaction.resumeReason.progressChanged',
+  'activity.compaction.resumeReason.settingsChanged',
+  'activity.compaction.resumeReason.unavailable',
+  'activity.compaction.running',
+  'activity.compaction.succeeded',
+  'activity.model.aborted',
+  'activity.model.abortedWaiting',
+  'activity.model.requestAborted',
   'activity.tool.aborted',
+  'activity.tool.schemaRejected',
   'autopilot.composing',
   'stream.phase.commentaryContinuationNudge',
   'stream.phase.compactingWindow',

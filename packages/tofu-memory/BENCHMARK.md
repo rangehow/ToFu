@@ -42,5 +42,5 @@ shared checkout).
   three runs.
 
 Equivalence is pinned separately by
-`tests/memory/test_relevance_native_parity.py`; this file is only the latency
+`packages/tofu-memory/src`; this file is only the latency
 evidence.

@@ -201,10 +201,10 @@ pub(crate) fn authorize_wallet(
                 return forbidden();
             }
         }
-        ("billing.wallet.settle", _) => {
-            if !response.is_object() || payload.get("reserved_micro") != draft.get("held_micro") {
-                return forbidden();
-            }
+        ("billing.wallet.settle", _)
+            if (!response.is_object() || payload.get("reserved_micro") != draft.get("held_micro")) =>
+        {
+            return forbidden();
         }
         _ => {}
     }

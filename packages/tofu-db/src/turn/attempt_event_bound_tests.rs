@@ -252,7 +252,7 @@ fn a_terminal_event_record_past_the_read_bound_commits_nothing_and_settles_slim(
         "a refused frame changed the Turn"
     );
 
-    // lib/turn_lifecycle.py's overflow fence answers with the slim settlement.
+    // packages/tofu-turn-lifecycle/src's overflow fence answers with the slim settlement.
     let settled = invoke(
         &mut database,
         "turn.event.record",

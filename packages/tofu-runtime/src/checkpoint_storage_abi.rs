@@ -106,9 +106,16 @@ pub unsafe extern "C" fn tofu_checkpoint_storage_open(
             callback,
             context,
         );
-        let id = NEXT
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| STATUS_INTERNAL)?;
+        let id = loop {
+            let current = NEXT.load(Ordering::Relaxed);
+            let next = current.checked_add(1).ok_or(STATUS_INTERNAL)?;
+            if NEXT
+                .compare_exchange(current, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break current;
+            }
+        };
         handles().lock().map_err(|_| STATUS_INTERNAL)?.insert(
             id,
             Arc::new(Joined::new(Runtime {

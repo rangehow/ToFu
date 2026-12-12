@@ -1,10 +1,9 @@
 //! Pure-Rust integration radar records/formatting, merge queue classification/
 //! fingerprinting/repair notices, and lane CLI formatters
-//! (`integration_radar.py`, `merge_queue.py`, `lane_cli.py`).
+//! (`integration_radar`, `merge_queue`, `lane_cli`).
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -16,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::shlex_compat;
 
 // ═══════════════════════════════════════════════════════
-//  Integration Radar (`integration_radar.py`)
+//  Integration Radar (`integration_radar`)
 // ═══════════════════════════════════════════════════════
 
 const RADAR_DIR: &str = "tofu-radar";
@@ -27,11 +26,7 @@ fn safe_name_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[^A-Za-z0-9._-]").expect("safe name"))
 }
 
-fn sha256_hex(text: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(text.as_bytes());
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 pub fn radar_safe(text: &str) -> String {
     let cleaned = safe_name_re().replace_all(text, "_").into_owned();
@@ -421,7 +416,7 @@ pub fn radar_format_landed_advice(
 }
 
 // ═══════════════════════════════════════════════════════
-//  Merge Queue (`merge_queue.py`)
+//  Merge Queue (`merge_queue`)
 // ═══════════════════════════════════════════════════════
 
 pub fn mq_fingerprint(trunk: &str, source: &str, checkout: &str) -> String {
@@ -605,7 +600,7 @@ pub fn mq_repair_text(
 }
 
 // ═══════════════════════════════════════════════════════
-//  Lane CLI Formatters (`lane_cli.py`)
+//  Lane CLI Formatters (`lane_cli`)
 // ═══════════════════════════════════════════════════════
 
 pub fn lane_format_lanes(rows: &[Value], bound: &str) -> Vec<String> {

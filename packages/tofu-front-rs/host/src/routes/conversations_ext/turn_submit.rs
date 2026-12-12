@@ -214,7 +214,7 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
         _ => return None,
     };
     if let Some(text) = input.as_str() {
-        return Some(TextInput {
+        Some(TextInput {
             text,
             quotes: None,
             references: None,
@@ -223,7 +223,7 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
             videos: None,
             folder_id: None,
             origin: None,
-        });
+        })
     } else {
         let input = input.as_object()?;
         if input.iter().any(|(key, value)| match key.as_str() {

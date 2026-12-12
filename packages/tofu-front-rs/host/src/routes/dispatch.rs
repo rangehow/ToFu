@@ -1,5 +1,5 @@
 //! Native Rust handlers for LLM dispatcher health, quota, endpoint metrics,
-//! key-stats reads, and manual key overrides (mirrors `routes/common.py:dispatch_*`):
+//! key-stats reads, and manual key overrides (mirrors `packages/tofu-front-rs/host/src/routes/mod.rs*`):
 //! - `GET` / `HEAD` `/api/v4/dispatch/quota`
 //! - `GET` / `HEAD` `/api/v4/dispatch/endpoint-metrics`
 //! - `GET` / `HEAD` `/api/v4/dispatch/model-health`

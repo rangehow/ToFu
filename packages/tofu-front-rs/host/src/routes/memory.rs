@@ -1,6 +1,6 @@
 //! Native Rust handlers for flat experience-memory CRUD and storage-backed
-//! conversation working-facts reads & mutations (mirrors `routes/api_v1/memory.py` +
-//! `routes/api_v1/working_facts.py` + `lib/memory/storage/`):
+//! conversation working-facts reads & mutations (mirrors `packages/tofu-front-rs/host/src/routes` +
+//! `packages/tofu-front-rs/host/src/routes` + `packages/tofu-memory/src/storage/`):
 //! - `GET` / `HEAD` / `POST` `/api/v4/memory`
 //! - `GET` / `HEAD` / `PUT` / `DELETE` `/api/v4/memory/{memory_id}`
 //! - `POST` `/api/v4/memory/{memory_id}/toggle` (flat memories and visible installed skill packages)
@@ -61,7 +61,7 @@ use merge_and_projection::{
     prepare_new_memory_record, project_flat_memory_file, py_repr_str, read_flat_memory_file,
     replace_flat_memory_if_current, scan_flat_memories, serialize_memory_markdown,
     stage_memory_write, target_memory_dir, truncate_utf8, FlatFileOutcome, FlatMemoryLookup,
-    FlatMemoryMergeSource, LocatedMemory,
+    FlatMemoryMergeSource, LocatedFlatMemory, LocatedMemory,
 };
 pub(crate) use merge_and_projection::{
     coerce_str_list, find_lesson_by_id, load_all_lesson_records, load_eligible_flat_memories,
@@ -321,7 +321,7 @@ pub(crate) async fn handle(
     }
 }
 
-/// Mirror `lib/request_parser.py:decode_proxy_path_arg` (up to 3 passes).
+/// Mirror `packages/tofu-front-rs/host/src/routes/mod.rs` (up to 3 passes).
 fn decode_proxy_path_arg(raw: &str) -> String {
     let mut current = raw.trim().to_owned();
     if current.is_empty() {

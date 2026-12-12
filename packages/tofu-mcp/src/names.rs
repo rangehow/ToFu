@@ -1,4 +1,4 @@
-//! Namespaced MCP tool names (`lib/mcp/types.py`, the Python oracle).
+//! Namespaced MCP tool names (`packages/tofu-mcp/src`, the Python oracle).
 
 use regex::Regex;
 use sha2::{Digest, Sha256};

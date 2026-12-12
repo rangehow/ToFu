@@ -21,7 +21,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::topology_tracker::{BlockerReason, DagTaskNode, TaskNodeState};
 use crate::write_lease_arbiter::{
@@ -125,11 +124,7 @@ pub enum RedlineNodeResolution {
     CancelHighRiskBranch { reason: String },
 }
 
-fn sha256_hex(raw: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(raw.as_bytes());
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 pub fn compute_spec_fingerprint(spec: &NodeInputSpec) -> String {
     let payload = format!(

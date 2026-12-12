@@ -9472,7 +9472,7 @@ fn exercise_automation_task_start(sqlite: bool) {
             response["data"]["items"]
                 .as_array()
                 .filter(|rows| !rows.is_empty())
-                .map(|rows| rows.clone())
+                .cloned()
         },
     );
     assert_eq!(projection.len(), 1);

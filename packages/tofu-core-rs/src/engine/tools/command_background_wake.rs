@@ -1,6 +1,7 @@
 //! A recovered command batch enters the existing conversation Turn authority.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde_json::{json, Map, Value};
 use tofu_storage_client::{StorageError, StorageResult, StorageV2Client};
@@ -12,6 +13,97 @@ use crate::engine::types::{Message, Role};
 const COMMAND_PREFIX: &str = "background-batch:";
 const RECEIPT_IDS: &str = "_nativeBackgroundWakeReceipts";
 const BATCH_PROMPT: &str = "The background commands for the previous task have finished. Review the attached results together, complete any remaining work, and give the user one consolidated update.";
+
+const COMPLETION_ATTEMPT_FIELDS: &[&str] = &[
+    "assistantMsgId",
+    "excludeLast",
+    "resumePrefill",
+    "contentPrefix",
+];
+
+fn canonical_path_rewrite(value: &Value, mappings: &[(String, String)]) -> Value {
+    let Some(s) = value.as_str() else {
+        return value.clone();
+    };
+    let p = Path::new(s);
+    if !p.is_absolute() {
+        return value.clone();
+    }
+    for (src, dst) in mappings {
+        let sp = Path::new(src);
+        let dp = Path::new(dst);
+        if !sp.is_absolute() || !dp.is_absolute() {
+            continue;
+        }
+        if let Ok(suffix) = p.strip_prefix(sp) {
+            let joined = if suffix.as_os_str().is_empty() {
+                dp.to_path_buf()
+            } else {
+                dp.join(suffix)
+            };
+            return Value::String(joined.to_string_lossy().into_owned());
+        }
+    }
+    value.clone()
+}
+
+fn completion_config(config: &Value, dispatch_admission_key: &str) -> Map<String, Value> {
+    let original = config.as_object().cloned().unwrap_or_default();
+    let mut cleaned = Map::new();
+    for (k, v) in &original {
+        let keep_prefix =
+            k == dispatch_admission_key || (!k.starts_with('_') && !k.starts_with("checkpoint"));
+        if keep_prefix
+            && !COMPLETION_ATTEMPT_FIELDS.contains(&k.as_str())
+            && !matches!(
+                k.as_str(),
+                "canonicalProjectPath" | "canonicalProjectPaths" | "workspaceRuntimeRoots"
+            )
+        {
+            cleaned.insert(k.clone(), v.clone());
+        }
+    }
+    let mut mappings: Vec<(String, String)> = Vec::new();
+    if let (Some(p), Some(c)) = (
+        original.get("projectPath").and_then(Value::as_str),
+        original.get("canonicalProjectPath").and_then(Value::as_str),
+    ) {
+        if !c.is_empty() {
+            mappings.push((p.to_owned(), c.to_owned()));
+        }
+    }
+    if let (Some(extras), Some(cextras)) = (
+        original.get("projectPaths").and_then(Value::as_array),
+        original
+            .get("canonicalProjectPaths")
+            .and_then(Value::as_array),
+    ) {
+        if extras.len() == cextras.len() {
+            for (s, t) in extras.iter().zip(cextras.iter()) {
+                if let (Some(sv), Some(tv)) = (s.as_str(), t.as_str()) {
+                    if !tv.is_empty() {
+                        mappings.push((sv.to_owned(), tv.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    mappings.sort_by_key(|a| std::cmp::Reverse(a.0.chars().count()));
+
+    if let Some(pp) = cleaned.get("projectPath").cloned() {
+        cleaned.insert("projectPath".into(), canonical_path_rewrite(&pp, &mappings));
+    }
+    for key in ["projectPaths", "readOnlyPaths"] {
+        if let Some(arr) = cleaned.get(key).and_then(Value::as_array).cloned() {
+            let rewritten: Vec<Value> = arr
+                .iter()
+                .map(|p| canonical_path_rewrite(p, &mappings))
+                .collect();
+            cleaned.insert(key.into(), Value::Array(rewritten));
+        }
+    }
+    cleaned
+}
 
 fn invalid(message: &str) -> StorageError {
     StorageError::new("database_protocol_error", message)
@@ -103,10 +195,7 @@ pub(super) fn admit(
             "Background batch lost the original conversation attempt",
         ));
     }
-    let mut config = tofu_core_utils::ops_state::bg_deliv_completion_config(
-        &source["config"],
-        "_projectDispatchAdmission",
-    );
+    let mut config = completion_config(&source["config"], "_projectDispatchAdmission");
     if config
         .remove("_projectDispatchAdmission")
         .is_some_and(|value| !value.is_null())

@@ -203,7 +203,7 @@ pretending extra VRAM exists loses physical failures; rejecting estimated
 overflow prevents engine memory mapping/offloading from being tried.
 Sources: [vLLM 0.28 engine arguments](https://docs.vllm.ai/en/v0.28.0/configuration/engine_args/),
 [SGLang server arguments](https://docs.sglang.io/docs/advanced_features/server_arguments),
-[SGLang offloader GiB conversion](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/utils/offloader.py).
+[SGLang offloader GiB conversion](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/utils/offloader).
 These changes do not remove upstream schedulers or prove a particular model
 fits; physical engine performance and multi-GPU placement remain to verify.
 Planning measurement: synthetic 24 GiB weights / 4 GiB free VRAM with

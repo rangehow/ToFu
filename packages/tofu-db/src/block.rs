@@ -3387,7 +3387,7 @@ impl BlockStore {
             })
             .collect();
         live.sort_unstable_by_key(|(seq, id, _)| (*seq, *id));
-        for (_, id, len) in draining.into_iter().chain(live.into_iter()) {
+        for (_, id, len) in draining.into_iter().chain(live) {
             if ids.len() >= crate::payload_segment::MAX_SEGMENT_BLOCKS {
                 break;
             }

@@ -270,7 +270,7 @@ pub(super) fn step_domain(step: &TransactionIrStep) -> StepDomain {
 /// The attempt fence travels with high-rate streamed frames, so its bounds
 /// must stay cheap to validate: at most one attempt plus one flow root,
 /// each an ordinary attempt-id string. Mirrors
-/// `lib/tasks_pkg/event_log._normalize_require_attempts_live`.
+/// `packages/tofu-tasks/src/event_log._normalize_require_attempts_live`.
 pub(super) fn validate_attempt_fence(require_attempts_live: &[String]) -> io::Result<()> {
     if require_attempts_live.len() > 2
         || require_attempts_live

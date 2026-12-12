@@ -1,6 +1,6 @@
 //! Pure command-service, runtime file-change outcome, and task-start policy
-//! helpers, ported from `lib/conversation_sync/command_service.py`,
-//! `lib/conversation_sync/runtime.py`, and `lib/conversation_sync/task_start.py`.
+//! helpers, ported from `packages/tofu-conversation-sync/src`,
+//! `packages/tofu-conversation-sync/src`, and `packages/tofu-conversation-sync/src`.
 
 use std::collections::{BTreeSet, HashSet};
 

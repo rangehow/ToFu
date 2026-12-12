@@ -1,7 +1,7 @@
 //! URL blocklist, SSRF / private-IP guard, fetch admission & domain circuit breaker.
 //!
-//! Matches `packages/tofu-search/tofu_search/generated_url_blocklist.py`
-//! (authority `lib/search/url_blocklist.py`) and `tofu_search/fetch/utils.py`.
+//! Matches `packages/tofu-search/rust/src`
+//! (authority `packages/tofu-search/rust/src`) and `tofu_search/fetch/utils`.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
@@ -653,7 +653,7 @@ pub fn host_is_allowlisted<S: AsRef<str>>(host: &str, allow_private_hosts: &[S])
     false
 }
 
-/// Synchronous SSRF check matching `fetch/utils.py:_host_is_safe`.
+/// Synchronous SSRF check matching `fetch/utils:_host_is_safe`.
 pub fn check_host_safe_sync<S: AsRef<str>>(host: &str, allow_private_hosts: &[S]) -> bool {
     let h = host.trim().trim_matches(['[', ']']);
     if h.is_empty() {
@@ -678,7 +678,7 @@ pub fn check_host_safe_sync<S: AsRef<str>>(host: &str, allow_private_hosts: &[S]
     true
 }
 
-/// Async SSRF check matching `fetch/utils.py:_host_is_safe`.
+/// Async SSRF check matching `fetch/utils:_host_is_safe`.
 #[cfg(feature = "http-runtime")]
 pub async fn check_host_safe_async<S: AsRef<str>>(host: &str, allow_private_hosts: &[S]) -> bool {
     let h = host.trim().trim_matches(['[', ']']);

@@ -71,7 +71,7 @@
   --conversation-leading-prose:1.65;
   --conversation-leading-compact:1.5;
   /* Shared measure for shell, composer, prose and rails; the reading contract
-     keeps it within 700–800px (tests/visual/test_visual_conversation_reading.py). */
+     keeps it within 700–800px (frontend/src/conversation/). */
   --conversation-reading-measure:800px;
   /* Mixed chronology: shared process row, label column and evidence inset.
      Content order stays in the Surface; these tokens only set reading geometry. */
@@ -1472,7 +1472,7 @@ html[data-rail] .folder-quickadd{display:none}
  * disagree in 32 of them, by exactly the drawer width. A container query on
  * the wrapper is therefore blind in half the matrix — the same class of bug
  * as the `@media (max-width:1280px)` rule it replaces, one level down.
- * Guarded by tests/turn_lifecycle/test_turn_ctx_rail_geometry.py. */
+ * Guarded by frontend/src/conversation/. */
 .chat-container{flex:1;overflow-y:auto;overflow-x:hidden;min-height:0;will-change:scroll-position;container-type:inline-size;container-name:chatpane}
 /* Tracks: [reading column] [right rail]. The rail OWNS its width instead of
  * being floated into hoped-for margin, so it cannot be clipped by
@@ -1521,7 +1521,7 @@ html[data-rail] .folder-quickadd{display:none}
  * DERIVED, not tuned: 700 text + 52 row furniture + 24 text→rail gap + 232
  * rail + 48 padding = 1052, granted at 1056px (floor + rounding slack) —
  * matching the geometry guard's _MIN_MEASURE_PX
- * (tests/turn_lifecycle/test_turn_ctx_rail_geometry.py).
+ * (frontend/src/conversation/).
  *
  * The adaptive WIDTH (2026-09-24 owner report: a fixed 232px rail truncated
  * its checklist while ~300px of dead margin framed the grid at a ~1500px
@@ -1590,7 +1590,7 @@ html[data-rail] .folder-quickadd{display:none}
    看上去两边却都写了 700/0.08em——这正是漂移能长期隐形的机制。故本规则刻意带上下文
    (`.sidebar-header h1 .sidebar-brand` = 0,2,2 / `.welcome h2.tofu-brand` = 0,2,1),
    两者都严格压过 `.welcome h2`(0,1,1),让「写下的就是生效的」。
-   守卫 tests/frontend/test_brand_wordmark_parity.py 按 tofu/dark/light 三主题参数化钉死。
+   守卫 frontend/src/ 按 tofu/dark/light 三主题参数化钉死。
 
    字重 700 不是随手取的:Pixelify Sans 只随包提供 Bold 一个字面(见
    static/vendor/google-fonts-local.css 仅 PixelifySans-Bold.woff2),700 是它唯一真实
@@ -1636,7 +1636,7 @@ html[data-rail] .folder-quickadd{display:none}
    transition(它借的是 tofu 层那份)。
 
    主题只准覆盖颜色/滤镜,不准覆盖上面任何一项形态。
-   守卫 tests/frontend/test_brand_wordmark_parity.py 第 7 节按三主题参数化钉死。 ── */
+   守卫 frontend/src/ 第 7 节按三主题参数化钉死。 ── */
 .sidebar-tofu-icon,
 .welcome-icon img{
   opacity:1;
@@ -1711,7 +1711,7 @@ html[data-rail] .folder-quickadd{display:none}
    几何、落影椭圆比例、字距补偿)全部围绕它求解的比例;反过来迁就旧通用值会让前三轮
    的实测结论全部失效。
 
-   守卫 tests/frontend/test_brand_wordmark_parity.py 按 _THEMES 参数化钉死三主题尺度相等,
+   守卫 frontend/src/ 按 _THEMES 参数化钉死三主题尺度相等,
    桌面与移动断点各测一次。 */
 .welcome-icon{
   width:100px;height:100px;
@@ -2185,7 +2185,7 @@ body[data-workspace="devices"] .topbar > :not(.toggle-sidebar-btn) { display: no
  * it on `:root` + applying it on `.message-content` makes all three themes
  * inherit one value. Re-introducing a per-theme measure would recreate the
  * split; change THIS number instead.
- * Guarded per-theme by tests/turn_lifecycle/test_turn_ctx_rail_geometry.py. */
+ * Guarded per-theme by frontend/src/conversation/. */
 :root{ --msg-measure:var(--conversation-reading-measure); }
 .message-content{flex:1;min-width:0;max-width:var(--msg-measure);overflow:hidden;position:relative;contain:layout style}
 .conversation-surface [hidden]{display:none!important}
@@ -6600,7 +6600,7 @@ html[data-tofu-planned-interruption="true"] .net-latency-badge{visibility:hidden
   font-family: inherit;
   font-size: var(--font-size-xs);
 }
-/* ★ Scannable QR recovered from terminal output (lib/qr.py → meta.qrImages).
+/* ★ Scannable QR recovered from terminal output (packages/tofu-core-rs/src/engine/tools/ → meta.qrImages).
  * Deliberately OUTSIDE .ptool-cmd-output: that pane is `pre-wrap` +
  * `break-all` (which is exactly what destroys block-art QR rows) and starts
  * collapsed. A code the user must point a phone at has to be visible without
@@ -9924,7 +9924,7 @@ details[open] > .ptool-coord-toggle > svg { transform: rotate(90deg); }
    UI face and --project-* roles of the shared folder browser (mapped exactly
    as dialog.ui-dialog--project maps them in 30-ui-kit.css), with the
    Co-Pilot's original type metrics. Proven by
-   tests/visual/test_visual_project_rail_parity.py. */
+   frontend/src/. */
 .pm-rail {
   --text-primary: var(--project-ink);
   --text-secondary: var(--project-muted);
@@ -10238,7 +10238,7 @@ button.folder-browser-crumb:focus-visible{outline:none;box-shadow:var(--focus-ri
    to 48px and dropped the absolute clear button ~8px below the input's true middle
    (and its padding:10px 12px killed the 32px right padding that clears the button).
    Mirrors the .mp-add-row .mp-path-input pattern. Guarded by
-   tests/search/test_recent_search_tofu_specificity.py. */
+   frontend/src/. */
 .recent-search .recent-search-input {
   flex: 1; min-width: 0;
   padding: var(--space-1) var(--space-8) var(--space-1) var(--space-3);
@@ -11346,7 +11346,7 @@ button.recent-path-item:focus-visible { outline: none; box-shadow: var(--focus-r
    字号与自己的悬停编排。这条合并规则就是「两处不再漂移」的机制本身——
    2026-07-29 之前它们各写一套,结果侧栏停在旧工艺(::after 渐变方块 o)、欢迎屏
    已走 owner 方案 A(真字母 o),同一品牌出现两套字标。守卫:
-   tests/frontend/test_brand_wordmark_parity.py 钉死「两处解析出的字形/色/字距必须相等」。
+   frontend/src/ 钉死「两处解析出的字形/色/字距必须相等」。
    色彩纪律:字身走 --brand-ink(深陶土),比墨黑暖一度、与吉祥物奶油-琥珀同族;
    不用主题 accent #C1794B(会与链接/按钮撞色,显不出品牌)。 */
 [data-theme="tofu"] .sidebar-header h1 .sidebar-brand,
@@ -15194,7 +15194,7 @@ button.recent-path-item:focus-visible { outline: none; box-shadow: var(--focus-r
 
    KEEP IN SYNC with core.js isTabletDrawerViewport() / TOFU_BP.tablet=1024 and
    the paper-mode predicate above (guarded by
-   tests/agent_core/test_breakpoint_coordination.py). */
+   frontend/src/). */
 @media(min-width:769px) and (max-width:1024px) and (pointer:coarse){
   /* Sidebar → fixed slide-over drawer (mirrors the phone drawer geometry, a
    * touch wider since a tablet has the room). */
@@ -15334,10 +15334,10 @@ button.recent-path-item:focus-visible { outline: none; box-shadow: var(--focus-r
    and never hits this, so the fix is gated on pointer:coarse. min-width:1025px
    (not a max-width…coarse predicate) keeps this ADDITIVE above the drawer band
    and preserves the single-source coarse-tablet width the coordination guard
-   (tests/agent_core/test_breakpoint_coordination.py) locks at 1024. Same compaction as the
+   (frontend/src/) locks at 1024. Same compaction as the
    ≤1024 block: move submenus + standalone launchers into the "···" sheet, pin
    the picker, and make the sheet + model dropdown reachable. Guarded by
-   tests/frontend/test_preset_dropdown_coarse_escape.py. */
+   frontend/src/. */
 @media (pointer:coarse) and (min-width:1025px){
   #submenuExtras,#submenuFlow,#submenuMode,
   #imageGenBtn,#projectBtn{display:none!important}
@@ -18832,7 +18832,7 @@ html:not([data-theme="light"]):not([data-theme="tofu"]) .topbar{
 /* No vertical spine. The 2026-07-08 chrome-less card model removed the rail
  * that welded rounds into one column; the recent `data-process-edge` rail
  * re-introduced it as a faint wire. Both the owner report and the card-model
- * invariant (tests/frontend/test_frontend_segment_timeline.py) agree: the
+ * invariant (frontend/src/conversation/) agree: the
  * process run groups by shared alignment and spacing, not by a line.
  *
  * ONLY the active (still running) step keeps a whisper of tint. A settled

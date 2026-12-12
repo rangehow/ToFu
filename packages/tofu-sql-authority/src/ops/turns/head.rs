@@ -1,4 +1,4 @@
-//! Private ports of `turn_projection_head.py` and `turn_projection_write.py`:
+//! Private ports of `turn_projection_head` and `turn_projection_write`:
 //! bounded durable patch heads, checkpoint bases and revision writes.
 //!
 //! `projection_from_turn_row` consults the backend's reconstructible

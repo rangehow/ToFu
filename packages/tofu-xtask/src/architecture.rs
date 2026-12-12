@@ -8,12 +8,16 @@
 //!   (clients use `tofu-storage-client`/`tofu-contracts`, never the storage
 //!   engine);
 //! - a first-party normal dependency from `tofu-contracts` or `tofu-xtask`
-//!   (the contract and tooling layers are leaves).
+//!   (the contract and tooling layers are leaves);
+//! - any tracked `.py` or `.pyc` file in the Rust-only repository;
+//! - any mechanical `*_parts/` slice or `chunk_NNN.rs` module hack under
+//!   `packages/` or `plugins/`.
 //!
 //! Dev/build dependencies are intentionally excluded: test fixtures may use
 //! the storage engine without making it a product dependency.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
@@ -75,10 +79,12 @@ pub fn run(root: &Path) -> Result<ExitCode, String> {
         dependencies.dedup();
         graph.insert(name.to_owned(), dependencies);
     }
-    let errors = validate(&graph);
+    let mut errors = validate(&graph);
+    let tracked = crate::docs_paths::tracked_files(root)?;
+    errors.extend(validate_workspace_hygiene(root, &tracked)?);
     if errors.is_empty() {
         println!(
-            "architecture fresh: {} packages, normal dependency graph acyclic",
+            "architecture fresh: {} packages, normal dependency graph acyclic, workspace hygiene clean",
             graph.len()
         );
         return Ok(ExitCode::SUCCESS);
@@ -146,6 +152,72 @@ fn detect_cycles(
     stack.pop();
 }
 
+fn is_mechanical_slice_path(path: &str) -> bool {
+    if !(path.starts_with("packages/") || path.starts_with("plugins/")) || !path.ends_with(".rs") {
+        return false;
+    }
+    if path.split('/').any(|seg| seg.ends_with("_parts")) {
+        return true;
+    }
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    if let Some(stem) = file_name
+        .strip_prefix("chunk_")
+        .and_then(|s| s.strip_suffix(".rs"))
+    {
+        if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    if let Some(stem) = file_name.strip_suffix(".rs") {
+        if let Some((_, suffix)) = stem.rsplit_once("_part") {
+            if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_mechanical_include(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("include!(") && trimmed.contains("_parts/")
+    })
+}
+
+fn validate_workspace_hygiene(
+    root: &Path,
+    tracked: &BTreeSet<String>,
+) -> Result<Vec<String>, String> {
+    let mut errors = Vec::new();
+    for path in tracked {
+        if path.ends_with(".py") || path.ends_with(".pyc") {
+            errors.push(format!(
+                "{path}: tracked Python source/bytecode is forbidden in this Rust-only repository"
+            ));
+            continue;
+        }
+        if is_mechanical_slice_path(path) {
+            errors.push(format!(
+                "{path}: mechanical `_parts/`, `chunk_NNN.rs`, or `*_partN.rs` slice is forbidden; split by domain module instead"
+            ));
+            continue;
+        }
+        if (path.starts_with("packages/") || path.starts_with("plugins/")) && path.ends_with(".rs")
+        {
+            let Ok(text) = fs::read_to_string(root.join(path)) else {
+                continue;
+            };
+            if has_mechanical_include(&text) {
+                errors.push(format!(
+                    "{path}: mechanical `include!(\"..._parts/...\")` slice is forbidden; use proper Rust submodules"
+                ));
+            }
+        }
+    }
+    Ok(errors)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +276,31 @@ mod tests {
         assert!(generator_upward
             .iter()
             .any(|error| error.contains("tofu-xtask is a leaf layer")));
+    }
+
+    #[test]
+    fn hygiene_rejects_python_artifacts_and_mechanical_slices() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("packages/demo/src")).unwrap();
+        fs::write(
+            dir.path().join("packages/demo/src/lib.rs"),
+            "include!(\"demo_parts/part_01.rs\");\n",
+        )
+        .unwrap();
+        let tracked = BTreeSet::from([
+            "packages/demo/src/lib.rs".to_owned(),
+            "packages/demo/src/demo_parts/part_01.rs".to_owned(),
+            "packages/demo/src/chunk_000.rs".to_owned(),
+            "scripts/legacy.py".to_owned(),
+            "clients/python/__pycache__/a.pyc".to_owned(),
+        ]);
+        let errors = validate_workspace_hygiene(dir.path(), &tracked).unwrap();
+        assert!(errors.iter().any(|e| e.contains("scripts/legacy.py")));
+        assert!(errors.iter().any(|e| e.contains("a.pyc")));
+        assert!(errors.iter().any(|e| e.contains("demo_parts/part_01.rs")));
+        assert!(errors.iter().any(|e| e.contains("chunk_000.rs")));
+        assert!(errors
+            .iter()
+            .any(|e| e.contains("packages/demo/src/lib.rs")));
     }
 }

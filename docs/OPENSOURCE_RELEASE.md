@@ -6,7 +6,7 @@ Pro / Research Lab licensing and automated desktop/website releases.
 
 ## Problem
 
-Legacy publication relied on `export.py` regex-rewriting a private snapshot and
+Legacy publication relied on `export` regex-rewriting a private snapshot and
 reconstructing a rewritten Git DAG. Now that public core has zero internal host
 literals (the owning crate's test suite passes with empty debt),
 regex rewriting is retired — while local development still generates high-volume
@@ -21,7 +21,7 @@ commit history or require force-pushing `origin/main`.
   `scripts/`) on local `main`.
 - Publishing a milestone to `github.com/rangehow/ToFu` runs ONE fail-closed command:
   ```bash
-  GITHUB_TOKEN=<scoped_pat> python3 scripts/oss_publish.py --push
+  GITHUB_TOKEN=<scoped_pat> cargo run --locked --offline -p tofu-xtask -- --push
   ```
 - Before touching the remote, `scripts/` enforces four hard gates:
   1. Required release & website assets exist (`VERSION`, `CHANGELOG.md`, `site/index.html`, `site/lab-brief.html`, `.github/workflows/`).
@@ -60,7 +60,7 @@ zero manual packaging:
 1. **Force-pushing 2,200+ raw local worker/lane commits to `origin/main`.**
    Rejected: breaks existing clones and pollutes the public commit graph with
    internal automated repair/merge bot commits.
-2. **Keeping legacy regex-rewriting `export.py`.**
+2. **Keeping legacy regex-rewriting `export`.**
    Rejected: unnecessary once internal literal debt reached zero, and risks
    silent behavioral divergence between local code and public releases.
 

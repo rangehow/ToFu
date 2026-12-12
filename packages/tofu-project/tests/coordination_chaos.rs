@@ -1368,22 +1368,23 @@ impl Harness {
                         ));
                     }
                 }
-                TaskNodeState::Succeeded { landed_sha, .. } => {
-                    if let Some(sha) = landed_sha {
-                        let count = self
-                            .landings
-                            .get(&(node.node_id.clone(), sha.clone()))
-                            .copied()
-                            .unwrap_or(0);
-                        if count != 1 {
-                            return Err(self.fail(
-                                I4_LANDING_EXACTLY_ONCE,
-                                format!(
-                                    "'{}' reports verified commit {sha} but it landed {count} times",
-                                    node.node_id
-                                ),
-                            ));
-                        }
+                TaskNodeState::Succeeded {
+                    landed_sha: Some(sha),
+                    ..
+                } => {
+                    let count = self
+                        .landings
+                        .get(&(node.node_id.clone(), sha.clone()))
+                        .copied()
+                        .unwrap_or(0);
+                    if count != 1 {
+                        return Err(self.fail(
+                            I4_LANDING_EXACTLY_ONCE,
+                            format!(
+                                "'{}' reports verified commit {sha} but it landed {count} times",
+                                node.node_id
+                            ),
+                        ));
                     }
                 }
                 _ => {}
@@ -1546,7 +1547,7 @@ impl Harness {
                 let revision = self.revision;
                 let sha = format!("sha-{node_id}-r{revision}");
                 let conv = format!("conv-{node_id}-r{revision}");
-                match on_worker_verified_success(
+                if let Ok(effects) = on_worker_verified_success(
                     &self.project,
                     revision,
                     &mut self.nodes,
@@ -1556,11 +1557,8 @@ impl Harness {
                     self.max_parallel_slots,
                     self.clock,
                 ) {
-                    Ok(effects) => {
-                        self.record_landing(&node_id, &sha);
-                        self.accept_effects(effects, "drain:verified_success")?;
-                    }
-                    Err(_) => {}
+                    self.record_landing(&node_id, &sha);
+                    self.accept_effects(effects, "drain:verified_success")?;
                 }
             }
             // Owner decisions still owed must be resolved, or the item is

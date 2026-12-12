@@ -205,11 +205,22 @@ fn verify(sqlite: bool, case: Case) {
         value["binding"] = binding.clone();
         put(namespace, &format!("{prefix}{suffix}"), value);
     };
-    let mut writer = Command::new("sleep")
-        .arg(if manuscript { "90" } else { "30" })
-        .spawn()
-        .unwrap();
-    let pid = writer.id();
+    struct GuardedChild(Option<std::process::Child>);
+    impl Drop for GuardedChild {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    let mut writer = GuardedChild(Some(
+        Command::new("sleep")
+            .arg(if manuscript { "90" } else { "30" })
+            .spawn()
+            .unwrap(),
+    ));
+    let pid = writer.0.as_ref().unwrap().id();
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
     let started = stat
         .rsplit_once(')')
@@ -229,8 +240,9 @@ fn verify(sqlite: bool, case: Case) {
         }}),
     );
     if !manuscript {
-        writer.kill().unwrap();
-        writer.wait().unwrap();
+        let mut child = writer.0.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
     record("research.action_observation_bindings.v1", "", json!({}));
     record(
@@ -323,8 +335,9 @@ fn verify(sqlite: bool, case: Case) {
     };
     let manuscript_result = if manuscript {
         let initial_attempt = resume();
-        let kill = writer.kill();
-        writer.wait().unwrap();
+        let mut child = writer.0.take().unwrap();
+        let kill = child.kill();
+        child.wait().unwrap();
         kill.unwrap();
         let live_workspace = saved();
         let live_terminal = terminal();

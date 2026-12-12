@@ -78,7 +78,7 @@ policy.
 
 **Final-admission tier enforcement (2026-12-01).** The per-round gate runs
 before the round inbox, per-turn attachments and the final tool surface are
-injected (`_round_message_hygiene.py`), so the complete request can grow past
+injected (`_round_message_hygiene`), so the complete request can grow past
 the tier after that gate already admitted the working view. Measured evidence:
 a `gpt-6.1-terra` round with prompt 299,279, cached 3,012 (1.0%) and completion
 22,333 cost $0.7603 at the `>272K` 2x tier. `enforce_dispatch_prompt_limit` now
@@ -287,8 +287,8 @@ preparation remains cancellation.
 already-compacted input and a second failure could mask the loop's real cause.
 **Alternatives rejected:** raising the model window or truncating original
 history hides the stale-source bug; retrying after terminal failure bypasses
-the existing recovery policy. Specs: `test_post_loop_fallback_admission.py` and
-`test_noprose_fallback_evidence.py`.
+the existing recovery policy. Specs: `test_post_loop_fallback_admission` and
+`test_noprose_fallback_evidence`.
 
 **Problem.** Folding only tool spans retained every intervening assistant row
 in a long single turn. A preservation budget therefore did not bound the
@@ -312,8 +312,8 @@ by the preservation budget's bit length and use pass-local projections; no
 worker or retained cache is added.
 **Alternatives rejected.** Repeated summary calls add latency and cost;
 post-summary head deletion loses evidence; raising admission ceilings conceals
-incorrect accounting. Specs: `test_dispatch_compaction_plan.py` and
-`test_compaction_history_wire.py`.
+incorrect accounting. Specs: `test_dispatch_compaction_plan` and
+`test_compaction_history_wire`.
 
 **Problem.** Append-only project-rule updates and consumed agent inboxes can
 accumulate inside a single Turn. Keeping every snapshot and notification in
@@ -335,7 +335,7 @@ same live-task policy used by L2 and reactive recovery.
 **Alternatives rejected.** Keeping all superseded snapshots makes the floor grow
 without bound; rewriting every round breaks cache reuse; treating agent evidence
 as human instruction creates false authority. Specs:
-`test_compaction_accumulated_context.py`, `test_context_snapshot_compaction.py`.
+`test_compaction_accumulated_context`, `test_context_snapshot_compaction`.
 
 ## Output cap versus bound reservation
 
@@ -505,7 +505,7 @@ the sent request after a cold rebuild, and revalidation then refused the route
 preflight had chosen (`summary_route_revalidation_failed`). Alternatives
 rejected: a re-quote tolerance lets dispatch exceed its authorized quote; handing
 the preflight prompt to dispatch adds a second request authority across
-blocking route selection. `test_summary_routing.py` pins the equal quotes.
+blocking route selection. `test_summary_routing` pins the equal quotes.
 Capture task principal/owner/tenant, parent pins and compaction/fallback policy
 before the first discovery wait, then compare after discovery and immediately
 before and after credential materialization. Initial and replacement candidates
@@ -515,7 +515,7 @@ in canonical form: the owner read's identical compatibility stamp on an older
 task is not drift, while a changed owner or tenant still refuses. This control assumes task
 policy can change during blocking discovery/materialization; remove it only
 when those operations consume one immutable authorized invocation snapshot.
-`test_summary_credential_resilience.py` covers initial and replacement drift.
+`test_summary_credential_resilience` covers initial and replacement drift.
 Receipts optionally record bounded `summary.route.selectionBasis` (score,
 exact-match source, timestamp, ranking and eligible-route count) separately
 from price evidence. The canonical knob/qualification contract is
@@ -735,7 +735,7 @@ registered Offering or learned provider ceiling still wins runtime admission;
 no existing registrations are automatically expanded. Generic model knowledge
 alone does not prove a live subscription route accepts the public API maximum.
 The economic target can request a rewrite but cannot force one. Before local
-L2, `_pressure.py` may evaluate one detached L1 candidate using the same target.
+L2, `_pressure` may evaluate one detached L1 candidate using the same target.
 It may fold a warm tool/image prefix, keeps the newest complete tool batch and
 all reasoning, and derives the hot tool budget from one quarter of the available
 target (capped by the normal 48K tool budget). Adoption requires that the complete
@@ -838,7 +838,7 @@ max-output table (`_max_output._deepseek_max_output`) rides the same parser.
 
 Known bound: `per_model` prefers this knowledge over an Offering's declared
 ceiling, so a route whose declared window differs from knowledge can still
-display the knowledge value (pinned by `test_context_profile_contract.py`,
+display the knowledge value (pinned by `test_context_profile_contract`,
 2026-09-04: a discovery claim must not shrink a verified vendor window). The
 gate and the gauge agree for every model whose declared window matches its
 line's knowledge — the failure mode this contract removes is the silent
@@ -853,10 +853,10 @@ all host limits would break the personal-computer resource budget. None fixes
 the conflicting economic and mandatory authorities, so those alternatives are
 not used.
 
-Verification: `test_route_context_budget.py`, `test_compaction_pressure_policy.py`,
-`test_prompt_admission.py`, `test_wire_input_admission.py`,
-`test_context_profile_contract.py` (line rules, separator folding, shipped
-spellings), `test_claude_line_version.py` (both generation parsers), and the
+Verification: `test_route_context_budget`, `test_compaction_pressure_policy`,
+`test_prompt_admission`, `test_wire_input_admission`,
+`test_context_profile_contract` (line rules, separator folding, shipped
+spellings), `test_claude_line_version` (both generation parsers), and the
 existing compaction invariant/pairing/recovery suites. Offline tests verify
 decisions and boundaries, not actual provider cache hit rates, TTFT, or
 task-quality gains.
@@ -1070,7 +1070,7 @@ views use 1,740–1,800 tokens, versus 45–148 for the prior notices; warm medi
 fitting is 3.4–12.7 ms and transient Python peak stays below 0.8 MB in these
 inputs. Publication counts are unchanged. These local measurements exclude
 storage latency, provider invoices and whole-task quality.
-Verify `test_aggregate_evidence_preview.py` and `test_partial_text_backends.py`
+Verify `test_aggregate_evidence_preview` and `test_partial_text_backends`
 alongside the round recovery tests: both SQLite and TofuDB preserve original
 sources, program references and owner checks after restart, and raw UTF-8
 preview plus cursor continuation reconstructs the exact original text.
@@ -1080,7 +1080,7 @@ search restored the larger layout and discarded every body despite available
 space. Decision: preview fitting uses the admitted identity layout, including
 its path/detail limits. Alternatives rejected: dropping file identities hides
 observations; expanding the budget bypasses admission. Verify
-`test_file_read_preview_layout.py` through single-result and aggregate fitting.
+`test_file_read_preview_layout` through single-result and aggregate fitting.
 
 Problem: mixed summary/item results stopped after the initial half-budget
 summary allowance, even when their small structured facts left usable space.
@@ -1091,7 +1091,7 @@ canonical sources, explicit recovery and one-shot retention keep their owners.
 Alternatives rejected: raising the cap hides unused context; reallocating items
 inside the search changes already-admitted evidence; a caller-side text filler
 would bypass shared framing and final metadata accounting. Verify
-`test_mixed_result_budget_utilization.py` across source/artifact policies,
+`test_mixed_result_budget_utilization` across source/artifact policies,
 success/error results and single/aggregate stages.
 
 In a controlled 24k round containing one typed failure and two source reads,
@@ -1124,7 +1124,7 @@ to 19.3–82.1 ms as larger views are counted; traced transient Python peaks inc
 from 0.31–1.77 MB to 0.58–3.38 MB. No extra source query or artifact publication
 occurs. An ordinary-result control is byte-identical. These are bounded local
 projection costs, not full-task latency or invoice savings. Verify
-`test_source_round_budget.py` and `test_source_round_budget_backends.py` for
+`test_source_round_budget` and `test_source_round_budget_backends` for
 policy overrides, file identities, failure/cancellation, actual parallel dispatch
 and original program-input recovery after SQLite/TofuDB restart.
 
@@ -1168,7 +1168,7 @@ batches may need to retain more distinct results once more are reduced. Each
 occurrence still prepares once; there are no source queries. This is local
 projection evidence, excluding storage latency and provider cost.
 
-Verify `test_round_evidence_allocation.py` for mixed policies, metadata floors,
+Verify `test_round_evidence_allocation` for mixed policies, metadata floors,
 atomic items, completion order and failed publication. The backend suite runs
 the real shared root loop, tool parsing and parallel pipeline with a scripted
 provider: its next round receives all four observations without corrective

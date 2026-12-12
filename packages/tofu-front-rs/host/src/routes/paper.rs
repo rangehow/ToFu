@@ -1,6 +1,6 @@
 //! Native Rust handlers for API v4 paper folders, paper library, and paper
-//! margin notes CRUD routes (mirrors `routes/api_v1/paper_folders.py`,
-//! `routes/paper_pkg/_library.py`, and `routes/paper_pkg/_deepen_notes.py`):
+//! margin notes CRUD routes (mirrors `packages/tofu-front-rs/host/src/routes`,
+//! `packages/tofu-front-rs/host/src/routes`, and `packages/tofu-front-rs/host/src/routes`):
 //! - `GET` / `HEAD` `/api/v4/paper-folders`
 //! - `POST` `/api/v4/paper-folders`
 //! - `PUT` `/api/v4/paper-folders/{folder_id}`

@@ -2854,7 +2854,7 @@ pub(crate) fn attempt_create(
                 .is_some_and(|text| {
                     !text.trim().is_empty()
                         || has_conversation_references(&parent["projection"]["convRefs"])
-                        || (&parent["projection"]["attachments"])
+                        || parent["projection"]["attachments"]
                             .as_array()
                             .is_some_and(|entries| !entries.is_empty())
                         || retained_images

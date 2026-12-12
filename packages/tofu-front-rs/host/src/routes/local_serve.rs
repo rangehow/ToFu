@@ -1,6 +1,6 @@
 //! Native Rust handlers for local model serving hardware probe, model catalog
 //! recommendations, and managed deployment status reads
-//! (mirrors `routes/api_v1/local_serve.py` + `lib/local_serve/{_probe,_catalog,_plan}.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `lib/local_serve/{_probe,_catalog,_plan}.py`):
 //! - `GET` / `HEAD` `/api/v4/local-serve/hardware`
 //! - `GET` / `HEAD` `/api/v4/local-serve/recommendations`
 //! - `GET` / `HEAD` `/api/v4/local-serve/deployments` (personal-mode ledger and

@@ -1,8 +1,8 @@
-//! `lib/turn_projection_segments.py::projection_with_stable_segments` and the
-//! pure owners it calls (`lib/tasks_pkg/segments/_assemble.py`,
-//! `_serde.py::segments_to_json`, `_types.py`,
-//! `lib/tool_results/tool_round_identity.py`,
-//! `tool_round_replay.py::is_superseded_provider_attempt_round`), ported for
+//! `packages/tofu-core-utils/src/turn_projection.rs` and the
+//! pure owners it calls (`packages/tofu-tasks/src`,
+//! `_serde::segments_to_json`, `_types`,
+//! `packages/tofu-core-rs/src/tools_catalog`,
+//! `tool_round_replay::is_superseded_provider_attempt_round`), ported for
 //! `conversation.clone`, which freezes a live source turn through it.
 //!
 //! `injected_notes` is always `None` at that call site, so the final
@@ -90,7 +90,7 @@ fn is_type(segment: &Obj, kind: &str) -> bool {
     matches!(segment.get("type"), Some(Value::String(value)) if value == kind)
 }
 
-// ── tool_round_identity.py ───────────────────────────────────────────────
+// ── tool_round_identity ───────────────────────────────────────────────
 
 fn identity_text(value: &Value) -> String {
     let raw = match value {
@@ -453,7 +453,7 @@ fn terminal_segment(kind: &str, text: &str, deliverable: bool, text_first: bool)
     segment
 }
 
-// ── _assemble.py note placement ──────────────────────────────────────────
+// ── _assemble note placement ──────────────────────────────────────────
 
 /// `_note_anchor_threshold`: `-inf < int < +inf`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -689,7 +689,7 @@ fn merge_injected_note_segments(segments: Vec<Obj>, notes: &[Obj]) -> OpResult<V
     })
 }
 
-// ── turn_projection_segments.py ──────────────────────────────────────────
+// ── turn_projection_segments ──────────────────────────────────────────
 
 /// `_preserved_notes(value)`.
 fn preserved_notes(value: &Value) -> OpResult<Vec<Obj>> {
@@ -1295,10 +1295,10 @@ pub fn projection_with_stable_segments(raw_projection: &Value, actor: &str, stat
 // Private copy of `ops/turns/normalize.rs` (`normalize_projection_document`):
 // the `turns` domain is owned and built separately from `conversations`.
 mod normalize {
-    //! Private port of `lib/turn_projection_patch.py::normalize_projection_document`
-    //! and the pure normalizers it calls (`background_command_projection.py`,
-    //! `plan_contract.py`, `model_routing/route_snapshot.py::legacy_route_snapshot`,
-    //! `turn_activity_timeline.py::normalize_activity_timeline`).
+    //! Private port of `packages/tofu-core-utils/src/turn_projection.rs`
+    //! and the pure normalizers it calls (`background_command_projection`,
+    //! `plan_contract`, `model_routing/route_snapshot::legacy_route_snapshot`,
+    //! `turn_activity_timeline::normalize_activity_timeline`).
 
     use regex::Regex;
     use serde_json::{json, Value};
@@ -1997,7 +1997,7 @@ mod normalize {
         Some(normalized[start..].to_vec())
     }
 
-    // ── plan_contract.py ──────────────────────────────────────────────────────
+    // ── plan_contract ──────────────────────────────────────────────────────
 
     const MAX_PROPOSED_PLAN_CHARS: usize = 64_000;
 
@@ -2091,7 +2091,7 @@ mod normalize {
         }))
     }
 
-    // ── background_command_projection.py ─────────────────────────────────────
+    // ── background_command_projection ─────────────────────────────────────
 
     /// `bounded_completion_preview` (both fields are bounded at 2000 chars).
     pub fn bounded_completion_preview(metadata: &Obj) -> Obj {
@@ -2297,7 +2297,7 @@ mod normalize {
         Ok(result.into_iter().filter(|(key, _)| PUBLIC_PROJECTION_FIELDS.contains(&key.as_str())).collect())
     }
 
-    // ── turn_activity_timeline.py::normalize_activity_timeline ───────────────
+    // ── turn_activity_timeline::normalize_activity_timeline ───────────────
 
     const ACTIVITY_TIMELINE_MAX_ENTRIES: usize = 128;
     const ACTIVITY_TIMELINE_MAX_JSON_BYTES: usize = 96 * 1024;
@@ -2362,7 +2362,7 @@ mod normalize {
         chars_prefix(&joined, limit)
     }
 
-    /// `bound_text(value, max_chars)` (`log_record_values.py`).
+    /// `bound_text(value, max_chars)` (`log_record_values`).
     fn bound_text(text: &str, max_chars: usize) -> String {
         let limit = max_chars.max(128);
         let length = text.chars().count();

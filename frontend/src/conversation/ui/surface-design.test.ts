@@ -46,7 +46,7 @@ it('streams every content update without rewriting unchanged shell classes or co
 });
 
 // The anatomy the context rail's sticky travel depends on (and that
-// tests/support/context_rail_probe.py mirrors): track › card › content.
+// packages/tofu-server/tests mirrors): track › card › content.
 it('places turn context in a rail track whose one card holds the rendered facts', () => {
   const container = document.createElement('main');
   document.body.append(container);

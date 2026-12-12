@@ -1423,7 +1423,7 @@ async fn turn_rounds_history_and_legacy_single_turn_use_the_native_projection() 
     );
     // Round directory: first response stale at head 6, second succeeds at head 6.
     // Storage omits `ok`, which the HTTP handler synthesizes (`ok: true`) to
-    // match `lib/api_response.py:api_prevalidated_payload`.
+    // match `packages/tofu-front-rs/host/src/routes/envelopes.rs`.
     store.push_round_directory(
         1,
         "conv-1",

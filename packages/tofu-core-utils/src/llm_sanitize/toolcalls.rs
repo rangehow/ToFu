@@ -1,5 +1,5 @@
 //! Tool-call wire-shape healing and occurrence-local orphan/adjacency repair
-//! (`lib/llm_sanitize/_toolcalls.py`).
+//! (`packages/tofu-core-utils/src/llm_sanitize`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 

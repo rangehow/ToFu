@@ -15,7 +15,7 @@
 //! per-commit write work fails CI without a wall-clock assertion, and every
 //! write-path optimization must ratchet the ceilings downward in the same
 //! commit. End-to-end latency/footprint stays in
-//! `scripts/tofudb_perf_compare.py` (measurement, not a gate).
+//! `packages/tofu-xtask/src` (measurement, not a gate).
 
 use std::io;
 use std::path::Path;

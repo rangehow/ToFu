@@ -47,7 +47,7 @@ handling remains the authority for ambiguous outcomes.
 
 Verification: demand bursts, mixed long/short requests, slow probe/create/close,
 close during probe/handshake, post-probe deadlines, BaseException cleanup and
-idle shrink in `tests/{client,deadlines,pool_handoff}.py`;
+idle shrink in `packages/tofu-storage-client/tests/`;
 real socket EOF/pending-byte checks in the owning crate's test suite.
 
 ## Recovery and interrupted ownership
@@ -111,10 +111,10 @@ GC delays socket retirement. No durable record, worker, queue or admission limit
 is added. Recovery adds one counter per runtime and one resolver reference per
 managed client; connection teardown releases the existing transport resources.
 
-Verification: `test_storage_recovery_handoff.py`,
-`test_storage_v2_interrupted_request.py` and `test_storage_v2_managed_recovery.py`
+Verification: `test_storage_recovery_handoff`,
+`test_storage_v2_interrupted_request` and `test_storage_v2_managed_recovery`
 cover both restart races, once-only crash accounting, scope/deadline/Stop fences,
-and interrupted ownership. `test_native_lost_ack_recovery.py` commits to a real
+and interrupted ownership. `test_native_lost_ack_recovery` commits to a real
 strict-durability daemon, kills it before returning the ACK to its caller, then
 replays through the retained client and verifies exactly one record version.
 The listener fault tests retain accept-error classification and healthy TCP

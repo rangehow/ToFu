@@ -131,7 +131,7 @@ fn build_id_provider_for_static_root(static_root: PathBuf) -> crate::push::socke
     })
 }
 
-/// Embedded SVG favicon matching `routes/common.py:FAVICON_SVG` byte-for-byte.
+/// Embedded SVG favicon matching `packages/tofu-front-rs/host/src/routes/mod.rs` byte-for-byte.
 const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
 <defs><linearGradient id="t" x1="0" y1="0" x2=".5" y2="1"><stop offset="0%" stop-color="#fef8ec"/><stop offset="100%" stop-color="#fdf2d7"/></linearGradient>
 <linearGradient id="f" x1="0" y1="0" x2=".2" y2="1"><stop offset="0%" stop-color="#fdf4dc"/><stop offset="100%" stop-color="#f5e8c8"/></linearGradient>
@@ -1173,7 +1173,7 @@ fn rid_is_safe(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-/// Mirror `lib/log.py:resolve_inbound_rid`: accept a safe client `X-Request-ID`
+/// Mirror `packages/tofu-core-utils/src`: accept a safe client `X-Request-ID`
 /// header or `_rid` query value, else mint a 12-hex correlation token.
 pub(crate) fn resolve_request_id(headers: &HeaderMap, query: Option<&str>) -> String {
     if let Some(header_val) = headers
@@ -1220,7 +1220,7 @@ pub(crate) fn v4_problem_response(
     instance: &str,
     request_id: &str,
 ) -> Response<BoxBody> {
-    // Emit exact `lib/api_v4.py:problem_response` field order so differential
+    // Emit exact `packages/tofu-front-rs/host/src/routes/envelopes.rs` field order so differential
     // tests compare byte-for-byte with Python's RFC 7807 serializer.
     let problem_type = format!("urn:tofu:problem:{code}");
     let q = |value: &str| serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
@@ -1325,7 +1325,7 @@ fn gate_response(decision: GateDecision, path: &str, request_id: &str) -> Respon
 }
 
 /// Static error responses MUST NEVER inherit immutable cache headers or be
-/// retyped as JS/CSS (mirrors commit `f4fe7c6f` and `compat_middleware.py`).
+/// retyped as JS/CSS (mirrors commit `f4fe7c6f` and `compat_middleware`).
 fn static_error_response(method: &Method, status: StatusCode, message: &str) -> Response<BoxBody> {
     let len = message.len();
     let body = if method == Method::HEAD {
@@ -1348,7 +1348,7 @@ fn static_error_response(method: &Method, status: StatusCode, message: &str) -> 
     response
 }
 
-/// Match `lib/http_transport/compat_middleware.py:add_static_cache_headers`
+/// Match `packages/tofu-core-utils/src`
 /// for 200 OK `/static/*` responses.
 fn static_cache_control(path: &str, query: Option<&str>) -> &'static str {
     let lower = path.to_ascii_lowercase();
@@ -1575,6 +1575,16 @@ fn session_cookie_redirect(uri: &Uri, token: &str) -> Response<BoxBody> {
     resp
 }
 
+pub use tofu_contracts::integration_execution::JOB_KIND as PROJECT_INTEGRATION_JOB_KIND;
+/// The Research review job kind advertised by the resident execution owner.
+pub use tofu_contracts::research_review_dispatch::JOB_KIND as RESEARCH_REVIEW_JOB_KIND;
+pub use tofu_contracts::research_survey_map::JOB_KIND as RESEARCH_SURVEY_MAP_JOB_KIND;
+pub use tofu_contracts::research_survey_map::MAP_BATCH_JOB as RESEARCH_SURVEY_MAP_BATCH_JOB_KIND;
+pub use tofu_contracts::research_survey_map::MULTI_SYNTHESIS_JOB as RESEARCH_SURVEY_MULTI_SYNTHESIS_JOB_KIND;
+pub use tofu_contracts::research_survey_map::REDUCE_GROUP_JOB as RESEARCH_SURVEY_REDUCE_GROUP_JOB_KIND;
+pub use tofu_contracts::research_survey_map::REDUCE_JOB as RESEARCH_SURVEY_REDUCE_JOB_KIND;
+pub use tofu_contracts::research_survey_map::SYNTHESIS_JOB as RESEARCH_SURVEY_SYNTHESIS_JOB_KIND;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1687,13 +1697,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
-
-pub use tofu_contracts::integration_execution::JOB_KIND as PROJECT_INTEGRATION_JOB_KIND;
-/// The Research review job kind advertised by the resident execution owner.
-pub use tofu_contracts::research_review_dispatch::JOB_KIND as RESEARCH_REVIEW_JOB_KIND;
-pub use tofu_contracts::research_survey_map::JOB_KIND as RESEARCH_SURVEY_MAP_JOB_KIND;
-pub use tofu_contracts::research_survey_map::MAP_BATCH_JOB as RESEARCH_SURVEY_MAP_BATCH_JOB_KIND;
-pub use tofu_contracts::research_survey_map::MULTI_SYNTHESIS_JOB as RESEARCH_SURVEY_MULTI_SYNTHESIS_JOB_KIND;
-pub use tofu_contracts::research_survey_map::REDUCE_GROUP_JOB as RESEARCH_SURVEY_REDUCE_GROUP_JOB_KIND;
-pub use tofu_contracts::research_survey_map::REDUCE_JOB as RESEARCH_SURVEY_REDUCE_JOB_KIND;
-pub use tofu_contracts::research_survey_map::SYNTHESIS_JOB as RESEARCH_SURVEY_SYNTHESIS_JOB_KIND;

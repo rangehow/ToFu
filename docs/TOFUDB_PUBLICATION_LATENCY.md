@@ -588,7 +588,7 @@ browser/network rendering latency remain uncovered. Initial fresh authorities
 also do not reproduce a production-sized full catalog or sustained soak.
 
 Run `python3
-benchmarks/storage_write_pipeline.py --binary /path/to/tofu-db --directory
+benchmarks/storage_write_pipeline --binary /path/to/tofu-db --directory
 /path/to/disposable-volume --conversations 1000 --submission-mode queued --output /tmp/pipeline.json`.
 The exit status requires correctness, latency and coverage; `acceptance` retains
 each result independently. Failures remain evidence and never become a speedup
@@ -657,7 +657,7 @@ Maximum observed ACK-to-SSE was 214 ms; SSE-to-DOM was 19 ms. Providers are
 synthetic; sustained soak and paid-provider capacity remain uncovered.
 
 Reproduction: benchmarks/ --reference <frozen-source> (retired to git history);
-`benchmarks/storage_write_pipeline.py --submission-mode queued
+`benchmarks/storage_write_pipeline --submission-mode queued
 --stream-interval-ms 0`; native-backed visual test
 the owning crate's test suite. Exact source identities,
 measurements, rejected controls and declared coverage live in

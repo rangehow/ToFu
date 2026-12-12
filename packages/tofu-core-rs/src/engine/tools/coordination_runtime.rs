@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use tofu_storage_client::StorageV2Client;
 
 use super::storage_tools::{format_utc_iso8601, storage_err_run, StorageToolContext};
@@ -55,15 +54,7 @@ pub(super) fn now_iso() -> String {
     format_utc_iso8601((now_unix_ms() / 1000) as i64)
 }
 
-pub(super) fn sha256_hex(input: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input);
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+pub(super) use tofu_bytes_util::sha256_hex;
 
 pub(super) fn short_id(prefix: &str, seed: &str) -> String {
     let hex = sha256_hex(seed.as_bytes());
@@ -678,6 +669,211 @@ fn git_output(dir: &Path, args: &[&str]) -> Result<String, String> {
 fn is_git_repo(dir: &Path) -> bool {
     git_output(dir, &["rev-parse", "--is-inside-work-tree"])
         .is_ok_and(|s| s.eq_ignore_ascii_case("true"))
+}
+
+/// `git merge-base --is-ancestor` as a tri-state: `true`/`false` for the
+/// verdict, `Err` when git itself could not answer (that must never read as
+/// "not an ancestor" and silently pass a verification).
+fn git_is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .output()
+        .map_err(|e| format!("git spawn failed: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        other => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            Err(format!(
+                "git merge-base --is-ancestor {ancestor} {descendant} failed (exit {other:?}): \
+                 {stderr}"
+            ))
+        }
+    }
+}
+
+/// The `(project_path, branch)` a Coordinator asked to land, read off the
+/// durable Worker assignment record. A missing field is an explicit error — the
+/// accept path must never fall through to "accepted, nothing happened".
+#[derive(Debug)]
+struct LandTargets {
+    project_path: String,
+    branch: String,
+}
+
+fn land_targets(doc: &Value) -> Result<LandTargets, String> {
+    let project_path = doc["project_path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "assignment record has no `project_path`; nothing to land".to_owned())?;
+    let branch = doc["branch"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!("assignment record for {project_path} has no `branch`; nothing to land")
+        })?;
+    Ok(LandTargets {
+        project_path: project_path.to_owned(),
+        branch: branch.to_owned(),
+    })
+}
+
+/// What a land attempt actually did. `landed` is the only field callers may
+/// treat as "the work is on the canonical branch now".
+#[derive(Debug)]
+struct LandOutcome {
+    landed: bool,
+    landed_sha: Option<String>,
+    branch_tip: String,
+    base: String,
+    /// Why nothing was landed; `None` only when `landed`.
+    reason: Option<String>,
+    /// Human-readable note for the tool result (`Merged …` / `Landing skipped …`).
+    note: String,
+}
+
+/// A land attempt that must surface as `is_error: true`.
+#[derive(Debug)]
+struct LandFailure {
+    error: &'static str,
+    detail: String,
+    branch_tip: Option<String>,
+    base: Option<String>,
+}
+
+/// Merge a Worker branch into the canonical checkout, honestly.
+///
+/// A worker branch is created at the canonical HEAD (`git worktree add … HEAD`),
+/// so a bare `git merge --no-ff <branch>` on a Worker that never committed is a
+/// guaranteed no-op that still exits 0 ("Already up to date."). Treating that
+/// exit code as a landing reported `landed_sha == base` and let projects believe
+/// uncommitted work had shipped. This function therefore:
+/// 1. captures `base = rev-parse HEAD` before touching anything,
+/// 2. resolves the branch tip and fails loudly when it does not exist,
+/// 3. reports `landed: false` (never "Merged") when the tip adds nothing,
+/// 4. re-verifies the merge with `merge-base --is-ancestor <tip> HEAD`.
+///
+/// TODO(landing-queue): this duplicates the verified path in
+/// `packages/tofu-project/src/git_landing_queue.rs` (`LandingQueue::checkpoint`,
+/// which refuses with `LANDING_ERROR` via the same ancestor check). The two
+/// paths should be unified on the queue; until then this one stays honest.
+fn land_worker_branch(
+    project_path: &Path,
+    branch: &str,
+    assignment_id: &str,
+) -> Result<LandOutcome, LandFailure> {
+    let base = git_output(project_path, &["rev-parse", "HEAD"]).map_err(|err| LandFailure {
+        error: "base_head_unavailable",
+        detail: format!(
+            "cannot resolve HEAD in {} before landing {branch}: {err}",
+            project_path.display()
+        ),
+        branch_tip: None,
+        base: None,
+    })?;
+    let branch_tip = git_output(
+        project_path,
+        &["rev-parse", "--verify", &format!("{branch}^{{commit}}")],
+    )
+    .map_err(|err| LandFailure {
+        error: "branch_tip_unavailable",
+        detail: format!(
+            "cannot resolve branch tip {branch:?} in {}: {err}",
+            project_path.display()
+        ),
+        branch_tip: None,
+        base: Some(base.clone()),
+    })?;
+
+    // Nothing to land: the tip is the base, or it is already contained in HEAD
+    // (a re-accept of previously landed work). Reported, never merged.
+    let already_contained = branch_tip == base
+        || git_is_ancestor(project_path, &branch_tip, "HEAD").map_err(|err| LandFailure {
+            error: "ancestor_check_failed",
+            detail: err,
+            branch_tip: Some(branch_tip.clone()),
+            base: Some(base.clone()),
+        })?;
+    if already_contained {
+        return Ok(LandOutcome {
+            landed: false,
+            landed_sha: None,
+            reason: Some(format!(
+                "branch {branch} has no commits beyond base; nothing to land"
+            )),
+            note: format!(
+                "Landing skipped: {branch} has no commits beyond base ({base}); nothing to merge \
+                 into {}",
+                project_path.display()
+            ),
+            branch_tip,
+            base,
+        });
+    }
+
+    git_output(
+        project_path,
+        &[
+            "merge",
+            "--no-ff",
+            branch,
+            "-m",
+            &format!("Merge worker assignment {assignment_id} ({branch})"),
+        ],
+    )
+    .map_err(|err| {
+        let _ = git_output(project_path, &["merge", "--abort"]);
+        LandFailure {
+            error: "merge_failed",
+            detail: err,
+            branch_tip: Some(branch_tip.clone()),
+            base: Some(base.clone()),
+        }
+    })?;
+
+    let merged_head =
+        git_output(project_path, &["rev-parse", "HEAD"]).map_err(|err| LandFailure {
+            error: "merged_head_unavailable",
+            detail: format!(
+                "merge of {branch} into {} succeeded but HEAD is unreadable: {err}",
+                project_path.display()
+            ),
+            branch_tip: Some(branch_tip.clone()),
+            base: Some(base.clone()),
+        })?;
+    let verified =
+        git_is_ancestor(project_path, &branch_tip, "HEAD").map_err(|err| LandFailure {
+            error: "ancestor_check_failed",
+            detail: err,
+            branch_tip: Some(branch_tip.clone()),
+            base: Some(base.clone()),
+        })?;
+    if !verified || merged_head == base {
+        return Err(LandFailure {
+            error: "merge_unverified",
+            detail: format!(
+                "git merge of {branch} exited 0 but the landing is not verifiable: branch tip \
+                 {branch_tip} is not an ancestor of HEAD {merged_head} (base {base})"
+            ),
+            branch_tip: Some(branch_tip),
+            base: Some(base),
+        });
+    }
+    Ok(LandOutcome {
+        landed: true,
+        landed_sha: Some(merged_head.clone()),
+        branch_tip,
+        base,
+        reason: None,
+        note: format!(
+            "Merged {branch} into {} (verified {merged_head})",
+            project_path.display()
+        ),
+    })
 }
 
 fn worktree_repo_lock(project_path: &Path) -> Arc<Mutex<()>> {
@@ -1982,47 +2178,74 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
             }
         }
         "accept" => {
+            let mut landed = false;
             let mut landed_sha = None;
+            let mut branch_tip = None;
+            let mut land_base = None;
+            let mut land_reason = None;
             let mut land_note = None;
             if land {
-                if let (Some(project), Some(branch)) =
-                    (doc["project_path"].as_str(), doc["branch"].as_str())
-                {
-                    let proj_path = Path::new(project);
-                    if is_git_repo(proj_path) {
-                        match git_output(
-                            proj_path,
-                            &[
-                                "merge",
-                                "--no-ff",
-                                branch,
-                                "-m",
-                                &format!("Merge worker assignment {assignment_id} ({branch})"),
-                            ],
-                        ) {
-                            Ok(_) => {
-                                landed_sha = git_output(proj_path, &["rev-parse", "HEAD"]).ok();
-                                land_note = Some(format!("Merged {branch} into {project}"));
-                            }
-                            Err(err) => {
-                                let _ = git_output(proj_path, &["merge", "--abort"]);
-                                return ToolRun::Finished {
-                                    output: json!({
-                                        "ok": false,
-                                        "error": "merge_failed",
-                                        "detail": err,
-                                        "branch": branch,
-                                    })
-                                    .to_string(),
-                                    is_error: true,
-                                };
-                            }
-                        }
+                let targets = match land_targets(&doc) {
+                    Ok(targets) => targets,
+                    Err(detail) => {
+                        return ToolRun::Finished {
+                            output: json!({
+                                "ok": false,
+                                "error": "land_target_missing",
+                                "detail": detail,
+                                "assignment_id": assignment_id,
+                            })
+                            .to_string(),
+                            is_error: true,
+                        };
+                    }
+                };
+                let proj_path = Path::new(&targets.project_path);
+                if !is_git_repo(proj_path) {
+                    return ToolRun::Finished {
+                        output: json!({
+                            "ok": false,
+                            "error": "not_a_git_repo",
+                            "detail": format!(
+                                "{} is not a git work tree; nothing can be landed from `{}`",
+                                targets.project_path, targets.branch
+                            ),
+                            "assignment_id": assignment_id,
+                            "branch": targets.branch,
+                        })
+                        .to_string(),
+                        is_error: true,
+                    };
+                }
+                match land_worker_branch(proj_path, &targets.branch, &assignment_id) {
+                    Ok(outcome) => {
+                        landed = outcome.landed;
+                        landed_sha = outcome.landed_sha;
+                        branch_tip = Some(outcome.branch_tip);
+                        land_base = Some(outcome.base);
+                        land_reason = outcome.reason;
+                        land_note = Some(outcome.note);
+                    }
+                    Err(fail) => {
+                        return ToolRun::Finished {
+                            output: json!({
+                                "ok": false,
+                                "error": fail.error,
+                                "detail": fail.detail,
+                                "assignment_id": assignment_id,
+                                "branch": targets.branch,
+                                "branch_tip": fail.branch_tip,
+                                "base": fail.base,
+                            })
+                            .to_string(),
+                            is_error: true,
+                        };
                     }
                 }
             }
             doc["review_status"] = json!("accepted");
             doc["review_feedback"] = json!(feedback);
+            doc["landed"] = json!(landed);
             doc["landed_sha"] = json!(landed_sha);
             doc["updated_at"] = json!(now_iso());
             let _ = record_put(
@@ -2039,7 +2262,13 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                     "ok": true,
                     "assignment_id": assignment_id,
                     "review_status": "accepted",
+                    // `ok` means "the review operation was carried out"; `landed`
+                    // is the only claim that the work reached the project branch.
+                    "landed": landed,
                     "landed_sha": landed_sha,
+                    "branch_tip": branch_tip,
+                    "base": land_base,
+                    "reason": land_reason,
                     "land_note": land_note,
                 })
                 .to_string(),
@@ -4325,5 +4554,262 @@ mod list_conversations_tests {
         assert_eq!(catalog_page_cursor(&[]), None);
         let unpositioned = vec![json!({"metadata": {"id": "conv-9"}})];
         assert_eq!(catalog_page_cursor(&unpositioned), None);
+    }
+}
+
+/// The accept/land path must never report a no-op merge as a landing.
+///
+/// `review_project_work(action="accept", land=true)` reaches git only through
+/// `land_targets` + `land_worker_branch`; these tests drive that exact code
+/// against scratch repos whose shape mirrors production (a `worker/<assignment>`
+/// branch created at the canonical HEAD by `git worktree add -d -b … HEAD`).
+#[cfg(test)]
+mod land_worker_branch_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct ScratchRepo {
+        path: PathBuf,
+    }
+
+    impl Drop for ScratchRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        git_output(dir, args)
+            .unwrap_or_else(|err| panic!("git {args:?} in {} failed: {err}", dir.display()))
+    }
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "tofu-land-honesty-{label}-{}-{seq}",
+            std::process::id()
+        ))
+    }
+
+    /// A canonical-looking checkout: one commit on `main`, deterministic identity.
+    fn scratch_repo(label: &str) -> ScratchRepo {
+        let path = scratch_dir(label);
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        let repo = ScratchRepo { path };
+        let dir = repo.path.as_path();
+        git(dir, &["init", "--initial-branch=main"]);
+        git(dir, &["config", "user.email", "land-tests@tofu.invalid"]);
+        git(dir, &["config", "user.name", "ToFu Land Tests"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("README.md"), "base\n").unwrap();
+        git(dir, &["add", "README.md"]);
+        git(dir, &["commit", "-m", "base"]);
+        repo
+    }
+
+    fn head(dir: &Path) -> String {
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// A Worker branch that never received a commit — the shape produced when a
+    /// Worker's work stayed in the worktree and was never committed.
+    #[test]
+    fn worker_branch_at_base_is_reported_as_nothing_to_land() {
+        let repo = scratch_repo("no-commits");
+        let dir = repo.path.clone();
+        let base = head(&dir);
+        git(&dir, &["branch", "worker/asgn-no-commits", &base]);
+
+        let outcome = land_worker_branch(&dir, "worker/asgn-no-commits", "asgn-no-commits")
+            .expect("a no-op land is not an error, it is a report");
+
+        assert!(!outcome.landed, "a base-tip branch must never be a landing");
+        assert_eq!(outcome.landed_sha, None);
+        assert_eq!(outcome.branch_tip, base);
+        assert_eq!(outcome.base, base);
+        let reason = outcome.reason.expect("a no-op land must explain itself");
+        assert!(reason.contains("nothing to land"), "reason: {reason}");
+        assert!(
+            outcome.note.contains("Landing skipped"),
+            "note must not claim a merge: {}",
+            outcome.note
+        );
+        assert_eq!(head(&dir), base, "HEAD must be untouched");
+        assert_eq!(
+            git(&dir, &["status", "--porcelain"]),
+            "",
+            "the no-op must not leave a merge state behind"
+        );
+    }
+
+    /// One real commit on the Worker branch: merge, then verify the tip is an
+    /// ancestor of HEAD before claiming `landed: true`.
+    #[test]
+    fn worker_branch_with_one_commit_lands_and_verifies() {
+        let repo = scratch_repo("one-commit");
+        let dir = repo.path.clone();
+        let base = head(&dir);
+        git(&dir, &["checkout", "-b", "worker/asgn-one-commit"]);
+        std::fs::write(dir.join("work.txt"), "worker output\n").unwrap();
+        git(&dir, &["add", "work.txt"]);
+        git(&dir, &["commit", "-m", "worker commit"]);
+        let tip = head(&dir);
+        git(&dir, &["checkout", "main"]);
+        assert_eq!(head(&dir), base, "the canonical checkout is back at base");
+        assert_ne!(tip, base);
+
+        let outcome = land_worker_branch(&dir, "worker/asgn-one-commit", "asgn-one-commit")
+            .expect("a real merge must land");
+
+        assert!(outcome.landed);
+        let landed_sha = outcome.landed_sha.clone().expect("landed_sha");
+        assert_ne!(landed_sha, base, "landed_sha must not be the base commit");
+        assert_eq!(landed_sha, head(&dir));
+        assert_eq!(outcome.branch_tip, tip);
+        assert_eq!(outcome.base, base);
+        assert_eq!(outcome.reason, None);
+        assert!(outcome.note.contains("Merged"), "note: {}", outcome.note);
+        assert!(
+            git_is_ancestor(&dir, &tip, "HEAD").expect("ancestor check runs"),
+            "the verified landing must satisfy merge-base --is-ancestor"
+        );
+        assert_eq!(
+            git(&dir, &["rev-parse", "HEAD^2"]),
+            tip,
+            "--no-ff must record the Worker tip as the merge's second parent"
+        );
+        assert!(dir.join("work.txt").exists(), "landed content is present");
+    }
+
+    /// A missing `branch` (or `project_path`) on the assignment record is an
+    /// explicit refusal, not a silent "accepted, nothing happened".
+    #[test]
+    fn missing_branch_name_is_an_error() {
+        let err = land_targets(&json!({"project_path": "/tmp/project"}))
+            .expect_err("no branch must not resolve a land target");
+        assert!(err.contains("`branch`"), "detail: {err}");
+
+        let err = land_targets(&json!({"project_path": "/tmp/project", "branch": "   "}))
+            .expect_err("a blank branch must not resolve a land target");
+        assert!(err.contains("`branch`"), "detail: {err}");
+
+        let err = land_targets(&json!({"branch": "worker/asgn-x"}))
+            .expect_err("no project_path must not resolve a land target");
+        assert!(err.contains("`project_path`"), "detail: {err}");
+
+        let ok = land_targets(&json!({
+            "project_path": "/tmp/project",
+            "branch": "worker/asgn-x",
+        }))
+        .expect("a complete record lands");
+        assert_eq!(ok.project_path, "/tmp/project");
+        assert_eq!(ok.branch, "worker/asgn-x");
+    }
+
+    /// An unresolvable branch tip fails loudly instead of being skipped.
+    #[test]
+    fn missing_branch_tip_is_an_error_not_a_skip() {
+        let repo = scratch_repo("missing-tip");
+        let dir = repo.path.clone();
+        let base = head(&dir);
+
+        let fail = land_worker_branch(&dir, "worker/asgn-never-created", "asgn-never-created")
+            .expect_err("an unknown branch must fail");
+
+        assert_eq!(fail.error, "branch_tip_unavailable");
+        assert!(
+            fail.detail.contains("worker/asgn-never-created"),
+            "detail: {}",
+            fail.detail
+        );
+        assert_eq!(fail.base.as_deref(), Some(base.as_str()));
+        assert_eq!(fail.branch_tip, None);
+        assert_eq!(head(&dir), base);
+    }
+
+    /// Re-accepting already-landed work reports "nothing to land" instead of a
+    /// second, empty merge.
+    #[test]
+    fn already_landed_branch_is_reported_not_merged_again() {
+        let repo = scratch_repo("reaccept");
+        let dir = repo.path.clone();
+        git(&dir, &["checkout", "-b", "worker/asgn-reaccept"]);
+        std::fs::write(dir.join("work.txt"), "worker output\n").unwrap();
+        git(&dir, &["add", "work.txt"]);
+        git(&dir, &["commit", "-m", "worker commit"]);
+        git(&dir, &["checkout", "main"]);
+
+        let first = land_worker_branch(&dir, "worker/asgn-reaccept", "asgn-reaccept")
+            .expect("first land succeeds");
+        assert!(first.landed);
+        let landed_head = head(&dir);
+
+        let second = land_worker_branch(&dir, "worker/asgn-reaccept", "asgn-reaccept")
+            .expect("re-accept is a report, not an error");
+        assert!(
+            !second.landed,
+            "already-contained work is not a new landing"
+        );
+        assert_eq!(second.landed_sha, None);
+        let reason = second.reason.expect("re-accept explains itself");
+        assert!(reason.contains("nothing to land"), "reason: {reason}");
+        assert_eq!(head(&dir), landed_head, "no second merge commit is created");
+    }
+
+    /// Pre-fix behaviour, kept as an executable record: the bare merge the old
+    /// accept path ran exits 0 on a base-tip branch and leaves HEAD untouched,
+    /// which the old code then reported as `landed_sha == base`.
+    #[test]
+    fn legacy_bare_merge_reported_the_noop_as_success_but_head_never_moved() {
+        let repo = scratch_repo("legacy-noop");
+        let dir = repo.path.clone();
+        let base = head(&dir);
+        git(&dir, &["branch", "worker/asgn-legacy", &base]);
+
+        // Exactly the pre-fix call: no pre-HEAD capture, no ancestor check.
+        let merge_output = git(
+            &dir,
+            &[
+                "merge",
+                "--no-ff",
+                "worker/asgn-legacy",
+                "-m",
+                "Merge worker assignment asgn-legacy (worker/asgn-legacy)",
+            ],
+        );
+        assert!(
+            merge_output.contains("Already up to date"),
+            "unexpected merge output: {merge_output:?}"
+        );
+        assert_eq!(
+            head(&dir),
+            base,
+            "the legacy merge reported success while HEAD stayed at base — \
+             the false landing this fix refuses to report"
+        );
+
+        // The honest path refuses to call the same state a landing.
+        let honest = land_worker_branch(&dir, "worker/asgn-legacy", "asgn-legacy")
+            .expect("honest path reports instead of failing");
+        assert!(!honest.landed);
+        assert_ne!(honest.landed_sha, Some(base));
+    }
+
+    /// A path that is not a git work tree is refused before any merge is tried:
+    /// `is_git_repo` is the tool's guard, and it must be false for anything git
+    /// cannot resolve (for example a directory that does not exist).
+    #[test]
+    fn non_repo_path_is_not_landable() {
+        let path = scratch_dir("not-a-repo");
+        let _ = std::fs::remove_dir_all(&path);
+        assert!(!path.exists());
+        assert!(
+            !is_git_repo(&path),
+            "a missing path is not a git repo: {}",
+            path.display()
+        );
     }
 }

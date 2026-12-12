@@ -1,4 +1,4 @@
-//! Project (share-root) commands: the port of `lib/desktop_agent/_project.py`.
+//! Project (share-root) commands: the port of `packages/tofu-node/src`.
 //!
 //! Remote-project contract (docs/modules/remote_execution.md):
 //!
@@ -49,7 +49,7 @@ const FIND_ERROR_NOTICES: usize = 8;
 // Symlink hops before a path is taken literally (Linux MAXSYMLINKS).
 const SYMLINK_HOPS: u32 = 40;
 
-/// `lib/project_mod/config.IGNORE_DIRS`.
+/// `packages/tofu-project/src/config.IGNORE_DIRS`.
 const IGNORE_DIRS: &[&str] = &[
     ".git",
     ".tofu",
@@ -514,7 +514,7 @@ fn io_error(error: std::io::Error) -> String {
     error.to_string()
 }
 
-// ── Optional write receipts (`lib/project_mod/receipts.py`) ─────────
+// ── Optional write receipts (`packages/tofu-project/src`) ─────────
 
 fn wants_receipts(params: &Value) -> bool {
     params
@@ -845,7 +845,7 @@ pub fn apply_diff(params: &Value) -> Value {
     })())
 }
 
-/// `lib/tools/project.retired_edit_operation_error`.
+/// `packages/tofu-core-rs/src/tools_catalog/project.retired_edit_operation_error`.
 fn retired_edit_operation_error(operation: Option<&Value>) -> Option<String> {
     let operation = match operation {
         None | Some(Value::Null) => return None,
@@ -1916,7 +1916,7 @@ pub fn start_project_run(
 }
 
 /// Shell-command guards of the project run: a port of the judgements the
-/// Python node takes from `lib/project_mod/command_analysis.py`
+/// Python node takes from `packages/tofu-project/src`
 /// (`_is_dangerous_command`, `_is_catastrophic_delete`,
 /// `resolve_delete_targets`) over a bounded POSIX shell parse. A command the
 /// parser cannot delimit is judged fail-closed on its raw text.
@@ -1926,7 +1926,7 @@ mod guard {
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
-    /// `lib/project_mod/config.DANGEROUS_PATTERNS`, applied to text whose
+    /// `packages/tofu-project/src/config.DANGEROUS_PATTERNS`, applied to text whose
     /// structure is unknown.
     const DANGEROUS_PATTERNS: &[&str] = &[
         r"\bmkfs\b",

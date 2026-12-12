@@ -1,5 +1,5 @@
 //! Desktop file and application commands: the port of
-//! `lib/desktop_agent/_files.py`.
+//! `packages/tofu-node/src`.
 //!
 //! Listing and reading stay inside the declared share roots on every
 //! permission tier (`project::shared_path`). Write, move and open are gated by

@@ -16,6 +16,24 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Lowercase hex SHA-256 digest of UTF-8 `text`.
+pub fn sha256_hex_str(text: &str) -> String {
+    sha256_hex(text.as_bytes())
+}
+
+/// Truncate `s` to at most `max_chars` Unicode scalar values without allocating.
+pub fn truncate_chars_str(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
+/// Truncate `s` to at most `max_chars` Unicode scalar values into an owned `String`.
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    truncate_chars_str(s, max_chars).to_owned()
+}
+
 /// ZIP record signatures and little-endian field readers shared by the
 /// deterministic writer and the streaming reader.
 pub mod zip {
@@ -73,5 +91,14 @@ mod tests {
         assert_eq!(zip::LOCAL_FILE_HEADER_SIG, 0x0403_4b50);
         assert_eq!(zip::CENTRAL_DIR_HEADER_SIG, 0x0201_4b50);
         assert_eq!(zip::EOCD_SIG, 0x0605_4b50);
+    }
+
+    #[test]
+    fn truncate_chars_respects_unicode_scalar_boundaries() {
+        assert_eq!(truncate_chars_str("hello", 10), "hello");
+        assert_eq!(truncate_chars_str("hello", 3), "hel");
+        assert_eq!(truncate_chars_str("hello", 0), "");
+        assert_eq!(truncate_chars("你好世界!", 2), "你好");
+        assert_eq!(truncate_chars("a🦀b", 2), "a🦀");
     }
 }

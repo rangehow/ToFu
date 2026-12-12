@@ -106,7 +106,7 @@ function _beSetStatus(connected, label) {
  * BOTH inputs come from the backend's own detection, and BOTH are required
  * for the 'load_unpacked' branch:
  *
- *   - `extensionPath` — routes/api_v1/browser.py fills it only for a
+ *   - `extensionPath` — packages/tofu-front-rs/host/src/routes fills it only for a
  *     loopback peer whose machine also has a drivable browser.
  *   - `localBrowser` — the probe result: which Chromium-family browser this
  *     machine actually has, or null.

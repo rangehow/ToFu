@@ -1,0 +1,12 @@
+branch	tip	commits_ahead	behind	merge_base	ancestor_of_notes_recovery_status	files_in_merge	files_added	files_modified	files_deleted	merge_tree_exit	conflict_paths	bucket	action
+notes/recovery-status	04d7f70	20	1	1e9eba6af	yes	2608	2546	61	1	0	0	A_LAND	merge_only_this
+release/recovered-v1	e8faf8a	19	1	1e9eba6af	yes	2607	2545	61	1	0	0	D_SUPERSEDED_BY_SIBLING	do-not-merge
+work/silentfix	e8faf8a	19	1	1e9eba6af	yes	2607	2545	61	1	0	0	D_SUPERSEDED_BY_SIBLING	do-not-merge
+recovered/full	f1b3fca	1	1	1e9eba6af	yes	2549	2519	29	1	0	0	D_SUPERSEDED_BY_SIBLING	do-not-merge
+work/base	fc6fff6	3	1	1e9eba6af	yes	2566	2527	38	1	0	0	D_SUPERSEDED_BY_SIBLING	do-not-merge
+work/cpt	727bbfa	5	1	1e9eba6af	yes	2569	2530	38	1	0	0	D_SUPERSEDED_BY_SIBLING	do-not-merge
+work/eval	f175c4b	2	1	1e9eba6af	yes	2569	2521	47	1	0	0	D_SUPERSEDED_BY_SIBLING	do-not-merge
+work/fp64	fca1c94	3	1	1e9eba6af	yes	2552	2520	31	1	0	0	D_SUPERSEDED_BY_SIBLING	do-not-merge
+work/niucompat	4c868b9	6	1	1e9eba6af	yes	2571	2531	39	1	0	0	D_SUPERSEDED_BY_SIBLING	do-not-merge
+work/sft	60351b9	5	1	1e9eba6af	yes	2576	2535	40	1	0	0	D_SUPERSEDED_BY_SIBLING	do-not-merge
+work/tf5	02feba6	5	1	1e9eba6af	yes	2570	2530	39	1	0	0	D_SUPERSEDED_BY_SIBLING	do-not-merge

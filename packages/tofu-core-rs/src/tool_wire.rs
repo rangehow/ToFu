@@ -1,15 +1,15 @@
-//! Final provider tool visibility: the `lib/llm/tool_wire.py`
+//! Final provider tool visibility: the `packages/tofu-core-rs/src/engine`
 //! `project_tool_wire` port that runs before cache markers and translation.
 //!
 //! Ported, in Python's order: background control and direct-call retention
-//! (`lib/tools/gateway.py` `preserve_background_wire_tools` with the
-//! `lib/tools/background_guidance.py` prose projection,
-//! `lib/tools/direct_wire.py`), MCP search-only withholding
-//! (`lib/tools/mcp_exposure.py`), the Tool Search `local`/`full` backends with
+//! (`packages/tofu-core-rs/src/tools_catalog` `preserve_background_wire_tools` with the
+//! `packages/tofu-core-rs/src/tools_catalog` prose projection,
+//! `packages/tofu-core-rs/src/tools_catalog`), MCP search-only withholding
+//! (`packages/tofu-core-rs/src/tools_catalog`), the Tool Search `local`/`full` backends with
 //! fail-open (`local_wire_tools`, `full_wire_tools`), the local programmatic
 //! projection (`ptc_local_wire_tools`, program/batch tiers, additive and
 //! gateway-only exposure), the local Swarm projection
-//! (`lib/swarm/routing.py` `project_multi_agent_wire_tools`), the schema cost
+//! (`packages/tofu-orchestration/src` `project_multi_agent_wire_tools`), the schema cost
 //! target when it provably keeps every schema, and the route's tool-name
 //! budget with its full required floor.
 //!
@@ -167,7 +167,7 @@ fn optional_int(body: &Msg, field: &str) -> Result<Option<i64>> {
     }
 }
 
-// ── background control guidance (lib/tools/background_guidance.py) ─────────
+// ── background control guidance (packages/tofu-core-rs/src/tools_catalog) ─────────
 
 const RUN_COMMAND_STOP: &str =
     "runs until it finishes, the user stops it, or you stop a backgrounded one with `kill`.";
@@ -366,7 +366,7 @@ fn preserve_direct(
     preserve_named(tools, authority, &|name: &str| declared.contains(name))
 }
 
-// ── gateway schemas (lib/tools/gateway.py) ─────────────────────────────────
+// ── gateway schemas (packages/tofu-core-rs/src/tools_catalog) ─────────────────────────────────
 
 fn search_tools_schema() -> Value {
     serde_json::json!({

@@ -271,7 +271,7 @@ POST /api/v4/agent/run
 
     { "type": "function",
       "function": { "name": "custom__fmt", "parameters": { ... } },
-      "execution": { "mode": "sandbox", "command": "python3 fmt.py" },
+      "execution": { "mode": "sandbox", "command": "python3 fmt" },
       "write": true }
   ]
 }

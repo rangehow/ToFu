@@ -23,7 +23,7 @@ const GUIDE_BASELINE: &str = "docs/crate_guides_baseline.json";
 const GUIDE_FORMAT: &str = "tofu.crate-guides/v1";
 const MAX_DEPTH: usize = 5;
 
-const MIXED_TAIL: &[&str] = &["tofu-business-domains", "tofu-core-lib", "tofu-core-utils"];
+const MIXED_TAIL: &[&str] = &["tofu-business-domains", "tofu-core-utils"];
 
 #[derive(Default)]
 pub(crate) struct Manifest {

@@ -48,8 +48,8 @@ latency in separate, profile-off matched arms with unchanged workload/recovery.
 A profiler trace with too few samples or missing native mappings likewise
 cannot establish CPU attribution, regardless of a successful workload run.
 
-**Verification:** `test_conversation_metric_boundaries.py` covers process changes
-and embedded same-process incarnations; `test_pipeline_profile_window.py` covers
+**Verification:** `test_conversation_metric_boundaries` covers process changes
+and embedded same-process incarnations; `test_pipeline_profile_window` covers
 multi-operation subtraction and refused evidence. Existing single-operation
 window/report and pipeline acceptance tests remain required. Four real strict
 application/embedded × phase/delta runs verified restart identity, boundary

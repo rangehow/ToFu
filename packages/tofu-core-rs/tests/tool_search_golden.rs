@@ -1,8 +1,8 @@
 //! The Rust request path reproduces Python's final Tool Search projection
-//! (`lib/llm/tool_wire.py` `project_tool_wire`) for real Tofu task rounds:
+//! (`packages/tofu-core-rs/src/engine` `project_tool_wire`) for real Tofu task rounds:
 //! every case of `tests/fixtures/tool_search_golden.json` (generated through
 //! `assemble_round_tools` + `build_body` + `attach_tool_request_metadata` +
-//! `prepare_request` by `scripts/gen_tool_search_golden.py`) must match the
+//! `prepare_request` by `packages/tofu-xtask/src`) must match the
 //! sealed payload bytes (SHA-256 and length), URL and headers, or be refused
 //! with `Unsupported` where the case says so.
 

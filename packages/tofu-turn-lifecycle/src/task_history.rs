@@ -1,6 +1,6 @@
 //! Coordinator task history identity, folding, transcript replay, pagination
-//! (`lib/conversations/coordinator_task_history.py`), and report links
-//! (`lib/conversations/coordinator_report_links.py`).
+//! (`packages/tofu-front-rs/host/src/routes/conversations.rs`), and report links
+//! (`packages/tofu-front-rs/host/src/routes/conversations.rs`).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
@@ -1148,7 +1148,7 @@ pub fn build_history_page(
     Value::Object(page)
 }
 
-// ── coordinator_report_links.py pure helpers ──────────────────────────────
+// ── coordinator_report_links pure helpers ──────────────────────────────
 
 pub fn report_links_prefix(owner: i64, project_path: &str, coordinator_id: &str) -> String {
     let d = digest_parts(&[

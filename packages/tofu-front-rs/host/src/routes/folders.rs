@@ -1,5 +1,5 @@
 //! Native Rust handlers for sidebar folder preset reads and CRUD mutations
-//! (mirrors `routes/api_v1/folders.py` + `lib/conversations/folders.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-front-rs/host/src/routes/conversations.rs`):
 //! - `GET` / `HEAD` `/api/v4/folders`
 //! - `POST` `/api/v4/folders`
 //! - `PUT` `/api/v4/folders/{folder_id}`
@@ -144,7 +144,7 @@ fn row_owner(row: &Map<String, Value>) -> Option<i64> {
     }
 }
 
-/// Mirror `lib/conversations/folders.py:FolderRepository._view`.
+/// Mirror `packages/tofu-front-rs/host/src/routes/conversations.rs._view`.
 fn project_folder_view(row: &Map<String, Value>) -> Value {
     let mut result = row.clone();
     let color = result

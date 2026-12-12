@@ -1,5 +1,5 @@
 //! Bounded byte-to-event framing for provider Server-Sent Events
-//! (`lib/llm/_sse_framer.py`).
+//! (`packages/tofu-core-rs/src/engine`).
 //!
 //! Strict incremental UTF-8, BOM stripping, CR/LF/CRLF, comments, multi-line
 //! `data:`, lazy chunk consumption (never parsing past a yielded event until

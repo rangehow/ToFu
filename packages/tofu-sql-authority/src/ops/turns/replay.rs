@@ -1,10 +1,10 @@
-//! Private ports of `lib/tool_results/tool_round_replay.py`
+//! Private ports of `packages/tofu-core-rs/src/tools_catalog`
 //! (`scan_replayable_tool_round_prefix`, `checkpoint_retention_positions`,
 //! `is_superseded_provider_attempt_round`) and the model-receipt readers its
-//! delegated-receipt coverage needs: `tool_round_identity.py`
-//! (`execution_identity`, `execution_llm_round`), `tool_caller_identity.py`
-//! (`normalize_tool_caller`), `gateway_result_projection.py`
-//! (`gateway_result_children`) and `result_projection_text.py`
+//! delegated-receipt coverage needs: `tool_round_identity`
+//! (`execution_identity`, `execution_llm_round`), `tool_caller_identity`
+//! (`normalize_tool_caller`), `gateway_result_projection`
+//! (`gateway_result_children`) and `result_projection_text`
 //! (`load_text_field`). Only what restart settlement reads is returned: the
 //! replayable count, the blocked position and its reason.
 

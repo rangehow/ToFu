@@ -83,7 +83,7 @@ function _debugMsgTokens(msg) {
  *    handler in ui.js (most reliable, includes from→to chars).
  * 2. Content sniff — server-emitted ``messages_snapshot`` does NOT
  *    carry per-message metadata, so we recognize the placeholder
- *    pattern produced by lib/tasks_pkg/compaction.py. */
+ *    pattern produced by packages/tofu-tasks/src. */
 function _debugCompactionInfo(msg) {
   if (!msg) return null;
   if (msg._compactionLayer) {
@@ -1038,7 +1038,7 @@ const DebugPresentationState = Object.freeze({
  *
  * The drawer renders ONE flat message list for the whole conversation —
  * every message exactly once, from the server fold
- * (lib/tasks_pkg/request_inspector.get_conv_inspector_wire). Turn, agent
+ * (packages/tofu-tasks/src/request_inspector.get_conv_inspector_wire). Turn, agent
  * and rebuild sections render as dividers; the turn nav is a SCROLL
  * model (the conversation bar's turn-nav-label pattern): jumping never
  * switches or loads a view, it scrolls to the divider. The drill-down it

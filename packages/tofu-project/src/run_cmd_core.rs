@@ -1,6 +1,6 @@
 //! Pure-Rust run-command fast-path parsers, trash wrapper, snapshot target
 //! filtering/diffing, credential redaction, output formatting, and grep
-//! hardening (`lib/project_mod/run_command.py`).
+//! hardening (`packages/tofu-project/src`).
 
 use base64::Engine as _;
 use regex::Regex;

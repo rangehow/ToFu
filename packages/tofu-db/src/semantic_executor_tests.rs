@@ -9014,7 +9014,7 @@
         // parent projection (legacy `_ctx` dropped, no client revision
         // fence), while any content edit stays regenerate-only. Mirrors the
         // sidecar contract locked by
-        // tests/turn_lifecycle/test_turn_lifecycle.py::test_resume_ctx_only_input_update_rebinds_submitted_rail.
+        // packages/tofu-turn-lifecycle/tests
         let directory = tempfile::tempdir().unwrap();
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
         let pair = execute(

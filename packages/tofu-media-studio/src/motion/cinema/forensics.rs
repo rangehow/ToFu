@@ -1,5 +1,5 @@
 //! Quantitative reference & self-film forensics engine (pure-Rust port of
-//! `analysis/{measure.py, motion.py, complexity.py, cuts.py, linecheck.py}`).
+//! `analysis/{measure, motion, complexity, cuts, linecheck}`).
 //!
 //! Turns subjective cinematic aesthetics into measurable numbers and derives
 //! `film_rules.json` + annotated cut-boundary comparison sheets (`lines_sheet.jpg`).

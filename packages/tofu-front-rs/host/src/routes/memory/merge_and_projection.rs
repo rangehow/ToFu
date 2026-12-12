@@ -322,10 +322,10 @@ pub(super) fn memory_source_revision_matches(expected: &Metadata, current: &Meta
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        return expected.dev() == current.dev()
+        expected.dev() == current.dev()
             && expected.ino() == current.ino()
             && expected.ctime() == current.ctime()
-            && expected.ctime_nsec() == current.ctime_nsec();
+            && expected.ctime_nsec() == current.ctime_nsec()
     }
     #[cfg(windows)]
     {
@@ -1441,14 +1441,16 @@ pub(super) fn target_memory_dir(data_dir: &Path, project_path: &Path, scope: &st
     }
 }
 
+pub(super) struct LocatedFlatMemory {
+    pub(super) filepath: PathBuf,
+    pub(super) scope: &'static str,
+    pub(super) record: Map<String, Value>,
+    pub(super) retained_frontmatter: BTreeMap<String, Value>,
+    pub(super) revision: Metadata,
+}
+
 pub(super) enum LocatedMemory {
-    Flat {
-        filepath: PathBuf,
-        scope: &'static str,
-        record: Map<String, Value>,
-        retained_frontmatter: BTreeMap<String, Value>,
-        revision: Metadata,
-    },
+    Flat(Box<LocatedFlatMemory>),
     Package {
         directory: PathBuf,
         scope: &'static str,
@@ -1554,13 +1556,13 @@ pub(super) fn locate_flat_memory_on_disk(
                 record: Value::Object(record),
                 retained_frontmatter,
                 ..
-            } => LocatedMemory::Flat {
+            } => LocatedMemory::Flat(Box::new(LocatedFlatMemory {
                 filepath,
                 scope,
                 record,
                 retained_frontmatter,
                 revision,
-            },
+            })),
             FlatFileOutcome::Ok { .. } | FlatFileOutcome::Skip
                 if lookup == FlatMemoryLookup::MergeSource =>
             {
@@ -1628,7 +1630,7 @@ pub(crate) fn find_lesson_by_id(
         return Ok(None);
     }
     match locate_flat_memory(data_dir, project_path, memory_id) {
-        LocatedMemory::Flat { record, .. } => Ok(Some(record)),
+        LocatedMemory::Flat(flat) => Ok(Some(flat.record)),
         LocatedMemory::Package { .. }
         | LocatedMemory::NotFound
         | LocatedMemory::RevisionConflict => Ok(None),

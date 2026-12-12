@@ -1,11 +1,11 @@
 //! Pure-Rust runtime state & projection helpers:
-//! - Tool usage classification (`tool_usage.py`)
-//! - Agent runner result normalization (`runner_result.py`)
-//! - Execution transcript & context projection (`transcript.py`)
-//! - Producer progress aggregation & deliverables snapshot (`progress.py`)
-//! - Shared-context feedback composition & VU progress (`feedback.py`)
-//! - Branch classifier word-boundary disambiguation (`branch_runtime.py`)
-//! - Replan delta brief builder (`replan_runtime.py`)
+//! - Tool usage classification (`tool_usage`)
+//! - Agent runner result normalization (`runner_result`)
+//! - Execution transcript & context projection (`transcript`)
+//! - Producer progress aggregation & deliverables snapshot (`progress`)
+//! - Shared-context feedback composition & VU progress (`feedback`)
+//! - Branch classifier word-boundary disambiguation (`branch_runtime`)
+//! - Replan delta brief builder (`replan_runtime`)
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -41,7 +41,7 @@ fn is_truthy(v: Option<&Value>) -> bool {
     }
 }
 
-// ── Tool usage classification (tool_usage.py) ───────────────────────────
+// ── Tool usage classification (tool_usage) ───────────────────────────
 
 fn entry_name(entry: &Value) -> String {
     if let Some(s) = entry.as_str() {
@@ -269,7 +269,7 @@ pub fn classify_orchestration_tool_usage(result: &Value) -> Value {
     })
 }
 
-// ── Agent runner result normalization (runner_result.py) ────────────────
+// ── Agent runner result normalization (runner_result) ────────────────
 
 pub fn normalize_orchestration_model_route(value: &Value) -> Value {
     let Some(obj) = value.as_object() else {
@@ -384,7 +384,7 @@ pub fn normalize_orchestration_agent_result(value: &Value, raw_type_name: Option
     })
 }
 
-// ── Transcript & context projection (transcript.py) ─────────────────────
+// ── Transcript & context projection (transcript) ─────────────────────
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_transcript_entry(
@@ -463,7 +463,7 @@ pub fn subflow_deliverable(result: &Value, verifier_roles: &[String]) -> String 
     val_to_str(result.get("final"))
 }
 
-// ── Producer progress ledger (progress.py) ──────────────────────────────
+// ── Producer progress ledger (progress) ──────────────────────────────
 
 pub fn aggregate_iteration(producers: &[Value]) -> Value {
     if producers.is_empty() {
@@ -610,7 +610,7 @@ pub fn build_replan_summary(
     }
 }
 
-// ── Feedback channel composition & VU progress (feedback.py) ────────────
+// ── Feedback channel composition & VU progress (feedback) ────────────
 
 fn tail_chars(s: &str, max_chars: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
@@ -693,7 +693,7 @@ pub fn compute_vu_progress_entry(
     })
 }
 
-// ── Branch classifier disambiguation (branch_runtime.py) ────────────────
+// ── Branch classifier disambiguation (branch_runtime) ────────────────
 
 pub fn classifier_choice(verdict: &str, labels: &Map<String, Value>) -> Option<String> {
     let text = verdict.to_lowercase();
@@ -740,7 +740,7 @@ pub fn classifier_choice(verdict: &str, labels: &Map<String, Value>) -> Option<S
     }
 }
 
-// ── Replan delta brief builder (replan_runtime.py) ──────────────────────
+// ── Replan delta brief builder (replan_runtime) ──────────────────────
 
 pub fn build_replan_payload(
     planner_node: &Value,

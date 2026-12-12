@@ -13,6 +13,7 @@ crate-type = ["rlib"]
 
 
 [dependencies]
+tofu-bytes-util = { path = "../tofu-bytes-util" }
 crc32fast.workspace = true
 flate2.workspace = true
 fs2 = "0.4"

@@ -21,7 +21,7 @@ pub(super) fn owner_credential() -> Value {
 pub(super) fn save_media(root: &Path) -> String {
     let media = root.join("data/slides/jobs/fixture-deck/deck/media");
     std::fs::create_dir_all(&media).unwrap();
-    let png = tofu_core_utils::vault_api_utils::qr_matrix_to_png_data_uri(&[vec![1]], 16, 0);
+    let png = solid_grayscale_png_data_uri(1, 16);
     let bytes = STANDARD
         .decode(png.strip_prefix("data:image/png;base64,").unwrap())
         .unwrap();

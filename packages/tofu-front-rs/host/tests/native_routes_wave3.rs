@@ -14,7 +14,6 @@
 //!   missing daily reports with inherited todos).
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -1270,11 +1269,7 @@ async fn send_req(
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 // ── Test 1: Folders CRUD + Revision CAS + Owner Isolation + Project Fallthrough
 

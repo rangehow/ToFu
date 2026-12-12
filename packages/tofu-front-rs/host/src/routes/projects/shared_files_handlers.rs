@@ -364,7 +364,7 @@ pub(super) fn validate_auth_source(
 type SharedFileCapture = ([u64; 2], &'static str, Option<Vec<u8>>);
 
 /// Safe non-symlink, single-hardlink, bounded UTF-8 file capture mirroring
-/// `lib/project_dispatch/shared_files.py:_capture` + `_root_identity`.
+/// `packages/tofu-core-utils/src` + `_root_identity`.
 fn capture_shared_file(
     root: &str,
     rel_path: &str,

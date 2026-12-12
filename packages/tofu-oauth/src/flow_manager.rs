@@ -770,7 +770,7 @@ mod tests {
         assert_eq!(parsed.sha512, "a".repeat(128));
         for url in [
             format!("http://storage.googleapis.com{path}"),
-            format!("https://storage.googleapis.com/other-public/cli.tar.gz"),
+            "https://storage.googleapis.com/other-public/cli.tar.gz".to_string(),
             format!("https://user@storage.googleapis.com{path}"),
             format!("https://storage.googleapis.com:443{path}"),
             format!("{official}?redirect=1"),

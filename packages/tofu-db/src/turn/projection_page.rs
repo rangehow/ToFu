@@ -1,6 +1,6 @@
 //! Frame-bounded pages of one public Turn projection (`turn.projection.page`,
 //! docs/STORAGE.md "Paged Turn storage"). Mirrors the SQL authorities'
-//! `lib/storage/turn_projection_pages.py`: page 0 carries the Turn without its
+//! `packages/tofu-storage-client/src`: page 0 carries the Turn without its
 //! paged members plus their lengths; every page carries contiguous member
 //! slices in member order. Each encoded page fits one storage.v2 frame payload
 //! unless it holds a single sequence item that alone exceeds it.

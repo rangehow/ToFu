@@ -2,7 +2,7 @@
 //! for every built-in tool schema and every hand-written case of
 //! `tests/fixtures/tool_schema_golden.json` (generated from
 //! `lib.tools.gateway.sanitize_wire_tools` and `build_body` +
-//! `prepare_request` by `scripts/gen_tool_schema_golden.py`): the same
+//! `prepare_request` by `packages/tofu-xtask/src`): the same
 //! projected bytes, the same dropped tools, the same Python exception.
 
 use serde_json::{json, Value};

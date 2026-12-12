@@ -38,7 +38,7 @@ data directory ([behavior changes, Android 10](https://developer.android.com/abo
   `uv.lock` with manylinux aarch64 wheels, the Tofu source, git, uv, and the
   tofu-db aarch64 prebuilt (`scripts/`).
 - The unmodified Linux server runs inside it in local-kernel mode
-  (`local_kernel.py`, [`ANDROID_LOCAL_KERNEL.md`](ANDROID_LOCAL_KERNEL.md)).
+  (`Android local kernel`, [`ANDROID_LOCAL_KERNEL.md`](ANDROID_LOCAL_KERNEL.md)).
 - One server code path for desktop and phone (principle #4). DSH Go makes
   the same choice: an unmodified engine inside proot Ubuntu, with the app as
   its client (analysis, "The one master idea" and §3).
@@ -225,7 +225,7 @@ the cap.
 
 | Kind | What it is | Transport |
 |---|---|---|
-| LOCAL | this phone's userland running `local_kernel.py` | `http://127.0.0.1:<port>/`, the install secret as the `tofu_session` cookie ([`ANDROID_LOCAL_KERNEL.md`](ANDROID_LOCAL_KERNEL.md)) |
+| LOCAL | this phone's userland running `Android local kernel` | `http://127.0.0.1:<port>/`, the install secret as the `tofu_session` cookie ([`ANDROID_LOCAL_KERNEL.md`](ANDROID_LOCAL_KERNEL.md)) |
 | URL | today's server profiles, with their auth types (code-server password, interactive SSO, none) | the server's own URL |
 | SSH | a Tofu server reached through an SSH tunnel the phone opens | a forward on `127.0.0.2:<port>` to the remote `127.0.0.1:<port>` |
 

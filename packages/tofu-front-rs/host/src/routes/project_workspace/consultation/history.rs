@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use tofu_contracts::project_dispatch::{
     CUTOVER_FORMAT, HISTORY_PAGE_ROWS as PAGE_ROWS, LEGACY_NAMESPACE, STORAGE_FORMAT,
 };
-use tofu_project::deep_retire_core::pd_hist_legacy_page;
+use tofu_project::dispatch_core::pd_hist_legacy_page;
 use tofu_project::dispatch_core::{hist_page_cursors, hist_parse_cursor};
 use tofu_project::dispatch_repo_core::{
     repo_batch_assignment_id, repo_batch_identity, repo_batch_requests_derive,

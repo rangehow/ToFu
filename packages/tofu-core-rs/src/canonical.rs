@@ -1,5 +1,5 @@
 //! Canonical request body from stored history: the `build_body` subset the
-//! prototype ports (`lib/llm/body/_build.py`, `lib/llm_sanitize/`).
+//! prototype ports (`packages/tofu-core-rs/src/engine`, `lib/llm_sanitize/`).
 //!
 //! Ported stages, in Python's order: API-field strip with same-role seam
 //! hints, blank text-block normalization, tool-call wire-shape healing,

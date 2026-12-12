@@ -471,7 +471,7 @@ These diagnostic boundaries do not change Turn settlement or slot ownership.
 
 
 Public conversation snapshot settings omit `_mcpWireDeclarations`. Client settings replay cannot reset or replace that private declaration slot; trusted owner-scoped freeze/reset CAS remains its only mutation boundary.
-`round_usage.tokensIn` uses lib/cost.py:split_input_tokens: OpenAI prompt totals already include cache, whereas Anthropic residual input adds reported cache read/write. Zero is a measurement, not missing data. `request_span_id` / `request_dispatch_seq` survive usage normalization and identify the provider dispatch, including charged failed attempts.
+`round_usage.tokensIn` uses packages/tofu-core-utils/src/cost_engine.rs: OpenAI prompt totals already include cache, whereas Anthropic residual input adds reported cache read/write. Zero is a measurement, not missing data. `request_span_id` / `request_dispatch_seq` survive usage normalization and identify the provider dispatch, including charged failed attempts.
 
 Problem: worker reuse and overlapping child calls selected unrelated previous reads. Decision: cache tracking binds explicit owner/conversation/task lifecycle and freezes the completed same-lane predecessor before detection updates state; detector and breakdown share it. Child/inline/transient invocations neither borrow nor publish root baselines. Retain one completed snapshot plus active invocations (100 sequential-turn regression), not one entry per task. Cold-start siblings await baseline initialization outside the global lock; same-task recursive retries share outer lifecycle ownership, while later executions use distinct identities. Every release path detaches pending L2 ROI exactly once and emits `no_following_round` outside the state lock. Reject thread identity as turn identity. The legacy durable conversation read slot remains a best-effort cold-process fallback without cross-process task lineage; it is not proof of a particular predecessor or provider cause.
 
@@ -485,7 +485,7 @@ one cumulative Turn sidecar as presentation. Tool lifecycle,
 error status), the `compaction` → `compaction_done` archive/receipt pair,
 `model_fallback`, failed/aborted
 `model_request_complete`, and terminal errors are folded by
-lib/turn_activity_timeline.py into `projection.activityTimeline`. The fold is durable-before-visible through the ordered
+packages/tofu-core-utils/src/turn_timeline.rs into `projection.activityTimeline`. The fold is durable-before-visible through the ordered
 `record_task_event` writer. In-flight diagnostics can appear first through task-memory
 SSE replay; after successful provider-boundary convergence, reconnect/cold
 snapshot catches up from the cumulative projection without a second task-SSE
@@ -884,7 +884,7 @@ Declare it in the contract, then implement it in the registry:
    the retired chat task-SSE reducer.
 4. **Emit it** via `build_event(EventType.NEW_THING, ...)`.
 
-No capabilities-endpoint edit is needed. `gen_event_contract.py`
+No capabilities-endpoint edit is needed. `gen_event_contract`
 fails until contract and registry agree exactly, and the drift guard (below)
 confirms you didn't miss a step.
 

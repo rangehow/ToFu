@@ -2,9 +2,9 @@
 //! and multi-paper survey working-set/gap-map normalization.
 //!
 //! Replaces pure-domain logic from:
-//! - `lib/paper/video_abstract.py`
-//! - `lib/paper/ideate.py`
-//! - `lib/paper/survey.py`
+//! - `packages/tofu-paper/src`
+//! - `packages/tofu-paper/src`
+//! - `packages/tofu-paper/src`
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
@@ -114,7 +114,7 @@ fn slice_chars(s: &str, start: usize, end: usize) -> String {
         .collect()
 }
 
-// ── Video abstract (lib/paper/video_abstract.py) ──────────────────────────
+// ── Video abstract (packages/tofu-paper/src) ──────────────────────────
 
 pub const CHARS_PER_SECOND: f64 = 4.2;
 pub const MIN_SCENE_S: f64 = 3.0;
@@ -534,7 +534,7 @@ pub fn bound_and_timeline_abstract_beats(
     video_timeline(&bounded, chars_per_second, min_scene_s, max_scene_s)
 }
 
-// ── Ideate pure gates & prompts (lib/paper/ideate.py) ─────────────────────
+// ── Ideate pure gates & prompts (packages/tofu-paper/src) ─────────────────────
 
 pub const IDEATE_GATE_THRESHOLD: f64 = 4.0;
 pub const IDEATE_NOVELTY_RETRIEVAL_K: usize = 5;
@@ -1304,7 +1304,7 @@ into a paper-search API, and a prose paragraph makes the search useless."
     }
 }
 
-// ── Survey pure logic (lib/paper/survey.py) ───────────────────────────────
+// ── Survey pure logic (packages/tofu-paper/src) ───────────────────────────────
 
 pub const PAPER_FANIN_MAX_TEXT_CHARS: usize = 6_000;
 pub const PAPER_SURVEY_MAX_PAPERS: usize = 200;

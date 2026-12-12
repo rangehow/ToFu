@@ -70,6 +70,7 @@ pub fn run(root: &Path, check: bool, write_baseline: bool) -> Result<ExitCode, S
         fence_errors,
     } = scan_markdown(root, &tracked, &scanned)?;
     let catalog_errors = catalog_errors(root, &tracked)?;
+    let retired_python = retired_python_errors(root, &tracked)?;
 
     if write_baseline {
         let baseline: BTreeMap<&str, usize> = stale
@@ -86,12 +87,14 @@ pub fn run(root: &Path, check: bool, write_baseline: bool) -> Result<ExitCode, S
     }
 
     if !check {
-        print_report(&stale, &fence_errors, &catalog_errors);
-        return Ok(if fence_errors.is_empty() && catalog_errors.is_empty() {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        });
+        print_report(&stale, &fence_errors, &catalog_errors, &retired_python);
+        return Ok(
+            if fence_errors.is_empty() && catalog_errors.is_empty() && retired_python.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            },
+        );
     }
 
     let baseline = read_baseline(root)?;
@@ -123,10 +126,11 @@ pub fn run(root: &Path, check: bool, write_baseline: bool) -> Result<ExitCode, S
     }
     errors.extend(fence_errors);
     errors.extend(catalog_errors);
+    errors.extend(retired_python);
 
     if errors.is_empty() {
         println!(
-            "docs paths fresh: {} scanned Markdown files (docs/ + AGENTS.md), 0 unbalanced fences, 0 catalog errors, {} legacy documents in baseline",
+            "docs paths fresh: {} scanned Markdown files, 0 unbalanced fences, 0 catalog errors, 0 retired Python references, {} legacy documents in baseline",
             scanned.len(),
             baseline.len()
         );
@@ -146,7 +150,7 @@ pub fn run(root: &Path, check: bool, write_baseline: bool) -> Result<ExitCode, S
 // tree. Ignored Python-era residue under `lib/` must not make a retired path
 // look current, while a new Rust source file (or an unstaged deletion) in the
 // working tree is observed accurately before commit.
-fn tracked_files(root: &Path) -> Result<BTreeSet<String>, String> {
+pub(crate) fn tracked_files(root: &Path) -> Result<BTreeSet<String>, String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -174,8 +178,10 @@ fn tracked_files(root: &Path) -> Result<BTreeSet<String>, String> {
 
 fn is_scanned_markdown(path: &str) -> bool {
     (path.starts_with("docs/") && path.ends_with(".md"))
+        || (path.starts_with(".agents/") && path.ends_with(".md"))
         || path == "AGENTS.md"
         || path.ends_with("/AGENTS.md")
+        || matches!(path, "README.md" | "README_CN.md" | "CONTRIBUTING.md")
 }
 
 fn scanned_markdown_files(tracked: &BTreeSet<String>) -> Vec<String> {
@@ -461,10 +467,106 @@ fn clean_catalog_path(path: &str) -> Option<String> {
     Some(path.trim_end_matches(['.', ',', ';']).to_string())
 }
 
+const RETIRED_PYTHON_COMMANDS: &[&str] = &[
+    "python3 serverctl.py",
+    "python serverctl.py",
+    "python3 server.py",
+    "python server.py",
+    "python3 local_kernel.py",
+    "python local_kernel.py",
+    "python3 scripts/storage_deep_clean.py",
+    "python3 scripts/document_pipeline.py",
+    "python3 scripts/lane.py",
+    "python3 scripts/git_land.py",
+    "python3 -m lib.",
+    "python -m lib.",
+    "python3 -m routes.",
+    "python -m routes.",
+    "python3 -m scripts.",
+    "python -m scripts.",
+    "python3 -m tests.",
+    "python -m tests.",
+    "python3 -m serverctl_pkg.",
+    "python -m serverctl_pkg.",
+    "python3 -m tofu_search.",
+    "python -m tofu_search.",
+    "python3 -m llm_mcp.",
+    "python -m llm_mcp.",
+];
+
+const RETIRED_PYTHON_PATH_PREFIXES: &[&str] = &[
+    "lib/",
+    "routes/",
+    "serverctl_pkg/",
+    "scripts/",
+    "evaluations/",
+    "llm-mcp/src/llm_mcp/",
+    "src/llm_mcp/",
+    "packages/tofu-search/tofu_search/",
+];
+
+fn is_retired_python_scan_target(path: &str) -> bool {
+    if path.starts_with("docs/evidence/") || path.starts_with("contracts/fixtures/") {
+        return false;
+    }
+    is_scanned_markdown(path)
+        || (path.starts_with("contracts/")
+            && (path.ends_with(".json") || path.ends_with(".yaml") || path.ends_with(".yml")))
+        || (path.starts_with("frontend/src/i18n/locales/") && path.ends_with(".json"))
+        || (path.starts_with("scripts/") && path.ends_with(".mjs"))
+}
+
+fn find_retired_python_in_text(path: &str, text: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let lineno = idx + 1;
+        for cmd in RETIRED_PYTHON_COMMANDS {
+            if line.contains(cmd) {
+                errors.push(format!("{path}:{lineno}: retired Python command `{cmd}`"));
+            }
+        }
+        for token in line.split(|ch: char| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '<' | '>'
+                )
+        }) {
+            let trimmed = token
+                .split("::")
+                .next()
+                .unwrap_or(token)
+                .trim_end_matches(['.', ':', ';']);
+            if trimmed.ends_with(".py")
+                && RETIRED_PYTHON_PATH_PREFIXES
+                    .iter()
+                    .any(|prefix| trimmed.starts_with(prefix))
+            {
+                errors.push(format!("{path}:{lineno}: retired Python path `{trimmed}`"));
+            }
+        }
+    }
+    errors
+}
+
+fn retired_python_errors(root: &Path, tracked: &BTreeSet<String>) -> Result<Vec<String>, String> {
+    let mut errors = Vec::new();
+    for path in tracked {
+        if !is_retired_python_scan_target(path) {
+            continue;
+        }
+        let text =
+            fs::read_to_string(root.join(path)).map_err(|error| format!("{path}: {error}"))?;
+        errors.extend(find_retired_python_in_text(path, &text));
+    }
+    Ok(errors)
+}
+
 fn print_report(
     stale: &BTreeMap<String, BTreeSet<String>>,
     fence_errors: &[String],
     catalog: &[String],
+    retired_python: &[String],
 ) {
     let total: usize = stale.values().map(BTreeSet::len).sum();
     println!(
@@ -485,6 +587,12 @@ fn print_report(
     if !catalog.is_empty() {
         println!("{} catalog error(s)", catalog.len());
         for error in catalog.iter().take(20) {
+            println!("  {error}");
+        }
+    }
+    if !retired_python.is_empty() {
+        println!("{} retired Python reference error(s)", retired_python.len());
+        for error in retired_python.iter().take(20) {
             println!("  {error}");
         }
     }
@@ -562,7 +670,12 @@ mod tests {
         let scanned = scanned_markdown_files(&tracked);
         assert_eq!(
             scanned,
-            vec!["AGENTS.md", "docs/README.md", "packages/tofu-a/AGENTS.md"]
+            vec![
+                "AGENTS.md",
+                "README.md",
+                "docs/README.md",
+                "packages/tofu-a/AGENTS.md",
+            ]
         );
 
         let root = tempfile::tempdir().expect("temp root");
@@ -574,6 +687,7 @@ mod tests {
         )
         .unwrap();
         fs::write(root.path().join("docs/README.md"), "Clean.\n").unwrap();
+        fs::write(root.path().join("README.md"), "Clean.\n").unwrap();
         fs::write(
             root.path().join("packages/tofu-a/AGENTS.md"),
             "Verify `tests/unit.rs` and `tests/missing.rs`.\n",
@@ -635,5 +749,22 @@ mod tests {
         );
         assert_eq!(clean_catalog_path("make contracts"), None);
         assert_eq!(clean_catalog_path("packages/a/src/{a,b}.rs"), None);
+    }
+
+    #[test]
+    fn retired_python_gate_catches_stale_paths_and_commands() {
+        let errs = find_retired_python_in_text(
+            "docs/GUIDE.md",
+            "Run python3 serverctl.py restart and inspect `lib/pricing.py`.\n\
+             Clean reference: `packages/tofu-core-utils/src/pricing/`.\n",
+        );
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        assert!(errs[0].contains("python3 serverctl.py"));
+        assert!(errs[1].contains("lib/pricing.py"));
+        assert!(find_retired_python_in_text(
+            "docs/GUIDE.md",
+            "Run `tofu ctl restart` and see `packages/tofu-server/src/lib.rs`.\n"
+        )
+        .is_empty());
     }
 }

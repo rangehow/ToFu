@@ -1,5 +1,5 @@
 //! Pure-Rust visual asset magic sniffing, proxy text formatting, validation,
-//! PDF rect overlap checks, and OOXML media filtering for `lib/knowledge/assets.py`.
+//! PDF rect overlap checks, and OOXML media filtering for `packages/tofu-knowledge-studio/src`.
 
 use crate::error::{StudioError, StudioResult};
 use crate::knowledge::chunking::py_trim;

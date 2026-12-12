@@ -1,10 +1,10 @@
 //! Pure-Rust Git landing, checkout publication, and generated-integration engine
-//! for Wave 14E (Phase 5 Deep Second-Pass Retirement of `branch_landing.py`,
-//! `checkout_landing.py`, `generated_integration.py`, and `lane_cli.py`).
+//! for Wave 14E (Phase 5 Deep Second-Pass Retirement of `branch_landing`,
+//! `checkout_landing`, `generated_integration`, and `lane_cli`).
 //!
 //! Zero `unsafe`, zero new crates, strictly reusing existing `tofu-project`
 //! pure parsers/classifiers (`landing_core`, `landing_ops_core`,
-//! `deep_retire_part3`, `deep_retire_part4`, `insertion_conflicts`,
+//! `landing_ops_core`, `insertion_conflicts`,
 //! `workspace_meta`, `git_lanes_engine`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -18,19 +18,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
 
-use crate::deep_retire_part3::bl_merge_conflict_advice;
-use crate::deep_retire_part4::{
-    bl_classify_merge_tree, bl_conflict_advice, bl_conflict_plan, cl_entry_of,
-    cl_filter_plan_changes, cl_finish_generated_steps,
-};
 use crate::error::{ProjectError, ProjectResult};
 use crate::git_lanes_engine;
 use crate::insertion_conflicts;
 use crate::landing_core::{cl_check_staged, cl_parse_changes};
 use crate::landing_ops_core::{
-    bl_blob_defect_check, bl_parse_blobs_batch, bl_sanity_candidates, cl_apply_steps,
-    cl_classify_step, cl_index_records, cl_parse_cat_file_batch, cl_parse_ls_tree_entries,
-    cl_read_current,
+    bl_blob_defect_check, bl_classify_merge_tree, bl_conflict_advice, bl_conflict_plan,
+    bl_merge_conflict_advice, bl_parse_blobs_batch, bl_sanity_candidates, cl_apply_steps,
+    cl_classify_step, cl_entry_of, cl_filter_plan_changes, cl_finish_generated_steps,
+    cl_index_records, cl_parse_cat_file_batch, cl_parse_ls_tree_entries, cl_read_current,
 };
 use crate::workspace_meta::{wt_has_main_checkout, wt_main_worktree, wt_worktree_with_branch};
 
@@ -108,12 +104,7 @@ fn decode_b64(s: &str) -> ProjectResult<Vec<u8>> {
         .map_err(|e| ProjectError::value(format!("invalid base64: {e}")))
 }
 
-fn truncate_chars(s: &str, max: usize) -> &str {
-    match s.char_indices().nth(max) {
-        Some((idx, _)) => &s[..idx],
-        None => s,
-    }
-}
+use tofu_bytes_util::truncate_chars_str as truncate_chars;
 
 fn landing_err(msg: impl Into<String>) -> ProjectError {
     ProjectError::runtime(format!("LANDING_ERROR:{}", msg.into()))
@@ -430,24 +421,15 @@ const CONFLICT_OUTPUT_PATTERNS: &[(&str, &[&str])] = &[
     (
         "tofudb_contract",
         &[
-            "lib/storage_authority_sql/generated_storage_receipts.py",
             "packages/tofu-db/src/generated_paper_build.rs",
             "packages/tofu-db/src/generated_tofudb_ir.rs",
-            "lib/storage/generated_tofudb_migration.py",
             "packages/tofu-db/src/generated_conversation_search.rs",
-            "lib/storage/generated_worker_job_contract.py",
             "lib/storage_authority_sql/native_worker_clock/generated_clock_contract.h",
-            "lib/billing/generated_billing_contract.py",
         ],
     ),
     (
         "storage_v2",
-        &[
-            "packages/tofu-contracts/src/generated_storage_v2.rs",
-            "lib/storage/generated_v2_semantics.py",
-            "tofu_db/generated_v2.py",
-            "scripts/generated_storage_v2.py",
-        ],
+        &["packages/tofu-contracts/src/generated_storage_v2.rs"],
     ),
 ];
 

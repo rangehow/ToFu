@@ -2,7 +2,7 @@
 //!
 //! Mirrors every projection, batch-progress, file-changes, steer, provenance,
 //! frame-failure, recovery-blocker, and context-selection function from
-//! `lib/turn_lifecycle.py`.
+//! `packages/tofu-turn-lifecycle/src`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 

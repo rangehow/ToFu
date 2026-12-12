@@ -306,102 +306,6 @@ fn max_record_bytes() -> usize {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn encoded(bytes: &[u8]) -> String {
-        String::from_utf8(bytes.to_vec()).unwrap()
-    }
-
-    #[test]
-    fn attempt_scope_distinguishes_the_api_tenant_from_an_absent_scope() {
-        let mut config = Map::new();
-        assert_eq!(attempt_tenant(&config, 7, "conversation"), None);
-        config.insert(
-            ATTEMPT_SCOPE.into(),
-            capture_attempt_scope(7, None, "conversation"),
-        );
-        assert_eq!(attempt_tenant(&config, 7, "conversation"), Some(None));
-        assert_eq!(attempt_tenant(&config, 8, "conversation"), None);
-        config.insert(
-            ATTEMPT_SCOPE.into(),
-            capture_attempt_scope(7, Some("tenant"), "conversation"),
-        );
-        assert_eq!(
-            attempt_tenant(&config, 7, "conversation"),
-            Some(Some("tenant"))
-        );
-        assert_eq!(attempt_tenant(&config, 7, "foreign"), None);
-    }
-
-    #[test]
-    fn consumer_writes_preserve_the_legacy_key_and_bind_the_exact_attempt() {
-        let execution = ConsumerExecution {
-            task: "conversation-attempt:attempt",
-            turn: "turn",
-            attempt: "attempt",
-        };
-        let scope =
-            ScopedRecord::for_consumer(7, None, "conversation", execution, encoded).unwrap();
-        let request = scope.request();
-        assert_eq!(
-            request["key"],
-            r#"[7,null,"conversation"]:"conversation-attempt:attempt""#
-        );
-        assert_eq!(
-            sqlite_scope(7, "record.get", &request, encoded),
-            Some(("query", "conversation"))
-        );
-        let document =
-            json!({"taskId":execution.task,"turnId":execution.turn,"attemptId":execution.attempt});
-        let mut write = scope
-            .prepare_write(document.as_object().unwrap().clone(), 0, encoded)
-            .unwrap();
-        assert_eq!(sqlite_scope(7, "record.put", &write.request, encoded), None);
-        write.request.insert(
-            WORKER_ADMISSION.into(),
-            json!({
-                "turn_id":execution.turn, "attempt_id":execution.attempt,
-                "worker_claim":{"worker_id":"worker","fencing_token":1}
-            }),
-        );
-        assert_eq!(
-            sqlite_scope(7, "record.put", &write.request, encoded),
-            Some(("command", "conversation"))
-        );
-        let retained = json!({"value":write.request["value"],"version":1});
-        assert!(write.matches_readback(&retained));
-        write.request.get_mut("value").unwrap()["attemptId"] = json!("superseded");
-        assert_eq!(sqlite_scope(7, "record.put", &write.request, encoded), None);
-    }
-
-    #[test]
-    fn scopes_preserve_the_existing_key_and_require_both_receipt_fields() {
-        let scope = ScopedRecord::new(7, None, "conversation", encoded);
-        assert_eq!(scope.request()["key"], r#"[7,null,"conversation"]"#);
-        assert!(scope.view(&Value::Null).unwrap().is_none());
-        let document = json!({ "facts": {"b": "second", "a": "first"} });
-        let write = scope
-            .prepare_write(document.as_object().unwrap().clone(), 2, encoded)
-            .unwrap();
-        let mut retained = json!({ "value": write.request["value"], "version": 3 });
-        assert!(write.matches_readback(&retained));
-        assert_eq!(scope.view(&retained).unwrap().unwrap().revision, 3);
-        retained["version"] = 4.into();
-        assert!(!write.matches_readback(&retained));
-        retained["version"] = 3.into();
-        retained["value"][COMMIT_DIGEST] = "another write".into();
-        assert!(write.matches_receipt(&retained));
-        assert!(!write.matches_readback(&retained));
-        retained["value"]["tenant"] = "foreign".into();
-        assert!(matches!(
-            scope.view(&retained),
-            Err(RecordError::ScopeMismatch)
-        ));
-    }
-}
-
 pub fn owns(payload: &Map<String, Value>) -> bool {
     matches!(
         payload.get("namespace").and_then(Value::as_str),
@@ -525,4 +429,100 @@ pub fn sqlite_scope<'a>(
         _ => return None,
     };
     Some((kind, conversation))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encoded(bytes: &[u8]) -> String {
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn attempt_scope_distinguishes_the_api_tenant_from_an_absent_scope() {
+        let mut config = Map::new();
+        assert_eq!(attempt_tenant(&config, 7, "conversation"), None);
+        config.insert(
+            ATTEMPT_SCOPE.into(),
+            capture_attempt_scope(7, None, "conversation"),
+        );
+        assert_eq!(attempt_tenant(&config, 7, "conversation"), Some(None));
+        assert_eq!(attempt_tenant(&config, 8, "conversation"), None);
+        config.insert(
+            ATTEMPT_SCOPE.into(),
+            capture_attempt_scope(7, Some("tenant"), "conversation"),
+        );
+        assert_eq!(
+            attempt_tenant(&config, 7, "conversation"),
+            Some(Some("tenant"))
+        );
+        assert_eq!(attempt_tenant(&config, 7, "foreign"), None);
+    }
+
+    #[test]
+    fn consumer_writes_preserve_the_legacy_key_and_bind_the_exact_attempt() {
+        let execution = ConsumerExecution {
+            task: "conversation-attempt:attempt",
+            turn: "turn",
+            attempt: "attempt",
+        };
+        let scope =
+            ScopedRecord::for_consumer(7, None, "conversation", execution, encoded).unwrap();
+        let request = scope.request();
+        assert_eq!(
+            request["key"],
+            r#"[7,null,"conversation"]:"conversation-attempt:attempt""#
+        );
+        assert_eq!(
+            sqlite_scope(7, "record.get", &request, encoded),
+            Some(("query", "conversation"))
+        );
+        let document =
+            json!({"taskId":execution.task,"turnId":execution.turn,"attemptId":execution.attempt});
+        let mut write = scope
+            .prepare_write(document.as_object().unwrap().clone(), 0, encoded)
+            .unwrap();
+        assert_eq!(sqlite_scope(7, "record.put", &write.request, encoded), None);
+        write.request.insert(
+            WORKER_ADMISSION.into(),
+            json!({
+                "turn_id":execution.turn, "attempt_id":execution.attempt,
+                "worker_claim":{"worker_id":"worker","fencing_token":1}
+            }),
+        );
+        assert_eq!(
+            sqlite_scope(7, "record.put", &write.request, encoded),
+            Some(("command", "conversation"))
+        );
+        let retained = json!({"value":write.request["value"],"version":1});
+        assert!(write.matches_readback(&retained));
+        write.request.get_mut("value").unwrap()["attemptId"] = json!("superseded");
+        assert_eq!(sqlite_scope(7, "record.put", &write.request, encoded), None);
+    }
+
+    #[test]
+    fn scopes_preserve_the_existing_key_and_require_both_receipt_fields() {
+        let scope = ScopedRecord::new(7, None, "conversation", encoded);
+        assert_eq!(scope.request()["key"], r#"[7,null,"conversation"]"#);
+        assert!(scope.view(&Value::Null).unwrap().is_none());
+        let document = json!({ "facts": {"b": "second", "a": "first"} });
+        let write = scope
+            .prepare_write(document.as_object().unwrap().clone(), 2, encoded)
+            .unwrap();
+        let mut retained = json!({ "value": write.request["value"], "version": 3 });
+        assert!(write.matches_readback(&retained));
+        assert_eq!(scope.view(&retained).unwrap().unwrap().revision, 3);
+        retained["version"] = 4.into();
+        assert!(!write.matches_readback(&retained));
+        retained["version"] = 3.into();
+        retained["value"][COMMIT_DIGEST] = "another write".into();
+        assert!(write.matches_receipt(&retained));
+        assert!(!write.matches_readback(&retained));
+        retained["value"]["tenant"] = "foreign".into();
+        assert!(matches!(
+            scope.view(&retained),
+            Err(RecordError::ScopeMismatch)
+        ));
+    }
 }

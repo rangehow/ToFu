@@ -1,4 +1,4 @@
-//! `operations_pkg/_records.py`: generic records and the task-result
+//! `operations_pkg/_records`: generic records and the task-result
 //! projections stored in the `task_results` record namespace.
 
 use std::collections::{BTreeMap, BTreeSet};

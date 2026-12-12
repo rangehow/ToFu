@@ -29,7 +29,7 @@ const _SW_SVG = {
   pencil: '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
   chevron: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true"><path d="m4.5 6 3.5 3.5L11.5 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 };
-/* Tool names that mutate files on disk — mirrors lib/swarm/master.py
+/* Tool names that mutate files on disk — mirrors packages/tofu-orchestration/src
    _FILE_WRITE_TOOLS. Used to flag sub-agents that edited the workspace. */
 const _SW_FILE_WRITE_TOOLS = new Set([
   "write_file", "edit_file", "apply_diff", "apply_diffs", "insert_content", "insert_contents",
@@ -86,7 +86,7 @@ function _swTokenText(tokens) {
    user expands it. Returns [] when no handle is recoverable. */
 /* Persisted swarm results are bare (legacy), a full tool-result/v2 envelope,
    or the sparse {summary, items} model projection — _model_projection in
-   lib/tools/result_envelope.py intentionally drops contractVersion from that
+   packages/tofu-core-rs/src/tools_catalog intentionally drops contractVersion from that
    projection, so the marker alone cannot gate unwrapping (conv mtgvz7gyrf3pg2:
    the spawn handle WAS persisted, but marker-gated recovery found no agents
    and the reloaded panel rendered 子智能体明细未被持久化). */
@@ -185,7 +185,7 @@ function _recoverSwarmAgents(round, allRounds) {
      status/preview/tokens/elapsed/modifiedFiles. Unlike the handle + sibling
      recovery below, it works even when `await_agents` was NEVER called (the
      fire-and-forget case) — so those agents render with their true outcome,
-     not `unknown` stubs. See lib/swarm/snapshot.py. */
+     not `unknown` stubs. See packages/tofu-orchestration/src. */
   const snap = round && round._swarmSnapshot;
   if (snap && Array.isArray(snap.agents) && (snap.settled || snap.agents.length > 0)) {
     return snap.agents.map((a) => {
@@ -542,7 +542,7 @@ function _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) {
          result is never clipped. The durable snapshot carries the complete
          text and CSS owns the visual bounding (scroll), not a JS slice. */
       const preview = a.preview || a.error || "";
-      /* Backend log token — matches `[Agent:%s]` in lib/swarm/agent.py
+      /* Backend log token — matches `[Agent:%s]` in packages/tofu-orchestration/src
          (self.agent_id = f'agent-{role}-{spec.id}') so a user copying
          the chip can grep server logs directly. */
       const role = (a.role || "general");

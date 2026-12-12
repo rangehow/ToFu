@@ -52,8 +52,8 @@ mod tests {
             arguments: arguments.to_string(),
         };
         let read = call("read_file", json!({"path":"owned.txt"}));
-        assert_eq!(refusal(1, 0, &[read.clone()]), None);
-        assert_eq!(refusal(1, 1, &[read.clone()]), Some(EXHAUSTED));
+        assert_eq!(refusal(1, 0, std::slice::from_ref(&read)), None);
+        assert_eq!(refusal(1, 1, std::slice::from_ref(&read)), Some(EXHAUSTED));
         assert_eq!(refusal(1, 0, &[read.clone(), read]), Some(EXHAUSTED));
         for call in [
             call("spawn_agents", json!({})),

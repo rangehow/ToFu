@@ -1,4 +1,4 @@
-//! `operations_pkg/_raw_archives.py`: owner-scoped durable provider
+//! `operations_pkg/_raw_archives`: owner-scoped durable provider
 //! request/response archives (`raw_archive.*`) and the stored-bytes counter
 //! that turn deletion debits.
 

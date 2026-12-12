@@ -74,7 +74,7 @@ function _renderExecutionLocationPill(round, noColon) {
  * Render the "auto-fixed" badge shown when the harness repaired a tool
  * call's malformed arguments before executing it (e.g. recovered truncated
  * JSON, or coerced a stringified array). `round._repaired` is
- * `{label, detail, patterns}` emitted by lib/tasks_pkg/tool_dispatch/_pipeline.py.
+ * `{label, detail, patterns}` emitted by packages/tofu-tasks/src.
  * The tooltip explains exactly what was corrected.
  */
 function _renderToolRepairedBadge(round) {
@@ -1074,7 +1074,7 @@ async function _recoverTimerPolls(round) {
  * A single LLM turn (one assistant message) can carry several tool_calls
  * that the harness runs together. The backend tags every such round with
  * the SAME `llmRound` (= orchestrator loop index, see
- * lib/tasks_pkg/tool_dispatch/_pipeline.py). Rounds with the same llmRound were
+ * packages/tofu-tasks/src). Rounds with the same llmRound were
  * therefore issued IN PARALLEL; rounds with different llmRound are
  * sequential turns. We group contiguous same-llmRound rounds into one
  * `.ptool-turn` container so the UI reflects the real parallelism instead
@@ -1385,7 +1385,7 @@ function _renderTimelineBatch(batch, rounds, allRounds, idx, renderGroups = _ren
       const _segText = (s.translatedText && s.translatedText.trim()) ? s.translatedText : s.text;
       /* Strip any surviving <notranslate>/<nt> tags or ⟦NT_n⟧ placeholders
        * (incl. the mangled/localized 【NT_n】 forms cheap LLMs leave behind —
-       * see lib/translate/notranslate.py) before rendering, exactly like the
+       * see packages/tofu-core-utils/src) before rendering, exactly like the
        * translation pipeline and typed settled-turn renderer do. Without this
        * the settled tool log was the one
        * translated-content site that leaked the raw marker — a clean→dirty

@@ -1,8 +1,8 @@
 //! Name-based model knowledge the request path reads: family predicates
-//! (`lib/model_info/_family.py`), the GPT generation parser
-//! (`lib/model_info/_capabilities.py::_gpt_generation`) and creator-family
-//! attribution of decorated ids (`lib/model_catalog/_creator_identity.py`
-//! `creator_family`, tables from `_creator_families.py`).
+//! (`packages/tofu-core-utils/src/pricing`), the GPT generation parser
+//! (`packages/tofu-core-utils/src/pricing`) and creator-family
+//! attribution of decorated ids (`packages/tofu-model-routing/src`
+//! `creator_family`, tables from `_creator_families`).
 //!
 //! Python's patterns are case-insensitive and use `\d`, which also matches
 //! non-ASCII digits; callers refuse non-ASCII model ids before asking, so the

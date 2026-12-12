@@ -191,7 +191,7 @@ pub(super) fn start_plan_resident_with(
                 "checkpoint_continue::resident_child",
                 "--nocapture",
             ])
-            .env("TOFU_CHECKPOINT_FIXTURE", &root)
+            .env("TOFU_CHECKPOINT_FIXTURE", root)
             .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
             .env("TOFU_TEST_GUIDANCE_STATE", &state)
             .stdout(Stdio::piped())

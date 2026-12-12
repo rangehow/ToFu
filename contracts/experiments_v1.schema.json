@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tofu.local/contracts/experiments_v1.schema.json",
   "title": "Tofu immutable experiment specification v1",
-  "description": "Resolved, fingerprinted experiment definition persisted before assignment. Allocation totals, unique identifiers, provider availability, and the canonical specDigest are also enforced by lib.experiments.contracts.",
+  "description": "Resolved, fingerprinted experiment definition persisted before assignment. Allocation totals, unique identifiers, provider availability, and the canonical specDigest are also enforced by packages/tofu-core-utils/src/experiments/contracts.rs.",
   "type": "object",
   "additionalProperties": false,
   "required": [

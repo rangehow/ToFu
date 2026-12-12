@@ -53,7 +53,7 @@ including an overnight gap that reverses the stop or target outcome, a restored
 pending fill, a racing cancellation and a failed atomic batch. The following
 sections document the retired runtime and its remaining composition contracts.
 
-`tofu_trading/trading/llm_simulator.py::run_simulation` coordinates one run with
+`tofu_trading/trading/llm_simulator::run_simulation` coordinates one run with
 an explicit owner identity and its owner-bound `TradingConnection`. Model output
 proposes decisions; deterministic admission, fill resolution and fee rules decide
 which virtual trades execute. This engine does not place live orders.
@@ -81,7 +81,7 @@ schedules, provenance and holding-period rules.
 Alternative considered: classify wins by the stop/target label. Rejected because
 that label describes an earlier price observation, not the executed outcome.
 
-Verification starts with `tests/test_simulator_accounting.py`, then the existing
+Verification starts with `packages/tofu-server/tests`, then the existing
 execution-timing, adaptive-stop, end-to-end and fee suites. Synthetic fixed bars
 and scripted model decisions must exercise real fills and the owner-bound storage
 adapter without market or model network requests.
@@ -92,14 +92,14 @@ Problem: each exit path repeated cash, fee and win arithmetic, while live-event
 and journal presentation was embedded in the decision loop. A long run also
 rescanned its entire trade history for every step summary.
 
-Decision: `trading/simulation_ledger.py::SimulationLedger` owns cash, charged
+Decision: `trading/simulation_ledger::SimulationLedger` owns cash, charged
 fees, closed-trade counts and valuation arithmetic for one invocation. Each buy
 or sell receives the current `FeeBook` explicitly, preserving configuration
 changes between steps. The engine retains position admission/removal and fill
-resolution; `simulation_persistence.py` stages the required records and settles
+resolution; `simulation_persistence` stages the required records and settles
 them through the existing owner-bound transaction seam.
 
-`trading/simulation_reporting.py::project_step_summary` owns the shared action,
+`trading/simulation_reporting::project_step_summary` owns the shared action,
 summary and reasoning projection consumed by both live events and journal
 replay. Decision dates are unique in the generated schedule. The engine captures
 the trade-log offset before each step and supplies that step's new entries;
@@ -133,13 +133,13 @@ Problem: model instructions and buy/sell admission were embedded in the phase
 coordinator alongside acquisition, rollback and publication. This obscured the
 boundary between proposed intentions and authorized virtual execution.
 
-Decision: `simulation_prompt.py::build_decision_prompt` renders the existing
+Decision: `simulation_prompt::build_decision_prompt` renders the existing
 system/user instructions from explicitly supplied context and live ledger/config
 references. It performs no I/O. The coordinator still loads strategy/journal
 context, invokes the shared model dispatcher with the existing request policy,
 and parses the response within the same failure boundaries.
 
-`simulation_execution.py::SimulationDecisionExecution` handles one step's
+`simulation_execution::SimulationDecisionExecution` handles one step's
 ordered model intentions. It owns hold/confidence checks and the buy/sell policy,
 using explicit market/fill callbacks, the owner-bound connection, the live ledger
 and the same `SimulationSettlement`. It preserves dynamic symbol registration,
@@ -200,7 +200,7 @@ a required write failed would recreate contradictory state. Staging until the
 short settlement boundary avoids all three without introducing a second storage,
 task-state, fee or execution authority.
 
-Verification: `tests/test_simulator_settlement.py` injects SQL, repository commit,
+Verification: `packages/tofu-server/tests` injects SQL, repository commit,
 rollback and marker faults, checks the shared task error outcome, and opens fresh
 owner-bound connections from event callbacks. The frontend settlement suite
 executes the shipped simulator UI against failed/running/completed history.

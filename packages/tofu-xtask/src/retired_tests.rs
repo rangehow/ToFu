@@ -91,13 +91,11 @@ pub fn verify(root: &Path, git: bool) -> Result<String, String> {
                     }
                 }
             }
-            "retired" | "gap" => {
-                if !row.suites.is_empty() {
-                    errors.push(format!(
-                        "{}: {} row must not name suites",
-                        row.owner, row.decision
-                    ));
-                }
+            "retired" | "gap" if !row.suites.is_empty() => {
+                errors.push(format!(
+                    "{}: {} row must not name suites",
+                    row.owner, row.decision
+                ));
             }
             _ => {}
         }

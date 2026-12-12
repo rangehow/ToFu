@@ -1,4 +1,4 @@
-//! Native Rust `tofu ctl` lifecycle controller replacing `serverctl.py`.
+//! Native Rust `tofu ctl` lifecycle controller replacing `tofu ctl`.
 //!
 //! Talks HTTP directly over loopback TCP to `tofu-manager` (`GET /health`,
 //! `GET /status`, `POST /start`, `POST /stop`, `POST /restart`,
@@ -2403,7 +2403,7 @@ fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i
         }
     }
 
-    let timeout = config.timeout_override.unwrap_or_else(|| {
+    let timeout = config.timeout_override.unwrap_or({
         if deferred {
             DEFAULT_LIFECYCLE_TIMEOUT_SECS
         } else {

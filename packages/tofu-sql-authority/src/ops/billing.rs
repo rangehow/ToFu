@@ -1,6 +1,6 @@
-//! `operation_domains/billing.py`: wallet/ledger (`_billing_wallets.py`),
-//! redemption codes (`_billing_redeem.py`) and payments
-//! (`_billing_payments.py`), with scalar validation from `_billing_values.py`.
+//! `operation_domains/billing`: wallet/ledger (`_billing_wallets`),
+//! redemption codes (`_billing_redeem`) and payments
+//! (`_billing_payments`), with scalar validation from `_billing_values`.
 
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,7 +34,7 @@ pub fn register(registry: &mut Registry) {
     add(registry, "billing.payment.list", OperationSpec::query(payment_list));
 }
 
-// `generated_billing_contract.py` (contracts/tofudb_ir_v1.json billing_wallets_and_ledger).
+// `generated_billing_contract` (contracts/tofudb_ir_v1.json billing_wallets_and_ledger).
 const LEDGER_KINDS: &[&str] = &[
     "adjust_credit",
     "adjust_debit",

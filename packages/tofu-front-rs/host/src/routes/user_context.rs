@@ -1,5 +1,5 @@
 //! Native Rust handlers for durable My Context, legacy Profile compatibility,
-//! and Owner Memory search/explain endpoints (mirrors `routes/api_v1/memory.py` +
+//! and Owner Memory search/explain endpoints (mirrors `packages/tofu-front-rs/host/src/routes` +
 //! `packages/tofu-memory/src/{profile,owner_memory}.rs`):
 //! - `GET` / `HEAD` / `PUT` / `POST` `/api/v4/context`
 //! - `PUT` / `DELETE` `/api/v4/context/{item_id}`

@@ -1,5 +1,5 @@
 //! Pure-Rust network command target analysis, route-policy checks, output
-//! classification, and diagnostic formatting (`lib/project_mod/network_command.py`).
+//! classification, and diagnostic formatting (`packages/tofu-project/src`).
 
 use regex::Regex;
 use serde::Serialize;

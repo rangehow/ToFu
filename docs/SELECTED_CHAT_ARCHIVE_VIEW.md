@@ -25,11 +25,11 @@ requires no Tofu checkout, package dependencies, settings, or credentials at
 runtime. Run these examples against a synthetic archive:
 
 ```sh
-python3 scripts/build_portable_chat_reader.py /your/local/path/tofu-chat-archive.pyz
-python3 -I -S /your/local/path/tofu-chat-archive.pyz verify fixture.json
-python3 -I -S /your/local/path/tofu-chat-archive.pyz list fixture.json
-python3 -I -S /your/local/path/tofu-chat-archive.pyz read fixture.json chat-a
-python3 -I -S /your/local/path/tofu-chat-archive.pyz attachment fixture.json SHA256 > original.bin
+cargo run --locked --offline -p tofu-xtask -- /your/local/path/tofu-chat-archivez
+python3 -I -S /your/local/path/tofu-chat-archivez verify fixture.json
+python3 -I -S /your/local/path/tofu-chat-archivez list fixture.json
+python3 -I -S /your/local/path/tofu-chat-archivez read fixture.json chat-a
+python3 -I -S /your/local/path/tofu-chat-archivez attachment fixture.json SHA256 > original.bin
 ```
 
 `list` emits JSON lines. `read` emits literal text, escaping terminal controls;

@@ -1,6 +1,6 @@
 //! Subscription adapter sidecar supervisor (`adapter_ensure` / `adapter_status` /
 //! `adapter_stop`, and `maybe_resume` when an egress-enabled link starts).
-//! Port of `lib/desktop_agent/_adapter.py`.
+//! Port of `packages/tofu-node/src`.
 //!
 //! Runs a pinned, SHA-256-verified CLIProxyAPI binary as a loopback-only
 //! subprocess; the server reaches it only through the egress relay's
@@ -37,7 +37,7 @@ const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
     "objects.githubusercontent.com",
 ];
 const DEFAULT_PORT: u16 = 8317;
-/// `_adapter.py` constants: health gate, its probe timeout and pause.
+/// `_adapter` constants: health gate, its probe timeout and pause.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const HEALTH_PROBE_PAUSE: Duration = Duration::from_millis(500);

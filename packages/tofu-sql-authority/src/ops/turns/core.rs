@@ -1,4 +1,4 @@
-//! `operations_pkg/_turns_core.py`: shared turn row projections, change
+//! `operations_pkg/_turns_core`: shared turn row projections, change
 //! capture, attempt-event transport and search dirty markers.
 
 use serde_json::{json, Map, Value};
@@ -523,7 +523,7 @@ pub fn turn_search_backfill(session: &Session<'_>, _payload: &Payload) -> OpResu
     }))
 }
 
-// ── attempt events (`_turns_events.py` transport primitives) ─────────────
+// ── attempt events (`_turns_events` transport primitives) ─────────────
 
 /// `_insert_attempt_event(...)`.
 #[allow(clippy::too_many_arguments)]

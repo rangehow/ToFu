@@ -1,4 +1,4 @@
-//! Shared payload validators (`operations_pkg/_common.py`).
+//! Shared payload validators (`operations_pkg/_common`).
 
 use serde_json::{Map, Value};
 

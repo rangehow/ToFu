@@ -362,7 +362,7 @@ Problem: local tool-schema refusal looked like provider overflow after compactio
 Decision: `PromptTooLongError(origin='local', reason=...)` retains the existing
 kind and non-retryable policy, with `providerReached: false` and optional
 content-free token counts. The constructor in `packages/tofu-core-rs/` owns reason
-validation; lib/error_envelope/_schema.py owns the additive wire fields.
+validation; packages/tofu-core-utils/src/error.rs owns the additive wire fields.
 Counts are nonnegative JS-safe integers, never booleans or arbitrary text.
 Persistence preserves the evidence; the caller's model/context remain intact.
 Local detail/raw contain fixed reason/count metadata, never exception bodies.
@@ -391,7 +391,7 @@ kind or frontend classifier duplicates the existing server override boundary.
 
 **Do not invent new statuses** for situations the table covers; a 200 with
 `{ok:false}` is a contract violation (one deliberate legacy exception:
-`api_v1/translate.py` mt-test reports logical failure with 200 —
+`api_v1/translate` mt-test reports logical failure with 200 —
 frozen in the drift baseline, do not copy it). The exception covers only a
 missing key and the provider's typed `MtProviderError`; malformed fields
 are 400 and any other fault a redacted 500
@@ -831,13 +831,13 @@ persisted configuration entity.
 
 Per-endpoint request/response payloads for this route family are declared in
 [`contracts/api_v1_model_routing.yaml`](../../contracts/api_v1_model_routing.yaml)
-and generated into lib/generated_api_v1_model_routing.py (server-side
+and generated into packages/tofu-core-utils/src (server-side
 runtime validation authority) plus
 `frontend/src/api/api-v1-model-routing.generated.ts` (type-level mirror).
 Entity fields reference the aggregate schema above — never restate them.
 Write routes validate request bodies fail-closed against the generated
 schemas before any repository mutation, and
-tests/api/test_api_v1_model_routing_contract.py keeps the route surface and live
+packages/tofu-server/tests keeps the route surface and live
 success envelopes in lockstep with the contract. Regenerate with
 `make contracts`; drift is rejected by
 `make contracts-check`.
@@ -1848,9 +1848,9 @@ publication metadata from `android/published-release.json`.
 
 **Alternatives rejected:** credential-bearing bootstrap links, floating latest
 URLs labelled with source versions, and public-key compatibility over update
-integrity. Tests: `test_mobile_connect_security.py`,
-`test_frontend_mobile_connect.py`, `test_visual_mobile_connect.py`,
-`test_mobile_release_metadata.py` and the Android signing/validator suites.
+integrity. Tests: `test_mobile_connect_security`,
+`test_frontend_mobile_connect`, `test_visual_mobile_connect`,
+`test_mobile_release_metadata` and the Android signing/validator suites.
 
 ## Browser crash capture
 
@@ -1907,7 +1907,7 @@ The bridge-secret transport namespace is also deliberately unversioned. In addit
 |---|---|
 | the owning crate's test suite | Any backend `fetch` outside `frontend/src/api/transport.ts` (including variable-URL bypasses) |
 | the owning crate's test suite | Any ad-hoc `jsonify(` in `routes/**` outside the carve-out registry; per-file count may only decrease; stale baselines must be tightened in the same commit |
-| `tests/*_parity.py` (21 batch suites) | Per-batch wire parity (legacy keys byte-identical; additions only +ok/+error/+request_id) + shipped-source tripwires + front/back coordination anchors for every bare-array migration |
+| `packages/tofu-front-rs/host/tests/` (21 batch suites) | Per-batch wire parity (legacy keys byte-identical; additions only +ok/+error/+request_id) + shipped-source tripwires + front/back coordination anchors for every bare-array migration |
 | the owning crate's test suite | `@safe_route` rollout state; documents the handlers that must NOT be decorated (side-effecting except blocks) |
 | the owning crate's test suite | `BadRequest` → 400 mapping, typed extractors, AST rejection of raw `request.get_json()` calls, and broad-exception misclassification in `routes/**` |
 | the owning crate's test suite | Any builtin exception answered with a 4xx in `packages/tofu-front-rs/host/src/routes/`; an untyped command or read failure answered as anything but a logged, redacted 500 |
@@ -1915,7 +1915,7 @@ The bridge-secret transport namespace is also deliberately unversioned. In addit
 | the owning crate's test suite | The same rule for Research routes and every registered `POST /api/v{1,4}/tasks/start` starter: a builtin fault is a redacted 500, `BadRequest` keeps 400 + `field`, `LifecycleConflict` is 409 and a typed `LifecycleNotFound` (for example a deleted selected Research idea source) is a 404 carrying its message |
 | the owning crate's test suite | The same rule for credential reveal, API-key creation, agent run, subscription-adapter accounts, media ingest, billing pages and checkout and database-panel paths: a builtin service fault is a redacted 500, a storage outage keeps the storage taxonomy, typed rejections keep 400 + message (MCP update apply: the owning crate's test suite, typed `MCPServerNotFound` → 404) |
 
-`@safe_route` note: the framework boundary (`server.py`) already converts
+`@safe_route` note: the framework boundary (`tofu-server`) already converts
 uncaught exceptions on `/api/*` to the JSON 500 envelope, so `@safe_route` is
 NOT required for correctness. Adopt it on handlers that currently hand-roll a
 pure `except Exception → api_internal_error(e)` block **only when the block

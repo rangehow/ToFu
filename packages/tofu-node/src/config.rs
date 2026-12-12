@@ -1,6 +1,6 @@
 //! Node-local config: node ID per host, joined servers, share roots.
 //!
-//! Port of `lib/desktop_agent/config.py` on the same file
+//! Port of `packages/tofu-node/src` on the same file
 //! (`TOFU_DESKTOP_CONFIG`, else `~/.tofu/desktop_agent.json`) with the same
 //! locking (`flock` on `<path>.lock`, as `lib/json_store.update_json_atomic`)
 //! and the same per-host slots, so Python and Rust nodes can share one file
@@ -528,7 +528,7 @@ pub(crate) fn set_public_web_delegation(
 }
 
 /// Insert or replace one attachment, optionally renewing an existing attachment
-/// that already owns `record["url"]` (matching `lib/desktop_agent/config.py`).
+/// that already owns `record["url"]` (matching `packages/tofu-node/src`).
 pub fn save_attachment_renew(
     mut record: Map<String, Value>,
     renew_route: bool,
@@ -747,6 +747,75 @@ pub(crate) fn share_roots_from(cfg: &Config) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// Change one public web export without changing the node's egress ceiling.
+pub(crate) fn set_public_web_shared(
+    share: &tofu_resource_fabric::network::public_page::PublicWebShare,
+    shared: bool,
+) -> Result<bool, String> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(share.target().as_bytes());
+    set_network_export(
+        &format!("page-{digest:x}"),
+        share.target(),
+        share.page().protocol(),
+        shared,
+    )
+}
+
+pub(crate) fn set_http_service_shared(
+    service: &tofu_resource_fabric::network::http_service::HttpService,
+    shared: bool,
+) -> Result<bool, String> {
+    set_network_export(
+        service.id().as_str(),
+        service.target(),
+        service.protocol(),
+        shared,
+    )
+}
+
+pub(crate) fn set_network_export(
+    id: &str,
+    target: &str,
+    protocol: &str,
+    shared: bool,
+) -> Result<bool, String> {
+    update(
+        |cfg| {
+            let fabric = cfg
+                .entry("resource_fabric".to_owned())
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or("Invalid local resource_fabric configuration")?;
+            let exports = fabric
+                .entry("exported_services".to_owned())
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .ok_or("Invalid local exported_services configuration")?;
+            let matches_share = |row: &Value| {
+                row["target"] == target
+                    && row["protocol"].as_str().unwrap_or("https") == protocol
+                    && row["bridge_kind"].as_str().unwrap_or("service_relay") == "service_relay"
+            };
+            if shared {
+                if exports.iter().any(matches_share) {
+                    return Ok(false);
+                }
+                exports.push(json!({
+                    "service_id": id,
+                    "target": target, "protocol": protocol, "bridge_kind": "service_relay",
+                }));
+                return Ok(true);
+            }
+            let before = exports.len();
+            exports.retain(|row| !matches_share(row));
+            Ok(before != exports.len())
+        },
+        |result| matches!(result, Ok(true)),
+    )?
+    .map_err(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,73 +955,4 @@ mod tests {
             vec!["https://a.example", "http://10.0.0.1:15000"]
         );
     }
-}
-
-/// Change one public web export without changing the node's egress ceiling.
-pub(crate) fn set_public_web_shared(
-    share: &tofu_resource_fabric::network::public_page::PublicWebShare,
-    shared: bool,
-) -> Result<bool, String> {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(share.target().as_bytes());
-    set_network_export(
-        &format!("page-{digest:x}"),
-        share.target(),
-        share.page().protocol(),
-        shared,
-    )
-}
-
-pub(crate) fn set_http_service_shared(
-    service: &tofu_resource_fabric::network::http_service::HttpService,
-    shared: bool,
-) -> Result<bool, String> {
-    set_network_export(
-        service.id().as_str(),
-        service.target(),
-        service.protocol(),
-        shared,
-    )
-}
-
-pub(crate) fn set_network_export(
-    id: &str,
-    target: &str,
-    protocol: &str,
-    shared: bool,
-) -> Result<bool, String> {
-    update(
-        |cfg| {
-            let fabric = cfg
-                .entry("resource_fabric".to_owned())
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .ok_or("Invalid local resource_fabric configuration")?;
-            let exports = fabric
-                .entry("exported_services".to_owned())
-                .or_insert_with(|| json!([]))
-                .as_array_mut()
-                .ok_or("Invalid local exported_services configuration")?;
-            let matches_share = |row: &Value| {
-                row["target"] == target
-                    && row["protocol"].as_str().unwrap_or("https") == protocol
-                    && row["bridge_kind"].as_str().unwrap_or("service_relay") == "service_relay"
-            };
-            if shared {
-                if exports.iter().any(matches_share) {
-                    return Ok(false);
-                }
-                exports.push(json!({
-                    "service_id": id,
-                    "target": target, "protocol": protocol, "bridge_kind": "service_relay",
-                }));
-                return Ok(true);
-            }
-            let before = exports.len();
-            exports.retain(|row| !matches_share(row));
-            Ok(before != exports.len())
-        },
-        |result| matches!(result, Ok(true)),
-    )?
-    .map_err(str::to_owned)
 }

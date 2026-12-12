@@ -1,4 +1,4 @@
-//! Bearer credential selection, ported from `lib/api_keys/transport.py`.
+//! Bearer credential selection, ported from `packages/tofu-front-rs/host/src/auth.rs`.
 //!
 //! Precedence is Bearer > `x-api-key` > `tofu_session` cookie > `token`
 //! query. An explicit non-empty Bearer is definitive even when its token has

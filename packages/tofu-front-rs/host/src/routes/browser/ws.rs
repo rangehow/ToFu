@@ -324,14 +324,13 @@ async fn serve_browser_ws<S>(
                     let has_commands = value["commands"]
                         .as_array()
                         .is_some_and(|rows| !rows.is_empty());
-                    if has_commands {
-                        if pump_out
+                    if has_commands
+                        && pump_out
                             .send(Message::Text(value.to_string().into()))
                             .await
                             .is_err()
-                        {
-                            break;
-                        }
+                    {
+                        break;
                     }
                 }
                 Ok(Err(PollError::Unavailable)) | Err(_) => break,

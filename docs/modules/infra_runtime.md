@@ -354,24 +354,55 @@ build. Nothing used to test that, and identity by `argv[0]`, `ps` or mtime is
 wrong: `POST /reload` re-execs the pinned image with
 `arg0(&server.executable)` (`packages/tofu-manager/src/main.rs`), so after a
 successful reload `argv[0]` still names the slot the process was *launched*
-from. That reading reports a false stale, exactly as a stale one would hide.
+from. It is also actively wrong, and measured that way on 2026-12-12: published
+`226497ed…`, `/health` `binarySha256` `1c88ccd3…` (a re-exec of an unlinked
+build), while `/proc/<pid>/cmdline[0]` named a path whose bytes *were*
+`226497ed…` — so a ladder that accepted the launch path reported
+`active: true, evidence: argv-launch-path` for an image that was not the
+published one, and the receipt recorded `managerActive: true`.
 
-`scripts/manager_activation.sh` measures the executing image instead:
+`scripts/manager_activation.sh` measures the executing image instead, from
+`/proc/self/exe`-derived digests only:
 
-| evidence | source | use |
+| source | how | use |
 | --- | --- | --- |
-| `health-self-report` | `/health` `binarySha256`: the manager hashes its own `/proc/self/exe` at startup (`fingerprint::binary_sha256`) | authoritative, works when `/proc/<pid>/exe` is unreadable for a non-dumpable manager |
-| `proc-exe` | `/proc/<pid>/exe` → `realpath` → `sha256` | authoritative |
-| `argv-launch-path` | `/proc/<pid>/cmdline[0]` → `sha256` | accepted when it *matches* the published digest, never used to conclude that it does not |
+| `health-self-report` | `/health` `binarySha256`: the manager hashes its own `/proc/self/exe` at startup (`fingerprint::binary_sha256`), reported with `managerPid` | authoritative, and the only evidence available when `/proc/<pid>/exe` is unreadable for a non-dumpable manager |
+| `proc-exe` | `sha256(/proc/<pid>/exe)`, hashed *through* the kernel link (so it yields the image even after the launch path was replaced), used only when `/health` answered without a digest for this pid | authoritative |
+| `argv-launch-path` | `/proc/<pid>/cmdline[0]` → `sha256` | **recorded only** (`checks.argv*`, `checks.argvStale`): never evidence on any rung |
 
-`measure` reports `active` only when an authoritative digest equals
-`sha256sum manager-current`; otherwise `stale`/`unmeasurable`/`no-manager`, and
-`activate` may `POST /reload` or bounce the supervisor daemon and then waits a
-bounded time for the verdict. `release_server.sh` (before the worker restart)
-and `deploy_local.sh` (before its restart) run it and record the result with
-`deploy_receipt.sh manager`: `managerSha256`, `managerRunningSha256`,
-`managerRunningPid`, `managerActive`, `managerActivation`
-(`active|stale|unmeasured|pending|not-published`).
+`measure` reports `active` only when a digest from the first two rows equals
+`sha256sum manager-current`. Otherwise `stale` (a digest exists and differs),
+`unmeasurable` (no digest can be read: the image is unreadable, the process
+census cannot pick one manager, or the two self-`exe` sources disagree — never
+reported as active *or* stale) or `no-manager` (no pid can be named). Exit
+codes: `0` active or nothing published, `3` stale, `4` unmeasurable/no manager.
+
+Which pid is measured is itself evidence, and `discoveredBy` records it:
+`--pid`, else `/health` `managerPid`, else — when `/health` is unreachable —
+the process census, and then only when it finds exactly one `tofu-manager` for
+this project. `/health` is how the *serving* manager is named; when it is down
+the surviving process can still be measured through `/proc/<pid>/exe`, which is
+why an unreachable supervisor alone does not produce `unmeasurable`.
+
+`activate` proves first and only then tries to make it true: on a non-active
+verdict it attempts an in-place `POST /reload` with the fingerprint the
+published binary reports, re-measures with the same prover, and may bounce the
+supervisor daemon when `--no-restart` was not passed. The verdict carries
+`recovery.reloadAttempted`, `reloadAccepted`, `reloadHttpStatus`,
+`reloadCandidateSha256`, `reloaded` (true only when the *re-measured* digest is
+the published one), `beforeSha256`/`afterSha256` and a summary sentence, so a
+reload that was accepted but did not change the executing image stays
+`active: false` with both digests instead of reading as success.
+
+`release_server.sh` (before the worker restart) and `deploy_local.sh` (before
+its restart) run it and record the result with `deploy_receipt.sh manager`:
+`managerSha256`, `managerRunningSha256`, `managerRunningPid`, `managerActive`,
+`managerActivation` (`active|stale|unmeasured|pending|not-published`). Both call
+sites derive the recorded state from the prover's verdict through one
+`manager_verdict` helper: `active` requires `active === true` **and** an
+`evidence` of `health-self-report`/`proc-exe` **and** `runningSha256 ==
+publishedSha256`. A launch-path match, a missing field, or a non-zero exit is
+recorded `stale`/`unmeasured`, so `managerActive` stays false.
 
 `confirm` then refuses (exit 5) unless `managerActive` is true and
 `managerRunningSha256` still names `managerSha256`; both readers report such a

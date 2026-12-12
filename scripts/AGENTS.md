@@ -57,3 +57,18 @@ bash tests/deploy_local_abort_receipt.test.sh
 
 The same file runs red against the pre-change scripts; its header names the two
 `git show <rev>:scripts/...` overrides that do it.
+
+Restart status capture — same conditions (stubs on a scratch `PATH`, ports 1/2,
+nothing built, published or restarted). It drives the shipped `deploy_local.sh`
+end to end so a `200` that curl printed before dying still reaches a `verified`
+receipt, and it fails if any `scripts/*.sh` `-w '%{http_code}'` capture puts an
+`|| echo` fallback inside the substitution (the `200000` defect):
+
+```sh
+node --test tests/deploy_restart_status_capture.test.cjs
+```
+
+`DEPLOY_SCRIPTS_DIR=<copy of scripts/>` points it at a mutated copy, which is how
+its header produces the red run. The gate's own accept/refuse matrix is
+`packages/tofu-manager/tests/deploy_restart_gate.rs`
+(`cargo test --locked --offline -p tofu-manager --test deploy_restart_gate`).

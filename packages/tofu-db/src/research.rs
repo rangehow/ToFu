@@ -25,6 +25,7 @@ use crate::versioned_document::{self, PutRequest};
 
 pub(crate) mod discovery_birth;
 pub(crate) mod discovery_publication;
+pub(crate) mod ideate_map;
 pub(crate) mod survey_map;
 
 const ARTIFACT_LOGICAL_NAMESPACE: &str = "research_artifacts";

@@ -3362,6 +3362,7 @@ dependencies = [
  "tofu-turn-lifecycle",
  "tokio",
  "unicode-general-category",
+ "ureq",
  "url",
  "webpki-roots 1.0.12",
 ]

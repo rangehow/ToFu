@@ -148,6 +148,12 @@ mod research_review;
 
 mod research_harvest;
 
+mod research_discovery_search;
+
+mod research_document;
+
+mod research_ideate;
+
 mod research_survey_map;
 
 pub(super) mod swarm_native;
@@ -571,6 +577,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         kinds.push(tofu_contracts::research_survey_map::REDUCE_GROUP_JOB);
         kinds.push(tofu_contracts::research_survey_map::SYNTHESIS_JOB);
         kinds.push(tofu_contracts::research_survey_map::MULTI_SYNTHESIS_JOB);
+        kinds.push(tofu_contracts::research_discovery_birth::SEARCH_JOB);
+        kinds.push(tofu_contracts::research_document::JOB_KIND);
+        kinds.push(tofu_contracts::research_ideate::JOB_KIND);
     }
     if authority.backend == StorageBackend::TofuDb
         || storage_health["ownerScopedProjectIntegration"] == 1

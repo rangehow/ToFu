@@ -67,6 +67,42 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 )?,
             ));
         }
+        TransactionIrStep::ResearchIdeateTransition {
+            task,
+            claim,
+            command,
+            updated_at_ms,
+            slot,
+        } => {
+            ctx.slots[*slot] = Some(Some(crate::research::ideate_map::transition(
+                ctx.database,
+                ctx.transaction,
+                task,
+                claim,
+                command.clone(),
+                *updated_at_ms,
+            )?));
+        }
+        TransactionIrStep::ResearchDiscoverySeeds {
+            task,
+            claim,
+            version,
+            seeds,
+            rounds,
+            updated_at_ms,
+            slot,
+        } => {
+            ctx.slots[*slot] = Some(Some(crate::research::discovery_birth::commit_seeds(
+                ctx.database,
+                ctx.transaction,
+                task,
+                claim,
+                *version,
+                seeds.clone(),
+                rounds.clone(),
+                *updated_at_ms,
+            )?));
+        }
         TransactionIrStep::ResearchDiscoveryPublication { task, evidence } => {
             crate::research::discovery_publication::verify(
                 ctx.database,

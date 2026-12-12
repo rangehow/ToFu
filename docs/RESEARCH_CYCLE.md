@@ -8,6 +8,24 @@ contains a checkpointed critique/revision/re-review cycle. Contracts live in
 and `contracts/research_program_v1.schema.json`. Persistence remains owner-scoped
 research artifacts and the existing Research Foundry workspace, not a new store.
 
+## Resident stage executors (2026-12-12)
+
+The five stages run as resident jobs owned by `tofu-engine`
+(`packages/tofu-core-rs/src/engine/serve/`), dispatched from the front-host
+research resume endpoint: autonomous discovery search
+(`research-discovery-search`, keyword rounds + citation-graph expansion into
+the paper library, seeds committed through `research-discovery-seeds/v1`),
+zero-model harvest, survey map/reduce/synthesis, ideation
+(`research-ideate`, generation + per-candidate novelty judging continuing the
+survey budget journal; finalize materializes the survey stage, writes the
+ideate stage and freezes `evaluation_plan_v1`), evaluation, and publication.
+Cross-run accepted-idea fingerprints (`research.ideas.v1`, pure logic in
+`tofu-research::research::portfolio`) deduplicate mechanisms before judging
+spends budget. Agents orchestrate Foundry drafts through the
+`research_workspace` tool (get/save_draft under the same protected-field and
+revision-CAS rules as the HTTP route); experiment execution remains in
+Foundry action tasks with server-bound receipts.
+
 ## Revision
 
 `idea_id` and `idea_version` identify candidate lineage. At most two revisions

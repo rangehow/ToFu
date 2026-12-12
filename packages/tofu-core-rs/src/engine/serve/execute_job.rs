@@ -429,6 +429,10 @@ fn dispatch_specialized_job(
         research_harvest::execute(ctx, job, task_id, claim);
         return true;
     }
+    if job["taskKind"] == tofu_contracts::research_discovery_birth::SEARCH_JOB {
+        research_discovery_search::execute(ctx, job, task_id, claim);
+        return true;
+    }
     if matches!(
         job["taskKind"].as_str(),
         Some(
@@ -445,6 +449,14 @@ fn dispatch_specialized_job(
     }
     if job["taskKind"] == tofu_contracts::research_review_dispatch::JOB_KIND {
         research_review::execute(ctx, job, task_id, claim);
+        return true;
+    }
+    if job["taskKind"] == tofu_contracts::research_ideate::JOB_KIND {
+        research_ideate::execute(ctx, job, task_id, claim);
+        return true;
+    }
+    if job["taskKind"] == tofu_contracts::research_document::JOB_KIND {
+        research_document::execute(ctx, job, task_id, claim);
         return true;
     }
     false
@@ -1517,6 +1529,8 @@ fn execute_conversation_attempt(
             specs.retain(|tool| tool["function"]["name"] != "produce_research");
             if ctx.research_harvest_available {
                 specs.push(super::super::tools::research_discovery::specification());
+                specs.push(super::super::tools::research_workspace::specification());
+                specs.push(super::super::tools::research_document::specification());
             }
             ProductionToolPort::advertise_resources(specs, colab_host.is_some());
         }

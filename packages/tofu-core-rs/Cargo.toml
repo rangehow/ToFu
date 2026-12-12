@@ -52,6 +52,7 @@ tofu-runtime-ops = { path = "../tofu-runtime-ops" }
 tofu-browser = { path = "../tofu-browser" }
 tofu-search-native = { path = "../tofu-search/rust", default-features = false }
 url.workspace = true
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [dev-dependencies]
 tofu-db = { path = "../tofu-db", default-features = false }

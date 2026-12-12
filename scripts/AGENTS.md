@@ -20,10 +20,15 @@ add Python scripts.
   `check_runtime_reachability.mjs`, `check_conversation_renderer_boundaries.mjs`,
   `check_note_presentation_parity.mjs`, `frontend_bundle_canary.mjs`.
 - **Release, lifecycle & sandbox helpers**: `release_open_gates.sh`,
-  `release_server.sh`, `deploy_receipt.sh`, `supervisor_restart.sh`,
+  `release_server.sh`, `deploy_receipt.sh`, `deploy_local.sh` (publishes,
+  restarts, smoke-gates and confirms; every step runs in a named phase, so an
+  aborted deploy records `failed` with that phase instead of leaving the receipt
+  reading as in flight, and its scratch root is proved and exported instead of
+  inherited), `supervisor_restart.sh`,
   `manager_activation.sh` (proves the published manager is the executing one:
   `/proc/self/exe` digests only, a launch path is recorded but never evidence),
-  `smoke_server.sh`,
+  `smoke_server.sh` (exit 78 = it could not run at all, e.g. an unusable
+  `TMPDIR`; exit 1 = a check against the server failed),
   `package_extension.sh`, `verify_macos_dmg.sh`, `native-lifecycle-cli.sh`,
   `bootstrap_rootless_qemu.sh`, `rootless_egress_bridge.c`.
 
@@ -41,3 +46,14 @@ add Python scripts.
 npm run check:frontend
 npm run test:unit
 ```
+
+Deploy abort accounting — one command, no build and no restart. It drives the
+shipped `deploy_local.sh`/`deploy_receipt.sh` against stubbed publish, restart and
+smoke steps inside a throwaway project (ports 1/2, nothing published for real):
+
+```sh
+bash tests/deploy_local_abort_receipt.test.sh
+```
+
+The same file runs red against the pre-change scripts; its header names the two
+`git show <rev>:scripts/...` overrides that do it.

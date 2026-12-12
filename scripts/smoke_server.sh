@@ -11,7 +11,27 @@ set -euo pipefail
 
 BASE="${1:-http://127.0.0.1:${PORT:-15000}}"
 BASE="${BASE%/}"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/tofu-smoke.XXXXXX")"
+
+# The scratch root is the caller's business only while it is USABLE. A gate run
+# from a deploy that inherited a per-task TMPDIR (a Worker's engine sandbox, whose
+# `data/scratch/engine-<pid>-<n>/…` directory is removed at teardown) used to die
+# here on `mktemp` with a bare "No such file or directory", which killed the
+# deploy with nothing recorded. Say what is wrong, name TMPDIR, and exit 78
+# (EX_CONFIG) — distinct from 1, which means a check against the server failed:
+# 1 says "the application is broken", 78 says "this gate could not run at all".
+SCRATCH="${TMPDIR:-/tmp}"
+if [ ! -d "$SCRATCH" ]; then
+    printf 'smoke gate: TMPDIR=%s is not a directory, so no scratch directory can be created; set TMPDIR to a writable directory (or unset it to use /tmp)\n' "$SCRATCH" >&2
+    exit 78
+fi
+if [ ! -w "$SCRATCH" ]; then
+    printf 'smoke gate: TMPDIR=%s is not writable, so no scratch directory can be created; set TMPDIR to a writable directory (or unset it to use /tmp)\n' "$SCRATCH" >&2
+    exit 78
+fi
+if ! WORK="$(mktemp -d "$SCRATCH/tofu-smoke.XXXXXX" 2>/dev/null)" || [ -z "$WORK" ]; then
+    printf 'smoke gate: TMPDIR=%s is not usable: mktemp -d failed there, so the gate cannot run; set TMPDIR to a writable directory (or unset it to use /tmp)\n' "$SCRATCH" >&2
+    exit 78
+fi
 trap 'rm -rf "$WORK"' EXIT
 FAILED=0
 

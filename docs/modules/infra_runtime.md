@@ -278,8 +278,46 @@ and the Rust tests drive both readers over the same trees so they cannot drift.
 
 `release_server.sh --no-restart` leaves the slot `published` on purpose; the
 caller that performs the restart and the smoke gate (`scripts/deploy_local.sh`)
-owns the `confirm` transition. A deploy that ends without it stays `published`
-— which is exactly what a killed deploy looks like.
+owns the `confirm` transition. A deploy that stops there without `confirm` is
+unverified, and `scripts/deploy_local.sh` records *why* it stopped: see below.
+
+### An aborted deploy says which phase it died in
+
+"Unverified" must not read the same as "still running". On 2026-12-12 the deploy
+of `9ee38d009` published, restarted the worker onto the published binary, served
+it — and left a receipt stranded at `restarting` with `finishedAt=none`, so
+`deploy_receipt.sh show` printed `LIVE BUT UNVERIFIED (state-restarting)`: the
+same bytes a deploy that is still working leaves behind, and only the run log
+could tell the two apart. The abort was a child dying under
+`set -euo pipefail` (`scripts/smoke_server.sh` on `mktemp`) with nothing written,
+because `deploy_local.sh` had no trap at all.
+
+`scripts/deploy_local.sh` now runs every step inside a NAMED phase
+(`frontend-build`, `rust-build`, `publish`, `manager-activation`,
+`receipt-manager`, `receipt-restarting`, `restart`, `live-digest`, `smoke`,
+`prune`, `receipt-confirm`, `status`) and installs an `EXIT` finalizer that
+writes `failed` whenever it stops without a `verified` receipt. The `failed`
+entry names the phase, the exit status, the failing command and the child's
+stderr tail (each phase's stderr is kept in `data/scratch/deploy/<stamp>-<pid>/`,
+which the finalizer cites and removes only for a verified run), so a stranded
+slot reads `state-failed` with its reason instead of `state-restarting`. The
+finalizer never demotes a `verified` receipt, never appends a second failure
+after `die()` wrote one, and turns a signal (`HUP`/`INT`/`TERM`) into an exit so
+an operator `^C` is recorded too. Only `SIGKILL` still leaves the last state.
+
+A deploy also no longer inherits its scratch root blindly. `TMPDIR` came from
+the engine sandbox of the Worker that launched that deploy
+(`data/scratch/engine-<pid>-<n>/…`, removed at teardown), so every child that
+needed scratch died with `ENOENT`. `deploy_local.sh` now proves the inherited
+root with a real `mktemp -d`, falls back to a deploy-owned directory
+(`data/scratch/deploy/<stamp>-<pid>`) and then `/tmp`, and exports the winner
+(`Scratch root: …`) so no child picks its own. `scripts/smoke_server.sh`
+validates the same root for itself and exits `78` (`EX_CONFIG`, naming `TMPDIR`)
+when it cannot create its scratch directory — 1 stays "a check against the
+server failed", so "could not run" is never reported as "the application is
+broken". `tests/deploy_local_abort_receipt.test.sh` drives the shipped scripts
+against stubbed publish/restart/smoke steps for both defects, and runs red
+against the pre-change scripts.
 
 ### The restart answer is the status, not the transport exit
 

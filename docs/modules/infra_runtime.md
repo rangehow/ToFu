@@ -280,6 +280,44 @@ caller that performs the restart and the smoke gate (`scripts/deploy_local.sh`)
 owns the `confirm` transition. A deploy that ends without it stays `published`
 — which is exactly what a killed deploy looks like.
 
+### A terminal receipt can still be re-derived from live facts
+
+`confirm` refuses a receipt that already ended `failed`/`rolled-back`: an abort
+is not a confirmation, and the caller asserting "smoke passed" must not be able
+to overwrite a recorded failure. Correct as that is, it made one class of
+mistake permanent. The 2026-12-12 deploy of `a358ce01f` published, restarted the
+worker onto the published binary and served it, then aborted on its own
+bookkeeping (`Supervisor /restart failed with HTTP 200 (curl exit 23)`) and
+stamped `failed`. The release was live and correct, the smoke gate was later run
+by hand and passed, and no verb could record that: the receipt read
+`LIVE BUT UNVERIFIED (state-failed)` forever, and the only way to an honest
+receipt was another full deploy — another restart of a release that was already
+serving.
+
+`deploy_receipt.sh reverify --release-dir DIR` re-derives the verdict from live
+facts instead of re-reading the aborted run, re-running every gate itself:
+
+| gate | measured from |
+| --- | --- |
+| `release-slot` | `data/releases/current` still resolves to this slot |
+| `receipt-binding` | `sha256(tofu-server)` vs `receipt.serverSha256` and `manifest.sha256` |
+| `source-revision` | `manifest.sourceRevision` equals the receipt's — evidence is bound to a build |
+| `server-identity` | `/api/health` `codeFingerprint.digest` equals `sha256(tofu-server)` |
+| `engine-identity` | the manager's `execution-service.json` `plan.binarySha256` equals `sha256(tofu-engine)` |
+| `manager-identity` | `manager_activation.sh measure`, refusing `active` when its `evidence` is only `argv-launch-path` |
+| `smoke` | `smoke_server.sh` re-run against the live server |
+
+It writes `verified` only when every gate passes *now*; a failing gate writes
+nothing at all, names itself on stderr and exits 6, so a receipt never acquires
+a terminal state from a run that did not measure it. It never deletes or
+rewrites the earlier `history`: the `failed` entry stays byte-identical, and the
+new entry records `reverified`, each measured digest and `previousFailure`
+(the state, the abort's detail, the phase it stopped in, and the gates the run
+had left unproven). `show` reports the re-derivation in its summary and its
+`--json` verdict. Because the gates are measured rather than trusted, this is
+not a way to bless a release that failed a real check — only to record the
+evidence a bookkeeping abort never collected.
+
 ### A published manager is not the executing manager
 
 `--manager` publishes `data/releases/manager/<sha256>/tofu-manager` and points

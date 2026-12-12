@@ -267,31 +267,15 @@ if [ "$CURRENT_LIVE_SHA" = "$EXPECTED_SHA" ]; then
     say "tofu-server is already serving published release $EXPECTED_SHA (skipping redundant restart)."
 else
     say "Restarting tofu-server onto published release $EXPECTED_SHA..."
-    RESTART_PAYLOAD="$(node -e 'process.stdout.write(JSON.stringify({ projectPath: process.argv[1], source: "release-server" }))' "$PROJECT")"
-    # A fixed /tmp path is not writable everywhere, and `curl ... || echo 000`
-    # can print a real status code and still fail mid-body ("200000"). Keep the
-    # body in a private temp file and require curl to have succeeded.
-    RESTART_OUT="$(mktemp)"
-    RESTART_RC=0
-    RESTART_STATUS="$(curl -sS -m 600 -o "$RESTART_OUT" -w "%{http_code}" -X POST "$SUPERVISOR/restart" \
-        -H 'content-type: application/json' \
-        --data-binary "$RESTART_PAYLOAD")" || RESTART_RC=$?
-    if [ "$RESTART_RC" -ne 0 ] || { [ "$RESTART_STATUS" != "200" ] && [ "$RESTART_STATUS" != "202" ]; }; then
-        if [ "$RESTART_STATUS" = "409" ] && [ "$(live_binary_sha)" = "$EXPECTED_SHA" ]; then
-            say "Restart returned 409 because the manager already transitioned tofu-server to $EXPECTED_SHA."
-        elif [ "$RESTART_STATUS" = "409" ]; then
-            say "Restart returned 409 (worker lifecycle busy); retrying once after 2s..."
-            sleep 2
-            curl -fsS -m 600 -X POST "$SUPERVISOR/restart" \
-                -H 'content-type: application/json' \
-                --data-binary "$RESTART_PAYLOAD" >/dev/null
-        else
-            cat "$RESTART_OUT" >&2 || true
-            rm -f "$RESTART_OUT"
-            die "Supervisor /restart failed with HTTP ${RESTART_STATUS:-none} (curl exit ${RESTART_RC})"
-        fi
-    fi
-    rm -f "$RESTART_OUT"
+    # The restart gate is its own script so its answer classification can be
+    # exercised against a stub `curl` without a live supervisor
+    # (`packages/tofu-manager/tests/deploy_restart_gate.rs`). It exits nonzero
+    # only when the supervisor's answer says the restart did not happen.
+    RESTART_GATE="$PROJECT/scripts/supervisor_restart.sh"
+    [ -x "$RESTART_GATE" ] || die "restart gate $RESTART_GATE is missing or not executable"
+    "$RESTART_GATE" --supervisor "$SUPERVISOR" --server "$SERVER" \
+        --expected-sha "$EXPECTED_SHA" --project "$PROJECT" \
+        || die "Supervisor /restart was not accepted for $EXPECTED_SHA (see the restart diagnostics above)"
 fi
 
 # Verify the live server serves the exact published binary digest.

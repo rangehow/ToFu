@@ -116,6 +116,7 @@
 !/scripts/deploy_receipt.sh
 !/scripts/deploy_local.sh
 !/scripts/manager_activation.sh
+!/scripts/supervisor_restart.sh
 !/scripts/smoke_server.sh
 !/scripts/AGENTS.md
 !/scripts/vite_asset_retention.mjs

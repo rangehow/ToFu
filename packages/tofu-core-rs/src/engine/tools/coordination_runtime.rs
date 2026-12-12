@@ -120,13 +120,27 @@ pub(super) fn record_list(
     prefix: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Value>, String> {
+    record_list_page(client, owner, namespace, prefix, None, limit)
+}
+
+fn record_list_page(
+    client: &StorageV2Client,
+    owner: u64,
+    namespace: &str,
+    prefix: Option<&str>,
+    after_key: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
     let mut payload = json!({
         "namespace": namespace,
         "user_id": owner,
-        "limit": limit,
+        "limit": limit.clamp(1, 1000),
     });
     if let Some(p) = prefix.filter(|s| !s.is_empty()) {
         payload["prefix"] = Value::String(p.to_owned());
+    }
+    if let Some(cursor) = after_key.filter(|s| !s.is_empty()) {
+        payload["after_key"] = Value::String(cursor.to_owned());
     }
     let raw = client
         .query("record.list", payload.as_object(), None, None)
@@ -141,6 +155,48 @@ pub(super) fn record_list(
             .unwrap_or_default(),
         _ => Vec::new(),
     })
+}
+
+/// Paginate all records matching `(namespace, prefix)` using the storage
+/// protocol's maximum page size (`1000`) and `after_key` cursor so callers
+/// never silently truncate owned records.
+pub(super) fn record_list_all(
+    client: &StorageV2Client,
+    owner: u64,
+    namespace: &str,
+    prefix: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    const PROTOCOL_MAX_PAGE: usize = 1000;
+    let mut out = Vec::new();
+    let mut after_key: Option<String> = None;
+    loop {
+        let page = record_list_page(
+            client,
+            owner,
+            namespace,
+            prefix,
+            after_key.as_deref(),
+            PROTOCOL_MAX_PAGE,
+        )?;
+        let count = page.len();
+        let last_key = page
+            .last()
+            .and_then(|row| row.get("key"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.extend(page);
+        if count < PROTOCOL_MAX_PAGE {
+            break;
+        }
+        match last_key {
+            Some(next) if after_key.as_deref() != Some(next.as_str()) => {
+                after_key = Some(next);
+            }
+            _ => break,
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn record_put(
@@ -368,6 +424,72 @@ pub(super) fn read_conversation_doc(
     client
         .query("conversation.get", payload.as_object(), None, None)
         .map_err(|e| e.diagnostic())
+}
+
+/// Resolve a Worker's logical model under `docs/ROUTER.md` R5:
+/// explicit role/tier Worker setting (`reviewerModel` / `fastWorkerModel` /
+/// `workerModel`), else the lead's `modelOverride`, else its composer `model`,
+/// else the Global Router's equivalent setting. Models cannot choose models.
+pub(super) fn resolve_worker_model(
+    client: &StorageV2Client,
+    owner: u64,
+    parent_conv_id: &str,
+    role_label: &str,
+    tier: &str,
+    data_root: Option<&Path>,
+) -> Option<String> {
+    let extract = |doc: &Value, keys: &[&str]| -> Option<String> {
+        let settings = doc
+            .get("settings")
+            .or_else(|| doc.get("metadata").and_then(|m| m.get("settings")))
+            .and_then(Value::as_object)?;
+        for key in keys {
+            if let Some(m) = settings
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(m.to_owned());
+            }
+        }
+        None
+    };
+    let is_reviewer = role_label.eq_ignore_ascii_case("reviewer")
+        || role_label.to_ascii_lowercase().contains("review");
+    let is_fast = tier.eq_ignore_ascii_case("fast");
+    let keys: &[&str] = if is_reviewer {
+        &["reviewerModel", "workerModel", "modelOverride", "model"]
+    } else if is_fast {
+        &["fastWorkerModel", "workerModel", "modelOverride", "model"]
+    } else {
+        &["workerModel", "modelOverride", "model"]
+    };
+    if let Ok(doc) = read_conversation_doc(client, owner, parent_conv_id, false) {
+        if let Some(m) = extract(&doc, keys) {
+            return Some(m);
+        }
+    }
+    if let Some(root) = data_root {
+        let home = router_home_path(root, owner);
+        if let Ok(row) = record_get(
+            client,
+            owner,
+            COORDINATION_BINDING_NAMESPACE,
+            &binding_key(owner, &home),
+        ) {
+            if let Some(router_conv) = row["value"]["conversationId"].as_str() {
+                if router_conv != parent_conv_id {
+                    if let Ok(doc) = read_conversation_doc(client, owner, router_conv, false) {
+                        if let Some(m) = extract(&doc, keys) {
+                            return Some(m);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn resolve_conversation_model(
@@ -614,7 +736,14 @@ pub(super) fn enqueue_or_steer_live_turn(
                 _ if input_actor == "human" => "real",
                 _ => "peer_msg",
             };
-            let priority = if valid_kind == "real" { 100 } else { 120 };
+            let priority = match valid_kind {
+                "real" => tofu_contracts::turn_steer::QUEUE_PRIORITY_HUMAN,
+                "peer_msg" => tofu_contracts::turn_steer::QUEUE_PRIORITY_PEER_OR_WAKE,
+                "background_receipt" => {
+                    tofu_contracts::turn_steer::QUEUE_PRIORITY_BACKGROUND_RECEIPT
+                }
+                _ => tofu_contracts::turn_steer::QUEUE_PRIORITY_CONTINUATION,
+            };
             let queue_id = format!("q:{}", &sha256_hex(cmd_id.as_bytes())[..20]);
             let mut msg = Map::new();
             msg.insert("text".into(), json!(text));
@@ -815,25 +944,90 @@ fn land_worker_branch(
         });
     }
 
-    git_output(
-        project_path,
-        &[
-            "merge",
-            "--no-ff",
-            branch,
-            "-m",
-            &format!("Merge worker assignment {assignment_id} ({branch})"),
-        ],
-    )
-    .map_err(|err| {
-        let _ = git_output(project_path, &["merge", "--abort"]);
-        LandFailure {
-            error: "merge_failed",
-            detail: err,
-            branch_tip: Some(branch_tip.clone()),
-            base: Some(base.clone()),
+    // Publish through the transactional Rust landing publisher
+    // (`tofu_project::git_landing_engine::publication::land`) first so unrelated
+    // local edits in the canonical checkout are safely carried forward under
+    // `index.lock` with a crash-recovery journal instead of failing with
+    // "local changes would be overwritten". Fall back to `git merge --no-ff`
+    // only if the checkout is on a detached HEAD.
+    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let mut published_via_engine = false;
+    match tofu_project::git_landing_engine::publication::land(project_path, branch, &env) {
+        Ok(result) => match result["status"].as_str() {
+            Some("landed" | "already-merged" | "ok") => {
+                published_via_engine = true;
+            }
+            Some("refused") => {
+                let reason = result["reason"].as_str().unwrap_or("landing_refused");
+                let advice = result["advice"].as_str().unwrap_or("");
+                let paths = result["paths"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                let mut detail = format!("landing refused ({reason})");
+                if !paths.is_empty() {
+                    detail.push_str(&format!(": [{paths}]"));
+                }
+                if !advice.is_empty() {
+                    detail.push_str(&format!(" — {advice}"));
+                }
+                return Err(LandFailure {
+                    error: "merge_failed",
+                    detail,
+                    branch_tip: Some(branch_tip.clone()),
+                    base: Some(base.clone()),
+                });
+            }
+            other => {
+                return Err(LandFailure {
+                    error: "merge_failed",
+                    detail: format!(
+                        "unexpected landing publication status {:?}: {}",
+                        other, result
+                    ),
+                    branch_tip: Some(branch_tip.clone()),
+                    base: Some(base.clone()),
+                });
+            }
+        },
+        Err(pub_err) => {
+            let err_text = pub_err.to_string();
+            let detached = git_output(project_path, &["symbolic-ref", "--quiet", "HEAD"]).is_err();
+            if detached {
+                git_output(
+                    project_path,
+                    &[
+                        "merge",
+                        "--no-ff",
+                        branch,
+                        "-m",
+                        &format!("Merge worker assignment {assignment_id} ({branch})"),
+                    ],
+                )
+                .map_err(|err| {
+                    let _ = git_output(project_path, &["merge", "--abort"]);
+                    LandFailure {
+                        error: "merge_failed",
+                        detail: err,
+                        branch_tip: Some(branch_tip.clone()),
+                        base: Some(base.clone()),
+                    }
+                })?;
+            } else {
+                return Err(LandFailure {
+                    error: "merge_failed",
+                    detail: err_text,
+                    branch_tip: Some(branch_tip.clone()),
+                    base: Some(base.clone()),
+                });
+            }
         }
-    })?;
+    }
 
     let merged_head =
         git_output(project_path, &["rev-parse", "HEAD"]).map_err(|err| LandFailure {
@@ -870,9 +1064,103 @@ fn land_worker_branch(
         base,
         reason: None,
         note: format!(
-            "Merged {branch} into {} (verified {merged_head})",
-            project_path.display()
+            "Merged {branch} into {} (verified {merged_head}{})",
+            project_path.display(),
+            if published_via_engine {
+                ", transactional publisher"
+            } else {
+                ""
+            }
         ),
+    })
+}
+
+/// List uncommitted tracked/untracked paths inside a worker worktree.
+fn worktree_dirty_paths(workspace: &Path) -> Vec<String> {
+    if !workspace.is_dir() || !is_git_repo(workspace) {
+        return Vec::new();
+    }
+    git_output(workspace, &["status", "--porcelain"])
+        .map(|out| {
+            out.lines()
+                .map(str::trim_end)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Returns `true` only for managed isolated worker worktrees under
+/// `.../worktrees/asgn-*` so cleanup can NEVER delete a canonical checkout.
+fn is_managed_worker_worktree(project_path: &Path, workspace: &Path) -> bool {
+    let norm_proj = normalize_project_path(&project_path.to_string_lossy());
+    let norm_ws = normalize_project_path(&workspace.to_string_lossy());
+    if norm_ws.is_empty() || norm_ws == norm_proj {
+        return false;
+    }
+    let Some(name) = workspace.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some(parent_name) = workspace
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+    else {
+        return false;
+    };
+    name.starts_with("asgn-") && (parent_name == "worktrees" || parent_name == "tofu-worktrees")
+}
+
+/// Safely reclaim a clean managed worker worktree (and optionally delete its
+/// merged `worker/asgn-*` branch with safe `git branch -d`, or force-delete an
+/// unused rollback branch). Never deletes a worktree that still has uncommitted
+/// edits unless `force_rollback` is true (failed spawn before any worker ran).
+fn cleanup_managed_worker_worktree(
+    project_path: &Path,
+    workspace: &Path,
+    branch: Option<&str>,
+    delete_merged_branch: bool,
+    force_rollback: bool,
+) -> Value {
+    if !is_managed_worker_worktree(project_path, workspace) {
+        return json!({"cleaned": false, "reason": "not_managed_worktree"});
+    }
+    if !workspace.exists() {
+        return json!({"cleaned": false, "reason": "already_absent"});
+    }
+    let dirty = worktree_dirty_paths(workspace);
+    if !force_rollback && !dirty.is_empty() {
+        return json!({
+            "cleaned": false,
+            "reason": "dirty_worktree_retained",
+            "dirty_count": dirty.len(),
+        });
+    }
+    let repo_lock = worktree_repo_lock(project_path);
+    let _guard = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let ws_str = workspace.to_string_lossy().into_owned();
+    let mut rm_args = vec!["worktree", "remove"];
+    if force_rollback {
+        rm_args.push("--force");
+    }
+    rm_args.push(&ws_str);
+    let removed = git_output(project_path, &rm_args).is_ok();
+    let _ = git_output(project_path, &["worktree", "prune"]);
+    let mut branch_deleted = false;
+    if removed {
+        if let Some(b) = branch.filter(|b| b.starts_with("worker/asgn-")) {
+            if force_rollback {
+                branch_deleted = git_output(project_path, &["branch", "-D", b]).is_ok();
+            } else if delete_merged_branch {
+                // Safe `-d`: git itself refuses unless `b` is merged into HEAD.
+                branch_deleted = git_output(project_path, &["branch", "-d", b]).is_ok();
+            }
+        }
+    }
+    json!({
+        "cleaned": removed,
+        "branch_deleted": branch_deleted,
     })
 }
 
@@ -1121,18 +1409,20 @@ pub(super) fn tool_delegate_project_work(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let mut worker_model = explicit_model
-        .clone()
-        .or_else(|| {
-            resolve_conversation_model(
-                cc.storage.client,
-                cc.storage.owner_user_id,
-                cc.storage.conversation_id,
-                Some(cc.storage.conversation_id),
-                cc.data_root,
-            )
-        })
-        .unwrap_or_else(|| "default".to_owned());
+    // Per docs/ROUTER.md R5 ("Models cannot choose models"): native Workers
+    // ALWAYS inherit the owner's configured Worker model (`reviewerModel` /
+    // `fastWorkerModel` / `workerModel` -> `modelOverride` -> `model`), never
+    // a model-supplied `args["model"]` override. (`explicit_model` is used only
+    // when selecting an admitted OpenCode ACP catalog model below.)
+    let mut worker_model = resolve_worker_model(
+        cc.storage.client,
+        cc.storage.owner_user_id,
+        cc.storage.conversation_id,
+        role_label,
+        tier,
+        cc.data_root,
+    )
+    .unwrap_or_else(|| "default".to_owned());
 
     // External ACP worker: honored only when the parent conversation's own
     // settings selected it (`workerRuntime`), so a lead model cannot widen
@@ -1304,6 +1594,66 @@ pub(super) fn tool_delegate_project_work(
         "settings": defaults_settings,
     });
 
+    // Persist the durable assignment record BEFORE starting the worker Turn so
+    // a fast settlement callback (`settle_delegated_worker_turn`) can never race
+    // ahead of record creation.
+    let initial_assignment_doc = json!({
+        "owner": cc.storage.owner_user_id,
+        "assignment_id": assignment_id,
+        "worker_conversation_id": worker_conv_id,
+        "parent_conversation_id": cc.storage.conversation_id,
+        "project_path": project_path,
+        "workspace": worker_workspace_str,
+        "branch": branch,
+        "base_commit": base_sha,
+        "title": title,
+        "objective": objective,
+        "acceptance_criteria": acceptance,
+        "role": role_label,
+        "tier": tier,
+        "model": worker_model,
+        "runtime": if use_opencode { "opencode_acp" } else { "tofu" },
+        "external_runtime": if use_opencode { opencode_selection.clone() } else { Value::Null },
+        "read_only": read_only,
+        "status": "pending",
+        "turn_id": "",
+        "attempt_id": "",
+        "task_id": "",
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+        "created_at_ms": now_ms,
+    });
+    let init_put_cmd = cc
+        .storage
+        .cmd_id(&format!("delegate-rec-init:{assignment_id}"));
+    let init_ver = match record_put(
+        cc.storage.client,
+        cc.storage.owner_user_id,
+        WORKER_ASSIGNMENT_NAMESPACE,
+        &assignment_key,
+        initial_assignment_doc.clone(),
+        None,
+        &init_put_cmd,
+    ) {
+        Ok(rec) => rec.get("version").and_then(Value::as_u64),
+        Err(err) => {
+            let _ = cleanup_managed_worker_worktree(
+                &project_dir,
+                &worker_workspace,
+                branch.as_deref(),
+                false,
+                true,
+            );
+            return ToolRun::Finished {
+                output: format!(
+                    "Error persisting assignment record before worker launch \
+                     (op=record.put assignment={assignment_id} worker={worker_conv_id}): {err}"
+                ),
+                is_error: true,
+            };
+        }
+    };
+
     let turn_cmd = cc.storage.cmd_id(&format!("delegate-turn:{assignment_id}"));
     let created = match enqueue_live_turn(
         cc.storage.client,
@@ -1320,6 +1670,25 @@ pub(super) fn tool_delegate_project_work(
     ) {
         Ok(res) => res,
         Err(err) => {
+            // Roll back the freshly created empty worktree and remove the
+            // pending assignment record so failed delegations never leak disk
+            // worktrees or orphan pending rows.
+            let _ = cleanup_managed_worker_worktree(
+                &project_dir,
+                &worker_workspace,
+                branch.as_deref(),
+                false,
+                true,
+            );
+            let _ = record_delete(
+                cc.storage.client,
+                cc.storage.owner_user_id,
+                WORKER_ASSIGNMENT_NAMESPACE,
+                &assignment_key,
+                None,
+                &cc.storage
+                    .cmd_id(&format!("delegate-rec-rollback:{assignment_id}")),
+            );
             return ToolRun::Finished {
                 output: format!(
                     "Error dispatching delegated worker (op=turn.create_pair \
@@ -1346,50 +1715,57 @@ pub(super) fn tool_delegate_project_work(
         .unwrap_or("")
         .to_owned();
 
-    let assignment_doc = json!({
-        "owner": cc.storage.owner_user_id,
-        "assignment_id": assignment_id,
-        "worker_conversation_id": worker_conv_id,
-        "parent_conversation_id": cc.storage.conversation_id,
-        "project_path": project_path,
-        "workspace": worker_workspace_str,
-        "branch": branch,
-        "base_commit": base_sha,
-        "title": title,
-        "objective": objective,
-        "acceptance_criteria": acceptance,
-        "role": role_label,
-        "tier": tier,
-        "model": worker_model,
-        "runtime": if use_opencode { "opencode_acp" } else { "tofu" },
-        "external_runtime": if use_opencode { opencode_selection.clone() } else { Value::Null },
-        "read_only": read_only,
-        "status": "running",
-        "turn_id": turn_id,
-        "attempt_id": attempt_id,
-        "task_id": task_id,
-        "created_at": now_iso(),
-        "updated_at": now_iso(),
-        "created_at_ms": now_ms,
-    });
+    let mut assignment_doc = initial_assignment_doc;
+    assignment_doc["status"] = json!("running");
+    assignment_doc["turn_id"] = json!(turn_id);
+    assignment_doc["attempt_id"] = json!(attempt_id);
+    assignment_doc["task_id"] = json!(task_id);
+    assignment_doc["updated_at"] = json!(now_iso());
     let put_cmd = cc.storage.cmd_id(&format!("delegate-rec:{assignment_id}"));
     if let Err(err) = record_put(
         cc.storage.client,
         cc.storage.owner_user_id,
         WORKER_ASSIGNMENT_NAMESPACE,
         &assignment_key,
-        assignment_doc.clone(),
-        None,
+        assignment_doc,
+        init_ver,
         &put_cmd,
     ) {
-        return ToolRun::Finished {
-            output: format!(
-                "Worker enqueued (op=record.put assignment={assignment_id} \
-                 worker={worker_conv_id} parent={parent}) but assignment record failed: {err}",
-                parent = cc.storage.conversation_id,
-            ),
-            is_error: true,
-        };
+        // The worker may have already settled and bumped the version; re-read
+        // and only patch missing ids while preserving any terminal status.
+        if let Ok(Some((_, mut live_doc, live_ver))) =
+            find_assignment(cc.storage.client, cc.storage.owner_user_id, &assignment_id)
+        {
+            if !matches!(
+                live_doc["status"].as_str(),
+                Some("completed" | "failed" | "cancelled")
+            ) {
+                live_doc["status"] = json!("running");
+            }
+            live_doc["turn_id"] = json!(turn_id);
+            live_doc["attempt_id"] = json!(attempt_id);
+            live_doc["task_id"] = json!(task_id);
+            live_doc["updated_at"] = json!(now_iso());
+            let _ = record_put(
+                cc.storage.client,
+                cc.storage.owner_user_id,
+                WORKER_ASSIGNMENT_NAMESPACE,
+                &assignment_key,
+                live_doc,
+                live_ver,
+                &cc.storage
+                    .cmd_id(&format!("delegate-rec-merge:{assignment_id}")),
+            );
+        } else {
+            return ToolRun::Finished {
+                output: format!(
+                    "Worker enqueued (op=record.put assignment={assignment_id} \
+                     worker={worker_conv_id} parent={parent}) but assignment record update failed: {err}",
+                    parent = cc.storage.conversation_id,
+                ),
+                is_error: true,
+            };
+        }
     }
 
     let mut tool_output = json!({
@@ -1576,13 +1952,7 @@ pub(super) fn list_owned_assignments(
     owner: u64,
 ) -> Result<Vec<(String, Value, Option<u64>)>, String> {
     let prefix = format!("{owner}:");
-    let prefixed = record_list(
-        client,
-        owner,
-        WORKER_ASSIGNMENT_NAMESPACE,
-        Some(&prefix),
-        200,
-    )?;
+    let prefixed = record_list_all(client, owner, WORKER_ASSIGNMENT_NAMESPACE, Some(&prefix))?;
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for row in prefixed {
@@ -1597,13 +1967,7 @@ pub(super) fn list_owned_assignments(
         }
     }
     // Read fallback for legacy unprefixed `asgn-*` records.
-    if let Ok(legacy) = record_list(
-        client,
-        owner,
-        WORKER_ASSIGNMENT_NAMESPACE,
-        Some("asgn-"),
-        200,
-    ) {
+    if let Ok(legacy) = record_list_all(client, owner, WORKER_ASSIGNMENT_NAMESPACE, Some("asgn-")) {
         for row in legacy {
             let key = row["key"].as_str().unwrap_or("").to_owned();
             let val = row["value"].clone();
@@ -2161,7 +2525,10 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
             doc["review_status"] = json!("rejected");
             doc["review_feedback"] = json!(feedback);
             doc["updated_at"] = json!(now_iso());
-            let _ = record_put(
+            let proj_for_cleanup = doc["project_path"].as_str().unwrap_or("").to_owned();
+            let ws_for_cleanup = doc["workspace"].as_str().unwrap_or("").to_owned();
+            let branch_for_cleanup = doc["branch"].as_str().map(str::to_owned);
+            if let Err(err) = record_put(
                 cc.storage.client,
                 cc.storage.owner_user_id,
                 WORKER_ASSIGNMENT_NAMESPACE,
@@ -2169,11 +2536,31 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                 doc,
                 version,
                 &cc.storage.cmd_id(&format!("review-reject:{assignment_id}")),
-            );
+            ) {
+                return ToolRun::Finished {
+                    output: format!("Error persisting rejection for {assignment_id}: {err}"),
+                    is_error: true,
+                };
+            }
+            let worktree_cleanup = if !proj_for_cleanup.is_empty() && !ws_for_cleanup.is_empty() {
+                cleanup_managed_worker_worktree(
+                    Path::new(&proj_for_cleanup),
+                    Path::new(&ws_for_cleanup),
+                    branch_for_cleanup.as_deref(),
+                    false,
+                    false,
+                )
+            } else {
+                Value::Null
+            };
             ToolRun::Finished {
-                output:
-                    json!({"ok": true, "assignment_id": assignment_id, "review_status": "rejected"})
-                        .to_string(),
+                output: json!({
+                    "ok": true,
+                    "assignment_id": assignment_id,
+                    "review_status": "rejected",
+                    "worktree_cleanup": worktree_cleanup,
+                })
+                .to_string(),
                 is_error: false,
             }
         }
@@ -2184,6 +2571,12 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
             let mut land_base = None;
             let mut land_reason = None;
             let mut land_note = None;
+            let workspace_str = doc["workspace"].as_str().unwrap_or("").to_owned();
+            let dirty_in_worktree = if !workspace_str.is_empty() {
+                worktree_dirty_paths(Path::new(&workspace_str))
+            } else {
+                Vec::new()
+            };
             if land {
                 let targets = match land_targets(&doc) {
                     Ok(targets) => targets,
@@ -2219,6 +2612,27 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                 }
                 match land_worker_branch(proj_path, &targets.branch, &assignment_id) {
                     Ok(outcome) => {
+                        if !outcome.landed && !dirty_in_worktree.is_empty() {
+                            return ToolRun::Finished {
+                                output: json!({
+                                    "ok": false,
+                                    "error": "uncommitted_worktree_changes",
+                                    "detail": format!(
+                                        "Refusing to accept+land {assignment_id}: branch `{}` has no commits beyond base ({}), while the worker worktree still has {} uncommitted file(s). Request rework so the Worker commits its changes before landing.",
+                                        targets.branch,
+                                        outcome.base,
+                                        dirty_in_worktree.len(),
+                                    ),
+                                    "assignment_id": assignment_id,
+                                    "branch": targets.branch,
+                                    "branch_tip": outcome.branch_tip,
+                                    "base": outcome.base,
+                                    "dirty_files": dirty_in_worktree,
+                                })
+                                .to_string(),
+                                is_error: true,
+                            };
+                        }
                         landed = outcome.landed;
                         landed_sha = outcome.landed_sha;
                         branch_tip = Some(outcome.branch_tip);
@@ -2243,12 +2657,14 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                     }
                 }
             }
+            let proj_for_cleanup = doc["project_path"].as_str().unwrap_or("").to_owned();
+            let branch_for_cleanup = doc["branch"].as_str().map(str::to_owned);
             doc["review_status"] = json!("accepted");
             doc["review_feedback"] = json!(feedback);
             doc["landed"] = json!(landed);
             doc["landed_sha"] = json!(landed_sha);
             doc["updated_at"] = json!(now_iso());
-            let _ = record_put(
+            if let Err(err) = record_put(
                 cc.storage.client,
                 cc.storage.owner_user_id,
                 WORKER_ASSIGNMENT_NAMESPACE,
@@ -2256,7 +2672,26 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                 doc,
                 version,
                 &cc.storage.cmd_id(&format!("review-accept:{assignment_id}")),
-            );
+            ) {
+                return ToolRun::Finished {
+                    output: format!(
+                        "Error persisting acceptance for {assignment_id} (landed={landed}): {err}"
+                    ),
+                    is_error: true,
+                };
+            }
+            let worktree_cleanup =
+                if landed && !proj_for_cleanup.is_empty() && !workspace_str.is_empty() {
+                    cleanup_managed_worker_worktree(
+                        Path::new(&proj_for_cleanup),
+                        Path::new(&workspace_str),
+                        branch_for_cleanup.as_deref(),
+                        true,
+                        false,
+                    )
+                } else {
+                    Value::Null
+                };
             ToolRun::Finished {
                 output: json!({
                     "ok": true,
@@ -2270,6 +2705,8 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                     "base": land_base,
                     "reason": land_reason,
                     "land_note": land_note,
+                    "dirty_worktree_files": dirty_in_worktree.len(),
+                    "worktree_cleanup": worktree_cleanup,
                 })
                 .to_string(),
                 is_error: false,
@@ -2480,12 +2917,11 @@ pub(super) fn tool_list_project_leads(cc: &CoordinationContext<'_>) -> ToolRun {
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
     }
-    let rows = match record_list(
+    let rows = match record_list_all(
         cc.storage.client,
         cc.storage.owner_user_id,
         COORDINATION_BINDING_NAMESPACE,
         Some(&format!("{}:", cc.storage.owner_user_id)),
-        200,
     ) {
         Ok(r) => r,
         Err(err) => {
@@ -2727,7 +3163,12 @@ pub(super) fn tool_repair_project(cc: &CoordinationContext<'_>, args: &Value) ->
     }
 }
 
-fn check_restart_owner_delegation(data_root: Option<&Path>, owner: u64) -> Result<(), String> {
+/// Verify that the owner's standing delegation to leads (`docs/ROUTER.md` R9,
+/// R11, R12) has not been revoked in `lifecycle_approvals.json`.
+pub(super) fn check_owner_standing_delegation(
+    data_root: Option<&Path>,
+    owner: u64,
+) -> Result<(), String> {
     let Some(root) = data_root else {
         return Ok(());
     };
@@ -2753,36 +3194,42 @@ fn check_restart_owner_delegation(data_root: Option<&Path>, owner: u64) -> Resul
     {
         if rec.get("state").and_then(Value::as_str) == Some("revoked") {
             return Err(
-                "Owner has revoked delegated server lifecycle authority in lifecycle_approvals.json"
-                    .to_owned(),
+                "Owner has revoked standing lead delegation in lifecycle_approvals.json".to_owned(),
             );
         }
     }
     Ok(())
 }
 
-fn append_restart_audit_record(
+/// Record an audited owner-delegated lead action in `router.audit.v1` and
+/// append to `lifecycle_approvals.delegated-history.jsonl`.
+pub(super) fn append_owner_delegation_audit(
     cc: &CoordinationContext<'_>,
+    action: &str,
+    target: &str,
     reason: &str,
-    interrupt: bool,
-    active_others: &[String],
     outcome: &str,
+    details: Value,
 ) {
     let now_ms = now_unix_ms();
-    let audit_id = format!("restart-{now_ms}");
+    let audit_id = format!("{action}-{now_ms}");
     let record = json!({
         "id": audit_id,
         "owner": cc.storage.owner_user_id,
-        "action": "restart_server",
+        "action": action,
+        "target": target,
         "conversationId": cc.storage.conversation_id,
+        "role": cc.role.as_str(),
         "reason": reason,
-        "interrupt": interrupt,
-        "activeOtherConversations": active_others,
         "outcome": outcome,
+        "details": details,
         "at": now_iso(),
         "atMs": now_ms,
     });
-    let key = format!("{}:restart:{now_ms}", cc.storage.owner_user_id);
+    let key = format!(
+        "{}:{action}:{now_ms}:{}",
+        cc.storage.owner_user_id, cc.storage.call_id
+    );
     let _ = record_put(
         cc.storage.client,
         cc.storage.owner_user_id,
@@ -2790,7 +3237,7 @@ fn append_restart_audit_record(
         &key,
         record.clone(),
         None,
-        &cc.storage.cmd_id(&format!("audit-restart:{now_ms}")),
+        &cc.storage.cmd_id(&format!("audit-{action}:{now_ms}")),
     );
     if let Some(root) = cc.data_root {
         let history_path = root.join("lifecycle_approvals.delegated-history.jsonl");
@@ -2803,6 +3250,26 @@ fn append_restart_audit_record(
             let _ = writeln!(file, "{record}");
         }
     }
+}
+
+fn append_restart_audit_record(
+    cc: &CoordinationContext<'_>,
+    reason: &str,
+    interrupt: bool,
+    active_others: &[String],
+    outcome: &str,
+) {
+    append_owner_delegation_audit(
+        cc,
+        "restart",
+        "server",
+        reason,
+        outcome,
+        json!({
+            "interrupt": interrupt,
+            "activeOtherConversations": active_others,
+        }),
+    );
 }
 
 pub(super) fn tool_restart_server(cc: &CoordinationContext<'_>, args: &Value) -> ToolRun {
@@ -2824,7 +3291,7 @@ pub(super) fn tool_restart_server(cc: &CoordinationContext<'_>, args: &Value) ->
         .unwrap_or(false);
 
     // Enforce owner delegation grant (revoked delegation refuses restart).
-    if let Err(detail) = check_restart_owner_delegation(cc.data_root, cc.storage.owner_user_id) {
+    if let Err(detail) = check_owner_standing_delegation(cc.data_root, cc.storage.owner_user_id) {
         append_restart_audit_record(cc, reason, interrupt, &[], "refused_delegation_revoked");
         return ToolRun::Finished {
             output: json!({
@@ -3742,12 +4209,11 @@ fn resolve_lead_binding_for_conversation(
     owner: u64,
     conv_id: &str,
 ) -> Option<(String, Value)> {
-    let rows = record_list(
+    let rows = record_list_all(
         client,
         owner,
         COORDINATION_BINDING_NAMESPACE,
         Some(&format!("{owner}:")),
-        200,
     )
     .ok()?;
     for row in rows {
@@ -3958,7 +4424,11 @@ pub(super) fn tool_send_project_message(cc: &CoordinationContext<'_>, args: &Val
         }
     };
 
-    // Cross-project lead rule (`contracts/project_messages_v1.json`).
+    // Cross-project lead rule (`contracts/project_messages_v1.json`):
+    // Only the owner's LIVE current project leads (Global Router and Project
+    // Routers) message each other across projects; a lead never addresses
+    // another project's Worker, and a rebound sender sends nothing new across
+    // projects.
     let cross_project = !sender_project.is_empty() && sender_project != recipient_project;
     if cross_project {
         let sender_is_lead = matches!(
@@ -3973,6 +4443,21 @@ pub(super) fn tool_send_project_message(cc: &CoordinationContext<'_>, args: &Val
                     "{:?} cannot send cross-project messages; relay through your Project Coordinator lead",
                     cc.role
                 ),
+            };
+        }
+        let sender_live_binding = resolve_lead_binding_for_conversation(
+            cc.storage.client,
+            cc.storage.owner_user_id,
+            cc.storage.conversation_id,
+        );
+        if sender_live_binding.is_none() {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "Sender conversation is not the live bound project lead; rebound or ordinary conversations cannot send cross-project messages".into(),
+            };
+        }
+        if !recipient_is_lead {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "A project lead cannot address another project's Worker or non-lead conversation across projects; message that project's bound lead instead".into(),
             };
         }
         if let Some(root) = cc.data_root {
@@ -4082,6 +4567,16 @@ pub(super) fn tool_send_project_message(cc: &CoordinationContext<'_>, args: &Val
         wake_cfg.insert("sessionRole".into(), json!(recipient_role));
         wake_cfg.insert("projectPath".into(), json!(recipient_project));
         wake_cfg.insert("workspace".into(), json!(recipient_project));
+        if let Ok(binding_row) = record_get(
+            cc.storage.client,
+            cc.storage.owner_user_id,
+            COORDINATION_BINDING_NAMESPACE,
+            &binding_key(cc.storage.owner_user_id, &recipient_project),
+        ) {
+            if let Some(rev) = binding_row.get("version").and_then(Value::as_u64) {
+                wake_cfg.insert("coordinatorBindingRevision".into(), json!(rev));
+            }
+        }
         let notice = tofu_turn_lifecycle::project_domain::render_wake_notice(1);
         let msg_id = prepared["message_id"].as_str().unwrap_or("");
         let wake_cmd = format!(
@@ -4460,34 +4955,45 @@ pub(super) fn poll_delegated_workers(
         }
     }
 
-    // Also inspect `project.dispatch` DAG `task_nodes` for relevant projects.
+    // Only scan `project.dispatch` DAG `task_nodes` when the caller asked for
+    // unfiltered state (`ids.is_empty()`) or named an ID that is not a direct
+    // delegated Worker (`asgn-*` / `worker-*`). This avoids up to 64 redundant
+    // storage RPCs on every `poll` iteration for direct assignments.
+    let need_dag_scan = ids.is_empty()
+        || ids
+            .iter()
+            .any(|id| !id.starts_with("asgn-") && !id.starts_with("worker-"));
     let mut dag_nodes = Vec::new();
-    if project_paths.is_empty() {
-        if let Ok(heads) = project_dispatch_projects(client, owner, 32) {
-            for h in heads {
-                if let Some(p) = h["value"]["projectPath"].as_str().filter(|s| !s.is_empty()) {
-                    project_paths.insert(normalize_project_path(p));
+    if need_dag_scan {
+        if project_paths.is_empty() {
+            if let Ok(heads) = project_dispatch_projects(client, owner, 32) {
+                for h in heads {
+                    if let Some(p) = h["value"]["projectPath"].as_str().filter(|s| !s.is_empty()) {
+                        project_paths.insert(normalize_project_path(p));
+                    }
                 }
             }
         }
-    }
-    for proj in &project_paths {
-        if let Ok(rows) = project_dispatch_list(client, owner, proj, "task_nodes", None, 64) {
-            for row in rows {
-                let raw_key = row["key"].as_str().unwrap_or("");
-                let Some(node_id) = raw_key.rsplit(':').next().filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                if !ids.is_empty() && !ids.iter().any(|wanted| wanted == node_id) {
-                    continue;
-                }
-                if let Ok(doc) = project_dispatch_get(client, owner, proj, "task_nodes", node_id) {
-                    if let Some(val) = doc.get("value").filter(|v| v.is_object()) {
-                        dag_nodes.push(json!({
-                            "project_path": proj,
-                            "node_id": node_id,
-                            "node": val,
-                        }));
+        for proj in &project_paths {
+            if let Ok(rows) = project_dispatch_list(client, owner, proj, "task_nodes", None, 64) {
+                for row in rows {
+                    let raw_key = row["key"].as_str().unwrap_or("");
+                    let Some(node_id) = raw_key.rsplit(':').next().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    if !ids.is_empty() && !ids.iter().any(|wanted| wanted == node_id) {
+                        continue;
+                    }
+                    if let Ok(doc) =
+                        project_dispatch_get(client, owner, proj, "task_nodes", node_id)
+                    {
+                        if let Some(val) = doc.get("value").filter(|v| v.is_object()) {
+                            dag_nodes.push(json!({
+                                "project_path": proj,
+                                "node_id": node_id,
+                                "node": val,
+                            }));
+                        }
                     }
                 }
             }

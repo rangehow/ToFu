@@ -1108,6 +1108,7 @@ pub(super) fn settle_pending_interruption(
 /// Fails closed if the recorded source PID is still alive.
 pub(super) fn recover_crashed_running_attempt(
     ctx: &ServeContext,
+    job: &Value,
     task_id: &str,
     claim: &WorkerClaim,
     attempt: &Value,
@@ -1158,13 +1159,31 @@ pub(super) fn recover_crashed_running_attempt(
         Ok(snapshot) => snapshot,
         Err(err) => {
             eprintln!("tofu-engine serve: retire_dead_source_attempt({attempt_id}) failed: {err}");
-            finish_worker_job(
-                &ctx.client,
-                task_id,
-                claim,
-                "failed",
-                json!({"code": err.code.as_str(), "detail": err.detail}),
-            );
+            // Never permanently close the worker job while the attempt itself is
+            // still live (`pending` / `running`): doing so strands the Turn as a
+            // permanent zombie because `worker_job.claim_next` never reclaims a
+            // terminal job. Only fail the job once the attempt is proven non-live
+            // or missing; otherwise defer for clean retry after the transient fault.
+            let attempt_still_live =
+                read_attempt(&ctx.client, ctx.owner_user_id, attempt_id, false)
+                    .map(|doc| {
+                        matches!(
+                            doc.get("status").and_then(Value::as_str),
+                            Some("pending" | "running")
+                        )
+                    })
+                    .unwrap_or(true);
+            if attempt_still_live {
+                super::integration::defer_claimed_effect(ctx, job, claim);
+            } else {
+                finish_worker_job(
+                    &ctx.client,
+                    task_id,
+                    claim,
+                    "failed",
+                    json!({"code": err.code.as_str(), "detail": err.detail}),
+                );
+            }
             return;
         }
     };
@@ -1215,20 +1234,64 @@ pub(super) fn recover_crashed_running_attempt(
 
     // The settled owner may have selected a required human answer. A resident
     // takeover cannot synthesize the owner action or reissue its model call.
-    if !read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id).is_ok_and(
-        |turn| {
-            turn["settlement"]["resumeOptions"]
-                .as_array()
-                .is_some_and(|options| {
-                    options
-                        .iter()
-                        .any(|option| option["operation"] == "continue")
-                })
-        },
-    ) {
+    let Ok(retired_turn) =
+        read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id)
+    else {
+        super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
+        return;
+    };
+    let options = retired_turn["settlement"]["resumeOptions"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let offers_continue = options
+        .iter()
+        .any(|option| option["operation"] == "continue");
+    if !offers_continue {
         super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
         return;
     }
+    let has_completed_checkpoint = locate_source_checkpoint_archive(
+        &ctx.client,
+        ctx.owner_user_id,
+        conversation_id,
+        turn_id,
+        attempt_id,
+        &config_map,
+    )
+    .is_some();
+    let projection = retired_turn.get("projection").and_then(Value::as_object);
+    let source_unproduced = projection.is_some_and(|p| {
+        p.get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty()
+            && p.get("thinking")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+            && p.get("toolRounds")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+    }) && retired_turn["settlement"]["usage"]["rounds"]
+        .as_u64()
+        .unwrap_or(0)
+        == 0
+        && retired_turn["settlement"]["usage"]["totalTokens"]
+            .as_u64()
+            .unwrap_or(0)
+            == 0;
+    let offers_regenerate = options
+        .iter()
+        .any(|option| option["operation"] == "regenerate");
+    let resume_operation = if !has_completed_checkpoint && source_unproduced && offers_regenerate {
+        // The interrupted attempt died before Round 1 completed (no paid rounds
+        // and no checkpoint archive). Regenerating replays cleanly from the
+        // original input instead of failing with `checkpoint_not_found`.
+        "regenerate"
+    } else {
+        "continue"
+    };
     let successor_cmd = format!("restart-resume:{attempt_id}");
     let successor_cfg = sanitize_successor_config(&config_map);
     let created = match create_successor_attempt(
@@ -1236,7 +1299,7 @@ pub(super) fn recover_crashed_running_attempt(
         ctx.owner_user_id,
         &retired.conversation_id,
         &retired.turn_id,
-        "continue",
+        resume_operation,
         retired.projection_revision,
         successor_cfg,
         &successor_cmd,

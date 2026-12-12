@@ -228,4 +228,101 @@ describe('external runtime model picker projection', () => {
     expect(selected).toHaveLength(1);
     picker.destroy();
   });
+
+  it('disables local-CLI-only models on Coordinator conversations and re-enables them on standard chats', () => {
+    document.body.innerHTML = `
+      <div id="presetWrapper">
+        <button id="presetToggle" aria-expanded="false"></button>
+        <div id="presetDropdownSearch"><input id="presetDropdownSearchInput" /></div>
+        <div id="presetDropdownList"></div>
+      </div>
+    `;
+    const list = document.getElementById('presetDropdownList') as HTMLElement;
+    const selected: PickerModel[] = [];
+    let isCoordinator = true;
+    const models: PickerModel[] = [
+      ...projectExternalRuntimeCatalog([antigravityEntry]),
+      {
+        model_id: 'deepseek-v4.1-flash',
+        display_name: 'DeepSeek V4.1 Flash',
+        creator_id: 'deepseek',
+        creator_name: 'DeepSeek',
+        routing_v2: true,
+        pending_identity: false,
+        provider_options: [
+          { provider_id: 'deepseek_api', provider_name: 'DeepSeek API', is_local_cli: false },
+          { provider_id: 'local_cli:opencode', provider_name: 'OpenCode (CLI)', is_local_cli: true },
+        ],
+      },
+      {
+        model_id: 'opencode-free-only',
+        display_name: 'OpenCode Free',
+        creator_id: 'opencode',
+        creator_name: 'OpenCode',
+        routing_v2: true,
+        pending_identity: false,
+        provider_options: [
+          { provider_id: 'local_cli:opencode', provider_name: 'OpenCode (CLI)', is_local_cli: true },
+        ],
+      },
+    ];
+
+    const picker = createModelPicker({
+      document,
+      window,
+      list,
+      selection: () => ({ modelId: '', preferredProviderId: '', modelRef: null, externalRuntime: null }),
+      hiddenModels: () => new Set<string>(),
+      isChatModel: () => true,
+      groupKey: model => model.external_runtime?.subscription || model.creator_id || 'other',
+      groupLabel: (_key, model) => model.provider_name || model.creator_name || 'Models',
+      recentIds: () => [],
+      shortName: id => id,
+      brand: model => model.brand || 'generic',
+      icon: () => '<svg></svg>',
+      text: key => key,
+      select: model => { selected.push(model); },
+      openSettings: () => {},
+      isCoordinatorConversation: () => isCoordinator,
+    });
+
+    picker.populate(models);
+    expect(list.querySelector('.ps-dd-hint')?.textContent).toContain('Local CLI');
+
+    const rowFor = (id: string) => list.querySelector<HTMLElement>(`.preset-dropdown-item[data-value="${id}"]`)!;
+    const cliRow = rowFor('gemini-4-neon-high');
+    const cliOnlyV2Row = rowFor('opencode-free-only');
+    const hybridRow = rowFor('deepseek-v4.1-flash');
+
+    expect(cliRow.querySelector<HTMLButtonElement>('button.ps-dd-model-choice')!.disabled).toBe(true);
+    expect(cliOnlyV2Row.querySelector<HTMLButtonElement>('button.ps-dd-model-choice')!.disabled).toBe(true);
+    expect(hybridRow.querySelector<HTMLButtonElement>('button.ps-dd-model-choice')!.disabled).toBe(false);
+
+    cliRow.click();
+    cliOnlyV2Row.click();
+    expect(selected).toHaveLength(0);
+
+    // Hybrid model's provider menu still opens, with the local_cli option disabled.
+    const chip = hybridRow.querySelector<HTMLButtonElement>('button.ps-dd-provider-chip')!;
+    chip.click();
+    const menuItems = Array.from(document.querySelectorAll<HTMLButtonElement>('#psProviderMenu .ps-dd-provider-menu-item'));
+    const cliMenuItem = menuItems.find(btn => btn.textContent?.includes('OpenCode (CLI)'))!;
+    const apiMenuItem = menuItems.find(btn => btn.textContent?.includes('DeepSeek API'))!;
+    expect(cliMenuItem.disabled).toBe(true);
+    expect(apiMenuItem.disabled).toBe(false);
+    cliMenuItem.click();
+    expect(selected).toHaveLength(0);
+    apiMenuItem.click();
+    expect(selected).toHaveLength(1);
+    expect(selected[0].provider_id).toBe('deepseek_api');
+
+    // Switching to an ordinary chat and reopening refreshes the picker and unlocks CLI models.
+    isCoordinator = false;
+    picker.toggle(new MouseEvent('click'));
+    expect(rowFor('gemini-4-neon-high').querySelector<HTMLButtonElement>('button.ps-dd-model-choice')!.disabled).toBe(false);
+    rowFor('gemini-4-neon-high').click();
+    expect(selected).toHaveLength(2);
+    expect(selected[1].model_id).toBe('gemini-4-neon-high');
+    picker.destroy();
+  });
 });

@@ -14,12 +14,13 @@ use std::process::Command;
 use serde_json::{json, Map, Value};
 
 use super::coordination_runtime::{
-    binding_key, enqueue_live_turn, enqueue_or_steer_live_turn, job_conversation_id,
-    list_active_conversation_jobs, list_owned_assignments, normalize_project_path, now_iso,
-    now_unix_ms, project_dispatch_commit, project_dispatch_get, project_dispatch_list,
-    project_dispatch_projects, read_conversation_doc, record_delete, record_get, record_list,
-    record_put, resolve_conversation_model, router_home_path, sha256_hex, short_id,
-    watchdog_home_path, CoordinationContext, COORDINATION_BINDING_NAMESPACE, QUESTIONS_NAMESPACE,
+    append_owner_delegation_audit, binding_key, check_owner_standing_delegation, enqueue_live_turn,
+    enqueue_or_steer_live_turn, job_conversation_id, list_active_conversation_jobs,
+    list_owned_assignments, normalize_project_path, now_iso, now_unix_ms, project_dispatch_commit,
+    project_dispatch_get, project_dispatch_list, project_dispatch_projects, read_conversation_doc,
+    record_delete, record_get, record_list, record_list_all, record_put,
+    resolve_conversation_model, router_home_path, sha256_hex, short_id, watchdog_home_path,
+    CoordinationContext, COORDINATION_BINDING_NAMESPACE, QUESTIONS_NAMESPACE,
 };
 use super::storage_tools::format_utc_iso8601;
 use super::tool_role_policy::SessionRole;
@@ -29,8 +30,59 @@ const INSTRUCTION_NAMESPACE: &str = "router.instruction.v1";
 const PORTFOLIO_NAMESPACE: &str = "router.portfolio.opportunity.v1";
 const CHANNELS_NAMESPACE: &str = "channels.v1";
 const WATCHDOG_SIGNALS_NAMESPACE: &str = "watchdog.signals.v1";
+const WATCHDOG_OPEN_SIGNALS_NAMESPACE: &str = "router.watchdog.open.v1";
 const WATCHDOG_RECHECKS_NAMESPACE: &str = "watchdog.rechecks.v1";
 const WATCHDOG_MESSAGES_NAMESPACE: &str = "watchdog.messages.v1";
+
+/// Explicit allowlist of reversible conversation/composer settings writable
+/// under the owner's standing delegation (`docs/ROUTER.md` R11 & R12).
+/// Internal authority/identity keys (`_globalRouter`, `externalRuntime`,
+/// `_conversationExecutionIdentity`, `projectPath`, etc.) are never admitted.
+const REVERSIBLE_OWNER_SETTINGS_ALLOWLIST: &[&str] = &[
+    "model",
+    "fallbackModel",
+    "preferredProviderId",
+    "workerModel",
+    "fastWorkerModel",
+    "reviewerModel",
+    "workerThinkingDepth",
+    "thinkingDepth",
+    "reasoningEffort",
+    "uiLang",
+    "autoTranslate",
+    "searchMode",
+    "memoryEnabled",
+    "browserEnabled",
+    "fetchEnabled",
+    "codeExecEnabled",
+    "imageGenEnabled",
+    "schedulerEnabled",
+];
+
+const REVERSIBLE_PROJECT_SETTINGS_ALLOWLIST: &[&str] = &[
+    "name",
+    "color",
+    "projectPaths",
+    "readOnlyPaths",
+    "collapsed",
+    "order",
+    "model",
+    "fallbackModel",
+    "preferredProviderId",
+    "workerModel",
+    "fastWorkerModel",
+    "reviewerModel",
+    "workerThinkingDepth",
+    "thinkingDepth",
+    "reasoningEffort",
+    "searchMode",
+    "memoryEnabled",
+    "browserEnabled",
+    "fetchEnabled",
+    "codeExecEnabled",
+    "imageGenEnabled",
+    "schedulerEnabled",
+];
 
 fn owner_prefixed_key(owner: u64, id: &str) -> String {
     let prefix = format!("{owner}:");
@@ -133,12 +185,11 @@ pub(super) fn tool_get_router_projects(cc: &CoordinationContext<'_>, args: &Valu
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let owner = cc.storage.owner_user_id;
-    let rows = match record_list(
+    let rows = match record_list_all(
         cc.storage.client,
         owner,
         COORDINATION_BINDING_NAMESPACE,
         Some(&format!("{owner}:")),
-        200,
     ) {
         Ok(r) => r,
         Err(err) => {
@@ -239,6 +290,34 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
             output: "Error: project_path must be an absolute directory path".into(),
             is_error: true,
         };
+    }
+
+    let reason = args
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let is_write_action = action != "get";
+    if is_write_action {
+        if let Err(detail) = check_owner_standing_delegation(cc.data_root, owner) {
+            append_owner_delegation_audit(
+                cc,
+                &format!("router_project.{action}"),
+                raw_path,
+                reason,
+                "refused_delegation_revoked",
+                json!({}),
+            );
+            return ToolRun::Finished {
+                output: json!({
+                    "ok": false,
+                    "error": "owner_delegation_revoked",
+                    "detail": detail,
+                })
+                .to_string(),
+                is_error: true,
+            };
+        }
     }
 
     match action {
@@ -441,19 +520,29 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
                 existing_ver.or(Some(0)),
                 &cc.storage.cmd_id(&format!("router-proj-bind:{conv_id}")),
             ) {
-                Ok(receipt) => ToolRun::Finished {
-                    output: json!({
-                        "ok": true,
-                        "action": action,
-                        "reprovisioned": existing_ver.is_some(),
-                        "project_path": norm,
-                        "conversation_id": conv_id,
-                        "title": title,
-                        "binding_revision": receipt.get("version"),
-                    })
-                    .to_string(),
-                    is_error: false,
-                },
+                Ok(receipt) => {
+                    append_owner_delegation_audit(
+                        cc,
+                        &format!("router_project.{action}"),
+                        &norm,
+                        reason,
+                        "ok",
+                        json!({"conversationId": conv_id, "reprovisioned": existing_ver.is_some()}),
+                    );
+                    ToolRun::Finished {
+                        output: json!({
+                            "ok": true,
+                            "action": action,
+                            "reprovisioned": existing_ver.is_some(),
+                            "project_path": norm,
+                            "conversation_id": conv_id,
+                            "title": title,
+                            "binding_revision": receipt.get("version"),
+                        })
+                        .to_string(),
+                        is_error: false,
+                    }
+                }
                 Err(err) => ToolRun::Finished {
                     output: format!("Error binding project coordinator: {err}"),
                     is_error: true,
@@ -513,8 +602,33 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
                 .or_else(|| args.get("settings"))
                 .and_then(Value::as_object)
             {
+                let mut rejected_keys = Vec::new();
                 for (k, v) in extra {
-                    updates.insert(k.clone(), v.clone());
+                    if REVERSIBLE_PROJECT_SETTINGS_ALLOWLIST.contains(&k.as_str()) {
+                        updates.insert(k.clone(), v.clone());
+                    } else {
+                        rejected_keys.push(k.clone());
+                    }
+                }
+                if !rejected_keys.is_empty() {
+                    append_owner_delegation_audit(
+                        cc,
+                        &format!("router_project.{action}"),
+                        &norm,
+                        reason,
+                        "refused_disallowed_setting",
+                        json!({"rejectedKeys": rejected_keys}),
+                    );
+                    return ToolRun::Finished {
+                        output: json!({
+                            "ok": false,
+                            "error": "disallowed_setting_keys",
+                            "rejected_keys": rejected_keys,
+                            "detail": "Only explicit reversible project/router settings may be updated under standing delegation.",
+                        })
+                        .to_string(),
+                        is_error: true,
+                    };
                 }
             }
             if updates.is_empty() {
@@ -534,10 +648,20 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
                 Some(&cc.storage.cmd_id(&format!("router-proj-cfg:{conv_id}"))),
                 None,
             ) {
-                Ok(_) => ToolRun::Finished {
-                    output: json!({"ok": true, "project_path": norm, "conversation_id": conv_id, "updated": updates}).to_string(),
-                    is_error: false,
-                },
+                Ok(_) => {
+                    append_owner_delegation_audit(
+                        cc,
+                        &format!("router_project.{action}"),
+                        &norm,
+                        reason,
+                        "ok",
+                        json!({"conversationId": conv_id, "updated": updates}),
+                    );
+                    ToolRun::Finished {
+                        output: json!({"ok": true, "project_path": norm, "conversation_id": conv_id, "updated": updates}).to_string(),
+                        is_error: false,
+                    }
+                }
                 Err(err) => ToolRun::Finished {
                     output: format!("Error updating project settings: {}", err.diagnostic()),
                     is_error: true,
@@ -615,17 +739,27 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
                 &cc.storage
                     .cmd_id(&format!("router-proj-state:{next_state}")),
             ) {
-                Ok(_) => ToolRun::Finished {
-                    output: json!({
-                        "ok": true,
-                        "action": action,
-                        "project_path": norm,
-                        "status": next_state,
-                        "project_lifecycle": dispatch_lifecycle,
-                    })
-                    .to_string(),
-                    is_error: false,
-                },
+                Ok(_) => {
+                    append_owner_delegation_audit(
+                        cc,
+                        &format!("router_project.{action}"),
+                        &norm,
+                        reason,
+                        "ok",
+                        json!({"status": next_state}),
+                    );
+                    ToolRun::Finished {
+                        output: json!({
+                            "ok": true,
+                            "action": action,
+                            "project_path": norm,
+                            "status": next_state,
+                            "project_lifecycle": dispatch_lifecycle,
+                        })
+                        .to_string(),
+                        is_error: false,
+                    }
+                }
                 Err(err) => ToolRun::Finished {
                     output: format!("Error updating project binding lifecycle: {err}"),
                     is_error: true,
@@ -678,12 +812,11 @@ fn find_proactive_question(
         return Ok(Some(direct["value"].clone()));
     }
     // Check router's own questions or other owner-prefixed records.
-    if let Ok(rows) = record_list(
+    if let Ok(rows) = record_list_all(
         client,
         owner,
         QUESTIONS_NAMESPACE,
         Some(&format!("{owner}:")),
-        100,
     ) {
         for row in rows {
             let v = &row["value"];
@@ -839,8 +972,11 @@ pub(super) fn tool_route_to_project(cc: &CoordinationContext<'_>, args: &Value) 
     let mut forwarded_images: Vec<Value> = Vec::new();
     let mut forwarded_attachments: Vec<Value> = Vec::new();
     let mut resolved_text: Option<String> = None;
+    let mut forward_as_human = false;
 
     // 1. Resolve `instruction_id` from durable `router.instruction.v1` storage.
+    // Per docs/ROUTER.md R4, standing instructions forward as nonhuman input
+    // (`virtual_user`) and never widen into fresh human authority.
     if let Some(iid) = instruction_id {
         let instr = match find_standing_instruction(cc.storage.client, owner, iid) {
             Ok(Some((_, doc, _))) => doc,
@@ -940,7 +1076,19 @@ pub(super) fn tool_route_to_project(cc: &CoordinationContext<'_>, args: &Value) 
         }
         resolved_text = Some(instr_text);
     } else {
-        // 2. Verify `source_turn_id` and `owner_excerpt` against stored Turn when available.
+        // 2. Verify `source_turn_id` or `source_steer_id` against durable owner
+        // input (`docs/ROUTER.md` R2). A model cannot mint human authority from
+        // free-text `owner_excerpt` alone without a verified human source.
+        if source_turn.is_none() && source_steer.is_none() {
+            return ToolRun::Finished {
+                output: json!({
+                    "error": "owner_source_required",
+                    "detail": "route_to_project requires `source_turn_id`, `source_steer_id`, or an active `instruction_id` (verbatim text alone cannot mint human authority).",
+                })
+                .to_string(),
+                is_error: true,
+            };
+        }
         if let Some(tid) = source_turn {
             forwarded.insert("turnId".into(), json!(tid));
             let turn_query = json!({
@@ -949,70 +1097,89 @@ pub(super) fn tool_route_to_project(cc: &CoordinationContext<'_>, args: &Value) 
                 "turn_id": tid,
                 "include_projection": true,
             });
-            if let Ok(turn_doc) =
-                cc.storage
-                    .client
-                    .query("turn.get", turn_query.as_object(), None, None)
-            {
-                if turn_doc.is_object() {
-                    let actor = turn_doc.get("actor").and_then(Value::as_str).unwrap_or("");
-                    if !actor.is_empty() && actor != "human" {
-                        return ToolRun::Finished {
-                            output: json!({
-                                "error": "source_turn_not_human",
-                                "source_turn_id": tid,
-                                "actor": actor,
-                                "detail": "Only the owner's own human turns may be forwarded as project authorization.",
-                            })
-                            .to_string(),
-                            is_error: true,
-                        };
-                    }
-                    let proj = turn_doc.get("projection").unwrap_or(&Value::Null);
-                    if proj
-                        .pointer("/origin/forwardedFrom")
-                        .is_some_and(|v| !v.is_null())
-                    {
-                        return ToolRun::Finished {
-                            output: json!({
-                                "error": "cannot_reforward",
-                                "source_turn_id": tid,
-                                "detail": "A forwarded turn cannot be forwarded again.",
-                            })
-                            .to_string(),
-                            is_error: true,
-                        };
-                    }
-                    let source_content = proj
-                        .get("originalContent")
-                        .or_else(|| proj.get("content"))
-                        .and_then(Value::as_str)
-                        .map(tofu_channels_router::router::relay_forwarding::strip_router_evidence)
-                        .unwrap_or_default();
-                    if let Some(imgs) = proj.get("images").and_then(Value::as_array) {
-                        forwarded_images.extend(imgs.iter().cloned());
-                    }
-                    if let Some(atts) = proj.get("attachments").and_then(Value::as_array) {
-                        forwarded_attachments.extend(atts.iter().cloned());
-                    }
-                    if let Some(excerpt) = owner_excerpt {
-                        if !source_content.is_empty() && !source_content.contains(excerpt) {
-                            return ToolRun::Finished {
-                                output: json!({
-                                    "error": "owner_excerpt_mismatch",
-                                    "source_turn_id": tid,
-                                    "detail": "owner_excerpt must be an exact verbatim substring of the owner's source turn.",
-                                })
-                                .to_string(),
-                                is_error: true,
-                            };
-                        }
-                        forwarded.insert("excerpt".into(), json!(sha256_hex(excerpt.as_bytes())));
-                        resolved_text = Some(excerpt.to_owned());
-                    } else if !source_content.trim().is_empty() {
-                        resolved_text = Some(source_content.trim().to_owned());
-                    }
+            let turn_doc = match cc.storage.client.query(
+                "turn.get",
+                turn_query.as_object(),
+                None,
+                None,
+            ) {
+                Ok(doc) if doc.is_object() => doc,
+                Ok(_) => {
+                    return ToolRun::Finished {
+                        output: json!({
+                            "error": "source_turn_not_found",
+                            "source_turn_id": tid,
+                            "detail": "The named source_turn_id does not exist in this conversation.",
+                        })
+                        .to_string(),
+                        is_error: true,
+                    };
                 }
+                Err(err) => {
+                    return ToolRun::Finished {
+                        output: format!("Error reading source_turn_id {tid}: {}", err.diagnostic()),
+                        is_error: true,
+                    };
+                }
+            };
+            let actor = turn_doc.get("actor").and_then(Value::as_str).unwrap_or("");
+            if actor != "human" {
+                return ToolRun::Finished {
+                    output: json!({
+                        "error": "source_turn_not_human",
+                        "source_turn_id": tid,
+                        "actor": actor,
+                        "detail": "Only the owner's own human turns may be forwarded as project authorization.",
+                    })
+                    .to_string(),
+                    is_error: true,
+                };
+            }
+            let proj = turn_doc.get("projection").unwrap_or(&Value::Null);
+            if proj
+                .pointer("/origin/forwardedFrom")
+                .is_some_and(|v| !v.is_null())
+            {
+                return ToolRun::Finished {
+                    output: json!({
+                        "error": "cannot_reforward",
+                        "source_turn_id": tid,
+                        "detail": "A forwarded turn cannot be forwarded again.",
+                    })
+                    .to_string(),
+                    is_error: true,
+                };
+            }
+            let source_content = proj
+                .get("originalContent")
+                .or_else(|| proj.get("content"))
+                .and_then(Value::as_str)
+                .map(tofu_channels_router::router::relay_forwarding::strip_router_evidence)
+                .unwrap_or_default();
+            if let Some(imgs) = proj.get("images").and_then(Value::as_array) {
+                forwarded_images.extend(imgs.iter().cloned());
+            }
+            if let Some(atts) = proj.get("attachments").and_then(Value::as_array) {
+                forwarded_attachments.extend(atts.iter().cloned());
+            }
+            if let Some(excerpt) = owner_excerpt {
+                if !source_content.is_empty() && !source_content.contains(excerpt) {
+                    return ToolRun::Finished {
+                        output: json!({
+                            "error": "owner_excerpt_mismatch",
+                            "source_turn_id": tid,
+                            "detail": "owner_excerpt must be an exact verbatim substring of the owner's source turn.",
+                        })
+                        .to_string(),
+                        is_error: true,
+                    };
+                }
+                forwarded.insert("excerpt".into(), json!(sha256_hex(excerpt.as_bytes())));
+                resolved_text = Some(excerpt.to_owned());
+                forward_as_human = true;
+            } else if !source_content.trim().is_empty() {
+                resolved_text = Some(source_content.trim().to_owned());
+                forward_as_human = true;
             }
         }
         if let Some(sid) = source_steer {
@@ -1020,14 +1187,116 @@ pub(super) fn tool_route_to_project(cc: &CoordinationContext<'_>, args: &Value) 
             forwarded
                 .entry("turnId".to_owned())
                 .or_insert_with(|| json!(source_turn.unwrap_or(sid)));
-        }
-        if resolved_text.is_none() {
-            if let Some(excerpt) = owner_excerpt {
-                forwarded
-                    .entry("turnId".to_owned())
-                    .or_insert_with(|| json!(cc.storage.call_id));
-                forwarded.insert("excerpt".into(), json!(sha256_hex(excerpt.as_bytes())));
-                resolved_text = Some(excerpt.to_owned());
+            // Verify the steer against durable `_userSteerInjects` on the router
+            // conversation's turns so a non-human steer can never be forwarded as
+            // human authority.
+            let find_steer_in_turn = |t: &Value| -> Option<Value> {
+                t.pointer("/projection/_userSteerInjects")
+                    .and_then(Value::as_array)
+                    .and_then(|steers| {
+                        steers.iter().find(|s| {
+                            s.get("commandId").and_then(Value::as_str) == Some(sid)
+                                || s.get("blockId")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|b| b.ends_with(sid))
+                        })
+                    })
+                    .cloned()
+            };
+            let steer_doc = source_turn
+                .and_then(|tid| {
+                    cc.storage
+                        .client
+                        .query(
+                            "turn.get",
+                            json!({
+                                "conversation_id": cc.storage.conversation_id,
+                                "user_id": owner,
+                                "turn_id": tid,
+                                "include_projection": true,
+                            })
+                            .as_object(),
+                            None,
+                            None,
+                        )
+                        .ok()
+                        .and_then(|t| find_steer_in_turn(&t))
+                })
+                .or_else(|| {
+                    cc.storage
+                        .client
+                        .query(
+                            "turn.list",
+                            json!({
+                                "conversation_id": cc.storage.conversation_id,
+                                "user_id": owner,
+                                "include_projection": true,
+                            })
+                            .as_object(),
+                            None,
+                            None,
+                        )
+                        .ok()
+                        .and_then(|res| {
+                            let turns = res
+                                .as_array()
+                                .or_else(|| res.get("items").and_then(Value::as_array))
+                                .or_else(|| res.get("turns").and_then(Value::as_array))?;
+                            turns.iter().rev().find_map(find_steer_in_turn)
+                        })
+                });
+            let Some(steer_rec) = steer_doc else {
+                return ToolRun::Finished {
+                    output: json!({
+                        "error": "source_steer_not_found",
+                        "source_steer_id": sid,
+                        "detail": "The named source_steer_id was not found on the current Turn.",
+                    })
+                    .to_string(),
+                    is_error: true,
+                };
+            };
+            let steer_actor = steer_rec
+                .pointer("/author/actor")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if steer_actor != "human" {
+                return ToolRun::Finished {
+                    output: json!({
+                        "error": "source_steer_not_human",
+                        "source_steer_id": sid,
+                        "actor": steer_actor,
+                        "detail": "Only a human mid-reply steer may be forwarded as project authorization.",
+                    })
+                    .to_string(),
+                    is_error: true,
+                };
+            }
+            let steer_text = steer_rec
+                .pointer("/author/text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if resolved_text.is_none() {
+                if let Some(excerpt) = owner_excerpt {
+                    if !steer_text.is_empty() && !steer_text.contains(excerpt) {
+                        return ToolRun::Finished {
+                            output: json!({
+                                "error": "owner_excerpt_mismatch",
+                                "source_steer_id": sid,
+                                "detail": "owner_excerpt must be an exact verbatim substring of the owner's steer.",
+                            })
+                            .to_string(),
+                            is_error: true,
+                        };
+                    }
+                    forwarded.insert("excerpt".into(), json!(sha256_hex(excerpt.as_bytes())));
+                    resolved_text = Some(excerpt.to_owned());
+                    forward_as_human = true;
+                } else if !steer_text.is_empty() {
+                    resolved_text = Some(steer_text.to_owned());
+                    forward_as_human = true;
+                }
             }
         }
     }
@@ -1140,18 +1409,24 @@ pub(super) fn tool_route_to_project(cc: &CoordinationContext<'_>, args: &Value) 
         .and_then(Value::as_str)
         .map(|k| format!("route-proj:{coord_conv}:{k}"))
         .unwrap_or_else(|| cc.storage.cmd_id(&format!("route-proj:{coord_conv}")));
+    let forward_actor = if forward_as_human {
+        "human"
+    } else {
+        "virtual_user"
+    };
+    let forward_queue_kind = if forward_as_human { "real" } else { "peer_msg" };
     match enqueue_or_steer_live_turn(
         cc.storage.client,
         owner,
         coord_conv,
         &full_text,
-        "human",
+        forward_actor,
         cfg,
         None,
         Some(msg_projection),
         false,
         true,
-        "real",
+        forward_queue_kind,
         &cmd,
     ) {
         Ok(res) => ToolRun::Finished {
@@ -1184,12 +1459,11 @@ pub(super) fn tool_router_portfolio(cc: &CoordinationContext<'_>, args: &Value) 
     let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
     let owner_prefix = format!("{owner}:");
     match action {
-        "list" => match record_list(
+        "list" => match record_list_all(
             cc.storage.client,
             owner,
             PORTFOLIO_NAMESPACE,
             Some(&owner_prefix),
-            100,
         ) {
             Ok(rows) => {
                 let items: Vec<Value> = rows
@@ -1378,12 +1652,11 @@ pub(super) fn tool_router_instruction_list(cc: &CoordinationContext<'_>, args: &
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let prefix = format!("{owner}:");
-    match record_list(
+    match record_list_all(
         cc.storage.client,
         owner,
         INSTRUCTION_NAMESPACE,
         Some(&prefix),
-        100,
     ) {
         Ok(rows) => {
             let items: Vec<Value> = rows
@@ -1487,8 +1760,18 @@ pub(super) fn tool_owner_settings(cc: &CoordinationContext<'_>, args: &Value) ->
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
     }
+    if cc.role != SessionRole::GlobalRouterL0 {
+        return ToolRun::RefusedBeforeEntry {
+            reason: "owner_settings requires GlobalRouterL0".into(),
+        };
+    }
     let owner = cc.storage.owner_user_id;
     let action = args.get("action").and_then(Value::as_str).unwrap_or("get");
+    let reason = args
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     let target_conv = cc
         .data_root
         .and_then(|root| {
@@ -1505,6 +1788,25 @@ pub(super) fn tool_owner_settings(cc: &CoordinationContext<'_>, args: &Value) ->
         .unwrap_or_else(|| cc.storage.conversation_id.to_owned());
 
     if matches!(action, "update" | "set") {
+        if let Err(detail) = check_owner_standing_delegation(cc.data_root, owner) {
+            append_owner_delegation_audit(
+                cc,
+                "owner_settings.update",
+                &target_conv,
+                reason,
+                "refused_delegation_revoked",
+                json!({}),
+            );
+            return ToolRun::Finished {
+                output: json!({
+                    "ok": false,
+                    "error": "owner_delegation_revoked",
+                    "detail": detail,
+                })
+                .to_string(),
+                is_error: true,
+            };
+        }
         let mut updates = Map::new();
         for (arg_k, set_k) in [
             ("model", "model"),
@@ -1526,8 +1828,33 @@ pub(super) fn tool_owner_settings(cc: &CoordinationContext<'_>, args: &Value) ->
             .or_else(|| args.get("settings"))
             .and_then(Value::as_object)
         {
+            let mut rejected_keys = Vec::new();
             for (k, v) in extra {
-                updates.insert(k.clone(), v.clone());
+                if REVERSIBLE_OWNER_SETTINGS_ALLOWLIST.contains(&k.as_str()) {
+                    updates.insert(k.clone(), v.clone());
+                } else {
+                    rejected_keys.push(k.clone());
+                }
+            }
+            if !rejected_keys.is_empty() {
+                append_owner_delegation_audit(
+                    cc,
+                    "owner_settings.update",
+                    &target_conv,
+                    reason,
+                    "refused_disallowed_setting",
+                    json!({"rejectedKeys": rejected_keys}),
+                );
+                return ToolRun::Finished {
+                    output: json!({
+                        "ok": false,
+                        "error": "disallowed_setting_keys",
+                        "rejected_keys": rejected_keys,
+                        "detail": "Only explicit reversible owner settings may be modified under standing delegation.",
+                    })
+                    .to_string(),
+                    is_error: true,
+                };
             }
         }
         if updates.is_empty() {
@@ -1549,10 +1876,20 @@ pub(super) fn tool_owner_settings(cc: &CoordinationContext<'_>, args: &Value) ->
             Some(&cc.storage.cmd_id("owner-settings")),
             None,
         ) {
-            Ok(_) => ToolRun::Finished {
-                output: json!({"ok": true, "updated": updates}).to_string(),
-                is_error: false,
-            },
+            Ok(_) => {
+                append_owner_delegation_audit(
+                    cc,
+                    "owner_settings.update",
+                    &target_conv,
+                    reason,
+                    "ok",
+                    json!({"updated": updates}),
+                );
+                ToolRun::Finished {
+                    output: json!({"ok": true, "updated": updates}).to_string(),
+                    is_error: false,
+                }
+            }
             Err(err) => ToolRun::Finished {
                 output: format!("Error updating owner settings: {}", err.diagnostic()),
                 is_error: true,
@@ -1666,12 +2003,11 @@ pub(super) fn tool_channel_threads(cc: &CoordinationContext<'_>, args: &Value) -
         None => format!("u{owner}/thread/"),
     };
 
-    let account_rows = match record_list(
+    let account_rows = match record_list_all(
         cc.storage.client,
         owner,
         CHANNELS_NAMESPACE,
         Some(&account_prefix),
-        32,
     ) {
         Ok(r) => r,
         Err(err) => {
@@ -2535,12 +2871,11 @@ pub(super) fn tool_channel_outbox(cc: &CoordinationContext<'_>, args: &Value) ->
         Some(t) => format!("u{owner}/outbox-active/{t}/"),
         None => format!("u{owner}/outbox-active/"),
     };
-    let active_rows = match record_list(
+    let active_rows = match record_list_all(
         cc.storage.client,
         owner,
         CHANNELS_NAMESPACE,
         Some(&active_prefix),
-        200,
     ) {
         Ok(r) => r,
         Err(err) => {
@@ -2585,12 +2920,11 @@ pub(super) fn tool_channel_outbox(cc: &CoordinationContext<'_>, args: &Value) ->
     if items.len() < limit
         && state_filter.is_some_and(|st| matches!(st, "sent" | "discarded" | "failed"))
     {
-        if let Ok(all_rows) = record_list(
+        if let Ok(all_rows) = record_list_all(
             cc.storage.client,
             owner,
             CHANNELS_NAMESPACE,
             Some(&format!("u{owner}/outbox/")),
-            200,
         ) {
             for row in all_rows {
                 let Some(item) = row.get("value").filter(|v| v.is_object()) else {
@@ -2920,21 +3254,26 @@ pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
         return refused;
     }
     let owner = cc.storage.owner_user_id;
-    let bindings = record_list(
+    let bindings = record_list_all(
         cc.storage.client,
         owner,
         COORDINATION_BINDING_NAMESPACE,
         Some(&format!("{owner}:")),
-        200,
     )
     .unwrap_or_default();
     let workers = list_owned_assignments(cc.storage.client, owner).unwrap_or_default();
-    let signals = record_list(
+    let live_signals = record_list_all(
         cc.storage.client,
         owner,
         WATCHDOG_SIGNALS_NAMESPACE,
-        None,
-        100,
+        Some("sig:"),
+    )
+    .unwrap_or_default();
+    let legacy_open_signals = record_list_all(
+        cc.storage.client,
+        owner,
+        WATCHDOG_OPEN_SIGNALS_NAMESPACE,
+        Some(&format!("{owner}:")),
     )
     .unwrap_or_default();
     let active_jobs = match list_active_conversation_jobs(cc.storage.client, owner, None) {
@@ -2990,12 +3329,11 @@ pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
 
     // Query real `channels.v1` account status + active/failed/unknown outbox items.
     let mut channel_accounts = Vec::new();
-    if let Ok(acc_rows) = record_list(
+    if let Ok(acc_rows) = record_list_all(
         cc.storage.client,
         owner,
         CHANNELS_NAMESPACE,
         Some(&format!("u{owner}/account/")),
-        32,
     ) {
         for row in acc_rows {
             let key = row["key"].as_str().unwrap_or("");
@@ -3013,12 +3351,11 @@ pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
     }
     let mut outbox_active = Vec::new();
     let mut outbox_issues = Vec::new();
-    if let Ok(active_rows) = record_list(
+    if let Ok(active_rows) = record_list_all(
         cc.storage.client,
         owner,
         CHANNELS_NAMESPACE,
         Some(&format!("u{owner}/outbox-active/")),
-        100,
     ) {
         for row in active_rows {
             let Some(item_id) = row["value"]["itemId"].as_str().filter(|s| !s.is_empty()) else {
@@ -3048,11 +3385,55 @@ pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
         }
     }
 
-    let open_signals: Vec<Value> = signals
-        .into_iter()
-        .filter_map(|r| r.get("value").cloned())
-        .filter(|s| s["status"].as_str() != Some("resolved"))
-        .collect();
+    let mut seen_signal_ids = std::collections::HashSet::new();
+    let mut open_signals: Vec<Value> = Vec::new();
+    for r in live_signals {
+        let Some(val) = r.get("value").filter(|v| v.is_object()) else {
+            continue;
+        };
+        if val["status"].as_str() == Some("resolved") {
+            continue;
+        }
+        let id = val
+            .get("id")
+            .or_else(|| val.get("signalId"))
+            .and_then(Value::as_str)
+            .or_else(|| r.get("key").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_owned();
+        if !id.is_empty() && seen_signal_ids.insert(id) {
+            open_signals.push(val.clone());
+        }
+    }
+    for r in legacy_open_signals {
+        let Some(val) = r.get("value").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let owner_ok = val
+            .get("owner")
+            .and_then(Value::as_u64)
+            .is_none_or(|o| o == owner);
+        if !owner_ok || val["status"].as_str() == Some("resolved") {
+            continue;
+        }
+        let id = val
+            .get("signalId")
+            .or_else(|| val.get("id"))
+            .and_then(Value::as_str)
+            .or_else(|| r.get("key").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_owned();
+        if !id.is_empty() && seen_signal_ids.insert(id) {
+            let mut enriched = val.clone();
+            if let Some(obj) = enriched.as_object_mut() {
+                obj.entry("storageKey".to_owned())
+                    .or_insert_with(|| r["key"].clone());
+                obj.entry("namespace".to_owned())
+                    .or_insert_with(|| json!(WATCHDOG_OPEN_SIGNALS_NAMESPACE));
+            }
+            open_signals.push(enriched);
+        }
+    }
     let active_workers: Vec<Value> = workers
         .iter()
         .map(|(_, doc, _)| doc.clone())
@@ -3097,7 +3478,11 @@ pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
             let mut board_in_progress = 0usize;
             let mut board_ready = 0usize;
             if let Ok(board_row) = record_get(cc.storage.client, owner, board_ns, &board_key) {
-                if let Some(tasks) = board_row["value"]["tasks"].as_array() {
+                let tasks_opt = board_row["value"]
+                    .pointer("/board/tasks")
+                    .or_else(|| board_row["value"].get("tasks"))
+                    .and_then(Value::as_array);
+                if let Some(tasks) = tasks_opt {
                     for t in tasks {
                         match t["status"].as_str().unwrap_or("") {
                             "in_progress" => board_in_progress += 1,
@@ -3172,26 +3557,76 @@ pub(super) fn tool_watchdog_resolve_signals(cc: &CoordinationContext<'_>, args: 
         .unwrap_or("resolved");
     let mut resolved = Vec::new();
     for id in ids {
-        if let Ok(row) = record_get(cc.storage.client, owner, WATCHDOG_SIGNALS_NAMESPACE, &id) {
-            if row.get("value").is_some_and(Value::is_object) {
-                let mut doc = row["value"].clone();
-                doc["status"] = json!("resolved");
-                doc["resolution"] = json!(resolution);
-                doc["resolved_at"] = json!(now_iso());
-                if record_put(
-                    cc.storage.client,
-                    owner,
-                    WATCHDOG_SIGNALS_NAMESPACE,
-                    &id,
-                    doc,
-                    row.get("version").and_then(Value::as_u64),
-                    &cc.storage.cmd_id(&format!("wd-resolve:{id}")),
-                )
-                .is_ok()
-                {
-                    resolved.push(id);
+        let mut closed_any = false;
+        // 1. Resolve in `watchdog.signals.v1` (accept both bare `sig:...` key and raw id).
+        let live_candidates: Vec<String> = if id.starts_with("sig:") {
+            vec![id.clone()]
+        } else {
+            vec![id.clone(), format!("sig:{id}")]
+        };
+        for key in live_candidates {
+            if let Ok(row) = record_get(cc.storage.client, owner, WATCHDOG_SIGNALS_NAMESPACE, &key)
+            {
+                if row.get("value").is_some_and(Value::is_object) {
+                    let mut doc = row["value"].clone();
+                    doc["status"] = json!("resolved");
+                    doc["resolution"] = json!(resolution);
+                    doc["resolved_at"] = json!(now_iso());
+                    if record_put(
+                        cc.storage.client,
+                        owner,
+                        WATCHDOG_SIGNALS_NAMESPACE,
+                        &key,
+                        doc,
+                        row.get("version").and_then(Value::as_u64),
+                        &cc.storage.cmd_id(&format!("wd-resolve:{key}")),
+                    )
+                    .is_ok()
+                    {
+                        closed_any = true;
+                    }
                 }
             }
+        }
+        // 2. Also resolve in `router.watchdog.open.v1` so every signal counted
+        // by `count_open_watchdog_signals` can be closed cleanly.
+        let open_candidates: Vec<String> = {
+            let mut v = vec![owner_prefixed_key(owner, &id)];
+            if v[0] != id {
+                v.push(id.clone());
+            }
+            v
+        };
+        for key in open_candidates {
+            if let Ok(row) = record_get(
+                cc.storage.client,
+                owner,
+                WATCHDOG_OPEN_SIGNALS_NAMESPACE,
+                &key,
+            ) {
+                if row.get("value").is_some_and(Value::is_object) {
+                    let mut doc = row["value"].clone();
+                    doc["status"] = json!("resolved");
+                    doc["resolution"] = json!(resolution);
+                    doc["resolved_at"] = json!(now_iso());
+                    if record_put(
+                        cc.storage.client,
+                        owner,
+                        WATCHDOG_OPEN_SIGNALS_NAMESPACE,
+                        &key,
+                        doc,
+                        row.get("version").and_then(Value::as_u64),
+                        &cc.storage.cmd_id(&format!("wd-resolve-open:{key}")),
+                    )
+                    .is_ok()
+                    {
+                        closed_any = true;
+                    }
+                }
+            }
+        }
+        if closed_any {
+            resolved.push(id);
         }
     }
     ToolRun::Finished {
@@ -3419,7 +3854,7 @@ fn drain_watchdog_messages_from_namespace(
     conversation_id: &str,
     out: &mut Vec<String>,
 ) {
-    let Ok(rows) = record_list(client, owner, namespace, Some(prefix), 64) else {
+    let Ok(rows) = record_list_all(client, owner, namespace, Some(prefix)) else {
         return;
     };
     for row in rows {
@@ -3657,6 +4092,11 @@ pub(super) fn tool_resume_stalled_continuation(
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
     }
+    if !matches!(cc.role, SessionRole::Watchdog | SessionRole::GlobalRouterL0) {
+        return ToolRun::RefusedBeforeEntry {
+            reason: "resume_stalled_continuation requires Watchdog or GlobalRouterL0".into(),
+        };
+    }
     let owner = cc.storage.owner_user_id;
     let reason = args
         .get("reason")
@@ -3683,6 +4123,26 @@ pub(super) fn tool_resume_stalled_continuation(
             is_error: true,
         };
     };
+    if let Err(detail) = check_owner_standing_delegation(cc.data_root, owner) {
+        append_owner_delegation_audit(
+            cc,
+            "resume_stalled_continuation",
+            &conv_id,
+            reason,
+            "refused_delegation_revoked",
+            json!({}),
+        );
+        return ToolRun::Finished {
+            output: json!({
+                "ok": false,
+                "error": "owner_delegation_revoked",
+                "conversation_id": conv_id,
+                "detail": detail,
+            })
+            .to_string(),
+            is_error: true,
+        };
+    }
     let active_jobs = match list_active_conversation_jobs(cc.storage.client, owner, Some(&conv_id))
     {
         Ok(jobs) => jobs,
@@ -3694,6 +4154,14 @@ pub(super) fn tool_resume_stalled_continuation(
         }
     };
     if !active_jobs.is_empty() {
+        append_owner_delegation_audit(
+            cc,
+            "resume_stalled_continuation",
+            &conv_id,
+            reason,
+            "skipped_already_running",
+            json!({}),
+        );
         return ToolRun::Finished {
             output: json!({"ok": false, "skipped": "already_running", "conversation_id": conv_id})
                 .to_string(),
@@ -3743,6 +4211,14 @@ pub(super) fn tool_resume_stalled_continuation(
     let text = format!(
         "[Watchdog Stalled-Lead Resume]\nReason: {reason}\nInspect pending Workers (`get_project_workers`) and your task board (`update_task_progress`), review any completed Worker results, or dispatch ready work."
     );
+    let resume_cmd = args
+        .get("idempotency_key")
+        .or_else(|| args.get("idempotencyKey"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|idem| format!("wd-resume:{conv_id}:{idem}"))
+        .unwrap_or_else(|| cc.storage.cmd_id(&format!("wd-resume:{conv_id}")));
     match enqueue_live_turn(
         cc.storage.client,
         owner,
@@ -3754,15 +4230,35 @@ pub(super) fn tool_resume_stalled_continuation(
         None,
         false,
         true,
-        &cc.storage.cmd_id(&format!("wd-resume:{conv_id}")),
+        &resume_cmd,
     ) {
-        Ok(res) => ToolRun::Finished {
-            output: json!({"ok": true, "resumed_conversation_id": conv_id, "attempt_id": res["attempt"]["attemptId"]}).to_string(),
-            is_error: false,
-        },
-        Err(err) => ToolRun::Finished {
-            output: format!("Error resuming stalled lead {conv_id}: {err}"),
-            is_error: true,
-        },
+        Ok(res) => {
+            append_owner_delegation_audit(
+                cc,
+                "resume_stalled_continuation",
+                &conv_id,
+                reason,
+                "resumed",
+                json!({"attemptId": res["attempt"]["attemptId"]}),
+            );
+            ToolRun::Finished {
+                output: json!({"ok": true, "resumed_conversation_id": conv_id, "attempt_id": res["attempt"]["attemptId"]}).to_string(),
+                is_error: false,
+            }
+        }
+        Err(err) => {
+            append_owner_delegation_audit(
+                cc,
+                "resume_stalled_continuation",
+                &conv_id,
+                reason,
+                "error",
+                json!({"detail": err}),
+            );
+            ToolRun::Finished {
+                output: format!("Error resuming stalled lead {conv_id}: {err}"),
+                is_error: true,
+            }
+        }
     }
 }

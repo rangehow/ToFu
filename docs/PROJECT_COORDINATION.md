@@ -220,6 +220,41 @@ reads plus tuning knobs prohibited by Principle 5) or suppressing the frontend
 banner on HTTP 503 (hides genuine storage outages instead of fixing error
 classification).
 
+### Lead execution, landing, worktree, and binding hardening (2026-12-12)
+
+- **Problem:** Non-DAG Coordinator wakes (`Worker Settlement Notice`, `[Project
+  message wake]`, `route_to_project`, Watchdog resumes) failed
+  `report_to_user` / `update_task_progress` because `execute_job.rs` only
+  attached `coordinator_report` scope when `dagCoordinatorWake == true`.
+  `delegate_project_work` wrote the assignment record *after* enqueuing the
+  Worker turn (creating a settlement race and leaking worktrees on enqueue
+  failure), used hardcoded queue priorities (`100`/`120`) instead of canonical
+  `tofu_contracts::turn_steer::QUEUE_PRIORITY_*`, and accepted LLM-supplied
+  `args["model"]` on native workers. `review_project_work(accept, land=true)`
+  used bare `git merge --no-ff` (failing when the canonical checkout had
+  unrelated dirty edits), silently dropped `record_put` errors, allowed
+  accepting a worktree with uncommitted edits as landed=false, and left managed
+  worker worktrees behind after terminal review.
+- **Decision:** Resolve `coordinator_report` binding from live
+  `project.coordination.binding.v1` on every bound Coordinator turn; persist
+  the `pending` assignment record before `enqueue_live_turn` (rolling back the
+  record and empty managed worktree on failure); use canonical
+  `QUEUE_PRIORITY_*` constants; resolve native worker models strictly from
+  owner-configured settings (`reviewerModel` / `fastWorkerModel` /
+  `workerModel` -> `modelOverride` -> `model`); publish worker branches through
+  `tofu_project::git_landing_engine::publication::land` (preserving unrelated
+  dirty edits under `index.lock` with crash-recovery journaling, with detached
+  HEAD fallback); refuse `accept + land=true` when the worktree has uncommitted
+  changes (`uncommitted_worktree_changes`); propagate `record_put` errors; and
+  reclaim clean managed worktrees (and merged branches via `git branch -d`) on
+  terminal accept/reject. Also skip `project.dispatch` DAG scans in
+  `poll_delegated_workers` when all requested IDs are direct `asgn-*`/`worker-*`
+  handles.
+- **Alternatives rejected:** Running `git stash` around bare `git merge`
+  (rejected: violates workspace safety and can clobber concurrent writers in the
+  shared checkout) or unconditionally force-deleting worktrees on review
+  (rejected: would destroy uncommitted worker edits before review catches them).
+
 ## Invariants
 
 - One Coordinator binding per project; one board; one dispatch authority.

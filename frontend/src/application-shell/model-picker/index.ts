@@ -6,7 +6,7 @@ import { planModelPicker } from './plan';
 import { createProviderMenu } from './provider-menu';
 import { renderModelRow, type ModelRowView } from './row';
 import { renderModelUnit } from './unit';
-import type { ModelPickerPorts, PickerModel } from './types';
+import { isExternalCliOnlyModel, type ModelPickerPorts, type PickerModel } from './types';
 export { projectExternalRuntimeCatalog, projectModelPickerCatalog } from './catalog';
 export type {
   ExternalRuntimeCatalogEntry, ExternalRuntimeSelection,
@@ -20,9 +20,12 @@ export function createModelPicker(ports: ModelPickerPorts) {
   const search = document.getElementById('presetDropdownSearchInput') as HTMLInputElement | null;
   let filter = createModelPickerFilter(), views: ModelRowView[] = [], generation = 0, selectionKey: string | null = null;
 
-  let catalog: PickerModel[] | null = null, recentKey: string | null = null;
+  let catalog: PickerModel[] | null = null, recentKey: string | null = null, coordinatorMode: boolean | null = null;
   function refreshOnOpen() {
-    if (catalog && JSON.stringify(ports.recentIds()) !== recentKey) populate(catalog);
+    const nextCoordinatorMode = Boolean(ports.isCoordinatorConversation?.());
+    if (catalog && (JSON.stringify(ports.recentIds()) !== recentKey || nextCoordinatorMode !== coordinatorMode)) {
+      populate(catalog);
+    }
     refreshSelection();
   }
   function refreshSelection() {
@@ -63,6 +66,7 @@ export function createModelPicker(ports: ModelPickerPorts) {
     if (scope.signal.aborted || !root || !Array.isArray(models)) return;
 
     catalog = models.slice(); recentKey = JSON.stringify(ports.recentIds());
+    coordinatorMode = Boolean(ports.isCoordinatorConversation?.());
     providers.close(); generation++; selectionKey = null; views = []; filter = createModelPickerFilter(); root.replaceChildren();
     const version = generation, plan = planModelPicker(models, ports);
     const row = (model: PickerModel, section: string, options = {}) => renderModelRow(model, section, options, ports, filter, views,
@@ -87,6 +91,14 @@ export function createModelPicker(ports: ModelPickerPorts) {
         if (!scope.signal.aborted && version === generation) { close(); ports.restartRuntime?.(); }
       };
       banner.append(text, update); root.append(banner);
+    }
+    if (coordinatorMode && models.some(isExternalCliOnlyModel)) {
+      const banner = document.createElement('div'); banner.className = 'ps-dd-hint';
+      const rawNotice = ports.text('modelPicker.coordinatorCliNotice');
+      banner.textContent = rawNotice && rawNotice !== 'modelPicker.coordinatorCliNotice'
+        ? rawNotice
+        : 'Local CLI models (OpenCode / Antigravity) cannot run in Coordinator conversations; pick a native model.';
+      root.append(banner);
     }
     if (plan.recents.length) { label(ports.text('toolbar.recentModels'), JSON.stringify(['recent'])); for (const model of plan.recents) root.append(row(model, JSON.stringify(['recent'])).element); }
     for (const group of plan.groups) {

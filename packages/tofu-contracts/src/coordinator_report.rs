@@ -41,6 +41,77 @@ impl ReportScope {
                 .iter()
                 .all(|field| settings.get(*field).is_none_or(|value| value == false))
     }
+
+    /// Whether a running attempt's stored `config` is authorized to act under
+    /// this `ReportScope`:
+    /// - Attended human attempts carry an explicit `ATTEMPT_SCOPE` that must
+    ///   match `self` verbatim.
+    /// - Unattended bound-Coordinator wakes (Worker settlement notices,
+    ///   project message wakes, DAG wakes, `route_to_project`, Watchdog
+    ///   resumes) carry no `ATTEMPT_SCOPE` (preserving `turn.create_pair` /
+    ///   `successor_scope` attended-turn guarantees) and must prove
+    ///   non-worker Coordinator wake provenance matching `self.project_path`;
+    ///   the storage authority still verifies the live fencing-token claim,
+    ///   main-lane `conversation_executor` attempt, and current
+    ///   `project.coordination.binding.v1` revision atomically.
+    pub fn authorizes_attempt_config(&self, config: &Value) -> bool {
+        if let Some(explicit) = config.get(ATTEMPT_SCOPE) {
+            return explicit == &json!(self);
+        }
+        if config
+            .get("_delegatedWorkerScope")
+            .is_some_and(Value::is_object)
+            || config
+                .get("dagNodeId")
+                .or_else(|| config.get("dag_node_id"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return false;
+        }
+        let role = config
+            .get("sessionRole")
+            .or_else(|| config.get("session_role"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        if matches!(
+            role.as_deref(),
+            Some("task_worker_l2" | "l2" | "task_worker")
+        ) {
+            return false;
+        }
+        let has_coordinator_wake_provenance = config.get("dagCoordinatorWake")
+            == Some(&Value::Bool(true))
+            || matches!(
+                role.as_deref(),
+                Some(
+                    "project_coordinator_l1"
+                        | "l1"
+                        | "project_coordinator"
+                        | "attended_project_coordinator"
+                        | "attended_coordinator"
+                        | "global_router_l0"
+                        | "l0"
+                        | "global_router"
+                        | "watchdog"
+                        | "router_watchdog"
+                )
+            );
+        if !has_coordinator_wake_provenance {
+            return false;
+        }
+        if let Some(cfg_path) = config
+            .get("projectPath")
+            .and_then(Value::as_str)
+            .map(|p| p.trim().trim_end_matches('/'))
+            .filter(|p| !p.is_empty())
+        {
+            if cfg_path != self.project_path.trim().trim_end_matches('/') {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// A successor cannot remove or replace the authority of its current source Attempt.
@@ -147,7 +218,7 @@ impl Publication {
     }
 
     pub fn authorized_attempt(&self, config: &Value) -> bool {
-        config.get(ATTEMPT_SCOPE) == Some(&json!(self.scope))
+        self.scope.authorizes_attempt_config(config)
     }
 
     pub fn receipt(&self, report_turn_id: &str) -> Value {
@@ -496,4 +567,63 @@ pub fn advances_read_pointer(current: &Value, proposed: &Value) -> bool {
         && current
             .iter()
             .all(|(field, value)| field == "readOrdinal" || proposed.get(field) == Some(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authorizes_attempt_config_accepts_attended_and_coordinator_wakes_and_rejects_workers() {
+        let scope = ReportScope {
+            owner: 1,
+            project_path: "/work/alpha".into(),
+            coordinator_id: "coordinator-alpha".into(),
+            binding_revision: 3,
+        };
+        assert!(scope.authorizes_attempt_config(&json!({
+            ATTEMPT_SCOPE: scope,
+        })));
+        assert!(!scope.authorizes_attempt_config(&json!({
+            ATTEMPT_SCOPE: {
+                "owner": 1,
+                "projectPath": "/work/alpha",
+                "coordinatorId": "coordinator-alpha",
+                "bindingRevision": 2,
+            },
+        })));
+        assert!(scope.authorizes_attempt_config(&json!({
+            "sessionRole": "project_coordinator_l1",
+            "projectPath": "/work/alpha/",
+        })));
+        assert!(scope.authorizes_attempt_config(&json!({
+            "dagCoordinatorWake": true,
+            "projectPath": "/work/alpha",
+        })));
+        // Ordinary chat without ATTEMPT_SCOPE or coordinator role fails closed.
+        assert!(!scope.authorizes_attempt_config(&json!({
+            "model": "deepseek",
+            "projectPath": "/work/alpha",
+        })));
+        // Delegated workers fail closed even if they carry projectPath or role strings.
+        assert!(!scope.authorizes_attempt_config(&json!({
+            "sessionRole": "project_coordinator_l1",
+            "_delegatedWorkerScope": {"assignmentId": "asgn-1"},
+            "projectPath": "/work/alpha",
+        })));
+        assert!(!scope.authorizes_attempt_config(&json!({
+            "sessionRole": "project_coordinator_l1",
+            "dagNodeId": "node-1",
+            "projectPath": "/work/alpha",
+        })));
+        assert!(!scope.authorizes_attempt_config(&json!({
+            "sessionRole": "task_worker_l2",
+            "projectPath": "/work/alpha",
+        })));
+        // Mismatched projectPath fails closed.
+        assert!(!scope.authorizes_attempt_config(&json!({
+            "sessionRole": "project_coordinator_l1",
+            "projectPath": "/work/beta",
+        })));
+    }
 }

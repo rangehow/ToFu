@@ -1813,3 +1813,638 @@ fn deliverable_8_coordinator_board_verifies_assignment_blockers_against_storage(
         "verified assignment blocker must NOT be rejected by blocker check: {good_blocker}"
     );
 }
+
+#[test]
+fn hardening_r5_worker_model_cross_project_and_transactional_worktree_landing() {
+    let owner = 109u64;
+    let db = IsolatedTofuDb::start("hardening-1", owner);
+    let client = db.client();
+    let root = temp_dir("hardening-1-data");
+    let proj_a = root.join("repo-a");
+    let proj_b = root.join("repo-b");
+    init_git_repo(&proj_a);
+    init_git_repo(&proj_b);
+    let proj_a_str = normalize_project_path(&proj_a.to_string_lossy());
+    let proj_b_str = normalize_project_path(&proj_b.to_string_lossy());
+
+    // Configure R5 model settings on Coordinator A (`workerModel` / `reviewerModel`).
+    client
+        .command(
+            "conversation.create",
+            json!({
+                "conv_id": "coord-a",
+                "user_id": owner,
+                "title": "Coord A",
+                "settings": {
+                    "projectPath": proj_a_str,
+                    "sessionRole": "project_coordinator_l1",
+                    "model": "lead-model",
+                    "workerModel": "configured-worker-model",
+                    "reviewerModel": "configured-reviewer-model",
+                },
+            })
+            .as_object(),
+            Some("create-coord-a"),
+            None,
+        )
+        .unwrap();
+    bind_project(&client, owner, &proj_a_str, "coord-a");
+    create_conv(
+        &client,
+        owner,
+        "coord-b",
+        &proj_b_str,
+        "project_coordinator_l1",
+    );
+    bind_project(&client, owner, &proj_b_str, "coord-b");
+    create_conv(&client, owner, "worker-b", &proj_b_str, "task_worker_l2");
+
+    let port_a = make_port(
+        Arc::clone(&client),
+        owner,
+        proj_a.clone(),
+        root.clone(),
+        "coord-a",
+        SessionRole::ProjectCoordinatorL1,
+    );
+
+    // 1. R5: LLM-supplied `args["model"]` MUST be ignored for native workers.
+    let (e, out) = call_tool(
+        &port_a,
+        "delegate_project_work",
+        json!({
+            "objective": "Implement feature X",
+            "title": "Feature X",
+            "project_path": proj_a_str,
+            "model": "rogue-llm-model",
+            "idempotency_key": "r5-worker-1",
+        }),
+    );
+    assert!(!e, "delegate_project_work failed: {out}");
+    let asgn_id = out["assignment_id"].as_str().unwrap().to_owned();
+    let worker_conv = out["worker_conversation_id"].as_str().unwrap().to_owned();
+    let worktree_path = PathBuf::from(out["workspace"].as_str().unwrap());
+    assert!(
+        worktree_path.exists(),
+        "worktree should exist at {}",
+        worktree_path.display()
+    );
+
+    let worker_doc = client
+        .query(
+            "conversation.get",
+            json!({"conv_id": worker_conv, "user_id": owner}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        worker_doc["metadata"]["settings"]["model"],
+        json!("configured-worker-model"),
+        "native worker must use owner-configured workerModel, not args.model: {worker_doc}"
+    );
+
+    // Review role uses `reviewerModel`.
+    let (e, rev_out) = call_tool(
+        &port_a,
+        "delegate_project_work",
+        json!({
+            "objective": "Audit feature X",
+            "title": "Audit X",
+            "role": "reviewer",
+            "project_path": proj_a_str,
+            "model": "rogue-llm-model",
+            "isolation": "none",
+            "idempotency_key": "r5-reviewer-1",
+        }),
+    );
+    assert!(!e, "reviewer delegate failed: {rev_out}");
+    let rev_conv = rev_out["worker_conversation_id"].as_str().unwrap();
+    let rev_doc = client
+        .query(
+            "conversation.get",
+            json!({"conv_id": rev_conv, "user_id": owner}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        rev_doc["metadata"]["settings"]["model"],
+        json!("configured-reviewer-model"),
+        "reviewer worker must resolve reviewerModel: {rev_doc}"
+    );
+
+    // 2. Cross-project `send_project_message` rejects targeting a non-lead Worker in project B.
+    let (e, cross_worker) = call_tool(
+        &port_a,
+        "send_project_message",
+        json!({
+            "conversation_id": "worker-b",
+            "subject": "Hi worker",
+            "body": "Unauthorized cross-project ping to non-lead worker",
+        }),
+    );
+    assert!(
+        e && cross_worker.to_string().contains("non-lead"),
+        "cross-project message to non-lead Worker must be refused: {cross_worker}"
+    );
+
+    // 3. Rebound former coordinator cannot send cross-project messages.
+    create_conv(
+        &client,
+        owner,
+        "coord-a-old",
+        &proj_a_str,
+        "project_coordinator_l1",
+    );
+    let stale_port = make_port(
+        Arc::clone(&client),
+        owner,
+        proj_a.clone(),
+        root.clone(),
+        "coord-a-old",
+        SessionRole::ProjectCoordinatorL1,
+    );
+    let (e, stale_send) = call_tool(
+        &stale_port,
+        "send_project_message",
+        json!({
+            "conversation_id": "coord-b",
+            "subject": "Spoofed",
+            "body": "Stale coordinator cross-project send",
+        }),
+    );
+    assert!(
+        e && stale_send.to_string().contains("bound project lead"),
+        "rebound former coordinator must be refused cross-project send: {stale_send}"
+    );
+
+    // 4. Worker leaves uncommitted dirty file -> `review_project_work(accept, land=true)` MUST refuse.
+    fs::write(
+        worktree_path.join("feature_x.txt"),
+        "feature x implementation\n",
+    )
+    .unwrap();
+    let (e, dirty_review) = call_tool(
+        &port_a,
+        "review_project_work",
+        json!({
+            "assignment_id": asgn_id,
+            "action": "accept",
+            "land": true,
+        }),
+    );
+    assert!(
+        e && dirty_review["error"] == json!("uncommitted_worktree_changes"),
+        "accept+land must refuse dirty uncommitted worker worktree: {dirty_review}"
+    );
+    assert!(
+        worktree_path.exists(),
+        "dirty worktree must NOT be deleted on refusal"
+    );
+
+    // 5. Commit in worker worktree AND add an UNRELATED dirty edit in canonical checkout `proj_a`.
+    //    `review_project_work(accept, land=true)` must publish via `git_landing_engine::publication::land`,
+    //    preserve the unrelated dirty edit, land `feature_x.txt`, and reclaim the clean managed worktree!
+    for args in [
+        &["add", "feature_x.txt"][..],
+        &["commit", "-m", "Add feature X"][..],
+    ] {
+        let status = Command::new("git")
+            .current_dir(&worktree_path)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+    fs::write(
+        proj_a.join("unrelated_dirty.txt"),
+        "keep my concurrent local edit\n",
+    )
+    .unwrap();
+
+    let (e, landed) = call_tool(
+        &port_a,
+        "review_project_work",
+        json!({
+            "assignment_id": asgn_id,
+            "action": "accept",
+            "land": true,
+        }),
+    );
+    assert!(!e, "review_project_work accept+land failed: {landed}");
+    assert_eq!(landed["landed"], json!(true), "{landed}");
+    assert_eq!(
+        landed["worktree_cleanup"]["cleaned"],
+        json!(true),
+        "{landed}"
+    );
+    assert_eq!(
+        landed["worktree_cleanup"]["branch_deleted"],
+        json!(true),
+        "{landed}"
+    );
+    assert_eq!(
+        fs::read_to_string(proj_a.join("feature_x.txt")).unwrap(),
+        "feature x implementation\n"
+    );
+    assert_eq!(
+        fs::read_to_string(proj_a.join("unrelated_dirty.txt")).unwrap(),
+        "keep my concurrent local edit\n",
+        "unrelated dirty edit in canonical checkout must be preserved"
+    );
+    assert!(
+        !worktree_path.exists(),
+        "clean managed worker worktree must be reclaimed after landing"
+    );
+}
+
+#[test]
+fn hardening_watchdog_dual_namespaces_delegation_gates_route_r2_r4_and_unattended_board() {
+    let owner = 110u64;
+    let db = IsolatedTofuDb::start("hardening-2", owner);
+    let client = db.client();
+    let root = temp_dir("hardening-2-data");
+    let proj = root.join("repo-gamma");
+    init_git_repo(&proj);
+    let proj_str = normalize_project_path(&proj.to_string_lossy());
+
+    let router_home = router_home_path(&root, owner);
+    let watchdog_home = watchdog_home_path(&root, owner);
+    fs::create_dir_all(&router_home).unwrap();
+    fs::create_dir_all(&watchdog_home).unwrap();
+
+    create_conv(
+        &client,
+        owner,
+        "router-l0",
+        &router_home,
+        "global_router_l0",
+    );
+    bind_project(&client, owner, &router_home, "router-l0");
+    create_conv(&client, owner, "watchdog-conv", &watchdog_home, "watchdog");
+    bind_project(&client, owner, &watchdog_home, "watchdog-conv");
+    create_conv(
+        &client,
+        owner,
+        "coord-gamma",
+        &proj_str,
+        "project_coordinator_l1",
+    );
+    let gamma_rev = bind_project(&client, owner, &proj_str, "coord-gamma");
+
+    let router_port = make_port(
+        Arc::clone(&client),
+        owner,
+        PathBuf::from(&router_home),
+        root.clone(),
+        "router-l0",
+        SessionRole::GlobalRouterL0,
+    );
+    let watchdog_port = make_port(
+        Arc::clone(&client),
+        owner,
+        PathBuf::from(&watchdog_home),
+        root.clone(),
+        "watchdog-conv",
+        SessionRole::Watchdog,
+    );
+
+    // 1. Watchdog snapshot reads BOTH `watchdog.signals.v1` and `router.watchdog.open.v1`,
+    //    AND reads `/board/tasks` (`stalled_board: true`), and `watchdog_resolve_signals` closes BOTH!
+    record_put(
+        &client,
+        owner,
+        "watchdog.signals.v1",
+        "sig:live-1",
+        json!({"id": "sig:live-1", "status": "open", "summary": "Live fault"}),
+        None,
+        "seed-wd-live-1",
+    )
+    .unwrap();
+    record_put(
+        &client,
+        owner,
+        "router.watchdog.open.v1",
+        &format!("{owner}:legacy-2"),
+        json!({"id": "legacy-2", "status": "open", "summary": "Legacy open signal"}),
+        None,
+        "seed-wd-legacy-2",
+    )
+    .unwrap();
+    let scope = tofu_contracts::coordinator_report::ReportScope {
+        owner,
+        project_path: proj_str.clone(),
+        coordinator_id: "coord-gamma".to_owned(),
+        binding_revision: gamma_rev,
+    };
+    let board_key = tofu_contracts::coordinator_board::head_key(&scope, |s| {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(s.as_bytes()))
+    });
+    record_put(
+        &client,
+        owner,
+        tofu_contracts::coordinator_board::namespace(),
+        &board_key,
+        json!({
+            "scope": scope,
+            "board": {
+                "revision": 1,
+                "updatedAt": 1_700_000_000_000u64,
+                "summary": "Waiting on work",
+                "tasks": [{"title": "Pending task", "status": "in_progress"}],
+            },
+            "taskKeys": ["pending-task"],
+        }),
+        None,
+        "seed-stalled-board",
+    )
+    .unwrap();
+
+    let (e, snap) = call_tool(&watchdog_port, "watchdog_snapshot", json!({}));
+    assert!(!e, "watchdog_snapshot failed: {snap}");
+    assert_eq!(
+        snap["open_signals"].as_array().map(Vec::len),
+        Some(2),
+        "must merge both namespaces: {snap}"
+    );
+    let gamma_row = snap["leads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["conversation_id"] == json!("coord-gamma"))
+        .expect("coord-gamma in snapshot");
+    assert_eq!(
+        gamma_row["stalled"],
+        json!(true),
+        "must detect in_progress task under /board/tasks: {gamma_row}"
+    );
+
+    let (e, resolved) = call_tool(
+        &watchdog_port,
+        "watchdog_resolve_signals",
+        json!({"signal_ids": ["sig:live-1", "legacy-2"], "resolution": "cleared"}),
+    );
+    assert!(!e, "watchdog_resolve_signals failed: {resolved}");
+    assert_eq!(
+        resolved["resolved"].as_array().unwrap().len(),
+        2,
+        "{resolved}"
+    );
+    let (_, snap_after) = call_tool(&watchdog_port, "watchdog_snapshot", json!({}));
+    assert_eq!(
+        snap_after["open_signals"].as_array().map(Vec::len),
+        Some(0),
+        "{snap_after}"
+    );
+
+    // 2. Settings allowlist + standing delegation + audit on `owner_settings` & `router_project`.
+    let (e, bad_owner_setting) = call_tool(
+        &router_port,
+        "owner_settings",
+        json!({"action": "update", "updates": {"api_key": "forged"}}),
+    );
+    assert!(
+        e && bad_owner_setting["error"] == json!("disallowed_setting_keys"),
+        "disallowed owner setting must fail closed: {bad_owner_setting}"
+    );
+    let (e, bad_proj_setting) = call_tool(
+        &router_port,
+        "router_project",
+        json!({"action": "update_settings", "project_path": proj_str, "settings": {"api_key": "rogue"}}),
+    );
+    assert!(
+        e && bad_proj_setting["error"] == json!("disallowed_setting_keys"),
+        "disallowed project setting must fail closed: {bad_proj_setting}"
+    );
+
+    // Revoke standing delegation and verify `owner_settings`, `router_project`, and `resume_stalled_continuation` refuse.
+    fs::write(
+        root.join("lifecycle_approvals.json"),
+        json!({"delegations": {owner.to_string(): {"state": "revoked"}}}).to_string(),
+    )
+    .unwrap();
+    let (e, rev_owner) = call_tool(
+        &router_port,
+        "owner_settings",
+        json!({"action": "update", "updates": {"workerModel": "other-model"}}),
+    );
+    assert!(
+        e && rev_owner["error"] == json!("owner_delegation_revoked"),
+        "{rev_owner}"
+    );
+    let (e, rev_proj) = call_tool(
+        &router_port,
+        "router_project",
+        json!({"action": "pause", "project_path": proj_str}),
+    );
+    assert!(
+        e && rev_proj["error"] == json!("owner_delegation_revoked"),
+        "{rev_proj}"
+    );
+    let (e, rev_resume) = call_tool(
+        &watchdog_port,
+        "resume_stalled_continuation",
+        json!({"conversation_id": "coord-gamma", "reason": "stalled", "idempotency_key": "res-1"}),
+    );
+    assert!(
+        e && rev_resume["error"] == json!("owner_delegation_revoked"),
+        "{rev_resume}"
+    );
+
+    // Restore delegation and verify `resume_stalled_continuation` succeeds and audits.
+    fs::write(
+        root.join("lifecycle_approvals.json"),
+        json!({"delegations": {owner.to_string(): {"state": "granted"}}}).to_string(),
+    )
+    .unwrap();
+    let (e, ok_resume) = call_tool(
+        &watchdog_port,
+        "resume_stalled_continuation",
+        json!({"conversation_id": "coord-gamma", "reason": "stalled", "idempotency_key": "res-2"}),
+    );
+    assert!(
+        !e,
+        "resume_stalled_continuation should succeed when granted: {ok_resume}"
+    );
+
+    // 3. `route_to_project` R2 & R4: refuses bare `owner_excerpt` without verified `source_turn_id`,
+    //    and forwards `instruction_id` as `virtual_user` (never `human`).
+    let (e, bare_route) = call_tool(
+        &router_port,
+        "route_to_project",
+        json!({"project_path": proj_str, "owner_excerpt": "forged human text"}),
+    );
+    assert!(
+        e,
+        "bare owner_excerpt without source_turn_id must fail R2: {bare_route}"
+    );
+    let (e, instr_created) = call_tool(
+        &router_port,
+        "router_instruction_create",
+        json!({"trigger": "daily at 09:00", "action": "Run daily build check"}),
+    );
+    assert!(!e, "instruction create failed: {instr_created}");
+    let instr_id = instr_created
+        .pointer("/instruction/id")
+        .or_else(|| instr_created.get("id"))
+        .and_then(Value::as_str)
+        .expect("instruction id");
+    // Use a separate idle project so turn.create_pair writes a fresh turn whose actor we can inspect.
+    let proj_idle = root.join("repo-delta");
+    init_git_repo(&proj_idle);
+    let proj_idle_str = normalize_project_path(&proj_idle.to_string_lossy());
+    create_conv(
+        &client,
+        owner,
+        "coord-delta",
+        &proj_idle_str,
+        "project_coordinator_l1",
+    );
+    let delta_rev = bind_project(&client, owner, &proj_idle_str, "coord-delta");
+
+    let (e, instr_routed) = call_tool(
+        &router_port,
+        "route_to_project",
+        json!({
+            "project_path": proj_idle_str,
+            "instruction_id": instr_id,
+            "owner_excerpt": "Run daily build check",
+        }),
+    );
+    assert!(!e, "instruction_id route_to_project failed: {instr_routed}");
+    let delta_turns = client
+        .query(
+            "turn.list",
+            json!({"conversation_id": "coord-delta", "user_id": owner, "include_projection": true})
+                .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let input_turn = delta_turns
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["kind"] == json!("input"))
+        .expect("input turn on coord-delta");
+    assert_eq!(
+        input_turn["actor"],
+        json!("virtual_user"),
+        "R4: instruction_id forward MUST use virtual_user, never human: {input_turn}"
+    );
+
+    // 4. End-to-end unattended bound-Coordinator wake committing `update_task_progress`
+    //    directly into real `tofu-db` (NO `_coordinatorReportScope` on `turn.create_pair`!).
+    let reply_turn = delta_turns
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["kind"] == json!("reply"))
+        .expect("reply turn on coord-delta");
+    let reply_turn_id = reply_turn["turnId"].as_str().unwrap().to_owned();
+    let reply_attempt_id = reply_turn["currentAttemptId"].as_str().unwrap().to_owned();
+    let claim = client
+        .command(
+            "worker_job.claim_next",
+            json!({
+                "user_id": owner,
+                "task_kinds": ["conversation-attempt"],
+                "worker_id": "test-resident",
+                "lease_ms": 60_000,
+                "now_ms": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64,
+            })
+            .as_object(),
+            Some("claim-delta-unattended"),
+            None,
+        )
+        .unwrap();
+    let delta_task_id = claim["taskId"].as_str().unwrap().to_owned();
+    let delta_fence = claim["fencingToken"].as_u64().unwrap();
+    // Claim could pick coord-gamma's earlier resume job first; loop until we claim coord-delta's task.
+    let (delta_task_id, delta_fence) = if claim["payload"]["conversationId"] == json!("coord-delta")
+    {
+        (delta_task_id, delta_fence)
+    } else {
+        let next = client
+            .command(
+                "worker_job.claim_next",
+                json!({
+                    "user_id": owner,
+                    "task_kinds": ["conversation-attempt"],
+                    "worker_id": "test-resident",
+                    "lease_ms": 60_000,
+                    "now_ms": std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64,
+                })
+                .as_object(),
+                Some("claim-delta-unattended-2"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            next["payload"]["conversationId"],
+            json!("coord-delta"),
+            "{next}"
+        );
+        (
+            next["taskId"].as_str().unwrap().to_owned(),
+            next["fencingToken"].as_u64().unwrap(),
+        )
+    };
+    client
+        .command(
+            "turn.attempt.start",
+            json!({
+                "user_id": owner,
+                "attempt_id": reply_attempt_id,
+                "task_id": delta_task_id,
+                "worker_claim": {"worker_id": "test-resident", "fencing_token": delta_fence},
+            })
+            .as_object(),
+            Some("start-delta-unattended"),
+            None,
+        )
+        .unwrap();
+
+    let mut delta_port =
+        ProductionToolPort::new(proj_idle.clone(), owner, delta_task_id, None, None)
+            .with_storage(Arc::clone(&client), "coord-delta".to_owned())
+            .with_data_root(root.clone())
+            .with_session_role(SessionRole::ProjectCoordinatorL1);
+    delta_port.coordinator_report = Some(super::coordinator_report::Binding {
+        accepts_files: false,
+        accepts_board_updates: true,
+        accepts_board_deadlines: false,
+        scope: tofu_contracts::coordinator_report::ReportScope {
+            owner,
+            project_path: proj_idle_str.clone(),
+            coordinator_id: "coord-delta".to_owned(),
+            binding_revision: delta_rev,
+        },
+        turn_id: reply_turn_id,
+        attempt_id: reply_attempt_id,
+        worker_claim: tofu_contracts::coordinator_report::WorkerClaim {
+            worker_id: "test-resident".to_owned(),
+            fencing_token: delta_fence,
+        },
+    });
+    let (e, board_ok) = call_tool(
+        &delta_port,
+        "update_task_progress",
+        json!({
+            "summary": "Committed from unattended project wake",
+            "tasks": [{"title": "Run daily build check", "status": "in_progress"}],
+        }),
+    );
+    assert!(
+        !e,
+        "unattended bound-Coordinator wake MUST succeed committing board update: {board_ok}"
+    );
+}

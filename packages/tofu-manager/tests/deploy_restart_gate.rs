@@ -34,10 +34,8 @@ fn script(name: &str) -> PathBuf {
 }
 
 fn scratch(label: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "tofu-restart-gate-{label}-{}",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("tofu-restart-gate-{label}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&path);
     let _ = fs::remove_file(&path);
     fs::create_dir_all(&path).unwrap();
@@ -225,5 +223,10 @@ fn a_409_for_another_digest_is_retried_once() {
         "the single retry after a busy 409 must be able to accept the restart: {}",
         report(&out)
     );
-    assert_eq!(fs::read_to_string(&counter).unwrap_or_default(), "2", "{}", report(&out));
+    assert_eq!(
+        fs::read_to_string(&counter).unwrap_or_default(),
+        "2",
+        "{}",
+        report(&out)
+    );
 }

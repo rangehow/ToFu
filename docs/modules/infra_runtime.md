@@ -343,6 +343,52 @@ had left unproven). `show` reports the re-derivation in its summary and its
 not a way to bless a release that failed a real check — only to record the
 evidence a bookkeeping abort never collected.
 
+### Is the `history` append-only? Now a question with an answer
+
+"`reverify` never rewrites an earlier entry" was a promise about a writer, not
+evidence about a receipt. The 2026-12-12 audit asked whether the original
+`failed` entry (`deploy aborted: Supervisor /restart failed with HTTP 200 (curl
+exit 23)`) had been *preserved* by `reverify` and could only answer "present and
+byte-identical to the `previousFailure` snapshot" — no pre-reverify copy existed
+anywhere on disk, so any writer could have rewritten that entry and the receipt
+would still have read `verified`.
+
+Every entry written from now on carries `prevSha256`: the SHA-256 of the
+previous entry's *canonical serialization*, and `null` on the first entry of a
+`history`. Canonical means the entry object alone (no trailing newline) with
+object keys sorted by the byte order of their UTF-8 encoding, no insignificant
+whitespace, JSON-only string escapes with non-ASCII left as raw UTF-8, and
+integers only — a float is rejected rather than hashed, because `serde_json`
+writes `1.0` where JavaScript writes `1` and the two writers must produce the
+same bytes for the same content. `packages/tofu-manager/src/deploy_receipt.rs`
+owns that definition (`canonical_history_entry`, `history_entry_sha256`,
+`append_history_entry`); `deploy_receipt.sh`'s `canonicalJson`/`entrySha256`
+reproduce it, and the tests write an entry with the shell, rebuild the same
+content in Rust and compare hashes, then append with the Rust writer and require
+the shell's reader to accept it.
+
+`deploy_receipt.sh verify-chain [--release-root DIR | --release-dir DIR] [--json]`
+recomputes the trail from the entry bytes and writes nothing:
+
+| line | exit | meaning |
+| --- | --- | --- |
+| `chain: ok (N entries)` | 0 | every entry names the hash of the one before it, first is `null` |
+| `chain: unanchored-prefix (K)` | 0 | the first K entries carry no hash this document can check (written before the chain, or dropped by the 40-entry history limit): nothing about them is proven, nothing is contradicted |
+| `chain: BROKEN at index I (expected prevSha256 A, found B)` | 5 | entry I names a hash that is not the entry in front of it — rewritten, reordered or emptied |
+
+Nothing is back-filled. Every receipt already on disk, including the live one,
+has no `prevSha256` and reports `chain: unanchored-prefix (6)` — evidence nobody
+has — and `verify-chain` never rewrites a receipt it reads. The reader end is
+enforced, not advisory: a broken chain makes the receipt `unverified`
+(`history-chain-broken`) in both readers and appears as
+`historyChain.status: "broken"` in `releaseVerification`. It is checked last, so
+it can only demote a receipt that would otherwise read `verified` and never mask
+the reason the deploy recorded. The chain proves the entries it covers were not
+rewritten *after the next entry was written*; the newest entry — and a
+whole-file rewrite that recomputes every link — still needs a copy outside the
+receipt to be compared against, which is why `previousFailure` and the log line
+stay useful.
+
 ### A published manager is not the executing manager
 
 `--manager` publishes `data/releases/manager/<sha256>/tofu-manager` and points

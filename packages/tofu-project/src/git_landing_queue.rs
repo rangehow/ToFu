@@ -62,13 +62,39 @@ fn mq_doc_unbound(doc: &Value) -> bool {
     doc["targetRef"].is_null() || field(doc, "targetCheckout").is_empty()
 }
 
-/// The checkout that owns a queue document bootstrapped from `common`: the
-/// configured integration checkout when it belongs to this repository,
-/// otherwise the repository's own canonical (main worktree) checkout.
-fn mq_bootstrap_checkout(common: &Path, env: &HashMap<String, String>) -> Result<PathBuf, String> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+/// Where a bootstrapped document takes its target checkout from. The two paths
+/// have different consequences, so the caller reports which one it used
+/// instead of binding silently: a configured integration checkout is the
+/// dedicated checkout the service drives, while the canonical checkout is the
+/// only owner left when nothing is configured (and is the checkout
+/// `open_service` refuses to drive, so the queued intent may wait for a
+/// non-service driver).
+#[derive(Clone, Copy)]
+enum MqBootstrapSource {
+    Configured,
+    Canonical,
+}
+
+impl MqBootstrapSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Configured => "configured integration checkout",
+            Self::Canonical => "canonical checkout, no integration checkout configured",
+        }
+    }
+}
+
+/// The checkout that owns a queue document bootstrapped from `common`, with the
+/// path it came from: the configured integration checkout when it belongs to
+/// this repository, otherwise the repository's own canonical (main worktree)
+/// checkout.
+fn mq_bootstrap_checkout(
+    common: &Path,
+    env: &HashMap<String, String>,
+) -> Result<(PathBuf, MqBootstrapSource), String> {
+    let mut configured: Vec<PathBuf> = Vec::new();
     for key in ["TOFU_INTEGRATION_CHECKOUTS", "TOFU_INTEGRATION_CHECKOUT"] {
-        candidates.extend(
+        configured.extend(
             env.get(key)
                 .map(String::as_str)
                 .unwrap_or_default()
@@ -78,11 +104,15 @@ fn mq_bootstrap_checkout(common: &Path, env: &HashMap<String, String>) -> Result
                 .map(PathBuf::from),
         );
     }
-    candidates.push(PathBuf::from(wt_main_worktree(&common.to_string_lossy())));
+    let canonical = PathBuf::from(wt_main_worktree(&common.to_string_lossy()));
     let shared = common
         .canonicalize()
         .unwrap_or_else(|_| common.to_path_buf());
-    for candidate in candidates {
+    let candidates = configured
+        .into_iter()
+        .map(|checkout| (checkout, MqBootstrapSource::Configured))
+        .chain(std::iter::once((canonical, MqBootstrapSource::Canonical)));
+    for (candidate, source) in candidates {
         let Ok(checkout) = candidate.canonicalize() else {
             continue;
         };
@@ -90,7 +120,7 @@ fn mq_bootstrap_checkout(common: &Path, env: &HashMap<String, String>) -> Result
             continue;
         };
         if found.canonicalize().unwrap_or(found) == shared {
-            return Ok(checkout);
+            return Ok((checkout, source));
         }
     }
     Err(format!(
@@ -272,8 +302,14 @@ impl LandingQueue {
             // repository that was never bound to a queue and a document without
             // target metadata are the same state. Bootstrap it exactly as
             // `open` does instead of reporting configuration that never existed.
-            let checkout = mq_bootstrap_checkout(Path::new(common.as_ref()), &env)
+            let (checkout, source) = mq_bootstrap_checkout(Path::new(common.as_ref()), &env)
                 .map_err(|detail| mq_bootstrap_err(&path, detail))?;
+            eprintln!(
+                "tofu: bootstrapped the merge queue document {} for {} ({})",
+                path.display(),
+                checkout.display(),
+                source.as_str()
+            );
             Self::open(&checkout, env)
                 .map_err(|error| mq_bootstrap_err(&path, mq_error_detail(error)))?
         } else {
@@ -928,6 +964,37 @@ printf '{"commandId":"%s","disposition":"replayed"}\n' "$id"
         assert_eq!(doc["targetRef"], json!("refs/heads/main"));
         assert_eq!(doc["targetCheckout"], json!(main.to_str().unwrap()));
         assert!(!field(&doc, "targetCheckout").is_empty());
+    }
+
+    #[test]
+    fn a_configured_integration_checkout_is_preferred_over_the_canonical_checkout() {
+        let root = TempDirGuard::new("tofu-merge-queue-test-").unwrap();
+        let (main, writer) = repository(&root);
+        let integration = root.path().join("integration");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-qb",
+                "integration",
+                integration.to_str().unwrap(),
+            ],
+        );
+        let integration = integration.canonicalize().unwrap();
+        let mut configured = env();
+        configured.insert(
+            "TOFU_INTEGRATION_CHECKOUT".into(),
+            integration.to_str().unwrap().into(),
+        );
+
+        LandingQueue::checkpoint(&writer, "conversation", 1, configured)
+            .expect("a configured integration checkout owns the bootstrapped document");
+
+        let doc: Value = serde_json::from_slice(&fs::read(queue_document(&main)).unwrap()).unwrap();
+        assert_eq!(doc["targetCheckout"], json!(integration.to_str().unwrap()));
+        assert_eq!(doc["targetRef"], json!("refs/heads/integration"));
+        assert_ne!(doc["targetCheckout"], json!(main.to_str().unwrap()));
     }
 
     #[test]

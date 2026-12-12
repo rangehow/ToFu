@@ -240,11 +240,15 @@ A repository that was never bound to a queue has no document at all. The first
 `integration_checkpoint` then creates `tofu-merge-queue.json` exactly as
 startup does, binding `targetRef` to the target branch and `targetCheckout` to
 the configured integration checkout (`TOFU_INTEGRATION_CHECKOUTS` /
-`TOFU_INTEGRATION_CHECKOUT`) when it belongs to that repository, otherwise to
-the repository's canonical checkout. A document that is present and bound is
-never rewritten. Only a bootstrap that genuinely cannot run (no checkout to
-bind, or a Git directory that refuses the write) is refused, and that refusal
-names the cause instead of reporting a missing configuration.
+`TOFU_INTEGRATION_CHECKOUT`) when one belongs to that repository, otherwise to
+the repository's canonical checkout. The bootstrap names the checkout it bound
+and says which of the two it used, so the fallback is never silent: a canonical
+binding is the developer's own checkout, which `open_service` will not drive, so
+that queued intent is only merged by a driver run on it directly. A document
+that is present and bound is never rewritten. Only a bootstrap that genuinely
+cannot run (no checkout to bind, or a Git directory that refuses the write) is
+refused, and that refusal names the cause instead of reporting a missing
+configuration.
 
 The driver reconciles at startup and rechecks for durable changes after one
 second of idle time, including changes made while it was stopped. Startup

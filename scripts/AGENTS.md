@@ -66,7 +66,7 @@ revision, the exact cargo argv, the `--locked` bit, every artifact sha256).
 `deploy_local.sh --reuse-build <receipt>` publishes those bytes and re-hashes
 them first; it refuses by name (`build-stale-source`, `build-artifact-mismatch`,
 `build-not-locked`, `build-provider-mismatch`, `build-receipt-incomplete`,
-`build-receipt-malformed`, `build-receipt-missing`, exits 20-26) instead of
+`build-receipt-malformed`, `build-receipt-missing`, exits 20-27) instead of
 rebuilding, because a build that was verified and a binary that ships must be the
 same object. Both commands are the same one-liners:
 
@@ -77,3 +77,18 @@ same object. Both commands are the same one-liners:
 
 `bash tests/deploy_local_reuse_build.test.sh` drives both in a throwaway git
 project, red against the pre-change deploy via `DEPLOY_LOCAL_OVERRIDE`.
+
+Restart status capture — same conditions (stubs on a scratch `PATH`, ports 1/2,
+nothing built, published or restarted). It drives the shipped `deploy_local.sh`
+end to end so a `200` that curl printed before dying still reaches a `verified`
+receipt, and it fails if any `scripts/*.sh` `-w '%{http_code}'` capture puts an
+`|| echo` fallback inside the substitution (the `200000` defect):
+
+```sh
+node --test tests/deploy_restart_status_capture.test.cjs
+```
+
+`DEPLOY_SCRIPTS_DIR=<copy of scripts/>` points it at a mutated copy, which is how
+its header produces the red run. The gate's own accept/refuse matrix is
+`packages/tofu-manager/tests/deploy_restart_gate.rs`
+(`cargo test --locked --offline -p tofu-manager --test deploy_restart_gate`).

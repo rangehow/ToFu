@@ -18,6 +18,7 @@ use tofu_storage_client::StorageV2Client;
 use super::storage_tools::{format_utc_iso8601, storage_err_run, StorageToolContext};
 use super::tool_role_policy::{human_gate_refusal, SessionRole};
 use crate::engine::cancel::CancelToken;
+use crate::engine::cancel_cause::{self, CancelActor, CancelRecord};
 use crate::engine::resident::ActiveTurnRegistry;
 use crate::engine::types::ToolRun;
 
@@ -974,6 +975,15 @@ pub(super) struct CoordinationContext<'a> {
     pub channel_outbox_wake: Option<&'a ChannelOutboxWake>,
 }
 
+impl CoordinationContext<'_> {
+    /// Who is calling this tool: the coordinator conversation, its Turn and the
+    /// tool name. The runtime already knows all three, so a caller never passes
+    /// them — every state-changing tool records them instead of trusting prose.
+    pub(super) fn actor(&self, tool: &str) -> CancelActor {
+        CancelActor::new(self.storage.conversation_id, self.storage.turn_id, tool)
+    }
+}
+
 pub(super) fn effective_project_path(cc: &CoordinationContext<'_>, args: &Value) -> String {
     args.get("project_path")
         .or_else(|| args.get("projectPath"))
@@ -1461,8 +1471,10 @@ pub fn settle_delegated_worker_turn(
         _ => "failed",
     };
 
+    let mut cancellation: Option<String> = None;
     if let Ok(Some((stored_key, mut doc, version))) = find_assignment(client, owner, assignment_id)
     {
+        cancellation = cancellation_attribution(&doc);
         if let Some(obj) = doc.as_object_mut() {
             obj.entry("owner".to_owned())
                 .or_insert_with(|| json!(owner));
@@ -1551,6 +1563,9 @@ pub fn settle_delegated_worker_turn(
     if let Some(err) = error_detail {
         notice.push_str(&format!("\nError: {err}"));
     }
+    if let Some(cancellation) = cancellation.as_deref() {
+        notice.push_str(&format!("\nCancellation: {cancellation}"));
+    }
     if !excerpt.is_empty() {
         notice.push_str(&format!("\n\nWorker final output:\n{excerpt}"));
     }
@@ -1574,6 +1589,32 @@ pub fn settle_delegated_worker_turn(
         "peer_msg",
         &wake_cmd,
     );
+}
+
+/// The cancellation a Coordinator settlement reads: the structured cause and
+/// actor recorded by `cancel_project_work`, the persisted prose for a record
+/// written before that contract, and nothing when the attempt was stopped by
+/// something other than a cancellation.
+fn cancellation_attribution(doc: &Value) -> Option<String> {
+    if let Some(cause) = doc.get("cancel_cause").and_then(Value::as_str) {
+        let actor = doc
+            .get("cancel_actor")
+            .and_then(CancelActor::from_json)
+            .unwrap_or_else(|| CancelActor::new("", "", cancel_cause::CANCEL_TOOL));
+        let note = doc.get("cancel_note").and_then(Value::as_str).unwrap_or("");
+        return Some(CancelRecord::new(cause, actor, note).render());
+    }
+    let raw = doc
+        .get("cancel_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if let Some(record) = cancel_cause::parse(raw) {
+        return Some(record.render());
+    }
+    // A legacy row carries prose where this contract carries a cause; label it
+    // so a reader can never mistake a caller's sentence for a code-defined stop.
+    (!raw.is_empty()).then(|| format!("legacy caller note: {raw}"))
 }
 
 pub(super) fn list_owned_assignments(
@@ -2021,10 +2062,28 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
             is_error: true,
         };
     };
-    let reason = args
+    // A cancellation is machine-readable: a closed cause set, the actor the
+    // runtime already knows, and the caller's prose kept as a separate note.
+    // `reason` stays optional and a bare prose call records `unspecified`
+    // rather than an absent cause.
+    let cause = match cancel_cause::normalize_cause(args.get("cause").and_then(Value::as_str)) {
+        Ok(cause) => cause,
+        Err(refused) => {
+            return ToolRun::Finished {
+                output: format!("Error: cancel_project_work {refused}"),
+                is_error: true,
+            };
+        }
+    };
+    let note = args
         .get("reason")
+        .or_else(|| args.get("note"))
         .and_then(Value::as_str)
-        .unwrap_or("coordinator_cancel");
+        .unwrap_or("");
+    let record = CancelRecord::new(cause, cc.actor(cancel_cause::CANCEL_TOOL), note);
+    // The abort reason the attempt and every reader resolve: cause plus actor,
+    // never the caller's sentence.
+    let reason = record.encode();
     let (key, mut doc, version) =
         match find_assignment(cc.storage.client, cc.storage.owner_user_id, lookup.trim()) {
             Ok(Some(v)) => v,
@@ -2034,11 +2093,19 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
                     cc.storage.owner_user_id,
                     lookup.trim(),
                     cc.registry,
-                    reason,
+                    &reason,
                     &cc.storage.cmd_id("cancel-work"),
                 ) {
                     Ok(res) => ToolRun::Finished {
-                        output: json!({"ok": true, "cancel": res}).to_string(),
+                        output: json!({
+                            "ok": true,
+                            "status": "cancelled",
+                            "cancel_cause": record.cause,
+                            "cancel_actor": record.actor.to_json(),
+                            "cancel_note": record.note,
+                            "cancel": res,
+                        })
+                        .to_string(),
                         is_error: false,
                     },
                     Err(err) => ToolRun::Finished {
@@ -2064,7 +2131,7 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
         cc.storage.owner_user_id,
         &worker_conv,
         cc.registry,
-        reason,
+        &reason,
         &cc.storage.cmd_id(&format!("cancel-work:{assignment_id}")),
     ) {
         Ok(res) => res,
@@ -2076,7 +2143,14 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
         }
     };
     doc["status"] = json!("cancelled");
+    // Additive: the rendered structured reason keeps the existing `cancel_reason`
+    // key readable, while `cancel_cause`/`cancel_actor`/`cancel_note` make the
+    // who and the why machine-readable. Rows written before this contract keep
+    // their prose in `cancel_reason` and read back as legacy.
     doc["cancel_reason"] = json!(reason);
+    doc["cancel_cause"] = json!(record.cause);
+    doc["cancel_actor"] = record.actor.to_json();
+    doc["cancel_note"] = json!(record.note);
     doc["updated_at"] = json!(now_iso());
     let _ = record_put(
         cc.storage.client,
@@ -2094,6 +2168,9 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
             "assignment_id": assignment_id,
             "worker_conversation_id": worker_conv,
             "status": "cancelled",
+            "cancel_cause": record.cause,
+            "cancel_actor": record.actor.to_json(),
+            "cancel_note": record.note,
             "cancel": cancel_res,
         })
         .to_string(),

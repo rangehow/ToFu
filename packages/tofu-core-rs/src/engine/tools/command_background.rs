@@ -243,6 +243,7 @@ fn poll_owned(
             owner_user_id: port.owner_user_id,
             conversation_id: conversation,
             task_id: &port.task_id,
+            turn_id: &port.task_id,
             call_id: "",
             frame_id: 0,
             pending_subframe_folds: None,

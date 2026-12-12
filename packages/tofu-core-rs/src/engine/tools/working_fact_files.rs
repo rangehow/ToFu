@@ -34,6 +34,11 @@ pub(super) struct TaskSources {
 }
 
 impl TaskSources {
+    /// The Turn this scope was bound to; the actor recorded for a tool effect.
+    pub(super) fn turn_id(&self) -> &str {
+        &self.turn
+    }
+
     pub(super) fn new(
         tenant: Option<String>,
         turn: String,

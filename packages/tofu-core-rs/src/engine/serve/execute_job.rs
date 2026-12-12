@@ -369,7 +369,7 @@ fn wake_global_router_after_relay(ctx: &ServeContext, reservation: &Value, relay
             "input_actor": "virtual_user",
             "input_kind": "notice",
             "dispatch_worker": true,
-            "dispatch_mode": "conversation_executor",
+            "dispatch_mode": tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,
             "require_lane_idle": true,
             "reject_if_human_queued": false,
             "input_projection": {
@@ -4242,7 +4242,10 @@ pub(super) fn drain_next_queued_turn(
     pair_payload.insert("input_kind".into(), json!("input"));
     pair_payload.insert("input_projection".into(), Value::Object(input_projection));
     pair_payload.insert("dispatch_worker".into(), json!(true));
-    pair_payload.insert("dispatch_mode".into(), json!("conversation_executor"));
+    pair_payload.insert(
+        "dispatch_mode".into(),
+        json!(tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE),
+    );
     pair_payload.insert("require_lane_idle".into(), json!(true));
     pair_payload.insert("reject_if_human_queued".into(), json!(false));
     if is_human {

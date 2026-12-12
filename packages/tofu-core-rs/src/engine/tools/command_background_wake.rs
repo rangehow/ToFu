@@ -212,7 +212,7 @@ pub(super) fn admit(
         .unwrap_or(1);
     let payload = json!({
         "user_id":storage.owner_id(),"conversation_id":conversation,"command_id":id,
-        "dispatch_mode":"conversation_executor","dispatch_worker":true,
+        "dispatch_mode":tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,"dispatch_worker":true,
         "require_lane_idle":true,"reject_if_human_queued":true,"lane_id":"main",
         "kind":"reply","input_actor":"human","output_actor":"assistant","now":now,
         "input_projection":{"content":BATCH_PROMPT,"timestamp":now,

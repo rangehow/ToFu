@@ -1477,11 +1477,12 @@ pub(super) fn compile_turn(
                     _ => "turn.create_pair: text field must be a short string".to_owned(),
                 })),
             };
+            use tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE;
             let mut dispatch_mode = defaulted_text("dispatch_mode", "", 64)?;
             let planner_dispatch =
                 dispatch_mode == tofu_contracts::conversation_dispatch::PLANNER_DISPATCH_MODE;
             if planner_dispatch {
-                dispatch_mode = "conversation_executor".to_owned();
+                dispatch_mode = CONVERSATION_EXECUTOR_DISPATCH_MODE.to_owned();
             }
             let project_birth = if dispatch_mode == crate::turn::project_birth::MODE {
                 let birth = crate::turn::project_birth::Request::parse(&payload).ok_or(Fence(
@@ -1492,10 +1493,10 @@ pub(super) fn compile_turn(
             } else {
                 None
             };
-            if !matches!(dispatch_mode.as_str(), "" | "conversation_executor") {
-                return Err(Fence(
-                    "turn.create_pair: unsupported dispatch_mode".to_owned(),
-                ));
+            if !dispatch_mode.is_empty() && dispatch_mode != CONVERSATION_EXECUTOR_DISPATCH_MODE {
+                return Err(Fence(format!(
+                    "turn.create_pair: unsupported dispatch_mode {dispatch_mode:?}"
+                )));
             }
             let lane_id = defaulted_text("lane_id", "main", 256)?;
             let input_actor = defaulted_text("input_actor", "human", 32)?;
@@ -1690,14 +1691,24 @@ pub(super) fn compile_turn(
             // (no executor could ever claim it). Normalize the declaration and
             // keep the fence for genuine conflicts: an unsupported dispatch mode
             // or a real queue binding on worker dispatch.
-            if dispatch_worker && dispatch_mode.is_empty() {
-                dispatch_mode = "conversation_executor".to_owned();
+            // `resolved_dispatch_mode` is the one contract both authorities and
+            // every producer read, so the pair cannot drift apart again.
+            dispatch_mode = tofu_contracts::conversation_dispatch::resolved_dispatch_mode(
+                &dispatch_mode,
+                dispatch_worker,
+            )
+            .to_owned();
+            if dispatch_worker && dispatch_mode != CONVERSATION_EXECUTOR_DISPATCH_MODE {
+                return Err(Fence(format!(
+                    "turn.create_pair: dispatch_worker needs dispatch_mode {CONVERSATION_EXECUTOR_DISPATCH_MODE:?}, not {dispatch_mode:?}"
+                )));
             }
-            if dispatch_worker
-                && (dispatch_mode != "conversation_executor" || queue_binding.is_some())
-            {
+            if dispatch_worker && queue_binding.is_some() {
+                // Keep the documented refusal phrase the behaviour tests pin
+                // ("...requires conversation_executor dispatch without a queue
+                // binding") and state why the queued Turn is not lost.
                 return Err(Fence(
-                    "turn.create_pair: dispatch_worker requires conversation_executor dispatch without a queue binding".to_owned(),
+                    "turn.create_pair: dispatch_worker requires conversation_executor dispatch without a queue binding; the queued Turn dispatches when its queue row drains".to_owned(),
                 ));
             }
             let output_kind = defaulted_text("kind", "reply", 128)?;

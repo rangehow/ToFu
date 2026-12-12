@@ -267,13 +267,18 @@ pub(super) fn evaluate_and_record_boot_history(
     let prev_classification = restart_forensics::classify(
         &restart_forensics::ExitObservation::from_record(&prev_last_run),
     );
-    // A previous run that left only its boot placeholder recorded no verdict, so
-    // it must never be *read* as one:
-    //  * its process is still alive (planned-restart overlap: the old engine is
-    //    draining while this one boots) → it stays in flight, not a crash;
-    //  * its process is gone → this successor is the only witness left, so it
-    //    closes the record with the specific finding that no exit evidence
-    //    survived, instead of inheriting an "unclear" crash guess forever.
+    // A previous run that left only a placeholder (its boot marker, or the
+    // shutdown-intent marker a SIGTERM writes while it is still draining)
+    // recorded no verdict, so it must never be *read* as one. Three cases:
+    //  * it declared a shutdown intent and its process is still alive (planned
+    //    restart overlap: the old engine is draining while this one boots) → it
+    //    stays in flight and never counts toward the crash-loop guard;
+    //  * it declared a shutdown intent and its process is gone → it stopped
+    //    because it was asked to, so the successor names that planned stop as
+    //    clean instead of inheriting a crash;
+    //  * it declared nothing and its process is gone → the successor observed
+    //    the one available fact, that no exit evidence survived, and settles
+    //    `crash` / `vanished_no_exit_evidence`.
     let prev_placeholder =
         prev_classification.is_none() && restart_forensics::is_boot_placeholder(&prev_last_run);
     let prev_still_alive = prev_placeholder
@@ -281,8 +286,25 @@ pub(super) fn evaluate_and_record_boot_history(
             .get("pid")
             .and_then(Value::as_u64)
             .is_some_and(|pid| pid_is_live(pid as u32));
+    let prev_shutting_down =
+        prev_placeholder && restart_forensics::is_shutdown_intent(&prev_last_run);
     let prev_last_run = if prev_placeholder && !prev_still_alive {
-        restart_forensics::settle_vanished_run(&prev_last_run, now_unix_ms())
+        if prev_shutting_down {
+            // The predecessor's own clean-shutdown record is missing, so this
+            // boot is the first witness of a stop that was asked for. The drain
+            // budget it ran under is what separates "the stop landed inside its
+            // window" from "the drain blew the deadline".
+            let drain_budget_ms = crate::engine::restart_drain::DrainBudget::from_env()
+                .max_wait
+                .as_millis() as u64;
+            restart_forensics::settle_shutdown_intent_run(
+                &prev_last_run,
+                now_unix_ms(),
+                drain_budget_ms,
+            )
+        } else {
+            restart_forensics::settle_vanished_run(&prev_last_run, now_unix_ms())
+        }
     } else {
         prev_last_run
     };
@@ -347,11 +369,11 @@ pub(super) fn evaluate_and_record_boot_history(
             // `inFlight` + `placeholder` say exactly that, and nothing else.
             // `verdict` / `reason` first appear once there is evidence about how
             // the run ended (`record_exit_evidence` from the supervisor or the
-            // panic hook, `record_shutdown_intent` on a signal, the clean-shutdown
-            // record on a graceful exit, or `settle_vanished_run` when a
-            // successor finds this pid gone with no evidence at all). Stamping
-            // `"crash"` / `"unclear"` here made every healthy, serving engine
-            // read as a crash for its whole lifetime.
+            // panic hook, the clean-shutdown record on a graceful exit, or
+            // `settle_vanished_run` when a successor finds this pid gone with no
+            // evidence at all). Stamping `"crash"` / `"unclear"` here made
+            // every healthy, serving engine read as a crash for its whole
+            // lifetime.
             "inFlight": true,
             "placeholder": true,
         }
@@ -836,9 +858,11 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         let stop_fn = Arc::clone(&trigger_shutdown);
         let intent_root = config.data_root.clone();
         signals::SignalGuard::install(move || {
-            // Runs on the signal-watcher thread: name the signal NOW so a drain
-            // that is itself killed still says `sigterm_shutdown_unfinished`
-            // rather than `unclear`.
+            // Runs on the signal-watcher thread, while this process is still
+            // alive and draining: record only the INTENT (which stop was
+            // requested), never a verdict. The outcome is settled by the
+            // clean-shutdown record when the drain finishes, by exit evidence if
+            // a supervisor saw how we died, or by the successor.
             let stop_token = match signals::stop_signal() {
                 Some(libc::SIGINT) => "sigint",
                 Some(libc::SIGTERM) => "sigterm",
@@ -1608,6 +1632,212 @@ mod restart_guard_tests {
             json!("vanished_no_exit_evidence")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Seed the restart history the way previous boots left it: `stamps` recent
+    /// start timestamps plus the predecessor's `lastRun` record.
+    fn seed_prior_boots(dir: &Path, stamps: &[u64], last_run: Value) {
+        fs::write(
+            dir.join(RESTART_HISTORY_FILE),
+            serde_json::to_string(&json!({
+                "version": 1,
+                "recentStartMs": stamps,
+                "lastRun": last_run,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// A predecessor that stopped cleanly, so the seeded boots below stay below
+    /// the storm threshold until the run under test supplies the crash.
+    fn clean_stop_record(pid: u32, started_at_ms: u64) -> Value {
+        json!({
+            "pid": pid,
+            "startedAtMs": started_at_ms,
+            "verdict": "clean",
+            "reason": "deploy",
+        })
+    }
+
+    #[test]
+    fn a_draining_predecessor_after_sigterm_stays_in_flight_and_never_trips_the_storm() {
+        let base = 1_700_000_000_000u64;
+        let dir = history_dir("intent-live");
+        // This test process stands in for the still-live predecessor: its pid is
+        // certainly live, and no server is started.
+        let live = std::process::id();
+        seed_prior_boots(
+            &dir,
+            &[base, base + 1_000, base + 2_000],
+            clean_stop_record(dead_pid(), base),
+        );
+        // A 4th boot inside the 120 s window: the storm gate is armed, so any
+        // crash verdict from here on stands automatic resume down.
+        assert!(
+            evaluate_and_record_boot_history(&dir, live, base + 3_000).is_none(),
+            "the 4th boot of a still-running predecessor is not a storm"
+        );
+        // SIGTERM arrives: the process records what it *intends*, then drains.
+        restart_forensics::record_shutdown_intent(&dir, live, base + 3_000, "sigterm");
+        let intent = read_run(&dir, "lastRun");
+        assert_eq!(intent["shuttingDown"], json!(true), "{intent}");
+        assert_eq!(intent["intent"], json!("sigterm"), "{intent}");
+        assert!(
+            intent.get("verdict").is_none(),
+            "a draining process must not read as a crash: {intent}"
+        );
+
+        // The successor boots while the predecessor is still draining (the
+        // common case: the drain window is 5 s by default, up to 30 s).
+        let guard = evaluate_and_record_boot_history(&dir, 4_000_003, base + 9_000);
+        assert!(
+            guard.is_none(),
+            "a planned restart must never pause automatic resume: {guard:?}"
+        );
+        let still_running = read_run(&dir, "previousRun");
+        assert_eq!(still_running["inFlight"], json!(true), "{still_running}");
+        assert_eq!(
+            still_running["shuttingDown"],
+            json!(true),
+            "{still_running}"
+        );
+        assert!(
+            still_running.get("verdict").is_none(),
+            "it is in flight, not a crash: {still_running}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_successor_settles_a_declared_stop_as_clean_instead_of_a_crash_loop() {
+        let base = 1_700_000_000_000u64;
+        let dir = history_dir("intent-gone");
+        let gone = dead_pid();
+        seed_prior_boots(
+            &dir,
+            &[base, base + 1_000, base + 2_000],
+            clean_stop_record(dead_pid(), base),
+        );
+        assert!(
+            evaluate_and_record_boot_history(&dir, gone, base + 3_000).is_none(),
+            "the 4th boot arms the storm gate without firing it"
+        );
+        // SIGTERM arrives, the drain starts, and the process is gone before the
+        // successor boots (drain finished, or the stop landed inside its budget).
+        restart_forensics::record_shutdown_intent(&dir, gone, base + 3_000, "sigterm");
+        let guard = evaluate_and_record_boot_history(&dir, 4_000_004, base + 9_000);
+        assert!(
+            guard.is_none(),
+            "a planned stop must never stand automatic resume down: {guard:?}"
+        );
+        let settled = read_run(&dir, "previousRun");
+        assert_eq!(settled["verdict"], json!("clean"), "{settled}");
+        assert_eq!(settled["reason"], json!("stopped_for_restart"), "{settled}");
+        assert_eq!(settled["intent"], json!("sigterm"), "{settled}");
+        assert_eq!(settled["observedBy"], json!("successor"), "{settled}");
+        assert!(settled["finishedAtMs"].is_u64(), "{settled}");
+        assert!(settled.get("inFlight").is_none(), "{settled}");
+        assert!(settled.get("shuttingDown").is_none(), "{settled}");
+
+        // A drain that blew its deadline is still a planned stop, named as such
+        // rather than as a crash (40 s past the request is beyond every budget).
+        let slow_dir = history_dir("intent-timeout");
+        let slow = dead_pid();
+        seed_prior_boots(
+            &slow_dir,
+            &[base, base + 1_000, base + 2_000],
+            clean_stop_record(dead_pid(), base),
+        );
+        evaluate_and_record_boot_history(&slow_dir, slow, base + 3_000);
+        restart_forensics::record_shutdown_intent(&slow_dir, slow, base + 3_000, "sigterm");
+        let mut state: Value =
+            serde_json::from_str(&fs::read_to_string(slow_dir.join(RESTART_HISTORY_FILE)).unwrap())
+                .unwrap();
+        state["lastRun"]["shutdownRequestedAtMs"] = json!(now_unix_ms() - 40_000);
+        fs::write(
+            slow_dir.join(RESTART_HISTORY_FILE),
+            serde_json::to_string(&state).unwrap(),
+        )
+        .unwrap();
+        let timeout_guard = evaluate_and_record_boot_history(&slow_dir, 4_000_005, base + 9_000);
+        assert!(
+            timeout_guard.is_none(),
+            "a timed-out drain is a planned stop, not a crash loop: {timeout_guard:?}"
+        );
+        let timed_out = read_run(&slow_dir, "previousRun");
+        assert_eq!(timed_out["verdict"], json!("clean"), "{timed_out}");
+        assert_eq!(
+            timed_out["reason"],
+            json!("shutdown_intent_drain_timeout"),
+            "{timed_out}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&slow_dir);
+    }
+
+    #[test]
+    fn a_real_crash_after_an_intent_is_still_a_crash_and_still_trips_the_storm() {
+        let base = 1_700_000_000_000u64;
+        let dir = history_dir("kill-after-intent");
+        let mut victim = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn SIGKILL victim");
+        // Give the shell a moment to install itself as the sleep parent.
+        std::thread::sleep(Duration::from_millis(200));
+        let pid = victim.id();
+        seed_prior_boots(
+            &dir,
+            &[base, base + 1_000, base + 2_000],
+            clean_stop_record(dead_pid(), base),
+        );
+        evaluate_and_record_boot_history(&dir, pid, base + 3_000);
+        restart_forensics::record_shutdown_intent(&dir, pid, base + 3_000, "sigterm");
+        // SAFETY: `kill` with SIGKILL on a child we spawned.
+        let killed = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        assert_eq!(killed, 0, "kill(SIGKILL) must reach the child");
+        let status = victim.wait().expect("wait SIGKILL victim");
+        record_supervised_run_outcome(&dir, pid, base + 3_000, status);
+        let crashed = read_run(&dir, "lastRun");
+        assert_eq!(crashed["verdict"], json!("crash"), "{crashed}");
+        assert_eq!(crashed["reason"], json!("sigkill"), "{crashed}");
+
+        let guard = evaluate_and_record_boot_history(&dir, 4_000_006, base + 9_000);
+        let guard = guard.expect("a SIGKILLed engine must still trip the storm guard");
+        assert_eq!(guard["guard"], json!("restart_storm"));
+
+        // A panic record is counted the same way.
+        let panic_dir = history_dir("panic-after-intent");
+        let panicked = dead_pid();
+        seed_prior_boots(
+            &panic_dir,
+            &[base, base + 1_000, base + 2_000],
+            clean_stop_record(dead_pid(), base),
+        );
+        evaluate_and_record_boot_history(&panic_dir, panicked, base + 3_000);
+        restart_forensics::record_shutdown_intent(&panic_dir, panicked, base + 3_000, "sigterm");
+        restart_forensics::record_exit_evidence(
+            &panic_dir,
+            panicked,
+            base + 3_000,
+            &restart_forensics::ExitObservation::from_panic("boom", "src/x.rs:1:1"),
+            "self",
+        );
+        let panic_guard = evaluate_and_record_boot_history(&panic_dir, 4_000_007, base + 9_000)
+            .expect("a panic during the drain must still trip the storm guard");
+        assert_eq!(panic_guard["guard"], json!("restart_storm"));
+        assert_eq!(
+            read_run(&panic_dir, "previousRun")["reason"],
+            json!("panic")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&panic_dir);
     }
 
     #[test]

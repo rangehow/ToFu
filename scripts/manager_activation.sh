@@ -11,27 +11,48 @@
 #  warning is whatever image was exec'd at launch. Nothing used to check.
 #
 #  The measurement is by executable identity — never by "we asked for a
-#  restart" and never by mtime:
+#  restart", never by mtime, and never by the launch path:
 #
-#    1. /proc/<pid>/exe -> realpath -> sha256 of the image the kernel runs.
-#    2. `/health` -> `binarySha256`: the manager hashes its own /proc/self/exe
+#    1. `/health` -> `binarySha256` on the SUPERVISOR surface (default
+#       :15001, the port that serves the manager's own HTTP surface, not the
+#       worker's :15000): the manager hashes its own `/proc/self/exe`
 #       (packages/tofu-manager/src/fingerprint.rs:binary_sha256) at startup and
-#       reports it with `managerPid`. This is the only evidence available on a
-#       non-dumpable manager, where reading /proc/<pid>/exe is refused.
-#    3. /proc/<pid>/cmdline[0] -> sha256 of the launch path. WEAK: `/reload`
-#       re-execs the pinned image with `arg0(&server.executable)` (main.rs), so
-#       argv[0] keeps naming the slot the process was ORIGINALLY launched from.
-#       argv is therefore accepted when it MATCHES the published digest (the
-#       published bytes really are executing) and is never used to conclude
-#       that they are not.
+#       reports it with `managerPid`. This is the authority, and it is the only
+#       evidence available on a non-dumpable manager, where reading
+#       /proc/<pid>/exe is refused with EACCES.
+#    2. `/proc/<pid>/exe`, hashed THROUGH the kernel link rather than through
+#       the path the link names. The link still yields the mapped image when
+#       that path has since been replaced, and it is the same image the
+#       process hashes about itself.
+#    3. /proc/<pid>/cmdline[0] -> sha256 of the LAUNCH PATH. Not evidence.
+#       `POST /reload` re-execs the pinned image with `arg0(&server.executable)`
+#       (main.rs), so argv[0] keeps naming the slot the process was ORIGINALLY
+#       launched from, forever. A launch path that HAS the published bytes
+#       proves only that some file at that path has them — measured live on
+#       2026-12-12: published 226497ed…, running self-report 1c88ccd3…, argv
+#       still hashing to 226497ed…, and the old ladder read that as
+#       `active`/`argv-launch-path`. argv is recorded (`checks.argv*`,
+#       `checks.argvStale`) as a note and can never make a verdict fresher.
 #
-#  `measure` reports the verdict as JSON (or one line). `activate` re-execs /
-#  bounces and waits a bounded time for that verdict to become `active`.
+#  Verdicts (both commands), from `/proc/self/exe`-derived digests only:
+#    active        a self-exe digest equals sha256(published)
+#    stale         such a digest exists and differs from the published digest
+#    unmeasurable  no such digest can be read (no /health self-report, image
+#                  unreadable, or two sources disagree): never active, never
+#                  stale
+#    no-manager    `/health` names no manager pid, so there is nothing to
+#                  measure
+#
+#  `measure` reports the verdict as JSON (or one line). `activate` proves it,
+#  and when the verdict is `stale` it attempts an in-place `POST /reload` on
+#  the supervisor surface, then RE-MEASURES with the same prover and reports
+#  `recovery.reloaded` with the new running digest. A reload whose re-measured
+#  digest still differs is reported `active: false` with both digests.
 #
 #  Usage:
 #    manager_activation.sh measure  [--project DIR] [--published PATH]
 #                                   [--supervisor URL] [--pid PID]
-#                                   [--json]
+#                                   [--proc-root DIR] [--json]
 #    manager_activation.sh activate [--project DIR] [--published PATH]
 #                                   [--supervisor URL] [--timeout SEC]
 #                                   [--no-restart] [--json]
@@ -39,11 +60,14 @@
 #  Exit codes (both commands):
 #    0  active (the published manager is the executing manager)
 #    0  no published manager (nothing was published: nothing to activate)
-#    3  stale or unmeasurable — the published manager is NOT proven to execute
-#    4  no manager process runs at all
+#    3  stale — the published manager is NOT the executing manager
+#    4  unmeasurable, or no manager process at all — NOT proven to execute
 #
-#  `--pid` measures one named process and never touches the network; it is how
-#  the tests observe a stub manager without a supervisor.
+#  `--pid` measures one named process (and its `/health` self-report when that
+#  supervisor answers for the same pid). `--proc-root` re-roots the /proc
+#  lookups so the tests can present a measured observation (a launch path that
+#  hashes to the published digest, an unreadable image, a self-report that
+#  differs) without a live manager.
 set -euo pipefail
 
 PROJECT="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -59,6 +83,7 @@ usage() {
 PUBLISHED=""
 SUPERVISOR="http://127.0.0.1:${TOFU_SUPERVISOR_PORT:-15001}"
 EXPLICIT_PID=""
+PROC_ROOT="/proc"
 JSON=0
 # `activate` always speaks JSON internally so its verdict can be parsed even
 # when the human-readable report was requested.
@@ -72,6 +97,7 @@ while [ "$#" -gt 0 ]; do
         --published) PUBLISHED="${2:?--published needs a path}"; shift 2 ;;
         --supervisor) SUPERVISOR="${2:?--supervisor needs a URL}"; shift 2 ;;
         --pid) EXPLICIT_PID="${2:?--pid needs a pid}"; shift 2 ;;
+        --proc-root) PROC_ROOT="${2:?--proc-root needs a directory}"; shift 2 ;;
         --timeout) TIMEOUT="${2:?--timeout needs seconds}"; shift 2 ;;
         --no-restart) ALLOW_RESTART=0; shift ;;
         --json) JSON=1; shift ;;
@@ -108,13 +134,14 @@ say() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 # One measurement. Prints the JSON verdict on stdout; the exit code is the
 # verdict code. Nothing here mutates anything.
 measure() {
-    node - "$PROJECT" "$PUBLISHED" "$SUPERVISOR" "$EXPLICIT_PID" "${MEASURE_JSON:-$JSON}" <<'NODE'
+    node - "$PROJECT" "$PUBLISHED" "$SUPERVISOR" "$EXPLICIT_PID" "${MEASURE_JSON:-$JSON}" "$PROC_ROOT" <<'NODE'
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const [project, publishedPath, supervisorUrl, explicitPid, jsonFlag] =
+const [project, publishedPath, supervisorUrl, explicitPid, jsonFlag, procRootArg] =
   process.argv.slice(2);
+const PROC = procRootArg || "/proc";
 
 function sha256(file) {
   try {
@@ -140,21 +167,30 @@ function readProc(file) {
   }
 }
 
+function readLink(file) {
+  try {
+    return fs.readlinkSync(file);
+  } catch {
+    return "";
+  }
+}
+
 function argvOf(pid) {
-  const raw = readProc(`/proc/${pid}/cmdline`);
+  const raw = readProc(`${PROC}/${pid}/cmdline`);
   if (!raw || raw.length === 0) return [];
   return raw.toString("utf8").split("\0").filter((part) => part.length > 0);
 }
 
 function ppidOf(pid) {
-  const raw = readProc(`/proc/${pid}/status`);
+  const raw = readProc(`${PROC}/${pid}/status`);
   if (!raw) return 0;
   const line = raw.toString("utf8").split("\n").find((l) => l.startsWith("PPid:"));
   const value = Number((line || "").replace("PPid:", "").trim());
   return Number.isFinite(value) ? value : 0;
 }
 
-/// The image this pid executes, from the strongest evidence available.
+/// The image this pid executes. Only the two self-`exe` sources are recorded
+/// as evidence; argv is recorded as a note.
 function imageOf(pid) {
   const evidence = {
     pid,
@@ -168,16 +204,22 @@ function imageOf(pid) {
   };
   evidence.argvPath = realpath(evidence.argv[0] || "");
   if (evidence.argvPath) evidence.argvSha256 = sha256(evidence.argvPath);
-  try {
-    const link = fs.readlinkSync(`/proc/${pid}/exe`);
-    evidence.procExePath = realpath(link) || link.replace(/ \(deleted\)$/, "");
-    if (evidence.procExePath) evidence.procExeSha256 = sha256(evidence.procExePath);
-    if (!evidence.procExeSha256) evidence.procExeUnreadable = "unreadable-image";
-  } catch (error) {
-    // A manager that drops its dumpable flag hides /proc/<pid>/exe even from
-    // its own uid; that is why /health reports its own digest.
-    evidence.procExeUnreadable = error.code || String(error.message || error);
+  // Hash the RUNNING image through the kernel's own link: reading
+  // /proc/<pid>/exe yields the mapped bytes even when the path it was launched
+  // from has been replaced or unlinked. Resolving the link and hashing the
+  // path instead would describe the replacement, not the process.
+  evidence.procExeSha256 = sha256(`${PROC}/${pid}/exe`);
+  if (!evidence.procExeSha256) {
+    let reason = "";
+    try {
+      fs.openSync(`${PROC}/${pid}/exe`, "r");
+    } catch (error) {
+      reason = error.code || String(error.message || error);
+    }
+    evidence.procExeUnreadable = reason || "unreadable-image";
   }
+  const link = readLink(`${PROC}/${pid}/exe`);
+  if (link) evidence.procExePath = realpath(link) || link.replace(/ \(deleted\)$/, "");
   return evidence;
 }
 
@@ -194,12 +236,13 @@ async function health() {
   }
 }
 
-/// Every live process whose argv[0] is a `tofu-manager`, for the report.
+/// Every live process whose argv[0] is a `tofu-manager`, for the report. It is
+/// a census, never evidence: a name in arg0 says nothing about the image.
 function census() {
   const found = [];
   let entries = [];
   try {
-    entries = fs.readdirSync("/proc");
+    entries = fs.readdirSync(PROC);
   } catch {
     return found;
   }
@@ -219,6 +262,7 @@ function census() {
       ppid: image.ppid,
       argvPath: image.argvPath,
       argvSha256: image.argvSha256,
+      procExePath: image.procExePath,
       procExeSha256: image.procExeSha256,
     });
   }
@@ -234,11 +278,14 @@ function census() {
   }
 
   const verdict = {
+    schema: "tofu.manager-activation/2",
     published: published.present,
-    publishedPath: publishedPath,
+    publishedPath,
     publishedRealPath: published.realPath || "",
     publishedSha256: published.sha256,
     supervisor: supervisorUrl,
+    procRoot: PROC,
+    healthReachable: false,
     servingPid: 0,
     servingSha256: "",
     servingSourceFingerprint: "",
@@ -246,117 +293,186 @@ function census() {
     runningExe: "",
     runningSha256: "",
     evidence: "none",
+    activation: "unmeasured",
     active: false,
     reason: "",
     detail: "",
     checks: {},
+    recovery: {
+      attempted: false,
+      reloadAttempted: false,
+      reloadAccepted: false,
+      reloadHttpStatus: "",
+      reloadCandidateSha256: "",
+      reloaded: false,
+      bounced: false,
+      beforeSha256: "",
+      beforePid: 0,
+      beforeReason: "",
+      afterSha256: "",
+      summary: "",
+    },
     candidates: [],
+  };
+
+  const emit = (code) => {
+    if (jsonFlag === "1") {
+      process.stdout.write(`${JSON.stringify(verdict, null, 2)}\n`);
+    } else {
+      const state = verdict.active
+        ? "ACTIVE"
+        : verdict.reason === "no-manager"
+          ? "NOT RUNNING"
+          : verdict.reason === "unmeasurable"
+            ? "UNMEASURABLE"
+            : "NOT THE EXECUTING MANAGER";
+      const published = verdict.publishedSha256.slice(0, 12) || "none";
+      process.stdout.write(`published manager ${published}: ${state} — ${verdict.detail}\n`);
+    }
+    process.exit(code);
   };
 
   if (!published.present) {
     verdict.reason = "no-published-manager";
+    verdict.activation = "not-published";
     verdict.detail = `no published manager at ${publishedPath}`;
-    process.stdout.write(`${JSON.stringify(verdict, null, jsonFlag === "1" ? 2 : 0)}\n`);
-    process.exit(0);
+    emit(0);
   }
 
-  const healthBody = explicitPid ? null : await health();
-  if (healthBody && healthBody.ok) {
+  const healthBody = await health();
+  verdict.healthReachable = Boolean(healthBody && healthBody.ok);
+  let healthFailure = "";
+  if (verdict.healthReachable) {
     verdict.servingPid = Number(healthBody.managerPid) || 0;
     verdict.servingSha256 = String(healthBody.binarySha256 || "");
     verdict.servingSourceFingerprint = String(healthBody.sourceFingerprint || "");
-  } else if (healthBody) {
-    verdict.checks.health = healthBody.httpStatus
+  } else {
+    healthFailure = healthBody.httpStatus
       ? `http-${healthBody.httpStatus}`
       : healthBody.error || "unreachable";
+    verdict.checks.health = healthFailure;
   }
 
-  const targetPid = explicitPid
-    ? Number(explicitPid)
-    : verdict.servingPid;
+  const targetPid = explicitPid ? Number(explicitPid) : verdict.servingPid;
   if (!targetPid) {
     verdict.candidates = census();
     verdict.reason = "no-manager";
-    verdict.detail = `no manager is serving ${supervisorUrl}/health`;
-    process.stdout.write(`${JSON.stringify(verdict, null, jsonFlag === "1" ? 2 : 0)}\n`);
-    process.exit(4);
+    verdict.activation = "no-manager";
+    verdict.detail =
+      `${supervisorUrl}/health named no manager pid (${healthFailure || "no managerPid"}), `
+      + `so the image the supervisor executes cannot be measured`;
+    emit(4);
   }
 
   const image = imageOf(targetPid);
   verdict.runningPid = targetPid;
-  // The digest of the executing image, from the two sources that can speak
-  // about the image itself: the process hashing its own /proc/self/exe, and
-  // /proc/<pid>/exe. argv is recorded as a cross-check only.
+
+  // A self-report is evidence about THIS pid only when the supervisor's
+  // /health is about this pid. Anything else is not evidence at all.
   const selfReported =
-    verdict.servingPid === targetPid ? verdict.servingSha256 : "";
+    verdict.healthReachable && verdict.servingPid === targetPid ? verdict.servingSha256 : "";
+  const procExe = image.procExeSha256;
+
   verdict.checks = {
+    ...(healthFailure ? { health: healthFailure } : {}),
     selfReportedSha256: selfReported,
     procExePath: image.procExePath,
-    procExeSha256: image.procExeSha256,
+    procExeSha256: procExe,
     procExeUnreadable: image.procExeUnreadable,
+    // Recorded, never evidence. `/reload` re-execs in place and keeps argv[0]
+    // on the launch slot, so a launch path may hash to the published digest
+    // while the process runs entirely different bytes.
     argvPath: image.argvPath,
     argvSha256: image.argvSha256,
-    // A reload re-exec keeps argv[0] on the slot the process was launched from,
-    // so a stale-looking argv is expected and must never be read as staleness.
-    argvStale: Boolean(
-      image.argvSha256 && selfReported && image.argvSha256 !== selfReported,
-    ),
+    argvEvidence: "recorded-only",
     launchedFrom: image.argvPath,
     ppid: image.ppid,
   };
 
-  const matches = [
-    ["health-self-report", selfReported],
-    ["proc-exe", image.procExeSha256],
-    ["argv-launch-path", image.argvSha256],
-  ];
-  const match = matches.find(([, digest]) => digest && digest === published.sha256);
-  if (match) {
-    verdict.active = true;
-    verdict.evidence = match[0];
-    verdict.runningSha256 = match[1];
+  // The ladder. `/health` is unreachable -> nothing can be measured: a launch
+  // path is not a measurement and /proc/<pid>/exe alone cannot prove the
+  // process is the serving manager.
+  let authoritative = "";
+  let evidence = "none";
+  if (selfReported) {
+    authoritative = selfReported;
+    evidence = "health-self-report";
+  } else if (verdict.healthReachable && procExe) {
+    // `/health` answered but reported no digest for this pid (e.g. an older
+    // manager build, or a pid the supervisor does not own): the kernel link is
+    // still the same /proc/self/exe measurement.
+    authoritative = procExe;
+    evidence = "proc-exe";
+  }
+
+  verdict.checks.argvStale = Boolean(
+    image.argvSha256 && authoritative && image.argvSha256 !== authoritative,
+  );
+  verdict.checks.evidenceConflict = Boolean(
+    selfReported && procExe && selfReported !== procExe,
+  );
+
+  const argvNote =
+    `launch path ${image.argvPath || "unknown"} `
+    + `(sha ${image.argvSha256.slice(0, 12) || "unreadable"})`;
+
+  if (verdict.checks.evidenceConflict) {
+    // The process's own /proc/self/exe digest and the kernel link's bytes must
+    // be the same image. When they disagree nothing here is trustworthy, so
+    // the verdict is not allowed to become either active or stale.
+    verdict.runningSha256 = selfReported;
     verdict.runningExe = image.procExePath || image.argvPath;
+    verdict.evidence = "conflict";
+    verdict.reason = "unmeasurable";
+    verdict.activation = "unmeasured";
+    verdict.detail =
+      `pid ${targetPid} reports ${selfReported.slice(0, 12)} through /health `
+      + `but its /proc/<pid>/exe image hashes to ${procExe.slice(0, 12)}; `
+      + `two self-exe sources disagree, so the executing image is not measurable`;
+    verdict.candidates = census();
+    emit(4);
+  }
+
+  if (!authoritative) {
+    verdict.reason = "unmeasurable";
+    verdict.activation = "unmeasured";
+    verdict.detail = verdict.healthReachable
+      ? `pid ${targetPid} does not expose the image it executes `
+        + `(/health reported no binarySha256 for this pid, /proc/${targetPid}/exe `
+        + `${image.procExeUnreadable || "empty"}); ${argvNote} is not evidence, `
+        + `because a /reload re-exec keeps argv[0] on the slot the process was launched from`
+      : `${supervisorUrl}/health is unreachable (${healthFailure || "no response"}), `
+        + `so the image the manager executes cannot be measured; ${argvNote} is not evidence, `
+        + `because a /reload re-exec keeps argv[0] on the slot the process was launched from`;
+    verdict.candidates = census();
+    emit(4);
+  }
+
+  verdict.runningSha256 = authoritative;
+  verdict.runningExe = image.procExePath || image.argvPath;
+  verdict.evidence = evidence;
+
+  if (authoritative === published.sha256) {
+    verdict.active = true;
     verdict.reason = "active";
+    verdict.activation = "active";
     verdict.detail =
       `published manager ${published.sha256.slice(0, 12)} is executing as pid ${targetPid} `
-      + `(evidence: ${match[0]})`;
+      + `(evidence: ${evidence})`;
   } else {
-    verdict.runningSha256 = selfReported || image.procExeSha256;
-    verdict.runningExe = image.procExePath || image.argvPath;
-    if (verdict.runningSha256) {
-      verdict.evidence = selfReported ? "health-self-report" : "proc-exe";
-      verdict.reason = "stale";
-      verdict.detail =
-        `pid ${targetPid} executes ${verdict.runningSha256.slice(0, 12)}, `
-        + `not the published ${published.sha256.slice(0, 12)} `
-        + `(launched from ${image.argvPath || "unknown"})`;
-    } else {
-      verdict.reason = "unmeasurable";
-      verdict.detail =
-        `pid ${targetPid} does not expose the image it executes `
-        + `(no /health binarySha256, /proc/exe ${image.procExeUnreadable || "empty"}), `
-        + `and its launch path ${image.argvPath || "unknown"} `
-        + `(sha ${image.argvSha256.slice(0, 12) || "unreadable"}) is not the published `
-        + `${published.sha256.slice(0, 12)}; a /reload re-exec keeps the old argv, `
-        + `so this cannot be called activated`;
-    }
+    verdict.reason = "stale";
+    verdict.activation = "stale";
+    verdict.detail =
+      `pid ${targetPid} executes ${authoritative.slice(0, 12)}, `
+      + `not the published ${published.sha256.slice(0, 12)} `
+      + `(evidence: ${evidence}; ${argvNote})`;
   }
 
   verdict.candidates = census();
-  if (jsonFlag === "1") {
-    process.stdout.write(`${JSON.stringify(verdict, null, 2)}\n`);
-  } else {
-    const state = verdict.active
-      ? "ACTIVE"
-      : verdict.reason === "no-manager"
-        ? "NOT RUNNING"
-        : "NOT THE EXECUTING MANAGER";
-    process.stdout.write(`published manager ${published.sha256.slice(0, 12)}: ${state} — ${verdict.detail}\n`);
-  }
-  process.exit(verdict.active ? 0 : verdict.reason === "no-manager" ? 4 : 3);
+  emit(verdict.active ? 0 : 3);
 })().catch((error) => {
   process.stderr.write(`manager_activation: ${error.stack || error}\n`);
-  process.exit(3);
+  process.exit(4);
 });
 NODE
 }
@@ -378,15 +494,56 @@ process.stdout.write(String(value[key] === undefined || value[key] === null ? ""
 ' "$1" "$2" 2>/dev/null || true
 }
 
+with_recovery() {
+    # with_recovery <verdict-json> <key=value>...: the verdict with the
+    # recovery block applied. Dotted keys address `recovery`, bare keys the
+    # top-level verdict, so `activate` can report what it tried and what the
+    # re-measurement then found without re-formatting the JSON in bash.
+    node -e '
+let document = {};
+try { document = JSON.parse(process.argv[1] || "{}"); } catch { document = {}; }
+if (!document.recovery || typeof document.recovery !== "object") document.recovery = {};
+for (const pair of process.argv.slice(2)) {
+  const index = pair.indexOf("=");
+  if (index < 0) continue;
+  const key = pair.slice(0, index);
+  const raw = pair.slice(index + 1);
+  const value = raw === "true" ? true : raw === "false" ? false : raw;
+  if (key.startsWith("recovery.")) document.recovery[key.slice("recovery.".length)] = value;
+  else document[key] = value;
+}
+process.stdout.write(`${JSON.stringify(document, null, 2)}\n`);
+' "$@" 2>/dev/null || printf '%s\n' "$1"
+}
+
+# POST /reload on the supervisor surface the manager itself exposes. Records
+# the HTTP status and the candidate digest the supervisor says it will exec, so
+# a reload that is accepted but does not change the executing image is visible
+# instead of being read as success.
 post_reload() {
-    local fingerprint="$1" payload code
-    [ -n "$fingerprint" ] || return 1
+    local fingerprint="$1" payload body status
+    RELOAD_HTTP_STATUS=""
+    RELOAD_BINARY_SHA256=""
+    if [ -z "$fingerprint" ]; then
+        say "cannot POST $SUPERVISOR/reload: the published manager reported no source fingerprint"
+        return 1
+    fi
     payload="$(node -e 'process.stdout.write(JSON.stringify({ projectPath: process.argv[1], expectedFingerprint: process.argv[2], source: "manager-activation" }))' "$PROJECT" "$fingerprint")"
-    code="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -X POST "$SUPERVISOR/reload" \
+    body="$(mktemp)"
+    # `curl ... || echo 000` can print a real status and still fail mid-body
+    # ("200000"); keep the body in a private temp file.
+    status="$(curl -sS -m 10 -o "$body" -w '%{http_code}' -X POST "$SUPERVISOR/reload" \
         -H 'content-type: application/json' --data-binary "$payload" 2>/dev/null || true)"
-    case "$code" in
+    RELOAD_HTTP_STATUS="$status"
+    RELOAD_BINARY_SHA256="$(node -e '
+let document = {};
+try { document = JSON.parse(process.argv[1] || "{}"); } catch { document = {}; }
+process.stdout.write(String(document.binarySha256 || ""));
+' "$(cat "$body" 2>/dev/null || true)" 2>/dev/null || true)"
+    rm -f "$body"
+    case "$status" in
         200|202) return 0 ;;
-        *) say "supervisor /reload returned HTTP ${code:-none}"; return 1 ;;
+        *) say "supervisor /reload returned HTTP ${status:-none}"; return 1 ;;
     esac
 }
 
@@ -411,6 +568,8 @@ bounce_supervisor() {
 
 wait_for_active() {
     # wait_for_active <seconds>: poll `measure` until active or the deadline.
+    # The last verdict is printed either way, so a caller that gives up still
+    # has the final measurement to report.
     local deadline=$((SECONDS + $1)) out
     while [ "$SECONDS" -lt "$deadline" ]; do
         if out="$(measure 2>/dev/null)"; then
@@ -435,69 +594,121 @@ fi
 
 # activate: prove it, and only then try to make it true.
 MEASURE_JSON=1
-VERDICT="$(measure 2>/dev/null || true)"
-if [ -z "$VERDICT" ]; then
+BEFORE="$(measure 2>/dev/null || true)"
+if [ -z "$BEFORE" ]; then
     echo "manager_activation: could not measure the manager" >&2
-    exit 3
-fi
-if [ "$(field_of "$VERDICT" active)" = "true" ]; then
-    if [ "$JSON" = "1" ]; then printf '%s\n' "$VERDICT"; else field_of "$VERDICT" detail; fi
-    exit 0
-fi
-if [ "$(field_of "$VERDICT" published)" != "true" ]; then
-    if [ "$JSON" = "1" ]; then printf '%s\n' "$VERDICT"; else field_of "$VERDICT" detail; fi
-    exit 0
+    exit 4
 fi
 
+is_active() { [ "$(field_of "$1" active)" = "true" ]; }
+
+emit_verdict() {
+    # emit_verdict <verdict> <exit-code> [recovery key=value ...]
+    local verdict="$1" code="$2" document summary
+    document="$(with_recovery "$verdict" "${@:3}")"
+    if [ "$JSON" = "1" ]; then
+        printf '%s\n' "$document"
+    else
+        field_of "$document" detail
+        local summary
+        summary="$(node -e '
+let document = {};
+try { document = JSON.parse(process.argv[1] || "{}"); } catch { document = {}; }
+process.stdout.write(String((document.recovery || {}).summary || ""));
+' "$document" 2>/dev/null || true)"
+        [ -z "$summary" ] || printf '%s\n' "$summary"
+    fi
+    exit "$code"
+}
+
+if is_active "$BEFORE"; then
+    emit_verdict "$BEFORE" 0
+fi
+if [ "$(field_of "$BEFORE" published)" != "true" ]; then
+    emit_verdict "$BEFORE" 0
+fi
+
+PUBLISHED_SHA="$(field_of "$BEFORE" publishedSha256)"
+BEFORE_SHA="$(field_of "$BEFORE" runningSha256)"
+BEFORE_PID="$(field_of "$BEFORE" runningPid)"
+BEFORE_REASON="$(field_of "$BEFORE" reason)"
+
+RECOVERY=(
+    "recovery.attempted=true"
+    "recovery.beforeSha256=$BEFORE_SHA"
+    "recovery.beforePid=$BEFORE_PID"
+    "recovery.beforeReason=$BEFORE_REASON"
+)
+
+# 1. In-place reload. This is the only action that makes the published bytes
+#    execute without disturbing the worker, and it is the reason the prover
+#    exists: a `stale` verdict has to be followed by an attempt plus a NEW
+#    measurement, not by a claim.
+RELOAD_ATTEMPTED=0
+RELOAD_ACCEPTED=0
+RELOAD_HTTP_STATUS=""
+RELOAD_BINARY_SHA256=""
 FINGERPRINT="$(published_source_fingerprint)"
-ATTEMPTED_RELOAD=0
-ATTEMPTED_BOUNCE=0
-deadline=$((SECONDS + TIMEOUT))
-while [ "$SECONDS" -lt "$deadline" ]; do
-    if [ "$ATTEMPTED_RELOAD" -eq 0 ]; then
-        ATTEMPTED_RELOAD=1
-        if post_reload "$FINGERPRINT"; then
-            say "supervisor accepted /reload for $(field_of "$VERDICT" publishedSha256 | cut -c1-12); waiting for the re-exec"
-            if VERDICT="$(wait_for_active 25)"; then
-                if [ "$JSON" = "1" ]; then printf '%s\n' "$VERDICT"; else field_of "$VERDICT" detail; fi
-                exit 0
-            fi
-        fi
-        VERDICT="$(measure 2>/dev/null || true)"
-        if [ "$(field_of "$VERDICT" active)" = "true" ]; then
-            if [ "$JSON" = "1" ]; then printf '%s\n' "$VERDICT"; else field_of "$VERDICT" detail; fi
-            exit 0
-        fi
+if [ -n "$FINGERPRINT" ]; then
+    RELOAD_ATTEMPTED=1
+    if post_reload "$FINGERPRINT"; then
+        RELOAD_ACCEPTED=1
+        say "supervisor accepted /reload for ${PUBLISHED_SHA:0:12}; waiting for the re-exec"
     fi
-    if [ "$ATTEMPTED_BOUNCE" -eq 0 ] && [ "$ALLOW_RESTART" -eq 1 ]; then
-        ATTEMPTED_BOUNCE=1
-        if bounce_supervisor; then
-            if VERDICT="$(wait_for_active 25)"; then
-                if [ "$JSON" = "1" ]; then printf '%s\n' "$VERDICT"; else field_of "$VERDICT" detail; fi
-                exit 0
-            fi
-        fi
-        VERDICT="$(measure 2>/dev/null || true)"
-        if [ "$(field_of "$VERDICT" active)" = "true" ]; then
-            if [ "$JSON" = "1" ]; then printf '%s\n' "$VERDICT"; else field_of "$VERDICT" detail; fi
-            exit 0
-        fi
-    fi
-    sleep 1
-    VERDICT="$(measure 2>/dev/null || true)"
-    if [ "$(field_of "$VERDICT" active)" = "true" ]; then
-        if [ "$JSON" = "1" ]; then printf '%s\n' "$VERDICT"; else field_of "$VERDICT" detail; fi
-        exit 0
-    fi
-done
-
-# Report the sealed verdict: never a success, and never a silent one.
-if [ "$JSON" = "1" ]; then
-    printf '%s\n' "$VERDICT"
 else
-    field_of "$VERDICT" detail >&2 || true
+    say "cannot reload: the published manager ${PUBLISHED_SHA:0:12} reported no source fingerprint"
 fi
-case "$(field_of "$VERDICT" reason)" in
-    no-manager) exit 4 ;;
-    *) exit 3 ;;
+RECOVERY+=(
+    "recovery.reloadAttempted=$([ "$RELOAD_ATTEMPTED" -eq 1 ] && echo true || echo false)"
+    "recovery.reloadAccepted=$([ "$RELOAD_ACCEPTED" -eq 1 ] && echo true || echo false)"
+    "recovery.reloadHttpStatus=$RELOAD_HTTP_STATUS"
+    "recovery.reloadCandidateSha256=$RELOAD_BINARY_SHA256"
+)
+
+WAIT=$((TIMEOUT > 25 ? 25 : TIMEOUT))
+CURRENT=""
+if [ "$RELOAD_ACCEPTED" -eq 1 ]; then
+    CURRENT="$(wait_for_active "$WAIT" || true)"
+fi
+if [ -z "$CURRENT" ] || ! is_active "$CURRENT"; then
+    # 2. Bounded supervisor bounce, only when explicitly allowed.
+    if [ "$ALLOW_RESTART" -eq 1 ]; then
+        if bounce_supervisor; then
+            RECOVERY+=("recovery.bounced=true")
+            CURRENT="$(wait_for_active "$WAIT" || true)"
+        fi
+    fi
+fi
+
+# The final verdict is a FRESH measurement of the manager as it stands now,
+# with the same prover: never the pre-reload document, never an inference.
+FINAL="$(measure 2>/dev/null || true)"
+[ -n "$FINAL" ] || FINAL="$CURRENT"
+[ -n "$FINAL" ] || FINAL="$BEFORE"
+
+RECOVERY+=(
+    "recovery.afterSha256=$(field_of "$FINAL" runningSha256)"
+    "recovery.afterPid=$(field_of "$FINAL" runningPid)"
+    "recovery.afterReason=$(field_of "$FINAL" reason)"
+)
+
+if is_active "$FINAL"; then
+    RECOVERY+=("recovery.reloaded=$([ "$RELOAD_ACCEPTED" -eq 1 ] && echo true || echo false)")
+    RECOVERY+=("recovery.summary=published manager ${PUBLISHED_SHA:0:12} is executing as pid $(field_of "$FINAL" runningPid) (evidence: $(field_of "$FINAL" evidence))")
+    emit_verdict "$FINAL" 0 "${RECOVERY[@]}"
+fi
+
+# Not active. Report both digests and the reason, and say what was tried.
+AFTER_SHA="$(field_of "$FINAL" runningSha256)"
+AFTER_REASON="$(field_of "$FINAL" reason)"
+if [ "$RELOAD_ATTEMPTED" -eq 1 ]; then
+    action="attempted POST /reload (HTTP ${RELOAD_HTTP_STATUS:-none})"
+else
+    action="could not attempt a reload"
+fi
+RECOVERY+=("recovery.summary=${action}; the manager reports ${AFTER_SHA:0:12}${AFTER_SHA:+ as the executing image, which is NOT} the published ${PUBLISHED_SHA:0:12} (reason: ${AFTER_REASON})")
+case "$AFTER_REASON" in
+    active) emit_verdict "$FINAL" 0 "${RECOVERY[@]}" ;;
+    stale) emit_verdict "$FINAL" 3 "${RECOVERY[@]}" ;;
+    *) emit_verdict "$FINAL" 4 "${RECOVERY[@]}" ;;
 esac

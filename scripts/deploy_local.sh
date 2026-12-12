@@ -211,10 +211,38 @@ const key = process.argv[2];
 process.stdout.write(String(value[key] === undefined || value[key] === null ? "" : value[key]));
 ' "$1" "$2"
 }
+# The receipt may only record what the prover MEASURED. `active` requires an
+# authoritative /proc/self/exe-derived digest (`health-self-report` or
+# `proc-exe`) that equals the published digest: a launch-path (`argv-launch-
+# path`) match, a missing field, or a non-zero exit is recorded as
+# `stale`/`unmeasured`, never as active, so `managerActive` stays false and
+# `confirm` keeps refusing `verified`.
+manager_verdict() {
+    node -e '
+const text = process.argv[1] || "{}";
+let verdict = {};
+try { verdict = JSON.parse(text); } catch { verdict = {}; }
+const trusted = new Set(["health-self-report", "proc-exe"]);
+const published = String(verdict.publishedSha256 || "");
+const running = String(verdict.runningSha256 || "");
+const executing = verdict.active === true
+  && trusted.has(String(verdict.evidence || ""))
+  && published !== ""
+  && running === published;
+if (executing) {
+  process.stdout.write("active 1");
+} else if (String(verdict.reason) === "stale" || String(verdict.activation) === "stale") {
+  process.stdout.write("stale 0");
+} else {
+  process.stdout.write("unmeasured 0");
+}
+' "$1"
+}
 MANAGER_ACTIVATION="$PROJECT/scripts/manager_activation.sh"
 ACTIVATION_JSON=""
 ACTIVATION_RC=0
-MANAGER_ACTIVE=1
+ACTIVATION_STATE="unmeasured"
+MANAGER_ACTIVE=0
 if [ -x "$MANAGER_ACTIVATION" ]; then
     say "Proving the published manager is the executing manager..."
     ACTIVATION_JSON="$("$MANAGER_ACTIVATION" activate --project "$PROJECT" \
@@ -225,13 +253,11 @@ else
     ACTIVATION_JSON='{"reason":"unmeasurable","detail":"scripts/manager_activation.sh is missing"}'
     ACTIVATION_RC=3
 fi
-[ -n "$ACTIVATION_JSON" ] || ACTIVATION_JSON='{"reason":"unmeasurable"}'
+[ -n "$ACTIVATION_JSON" ] || ACTIVATION_JSON='{"reason":"unmeasurable","detail":"the manager activation prover printed no verdict"}'
+evaluation="$(manager_verdict "$ACTIVATION_JSON")" || evaluation="unmeasured 0"
+[ -n "$evaluation" ] || evaluation="unmeasured 0"
+read -r ACTIVATION_STATE MANAGER_ACTIVE <<<"$evaluation"
 if [ -n "$RELEASE_DIR" ] && [ -x "$RECEIPT" ]; then
-    case "$(json_field "$ACTIVATION_JSON" reason)" in
-        active) ACTIVATION_STATE="active" ;;
-        unmeasurable) ACTIVATION_STATE="unmeasured" ;;
-        *) ACTIVATION_STATE="stale" ;;
-    esac
     "$RECEIPT" manager --release-dir "$RELEASE_DIR" \
         --published-sha "$(json_field "$ACTIVATION_JSON" publishedSha256)" \
         --running-sha "$(json_field "$ACTIVATION_JSON" runningSha256)" \
@@ -241,11 +267,11 @@ if [ -n "$RELEASE_DIR" ] && [ -x "$RECEIPT" ]; then
         --activation "$ACTIVATION_STATE" >/dev/null 2>&1 \
         || say "warning: could not record the manager activation in the deploy receipt"
 fi
-if [ "$ACTIVATION_RC" -eq 0 ]; then
+if [ "$MANAGER_ACTIVE" -eq 1 ] && [ "$ACTIVATION_RC" -eq 0 ]; then
     say "Published manager confirmed executing (pid $(json_field "$ACTIVATION_JSON" runningPid), evidence $(json_field "$ACTIVATION_JSON" evidence))."
 else
     MANAGER_ACTIVE=0
-    say "WARNING: the published manager is NOT the executing manager: $(json_field "$ACTIVATION_JSON" detail)"
+    say "WARNING: the published manager is NOT the executing manager ($ACTIVATION_STATE): $(json_field "$ACTIVATION_JSON" detail)"
 fi
 
 live_binary_sha() {

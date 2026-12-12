@@ -44,8 +44,9 @@
 #  that was already serving. `reverify` closes that hole by re-deriving the
 #  verdict from live facts instead of trusting the path that produced the
 #  receipt: it re-runs every gate itself (published server digest vs
-#  `/api/health`, published engine digest vs the manager's
-#  `execution-service.json`, the manager prover, and the smoke gate), and writes
+#  `/api/health`, published engine digest vs the digest the engine measured
+#  from its own image and bound to its live pid in `execution-service.json`, the
+#  manager prover, and the smoke gate), and writes
 #  `verified` only when all of them pass NOW. It never deletes or rewrites the
 #  earlier `history`: the `failed` entry stays, and the new entry records
 #  `reverified`, every measured digest and which gates the aborted run had not
@@ -861,6 +862,7 @@ if (command === "reverify") {
     path.join(project, "data", "execution-service.json"),
   );
   const curlBinary = setting("DEPLOY_RECEIPT_CURL", "curl");
+  const procRoot = setting("DEPLOY_RECEIPT_PROC_ROOT", "/proc");
 
   const slot = path.basename(dir);
   const gates = {};
@@ -882,6 +884,21 @@ if (command === "reverify") {
       return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
     } catch {
       return "";
+    }
+  };
+
+  // Field 22 of `<proc>/<pid>/stat`: the process start time in clock ticks
+  // since boot — the identity half of a pid, and readable without ptrace
+  // rights (unlike `<proc>/<pid>/exe`). A recorded `processStartTime` that no
+  // longer matches the pid's is a pid that has been reused by another process.
+  const procStartTicks = (pid) => {
+    if (!pid) return 0;
+    try {
+      const stat = fs.readFileSync(path.join(procRoot, String(pid), "stat"), "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      return Number(fields[19] || 0) || 0;
+    } catch {
+      return 0;
     }
   };
 
@@ -1038,11 +1055,29 @@ if (command === "reverify") {
     );
   }
 
-  // Gate: the engine the manager started is the published engine. The manager
-  // publishes `plan.binarySha256` in `data/execution-service.json` (resident.rs).
+  // Gate: the ENGINE executes the published engine bytes. Exactly one kind of
+  // evidence can show that: a measurement taken from the running image.
+  //
+  // `plan.binarySha256` cannot. The manager writes it BEFORE `exec`
+  // (`resident.rs::prepare_rust_execution_plan`) by hashing the published
+  // *path*, so it names what the manager intended to start. A replaced slot, a
+  // prepublished record left by a dead engine, or a pid record something else
+  // bound all leave it spotless while other bytes run — the same proxy shape
+  // `binSha256`-from-argv had for the manager. It is recorded here as a claim
+  // (`planClaim`, `recorded-only`) and is never compared as if it were proof.
+  //
+  // The engine publishes `executableSha256 = sha256(/proc/self/exe)` — the same
+  // measurement the server publishes as `/api/health.codeFingerprint.digest` —
+  // in the state file it owns (`engine/serve/self_image.rs`). It is accepted
+  // only together with the process identity it describes: the recorded pid must
+  // still be the process that wrote the record (`processStartTime` == field 22
+  // of `/proc/<pid>/stat`), so a dead engine's file cannot speak for a live one.
   const engineFile = path.join(dir, "tofu-engine");
   const publishedEngineSha = sha256Of(engineFile);
   let executingEngineSha = "";
+  let engineMeasuredBy = "";
+  let enginePid = 0;
+  let enginePlanClaim = "";
   if (publishedEngineSha) {
     let service = {};
     try {
@@ -1050,31 +1085,66 @@ if (command === "reverify") {
     } catch (error) {
       refuse(
         "engine-identity",
-        `the release publishes an engine (${shortSlot(publishedEngineSha)}) but the manager's `
+        `the release publishes an engine (${shortSlot(publishedEngineSha)}) but the engine's `
         + `${executionServicePath} cannot be read (${error.code || error.message})`,
       );
     }
     const plan = service && typeof service.plan === "object" && service.plan ? service.plan : {};
-    executingEngineSha = str(service && service.binarySha256) || str(plan.binarySha256);
+    enginePlanClaim = str(service && service.binarySha256) || str(plan.binarySha256);
+    engineMeasuredBy = str(service && service.executableMeasuredBy);
+    executingEngineSha = str(service && service.executableSha256);
+    enginePid = Number((service && service.pid) || 0) || 0;
     if (!executingEngineSha) {
       refuse(
         "engine-identity",
-        `${executionServicePath} records no engine digest, so it cannot be shown to execute `
-        + `${shortSlot(publishedEngineSha)}`,
+        `the running engine published no measurement of its own image (${executionServicePath} has `
+        + `no executableSha256), so it cannot be shown to execute ${shortSlot(publishedEngineSha)}`
+        + (enginePlanClaim
+          ? `; plan.binarySha256 ${shortSlot(enginePlanClaim)} is a digest of the published path taken `
+            + "before exec, not of the executing image, so it cannot stand in"
+          : ", and no digest names the executing image"),
+      );
+    }
+    const state = str(service && service.state);
+    if (state !== "ready") {
+      refuse(
+        "engine-identity",
+        `${executionServicePath} records state '${state || "none"}', not 'ready', so its engine `
+        + `measurement ${shortSlot(executingEngineSha)} was not published by an engine that is serving`,
+      );
+    }
+    const recordedStart = Number((service && service.processStartTime) || 0) || 0;
+    const liveStart = procStartTicks(enginePid);
+    if (!enginePid || !recordedStart || !liveStart || liveStart !== recordedStart) {
+      refuse(
+        "engine-identity",
+        `${executionServicePath} records engine pid ${enginePid || "none"} (processStartTime `
+        + `${recordedStart || "none"}) but `
+        + (liveStart
+          ? `that pid now runs a different process (start ${liveStart})`
+          : "no such process is running")
+        + `, so its self-measurement ${shortSlot(executingEngineSha)} describes no live engine`,
       );
     }
     if (executingEngineSha !== publishedEngineSha) {
       refuse(
         "engine-identity",
-        `the manager executes engine ${shortSlot(executingEngineSha)} but the release published `
-        + `${shortSlot(publishedEngineSha)} (${engineFile})`,
+        `the engine executing as pid ${enginePid} measured itself as ${shortSlot(executingEngineSha)} `
+        + `but the release published ${shortSlot(publishedEngineSha)} (${engineFile})`
+        + (enginePlanClaim === publishedEngineSha
+          ? `; the plan document claims the published digest ${shortSlot(enginePlanClaim)}, which is `
+            + "why a plan-reading gate would have passed a stale image"
+          : ""),
       );
     }
     gates["engine-identity"] = {
       ok: true,
       published: publishedEngineSha,
       executing: executingEngineSha,
+      measuredBy: engineMeasuredBy || "unstated",
+      pid: enginePid,
       source: executionServicePath,
+      planClaim: { sha256: enginePlanClaim, evidence: "recorded-only" },
     };
   } else {
     gates["engine-identity"] = { ok: true, skipped: "no published engine in this slot" };
@@ -1229,13 +1299,18 @@ if (command === "reverify") {
     healthDigest: health.digest,
     engineSha256: publishedEngineSha,
     engineExecutingSha256: executingEngineSha,
+    engineMeasuredBy: engineMeasuredBy || "unstated",
+    enginePid,
+    enginePlanClaimSha256: enginePlanClaim,
     managerPublishedSha256: managerPublishedSha,
     managerExecutingSha256: managerExecutingSha,
     sourceRevision: receiptRevision,
   };
   const note = detail || (
     `reverified from live gates: server ${shortSlot(publishedServerSha)} serving, `
-    + `engine ${publishedEngineSha ? shortSlot(publishedEngineSha) : "not-published"} executing, `
+    + `${publishedEngineSha
+      ? `engine ${shortSlot(publishedEngineSha)} executing (self-measured ${shortSlot(executingEngineSha)}, pid ${enginePid})`
+      : "engine not-published"}, `
     + `${managerPublishedSha
       ? `manager ${shortSlot(managerPublishedSha)} executing (${managerEvidence})`
       : "no manager published"}, `

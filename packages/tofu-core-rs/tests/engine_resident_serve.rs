@@ -1764,6 +1764,25 @@ fn sse_tool_call_at(index: usize, id: &str, name: &str, arguments: &str) -> Stri
     )
 }
 
+/// `sha256` of a file on disk, so a test can name the bytes a child executes.
+fn sha256_file_hex(path: &Path) -> String {
+    let mut file = File::open(path).unwrap();
+    let mut digest = sha2::Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).unwrap();
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn read_self_start_ticks() -> Option<u64> {
     let stat = fs::read_to_string("/proc/self/stat").ok()?;
     let close_paren = stat.rfind(')')?;
@@ -1928,6 +1947,16 @@ fn resident_serve_manager_supervision_state_file_lease_and_pipe_eof_drain() {
     assert_eq!(state["readiness"]["state"], "ready");
     assert_eq!(state["implementation"], "rust");
     assert_eq!(state["managerPid"], manager_pid);
+    // The executing image, measured by the engine from its OWN inode — never
+    // copied from the manager's pre-exec `plan.binarySha256`.
+    assert_eq!(
+        state["executableSha256"],
+        json!(sha256_file_hex(Path::new(env!(
+            "CARGO_BIN_EXE_tofu-engine"
+        )))),
+        "the state file must carry sha256 of the engine binary this child executes"
+    );
+    assert_eq!(state["executableMeasuredBy"], "proc-self-exe");
     assert_eq!(state["commandControl"]["format"], FORMAT);
     assert_eq!(state["commandControl"]["serviceId"], service_id);
     assert_eq!(state["commandControl"]["host"], "127.0.0.1");

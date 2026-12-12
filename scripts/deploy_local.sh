@@ -29,7 +29,7 @@ while [ "$#" -gt 0 ]; do
         --skip-frontend) SKIP_FRONTEND=1; shift ;;
         --no-prune) PRUNE_RELEASES=0; shift ;;
         -h|--help)
-            sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+            awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
             exit 0
             ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -196,35 +196,56 @@ say "Publishing unified release tuple (server=$EXPECTED_SHA)..."
 RELEASE_DIR="$(readlink -f "$PROJECT/data/releases/current" 2>/dev/null || true)"
 say "Release $EXPECTED_SHA is published but NOT yet verified (receipt: ${RELEASE_DIR:-none})."
 
-# Reload or start tofu-manager so it runs the freshly published manager-current binary.
-EXPECTED_FP="$("$MANAGER_BIN" source-fingerprint 2>/dev/null || true)"
-RELOAD_OK=0
-if curl -fsS -m 3 "$SUPERVISOR/status?projectPath=$(node -e 'process.stdout.write(encodeURIComponent(process.argv[1]))' "$PROJECT")" >/dev/null 2>&1; then
-    if [ -n "$EXPECTED_FP" ]; then
-        RELOAD_PAYLOAD="$(node -e 'process.stdout.write(JSON.stringify({ projectPath: process.argv[1], expectedFingerprint: process.argv[2], source: "deploy-local" }))' "$PROJECT" "$EXPECTED_FP")"
-        RELOAD_STATUS="$(curl -sS -m 10 -o /tmp/tofu_deploy_reload.out -w "%{http_code}" -X POST "$SUPERVISOR/reload" -H 'content-type: application/json' --data-binary "$RELOAD_PAYLOAD" || echo 000)"
-        rm -f /tmp/tofu_deploy_reload.out
-        if [ "$RELOAD_STATUS" = "200" ] || [ "$RELOAD_STATUS" = "202" ]; then
-            RELOAD_OK=1
-            say "Supervisor accepted reload (HTTP $RELOAD_STATUS)."
-            sleep 2
-        else
-            say "Supervisor returned HTTP $RELOAD_STATUS on /reload (likely pre-fix manager binary); bouncing supervisor daemon..."
-        fi
-    fi
+# Publication is not activation. `manager-current` is a symlink; the process
+# that reads receipts, projects `releaseVerification`/`workerRuntime` and warns
+# is whatever image the supervisor execs. `scripts/manager_activation.sh`
+# proves it by executable identity (/proc/<pid>/exe, or the manager's own
+# /health `binarySha256`) and re-execs or bounces the supervisor until it is —
+# never by argv[0], which `/reload` freezes on the slot the process was
+# originally launched from (packages/tofu-manager/src/main.rs passes
+# `arg0(&server.executable)` to the re-exec).
+json_field() {
+    node -e '
+const value = JSON.parse(process.argv[1] || "{}");
+const key = process.argv[2];
+process.stdout.write(String(value[key] === undefined || value[key] === null ? "" : value[key]));
+' "$1" "$2"
+}
+MANAGER_ACTIVATION="$PROJECT/scripts/manager_activation.sh"
+ACTIVATION_JSON=""
+ACTIVATION_RC=0
+MANAGER_ACTIVE=1
+if [ -x "$MANAGER_ACTIVATION" ]; then
+    say "Proving the published manager is the executing manager..."
+    ACTIVATION_JSON="$("$MANAGER_ACTIVATION" activate --project "$PROJECT" \
+        --supervisor "$SUPERVISOR" \
+        --published "$PROJECT/data/releases/manager-current/tofu-manager" \
+        --json)" || ACTIVATION_RC=$?
+else
+    ACTIVATION_JSON='{"reason":"unmeasurable","detail":"scripts/manager_activation.sh is missing"}'
+    ACTIVATION_RC=3
 fi
-
-if [ "$RELOAD_OK" -eq 0 ]; then
-    (cd "$PROJECT" && ./supervisor.sh stop || true)
-    sleep 1
-    (cd "$PROJECT" && ./supervisor.sh daemon)
-    # Wait for supervisor HTTP listener
-    for _ in $(seq 1 30); do
-        if curl -fsS -m 2 "$SUPERVISOR/status?projectPath=$(node -e 'process.stdout.write(encodeURIComponent(process.argv[1]))' "$PROJECT")" >/dev/null 2>&1; then
-            break
-        fi
-        sleep 1
-    done
+[ -n "$ACTIVATION_JSON" ] || ACTIVATION_JSON='{"reason":"unmeasurable"}'
+if [ -n "$RELEASE_DIR" ] && [ -x "$RECEIPT" ]; then
+    case "$(json_field "$ACTIVATION_JSON" reason)" in
+        active) ACTIVATION_STATE="active" ;;
+        unmeasurable) ACTIVATION_STATE="unmeasured" ;;
+        *) ACTIVATION_STATE="stale" ;;
+    esac
+    "$RECEIPT" manager --release-dir "$RELEASE_DIR" \
+        --published-sha "$(json_field "$ACTIVATION_JSON" publishedSha256)" \
+        --running-sha "$(json_field "$ACTIVATION_JSON" runningSha256)" \
+        --running-pid "$(json_field "$ACTIVATION_JSON" runningPid)" \
+        --running-exe "$(json_field "$ACTIVATION_JSON" runningExe)" \
+        --evidence "$(json_field "$ACTIVATION_JSON" evidence)" \
+        --activation "$ACTIVATION_STATE" >/dev/null 2>&1 \
+        || say "warning: could not record the manager activation in the deploy receipt"
+fi
+if [ "$ACTIVATION_RC" -eq 0 ]; then
+    say "Published manager confirmed executing (pid $(json_field "$ACTIVATION_JSON" runningPid), evidence $(json_field "$ACTIVATION_JSON" evidence))."
+else
+    MANAGER_ACTIVE=0
+    say "WARNING: the published manager is NOT the executing manager: $(json_field "$ACTIVATION_JSON" detail)"
 fi
 
 live_binary_sha() {
@@ -247,10 +268,15 @@ if [ "$CURRENT_LIVE_SHA" = "$EXPECTED_SHA" ]; then
 else
     say "Restarting tofu-server onto published release $EXPECTED_SHA..."
     RESTART_PAYLOAD="$(node -e 'process.stdout.write(JSON.stringify({ projectPath: process.argv[1], source: "release-server" }))' "$PROJECT")"
-    RESTART_STATUS="$(curl -sS -m 600 -o /tmp/tofu_deploy_restart.out -w "%{http_code}" -X POST "$SUPERVISOR/restart" \
+    # A fixed /tmp path is not writable everywhere, and `curl ... || echo 000`
+    # can print a real status code and still fail mid-body ("200000"). Keep the
+    # body in a private temp file and require curl to have succeeded.
+    RESTART_OUT="$(mktemp)"
+    RESTART_RC=0
+    RESTART_STATUS="$(curl -sS -m 600 -o "$RESTART_OUT" -w "%{http_code}" -X POST "$SUPERVISOR/restart" \
         -H 'content-type: application/json' \
-        --data-binary "$RESTART_PAYLOAD" || echo 000)"
-    if [ "$RESTART_STATUS" != "200" ] && [ "$RESTART_STATUS" != "202" ]; then
+        --data-binary "$RESTART_PAYLOAD")" || RESTART_RC=$?
+    if [ "$RESTART_RC" -ne 0 ] || { [ "$RESTART_STATUS" != "200" ] && [ "$RESTART_STATUS" != "202" ]; }; then
         if [ "$RESTART_STATUS" = "409" ] && [ "$(live_binary_sha)" = "$EXPECTED_SHA" ]; then
             say "Restart returned 409 because the manager already transitioned tofu-server to $EXPECTED_SHA."
         elif [ "$RESTART_STATUS" = "409" ]; then
@@ -260,12 +286,12 @@ else
                 -H 'content-type: application/json' \
                 --data-binary "$RESTART_PAYLOAD" >/dev/null
         else
-            cat /tmp/tofu_deploy_restart.out >&2 || true
-            rm -f /tmp/tofu_deploy_restart.out
-            die "Supervisor /restart failed with HTTP $RESTART_STATUS"
+            cat "$RESTART_OUT" >&2 || true
+            rm -f "$RESTART_OUT"
+            die "Supervisor /restart failed with HTTP ${RESTART_STATUS:-none} (curl exit ${RESTART_RC})"
         fi
     fi
-    rm -f /tmp/tofu_deploy_restart.out
+    rm -f "$RESTART_OUT"
 fi
 
 # Verify the live server serves the exact published binary digest.
@@ -309,6 +335,7 @@ NODE
 fi
 
 if [ -n "$RELEASE_DIR" ] && [ -x "$RECEIPT" ]; then
+    [ "$MANAGER_ACTIVE" -eq 1 ] || die "the published manager $(json_field "$ACTIVATION_JSON" publishedSha256) is not the executing manager ($(json_field "$ACTIVATION_JSON" detail)); the release stays unverified"
     "$RECEIPT" confirm --release-dir "$RELEASE_DIR" --live-digest "$EXPECTED_SHA" \
         --detail "smoke_server.sh passed; /api/health digest matched $EXPECTED_SHA" >/dev/null \
         || die "could not confirm the deploy receipt for $RELEASE_DIR (the release stays unverified)"

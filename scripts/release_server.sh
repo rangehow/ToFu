@@ -8,6 +8,8 @@
 #   <release-root>/<sha256>/manifest.json
 #   <release-root>/<sha256>/deploy-receipt.json   (scripts/deploy_receipt.sh)
 #   <release-root>/current -> <sha256>
+#   <release-root>/manager/<sha256>/tofu-manager
+#   <release-root>/manager-current -> <sha256>
 #
 # The manager discovers `data/releases/current/tofu-server` first, and
 # supervisor.sh pins the same path, so a published release is the serving
@@ -15,11 +17,23 @@
 #
 # Publishing is not verification. The flip of `current` happens before the
 # restart and before the smoke gate, so this script writes a durable receipt
-# (`deploy-receipt.json`, schema tofu.deploy-receipt/v1) inside the slot and
+# (`deploy-receipt.json`, schema tofu.deploy-receipt/v2) inside the slot and
 # marks it `verified` only after the live worker serves the published digest
 # and `smoke_server.sh` passes. A deploy killed anywhere in between leaves
 # `state=published`/`state=restarting`, which the manager reports as an
 # unverified release instead of silently trusting it.
+#
+# Publishing a manager (`--manager`) is not activating it either. The flip of
+# `manager-current` changes no running process; `scripts/manager_activation.sh`
+# proves by executable identity that the published manager is the image the
+# supervisor actually executes, and the receipt records that measurement
+# (`managerActive`). A deploy that cannot prove it fails the receipt instead of
+# claiming `verified`: the manager is the process that surfaces
+# `releaseVerification`, `workerRuntime` trust and the startup warning, so a
+# `verified` receipt read by a stale manager is exactly the false assurance the
+# receipt exists to prevent. The server slot is NOT rolled back for a manager
+# activation failure — the server binary is not the failure — so the slot stays
+# live and explicitly unverified.
 #
 # Usage:
 #   scripts/release_server.sh <tofu-server> [options]
@@ -298,6 +312,58 @@ rollback() {
     fi
 }
 
+# Prove the published manager is the executing manager before the worker is
+# touched: a stale manager would otherwise serve the new worker while reading
+# receipts, `releaseVerification` and `workerRuntime` with the old code.
+MANAGER_ACTIVATION="$PROJECT/scripts/manager_activation.sh"
+ACTIVATION_JSON=""
+ACTIVATION_RC=0
+MANAGER_ACTIVE=1
+json_field() {
+    node -e '
+const value = JSON.parse(process.argv[1] || "{}");
+const key = process.argv[2];
+process.stdout.write(String(value[key] === undefined || value[key] === null ? "" : value[key]));
+' "$1" "$2"
+}
+record_manager_activation() {
+    local json="$1" published running pid exe evidence state
+    published="$(json_field "$json" publishedSha256)"
+    running="$(json_field "$json" runningSha256)"
+    pid="$(json_field "$json" runningPid)"
+    exe="$(json_field "$json" runningExe)"
+    evidence="$(json_field "$json" evidence)"
+    case "$(json_field "$json" reason)" in
+        active) state="active" ;;
+        unmeasurable) state="unmeasured" ;;
+        *) state="stale" ;;
+    esac
+    if ! "$RECEIPT" manager --release-dir "$REL" --published-sha "$published" \
+        --running-sha "$running" --running-pid "$pid" --running-exe "$exe" \
+        --evidence "$evidence" --activation "$state" >/dev/null; then
+        say "could not record the manager activation measurement for $MANAGER_SHA"
+    fi
+}
+
+if [ -n "$MANAGER_SHA" ]; then
+    if [ ! -x "$MANAGER_ACTIVATION" ]; then
+        die "manager activation prover is missing: $MANAGER_ACTIVATION"
+    fi
+    say "activating the published manager $MANAGER_SHA"
+    ACTIVATION_JSON="$("$MANAGER_ACTIVATION" activate --project "$PROJECT" \
+        --supervisor "$SUPERVISOR" --published "$ROOT/manager-current/tofu-manager" \
+        --json)" || ACTIVATION_RC=$?
+    [ -n "$ACTIVATION_JSON" ] || ACTIVATION_JSON="{\"reason\":\"unmeasurable\"}"
+    record_manager_activation "$ACTIVATION_JSON"
+    if [ "$ACTIVATION_RC" -eq 0 ]; then
+        say "published manager $MANAGER_SHA is the executing manager (pid $(json_field "$ACTIVATION_JSON" runningPid))"
+    else
+        MANAGER_ACTIVE=0
+        say "WARNING: published manager $MANAGER_SHA is NOT the executing manager: $(json_field "$ACTIVATION_JSON" detail)"
+        say "WARNING: the release cannot be verified until the executing manager is the published one"
+    fi
+fi
+
 say "restarting the managed worker onto $SHA"
 receipt stage --release-dir "$REL" --state restarting \
     --detail "POST $SUPERVISOR/restart requested for $SHA"
@@ -311,6 +377,17 @@ if ! wait_for_binary "$SHA"; then
 fi
 if ! run_smoke; then
     rollback "smoke gate failed"
+    exit 1
+fi
+
+if [ "$MANAGER_ACTIVE" -eq 0 ]; then
+    # The server slot is live and its digest matched; the manager is the
+    # failure. Record that instead of a `verified` claim no reader should trust.
+    "$RECEIPT" fail --release-dir "$REL" --state failed \
+        --detail "manager $MANAGER_SHA is published but not the executing manager: $(json_field "$ACTIVATION_JSON" detail)" \
+        >/dev/null || say "could not record the failed receipt for $REL"
+    say "ERROR: release $SHA is live but UNVERIFIED: the published manager is not executing"
+    say "       $(json_field "$ACTIVATION_JSON" detail)"
     exit 1
 fi
 

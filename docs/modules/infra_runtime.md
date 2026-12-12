@@ -250,7 +250,7 @@ record of it at all: no exit status, no smoke result, no restart, and the only
 recovery was to reconstruct the flow from pids and journald.
 
 Every slot now carries `data/releases/<sha256>/deploy-receipt.json`
-(`scripts/deploy_receipt.sh`, schema `tofu.deploy-receipt/v1`, written
+(`scripts/deploy_receipt.sh`, schema `tofu.deploy-receipt/v2`, written
 temp-file + `fsync` + `rename` + directory `fsync` so a reader sees a complete
 document or none). The writer moves the receipt only *after* the step it names:
 
@@ -259,7 +259,7 @@ document or none). The writer moves the receipt only *after* the step it names:
 | `started` | the slot directory is being populated (`current` still old) | no |
 | `published` | `current` was switched to this slot | no |
 | `restarting` | a supervisor restart was requested for this slot | no |
-| `verified` | the live worker served this exact digest and `smoke_server.sh` passed | yes |
+| `verified` | the live worker served this exact digest, `smoke_server.sh` passed, and any published manager is proven executing | yes |
 | `failed`, `rolled-back` | the deploy gave up / restored the previous release | no |
 
 `packages/tofu-manager/src/deploy_receipt.rs` reads the receipt of the slot
@@ -279,6 +279,46 @@ and the Rust tests drive both readers over the same trees so they cannot drift.
 caller that performs the restart and the smoke gate (`scripts/deploy_local.sh`)
 owns the `confirm` transition. A deploy that ends without it stays `published`
 — which is exactly what a killed deploy looks like.
+
+### A published manager is not the executing manager
+
+`--manager` publishes `data/releases/manager/<sha256>/tofu-manager` and points
+`manager-current` at it. That flip changes no running process: the supervisor
+keeps executing the image it was last exec'd into, so a `verified` receipt can
+describe a release whose manager — the process that reads the receipt, projects
+`releaseVerification`/`workerRuntime` and logs the warning — is the previous
+build. Nothing used to test that, and identity by `argv[0]`, `ps` or mtime is
+wrong: `POST /reload` re-execs the pinned image with
+`arg0(&server.executable)` (`packages/tofu-manager/src/main.rs`), so after a
+successful reload `argv[0]` still names the slot the process was *launched*
+from. That reading reports a false stale, exactly as a stale one would hide.
+
+`scripts/manager_activation.sh` measures the executing image instead:
+
+| evidence | source | use |
+| --- | --- | --- |
+| `health-self-report` | `/health` `binarySha256`: the manager hashes its own `/proc/self/exe` at startup (`fingerprint::binary_sha256`) | authoritative, works when `/proc/<pid>/exe` is unreadable for a non-dumpable manager |
+| `proc-exe` | `/proc/<pid>/exe` → `realpath` → `sha256` | authoritative |
+| `argv-launch-path` | `/proc/<pid>/cmdline[0]` → `sha256` | accepted when it *matches* the published digest, never used to conclude that it does not |
+
+`measure` reports `active` only when an authoritative digest equals
+`sha256sum manager-current`; otherwise `stale`/`unmeasurable`/`no-manager`, and
+`activate` may `POST /reload` or bounce the supervisor daemon and then waits a
+bounded time for the verdict. `release_server.sh` (before the worker restart)
+and `deploy_local.sh` (before its restart) run it and record the result with
+`deploy_receipt.sh manager`: `managerSha256`, `managerRunningSha256`,
+`managerRunningPid`, `managerActive`, `managerActivation`
+(`active|stale|unmeasured|pending|not-published`).
+
+`confirm` then refuses (exit 5) unless `managerActive` is true and
+`managerRunningSha256` still names `managerSha256`; both readers report such a
+slot as `unverified`/`manager-not-active`, and the summary sentence carries the
+measurement (`manager 4ff087bb… activation 'stale' (running 550ad8dd… pid N)`).
+A deploy that cannot prove activation ends `failed`, not `verified`. The server
+slot is *not* rolled back for that: the server binary is not the failure, so the
+slot stays live and explicitly unverified. Legacy `tofu.deploy-receipt/v1`
+receipts stay readable; one that published a manager reads as
+`unverified`/`manager-activation-unrecorded`, because that schema never asked.
 
 ## Writable path selection
 

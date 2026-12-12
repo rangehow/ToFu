@@ -34,6 +34,19 @@
 //!   never a truncated one. An interrupted writer leaves a
 //!   `.deploy-receipt.json.<pid>.tmp` sibling, which is ignored.
 //!
+//! Publishing a *manager* is a third step that used to be invisible here: the
+//! `manager-current` flip changes no running process, and the supervisor keeps
+//! executing whatever image it was re-exec'd into. A receipt can therefore look
+//! `verified` while the manager reading it is the previous build — it reports
+//! no `releaseVerification`, projects a stale `workerRuntime` and never warns.
+//! Schema `v2` carries the deploy's measurement (`managerSha256`,
+//! `managerRunningSha256`, `managerActive`, `managerActivation`, measured by
+//! `scripts/manager_activation.sh` from `/proc/<pid>/exe` or the manager's own
+//! `/health` `binarySha256` — never from `argv[0]`, which a `/reload` re-exec
+//! leaves naming the slot the process was launched from). [`evaluate`] refuses
+//! a receipt whose published manager is not proven executing. Legacy `v1`
+//! receipts stay readable; one that published a manager cannot be verified.
+//!
 //! The predicate below is reproduced by `scripts/deploy_receipt.sh show` (used
 //! by `supervisor.sh` and `deploy_local.sh --status`); the tests in this module
 //! drive both readers over the same trees and fail if they disagree.
@@ -43,7 +56,11 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA: &str = "tofu.deploy-receipt/v1";
+pub const SCHEMA: &str = "tofu.deploy-receipt/v2";
+/// Receipts written before the deploy measured manager activation. They stay
+/// readable, but a v1 receipt that published a manager cannot be verified: the
+/// schema never asked which image was executing.
+pub const SCHEMA_V1: &str = "tofu.deploy-receipt/v1";
 pub const RECEIPT_FILE: &str = "deploy-receipt.json";
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const CURRENT_LINK: &str = "current";
@@ -68,6 +85,11 @@ pub const REASON_SMOKE_FAILED: &str = "smoke-failed";
 pub const REASON_SLOT_MISMATCH: &str = "slot-mismatch";
 pub const REASON_MANIFEST_MISMATCH: &str = "manifest-mismatch";
 pub const REASON_REVISION_MISMATCH: &str = "revision-mismatch";
+/// The receipt names a published manager that is not proven to be the image
+/// the running supervisor executes.
+pub const REASON_MANAGER_NOT_ACTIVE: &str = "manager-not-active";
+/// A legacy `v1` receipt that published a manager: activation was never asked.
+pub const REASON_MANAGER_UNRECORDED: &str = "manager-activation-unrecorded";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trust {
@@ -121,6 +143,56 @@ impl ReleaseTrust {
         self.slot.chars().take(12).collect()
     }
 
+    /// Did this deploy publish a manager at all?
+    pub fn publishes_manager(&self) -> bool {
+        !self.receipt.str_of("managerSha256").is_empty()
+    }
+
+    /// The manager activation clause of a one-sentence verdict: empty when the
+    /// deploy published no manager, otherwise what was measured.
+    fn manager_clause(&self) -> String {
+        if !self.publishes_manager() {
+            return String::new();
+        }
+        let published: String = self
+            .receipt
+            .str_of("managerSha256")
+            .chars()
+            .take(12)
+            .collect();
+        let activation = self.receipt.str_of("managerActivation");
+        if activation.is_empty() {
+            return format!(", manager {published} activation 'unrecorded'");
+        }
+        let running: String = self
+            .receipt
+            .str_of("managerRunningSha256")
+            .chars()
+            .take(12)
+            .collect();
+        let pid = self.receipt.i64_of("managerRunningPid").unwrap_or(0);
+        let pid_clause = if pid > 0 {
+            format!(" pid {pid}")
+        } else {
+            String::new()
+        };
+        if activation == "active" {
+            let pid_clause = if pid > 0 {
+                format!(" as pid {pid}")
+            } else {
+                String::new()
+            };
+            return format!(", manager {published} executing{pid_clause}");
+        }
+        if running.is_empty() {
+            format!(", manager {published} activation '{activation}'")
+        } else {
+            format!(
+                ", manager {published} activation '{activation}' (running {running}{pid_clause})"
+            )
+        }
+    }
+
     /// One sentence an operator or a log line can carry unchanged.
     pub fn summary(&self) -> String {
         match self.trust {
@@ -128,7 +200,7 @@ impl ReleaseTrust {
                 "no published release: data/releases/current does not resolve".to_owned()
             }
             Trust::Verified => format!(
-                "release {} is VERIFIED (deploy {} finished {}, smoke ok: {})",
+                "release {} is VERIFIED (deploy {} finished {}, smoke ok: {}{})",
                 self.short_slot(),
                 if self.deploy_id().is_empty() {
                     "?".to_owned()
@@ -142,10 +214,11 @@ impl ReleaseTrust {
                     .and_then(Value::as_str)
                     .filter(|detail| !detail.is_empty())
                     .unwrap_or("ok"),
+                self.manager_clause(),
             ),
             Trust::Unverified => format!(
                 "release {} is LIVE BUT UNVERIFIED ({}): deploy {} last recorded state '{}' at {}, \
-                 finishedAt={}, smoke={} — treat it as an unconfirmed publish, not a verified deploy",
+                 finishedAt={}, smoke={}{} — treat it as an unconfirmed publish, not a verified deploy",
                 self.short_slot(),
                 self.reason,
                 if self.deploy_id().is_empty() {
@@ -176,6 +249,7 @@ impl ReleaseTrust {
                     .to_string(),
                     _ => "not-recorded".to_owned(),
                 },
+                self.manager_clause(),
             ),
         }
     }
@@ -216,6 +290,10 @@ impl ReleaseTrust {
             },
             "serverSha256": self.receipt.str_of("serverSha256"),
             "managerSha256": self.receipt.str_of("managerSha256"),
+            "managerRunningSha256": self.receipt.str_of("managerRunningSha256"),
+            "managerRunningPid": self.receipt.i64_of("managerRunningPid").unwrap_or(0),
+            "managerActive": self.receipt.get("managerActive").cloned().unwrap_or(Value::Null),
+            "managerActivation": self.receipt.str_of("managerActivation"),
             "startedAt": self.receipt.str_of("startedAt"),
             "updatedAt": self.receipt.str_of("updatedAt"),
             "finishedAt": self.receipt.str_of("finishedAt"),
@@ -318,9 +396,10 @@ pub fn evaluate_root(root: &Path) -> ReleaseTrust {
             .unwrap_or("")
             .to_owned()
     };
-    if field("schema") != SCHEMA {
+    if field("schema") != SCHEMA && field("schema") != SCHEMA_V1 {
         return unverified(REASON_UNKNOWN_SCHEMA.to_owned(), trust);
     }
+    let legacy_schema = field("schema") == SCHEMA_V1;
     let state = field("state");
     if state != STATE_VERIFIED {
         let reason = if state.is_empty() {
@@ -361,9 +440,36 @@ pub fn evaluate_root(root: &Path) -> ReleaseTrust {
     if !manifest_revision.is_empty() && field("sourceRevision") != manifest_revision {
         return unverified(REASON_REVISION_MISMATCH.to_owned(), trust);
     }
+    // Publishing a manager is not activating it. A receipt whose published
+    // manager is not the image the supervisor executes describes a manager
+    // that is not reading receipts, not projecting `releaseVerification` and
+    // not warning, so it cannot be reported as trusted.
+    if trust.publishes_manager() {
+        if legacy_schema {
+            return unverified(REASON_MANAGER_UNRECORDED.to_owned(), trust);
+        }
+        if !manager_executing(&receipt) {
+            return unverified(REASON_MANAGER_NOT_ACTIVE.to_owned(), trust);
+        }
+    }
     trust.trust = Trust::Verified;
     trust.reason.clear();
     trust
+}
+
+/// The measured activation must say `true` *and* the digest it recorded must
+/// still name the published manager; either alone is a weaker claim than the
+/// receipt is supposed to carry.
+fn manager_executing(receipt: &Object) -> bool {
+    let published = receipt.str_of("managerSha256");
+    if published.is_empty() {
+        return true;
+    }
+    if !receipt.truthy("managerActive") {
+        return false;
+    }
+    let running = receipt.str_of("managerRunningSha256");
+    running.is_empty() || running == published
 }
 
 fn is_missing(path: &Path) -> bool {
@@ -839,6 +945,333 @@ supervisor.listen(Number(supervisorPort), "127.0.0.1", () => {
             shell_verdict(&root),
             ("absent".to_owned(), REASON_NO_CURRENT.to_owned())
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn sha256_of(path: &Path) -> String {
+        let output = Command::new("sha256sum").arg(path).output().unwrap();
+        assert!(output.status.success(), "sha256sum {}", path.display());
+        String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// A stand-in manager image that is a real ELF executable: the measurement
+    /// reads `/proc/<pid>/exe`, and for a shebang script that is the
+    /// interpreter, which would not model a real manager at all.
+    fn manager_image(path: &Path, variant: &str) {
+        let source = ["/bin/sleep", "/usr/bin/sleep"]
+            .iter()
+            .map(Path::new)
+            .find(|candidate| candidate.is_file())
+            .expect("a sleep binary to build a stub manager image from");
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::copy(source, path).unwrap();
+        if !variant.is_empty() {
+            let mut bytes = fs::read(path).unwrap();
+            bytes.extend_from_slice(variant.as_bytes());
+            fs::write(path, bytes).unwrap();
+        }
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    /// Run a stub manager image and wait until the kernel reports its image.
+    fn spawn_manager(image: &Path) -> std::process::Child {
+        let child = Command::new(image)
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut child = child;
+        while Instant::now() < deadline {
+            if fs::read_link(format!("/proc/{}/exe", child.id())).is_ok() {
+                return child;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "stub manager {} never exposed /proc/<pid>/exe",
+            image.display()
+        );
+    }
+
+    /// One recorded measurement of a running stub manager, as the deploy sees
+    /// it: the real prover, a real process, no live supervisor.
+    fn measure_manager(published: &Path, pid: u32) -> Json {
+        let output = bash(&[
+            script("manager_activation.sh")
+                .to_string_lossy()
+                .into_owned(),
+            "measure".into(),
+            "--published".into(),
+            published.to_string_lossy().into_owned(),
+            "--pid".into(),
+            pid.to_string(),
+            "--json".into(),
+        ]);
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        serde_json::from_str(stdout.trim()).unwrap_or_else(|error| {
+            panic!(
+                "manager_activation.sh measure did not print a JSON verdict ({error}): \
+                 {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    }
+
+    /// The live incident class: a deploy publishes a manager and its receipt
+    /// says verified, while the process that reads receipts, projects
+    /// `releaseVerification` and warns is a different image. The gate is
+    /// executable identity, measured against a real running process, and no
+    /// live server is involved.
+    #[test]
+    fn a_published_manager_that_is_not_executing_blocks_verification() {
+        let root = scratch("manager-activation");
+        let published = publish_without_verification(&root);
+        let published_manager = root.join("data/releases/manager-current/tofu-manager");
+        manager_image(&published_manager, "");
+        let stale_manager = root.join("build/tofu-manager");
+        manager_image(&stale_manager, "# previous manager build\n");
+        let published_sha = sha256_of(&published_manager);
+        let stale_sha = sha256_of(&stale_manager);
+        assert_ne!(published_sha, stale_sha, "the two stub images must differ");
+
+        bash_ok(&[
+            script("deploy_receipt.sh").to_string_lossy().into_owned(),
+            "begin".into(),
+            "--release-dir".into(),
+            published.to_string_lossy().into_owned(),
+            "--manager-sha".into(),
+            published_sha.clone(),
+            "--revision".into(),
+            REVISION.into(),
+        ]);
+        bash_ok(&[
+            script("deploy_receipt.sh").to_string_lossy().into_owned(),
+            "stage".into(),
+            "--release-dir".into(),
+            published.to_string_lossy().into_owned(),
+            "--state".into(),
+            STATE_PUBLISHED.into(),
+        ]);
+
+        // Before the deploy measures anything, a published manager is pending —
+        // not an assurance.
+        let pending = evaluate(&root);
+        assert_eq!(pending.receipt.str_of("managerActivation"), "pending");
+        assert_eq!(pending.trust, Trust::Unverified);
+
+        // A process executing the PREVIOUS manager image is what the deploy
+        // must catch. Its argv[0] is its own path here; after a `/reload`
+        // re-exec it would still name the old slot while the new image runs,
+        // which is exactly why the verdict is not taken from argv.
+        let mut stale_child = spawn_manager(&stale_manager);
+        let verdict = measure_manager(&published_manager, stale_child.id());
+        assert_eq!(verdict["active"], json!(false), "{verdict}");
+        assert_eq!(verdict["reason"], json!("stale"), "{verdict}");
+        assert_eq!(verdict["runningSha256"], json!(stale_sha.clone()));
+        assert_eq!(verdict["evidence"], json!("proc-exe"));
+
+        let recorded = bash(&[
+            script("deploy_receipt.sh").to_string_lossy().into_owned(),
+            "manager".into(),
+            "--release-dir".into(),
+            published.to_string_lossy().into_owned(),
+            "--published-sha".into(),
+            published_sha.clone(),
+            "--running-sha".into(),
+            stale_sha.clone(),
+            "--running-pid".into(),
+            stale_child.id().to_string(),
+            "--evidence".into(),
+            "proc-exe".into(),
+            "--activation".into(),
+            "stale".into(),
+        ]);
+        assert_eq!(
+            recorded.status.code(),
+            Some(3),
+            "recording a stale manager must report the stale verdict: {}",
+            String::from_utf8_lossy(&recorded.stderr)
+        );
+
+        // The writer refuses to certify the slot, and both readers agree.
+        let refused = bash(&[
+            script("deploy_receipt.sh").to_string_lossy().into_owned(),
+            "confirm".into(),
+            "--release-dir".into(),
+            published.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(
+            refused.status.code(),
+            Some(5),
+            "confirm must refuse a receipt whose published manager is not executing: {}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        let stale_trust = evaluate(&root);
+        // The state gate is unaffected: `published` is already unverified. What
+        // matters is that the receipt now carries the measurement, so the
+        // manager clause says 'stale' instead of implying activation.
+        assert_eq!(stale_trust.trust, Trust::Unverified);
+        assert_eq!(stale_trust.state(), STATE_PUBLISHED);
+        assert_eq!(
+            stale_trust.status_projection()["managerActive"],
+            json!(false)
+        );
+        assert_eq!(
+            stale_trust.status_projection()["managerRunningSha256"],
+            json!(stale_sha.clone())
+        );
+        assert!(stale_trust.summary().contains("activation 'stale'"));
+        assert_eq!(
+            shell_verdict(&root),
+            ("unverified".to_owned(), format!("state-{STATE_PUBLISHED}"))
+        );
+
+        // The incident shape itself: the receipt reached `verified` (a previous
+        // deploy confirmed it) while the executing manager is another build.
+        // Both readers must refuse the `verified` claim; the old reader trusted
+        // the state alone.
+        let mut forged: Json =
+            serde_json::from_slice(&fs::read(published.join(RECEIPT_FILE)).unwrap()).unwrap();
+        forged["state"] = json!(STATE_VERIFIED);
+        forged["finishedAt"] = json!("2026-12-12T17:17:49+0800");
+        forged["smoke"] = json!({"ran": true, "ok": true, "detail": "smoke_server.sh 12/12"});
+        fs::write(
+            published.join(RECEIPT_FILE),
+            serde_json::to_vec(&forged).unwrap(),
+        )
+        .unwrap();
+        let stale_verified = evaluate(&root);
+        assert_eq!(stale_verified.trust, Trust::Unverified);
+        assert_eq!(stale_verified.reason, REASON_MANAGER_NOT_ACTIVE);
+        assert_eq!(
+            shell_verdict(&root),
+            (
+                "unverified".to_owned(),
+                REASON_MANAGER_NOT_ACTIVE.to_owned()
+            )
+        );
+        assert_eq!(
+            stale_verified.status_projection()["managerActive"],
+            json!(false)
+        );
+        // The manager surfaces the same verdict an operator reads.
+        assert!(stale_verified
+            .warning()
+            .unwrap_or_default()
+            .contains("UNVERIFIED"));
+        // ... and a confirmation cannot be added on top of it.
+        let refused_again = bash(&[
+            script("deploy_receipt.sh").to_string_lossy().into_owned(),
+            "confirm".into(),
+            "--release-dir".into(),
+            published.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(refused_again.status.code(), Some(5));
+
+        // Executing the published image is what makes the slot verifiable.
+        stale_child.kill().unwrap();
+        stale_child.wait().unwrap();
+        let mut live_child = spawn_manager(&published_manager);
+        let live = measure_manager(&published_manager, live_child.id());
+        assert_eq!(live["active"], json!(true), "{live}");
+        assert_eq!(live["evidence"], json!("proc-exe"));
+        bash_ok(&[
+            script("deploy_receipt.sh").to_string_lossy().into_owned(),
+            "manager".into(),
+            "--release-dir".into(),
+            published.to_string_lossy().into_owned(),
+            "--published-sha".into(),
+            published_sha.clone(),
+            "--running-sha".into(),
+            published_sha.clone(),
+            "--running-pid".into(),
+            live_child.id().to_string(),
+            "--evidence".into(),
+            "proc-exe".into(),
+        ]);
+        bash_ok(&[
+            script("deploy_receipt.sh").to_string_lossy().into_owned(),
+            "confirm".into(),
+            "--release-dir".into(),
+            published.to_string_lossy().into_owned(),
+        ]);
+        let verified = evaluate(&root);
+        assert_eq!(verified.trust, Trust::Verified, "{}", verified.summary());
+        assert_eq!(shell_verdict(&root), ("verified".to_owned(), String::new()));
+        assert_eq!(verified.status_projection()["managerActive"], json!(true));
+        assert!(verified.summary().contains("executing as pid"));
+        live_child.kill().unwrap();
+        live_child.wait().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A `v1` receipt that published a manager cannot be verified: that schema
+    /// never recorded which image the supervisor was executing.
+    #[test]
+    fn a_legacy_receipt_that_published_a_manager_is_not_verified() {
+        let root = scratch("manager-legacy");
+        let slot_name = "8".repeat(64);
+        let slot = root.join(RELEASES_RELATIVE).join(&slot_name);
+        make_exec(&slot.join("tofu-server"), "#!/bin/sh\nexit 0\n");
+        fs::write(
+            slot.join(MANIFEST_FILE),
+            format!("{{\"sha256\":\"{slot_name}\",\"sourceRevision\":\"{REVISION}\"}}"),
+        )
+        .unwrap();
+        fs::create_dir_all(root.join(RELEASES_RELATIVE)).unwrap();
+        std::os::unix::fs::symlink(&slot, root.join("data/releases").join(CURRENT_LINK)).unwrap();
+        let receipt = json!({
+            "schema": SCHEMA_V1,
+            "state": STATE_VERIFIED,
+            "releaseSha256": slot_name,
+            "serverSha256": slot_name,
+            "managerSha256": "9".repeat(64),
+            "sourceRevision": REVISION,
+            "finishedAt": "2026-12-12T17:17:49+0800",
+            "smoke": { "ran": true, "ok": true },
+        });
+        fs::write(
+            slot.join(RECEIPT_FILE),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+
+        let trust = evaluate(&root);
+        assert_eq!(trust.trust, Trust::Unverified);
+        assert_eq!(trust.reason, REASON_MANAGER_UNRECORDED);
+        assert_eq!(
+            shell_verdict(&root),
+            (
+                "unverified".to_owned(),
+                REASON_MANAGER_UNRECORDED.to_owned()
+            )
+        );
+        assert!(trust.summary().contains("activation 'unrecorded'"));
+
+        // A v1 receipt that published no manager keeps its historical verdict:
+        // those deploys only ever published a server.
+        let mut no_manager = receipt.clone();
+        no_manager["managerSha256"] = json!("");
+        fs::write(
+            slot.join(RECEIPT_FILE),
+            serde_json::to_vec(&no_manager).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(evaluate(&root).trust, Trust::Verified);
+        assert_eq!(shell_verdict(&root).0, "verified");
         let _ = fs::remove_dir_all(&root);
     }
 }

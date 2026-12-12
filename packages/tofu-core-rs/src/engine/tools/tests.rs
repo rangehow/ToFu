@@ -19,6 +19,59 @@ pub(super) fn temp_workspace(label: &str) -> PathBuf {
     dir
 }
 
+/// Report the reason a fixture cannot run here when the host offers no project
+/// root outside every Git repository.
+///
+/// Tofu prepares whole folders only and refuses a project root that is a
+/// subdirectory of an enclosing repository (`inside_other_repository`, see
+/// `mr_validate_repo_layout`). A host whose temp directory lives inside a
+/// checkout — for example `TMPDIR` under the repository's own `data/scratch` —
+/// cannot provide such a root, so a fixture that needs one reports the gap
+/// instead of asserting an impossible precondition.
+pub(super) fn repository_free_scratch_gap(root: &std::path::Path) -> Option<String> {
+    let mut candidate = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    loop {
+        if candidate.join(".git").exists() {
+            return Some(format!(
+                "the host fixture root {} is inside the Git repository {}; Tofu prepares only \
+                 whole folders and refuses a project root that is a subdirectory of an enclosing \
+                 repository (inside_other_repository)",
+                root.display(),
+                candidate.display()
+            ));
+        }
+        if !candidate.pop() {
+            return None;
+        }
+    }
+}
+
+/// The confined workspace walk pins ancestors, so it must require only search
+/// permission on them: a directory the process may traverse but not list cannot
+/// stop every file operation.
+///
+/// Without an `O_PATH` ancestor pin the walk opened each component for reading
+/// and this fixture refused the workspace with `Permission denied (os error 13)`.
+#[test]
+fn workspace_walk_needs_only_search_permission_on_ancestors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_workspace("traversable-ancestor");
+    let traversable = root.join("traversable");
+    let workspace = traversable.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    // 0o111 is search-only: traversable, not listable.
+    fs::set_permissions(&traversable, fs::Permissions::from_mode(0o111)).unwrap();
+    let opened = tofu_resource_fabric::migration::open_workspace_directory(&workspace, "");
+    fs::set_permissions(&traversable, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        opened.is_ok(),
+        "a traversable but unreadable ancestor refused the workspace: {:?}",
+        opened.err()
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn effect_classes_separate_readonly_from_mutating() {
     let ws = temp_workspace("effects");
@@ -371,13 +424,17 @@ fn download_publishes_only_a_complete_shared_file() {
         arguments: json!({"url":url,"path":"data.bin","overwrite":overwrite}).to_string(),
     };
     let cancel = CancelToken::new();
-    assert!(matches!(
-        port.run(&call(false), &cancel),
-        ToolRun::Finished {
-            is_error: false,
-            ..
-        }
-    ));
+    let published = port.run(&call(false), &cancel);
+    assert!(
+        matches!(
+            published,
+            ToolRun::Finished {
+                is_error: false,
+                ..
+            }
+        ),
+        "first download was not published: {published:?}"
+    );
     assert!(fs::read(root.join("data.bin")).unwrap() == payload);
     assert!(matches!(
         port.run(&call(true), &cancel),

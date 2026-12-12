@@ -76,43 +76,31 @@ export function createMarkdownRenderer(ports: MarkdownRendererPorts) {
         let prepared;
         let html: string;
         let cacheable: boolean;
-        /* Streaming prefix reuse: render only the grown tail, prepending the
-         * prior frame's verified stable-prefix HTML. Math-bearing prefixes
-         * opt out (globally numbered markers). Reference-capable brackets stop
-         * the prefix so uses and late definitions always parse together. */
+        /* Streaming prefix reuse: keep coordinates in raw source so CJK
+         * normalization, table-pipe repair, inline links/code, and self-contained
+         * math blocks all extend the reusable prefix in O(grown tail) work. */
         const reuse = streaming
           && streamingPrefix && streamingPrefixApplies(streamingPrefix, text, escaped)
           ? streamingPrefix : null;
-        if (reuse) {
-          prepared = prepareMarkdownSource(text.slice(reuse.sourcePrefix.length), escaped);
-          const tail = project(prepared.source, environment, streaming);
-          html = reuse.htmlPrefix + tail.html;
-          cacheable = tail.cacheable;
-        } else {
-          prepared = prepareMarkdownSource(text, escaped);
-          const whole = project(prepared.source, environment, streaming);
-          html = whole.html;
-          cacheable = whole.cacheable;
-        }
+        const rawTail = reuse ? text.slice(reuse.sourcePrefix.length) : text;
+        prepared = prepareMarkdownSource(rawTail, escaped);
+        const tail = project(prepared.source, environment, streaming);
         if (prepared.math.length && !environment.mathRenderer) ensureMath(environment);
-        html = renderMathFragments(html, prepared.math, environment, streaming, code.owner);
+        const tailHtml = renderMathFragments(tail.html, prepared.math, environment, streaming, code.owner);
+        html = reuse ? reuse.htmlPrefix + tailHtml : tailHtml;
+        cacheable = tail.cacheable;
         if (streaming) {
-          /* Record the stable prefix's own rendering so the next frame only
-           * projects the grown tail. `prepared` covers only the tail on a
-           * reuse frame, so a newly completed block EXTENDS the reused prefix
-           * (whole-source coordinates); an unchanged prefix is kept without
-           * re-projection. Only newly completed blocks are parsed in
-           * isolation, so steady-state frames do O(grown tail) work. Math
-           * markers are globally numbered across the parsed source, so a
-           * math-bearing source never grows the prefix (the tail's fragment
-           * indices would shift); a math-free reused prefix stays valid. */
-          const prefixEnd = prepared.math.length ? 0 : findStreamingPrefixEnd(prepared.source);
+          const prefixEnd = findStreamingPrefixEnd(rawTail, { escapeRawHtml: escaped });
           if (prefixEnd > 0) {
-            const grownSource = prepared.source.slice(0, prefixEnd);
-            const grownHtml = project(grownSource, environment, streaming).html;
+            const grownRaw = rawTail.slice(0, prefixEnd);
+            const grownPrepared = prepareMarkdownSource(grownRaw, escaped);
+            const grownProjected = project(grownPrepared.source, environment, streaming);
+            const grownHtml = renderMathFragments(
+              grownProjected.html, grownPrepared.math, environment, streaming, code.owner,
+            );
             streamingPrefix = {
               escaped,
-              sourcePrefix: (reuse?.sourcePrefix ?? '') + grownSource,
+              sourcePrefix: (reuse?.sourcePrefix ?? '') + grownRaw,
               htmlPrefix: (reuse?.htmlPrefix ?? '') + grownHtml,
             };
           } else {

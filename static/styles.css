@@ -24503,6 +24503,17 @@ dialog.ui-drawer:not([open]){display:none}
 }
 details[open]>.ui-disclosure::before,.ui-disclosure[aria-expanded="true"]::before,
 [aria-expanded="true"]>.ui-disclosure:first-child::before{transform:rotate(90deg)}
+
+/* ── Visibility-gated animations (ui/visible-animation.ts) ─────────────────
+   Pause infinite CSS animations when the document is hidden or an observed
+   node scrolls outside the viewport so offscreen indicators never peg GPU. */
+[data-page-hidden="true"] *,
+[data-page-hidden="true"] *::before,
+[data-page-hidden="true"] *::after{animation-play-state:paused !important}
+[data-visible-animation],
+[data-visible-animation] *,
+[data-visible-animation]::before,
+[data-visible-animation]::after{animation-play-state:var(--tofu-anim-state, running)}
 /* ══════════════════════════════════════════════════════════════════════════
    SHELL POLISH — Calm Editorial Chrome (strict token-only, zero [data-theme])
    Responsibility: quiet topbar, cohesive borderless sidebar rhythm, focused

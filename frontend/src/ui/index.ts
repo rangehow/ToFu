@@ -34,3 +34,7 @@ export type {
   SkeletonOptions,
   SpinnerOptions,
 } from './feedback';
+export {
+  installPageVisibilityAnimationGuard,
+  observeVisibleAnimation,
+} from './visible-animation';

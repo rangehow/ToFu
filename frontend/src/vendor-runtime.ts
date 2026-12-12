@@ -66,6 +66,27 @@ export function ensureHljsLanguage(lang: string): Promise<boolean> {
 
 export { DOMPurify, hljs, marked };
 
+let sharedHighlightWorkerPromise:
+  | Promise<import('./markdown/highlight-worker-client').HighlightWorkerClient>
+  | undefined;
+
+/** Off-main-thread syntax highlighting via a lazy Web Worker; returns null when unavailable. */
+export function highlightCodeInWorker(code: string, language?: string): Promise<string | null> {
+  if (typeof Worker !== 'function') return Promise.resolve(null);
+  if (!sharedHighlightWorkerPromise) {
+    const pending = import('./markdown/highlight-worker-client')
+      .then(({ createHighlightWorkerClient }) => createHighlightWorkerClient())
+      .catch((error: unknown) => {
+        if (sharedHighlightWorkerPromise === pending) sharedHighlightWorkerPromise = undefined;
+        throw error;
+      });
+    sharedHighlightWorkerPromise = pending;
+  }
+  return sharedHighlightWorkerPromise
+    .then((client) => client.highlight(code, language))
+    .catch(() => null);
+}
+
 export type KatexModule = typeof import('katex');
 export type Html2Canvas = typeof import('html2canvas')['default'];
 

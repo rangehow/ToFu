@@ -54,6 +54,39 @@
 #  and a published slot whose `sourceRevision` is not the receipt's is refused
 #  outright (smoke evidence must not be attached to the wrong build).
 #
+#  `history` is the evidence trail, and it is append-only in a way a reader can
+#  CHECK. Each entry carries `prevSha256`: the SHA-256 of the previous entry's
+#  canonical serialization (below), or null on the first entry. So a rewritten
+#  entry is detectable from the receipt alone — the next entry's link stops
+#  matching — instead of resting on a writer's promise. The 2026-12-12 audit
+#  could show the original `failed` entry (deploy aborted: Supervisor /restart
+#  failed with HTTP 200 (curl exit 23)) was still there, byte-identical to the
+#  `previousFailure` snapshot, but not that it had been PRESERVED: no earlier
+#  copy existed anywhere, so "append-only" was unprovable.
+#
+#    canonical entry   the entry object alone, no trailing newline, serialized
+#                      with object keys sorted by the byte order of their UTF-8
+#                      encoding, no spaces (`{"at":"…","detail":"…","state":
+#                      "failed","prevSha256":"…"}`); strings escaped exactly as
+#                      JSON.stringify escapes them (raw UTF-8 for non-ASCII);
+#                      integers only (a float has no shared canonical form:
+#                      Rust writes 1.0 where JavaScript writes 1); null / true /
+#                      false as written.
+#    prevSha256        sha256(canonical(previous entry)), hex, lower case;
+#                      null on the first entry of a history.
+#
+#  packages/tofu-manager/src/deploy_receipt.rs implements the same
+#  canonicalization (`canonical_history_entry`, `history_entry_sha256`,
+#  `append_history_entry`); a Rust test writes an entry through THIS script,
+#  rebuilds the same content in Rust and compares the hashes, and appends an
+#  entry with the Rust writer for `verify-chain` to accept, so the chain cannot
+#  break across the two writers without a test failing.
+#
+#  Entries written before the chain existed carry no `prevSha256`. Those are
+#  never back-filled with hashes nobody measured and the live receipt is never
+#  rewritten: `verify-chain` reports them as an `unanchored-prefix` — evidence
+#  nobody has — and verifies the entries that do link.
+#
 #  Usage:
 #    deploy_receipt.sh begin   --release-dir DIR [--revision REV]
 #                              [--server-sha SHA] [--manager-sha SHA]
@@ -77,6 +110,9 @@
 #                              exit 0 verified from live gates, 6 a gate failed
 #    deploy_receipt.sh show    [--release-root DIR | --release-dir DIR] [--json]
 #                              exit 0 verified, 3 unverified/absent, 1 no release root
+#    deploy_receipt.sh verify-chain [--release-root DIR | --release-dir DIR] [--json]
+#                              recompute the `history` chain, write nothing
+#                              exit 0 ok / unanchored-prefix, 5 BROKEN, 1 no receipt
 #
 #  `show` reproduces the Rust predicate in
 #  `packages/tofu-manager/src/deploy_receipt.rs`; the tests there drive both
@@ -160,7 +196,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$COMMAND" in
-    begin|stage|manager|confirm|fail|reverify|show) ;;
+    begin|stage|manager|confirm|fail|reverify|show|verify-chain) ;;
     "")
         usage >&2
         exit 2
@@ -377,6 +413,19 @@ function classify(dir) {
   if (!managerExecuting(document)) {
     return verdict("unverified", "manager-not-active");
   }
+  // The trail must still be the trail the document's own links describe: a
+  // rewritten `failed` entry must not survive as a `verified` receipt. Checked
+  // last, exactly like `evaluate`, so it can only demote a receipt that would
+  // otherwise read verified and never masks the recorded reason. An unanchored
+  // prefix is NOT a break: it is evidence nobody has, reported as `show`'s
+  // `historyChain` and by `verify-chain`.
+  const chain = verifyChain(document);
+  if (chain.status === "broken") {
+    return verdict(
+      "unverified",
+      `history-chain-broken: index ${chain.index} expected ${chain.expected} found ${chain.found}`,
+    );
+  }
   return verdict("verified", "");
 }
 
@@ -426,6 +475,138 @@ function historyOf(document) {
   return history.slice(-HISTORY_LIMIT);
 }
 
+// ── the history chain ───────────────────────────────────────────────────────
+// `prevSha256` on an entry is sha256(canonicalJson(previous entry)). The
+// canonical form is the entry object alone (no trailing newline) with object
+// keys sorted by the byte order of their UTF-8 encoding, no insignificant
+// whitespace, strings escaped exactly as JSON.stringify escapes them (raw UTF-8
+// for non-ASCII), integers only, and null/true/false as written.
+//
+// `canonical_history_entry` in packages/tofu-manager/src/deploy_receipt.rs
+// implements the same rules; the Rust tests drive both writers over the same
+// content, so a change to one side without the other fails the build instead of
+// silently breaking the chain between the two writers.
+const LINK_FIELD = "prevSha256";
+const CHAIN_LINK_ABSENT = "<absent>";
+const CHAIN_UNHASHABLE = "<unhashable>";
+
+function canonicalJson(value) {
+  if (value === null) return "null";
+  if (value === true) return "true";
+  if (value === false) return "false";
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) {
+      throw new Error(
+        // 2^53-1 is the largest integer JavaScript renders exactly; the Rust
+        // writer rejects the same range, so neither side hashes a number the
+        // other renders differently.
+        `a history entry carries the non-integer number ${value}; the Rust and shell writers do `
+        + "not serialize floats identically, so it has no canonical form",
+      );
+    }
+    return String(value);
+  }
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (typeof value === "object") {
+    // Byte order of the UTF-8 encoding, not JavaScript's UTF-16 code-unit
+    // order: they disagree above the basic plane, and the Rust writer sorts
+    // bytes.
+    const keys = Object.keys(value).sort((left, right) => Buffer.compare(
+      Buffer.from(left, "utf8"),
+      Buffer.from(right, "utf8"),
+    ));
+    const fields = keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`);
+    return `{${fields.join(",")}}`;
+  }
+  throw new Error(`a history entry carries a value of type ${typeof value}, which has no canonical form`);
+}
+
+function entrySha256(entry) {
+  return crypto.createHash("sha256").update(canonicalJson(entry), "utf8").digest("hex");
+}
+
+function hasLink(entry) {
+  return Object.prototype.hasOwnProperty.call(entry, LINK_FIELD);
+}
+
+// What the retained `history` can be SHOWN to be. Mirrors `Chain` and
+// `verify_history_chain` in packages/tofu-manager/src/deploy_receipt.rs.
+//   ok                 every entry links to the one before it, first is null
+//   unanchored-prefix  the first `unanchored` entries predate the chain (or the
+//                      oldest were dropped by HISTORY_LIMIT): no hash in this
+//                      document names them, so nothing about them is proven and
+//                      nothing is contradicted
+//   broken             entry `index` names a prevSha256 that is not the hash of
+//                      the entry before it
+function verifyChain(document) {
+  // Deliberately unfiltered (unlike historyOf): an entry that is not an object
+  // still occupies an index, and the Rust reader indexes the same way.
+  const history = Array.isArray(document.history) ? document.history : [];
+  const entries = history.length;
+  if (entries === 0) return { status: "ok", entries: 0, unanchored: 0 };
+  let first = -1;
+  for (let index = 0; index < entries; index += 1) {
+    if (history[index] && typeof history[index] === "object" && hasLink(history[index])) {
+      first = index;
+      break;
+    }
+  }
+  if (first === -1) return { status: "unanchored-prefix", entries, unanchored: entries };
+  // Entry 0 is anchored only when it links to nothing. An earlier entry can only
+  // be checked when the entry it names is still in the document.
+  let unanchored;
+  let start;
+  if (first === 0) {
+    unanchored = hasLink(history[0]) && history[0][LINK_FIELD] === null ? 0 : 1;
+    start = 1;
+  } else {
+    unanchored = first;
+    start = first;
+  }
+  for (let index = start; index < entries; index += 1) {
+    let expected;
+    try {
+      expected = entrySha256(history[index - 1]);
+    } catch {
+      expected = CHAIN_UNHASHABLE;
+    }
+    const entry = history[index];
+    let found;
+    if (!entry || typeof entry !== "object" || !hasLink(entry)) {
+      found = CHAIN_LINK_ABSENT;
+    } else if (entry[LINK_FIELD] === null) {
+      found = CHAIN_LINK_ABSENT;
+    } else if (typeof entry[LINK_FIELD] === "string") {
+      found = entry[LINK_FIELD];
+    } else {
+      found = JSON.stringify(entry[LINK_FIELD]);
+    }
+    if (found !== expected) return { status: "broken", index, expected, found };
+  }
+  return unanchored === 0
+    ? { status: "ok", entries, unanchored: 0 }
+    : { status: "unanchored-prefix", entries, unanchored };
+}
+
+// The one line `verify-chain` prints. The Rust `Chain::line` builds the same
+// sentence for the manager's log and `/status`.
+function chainLine(chain) {
+  if (chain.status === "ok") return `chain: ok (${chain.entries} entries)`;
+  if (chain.status === "unanchored-prefix") {
+    const linked = chain.entries - chain.unanchored;
+    if (linked === 0) {
+      return `chain: unanchored-prefix (${chain.unanchored}) — no entry carries a prevSha256 link, `
+        + "so nothing about this trail is proven";
+    }
+    return `chain: unanchored-prefix (${chain.unanchored}) — the ${linked} entries from index `
+      + `${chain.unanchored} link to each other; no hash in this document covers the first `
+      + `${chain.unanchored}`;
+  }
+  return `chain: BROKEN at index ${chain.index} (expected prevSha256 ${chain.expected}, `
+    + `found ${chain.found})`;
+}
+
 function transition(dir, state, extra = {}, note = "", historyExtra = null) {
   const existing = readReceipt(dir);
   const document = existing.document ? { ...existing.document } : {};
@@ -433,7 +614,20 @@ function transition(dir, state, extra = {}, note = "", historyExtra = null) {
   // Append only: an earlier entry is evidence of what the deploy measured at
   // the time and is never rewritten or dropped.
   document.history = historyOf(document);
-  document.history.push({ state, at, detail: note, ...(historyExtra || {}) });
+  const previous = document.history.length ? document.history[document.history.length - 1] : null;
+  const entry = { state, at, detail: note };
+  if (historyExtra) Object.assign(entry, historyExtra);
+  // The link is computed from the entry as it is stored, so a later writer
+  // cannot rewrite that entry without breaking this one. Assigned last so
+  // nothing in `historyExtra` can shadow it.
+  try {
+    entry[LINK_FIELD] = previous ? entrySha256(previous) : null;
+  } catch (error) {
+    // Refuse to append rather than hash a value the Rust writer would hash to
+    // different bytes: an unlinked entry would break the chain it joins.
+    fail(`refusing to append to this history: ${error.message}`, 1);
+  }
+  document.history.push(entry);
   document.state = state;
   document.updatedAt = at;
   Object.assign(document, extra);
@@ -465,6 +659,8 @@ if (command === "show") {
         managerActivation: str(verdict.receipt.managerActivation),
         reverified: verdict.receipt.reverified === true,
         reverifiedAt: str(verdict.receipt.reverifiedAt),
+        // Whether the trail is provably the trail: ok | unanchored-prefix | broken.
+        historyChain: verifyChain(verdict.receipt),
         summary: human,
       })}\n`,
     );
@@ -472,6 +668,29 @@ if (command === "show") {
     process.stdout.write(`${human}\n`);
   }
   process.exit(verdict.trust === "verified" ? 0 : 3);
+}
+
+// `verify-chain` answers one question and writes nothing: is the `history` in
+// this receipt the history some writer actually appended? It recomputes every
+// link from the entry bytes and prints one line (or `--json`). Exit 0 for ok and
+// for unanchored-prefix (no hash exists for the oldest entries, so they are not
+// proven and not contradicted), 5 for a break, 1 when there is no receipt.
+if (command === "verify-chain") {
+  const receipt = readReceipt(dir);
+  if (!receipt.document) {
+    fail(
+      `no readable receipt to verify at ${receipt.file}`
+      + `${receipt.error ? ` (${receipt.error})` : ""}`,
+      1,
+    );
+  }
+  const chain = verifyChain(receipt.document);
+  if (jsonFlag === "1") {
+    process.stdout.write(`${JSON.stringify({ ...chain, path: receipt.file, summary: chainLine(chain) })}\n`);
+  } else {
+    process.stdout.write(`${chainLine(chain)}\n`);
+  }
+  process.exit(chain.status === "broken" ? 5 : 0);
 }
 
 if (command === "begin") {
@@ -499,7 +718,7 @@ if (command === "begin") {
     managerRunningPid: 0,
     managerActive: null,
     managerActivation: str(managerSha) ? MANAGER_PENDING : MANAGER_NOT_PUBLISHED,
-    history: [{ state: "started", at: now, detail: detail || "publishing release slot" }],
+    history: [{ state: "started", at: now, detail: detail || "publishing release slot", [LINK_FIELD]: null }],
   };
   const written = writeReceipt(dir, document);
   process.stdout.write(`${written}\n`);

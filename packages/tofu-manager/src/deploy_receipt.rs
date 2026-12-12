@@ -47,9 +47,28 @@
 //! a receipt whose published manager is not proven executing. Legacy `v1`
 //! receipts stay readable; one that published a manager cannot be verified.
 //!
+//! `history` is the receipt's evidence trail — one entry per state the deploy
+//! reached, appended and never rewritten. "Appended and never rewritten" used
+//! to be a claim about a writer's behaviour and nothing more: the 2026-12-12
+//! audit could show that the original `failed` entry (`deploy aborted:
+//! Supervisor /restart failed with HTTP 200 (curl exit 23)`) was still present
+//! and byte-identical to the `previousFailure` snapshot `reverify` had embedded,
+//! but not that it had been *preserved* — no pre-reverify copy existed anywhere
+//! on disk, so any writer could have rewritten it and the receipt would still
+//! have read `verified`. Every entry now carries `prevSha256`, the SHA-256 of
+//! the previous entry's canonical serialization ([`canonical_history_entry`]),
+//! with `null` on the first entry, so a rewritten entry is detectable from the
+//! document alone: the next entry's link stops matching. Entries written before
+//! this chain existed carry no field and are reported as an *unanchored prefix*
+//! ([`Chain::UnanchoredPrefix`]) instead of being back-filled with hashes
+//! nobody measured.
+//!
 //! The predicate below is reproduced by `scripts/deploy_receipt.sh show` (used
 //! by `supervisor.sh` and `deploy_local.sh --status`); the tests in this module
-//! drive both readers over the same trees and fail if they disagree.
+//! drive both readers over the same trees and fail if they disagree, and
+//! [`canonical_history_entry`] is reproduced byte for byte by
+//! `scripts/deploy_receipt.sh` (its `canonicalJson`/`entrySha256`), or the chain
+//! would break across the two writers.
 
 use crate::json::{read_object, Object, ObjectExt};
 use serde_json::{json, Value};
@@ -90,6 +109,323 @@ pub const REASON_REVISION_MISMATCH: &str = "revision-mismatch";
 pub const REASON_MANAGER_NOT_ACTIVE: &str = "manager-not-active";
 /// A legacy `v1` receipt that published a manager: activation was never asked.
 pub const REASON_MANAGER_UNRECORDED: &str = "manager-activation-unrecorded";
+/// A `history` entry names a `prevSha256` that is not the hash of the entry
+/// before it: the trail was rewritten, reordered or dropped.
+pub const REASON_CHAIN_BROKEN: &str = "history-chain-broken";
+
+/// The field that links one `history` entry to the previous one.
+pub const HISTORY_LINK_FIELD: &str = "prevSha256";
+
+/// ── The history chain ───────────────────────────────────────────────────────
+///
+/// `history` is append-only by convention: `transition` in
+/// `scripts/deploy_receipt.sh` pushes one entry and never touches an earlier
+/// one. A convention is not evidence. This section makes the convention
+/// checkable *from the document itself* by chaining each entry to its
+/// predecessor by content hash, so a rewritten entry is detectable without any
+/// external copy of the receipt.
+///
+/// ## Canonicalization (the exact bytes `prevSha256` names)
+///
+/// [`canonical_history_entry`] serializes one entry — and nothing else, no
+/// trailing newline — as:
+///
+/// * objects with their keys sorted by the byte order of their UTF-8 encoding
+///   (`{"at":"…","detail":"…","state":"failed"}`), no spaces, no newline;
+/// * arrays in element order (`[1,"x"]`);
+/// * strings with JSON escapes only: `"`, `\`, and `\b \f \n \r \t` as their
+///   short forms, other characters below `0x20` as `\u00xx` (lower case hex),
+///   and every other character — including non-ASCII — emitted as raw UTF-8.
+///   This is exactly what `serde_json::to_string` emits for a `String` and what
+///   `JSON.stringify` emits in `scripts/deploy_receipt.sh`;
+/// * numbers only when they are integers (`i64`/`u64`), in decimal. A float is
+///   rejected instead of hashed: `serde_json` writes `1.0` where JavaScript
+///   writes `1`, so a float would silently give the two writers different bytes;
+/// * `null`, `true`, `false` as written.
+///
+/// The integration between the two writers is proven, not assumed:
+/// `the_two_writers_produce_the_same_entry_bytes` in this module writes an
+/// entry with `scripts/deploy_receipt.sh` (quotes, backslashes, a tab, a
+/// newline, an em dash and CJK text) and compares the link the shell recorded
+/// with [`history_entry_sha256`] over the same content rebuilt in Rust, then
+/// appends an entry with [`append_history_entry`] and requires the shell's
+/// `verify-chain` to accept it.
+pub fn canonical_history_entry(entry: &Value) -> Result<String, String> {
+    let mut out = String::new();
+    write_canonical(entry, &mut out)?;
+    Ok(out)
+}
+
+/// The `prevSha256` value that links the *next* entry to `entry`.
+pub fn history_entry_sha256(entry: &Value) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let canonical = canonical_history_entry(entry)?;
+    let mut digest = Sha256::new();
+    digest.update(canonical.as_bytes());
+    Ok(digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+fn write_canonical(value: &Value, out: &mut String) -> Result<(), String> {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Number(number) => {
+            // `2^53 - 1` is the largest integer JavaScript renders exactly, and
+            // `scripts/deploy_receipt.sh` rejects anything above it, so the same
+            // bound here keeps one canonical form for both writers.
+            const MAX_SAFE: i64 = 9_007_199_254_740_991;
+            let integer = number
+                .as_i64()
+                .or_else(|| number.as_u64().and_then(|value| i64::try_from(value).ok()))
+                .filter(|value| (-MAX_SAFE..=MAX_SAFE).contains(value));
+            match integer {
+                Some(integer) => out.push_str(&integer.to_string()),
+                None => {
+                    return Err(format!(
+                        "a history entry carries the number {number}, which is not an integer in \
+                         the range the Rust and shell writers serialize identically; it has no \
+                         canonical form"
+                    ))
+                }
+            }
+        }
+        Value::String(text) => out.push_str(
+            &serde_json::to_string(text)
+                .map_err(|error| format!("a history entry string is not serializable: {error}"))?,
+        ),
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_canonical(item, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            // `str` ordering is byte order on the UTF-8 encoding, which is what
+            // `Array.prototype.sort()` on code units agrees with for ASCII keys
+            // and what the shell's canonicalizer sorts by.
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (index, key) in keys.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).map_err(|error| {
+                    format!("a history entry key is not serializable: {error}")
+                })?);
+                out.push(':');
+                write_canonical(&map[key], out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+/// Append one entry to a receipt document, linking it to the entry before it.
+///
+/// This is the writer half of the chain for the Rust side: it computes
+/// `prevSha256` from the *current* last entry and pushes the new one. The shell
+/// writer (`transition` in `scripts/deploy_receipt.sh`) does the same thing with
+/// the same canonicalization; the tests below run both over the same content.
+pub fn append_history_entry(document: &mut Object, mut entry: Object) -> Result<String, String> {
+    let mut history = document
+        .get("history")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let link = match history.last() {
+        Some(previous) => history_entry_sha256(previous)?,
+        None => String::new(),
+    };
+    entry.insert(
+        HISTORY_LINK_FIELD.to_owned(),
+        if link.is_empty() {
+            Value::Null
+        } else {
+            Value::String(link.clone())
+        },
+    );
+    history.push(Value::Object(entry));
+    document.insert("history".to_owned(), Value::Array(history));
+    Ok(link)
+}
+
+/// What the retained `history` can be shown to be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Chain {
+    /// Every entry links to the one before it and the first entry declares
+    /// `prevSha256: null`.
+    Ok { entries: usize },
+    /// The first `unanchored` entries cannot be checked: they were written
+    /// before the chain existed, or the oldest entries were dropped by the
+    /// history limit, so no hash in this document names them. The remaining
+    /// entries do link to each other. Reported as neither `ok` (which would
+    /// claim a proof nobody has) nor `broken` (which would claim tampering).
+    UnanchoredPrefix { entries: usize, unanchored: usize },
+    /// Entry `index` names a `prevSha256` that is not the hash of entry
+    /// `index - 1`.
+    Broken {
+        index: usize,
+        expected: String,
+        found: String,
+    },
+}
+
+/// `found` when an entry inside the linked window carries no link at all.
+const CHAIN_LINK_ABSENT: &str = "<absent>";
+/// `expected` when the previous entry has no canonical form to hash.
+const CHAIN_UNHASHABLE: &str = "<unhashable>";
+
+impl Chain {
+    /// The machine token, shared with `scripts/deploy_receipt.sh verify-chain`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Chain::Ok { .. } => "ok",
+            Chain::UnanchoredPrefix { .. } => "unanchored-prefix",
+            Chain::Broken { .. } => "broken",
+        }
+    }
+
+    /// The one line `scripts/deploy_receipt.sh verify-chain` prints.
+    pub fn line(&self) -> String {
+        match self {
+            Chain::Ok { entries } => format!("chain: ok ({entries} entries)"),
+            Chain::UnanchoredPrefix {
+                entries,
+                unanchored,
+            } => {
+                let linked = entries - unanchored;
+                if linked == 0 {
+                    format!(
+                        "chain: unanchored-prefix ({unanchored}) — no entry carries a prevSha256 \
+                         link, so nothing about this trail is proven"
+                    )
+                } else {
+                    format!(
+                        "chain: unanchored-prefix ({unanchored}) — the {linked} entries from index \
+                         {unanchored} link to each other; no hash in this document covers the \
+                         first {unanchored}"
+                    )
+                }
+            }
+            Chain::Broken {
+                index,
+                expected,
+                found,
+            } => format!(
+                "chain: BROKEN at index {index} (expected prevSha256 {expected}, found {found})"
+            ),
+        }
+    }
+
+    /// The `/status` projection and the `verify-chain --json` document.
+    pub fn to_json(&self) -> Value {
+        match self {
+            Chain::Ok { entries } => json!({
+                "status": self.as_str(),
+                "entries": entries,
+                "unanchored": 0,
+            }),
+            Chain::UnanchoredPrefix {
+                entries,
+                unanchored,
+            } => json!({
+                "status": self.as_str(),
+                "entries": entries,
+                "unanchored": unanchored,
+            }),
+            Chain::Broken {
+                index,
+                expected,
+                found,
+            } => json!({
+                "status": self.as_str(),
+                "index": index,
+                "expected": expected,
+                "found": found,
+            }),
+        }
+    }
+
+    /// True only for [`Chain::Broken`].
+    pub fn broken(&self) -> bool {
+        matches!(self, Chain::Broken { .. })
+    }
+}
+
+/// Recompute the `history` chain of one receipt document.
+///
+/// The retained window is checked from the first entry whose `prevSha256` names
+/// an entry this document still carries; everything before it is counted as an
+/// unanchored prefix and never guessed at.
+pub fn verify_history_chain(document: &Object) -> Chain {
+    let history: Vec<&Value> = document
+        .get("history")
+        .and_then(Value::as_array)
+        .map(|entries| entries.iter().collect())
+        .unwrap_or_default();
+    let entries = history.len();
+    if entries == 0 {
+        return Chain::Ok { entries: 0 };
+    }
+    let Some(first) = history
+        .iter()
+        .position(|entry| entry.get(HISTORY_LINK_FIELD).is_some())
+    else {
+        // No entry carries the field at all: every receipt written before the
+        // chain existed. Nothing can be proven and nothing is contradicted.
+        return Chain::UnanchoredPrefix {
+            entries,
+            unanchored: entries,
+        };
+    };
+    // Entry `index` is checkable when it carries a link *and* the entry it names
+    // is still in the document, i.e. whenever `index > 0`. Entry 0 is only
+    // anchored when it links to nothing (`prevSha256: null`); a link there names
+    // an entry that was dropped (`HISTORY_LIMIT`) or a trail a writer reset, so
+    // entry 0 joins the unanchored prefix instead of being reported broken.
+    let (unanchored, start) = if first == 0 {
+        let anchored = matches!(history[0].get(HISTORY_LINK_FIELD), Some(Value::Null));
+        (usize::from(!anchored), 1)
+    } else {
+        (first, first)
+    };
+    for index in start..entries {
+        let expected = history_entry_sha256(history[index - 1])
+            .unwrap_or_else(|_| CHAIN_UNHASHABLE.to_owned());
+        let found = match history[index].get(HISTORY_LINK_FIELD) {
+            Some(Value::String(link)) => link.clone(),
+            Some(Value::Null) => CHAIN_LINK_ABSENT.to_owned(),
+            Some(other) => other.to_string(),
+            None => CHAIN_LINK_ABSENT.to_owned(),
+        };
+        if found != expected {
+            return Chain::Broken {
+                index,
+                expected,
+                found,
+            };
+        }
+    }
+    if unanchored == 0 {
+        Chain::Ok { entries }
+    } else {
+        Chain::UnanchoredPrefix {
+            entries,
+            unanchored,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trust {
@@ -299,6 +635,9 @@ impl ReleaseTrust {
             "finishedAt": self.receipt.str_of("finishedAt"),
             "smoke": smoke,
             "history": history,
+            // Whether the trail is provably the trail: `ok`, `unanchored-prefix`
+            // (written before the chain existed) or `broken` (rewritten).
+            "historyChain": verify_history_chain(&self.receipt).to_json(),
         })
     }
 
@@ -451,6 +790,24 @@ pub fn evaluate_root(root: &Path) -> ReleaseTrust {
         if !manager_executing(&receipt) {
             return unverified(REASON_MANAGER_NOT_ACTIVE.to_owned(), trust);
         }
+    }
+    // The trail must still be the trail this document's own links describe: a
+    // rewritten `failed` entry is exactly the class of change a `verified`
+    // receipt must not survive. Checked last so it can only ever demote a
+    // receipt that would otherwise read as verified, never mask the reason a
+    // deploy actually recorded. An unanchored prefix (a receipt written before
+    // the chain, or oldest entries dropped by the history limit) is *not* a
+    // break: it is evidence nobody has, and it is reported as such.
+    if let Chain::Broken {
+        index,
+        expected,
+        found,
+    } = verify_history_chain(&receipt)
+    {
+        return unverified(
+            format!("{REASON_CHAIN_BROKEN}: index {index} expected {expected} found {found}"),
+            trust,
+        );
     }
     trust.trust = Trust::Verified;
     trust.reason.clear();
@@ -1273,5 +1630,330 @@ supervisor.listen(Number(supervisorPort), "127.0.0.1", () => {
         assert_eq!(evaluate(&root).trust, Trust::Verified);
         assert_eq!(shell_verdict(&root).0, "verified");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // ── the history chain ───────────────────────────────────────────────────
+
+    fn object_of(value: &Value) -> Object {
+        value.as_object().cloned().unwrap_or_default()
+    }
+
+    fn chain_of(value: &Value) -> Chain {
+        verify_history_chain(&object_of(value))
+    }
+
+    /// `started` → `failed` → `verified`: the shape of the live receipt the
+    /// audit asked about, written through the Rust writer.
+    fn chained_document() -> Value {
+        let mut document = json!({"schema": SCHEMA});
+        for (state, detail) in [
+            ("started", "publishing release slot"),
+            (
+                "failed",
+                "deploy aborted: Supervisor /restart failed with HTTP 200 (curl exit 23)",
+            ),
+            ("verified", "reverify re-ran every gate"),
+        ] {
+            let mut entry = Object::new();
+            entry.insert("state".to_owned(), json!(state));
+            entry.insert("at".to_owned(), json!("2026-12-12T20:38:40+0800"));
+            entry.insert("detail".to_owned(), json!(detail));
+            append_history_entry(document.as_object_mut().unwrap(), entry).unwrap();
+        }
+        document
+    }
+
+    #[test]
+    fn every_history_entry_is_linked_to_the_one_before_it() {
+        let document = chained_document();
+        let history = document["history"].as_array().unwrap().clone();
+        assert_eq!(history.len(), 3);
+        // The first entry links to nothing, and nothing invents a hash for it.
+        assert_eq!(history[0][HISTORY_LINK_FIELD], json!(null));
+        for index in 1..history.len() {
+            assert_eq!(
+                history[index][HISTORY_LINK_FIELD],
+                json!(history_entry_sha256(&history[index - 1]).unwrap()),
+                "entry {index} must name its predecessor's canonical hash"
+            );
+        }
+        assert_eq!(chain_of(&document), Chain::Ok { entries: 3 });
+        assert_eq!(chain_of(&document).line(), "chain: ok (3 entries)");
+    }
+
+    #[test]
+    fn a_rewritten_entry_is_detectable_from_the_document_alone() {
+        let mut document = chained_document();
+        let original = document["history"].as_array().unwrap().clone();
+        // What the untouched `failed` entry hashed to when the next entry was
+        // written: this value is inside the receipt (entry 2's link), so the
+        // proof needs no external copy.
+        let recorded = history_entry_sha256(&original[1]).unwrap();
+        assert_eq!(original[2][HISTORY_LINK_FIELD], json!(recorded));
+
+        // The audit's question, made checkable: the `failed` entry said `curl
+        // exit 23`, and one changed character under it must not pass.
+        document["history"][1]["detail"] =
+            json!("deploy aborted: Supervisor /restart failed with HTTP 200 (curl exit 24)");
+        let rewritten = history_entry_sha256(&document["history"][1]).unwrap();
+        assert_ne!(rewritten, recorded);
+        assert_eq!(
+            chain_of(&document),
+            Chain::Broken {
+                index: 2,
+                expected: rewritten.clone(),
+                found: recorded.clone(),
+            }
+        );
+        assert!(chain_of(&document).broken());
+        // `found` is what the receipt still says the entry hashed to; `expected`
+        // is what the entry in front of it hashes to now.
+        assert_eq!(
+            chain_of(&document).line(),
+            format!("chain: BROKEN at index 2 (expected prevSha256 {rewritten}, found {recorded})")
+        );
+
+        // Deleting the newest entry leaves a shorter trail that still verifies.
+        // The chain proves the entries it still covers were not rewritten; it
+        // does not prove that no tail was removed, which is why the newest
+        // entry still needs a copy outside the receipt to be compared against.
+        let mut trimmed = document.clone();
+        trimmed["history"].as_array_mut().unwrap().pop();
+        assert_eq!(chain_of(&trimmed), Chain::Ok { entries: 2 });
+    }
+
+    #[test]
+    fn a_legacy_history_is_reported_as_an_unanchored_prefix_not_as_ok() {
+        // A receipt written before the chain existed: no entry carries a link.
+        let mut document = json!({
+            "history": [
+                {"state": "started", "at": "2026-12-12T20:38:40+0800", "detail": "publishing"},
+                {"state": "failed", "at": "2026-12-12T20:38:40+0800", "detail": "aborted"},
+            ]
+        });
+        assert_eq!(
+            chain_of(&document),
+            Chain::UnanchoredPrefix {
+                entries: 2,
+                unanchored: 2
+            }
+        );
+        assert!(!chain_of(&document).broken());
+        assert!(chain_of(&document)
+            .line()
+            .starts_with("chain: unanchored-prefix (2) — no entry carries a prevSha256 link"));
+
+        // A writer appends to that legacy receipt: its entry names the last
+        // legacy entry, which IS still present, so the retained entries link
+        // even though nothing covers the first two.
+        let mut appended = Object::new();
+        appended.insert("state".to_owned(), json!("verified"));
+        append_history_entry(document.as_object_mut().unwrap(), appended).unwrap();
+        assert_eq!(
+            document["history"][2][HISTORY_LINK_FIELD],
+            json!(history_entry_sha256(&document["history"][1]).unwrap())
+        );
+        assert_eq!(
+            chain_of(&document),
+            Chain::UnanchoredPrefix {
+                entries: 3,
+                unanchored: 2
+            }
+        );
+        assert!(chain_of(&document)
+            .line()
+            .starts_with("chain: unanchored-prefix (2) — the 1 entries from index 2 link"));
+
+        // An entry inside a linked window that carries no link at all is a gap
+        // in the chain, not an unanchored prefix: entries after it were linked
+        // before it was emptied.
+        let mut gap = chained_document();
+        let expected = history_entry_sha256(&gap["history"][1]).unwrap();
+        gap["history"][2] = json!({"state": "verified"});
+        assert_eq!(
+            chain_of(&gap),
+            Chain::Broken {
+                index: 2,
+                expected,
+                found: CHAIN_LINK_ABSENT.to_owned(),
+            }
+        );
+
+        // The oldest retained entry naming an entry that is no longer in the
+        // document (`HISTORY_LIMIT` dropped it) is an unanchored prefix of one,
+        // not a break: those bytes are gone, not contradicted, and the link the
+        // next entry wrote is still checkable.
+        let mut truncated = json!({"history": [
+            {"state": "started", "at": "t", "detail": "d",
+             "prevSha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"},
+        ]});
+        let mut next = Object::new();
+        next.insert("state".to_owned(), json!("verified"));
+        append_history_entry(truncated.as_object_mut().unwrap(), next).unwrap();
+        assert_eq!(
+            chain_of(&truncated),
+            Chain::UnanchoredPrefix {
+                entries: 2,
+                unanchored: 1
+            }
+        );
+        assert!(chain_of(&truncated)
+            .line()
+            .starts_with("chain: unanchored-prefix (1) — the 1 entries from index 1 link"));
+    }
+
+    /// A receipt that reads `verified` must stop reading verified when an
+    /// earlier entry was rewritten, and both readers must say the same thing.
+    #[test]
+    fn a_rewritten_entry_demotes_a_verified_receipt_in_both_readers() {
+        let root = scratch("chain-demote");
+        let published = publish_without_verification(&root);
+        bash_ok(&[
+            script("deploy_receipt.sh").to_string_lossy().into_owned(),
+            "confirm".into(),
+            "--release-dir".into(),
+            published.to_string_lossy().into_owned(),
+            "--deploy-detail".into(),
+            "smoke_server.sh 12/12".into(),
+        ]);
+        let verified = evaluate(&root);
+        assert_eq!(
+            verified.trust,
+            Trust::Verified,
+            "reason: {}",
+            verified.reason
+        );
+        assert_eq!(
+            verified.status_projection()["historyChain"]["status"],
+            json!("ok")
+        );
+
+        let receipt_path = published.join(RECEIPT_FILE);
+        let original: Json = serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+        let mut rewritten = original.clone();
+        let entries = rewritten["history"].as_array_mut().unwrap();
+        assert!(entries.len() >= 2, "the fixture must have a trail to break");
+        let detail = entries[0]["detail"].as_str().unwrap_or("").to_owned();
+        entries[0]["detail"] = json!(format!("{detail} (rewritten)"));
+        fs::write(&receipt_path, serde_json::to_vec(&rewritten).unwrap()).unwrap();
+
+        let demoted = evaluate(&root);
+        assert_eq!(demoted.trust, Trust::Unverified);
+        assert!(
+            demoted.reason.starts_with(REASON_CHAIN_BROKEN),
+            "{}",
+            demoted.reason
+        );
+        assert_eq!(
+            demoted.status_projection()["historyChain"]["status"],
+            json!("broken")
+        );
+        let (shell_trust, shell_reason) = shell_verdict(&root);
+        assert_eq!(shell_trust, "unverified");
+        // One sentence, two implementations: the readers may not disagree
+        // about which entry broke or what the hashes were.
+        assert_eq!(shell_reason, demoted.reason);
+
+        // Untouched, the same receipt is the trail its own links describe.
+        fs::write(&receipt_path, serde_json::to_vec(&original).unwrap()).unwrap();
+        assert_eq!(evaluate(&root).trust, Trust::Verified);
+        assert_eq!(shell_verdict(&root), ("verified".to_owned(), String::new()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The chain only works if both writers hash the same content to the same
+    /// bytes. `scripts/deploy_receipt.sh` writes the entries here, Rust
+    /// recomputes their hashes and compares them with the links the shell
+    /// stored, then writes one of its own for the shell to verify.
+    #[test]
+    fn the_two_writers_produce_the_same_entry_bytes() {
+        let root = scratch("chain-writers");
+        let published = publish_without_verification(&root);
+        // Quotes, a backslash, a tab, a newline, an em dash, CJK text and a
+        // colon: every escaping rule the two canonicalizers must agree on.
+        let awkward = "curl: (23) \"failed to write\" body\\path\tindented\nnext line — 一 二";
+        for (state, detail) in [
+            ("restarting", awkward),
+            ("started", "another writer took over the trail"),
+        ] {
+            bash_ok(&[
+                script("deploy_receipt.sh").to_string_lossy().into_owned(),
+                "stage".into(),
+                "--release-dir".into(),
+                published.to_string_lossy().into_owned(),
+                "--state".into(),
+                state.into(),
+                "--detail".into(),
+                detail.to_owned(),
+                "--project".into(),
+                root.to_string_lossy().into_owned(),
+            ]);
+        }
+
+        let receipt_path = published.join(RECEIPT_FILE);
+        let document: Json = serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+        let history = document["history"].as_array().unwrap().clone();
+        assert_eq!(history.len(), 4, "started, published, restarting, started");
+        assert_eq!(history[2]["detail"], json!(awkward));
+        // The shell's link for entry 0 is the hash Rust derives from entry 0's
+        // stored bytes...
+        assert_eq!(
+            history[1][HISTORY_LINK_FIELD],
+            json!(history_entry_sha256(&history[0]).unwrap())
+        );
+        // ...and the link written after the awkward entry is the hash Rust
+        // derives from that entry's content, rebuilt here from the content
+        // rather than copied out of the parsed object, so the two escaping
+        // rules are compared and not just the reader with itself.
+        let rebuilt = json!({
+            "state": "restarting",
+            "at": history[2]["at"],
+            "detail": awkward,
+            "prevSha256": history[2][HISTORY_LINK_FIELD],
+        });
+        assert_eq!(
+            history[3][HISTORY_LINK_FIELD],
+            json!(history_entry_sha256(&rebuilt).unwrap()),
+            "the shell and Rust disagree about the canonical form of {}",
+            history[2]
+        );
+
+        // An entry appended by the RUST writer is accepted by the shell's
+        // reader: both compute the same link for the same predecessor.
+        let mut document = object_of(&document);
+        let mut appended = Object::new();
+        appended.insert("state".to_owned(), json!("verified"));
+        appended.insert("detail".to_owned(), json!("appended by the Rust writer"));
+        appended.insert("at".to_owned(), json!("2026-12-12T21:00:00+0800"));
+        append_history_entry(&mut document, appended).unwrap();
+        fs::write(&receipt_path, serde_json::to_vec(&document).unwrap()).unwrap();
+
+        let verdict = bash_ok(&[
+            script("deploy_receipt.sh").to_string_lossy().into_owned(),
+            "verify-chain".into(),
+            "--release-dir".into(),
+            published.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(verdict.trim(), "chain: ok (5 entries)");
+        assert_eq!(verify_history_chain(&document), Chain::Ok { entries: 5 });
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_number_without_a_shared_canonical_form_is_rejected() {
+        // `serde_json` writes 1.0 where JavaScript writes 1; hashing either
+        // would give the two writers different bytes for the same entry.
+        let float = json!({"detail": "x", "at": "t", "state": "started", "n": 1.5});
+        assert!(canonical_history_entry(&float).is_err());
+        // 2^53 is where JavaScript stops rendering integers exactly.
+        let oversized =
+            json!({"detail": "x", "at": "t", "state": "started", "n": 9_007_199_254_740_993u64});
+        assert!(canonical_history_entry(&oversized).is_err());
+        let safe =
+            json!({"detail": "x", "at": "t", "state": "started", "n": 9_007_199_254_740_991i64});
+        assert_eq!(
+            canonical_history_entry(&safe).unwrap(),
+            "{\"at\":\"t\",\"detail\":\"x\",\"n\":9007199254740991,\"state\":\"started\"}"
+        );
     }
 }

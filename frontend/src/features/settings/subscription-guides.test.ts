@@ -48,6 +48,7 @@ describe('subscription guides and account view ergonomics', () => {
         return key === 'noneSelected' ? 'NONE_SELECTED_WARNING' : `${key}:${JSON.stringify(params ?? {})}`;
       },
     });
+    expect(root.querySelector<HTMLElement>('details.oauth-account-details')?.hidden).toBe(true);
     view.present({
       provider: 'bailian_token_plan',
       selectedId: null,

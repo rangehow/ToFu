@@ -161,6 +161,14 @@ pub fn encode_cursor(
     user_id: i64,
     position: &ReplayPosition,
 ) -> Result<String, &'static str> {
+    let scope = scope_fingerprint(conversation_id, user_id);
+    encode_cursor_with_scope(&scope, position)
+}
+
+fn encode_cursor_with_scope(
+    scope: &str,
+    position: &ReplayPosition,
+) -> Result<String, &'static str> {
     if !is_lineage_value(&position.epoch)
         || (!position.digest.is_empty() && !is_lineage_value(&position.digest))
     {
@@ -172,13 +180,7 @@ pub fn encode_cursor(
     } else {
         &position.digest
     };
-    Ok(format!(
-        "c2.{}.{}.{}.{}",
-        scope_fingerprint(conversation_id, user_id),
-        position.epoch,
-        sequence,
-        digest
-    ))
+    Ok(format!("c2.{scope}.{}.{sequence}.{digest}", position.epoch,))
 }
 
 pub fn stream_start_cursor(conversation_id: &str, user_id: i64) -> String {
@@ -324,6 +326,22 @@ pub trait ConversationSyncStore: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Pipelined batch fetch for referenced task events in one changes page.
+    /// Production overrides this with `StorageV2Client::query_many` so a page
+    /// with N referenced `attempt.event` items executes one pipelined exchange
+    /// instead of N sequential blocking round-trips.
+    fn task_events_batch(
+        &self,
+        refs: &[(&str, i64)],
+        user_id: i64,
+    ) -> Result<Vec<Option<Value>>, SyncStorageError> {
+        let mut out = Vec::with_capacity(refs.len());
+        for &(task_id, sequence) in refs {
+            out.push(self.task_event(task_id, sequence, user_id)?);
+        }
+        Ok(out)
+    }
+
     fn conversation_watch(
         &self,
         _cursor: Value,
@@ -395,25 +413,41 @@ impl ConversationSyncStore for StorageConversationSyncStore {
             .client
             .query("event.list", Some(&payload), None, None)
             .map_err(SyncStorageError::from)?;
-        let Some(rows) = result.as_array() else {
-            return Ok(None);
-        };
-        let Some(row) = rows.first().and_then(Value::as_object) else {
-            return Ok(None);
-        };
-        if row.get("sequence").and_then(Value::as_i64) != Some(sequence) {
-            return Ok(None);
+        Ok(decode_task_event_result(&result, sequence))
+    }
+
+    fn task_events_batch(
+        &self,
+        refs: &[(&str, i64)],
+        user_id: i64,
+    ) -> Result<Vec<Option<Value>>, SyncStorageError> {
+        if refs.is_empty() {
+            return Ok(Vec::new());
         }
-        let Some(event) = row.get("event").and_then(Value::as_object) else {
-            return Ok(None);
-        };
-        if !event_is_readable(event) {
-            return Ok(None);
+        if refs.len() == 1 {
+            let (task_id, sequence) = refs[0];
+            return Ok(vec![self.task_event(task_id, sequence, user_id)?]);
         }
-        let mut stripped = event.clone();
-        stripped.remove("v");
-        stripped.remove("ignorable");
-        Ok(Some(Value::Object(stripped)))
+        let mut requests: Vec<(String, Option<Map<String, Value>>)> =
+            Vec::with_capacity(refs.len());
+        for &(task_id, sequence) in refs {
+            let mut payload = Map::new();
+            payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+            payload.insert(
+                "after_sequence".to_owned(),
+                Value::from(sequence.saturating_sub(1)),
+            );
+            payload.insert("limit".to_owned(), Value::from(1u64));
+            payload.insert("user_id".to_owned(), Value::from(user_id));
+            requests.push(("event.list".to_owned(), Some(payload)));
+        }
+        let responses = self.client.query_many(&requests, None);
+        let mut out = Vec::with_capacity(refs.len());
+        for (item, &(_, sequence)) in responses.into_iter().zip(refs.iter()) {
+            let result = item.map_err(SyncStorageError::from)?;
+            out.push(decode_task_event_result(&result, sequence));
+        }
+        Ok(out)
     }
 
     fn conversation_watch(
@@ -1741,8 +1775,9 @@ fn build_changes_page(
         epoch: epoch.clone(),
         digest: head_digest,
     };
-    let head_cursor = encode_cursor(conversation_id, user_id, &head_position)
-        .map_err(SyncStorageError::protocol)?;
+    let scope = scope_fingerprint(conversation_id, user_id);
+    let head_cursor =
+        encode_cursor_with_scope(&scope, &head_position).map_err(SyncStorageError::protocol)?;
 
     if let Some(reason) = lineage_reset_reason(after, stored, &epoch)? {
         return Ok(ChangesPage {
@@ -1793,22 +1828,24 @@ fn build_changes_page(
             epoch: epoch.clone(),
             digest: digest.to_owned(),
         };
-        let cursor =
-            encode_cursor(conversation_id, user_id, &pos).map_err(SyncStorageError::protocol)?;
+        let cursor = encode_cursor_with_scope(&scope, &pos).map_err(SyncStorageError::protocol)?;
 
         if options.diagnostic_none {
             strip_diagnostic_body(&mut event);
-        } else {
-            resolve_referenced_evidence(&mut event, user_id, store)?;
         }
-        fold_change_projection_initiator(&mut event);
-        if options.provider_replay_none {
-            strip_provider_replay(&mut event);
-        }
-
         positions.push(pos);
         cursors.push(cursor);
         events.push(event);
+    }
+
+    if !options.diagnostic_none {
+        resolve_referenced_evidence_batch(&mut events, user_id, store)?;
+    }
+    for event in &mut events {
+        fold_change_projection_initiator(event);
+        if options.provider_replay_none {
+            strip_provider_replay(event);
+        }
     }
 
     let position = if let Some(last) = positions.last() {
@@ -1862,40 +1899,62 @@ fn strip_diagnostic_body(change: &mut Value) {
     }
 }
 
-fn resolve_referenced_evidence(
-    change: &mut Value,
+fn decode_task_event_result(result: &Value, sequence: i64) -> Option<Value> {
+    let rows = result.as_array()?;
+    let row = rows.first()?.as_object()?;
+    if row.get("sequence").and_then(Value::as_i64) != Some(sequence) {
+        return None;
+    }
+    let event = row.get("event")?.as_object()?;
+    if !event_is_readable(event) {
+        return None;
+    }
+    let mut stripped = event.clone();
+    stripped.remove("v");
+    stripped.remove("ignorable");
+    Some(Value::Object(stripped))
+}
+
+fn extract_evidence_reference(change: &mut Value) -> Option<(String, i64)> {
+    let body = attempt_event_body_mut(change)?;
+    let ref_obj = body.get(ATTEMPT_EVIDENCE_REFERENCE_KEY)?.as_object()?;
+    let task_id = ref_obj
+        .get("taskId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)?;
+    let sequence = ref_obj
+        .get("sequence")
+        .and_then(Value::as_i64)
+        .filter(|value| *value >= 0)?;
+    Some((task_id, sequence))
+}
+
+fn resolve_referenced_evidence_batch(
+    events: &mut [Value],
     user_id: i64,
     store: &dyn ConversationSyncStore,
 ) -> Result<(), SyncStorageError> {
-    let reference = {
-        let Some(body) = attempt_event_body_mut(change) else {
-            return Ok(());
-        };
-        let Some(ref_obj) = body
-            .get(ATTEMPT_EVIDENCE_REFERENCE_KEY)
-            .and_then(Value::as_object)
-        else {
-            return Ok(());
-        };
-        let task_id = ref_obj
-            .get("taskId")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
-        let sequence = ref_obj
-            .get("sequence")
-            .and_then(Value::as_i64)
-            .filter(|value| *value >= 0);
-        match (task_id, sequence) {
-            (Some(task_id), Some(sequence)) => (task_id, sequence),
-            _ => return Ok(()),
+    let mut targets: Vec<(usize, String, i64)> = Vec::new();
+    for (idx, change) in events.iter_mut().enumerate() {
+        if let Some((task_id, sequence)) = extract_evidence_reference(change) {
+            targets.push((idx, task_id, sequence));
         }
-    };
-    let frame = store.task_event(&reference.0, reference.1, user_id)?;
-    if let Some(body) = attempt_event_body_mut(change) {
-        body.remove(ATTEMPT_EVIDENCE_REFERENCE_KEY);
-        if let Some(frame) = frame {
-            body.insert("event".to_owned(), frame);
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let ref_pairs: Vec<(&str, i64)> = targets
+        .iter()
+        .map(|(_, task_id, seq)| (task_id.as_str(), *seq))
+        .collect();
+    let frames = store.task_events_batch(&ref_pairs, user_id)?;
+    for ((idx, _, _), frame) in targets.into_iter().zip(frames) {
+        if let Some(body) = attempt_event_body_mut(&mut events[idx]) {
+            body.remove(ATTEMPT_EVIDENCE_REFERENCE_KEY);
+            if let Some(frame) = frame {
+                body.insert("event".to_owned(), frame);
+            }
         }
     }
     Ok(())

@@ -46,12 +46,12 @@ use crate::auth::AuthContext;
 use crate::conversation_sse::{decode_cursor, encode_cursor, is_lineage_value, ReplayPosition};
 mod snapshot_projection;
 use crate::routes::{
-    http_idempotency_command_id, if_none_match_matches, is_strict_int, json_bytes_response,
-    native_error_response, native_storage_error_response, now_millis, optional_bool, optional_str,
-    parse_json_body, percent_decode_segment, random_hex, require_owner_id, sort_json_value,
-    v4_bad_request, v4_conditional_read_response, v4_conflict, v4_envelope_json, v4_forbidden,
-    v4_json_response, v4_not_found, v4_problem, v4_problem_with_code, v4_storage_problem,
-    v4_unauthorized, NativeRoutes, RouteStorageError,
+    encode_v4_envelope_bytes, http_idempotency_command_id, if_none_match_matches, is_strict_int,
+    json_bytes_response, native_error_response, native_storage_error_response, now_millis,
+    optional_bool, optional_str, parse_json_body, percent_decode_segment, random_hex,
+    require_owner_id, sorted_json_sha256_hex, v4_bad_request, v4_conditional_read_response,
+    v4_conflict, v4_forbidden, v4_json_response, v4_not_found, v4_problem, v4_problem_with_code,
+    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;

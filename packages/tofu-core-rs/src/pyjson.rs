@@ -53,66 +53,112 @@ pub fn compact_string(value: &Value) -> String {
     String::from_utf8(compact(value)).expect("serde_json emits UTF-8")
 }
 
-fn write_escaped(out: &mut String, text: &str, ascii: bool) {
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c if ascii && (c as u32) > 0x7f => {
-                let mut units = [0u16; 2];
-                for unit in c.encode_utf16(&mut units) {
-                    out.push_str(&format!("\\u{:04x}", unit));
-                }
+struct ByteCounter(usize);
+
+impl std::fmt::Write for ByteCounter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0 += s.len();
+        Ok(())
+    }
+}
+
+fn write_escaped<W: std::fmt::Write>(out: &mut W, text: &str, ascii: bool) {
+    let _ = out.write_char('"');
+    let mut chunk_start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let escaped: Option<&'static str> = match ch {
+            '"' => Some("\\\""),
+            '\\' => Some("\\\\"),
+            '\n' => Some("\\n"),
+            '\r' => Some("\\r"),
+            '\t' => Some("\\t"),
+            '\u{08}' => Some("\\b"),
+            '\u{0c}' => Some("\\f"),
+            _ => None,
+        };
+        if let Some(rep) = escaped {
+            if chunk_start < idx {
+                let _ = out.write_str(&text[chunk_start..idx]);
             }
-            c => out.push(c),
+            let _ = out.write_str(rep);
+            chunk_start = idx + ch.len_utf8();
+        } else if (ch as u32) < 0x20 {
+            if chunk_start < idx {
+                let _ = out.write_str(&text[chunk_start..idx]);
+            }
+            let _ = write!(out, "\\u{:04x}", ch as u32);
+            chunk_start = idx + ch.len_utf8();
+        } else if ascii && (ch as u32) > 0x7f {
+            if chunk_start < idx {
+                let _ = out.write_str(&text[chunk_start..idx]);
+            }
+            let mut units = [0u16; 2];
+            for unit in ch.encode_utf16(&mut units) {
+                let _ = write!(out, "\\u{:04x}", unit);
+            }
+            chunk_start = idx + ch.len_utf8();
         }
     }
-    out.push('"');
+    if chunk_start < text.len() {
+        let _ = out.write_str(&text[chunk_start..]);
+    }
+    let _ = out.write_char('"');
 }
 
-fn number_text(value: &Value) -> String {
-    compact_string(value)
-}
-
-fn write_value(out: &mut String, value: &Value, spaced: bool, sorted: bool, ascii: bool) {
+fn write_value<W: std::fmt::Write>(
+    out: &mut W,
+    value: &Value,
+    spaced: bool,
+    sorted: bool,
+    ascii: bool,
+) {
     let (item_sep, key_sep) = if spaced { (", ", ": ") } else { (",", ":") };
     match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
-        Value::Number(_) => out.push_str(&number_text(value)),
+        Value::Null => {
+            let _ = out.write_str("null");
+        }
+        Value::Bool(flag) => {
+            let _ = out.write_str(if *flag { "true" } else { "false" });
+        }
+        Value::Number(number) => {
+            let _ = write!(out, "{number}");
+        }
         Value::String(text) => write_escaped(out, text, ascii),
         Value::Array(items) => {
-            out.push('[');
+            let _ = out.write_char('[');
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
-                    out.push_str(item_sep);
+                    let _ = out.write_str(item_sep);
                 }
                 write_value(out, item, spaced, sorted, ascii);
             }
-            out.push(']');
+            let _ = out.write_char(']');
         }
         Value::Object(map) => {
-            out.push('{');
-            let mut keys: Vec<&String> = map.keys().collect();
+            let _ = out.write_char('{');
             if sorted {
-                keys.sort();
-            }
-            for (index, key) in keys.into_iter().enumerate() {
-                if index > 0 {
-                    out.push_str(item_sep);
+                let mut entries: Vec<(&str, &Value)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                entries.sort_unstable_by_key(|(k, _)| *k);
+                for (index, (key, val)) in entries.into_iter().enumerate() {
+                    if index > 0 {
+                        let _ = out.write_str(item_sep);
+                    }
+                    write_escaped(out, key, ascii);
+                    let _ = out.write_str(key_sep);
+                    write_value(out, val, spaced, sorted, ascii);
                 }
-                write_escaped(out, key, ascii);
-                out.push_str(key_sep);
-                write_value(out, &map[key], spaced, sorted, ascii);
+            } else {
+                for (index, (key, val)) in map.iter().enumerate() {
+                    if index > 0 {
+                        let _ = out.write_str(item_sep);
+                    }
+                    write_escaped(out, key, ascii);
+                    let _ = out.write_str(key_sep);
+                    write_value(out, val, spaced, sorted, ascii);
+                }
             }
-            out.push('}');
+            let _ = out.write_char('}');
         }
     }
 }
@@ -122,6 +168,13 @@ pub fn dumps_spaced(value: &Value) -> String {
     let mut out = String::new();
     write_value(&mut out, value, true, false, false);
     out
+}
+
+/// Exact UTF-8 byte length of [`dumps_spaced`] with zero heap allocation.
+pub fn byte_len_spaced(value: &Value) -> usize {
+    let mut counter = ByteCounter(0);
+    write_value(&mut counter, value, true, false, false);
+    counter.0
 }
 
 /// `json.dumps(value, sort_keys=True, ensure_ascii=False)` (default separators).
@@ -136,6 +189,13 @@ pub fn dumps_sorted_ascii(value: &Value) -> String {
     let mut out = String::new();
     write_value(&mut out, value, false, true, true);
     out
+}
+
+/// Exact UTF-8 byte length of [`dumps_sorted_ascii`] with zero string allocation.
+pub fn byte_len_sorted_ascii(value: &Value) -> usize {
+    let mut counter = ByteCounter(0);
+    write_value(&mut counter, value, false, true, true);
+    counter.0
 }
 
 /// A copy of `map` without one key, keeping the remaining order (`dict.pop`).
@@ -173,6 +233,22 @@ mod tests {
         assert_eq!(
             dumps_sorted_ascii(&json!("\u{1F600}")),
             "\"\\ud83d\\ude00\""
+        );
+        assert_eq!(byte_len_spaced(&value), dumps_spaced(&value).len());
+        assert_eq!(
+            byte_len_sorted_ascii(&value),
+            dumps_sorted_ascii(&value).len()
+        );
+        let complex = json!({
+            "emoji": "\u{1F600}",
+            "ctrl": "\u{0001}\n\t\r\"\\\u{0008}\u{000c}",
+            "nums": [0, -1, 12.345, 1_000_000],
+            "cjk": "中文测试",
+        });
+        assert_eq!(byte_len_spaced(&complex), dumps_spaced(&complex).len());
+        assert_eq!(
+            byte_len_sorted_ascii(&complex),
+            dumps_sorted_ascii(&complex).len()
         );
     }
 

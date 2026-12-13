@@ -94,8 +94,11 @@ impl SessionConnector for SqlConnector {
     ) -> TransportResult<Box<dyn SessionTransport>> {
         let stream = connect(&self.host, self.port, timeout)?;
         stream.set_nodelay(true)?;
+        let reader = std::io::BufReader::new(stream.try_clone()?);
         let mut session = SqlSession {
             stream,
+            reader,
+            last_timeout_nanos: 0,
             token: self.token.clone(),
             owner: self.owner,
             backend: self.backend,
@@ -309,6 +312,8 @@ impl SessionConnector for SqlConnector {
 
 struct SqlSession {
     stream: TcpStream,
+    reader: std::io::BufReader<TcpStream>,
+    last_timeout_nanos: u64,
     token: Arc<str>,
     owner: u64,
     backend: &'static str,
@@ -1485,17 +1490,17 @@ fn research_action_resume_record(owner: u64, payload: &Map<String, Value>) -> bo
     }
 }
 
-fn read_frame(stream: &mut TcpStream) -> TransportResult<Value> {
+fn read_frame<R: Read>(reader: &mut R) -> TransportResult<Value> {
     let mut length = [0u8; 4];
     loop {
-        match stream.read(&mut length[..1]) {
+        match reader.read(&mut length[..1]) {
             Ok(0) => return Err(TransportError::ConnectionClosed),
             Ok(_) => break,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error.into()),
         }
     }
-    stream.read_exact(&mut length[1..]).map_err(|error| {
+    reader.read_exact(&mut length[1..]).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
             TransportError::Protocol("Incomplete SQL Sidecar frame length".into())
         } else {
@@ -1509,7 +1514,7 @@ fn read_frame(stream: &mut TcpStream) -> TransportResult<Value> {
         ));
     }
     let mut body = vec![0; length];
-    stream.read_exact(&mut body)?;
+    reader.read_exact(&mut body)?;
     serde_json::from_slice(&body)
         .map_err(|_| TransportError::Protocol("Invalid SQL Sidecar frame JSON".into()))
 }
@@ -1517,8 +1522,13 @@ fn read_frame(stream: &mut TcpStream) -> TransportResult<Value> {
 impl SessionTransport for SqlSession {
     fn set_timeout(&mut self, timeout: Duration) -> TransportResult<()> {
         let timeout = timeout.max(Duration::from_millis(1));
+        let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(0);
+        if nanos != 0 && self.last_timeout_nanos == nanos {
+            return Ok(());
+        }
         self.stream.set_read_timeout(Some(timeout))?;
         self.stream.set_write_timeout(Some(timeout))?;
+        self.last_timeout_nanos = nanos;
         Ok(())
     }
 
@@ -3623,7 +3633,7 @@ impl SessionTransport for SqlSession {
         framed[..4].copy_from_slice(&(length as u32).to_be_bytes());
         self.reusable = false;
         self.stream.write_all(&framed)?;
-        let response = read_frame(&mut self.stream)?;
+        let response = read_frame(&mut self.reader)?;
         if response["protocol"] != protocol() || response["request_id"] != request_id {
             return Err(TransportError::Protocol(
                 "SQL Sidecar response identity mismatch".into(),
@@ -3730,7 +3740,7 @@ impl SessionTransport for SqlSession {
     }
 
     fn probe_liveness(&mut self) -> bool {
-        self.reusable && idle_socket(&self.stream)
+        self.reusable && self.reader.buffer().is_empty() && idle_socket(&self.stream)
     }
 
     fn close(&mut self) {

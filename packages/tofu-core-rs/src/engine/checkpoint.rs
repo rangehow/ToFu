@@ -42,7 +42,7 @@ use sha2::{Digest, Sha256};
 
 use super::abort::is_pause;
 use super::types::{Message, Role};
-use crate::pyjson::{compact_string, dumps_spaced};
+use crate::pyjson::{byte_len_spaced, compact_string};
 
 /// `CHECKPOINT_IMPLEMENTATION` (`_resume_projection`).
 pub const CHECKPOINT_IMPLEMENTATION: &str = "suspended_working_context";
@@ -315,7 +315,7 @@ pub fn build_checkpoint<M: std::borrow::Borrow<Message>>(
         return Err(NotSaved::MessageCountOutOfBounds);
     }
     let post_messages = Value::Array(view.iter().map(message_json).collect());
-    if dumps_spaced(&post_messages).len() > MAX_CHECKPOINT_VIEW_BYTES {
+    if byte_len_spaced(&post_messages) > MAX_CHECKPOINT_VIEW_BYTES {
         return Err(NotSaved::OverContinuationBytes);
     }
     if input.unverified_inbox_delivery || input.turn_id.is_empty() {

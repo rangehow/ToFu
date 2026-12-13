@@ -72,72 +72,202 @@ pub fn path_has_any_operation(path: &str) -> bool {
     if index.exact_paths.contains(path) {
         return true;
     }
-    let segments = path_segment_count(path);
-    index.dynamic_all.iter().any(|entry| {
-        shape_allows(entry.shape, segments) && rule_matches(entry.operation.rule, path)
-    })
+    index.any_trie.matches_any(path)
+}
+
+/// Pre-parsed Flask rule segment for O(path_depth) trie dispatch.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DynamicSegment {
+    /// `<name>` or `<string:name>` / `<int:name>` / `<uuid:name>` as the full segment.
+    /// Note: mirrors `rule_matches` lines 247-261 which accepts any non-empty segment
+    /// whenever the entire segment is `<...>` (and not `<path:...>`).
+    FullPlaceholder,
+    /// `prefix<converter>suffix` with non-empty prefix and/or suffix.
+    Affixed {
+        prefix: &'static str,
+        suffix: &'static str,
+        is_int: bool,
+    },
+}
+
+impl DynamicSegment {
+    fn matches(self, path_segment: &str) -> bool {
+        match self {
+            Self::FullPlaceholder => !path_segment.is_empty(),
+            Self::Affixed {
+                prefix,
+                suffix,
+                is_int,
+            } => {
+                let Some(after_prefix) = path_segment.strip_prefix(prefix) else {
+                    return false;
+                };
+                let Some(inner) = after_prefix.strip_suffix(suffix) else {
+                    return false;
+                };
+                if inner.is_empty() {
+                    return false;
+                }
+                if is_int {
+                    inner.bytes().all(|b| b.is_ascii_digit())
+                } else {
+                    true
+                }
+            }
+        }
+    }
+}
+
+enum ParsedSegment {
+    Literal(&'static str),
+    Dynamic(DynamicSegment),
+    PathRest,
+}
+
+fn parse_rule_segment(rule_segment: &'static str) -> ParsedSegment {
+    if rule_segment.starts_with('<') && rule_segment.ends_with('>') && rule_segment.len() >= 2 {
+        let converter = &rule_segment[1..rule_segment.len() - 1];
+        if converter.starts_with("path:") {
+            return ParsedSegment::PathRest;
+        }
+        return ParsedSegment::Dynamic(DynamicSegment::FullPlaceholder);
+    }
+    if let Some(open) = rule_segment.find('<') {
+        if let Some(close_rel) = rule_segment[open + 1..].find('>') {
+            let close = open + 1 + close_rel;
+            let prefix = &rule_segment[..open];
+            let converter = &rule_segment[open + 1..close];
+            let suffix = &rule_segment[close + 1..];
+            return ParsedSegment::Dynamic(DynamicSegment::Affixed {
+                prefix,
+                suffix,
+                is_int: converter.starts_with("int:"),
+            });
+        }
+    }
+    ParsedSegment::Literal(rule_segment)
+}
+
+#[derive(Default)]
+struct TrieNode {
+    literals: HashMap<&'static str, TrieNode>,
+    dynamics: Vec<(DynamicSegment, TrieNode)>,
+    path_rest: Option<(usize, &'static Operation)>,
+    terminal: Option<(usize, &'static Operation)>,
+}
+
+impl TrieNode {
+    fn insert(&mut self, rule: &'static str, order: usize, operation: &'static Operation) {
+        let mut node = self;
+        for segment in rule.trim_matches('/').split('/') {
+            match parse_rule_segment(segment) {
+                ParsedSegment::PathRest => {
+                    if node.path_rest.is_none_or(|(prev, _)| order < prev) {
+                        node.path_rest = Some((order, operation));
+                    }
+                    return;
+                }
+                ParsedSegment::Literal(lit) => {
+                    node = node.literals.entry(lit).or_default();
+                }
+                ParsedSegment::Dynamic(dyn_seg) => {
+                    if let Some(pos) = node.dynamics.iter().position(|(k, _)| *k == dyn_seg) {
+                        node = &mut node.dynamics[pos].1;
+                    } else {
+                        node.dynamics.push((dyn_seg, TrieNode::default()));
+                        let last = node.dynamics.len() - 1;
+                        node = &mut node.dynamics[last].1;
+                    }
+                }
+            }
+        }
+        if node.terminal.is_none_or(|(prev, _)| order < prev) {
+            node.terminal = Some((order, operation));
+        }
+    }
+
+    fn find_best(&self, path: &str) -> Option<&'static Operation> {
+        let mut best: Option<(usize, &'static Operation)> = None;
+        let mut iter = path.trim_matches('/').split('/');
+        self.search_iter(&mut iter, &mut best);
+        best.map(|(_, op)| op)
+    }
+
+    fn search_iter<'a>(
+        &self,
+        segments: &mut std::str::Split<'a, char>,
+        best: &mut Option<(usize, &'static Operation)>,
+    ) {
+        let remaining = segments.clone();
+        let Some(seg) = segments.next() else {
+            if let Some(cand) = self.terminal {
+                if best.is_none_or(|(prev, _)| cand.0 < prev) {
+                    *best = Some(cand);
+                }
+            }
+            return;
+        };
+        if let Some(cand) = self.path_rest {
+            if best.is_none_or(|(prev, _)| cand.0 < prev)
+                && !seg.is_empty()
+                && segments.clone().all(|s| !s.is_empty())
+            {
+                *best = Some(cand);
+            }
+        }
+        if let Some(child) = self.literals.get(seg) {
+            let mut next_iter = segments.clone();
+            child.search_iter(&mut next_iter, best);
+        }
+        for (matcher, child) in &self.dynamics {
+            if matcher.matches(seg) {
+                let mut next_iter = remaining.clone();
+                let _ = next_iter.next();
+                child.search_iter(&mut next_iter, best);
+            }
+        }
+    }
+
+    fn matches_any(&self, path: &str) -> bool {
+        let mut iter = path.trim_matches('/').split('/');
+        self.matches_any_iter(&mut iter)
+    }
+
+    fn matches_any_iter<'a>(&self, segments: &mut std::str::Split<'a, char>) -> bool {
+        let Some(seg) = segments.next() else {
+            return self.terminal.is_some();
+        };
+        if self.path_rest.is_some() && !seg.is_empty() && segments.clone().all(|s| !s.is_empty()) {
+            return true;
+        }
+        if let Some(child) = self.literals.get(seg) {
+            let mut next_iter = segments.clone();
+            if child.matches_any_iter(&mut next_iter) {
+                return true;
+            }
+        }
+        for (matcher, child) in &self.dynamics {
+            if matcher.matches(seg) {
+                let mut next_iter = segments.clone();
+                if child.matches_any_iter(&mut next_iter) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Lookup index derived once from the generated `OPERATIONS` table. This is
-/// not a second scope table: entries borrow the generated operations, keep
-/// table order within each method bucket, and preserve exact-before-dynamic
-/// precedence. The generated methods are canonical uppercase (pinned by a
-/// unit test), so a request method resolves to a canonical bucket name by
-/// case-insensitive comparison over the handful of distinct methods.
+/// not a second scope table: entries borrow the generated operations, preserve
+/// exact-before-dynamic precedence, and resolve dynamic rules in O(path_depth)
+/// via a pre-parsed segment trie while keeping exact table declaration order.
 struct OperationIndex {
     methods: Vec<&'static str>,
     exact: HashMap<&'static str, HashMap<&'static str, &'static Operation>>,
-    dynamic_by_method: HashMap<&'static str, Vec<DynamicEntry>>,
+    trie_by_method: HashMap<&'static str, TrieNode>,
     exact_paths: HashSet<&'static str>,
-    dynamic_all: Vec<DynamicEntry>,
-}
-
-#[derive(Clone, Copy)]
-struct DynamicEntry {
-    operation: &'static Operation,
-    shape: RuleShape,
-}
-
-/// Segment-count prefilter for a rule. `Fixed(n)` rules can only match paths
-/// with exactly `n` segments; `PathFrom(i)` rules (`<path:...>` at segment
-/// `i`) can only match paths with more than `i` segments, mirroring
-/// [`rule_matches`], which returns at the path converter.
-#[derive(Clone, Copy)]
-enum RuleShape {
-    Fixed(usize),
-    PathFrom(usize),
-}
-
-fn rule_shape(rule: &str) -> RuleShape {
-    let mut count = 0;
-    for segment in rule.trim_matches('/').split('/') {
-        if is_path_converter(segment) {
-            return RuleShape::PathFrom(count);
-        }
-        count += 1;
-    }
-    RuleShape::Fixed(count)
-}
-
-fn shape_allows(shape: RuleShape, path_segments: usize) -> bool {
-    match shape {
-        RuleShape::Fixed(count) => count == path_segments,
-        RuleShape::PathFrom(index) => path_segments > index,
-    }
-}
-
-fn is_path_converter(rule_segment: &str) -> bool {
-    rule_segment.starts_with('<')
-        && rule_segment.ends_with('>')
-        && rule_segment.len() >= 2
-        && rule_segment[1..rule_segment.len() - 1].starts_with("path:")
-}
-
-/// Segment count under the same `trim_matches('/')` + `split('/')` semantics
-/// as [`rule_matches`] (an empty trimmed path is one empty segment), without
-/// allocating the segment vector.
-fn path_segment_count(path: &str) -> usize {
-    path.trim_matches('/').split('/').count()
+    any_trie: TrieNode,
 }
 
 impl OperationIndex {
@@ -154,14 +284,9 @@ impl OperationIndex {
                 return Some(operation);
             }
         }
-        let bucket = self.dynamic_by_method.get(method)?;
-        let segments = path_segment_count(path);
-        bucket
-            .iter()
-            .find(|entry| {
-                shape_allows(entry.shape, segments) && rule_matches(entry.operation.rule, path)
-            })
-            .map(|entry| entry.operation)
+        self.trie_by_method
+            .get(method)
+            .and_then(|trie| trie.find_best(path))
     }
 }
 
@@ -171,11 +296,11 @@ fn operation_index() -> &'static OperationIndex {
         let mut index = OperationIndex {
             methods: Vec::new(),
             exact: HashMap::new(),
-            dynamic_by_method: HashMap::new(),
+            trie_by_method: HashMap::new(),
             exact_paths: HashSet::new(),
-            dynamic_all: Vec::new(),
+            any_trie: TrieNode::default(),
         };
-        for operation in OPERATIONS {
+        for (order, operation) in OPERATIONS.iter().enumerate() {
             let Some(path) = operation.path else {
                 continue;
             };
@@ -192,16 +317,12 @@ fn operation_index() -> &'static OperationIndex {
                 .or_default()
                 .entry(path)
                 .or_insert(operation);
-            let entry = DynamicEntry {
-                operation,
-                shape: rule_shape(operation.rule),
-            };
-            index.dynamic_all.push(entry);
+            index.any_trie.insert(operation.rule, order, operation);
             index
-                .dynamic_by_method
+                .trie_by_method
                 .entry(operation.method)
                 .or_default()
-                .push(entry);
+                .insert(operation.rule, order, operation);
         }
         index
     })

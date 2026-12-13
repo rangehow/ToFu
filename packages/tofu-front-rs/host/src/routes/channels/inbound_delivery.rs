@@ -2372,6 +2372,10 @@ fn spawn_command_turn_settlement_watcher(
         return;
     }
     tokio::spawn(async move {
+        let wake_sub = routes
+            .wake_broker
+            .as_ref()
+            .map(|broker| broker.subscribe(owner, &conversation_id, "", "", 0));
         loop {
             if stop_flag
                 .as_ref()
@@ -2386,11 +2390,21 @@ fn spawn_command_turn_settlement_watcher(
             let value = match routes.store.query("turn.get", payload).await {
                 Ok(v) => v,
                 Err(_) => {
-                    tokio::time::sleep(SETTLEMENT_POLL_INTERVAL).await;
+                    if let Some(sub) = &wake_sub {
+                        sub.wait(SETTLEMENT_POLL_INTERVAL).await;
+                    } else {
+                        tokio::time::sleep(SETTLEMENT_POLL_INTERVAL).await;
+                    }
                     continue;
                 }
             };
+            if value.is_null() {
+                return;
+            }
             let turn = value.get("turn").unwrap_or(&value);
+            if turn.is_null() {
+                return;
+            }
             let status = turn.get("status").and_then(Value::as_str).unwrap_or("");
             if matches!(status, "completed" | "failed" | "interrupted" | "truncated") {
                 let content = extract_turn_reply_text(turn);
@@ -2419,7 +2433,11 @@ fn spawn_command_turn_settlement_watcher(
                 .await;
                 return;
             }
-            tokio::time::sleep(SETTLEMENT_POLL_INTERVAL).await;
+            if let Some(sub) = &wake_sub {
+                sub.wait(SETTLEMENT_POLL_INTERVAL).await;
+            } else {
+                tokio::time::sleep(SETTLEMENT_POLL_INTERVAL).await;
+            }
         }
     });
 }

@@ -87,8 +87,6 @@ resolve_server_binary() {
   for candidate in \
     "${PROJECT_ROOT}/target/release/tofu-server" \
     "${PROJECT_ROOT}/target/debug/tofu-server" \
-    "${PROJECT_ROOT}/packages/tofu-server/target/release/tofu-server" \
-    "${PROJECT_ROOT}/packages/tofu-server/target/debug/tofu-server" \
     "$(command -v tofu-server 2>/dev/null || true)"
   do
     if [[ -n "$candidate" && -x "$candidate" ]]; then
@@ -96,7 +94,7 @@ resolve_server_binary() {
       return 0
     fi
   done
-  die "tofu-server binary not found; build it with: cargo build --release --manifest-path packages/tofu-server/Cargo.toml (or pass --server-binary PATH)"
+  die "tofu-server binary not found; build it with: cargo build --locked --release -p tofu-server --bin tofu-server (or pass --server-binary PATH)"
 }
 
 SERVER_BINARY="$(resolve_server_binary)"

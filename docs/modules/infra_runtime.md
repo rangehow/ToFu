@@ -975,6 +975,33 @@ be evicted; durable user state under the data root is not. The manager's
 `bytecode_cache.rs` still leases/sweeps caches for installed Python toolchains,
 but no Python application process runs from this repository.
 
+## Transport and hot-path invariants
+
+- **Streaming HTTP compression (`packages/tofu-front-rs/host/src/compression.rs`)**:
+  `FrontHost` negotiates `Accept-Encoding: gzip` (`q > 0`, RFC 9110 §12.5.3) and
+  streams eligible text/JSON/JS/CSS/HTML/SVG responses through `flate2` without
+  whole-body RAM buffering. SSE (`text/event-stream`), `HEAD`, `1xx`/`204`/`206`/`304`,
+  `Content-Range`, already-encoded responses, and binary media are never
+  compressed. Strong ETags are weakened (`"..."` → `W/"..."`), `Accept-Encoding`
+  is merged into `Vary`, and conditional read endpoints evaluate `If-None-Match`
+  using RFC 9110 weak comparison so revalidation continues to return `304`.
+- **Exact-invalidation caches & zero-clone wire encoding**: shell HTML/manifest
+  parsing (`packages/tofu-front-rs/host/src/routes/pages.rs`, still verifying live
+  asset existence on disk), static ETag validators (`packages/tofu-front-rs/host/src/static_http.rs`,
+  keyed by `(dev, ino)`), vault Fernet keys (`packages/tofu-front-rs/host/src/routes/fernet.rs`),
+  and resident endpoint state (`packages/tofu-core-rs/src/engine/resident/endpoint_auth.rs`)
+  cache by exact file identity witness `(dev, ino, size, mtime)`. API v4 envelopes stream
+  sorted JSON directly into SHA-256 / byte buffers without deep-cloning `Value`
+  trees, authorization uses a pre-parsed segment radix trie
+  (`packages/tofu-front-rs/host/src/authz.rs`), and cached credentials short-circuit
+  inline before `spawn_blocking` (`packages/tofu-front-rs/host/src/storage_auth.rs`).
+- **Rust execution-plan recovery & procfs port probes (`packages/tofu-manager/`)**:
+  `packages/tofu-manager/src/execution_plan.rs` (`source_only_change`) recognizes
+  both the 7-field Rust plan (`binarySha256`) and legacy 6-field schema for
+  `SOURCE_CHANGED_BEFORE_BOOT` recovery. On Linux,
+  `packages/tofu-manager/src/lockstatus.rs` inspects `/proc/net/tcp{,6}` and
+  `/proc/<pid>/fd` natively before falling back to `ss`.
+
 ## Change rules
 
 - Add process-wide work through a named lifecycle handler with an idempotent

@@ -30,6 +30,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -902,8 +903,57 @@ fn composite_memory_text(record: &Value) -> String {
     format!("{name}\n{name}\n{tags}\n{desc}\n{body}")
 }
 
-/// Runs `tofu-harness-index` hybrid search (CJK+code Okapi BM25 + HNSW vector ANN + RRF
-/// + 30-day `TemporalBoost`) over owner memory records.
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct HybridMemoryCacheKey {
+    owner_user_id: u64,
+    scope_filter: Option<String>,
+    tag_filter: Option<String>,
+    expected_dim: Option<usize>,
+}
+
+struct CachedHybridMemoryIndex {
+    index: HybridIndex,
+    kv: MemKv,
+    /// Exact per-document witness `(version, ts_ms, content_and_embedding_hash)`
+    /// so unchanged memories incur zero BM25/HNSW rebuild work while any
+    /// addition, edit, expiration, or deletion is reflected immediately via
+    /// incremental `upsert`/`delete`.
+    indexed: HashMap<String, (u64, u64, u64)>,
+}
+
+fn hybrid_memory_index_cache(
+) -> &'static Mutex<HashMap<HybridMemoryCacheKey, CachedHybridMemoryIndex>> {
+    static CACHE: OnceLock<Mutex<HashMap<HybridMemoryCacheKey, CachedHybridMemoryIndex>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn memory_doc_fingerprint(text: &str, doc_scope: &str, embedding: Option<&[f32]>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    doc_scope.hash(&mut hasher);
+    text.hash(&mut hasher);
+    if let Some(emb) = embedding {
+        emb.len().hash(&mut hasher);
+        for &v in emb {
+            v.to_bits().hash(&mut hasher);
+        }
+    } else {
+        0usize.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn enrich_memory_with_version(version: u64, val: &Value) -> Value {
+    let mut enriched = val.clone();
+    if let Some(obj) = enriched.as_object_mut() {
+        obj.insert("version".into(), json!(version));
+    }
+    enriched
+}
+
+/// Runs `tofu-harness-index` hybrid search (CJK+code Okapi BM25, HNSW vector ANN, RRF,
+/// and 30-day `TemporalBoost`) over owner memory records using an incremental,
+/// exact-invalidation cached `HybridIndex` (zero full rebuilds across turns).
 pub fn search_memories_hybrid(
     owner_user_id: u64,
     memories: &[(u64, Value)],
@@ -915,8 +965,8 @@ pub fn search_memories_hybrid(
     now_ms: u64,
 ) -> Vec<HybridMemoryHit> {
     let limit = top_k.clamp(1, 100);
-    let mut active: Vec<(String, Value)> = Vec::new();
-    let mut by_id: HashMap<String, Value> = HashMap::new();
+    let mut active: Vec<(String, u64, &Value)> = Vec::new();
+    let mut by_id: HashMap<String, (u64, &Value)> = HashMap::new();
 
     for (idx, (version, val)) in memories.iter().enumerate() {
         if !is_memory_active(val, now_ms) {
@@ -939,12 +989,8 @@ pub fn search_memories_hybrid(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("mem-{idx}"));
-        let mut enriched = val.clone();
-        if let Some(obj) = enriched.as_object_mut() {
-            obj.insert("version".into(), json!(version));
-        }
-        by_id.insert(id.clone(), enriched.clone());
-        active.push((id, enriched));
+        by_id.insert(id.clone(), (*version, val));
+        active.push((id, *version, val));
     }
 
     if active.is_empty() {
@@ -955,19 +1001,19 @@ pub fn search_memories_hybrid(
     if trimmed_query.is_empty() && query_embedding.is_none() {
         active.sort_by(|a, b| {
             let ta =
-                a.1.get("updated_at_ms")
+                a.2.get("updated_at_ms")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
             let tb =
-                b.1.get("updated_at_ms")
+                b.2.get("updated_at_ms")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
             let ra =
-                a.1.get("recurrence_count")
+                a.2.get("recurrence_count")
                     .and_then(Value::as_u64)
                     .unwrap_or(1);
             let rb =
-                b.1.get("recurrence_count")
+                b.2.get("recurrence_count")
                     .and_then(Value::as_u64)
                     .unwrap_or(1);
             tb.cmp(&ta)
@@ -977,8 +1023,8 @@ pub fn search_memories_hybrid(
         return active
             .into_iter()
             .take(limit)
-            .map(|(_, memory)| HybridMemoryHit {
-                memory,
+            .map(|(_, version, val)| HybridMemoryHit {
+                memory: enrich_memory_with_version(version, val),
                 score: 1.0,
                 bm25_score: None,
                 vector_score: None,
@@ -990,68 +1036,106 @@ pub fn search_memories_hybrid(
     let expected_dim = query_embedding.as_ref().map(Vec::len).or_else(|| {
         active
             .iter()
-            .find_map(|(_, v)| extract_embedding(v.get("embedding")).map(|e| e.len()))
+            .find_map(|(_, _, v)| extract_embedding(v.get("embedding")).map(|e| e.len()))
     });
 
-    let scope = IndexScope::for_owner("default", &owner_user_id.to_string(), "memories")
-        .unwrap_or_else(|_| IndexScope::from_prefix(b"memories").expect("static prefix"));
-    let index = HybridIndex::cosine(scope);
-    let mut kv = MemKv::new();
-    let mut indexed_vectors = 0usize;
+    let cache_key = HybridMemoryCacheKey {
+        owner_user_id,
+        scope_filter: scope_filter.map(str::to_owned),
+        tag_filter: tag_filter.map(str::to_owned),
+        expected_dim,
+    };
 
-    for (id, rec) in &active {
-        let emb = extract_embedding(rec.get("embedding"))
-            .filter(|v| expected_dim.is_some_and(|dim| v.len() == dim));
-        if emb.is_some() {
-            indexed_vectors += 1;
+    let hits = {
+        let mut cache = hybrid_memory_index_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = cache.entry(cache_key).or_insert_with(|| {
+            let scope = IndexScope::for_owner("default", &owner_user_id.to_string(), "memories")
+                .unwrap_or_else(|_| IndexScope::from_prefix(b"memories").expect("static prefix"));
+            CachedHybridMemoryIndex {
+                index: HybridIndex::cosine(scope),
+                kv: MemKv::new(),
+                indexed: HashMap::new(),
+            }
+        });
+
+        let active_ids: HashSet<&str> = active.iter().map(|(id, _, _)| id.as_str()).collect();
+        let stale_ids: Vec<String> = entry
+            .indexed
+            .keys()
+            .filter(|id| !active_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for stale_id in stale_ids {
+            let _ = entry.index.delete(&mut entry.kv, &stale_id);
+            entry.indexed.remove(&stale_id);
         }
-        let doc_scope = rec
-            .get("scope")
-            .and_then(Value::as_str)
-            .unwrap_or("global")
-            .to_owned();
-        let ts = rec
-            .get("updated_at_ms")
-            .or_else(|| rec.get("created_at_ms"))
-            .and_then(Value::as_u64)
-            .unwrap_or(now_ms);
-        let _ = index.upsert(
-            &mut kv,
-            HybridDoc {
-                id: id.clone(),
-                text: composite_memory_text(rec),
-                embedding: emb,
-                namespace: doc_scope,
-                metadata: Value::Null,
-                created_at_ms: ts,
-            },
-        );
-    }
 
-    let effective_emb = if indexed_vectors > 0 {
-        query_embedding
-    } else {
-        None
+        let mut indexed_vectors = 0usize;
+        for (id, version, rec) in &active {
+            let emb = extract_embedding(rec.get("embedding"))
+                .filter(|v| expected_dim.is_some_and(|dim| v.len() == dim));
+            if emb.is_some() {
+                indexed_vectors += 1;
+            }
+            let doc_scope = rec.get("scope").and_then(Value::as_str).unwrap_or("global");
+            let ts = rec
+                .get("updated_at_ms")
+                .or_else(|| rec.get("created_at_ms"))
+                .and_then(Value::as_u64)
+                .unwrap_or(now_ms);
+            let text = composite_memory_text(rec);
+            let witness = (
+                *version,
+                ts,
+                memory_doc_fingerprint(&text, doc_scope, emb.as_deref()),
+            );
+            if entry.indexed.get(id.as_str()) != Some(&witness) {
+                let _ = entry.index.upsert(
+                    &mut entry.kv,
+                    HybridDoc {
+                        id: id.clone(),
+                        text,
+                        embedding: emb,
+                        namespace: doc_scope.to_owned(),
+                        metadata: Value::Null,
+                        created_at_ms: ts,
+                    },
+                );
+                entry.indexed.insert(id.clone(), witness);
+            }
+        }
+
+        let effective_emb = if indexed_vectors > 0 {
+            query_embedding
+        } else {
+            None
+        };
+
+        let mut hybrid_query = match (trimmed_query.is_empty(), effective_emb) {
+            (false, Some(emb)) => HybridQuery::hybrid(trimmed_query, emb, limit),
+            (false, None) => HybridQuery::text(trimmed_query, limit),
+            (true, Some(emb)) => HybridQuery::vector(emb, limit),
+            (true, None) => return Vec::new(),
+        };
+        hybrid_query.temporal_boost = Some(TemporalBoost {
+            reference_time_ms: now_ms,
+            half_life_ms: MEMORY_TEMPORAL_HALF_LIFE_MS,
+            weight: MEMORY_TEMPORAL_BOOST_WEIGHT,
+        });
+
+        entry
+            .index
+            .search(&entry.kv, &hybrid_query)
+            .unwrap_or_default()
     };
 
-    let mut hybrid_query = match (trimmed_query.is_empty(), effective_emb) {
-        (false, Some(emb)) => HybridQuery::hybrid(trimmed_query, emb, limit),
-        (false, None) => HybridQuery::text(trimmed_query, limit),
-        (true, Some(emb)) => HybridQuery::vector(emb, limit),
-        (true, None) => return Vec::new(),
-    };
-    hybrid_query.temporal_boost = Some(TemporalBoost {
-        reference_time_ms: now_ms,
-        half_life_ms: MEMORY_TEMPORAL_HALF_LIFE_MS,
-        weight: MEMORY_TEMPORAL_BOOST_WEIGHT,
-    });
-
-    let hits = index.search(&kv, &hybrid_query).unwrap_or_default();
     hits.into_iter()
         .filter_map(|hit| {
-            let memory = by_id.remove(&hit.doc_id)?;
+            let (version, val) = by_id.remove(&hit.doc_id)?;
             Some(HybridMemoryHit {
-                memory,
+                memory: enrich_memory_with_version(version, val),
                 score: hit.score,
                 bm25_score: hit.bm25_score,
                 vector_score: hit.vector_score,
@@ -2314,6 +2398,113 @@ mod tests {
         assert_eq!(
             decode_chunked_http_body("3\r\n中\r\n0\r\n\r\n".as_bytes()),
             Ok("中".to_owned())
+        );
+    }
+
+    #[test]
+    fn cached_hybrid_memory_index_reflects_edits_and_deletions_exactly() {
+        let now_ms = 1_750_000_000_000u64;
+        let owner = 987_654_321u64;
+        let mut memories = vec![
+            (
+                1u64,
+                json!({
+                    "id": "m-alpha",
+                    "title": "Rust lockfree frame budget",
+                    "content": "Replace global mutex with atomic counters in storage server",
+                    "scope": "global",
+                    "updated_at_ms": now_ms,
+                }),
+            ),
+            (
+                1u64,
+                json!({
+                    "id": "m-beta",
+                    "title": "Frontend gzip compression",
+                    "content": "Stream flate2 gzip responses for HTML and JSON payloads",
+                    "scope": "global",
+                    "updated_at_ms": now_ms,
+                }),
+            ),
+        ];
+
+        // Cold search + warm search hit identical doc.
+        let hit1 = search_memories_hybrid(
+            owner,
+            &memories,
+            "lockfree atomic",
+            None,
+            None,
+            None,
+            5,
+            now_ms,
+        );
+        let hit2 = search_memories_hybrid(
+            owner,
+            &memories,
+            "lockfree atomic",
+            None,
+            None,
+            None,
+            5,
+            now_ms,
+        );
+        assert_eq!(hit1[0].memory["id"], "m-alpha");
+        assert_eq!(hit2[0].memory["id"], "m-alpha");
+
+        // Incremental edit updates indexed text immediately.
+        memories[0] = (
+            2u64,
+            json!({
+                "id": "m-alpha",
+                "title": "Quantum lattice solver",
+                "content": "Completely unrelated quantum lattice topic",
+                "scope": "global",
+                "updated_at_ms": now_ms + 1_000,
+            }),
+        );
+        let hit_after_edit = search_memories_hybrid(
+            owner,
+            &memories,
+            "quantum lattice",
+            None,
+            None,
+            None,
+            5,
+            now_ms + 1_000,
+        );
+        assert_eq!(hit_after_edit[0].memory["id"], "m-alpha");
+        assert_eq!(hit_after_edit[0].memory["version"], 2);
+        let stale_query = search_memories_hybrid(
+            owner,
+            &memories,
+            "lockfree atomic",
+            None,
+            None,
+            None,
+            5,
+            now_ms + 1_000,
+        );
+        assert!(
+            stale_query.iter().all(|h| h.memory["id"] != "m-alpha"),
+            "edited memory must not still match removed terms"
+        );
+
+        // Incremental deletion removes stale doc immediately.
+        memories.retain(|(_, m)| m["id"] != "m-beta");
+        let after_delete = search_memories_hybrid(
+            owner,
+            &memories,
+            "flate2 gzip",
+            None,
+            None,
+            None,
+            5,
+            now_ms + 2_000,
+        );
+        assert!(
+            after_delete.iter().all(|h| h.memory["id"] != "m-beta"),
+            "deleted memory must be evicted from cached index"
         );
     }
 }

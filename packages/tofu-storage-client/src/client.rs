@@ -584,10 +584,17 @@ impl StorageV2Client {
             )
             .not_dispatched());
         }
-        if session
-            .set_timeout(remaining + SOCKET_TIMEOUT_SLACK)
-            .is_err()
-        {
+        // When an idle session was acquired immediately without waiting,
+        // `timeout + SOCKET_TIMEOUT_SLACK` stays exact across consecutive RPCs
+        // of the same timeout so `Session::set_timeout` skips redundant
+        // `SO_RCVTIMEO`/`SO_SNDTIMEO` syscalls while staying within the same
+        // `stop_at + SOCKET_TIMEOUT_SLACK` bound.
+        let socket_timeout = if timeout.saturating_sub(remaining) < SOCKET_TIMEOUT_SLACK {
+            timeout + SOCKET_TIMEOUT_SLACK
+        } else {
+            remaining + SOCKET_TIMEOUT_SLACK
+        };
+        if session.set_timeout(socket_timeout).is_err() {
             self.pool.release(session, true);
             return Err(classify_transport(TransportError::Io, operation));
         }

@@ -14,6 +14,7 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::io::{self, Write as _};
 
 /// Extract explicit `owner_user_id` from the validated principal.
 /// Never falls back to personal user id `1`.
@@ -122,6 +123,166 @@ pub(crate) fn v4_json_response(
     v4_json_response_with_headers(method, status, data, request_id, None, &[])
 }
 
+/// Streaming `io::Write` sink directly into a `Sha256` digest with zero
+/// intermediate heap buffer allocation.
+struct Sha256Writer<'a>(&'a mut Sha256);
+
+impl io::Write for Sha256Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Write a JSON string literal matching `serde_json::to_string`, optionally
+/// escaping non-ASCII code points to lowercase `\uXXXX` / UTF-16 surrogate
+/// pairs (matching Python `json.dumps(..., ensure_ascii=True)`).
+fn write_json_str<W: io::Write>(out: &mut W, text: &str, escape_ascii: bool) -> io::Result<()> {
+    if !escape_ascii || text.is_ascii() {
+        serde_json::to_writer(out, text).map_err(io::Error::other)?;
+        return Ok(());
+    }
+    out.write_all(b"\"")?;
+    let bytes = text.as_bytes();
+    let mut chunk_start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let cp = ch as u32;
+        let escaped: Option<&'static [u8]> = match ch {
+            '"' => Some(b"\\\""),
+            '\\' => Some(b"\\\\"),
+            '\u{08}' => Some(b"\\b"),
+            '\u{0c}' => Some(b"\\f"),
+            '\n' => Some(b"\\n"),
+            '\r' => Some(b"\\r"),
+            '\t' => Some(b"\\t"),
+            _ => None,
+        };
+        if let Some(rep) = escaped {
+            if chunk_start < idx {
+                out.write_all(&bytes[chunk_start..idx])?;
+            }
+            out.write_all(rep)?;
+            chunk_start = idx + ch.len_utf8();
+        } else if !(0x20..=0x7f).contains(&cp) {
+            if chunk_start < idx {
+                out.write_all(&bytes[chunk_start..idx])?;
+            }
+            if cp <= 0xffff {
+                write!(out, "\\u{cp:04x}")?;
+            } else {
+                let adjusted = cp - 0x1_0000;
+                let hi = 0xd800 + (adjusted >> 10);
+                let lo = 0xdc00 + (adjusted & 0x3ff);
+                write!(out, "\\u{hi:04x}\\u{lo:04x}")?;
+            }
+            chunk_start = idx + ch.len_utf8();
+        }
+    }
+    if chunk_start < bytes.len() {
+        out.write_all(&bytes[chunk_start..])?;
+    }
+    out.write_all(b"\"")
+}
+
+/// Zero-clone canonical JSON writer: emits keys sorted in UTF-8/code-point
+/// order without cloning any `Value` or `String` nodes, matching
+/// `serde_json::to_string(&sort_json_value(value))` byte-for-byte.
+///
+/// When `inject_ok` is true and `value` is a JSON object without an `"ok"` key,
+/// `"ok":true` is emitted in sorted key order at the root (matching pre-envelope
+/// `api_ok(data)` ETag derivation without cloning the root map).
+fn write_sorted_json<W: io::Write>(
+    out: &mut W,
+    value: &Value,
+    escape_ascii: bool,
+    inject_ok: bool,
+) -> io::Result<()> {
+    match value {
+        Value::Null => out.write_all(b"null"),
+        Value::Bool(true) => out.write_all(b"true"),
+        Value::Bool(false) => out.write_all(b"false"),
+        Value::Number(num) => serde_json::to_writer(out, num).map_err(io::Error::other),
+        Value::String(text) => write_json_str(out, text, escape_ascii),
+        Value::Array(items) => {
+            out.write_all(b"[")?;
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.write_all(b",")?;
+                }
+                write_sorted_json(out, item, escape_ascii, false)?;
+            }
+            out.write_all(b"]")
+        }
+        Value::Object(map) => {
+            static TRUE_VALUE: Value = Value::Bool(true);
+            let add_ok = inject_ok && !map.contains_key("ok");
+            let mut entries: Vec<(&str, &Value)> =
+                Vec::with_capacity(map.len() + usize::from(add_ok));
+            for (k, v) in map {
+                entries.push((k.as_str(), v));
+            }
+            if add_ok {
+                entries.push(("ok", &TRUE_VALUE));
+            }
+            entries.sort_unstable_by_key(|(k, _)| *k);
+            out.write_all(b"{")?;
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.write_all(b",")?;
+                }
+                write_json_str(out, k, escape_ascii)?;
+                out.write_all(b":")?;
+                write_sorted_json(out, v, escape_ascii, false)?;
+            }
+            out.write_all(b"}")
+        }
+    }
+}
+
+/// Compute the hex SHA-256 of `data` serialized with sorted object keys,
+/// streaming directly into the hasher without cloning `data` or allocating
+/// an intermediate JSON string.
+pub(crate) fn sorted_json_sha256_hex(data: &Value) -> String {
+    let mut hasher = Sha256::new();
+    let mut writer = Sha256Writer(&mut hasher);
+    if write_sorted_json(&mut writer, data, false, false).is_err() {
+        let mut fallback = Sha256::new();
+        fallback.update(b"{}");
+        return hex::encode(fallback.finalize());
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Stream a complete projected API v4 envelope directly into one `Vec<u8>`
+/// without cloning `data` or allocating an intermediate JSON string.
+pub(crate) fn encode_v4_envelope_bytes(
+    data: &Value,
+    request_id: &str,
+    server_time_ms: i64,
+) -> Vec<u8> {
+    let rid = if request_id.is_empty() {
+        "unassigned"
+    } else {
+        request_id
+    };
+    let mut out = Vec::with_capacity(256);
+    let _ = out.write_all(b"{\"data\":");
+    if write_sorted_json(&mut out, data, false, false).is_err() {
+        out.clear();
+        let _ = out.write_all(b"{\"data\":{}");
+    }
+    let _ = out.write_all(b",\"meta\":{\"requestId\":");
+    if serde_json::to_writer(&mut out, rid).is_err() {
+        let _ = out.write_all(b"\"unassigned\"");
+    }
+    let _ = write!(out, ",\"serverTimeMs\":{server_time_ms}}}}}");
+    out
+}
+
 pub(crate) fn v4_json_response_with_headers(
     method: &Method,
     status: StatusCode,
@@ -130,9 +291,7 @@ pub(crate) fn v4_json_response_with_headers(
     cache_control: Option<&str>,
     extra_headers: &[(HeaderName, HeaderValue)],
 ) -> Response<BoxBody> {
-    let sorted_data = sort_json_value(data);
-    let data_json = serde_json::to_string(&sorted_data).unwrap_or_else(|_| "{}".to_owned());
-    let body = v4_envelope_json(&data_json, request_id, now_millis()).into_bytes();
+    let body = encode_v4_envelope_bytes(data, request_id, now_millis());
     json_bytes_response(method, status, body, cache_control, extra_headers)
 }
 
@@ -141,6 +300,7 @@ pub(crate) fn v4_json_response_with_headers(
 /// Python's `json.dumps(..., ensure_ascii=True)` used by Quart's
 /// `DefaultJSONProvider` when hashing the pre-envelope `api_ok(...)` payload
 /// for weak ETag derivation.
+#[cfg(test)]
 pub(crate) fn escape_json_ascii(json: &str) -> String {
     if json.is_ascii() {
         return json.to_owned();
@@ -177,22 +337,14 @@ pub(crate) fn v4_conditional_read_response(
     data: &Value,
     request_id: &str,
 ) -> Response<BoxBody> {
-    let sorted_data = sort_json_value(data);
-    let data_json = serde_json::to_string(&sorted_data).unwrap_or_else(|_| "{}".to_owned());
-    let pre_envelope = match &sorted_data {
-        Value::Object(map) => {
-            let mut with_ok = map.clone();
-            with_ok.entry("ok".to_owned()).or_insert(Value::Bool(true));
-            sort_json_value(&Value::Object(with_ok))
-        }
-        other => other.clone(),
-    };
-    let pre_envelope_json =
-        serde_json::to_string(&pre_envelope).unwrap_or_else(|_| data_json.clone());
-    let pre_envelope_ascii = escape_json_ascii(&pre_envelope_json);
     let mut hasher = Sha256::new();
-    hasher.update(pre_envelope_ascii.as_bytes());
-    hasher.update(b"\n");
+    {
+        let mut sink = Sha256Writer(&mut hasher);
+        if write_sorted_json(&mut sink, data, true, true).is_err() {
+            let _ = sink.write_all(b"{}");
+        }
+        let _ = sink.write_all(b"\n");
+    }
     let digest = hex::encode(hasher.finalize());
     let tag = &digest[..32];
     let weak_etag = format!("W/\"{tag}\"");
@@ -207,7 +359,7 @@ pub(crate) fn v4_conditional_read_response(
             .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
         return response;
     }
-    let body = v4_envelope_json(&data_json, request_id, now_millis()).into_bytes();
+    let body = encode_v4_envelope_bytes(data, request_id, now_millis());
     let mut extra = Vec::with_capacity(1);
     if let Ok(value) = HeaderValue::from_str(&weak_etag) {
         extra.push((ETAG, value));
@@ -1033,5 +1185,70 @@ mod tests {
         let bytes = outage_resp.into_body().collect().await.unwrap().to_bytes();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["code"], "storage_unavailable");
+    }
+
+    #[tokio::test]
+    async fn streaming_sorted_json_and_etag_match_reference_implementation() {
+        use http_body_util::BodyExt as _;
+        use serde_json::json;
+
+        let samples = vec![
+            json!({
+                "z": [1, -2.5, true, false, null, "line\n\t\r\"\\\u{0008}\u{000c}\u{0001}"],
+                "a": {"中文": "你好世界\u{1F600}", "b": 42, "a": "ascii"},
+                "m": "path/with/slashes"
+            }),
+            json!({"ok": false, "b": "keep-ok", "a": "\u{2019}"}),
+            json!([{"b": 1, "a": 2}, "plain"]),
+            json!({}),
+        ];
+
+        for sample in samples {
+            // 1. Non-ASCII sorted encoding parity
+            let expected_data = serde_json::to_string(&sort_json_value(&sample)).unwrap();
+            let mut streamed = Vec::new();
+            write_sorted_json(&mut streamed, &sample, false, false).unwrap();
+            assert_eq!(String::from_utf8(streamed).unwrap(), expected_data);
+
+            // 2. Pre-envelope ASCII ETag parity (including root `ok` injection)
+            let pre_envelope = match sort_json_value(&sample) {
+                Value::Object(mut map) => {
+                    map.entry("ok".to_owned()).or_insert(Value::Bool(true));
+                    sort_json_value(&Value::Object(map))
+                }
+                other => other,
+            };
+            let expected_pre = escape_json_ascii(&serde_json::to_string(&pre_envelope).unwrap());
+            let mut streamed_pre = Vec::new();
+            write_sorted_json(&mut streamed_pre, &sample, true, true).unwrap();
+            assert_eq!(String::from_utf8(streamed_pre).unwrap(), expected_pre);
+
+            let mut expected_hasher = Sha256::new();
+            expected_hasher.update(expected_pre.as_bytes());
+            expected_hasher.update(b"\n");
+            let expected_etag = format!("W/\"{}\"", &hex::encode(expected_hasher.finalize())[..32]);
+
+            let resp =
+                v4_conditional_read_response(&Method::GET, &HeaderMap::new(), &sample, "req-p");
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers().get(ETAG).unwrap().to_str().unwrap(),
+                expected_etag
+            );
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(text.starts_with(&format!(
+                "{{\"data\":{expected_data},\"meta\":{{\"requestId\":\"req-p\",\"serverTimeMs\":"
+            )));
+
+            // 3. 304 Not Modified matches the same ETag
+            let mut inm = HeaderMap::new();
+            inm.insert(
+                IF_NONE_MATCH,
+                HeaderValue::from_str(&expected_etag).unwrap(),
+            );
+            let resp_304 = v4_conditional_read_response(&Method::GET, &inm, &sample, "req-304");
+            assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        }
     }
 }

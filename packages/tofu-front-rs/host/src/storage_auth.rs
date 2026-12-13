@@ -25,7 +25,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tofu_contracts::generated_api_v1::Operation;
 use tofu_storage_client::StorageV2Client;
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 
 const TOKEN_PREFIXES: [&str; 2] = ["tofu_live_", "tofu_admin_"];
 
@@ -72,6 +72,13 @@ impl std::fmt::Display for AuthError {
 /// [`StorageAuth`]; tests provide a deterministic fake.
 pub trait CredentialValidator: Send + Sync {
     fn validate(&self, token: &str) -> Result<Option<AuthContext>, AuthError>;
+
+    /// Non-blocking cache fast-path checked inline on the async worker thread
+    /// before dispatching to `spawn_blocking`. Returns `Some(context)` only for
+    /// a valid, unexpired cached credential.
+    fn try_cached(&self, _token: &str) -> Option<AuthContext> {
+        None
+    }
 
     /// Validate a credential and optionally return a deferred best-effort
     /// audit touch so async callers can dispatch `credential.touch` off the
@@ -434,6 +441,18 @@ impl StorageAuth {
 }
 
 impl CredentialValidator for StorageAuth {
+    fn try_cached(&self, token: &str) -> Option<AuthContext> {
+        let normalized = token.trim();
+        if !TOKEN_PREFIXES
+            .iter()
+            .any(|prefix| normalized.starts_with(prefix))
+        {
+            return None;
+        }
+        let secret_hash = sha256_hex(normalized);
+        self.cached_context(&secret_hash)
+    }
+
     fn validate(&self, token: &str) -> Result<Option<AuthContext>, AuthError> {
         self.validate_sync(token)
     }
@@ -601,6 +620,37 @@ fn normalize_host_header(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+type AsyncInflightOutcome = Result<Option<AuthContext>, GateDecision>;
+type AsyncInflightMap = Mutex<BTreeMap<String, watch::Receiver<Option<AsyncInflightOutcome>>>>;
+
+struct AsyncInflightLeaderGuard {
+    map: Arc<AsyncInflightMap>,
+    key: String,
+    tx: Option<watch::Sender<Option<AsyncInflightOutcome>>>,
+}
+
+impl AsyncInflightLeaderGuard {
+    fn publish(mut self, outcome: AsyncInflightOutcome) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(outcome));
+        }
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.key);
+    }
+}
+
+impl Drop for AsyncInflightLeaderGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(Err(GateDecision::Unavailable {
+                code: "validator_task_failed".to_string(),
+            })));
+            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&self.key);
+        }
+    }
+}
+
 pub struct AuthGate {
     validator: Arc<dyn CredentialValidator>,
     mode: AuthMode,
@@ -613,6 +663,10 @@ pub struct AuthGate {
     /// Bounded concurrency budget for background best-effort `credential.touch`
     /// RPCs; excess touches are dropped rather than stalling requests.
     touch_permits: Arc<Semaphore>,
+    /// Async in-flight coalescing map keyed by token SHA-256 so concurrent
+    /// cold-cache bursts consume one `spawn_blocking` worker instead of
+    /// parking N blocking OS threads on a `Condvar`.
+    async_inflight: Arc<AsyncInflightMap>,
 }
 
 impl AuthGate {
@@ -624,6 +678,7 @@ impl AuthGate {
             process_agent_token: None,
             protected_hosts: ProtectedHosts::default(),
             touch_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TOUCHES)),
+            async_inflight: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -639,6 +694,7 @@ impl AuthGate {
             process_agent_token: None,
             protected_hosts: ProtectedHosts::default(),
             touch_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TOUCHES)),
+            async_inflight: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -722,9 +778,49 @@ impl AuthGate {
         &self,
         token: String,
     ) -> Result<Option<AuthContext>, GateDecision> {
+        if let Some(context) = self.validator.try_cached(&token) {
+            return Ok(Some(context));
+        }
+        let key = sha256_hex(token.trim());
+        enum Role {
+            Leader(AsyncInflightLeaderGuard),
+            Follower(watch::Receiver<Option<AsyncInflightOutcome>>),
+        }
+        let role = {
+            let mut map = self
+                .async_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(rx) = map.get(&key) {
+                Role::Follower(rx.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                map.insert(key.clone(), rx);
+                Role::Leader(AsyncInflightLeaderGuard {
+                    map: Arc::clone(&self.async_inflight),
+                    key,
+                    tx: Some(tx),
+                })
+            }
+        };
+        let leader_guard = match role {
+            Role::Follower(mut rx) => loop {
+                if let Some(outcome) = rx.borrow().clone() {
+                    return outcome;
+                }
+                if rx.changed().await.is_err() {
+                    return Err(GateDecision::Unavailable {
+                        code: "validator_task_failed".to_string(),
+                    });
+                }
+            },
+            Role::Leader(guard) => guard,
+        };
         let validator = Arc::clone(&self.validator);
-        match tokio::task::spawn_blocking(move || validator.validate_with_deferred_touch(&token))
-            .await
+        let outcome = match tokio::task::spawn_blocking(move || {
+            validator.validate_with_deferred_touch(&token)
+        })
+        .await
         {
             Ok(Ok((context, touch))) => {
                 if let Some(touch) = touch {
@@ -737,7 +833,9 @@ impl AuthGate {
             Err(_) => Err(GateDecision::Unavailable {
                 code: "validator_task_failed".to_string(),
             }),
-        }
+        };
+        leader_guard.publish(outcome.clone());
+        outcome
     }
 
     /// Validate a bridge secret for `/api/browser/ws`, enforcing the exact same

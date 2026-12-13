@@ -1263,9 +1263,8 @@ contract, actual paired metric values, the frozen protocol seeds and named \
 baseline, and complete disjoint half-open dataset partition intervals. \
 Report full-precision mean differences and standard errors; the server \
 recomputes them. Consistency does not establish independent reproduction. \
-When Tofu Python modules are available, lib.research.measurements.build_paired_observation \
-aligns measured {seed,value} records and validates the payload. Supply observed \
-comparison identities and partitions; it does not discover them or certify execution. \
+Align measured {seed,value} records and validate the paired observation payload; \
+supply observed comparison identities and partitions explicitly rather than omitting them. \
 When measurement_scope freezes candidate_digest and baseline_digest, report \
 the inspected executed generations in comparison.method.system_digest and \
 comparison.baseline.system_digest. Compare them with the expected identities; \

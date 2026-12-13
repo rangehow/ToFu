@@ -255,16 +255,10 @@ pub(super) async fn handle_list_conversations(
         page_items.push(Value::Object(projected));
     }
 
-    let sorted_items = sort_json_value(&Value::Array(page_items));
-
     let mut page_obj = Map::new();
     page_obj.insert("hasMore".to_owned(), Value::Bool(has_more));
     page_obj.insert("totalCount".to_owned(), Value::from(total_count));
-    if let Some(last) = sorted_items
-        .as_array()
-        .and_then(|items| items.last())
-        .and_then(Value::as_object)
-    {
+    if let Some(last) = page_items.last().and_then(Value::as_object) {
         page_obj.insert(
             "nextBefore".to_owned(),
             last.get("updatedAt").cloned().unwrap_or_else(|| json!(0)),
@@ -276,7 +270,7 @@ pub(super) async fn handle_list_conversations(
     }
 
     let mut data_obj = Map::new();
-    data_obj.insert("items".to_owned(), sorted_items);
+    data_obj.insert("items".to_owned(), Value::Array(page_items));
     data_obj.insert("page".to_owned(), Value::Object(page_obj));
 
     if !prefetch_id.is_empty() {
@@ -293,17 +287,18 @@ pub(super) async fn handle_list_conversations(
     }
 
     // The cached representation includes pagination and optional prefetch data.
-    let sorted_data = sort_json_value(&Value::Object(data_obj));
-    let data_json = serde_json::to_string(&sorted_data).unwrap_or_else(|_| "{}".to_owned());
-    let etag = hex::encode(Sha256::digest(data_json.as_bytes()));
+    // Hash directly without cloning `data_obj`; weak If-None-Match comparison
+    // (RFC 9110 §13.1.2) keeps 304 revalidation working after gzip weakens `"..."` -> `W/"..."`.
+    let data_val = Value::Object(data_obj);
+    let etag = sorted_json_sha256_hex(&data_val);
 
-    if if_none_match_matches(headers, &etag, false) {
+    if if_none_match_matches(headers, &etag, true) {
         let mut response = Response::new(full_body(Bytes::new()));
         *response.status_mut() = StatusCode::NOT_MODIFIED;
         return response;
     }
 
-    let body = v4_envelope_json(&data_json, request_id, now_millis()).into_bytes();
+    let body = encode_v4_envelope_bytes(&data_val, request_id, now_millis());
     let mut extra = Vec::with_capacity(2);
     if let Ok(value) = HeaderValue::from_str(&format!("\"{etag}\"")) {
         extra.push((ETAG, value));

@@ -39,15 +39,31 @@ const HASH_CHUNK_BYTES: usize = 64 * 1024;
 /// Entries for retired generations simply never match again (retention only;
 /// no admission limit is derived from this cache).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct ValidatorKey {
+struct InodeKey {
     dev: u64,
     ino: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ValidatorStamp {
     size: u64,
     modified: SystemTime,
 }
 
-fn validator_cache() -> &'static Mutex<HashMap<ValidatorKey, u32>> {
-    static CACHE: OnceLock<Mutex<HashMap<ValidatorKey, u32>>> = OnceLock::new();
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ValidatorKey {
+    inode: InodeKey,
+    stamp: ValidatorStamp,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ValidatorEntry {
+    stamp: ValidatorStamp,
+    checksum: u32,
+}
+
+fn validator_cache() -> &'static Mutex<HashMap<InodeKey, ValidatorEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<InodeKey, ValidatorEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -55,10 +71,14 @@ fn validator_cache() -> &'static Mutex<HashMap<ValidatorKey, u32>> {
 fn validator_key(meta: &std::fs::Metadata) -> Option<ValidatorKey> {
     use std::os::unix::fs::MetadataExt;
     Some(ValidatorKey {
-        dev: meta.dev(),
-        ino: meta.ino(),
-        size: meta.len(),
-        modified: meta.modified().ok()?,
+        inode: InodeKey {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+        stamp: ValidatorStamp {
+            size: meta.len(),
+            modified: meta.modified().ok()?,
+        },
     })
 }
 
@@ -72,7 +92,10 @@ fn cached_checksum(key: Option<ValidatorKey>) -> Option<u32> {
     let guard = validator_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.get(&key).copied()
+    guard
+        .get(&key.inode)
+        .filter(|entry| entry.stamp == key.stamp)
+        .map(|entry| entry.checksum)
 }
 
 fn store_checksum(key: Option<ValidatorKey>, checksum: u32) {
@@ -80,7 +103,13 @@ fn store_checksum(key: Option<ValidatorKey>, checksum: u32) {
     let mut guard = validator_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.insert(key, checksum);
+    guard.insert(
+        key.inode,
+        ValidatorEntry {
+            stamp: key.stamp,
+            checksum,
+        },
+    );
 }
 
 /// Streaming `hyper` body over a file slice: emits at most `remaining` bytes
@@ -514,8 +543,6 @@ pub(crate) async fn serve_open_file_result(
     let mtime_secs = meta.modified().map(system_time_to_unix_secs).unwrap_or(0);
     let last_modified = format_http_date(mtime_secs);
 
-    let has_conditional = request_headers.contains_key(IF_NONE_MATCH)
-        || request_headers.contains_key(IF_MODIFIED_SINCE);
     let has_range = request_headers.contains_key(RANGE);
 
     // The strong validator was already computed for this exact file identity
@@ -525,11 +552,12 @@ pub(crate) async fn serve_open_file_result(
     let key = validator_key(&meta);
     let cached = cached_checksum(key);
 
-    // For HEAD, conditional checks, or range requests, stream-hash the file in
-    // fixed 64 KiB chunks so 304/416/HEAD/small-206 never allocate the whole file.
-    let (checksum, preloaded_body) = if let Some(checksum) = cached {
-        (checksum, None)
-    } else if *method == Method::HEAD || has_conditional || has_range {
+    // Always stream-hash uncached files in fixed 64 KiB chunks so even a cold
+    // plain GET of a large uploaded video/PDF never materializes the whole
+    // file in RAM; the body is streamed from disk via `FileStreamBody`.
+    let checksum = if let Some(checksum) = cached {
+        checksum
+    } else {
         let mut state = (1u32, 0u32);
         let mut buf = vec![0u8; HASH_CHUNK_BYTES];
         loop {
@@ -544,15 +572,7 @@ pub(crate) async fn serve_open_file_result(
         }
         let checksum = adler32_finish(state);
         store_checksum(key, checksum);
-        (checksum, None)
-    } else {
-        let mut data = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
-        if handle.read_to_end(&mut data).await.is_err() {
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-        let checksum = adler32(&data);
-        store_checksum(key, checksum);
-        (checksum, Some(Bytes::from(data)))
+        checksum
     };
 
     let etag = format_etag(mtime_secs, total, checksum);
@@ -601,13 +621,10 @@ pub(crate) async fn serve_open_file_result(
         }
     }
 
-    // Full 200 OK response. When the body was not preloaded on the hashing
-    // pass (or served from the validator cache), stream the file from disk
-    // instead of buffering it whole in memory.
+    // Full 200 OK response: always stream from disk in fixed-size buffered
+    // chunks without materializing the file in RAM.
     let body = if *method == Method::HEAD {
         full_body(Bytes::new())
-    } else if let Some(bytes) = preloaded_body {
-        full_body(bytes)
     } else {
         if handle.seek(SeekFrom::Start(0)).await.is_err() {
             return Err(StatusCode::INTERNAL_SERVER_ERROR);

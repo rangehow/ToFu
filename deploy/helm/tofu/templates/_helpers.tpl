@@ -205,19 +205,19 @@ seccompProfile:
 {{ include "tofu.sidecarVolumeMounts" .root | indent 4 }}
   startupProbe:
     exec:
-      command: ["/app/packages/tofu-server/target/release/tofu-server", "probe-storage"]
+      command: ["/usr/local/bin/tofu-server", "probe-storage"]
     timeoutSeconds: 2
     periodSeconds: 2
     failureThreshold: 30
   readinessProbe:
     exec:
-      command: ["/app/packages/tofu-server/target/release/tofu-server", "probe-storage"]
+      command: ["/usr/local/bin/tofu-server", "probe-storage"]
     timeoutSeconds: 2
     periodSeconds: 5
     failureThreshold: 2
   livenessProbe:
     exec:
-      command: ["/app/packages/tofu-server/target/release/tofu-server", "probe-storage", "--liveness"]
+      command: ["/usr/local/bin/tofu-server", "probe-storage", "--liveness"]
     periodSeconds: 15
     failureThreshold: 3
 {{- end }}

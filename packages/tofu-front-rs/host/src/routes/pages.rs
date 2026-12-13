@@ -257,38 +257,81 @@ fn html_escape_attr(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct FileStamp {
+    modified: SystemTime,
+    len: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        modified: meta.modified().ok()?,
+        len: meta.len(),
+    })
+}
+
+type LangConfigCache = HashMap<PathBuf, (Option<FileStamp>, String, HashSet<String>)>;
+
+fn lang_config_cache() -> &'static Mutex<LangConfigCache> {
+    static CACHE: OnceLock<Mutex<LangConfigCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn resolve_ui_lang(project_root: &Path, cookies: &HashMap<String, String>) -> String {
     let manifest_path = project_root
         .join("frontend")
         .join("src")
         .join("i18n")
         .join("languages.json");
-    let (default_lang, allowed) = std::fs::read_to_string(&manifest_path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .map(|v| {
-            let def = v
-                .get("default")
-                .and_then(Value::as_str)
-                .unwrap_or("zh")
-                .to_owned();
-            let list: HashSet<String> = v
-                .get("languages")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|e| e.get("code").and_then(Value::as_str).map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            (def, list)
-        })
-        .unwrap_or_else(|| {
-            let mut set = HashSet::new();
-            set.insert("zh".to_owned());
-            set.insert("en".to_owned());
-            ("zh".to_owned(), set)
+    let current_stamp = file_stamp(&manifest_path);
+    let (default_lang, allowed) = {
+        let hit = lang_config_cache().lock().ok().and_then(|cache| {
+            cache
+                .get(&manifest_path)
+                .filter(|(stamp, _, _)| *stamp == current_stamp)
+                .map(|(_, def, set)| (def.clone(), set.clone()))
         });
+        if let Some(pair) = hit {
+            pair
+        } else {
+            let loaded = std::fs::read_to_string(&manifest_path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .map(|v| {
+                    let def = v
+                        .get("default")
+                        .and_then(Value::as_str)
+                        .unwrap_or("zh")
+                        .to_owned();
+                    let list: HashSet<String> = v
+                        .get("languages")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|e| {
+                                    e.get("code").and_then(Value::as_str).map(str::to_owned)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (def, list)
+                })
+                .unwrap_or_else(|| {
+                    let mut set = HashSet::new();
+                    set.insert("zh".to_owned());
+                    set.insert("en".to_owned());
+                    ("zh".to_owned(), set)
+                });
+            if let Ok(mut cache) = lang_config_cache().lock() {
+                cache.insert(
+                    manifest_path,
+                    (current_stamp, loaded.0.clone(), loaded.1.clone()),
+                );
+            }
+            loaded
+        }
+    };
     let raw = cookies
         .get(UI_LANG_COOKIE)
         .map(|s| s.trim().to_ascii_lowercase())
@@ -394,19 +437,47 @@ fn font_mime_type(asset: &str) -> Option<&'static str> {
     }
 }
 
+type AuthoringEntriesCache = HashMap<PathBuf, (Option<FileStamp>, HashMap<String, String>)>;
+
+fn authoring_entries_cache() -> &'static Mutex<AuthoringEntriesCache> {
+    static CACHE: OnceLock<Mutex<AuthoringEntriesCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// The manifest key the shell entry resolves to; shared with
 /// [`crate::frontend_bundle`] so health measures the graph the renderer uses.
 pub(crate) fn resolve_vite_entry_key(project_root: &Path, entry_name: &str) -> String {
     let authoring = project_root.join("frontend").join("authoring-inputs.json");
-    if let Ok(text) = std::fs::read_to_string(&authoring) {
-        if let Ok(val) = serde_json::from_str::<Value>(&text) {
-            if let Some(key) = val
-                .get("entries")
-                .and_then(|e| e.get(entry_name))
-                .and_then(Value::as_str)
-            {
-                return key.to_owned();
+    let stamp = file_stamp(&authoring);
+    let cached_key = authoring_entries_cache().lock().ok().and_then(|cache| {
+        cache
+            .get(&authoring)
+            .filter(|(s, _)| *s == stamp)
+            .map(|(_, entries)| entries.get(entry_name).cloned())
+    });
+    if let Some(found) = cached_key {
+        if let Some(key) = found {
+            return key;
+        }
+    } else {
+        let mut entries = HashMap::new();
+        if let Ok(text) = std::fs::read_to_string(&authoring) {
+            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                if let Some(obj) = val.get("entries").and_then(Value::as_object) {
+                    for (k, v) in obj {
+                        if let Some(s) = v.as_str() {
+                            entries.insert(k.clone(), s.to_owned());
+                        }
+                    }
+                }
             }
+        }
+        let found = entries.get(entry_name).cloned();
+        if let Ok(mut cache) = authoring_entries_cache().lock() {
+            cache.insert(authoring, (stamp, entries));
+        }
+        if let Some(key) = found {
+            return key;
         }
     }
     match entry_name {
@@ -450,6 +521,82 @@ fn clear_vite_fallback_warning(vite_dir: &Path, entry_key: &str) {
     }
 }
 
+type ParsedManifestCache =
+    HashMap<PathBuf, (FileStamp, std::sync::Arc<serde_json::Map<String, Value>>)>;
+
+fn parsed_manifest_cache() -> &'static Mutex<ParsedManifestCache> {
+    static CACHE: OnceLock<Mutex<ParsedManifestCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_parsed_manifest(
+    manifest_path: &Path,
+) -> Result<std::sync::Arc<serde_json::Map<String, Value>>, String> {
+    let stamp = file_stamp(manifest_path);
+    if let Some(stamp) = stamp {
+        if let Ok(cache) = parsed_manifest_cache().lock() {
+            if let Some((cached_stamp, parsed)) = cache.get(manifest_path) {
+                if *cached_stamp == stamp {
+                    return Ok(std::sync::Arc::clone(parsed));
+                }
+            }
+        }
+    }
+    let text = std::fs::read_to_string(manifest_path)
+        .map_err(|e| format!("Vite manifest missing: {e}"))?;
+    let parsed: serde_json::Map<String, Value> =
+        serde_json::from_str(&text).map_err(|e| format!("Vite manifest invalid JSON: {e}"))?;
+    let arc = std::sync::Arc::new(parsed);
+    if let Some(stamp) = stamp {
+        if let Ok(mut cache) = parsed_manifest_cache().lock() {
+            cache.insert(
+                manifest_path.to_path_buf(),
+                (stamp, std::sync::Arc::clone(&arc)),
+            );
+        }
+    }
+    Ok(arc)
+}
+
+/// Optional cold-boot preload hints for the immediate dynamic application
+/// chunk (`frontend/src/application.ts`) and the active UI locale JSON
+/// (`frontend/src/i18n/locales/{ui_lang}.generated.json`), collapsing the
+/// 3-RTT startup waterfall to 1 RTT. Every emitted asset is verified on disk.
+fn build_main_shell_preload_hints(project_root: &Path, ui_lang: &str) -> String {
+    let vite_dir = project_root.join("static").join("vite");
+    let manifest_path = vite_dir.join("manifest.json");
+    let Ok(manifest) = load_parsed_manifest(&manifest_path) else {
+        return String::new();
+    };
+    let mut tags = Vec::new();
+    if let Some(app_file) = manifest
+        .get("frontend/src/application.ts")
+        .and_then(|v| v.get("file"))
+        .and_then(Value::as_str)
+    {
+        if vite_dir.join(app_file).is_file() {
+            tags.push(format!(
+                "<link rel=\"modulepreload\" href=\"static/vite/{}\">",
+                html_escape_attr(app_file)
+            ));
+        }
+    }
+    let locale_key = format!("frontend/src/i18n/locales/{ui_lang}.generated.json");
+    if let Some(locale_file) = manifest
+        .get(&locale_key)
+        .and_then(|v| v.get("file"))
+        .and_then(Value::as_str)
+    {
+        if vite_dir.join(locale_file).is_file() {
+            tags.push(format!(
+                "<link rel=\"preload\" as=\"fetch\" crossorigin href=\"static/vite/{}\">",
+                html_escape_attr(locale_file)
+            ));
+        }
+    }
+    tags.join("\n")
+}
+
 /// Validate one candidate manifest and render the shell's asset tags from it.
 ///
 /// The single validator of "can this graph be served": the shell renderer calls
@@ -461,10 +608,7 @@ pub(crate) fn build_vite_asset_tags_from_manifest(
     manifest_path: &Path,
     entry_key: &str,
 ) -> Result<String, String> {
-    let text = std::fs::read_to_string(manifest_path)
-        .map_err(|e| format!("Vite manifest missing: {e}"))?;
-    let manifest: serde_json::Map<String, Value> =
-        serde_json::from_str(&text).map_err(|e| format!("Vite manifest invalid JSON: {e}"))?;
+    let manifest = load_parsed_manifest(manifest_path)?;
     let entry = manifest
         .get(entry_key)
         .and_then(Value::as_object)
@@ -719,7 +863,12 @@ fn strip_opensource_experiments_tab(mut html: String) -> String {
     html
 }
 
-fn inject_named_markers(mut html: String, prefix: &str, dir: &Path) -> String {
+fn inject_named_markers_tracked(
+    mut html: String,
+    prefix: &str,
+    dir: &Path,
+    witnesses: &mut Vec<(PathBuf, Option<FileStamp>)>,
+) -> String {
     let mut search_from = 0;
     while let Some(rel_start) = html[search_from..].find("<!--") {
         let start = search_from + rel_start;
@@ -735,6 +884,8 @@ fn inject_named_markers(mut html: String, prefix: &str, dir: &Path) -> String {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
             if valid {
                 let frag_path = dir.join(format!("{name}.html"));
+                let stamp = file_stamp(&frag_path);
+                witnesses.push((frag_path.clone(), stamp));
                 if let Ok(content) = std::fs::read_to_string(&frag_path) {
                     let trimmed = content.trim_end_matches('\n');
                     html.replace_range(start..end, trimmed);
@@ -746,6 +897,73 @@ fn inject_named_markers(mut html: String, prefix: &str, dir: &Path) -> String {
         search_from = end;
     }
     html
+}
+
+struct CachedIndexTemplate {
+    opensource_flag: String,
+    styles_tag: String,
+    witnesses: Vec<(PathBuf, Option<FileStamp>)>,
+    html_with_marker: String,
+}
+
+fn index_template_cache() -> &'static Mutex<HashMap<PathBuf, CachedIndexTemplate>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedIndexTemplate>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_index_shell_template(project_root: &Path) -> Result<String, String> {
+    let opensource_flag = std::env::var("TOFU_OPENSOURCE_BUILD").unwrap_or_else(|_| "1".to_owned());
+    let styles_tag = css_link_tag(project_root, "styles");
+    if let Ok(cache) = index_template_cache().lock() {
+        if let Some(entry) = cache.get(project_root) {
+            if entry.opensource_flag == opensource_flag
+                && entry.styles_tag == styles_tag
+                && entry
+                    .witnesses
+                    .iter()
+                    .all(|(path, stamp)| file_stamp(path) == *stamp)
+            {
+                return Ok(entry.html_with_marker.clone());
+            }
+        }
+    }
+
+    let index_path = project_root.join("index.html");
+    let mut witnesses = vec![(index_path.clone(), file_stamp(&index_path))];
+    let mut html = std::fs::read_to_string(&index_path)
+        .map_err(|e| format!("Failed to read index.html: {e}"))?;
+    if html.matches(APP_ASSET_MARKER).count() != 1 {
+        return Err("index.html must contain exactly one app asset marker".to_owned());
+    }
+    html = replace_stylesheet_link(&html, "styles", &styles_tag);
+
+    let app_frags_dir = project_root
+        .join("frontend")
+        .join("src")
+        .join("application-shell")
+        .join("fragments");
+    html = inject_named_markers_tracked(
+        html,
+        "APPLICATION_SHELL_FRAGMENT:",
+        &app_frags_dir,
+        &mut witnesses,
+    );
+    html = strip_opensource_experiments_tab(html);
+    let panels_dir = project_root.join("static").join("settings_panels");
+    html = inject_named_markers_tracked(html, "SETTINGS_PANEL:", &panels_dir, &mut witnesses);
+
+    if let Ok(mut cache) = index_template_cache().lock() {
+        cache.insert(
+            project_root.to_path_buf(),
+            CachedIndexTemplate {
+                opensource_flag,
+                styles_tag,
+                witnesses,
+                html_with_marker: html.clone(),
+            },
+        );
+    }
+    Ok(html)
 }
 
 fn frontend_unavailable_response(method: &Method) -> Response<BoxBody> {
@@ -801,29 +1019,15 @@ fn render_index_html_sync(
     push_proof: &str,
 ) -> Result<String, String> {
     let vite_tag = build_vite_asset_tags(project_root, "main")?;
-    let index_path = project_root.join("index.html");
-    let mut html = std::fs::read_to_string(&index_path)
-        .map_err(|e| format!("Failed to read index.html: {e}"))?;
-    if html.matches(APP_ASSET_MARKER).count() != 1 {
-        return Err("index.html must contain exactly one app asset marker".to_owned());
-    }
+    let html = load_index_shell_template(project_root)?;
     let boot_tag = boot_config_tag("main", push_proof, ui_lang);
-    let assets = format!("{boot_tag}\n{vite_tag}\n");
-    html = html.replacen(APP_ASSET_MARKER, &assets, 1);
-
-    let styles_tag = css_link_tag(project_root, "styles");
-    html = replace_stylesheet_link(&html, "styles", &styles_tag);
-
-    let app_frags_dir = project_root
-        .join("frontend")
-        .join("src")
-        .join("application-shell")
-        .join("fragments");
-    html = inject_named_markers(html, "APPLICATION_SHELL_FRAGMENT:", &app_frags_dir);
-    html = strip_opensource_experiments_tab(html);
-    let panels_dir = project_root.join("static").join("settings_panels");
-    html = inject_named_markers(html, "SETTINGS_PANEL:", &panels_dir);
-    Ok(html)
+    let preload_hints = build_main_shell_preload_hints(project_root, ui_lang);
+    let assets = if preload_hints.is_empty() {
+        format!("{boot_tag}\n{vite_tag}\n")
+    } else {
+        format!("{boot_tag}\n{preload_hints}\n{vite_tag}\n")
+    };
+    Ok(html.replacen(APP_ASSET_MARKER, &assets, 1))
 }
 
 fn render_admin_html_sync(

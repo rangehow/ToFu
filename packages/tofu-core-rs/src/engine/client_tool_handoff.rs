@@ -141,7 +141,7 @@ impl ClientTool {
             return Ok(std::collections::HashMap::new());
         }
         let definitions = Value::Array(definitions);
-        let size = crate::pyjson::dumps_sorted_ascii(&definitions).len() as i64;
+        let size = crate::pyjson::byte_len_sorted_ascii(&definitions) as i64;
         let validated = validate_custom_tool_specs(
             definitions.as_array().expect("array of custom tools"),
             0,

@@ -4,7 +4,7 @@
 //! socket and connection lifetimes, then delegates each admitted stream to the
 //! storage.v2 connection loop while locking the authority for one request only.
 
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -695,7 +695,7 @@ fn spawn_connection_worker(
             };
             let result = match worker_socket {
                 ConnectionSocket::Tcp(ref tcp) => {
-                    let mut reader = tcp.as_ref();
+                    let mut reader = BufReader::new(tcp.as_ref());
                     let mut writer = tcp.as_ref();
                     serve_connection_until(
                         &mut reader,
@@ -710,7 +710,7 @@ fn spawn_connection_worker(
                 }
                 #[cfg(unix)]
                 ConnectionSocket::Unix(ref unix) => {
-                    let mut reader = unix.as_ref();
+                    let mut reader = BufReader::new(unix.as_ref());
                     let mut writer = unix.as_ref();
                     serve_connection_until(
                         &mut reader,

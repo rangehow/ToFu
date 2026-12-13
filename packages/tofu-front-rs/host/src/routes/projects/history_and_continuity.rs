@@ -1344,39 +1344,41 @@ async fn load_dispatch_assignment_records(
             .ok()
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
-        for entry in index_list {
-            let Some(id) = entry["value"]["id"].as_str().filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let hashed = seg_key(id);
-            let direct = routes
-                .query(
-                    "project.dispatch.get",
-                    Map::from_iter([
-                        ("user_id".to_owned(), json!(owner)),
-                        ("project_path".to_owned(), json!(project)),
-                        ("collection".to_owned(), json!("assignments")),
-                        ("id".to_owned(), json!(id)),
-                    ]),
-                )
+        let ids: Vec<(&str, String)> = index_list
+            .iter()
+            .filter_map(|entry| {
+                let id = entry["value"]["id"].as_str().filter(|s| !s.is_empty())?;
+                Some((id, seg_key(id)))
+            })
+            .collect();
+        if !ids.is_empty() {
+            let mut batch_payloads = Vec::with_capacity(ids.len() * 2);
+            for (id, hashed) in &ids {
+                batch_payloads.push(Map::from_iter([
+                    ("user_id".to_owned(), json!(owner)),
+                    ("project_path".to_owned(), json!(project)),
+                    ("collection".to_owned(), json!("assignments")),
+                    ("id".to_owned(), json!(id)),
+                ]));
+                batch_payloads.push(Map::from_iter([
+                    ("user_id".to_owned(), json!(owner)),
+                    ("project_path".to_owned(), json!(project)),
+                    ("collection".to_owned(), json!("assignments")),
+                    ("id".to_owned(), json!(hashed)),
+                ]));
+            }
+            let batch_results = routes
+                .query_many("project.dispatch.get", batch_payloads)
                 .await
-                .ok()
-                .unwrap_or(Value::Null);
-            let seg = routes
-                .query(
-                    "project.dispatch.get",
-                    Map::from_iter([
-                        ("user_id".to_owned(), json!(owner)),
-                        ("project_path".to_owned(), json!(project)),
-                        ("collection".to_owned(), json!("assignments")),
-                        ("id".to_owned(), json!(hashed)),
-                    ]),
-                )
-                .await
-                .ok()
-                .unwrap_or(Value::Null);
-            if let Ok(Some(doc)) = DispatchDocument::resolve_envelopes(id, &hashed, direct, seg) {
-                records.push(doc.into_record());
+                .ok();
+            let mut results_iter = batch_results.into_iter().flatten();
+            for (id, hashed) in &ids {
+                let direct = results_iter.next().unwrap_or(Value::Null);
+                let seg = results_iter.next().unwrap_or(Value::Null);
+                if let Ok(Some(doc)) = DispatchDocument::resolve_envelopes(id, hashed, direct, seg)
+                {
+                    records.push(doc.into_record());
+                }
             }
         }
     }
@@ -1462,6 +1464,19 @@ async fn load_progress_assignments(
 
     // 1. Canonical project.dispatch records (segmented or legacy).
     let dispatch_records = load_dispatch_assignment_records(routes, owner, project).await;
+    // Filter first and batch-fetch all (turn.attempt.get, turn.get) pairs in two
+    // pipelined `query_many` calls instead of 2N sequential storage round-trips.
+    struct FilteredDispatch {
+        idx: usize,
+        row: Value,
+        aid: String,
+        recipient_id: String,
+        revoked: bool,
+        exec_pair: Option<(String, String)>,
+    }
+    let mut filtered: Vec<FilteredDispatch> = Vec::new();
+    let mut attempt_payloads: Vec<Map<String, Value>> = Vec::new();
+    let mut turn_payloads: Vec<Map<String, Value>> = Vec::new();
     for (idx, row) in dispatch_records.into_iter().enumerate() {
         if !owned_assignment(&row, owner, project, &scope, tenant_val) {
             continue;
@@ -1482,38 +1497,70 @@ async fn load_progress_assignments(
         }
         let recipient_id = req["recipientId"].as_str().unwrap_or_default().to_owned();
         let revoked = row["grant"]["revoked"].as_bool().unwrap_or(false);
-        let mut last_evidence_at: Option<i64> = None;
-
         let exec_obj = &row["execution"];
-        let phase = if let (Some(attempt_id), Some(turn_id)) = (
+        let exec_pair = match (
             exec_obj["attemptId"].as_str().filter(|s| !s.is_empty()),
             exec_obj["turnId"].as_str().filter(|s| !s.is_empty()),
         ) {
-            let attempt = routes
-                .query(
-                    "turn.attempt.get",
-                    Map::from_iter([
-                        ("user_id".to_owned(), json!(owner)),
-                        ("attempt_id".to_owned(), json!(attempt_id)),
-                        ("include_execution_config".to_owned(), json!(false)),
-                    ]),
-                )
-                .await
-                .ok()
-                .unwrap_or(Value::Null);
-            let turn = routes
-                .query(
-                    "turn.get",
-                    Map::from_iter([
-                        ("user_id".to_owned(), json!(owner)),
-                        ("conversation_id".to_owned(), json!(recipient_id)),
-                        ("turn_id".to_owned(), json!(turn_id)),
-                        ("include_projection".to_owned(), json!(false)),
-                    ]),
-                )
-                .await
-                .ok()
-                .unwrap_or(Value::Null);
+            (Some(attempt_id), Some(turn_id)) => {
+                attempt_payloads.push(Map::from_iter([
+                    ("user_id".to_owned(), json!(owner)),
+                    ("attempt_id".to_owned(), json!(attempt_id)),
+                    ("include_execution_config".to_owned(), json!(false)),
+                ]));
+                turn_payloads.push(Map::from_iter([
+                    ("user_id".to_owned(), json!(owner)),
+                    ("conversation_id".to_owned(), json!(&recipient_id)),
+                    ("turn_id".to_owned(), json!(turn_id)),
+                    ("include_projection".to_owned(), json!(false)),
+                ]));
+                Some((attempt_id.to_owned(), turn_id.to_owned()))
+            }
+            _ => None,
+        };
+        filtered.push(FilteredDispatch {
+            idx,
+            row,
+            aid,
+            recipient_id,
+            revoked,
+            exec_pair,
+        });
+    }
+    let mut attempt_results = if attempt_payloads.is_empty() {
+        Vec::new()
+    } else {
+        routes
+            .query_many("turn.attempt.get", attempt_payloads)
+            .await
+            .unwrap_or_default()
+    }
+    .into_iter();
+    let mut turn_results = if turn_payloads.is_empty() {
+        Vec::new()
+    } else {
+        routes
+            .query_many("turn.get", turn_payloads)
+            .await
+            .unwrap_or_default()
+    }
+    .into_iter();
+
+    for item in filtered {
+        let FilteredDispatch {
+            idx,
+            row,
+            aid,
+            recipient_id,
+            revoked,
+            exec_pair,
+        } = item;
+        let req = &row["request"];
+        let mut last_evidence_at: Option<i64> = None;
+
+        let phase = if let Some((attempt_id, _turn_id)) = exec_pair {
+            let attempt = attempt_results.next().unwrap_or(Value::Null);
+            let turn = turn_results.next().unwrap_or(Value::Null);
             let task_id = format!("conversation-attempt:{attempt_id}");
             if attempt.is_object() && turn.is_object() {
                 last_evidence_at = newest_evidence_ms(&attempt, &turn);

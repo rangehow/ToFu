@@ -347,21 +347,8 @@ sys.exit(1)
 PY
         return $?
     fi
-    # Pure POSIX awk fallback for minimal containers without node/python3.
-    awk -v cands="$candidates_csv" -v zstd="$has_zstd" '
-      /"version"[[:space:]]*:/ && ver == "" {
-        gsub(/.*"version"[[:space:]]*:[[:space:]]*"|".*/, ""); ver = $0
-      }
-      /"mirrors"[[:space:]]*:/ { in_m = 1; next }
-      in_m && /\]/ { in_m = 0; next }
-      in_m && /"/ {
-        line = $0; gsub(/^[[:space:]]*"|"[[:space:]]*,?[[:space:]]*$/, "", line)
-        mirrors = (mirrors == "" ? line : mirrors "," line)
-      }
-      END {
-        if (ver == "") exit 1
-      }
-    ' "$manifest_file" >/dev/null 2>&1 || return 1
+    # Minimal containers without node or python3 cannot parse release-manifest.json.
+    echo "Error: parsing release-manifest.json requires node or python3." >&2
     return 1
 }
 

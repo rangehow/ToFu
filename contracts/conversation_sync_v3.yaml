@@ -2310,6 +2310,56 @@ components:
         overBudgetDroppedCount: {type: integer, minimum: 0, maximum: 2147483647}
         detailCompacted: {type: boolean}
         compacted: {type: boolean}
+    TurnEvidenceSource:
+      type: object
+      additionalProperties: false
+      required: [id, url, title]
+      properties:
+        id:
+          type: string
+          pattern: '^S[1-9][0-9]{0,5}$'
+        url: {type: string, minLength: 1, maxLength: 2048}
+        domain: {type: string, maxLength: 256}
+        title: {type: string, minLength: 1, maxLength: 1000}
+        publisher: {type: string, maxLength: 256}
+        published: {type: string, maxLength: 128}
+        excerpt: {type: string, maxLength: 4000}
+        source: {type: string, maxLength: 128}
+        fetched: {type: boolean}
+        toolCallId: {type: string, maxLength: 256}
+    TurnEvidenceMedia:
+      type: object
+      additionalProperties: false
+      required: [id, kind, alt]
+      properties:
+        id:
+          type: string
+          pattern: '^M[1-9][0-9]{0,5}$'
+        kind: {type: string, enum: [image]}
+        assetId: {type: string, maxLength: 256}
+        url: {type: string, maxLength: 2048}
+        alt: {type: string, minLength: 1, maxLength: 1000}
+        caption: {type: string, maxLength: 1000}
+        mime: {type: string, maxLength: 64}
+        width: {type: integer, minimum: 1, maximum: 65536}
+        height: {type: integer, minimum: 1, maximum: 65536}
+        sourceId:
+          type: string
+          pattern: '^S[1-9][0-9]{0,5}$'
+        toolCallId: {type: string, maxLength: 256}
+    TurnEvidenceLedger:
+      type: object
+      additionalProperties: false
+      required: [version, sources, media]
+      description: Turn-scoped grounded evidence handles (S1.., M1..) emitted by tool execution for streaming citations and side-by-side media presentation without inflating model prose.
+      properties:
+        version: {const: 1}
+        sources:
+          type: array
+          items: {$ref: '#/components/schemas/TurnEvidenceSource'}
+        media:
+          type: array
+          items: {$ref: '#/components/schemas/TurnEvidenceMedia'}
     TurnProjection:
       type: object
       # This is the public backend/frontend ownership boundary. Historical
@@ -2324,6 +2374,7 @@ components:
           items: {$ref: '#/components/schemas/TurnToolRound'}
         activityTimeline: {$ref: '#/components/schemas/TurnActivityTimeline'}
         timingTrace: {$ref: '#/components/schemas/TurnTimingTrace'}
+        evidenceLedger: {$ref: '#/components/schemas/TurnEvidenceLedger'}
         segments:
           type: array
           items: {$ref: '#/components/schemas/TurnContentSegment'}

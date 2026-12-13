@@ -1151,11 +1151,7 @@ pub fn plan_task_execution(
                 });
             }
         }
-        let error_text = if task_type == "command" {
-            "Command execution error (see logs)"
-        } else {
-            "Python execution error (see logs)"
-        };
+        let error_text = "Command execution error (see logs)";
         return json!({
             "action": "code_exec",
             "cwd": grant_workspace,

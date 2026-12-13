@@ -66,7 +66,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
   },
   "ActiveAttemptPhase": {
     "additionalProperties": false,
-    "description": "Latest retained event's phase for the current running main-lane attempt, captured at the snapshot read head. Absent when that event clears or omits phase, exceeds the 32 KiB read budget, or is missing. Never reconstructed from historical timing traces or another attempt.",
     "properties": {
       "attemptId": {
         "type": "string"
@@ -142,7 +141,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
   },
   "AppendSettledTurnSettlement": {
     "additionalProperties": false,
-    "description": "Caller-supplied settlement, without authority to record Coordinator Worker observations.",
     "properties": {
       "cause": {
         "type": "string"
@@ -167,7 +165,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "$ref": "#/components/schemas/TurnTerminationEvidence"
       },
       "finishReason": {
-        "description": "Engine terminal finish reason recorded with the settlement (legacy readers).",
         "oneOf": [
           {
             "maxLength": 64,
@@ -199,7 +196,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "array"
       },
       "retryChain": {
-        "description": "Bounded durable receipts for discarded whole-turn automatic retries.",
         "items": {
           "$ref": "#/components/schemas/TurnRetryReceipt"
         },
@@ -218,7 +214,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
       },
       "usage": {
         "$ref": "#/components/schemas/JsonObject",
-        "description": "Token accounting captured with the terminal settlement.",
         "x-tofu-fixture-skip": true
       }
     },
@@ -243,7 +238,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
             "type": "array"
           },
           "dispatchState": {
-            "description": "Scheduler detail subordinate to durable attempt status.",
             "enum": [
               "queued",
               "running"
@@ -252,7 +246,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
           },
           "event": {
             "additionalProperties": true,
-            "description": "Raw durable evidence frame (e.g. messages_snapshot,\ntool_compacted) committed inside the same authority\ntransaction as this attempt event. Diagnostic only: it never\nmutates the turn projection, and its durability is what lets\nlive and replayed attempt-event streams carry it.\nThe diagnosticPayload=none stream representation omits this\noptional body; it never changes durable evidence or projection.\n",
             "properties": {
               "type": {
                 "maxLength": 128,
@@ -272,7 +265,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
             "$ref": "#/components/schemas/ProjectionPatch"
           },
           "removedQueueIds": {
-            "description": "Queue rows removed in the same commit as this projection; apply only with the accepted attempt event.",
             "items": {
               "maxLength": 256,
               "minLength": 1,
@@ -367,7 +359,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "$ref": "#/components/schemas/AttemptOperation"
       },
       "queueBinding": {
-        "description": "Present only while this pending attempt is held in the queue lane.",
         "oneOf": [
           {
             "$ref": "#/components/schemas/QueueBinding"
@@ -392,7 +383,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         ]
       },
       "startedAt": {
-        "description": "Physical execution-worker entry time; null while pending/queued.",
         "oneOf": [
           {
             "minimum": 0,
@@ -407,7 +397,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "$ref": "#/components/schemas/AttemptStatus"
       },
       "taskId": {
-        "description": "Empty during dispatch preparation; set once accepted by the task scheduler.",
         "type": "string"
       },
       "turnId": {
@@ -429,7 +418,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
     "type": "object"
   },
   "AttemptStatus": {
-    "description": "Durable attempt lifecycle. A pending attempt may be unbound during dispatch preparation or bound/queued while waiting for a server task slot. Only the fenced physical worker-entry command changes it to running; every other value is terminal.",
     "enum": [
       "pending",
       "running",
@@ -622,7 +610,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
     "additionalProperties": false,
     "properties": {
       "after": {
-        "description": "The single-conversation stream's replay cursor, with the same lineage resets.",
         "type": "string"
       },
       "conversationId": {
@@ -642,7 +629,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "integer"
       },
       "windowBytes": {
-        "description": "The single-conversation stream's windowBytes: catch-up budget and change-page bound, with the same page measure.",
         "maximum": 16777216,
         "minimum": 65536,
         "type": "integer"
@@ -674,7 +660,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "string"
       },
       "cursorHint": {
-        "description": "Ordering hint naming the committed sequence only. It carries no lineage and never resumes replay; a stream reads canonical changes from its own cursor.",
         "type": "string"
       },
       "taskId": {
@@ -874,7 +859,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
   },
   "ConversationStreamClosed": {
     "additionalProperties": false,
-    "description": "One multiplexed stream stopped. status is the HTTP status its own connection would have answered (204 superseded or ended, 400 invalid cursor, 404, storage 503, 500); code is the stop reason.",
     "properties": {
       "code": {
         "maxLength": 128,
@@ -951,11 +935,9 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "integer"
       },
       "cursor": {
-        "description": "Lineage cursor at syncSeq, captured in the snapshot's read transaction.",
         "type": "string"
       },
       "hasArtifacts": {
-        "description": "True when the owner conversation has any live chat artifact. Present only when artifactHint=has-any; it carries no metadata and false authorizes the browser to project an empty artifact model.",
         "type": "boolean"
       },
       "heartbeatIntervalMs": {
@@ -984,12 +966,10 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "$ref": "#/components/schemas/JsonObject"
       },
       "sharedToolDocuments": {
-        "$ref": "#/components/schemas/SnapshotSharedToolDocuments",
-        "description": "Request-local content-addressed values removed from repeated tool round fields, including active Turns whose exact fields are restored before replay. Omitted unless segmentPayload=refs finds a repeated document large enough to amortize its reference."
+        "$ref": "#/components/schemas/SnapshotSharedToolDocuments"
       },
       "snapshotProjectionRefs": {
-        "$ref": "#/components/schemas/SnapshotProjectionReferences",
-        "description": "Request-local per-Turn references for exact terminal projection fields duplicated by stable segments. The generated browser restores each value before TurnStore and discards this dictionary."
+        "$ref": "#/components/schemas/SnapshotProjectionReferences"
       },
       "syncSeq": {
         "minimum": 0,
@@ -1087,7 +1067,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "integer"
       },
       "cursor": {
-        "description": "Lineage cursor at the head this page is exact for.",
         "type": "string"
       },
       "hasMore": {
@@ -1368,7 +1347,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "$ref": "#/components/schemas/JsonObject"
       },
       "discardLaterTurnIds": {
-        "description": "The owner's acknowledgement that this regenerate may discard exactly these later Turns: the deletion closure a LaterTurnsRefusal listed. Omit it for the lane tail and for the resume operations, which discard nothing. Any set other than the current closure (a Turn arrived or was deleted since) refuses with later_turns_changed. Accepted only from the owner's own request; Coordinators, the Router, Workers and automatic recovery can never send it.",
         "items": {
           "maxLength": 128,
           "minLength": 1,
@@ -1629,7 +1607,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "string"
       },
       "turn": {
-        "description": "Opaque invocation-scoped token; pass unchanged to the owner-authorized request payload API.",
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
@@ -1755,7 +1732,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
   },
   "LaterTurnsClosure": {
     "additionalProperties": false,
-    "description": "Every Turn a regenerate of a non-tail Turn would discard: the later Turns of its lane plus every branch lane rooted in them, oldest first. turnIds is the exact acknowledgement the owner sends back as discardLaterTurnIds.",
     "properties": {
       "count": {
         "minimum": 0,
@@ -1783,7 +1759,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
   },
   "LaterTurnsRefusal": {
     "additionalProperties": true,
-    "description": "409 body of a regenerate that would discard later Turns. kind later_turns_unacknowledged: no acknowledgement was sent; later_turns_changed: the acknowledgement named another closure (a Turn arrived or was deleted since). Nothing was written either way.",
     "properties": {
       "error": {
         "additionalProperties": true,
@@ -2556,7 +2531,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
   },
   "SnapshotToolResultReference": {
     "additionalProperties": false,
-    "description": "Snapshot-only read presentation. Missing inline toolContent means explicitly deferred output, never empty output. Detail is display-only and must not mutate TurnStore or a live projection patch base.",
     "properties": {
       "chars": {
         "minimum": 4097,
@@ -2644,7 +2618,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "string"
       },
       "cursor": {
-        "description": "The stream's last delivered cursor, verbatim: the cursor it resumed from until it delivers a change.",
         "type": "string"
       },
       "degraded": {
@@ -2680,11 +2653,9 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "string"
       },
       "cursor": {
-        "description": "Lineage cursor at the authority head the reset was decided at. The client re-anchors with one snapshot; this cursor never acknowledges the changes it skipped.",
         "type": "string"
       },
       "reason": {
-        "description": "cursor_expired: the cursor's change, or one after it, left replay retention and its lineage cannot be proven in this authority open. cursor_invalid: this authority does not hold the cursor's change at its sequence, either beyond the head or because crash recovery or a restore gave the sequence to another change. protocol_mismatch: the cursor was issued before cursors carried lineage. replay_exceeds_window: the missed suffix outgrew the catch-up budget. server_restarted is reserved.",
         "enum": [
           "cursor_expired",
           "cursor_invalid",
@@ -2819,7 +2790,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "string"
       },
       "scope": {
-        "description": "Attempt records belong to the durable Turn; invocation records to a registered child task. Non-read-only intents commit before handler entry. Process-only execution has no restart durability promise.",
         "enum": [
           "attempt",
           "invocation",
@@ -2828,7 +2798,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "string"
       },
       "state": {
-        "description": "Entered is a write-ahead possibility, not proof of success; returned means a handler response was captured, not that a background operation finished.",
         "enum": [
           "entered",
           "returned",
@@ -2948,7 +2917,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "integer"
       },
       "resultContractVersion": {
-        "description": "Preserve current v2 envelopes and the known durable legacy l0 evidence identity without relabeling stored results.",
         "enum": [
           "tofu.tool-result/v2",
           "tofu.tool-result/l0"
@@ -3548,7 +3516,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "string"
       },
       "deletedTurnIds": {
-        "description": "Turns discarded atomically by this command. Only regenerate supersedes the later lane tail, including branches rooted there, before dispatch, and only the exact closure the owner acknowledged in discardLaterTurnIds; it also clears the target's checkpoint. Resume operations preserve the target's checkpoint and every later Turn, so they report an empty list, as does the lane tail. Live descendants refuse either command without deleting history or starting work.",
         "items": {
           "type": "string"
         },
@@ -3755,6 +3722,144 @@ export const CONVERSATION_SYNC_SCHEMAS = {
     },
     "type": "object"
   },
+  "TurnEvidenceLedger": {
+    "additionalProperties": false,
+    "properties": {
+      "media": {
+        "items": {
+          "$ref": "#/components/schemas/TurnEvidenceMedia"
+        },
+        "type": "array"
+      },
+      "sources": {
+        "items": {
+          "$ref": "#/components/schemas/TurnEvidenceSource"
+        },
+        "type": "array"
+      },
+      "version": {
+        "const": 1
+      }
+    },
+    "required": [
+      "version",
+      "sources",
+      "media"
+    ],
+    "type": "object"
+  },
+  "TurnEvidenceMedia": {
+    "additionalProperties": false,
+    "properties": {
+      "alt": {
+        "maxLength": 1000,
+        "minLength": 1,
+        "type": "string"
+      },
+      "assetId": {
+        "maxLength": 256,
+        "type": "string"
+      },
+      "caption": {
+        "maxLength": 1000,
+        "type": "string"
+      },
+      "height": {
+        "maximum": 65536,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "id": {
+        "pattern": "^M[1-9][0-9]{0,5}$",
+        "type": "string"
+      },
+      "kind": {
+        "enum": [
+          "image"
+        ],
+        "type": "string"
+      },
+      "mime": {
+        "maxLength": 64,
+        "type": "string"
+      },
+      "sourceId": {
+        "pattern": "^S[1-9][0-9]{0,5}$",
+        "type": "string"
+      },
+      "toolCallId": {
+        "maxLength": 256,
+        "type": "string"
+      },
+      "url": {
+        "maxLength": 2048,
+        "type": "string"
+      },
+      "width": {
+        "maximum": 65536,
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "id",
+      "kind",
+      "alt"
+    ],
+    "type": "object"
+  },
+  "TurnEvidenceSource": {
+    "additionalProperties": false,
+    "properties": {
+      "domain": {
+        "maxLength": 256,
+        "type": "string"
+      },
+      "excerpt": {
+        "maxLength": 4000,
+        "type": "string"
+      },
+      "fetched": {
+        "type": "boolean"
+      },
+      "id": {
+        "pattern": "^S[1-9][0-9]{0,5}$",
+        "type": "string"
+      },
+      "published": {
+        "maxLength": 128,
+        "type": "string"
+      },
+      "publisher": {
+        "maxLength": 256,
+        "type": "string"
+      },
+      "source": {
+        "maxLength": 128,
+        "type": "string"
+      },
+      "title": {
+        "maxLength": 1000,
+        "minLength": 1,
+        "type": "string"
+      },
+      "toolCallId": {
+        "maxLength": 256,
+        "type": "string"
+      },
+      "url": {
+        "maxLength": 2048,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "id",
+      "url",
+      "title"
+    ],
+    "type": "object"
+  },
   "TurnFileChange": {
     "additionalProperties": true,
     "properties": {
@@ -3813,7 +3918,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "string"
       },
       "undoAvailable": {
-        "description": "An explicit false is a capability denial, not a failure to edit. Auxiliary manually integrated worktree facts do not authorize the local single-root undo gateway to mutate the canonical checkout.",
         "type": "boolean"
       }
     },
@@ -4063,7 +4167,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "string"
       },
       "queueId": {
-        "description": "Exact durable delivery intent consumed by this receipt; never inferred from command text.",
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
@@ -4243,7 +4346,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "integer"
       },
       "deliveryState": {
-        "description": "A human steer pending model consumption, confirmed delivered to this Turn, or requeued for the next human Turn after missing the final model boundary. Only the user-steer lane uses this field.",
         "enum": [
           "pending",
           "delivered",
@@ -4358,7 +4460,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "string"
       },
       "goalRunId": {
-        "description": "Explicit durable Goal identity; distinct from the Turn execution attempt runId.",
         "type": "string"
       },
       "iteration": {
@@ -4699,6 +4800,9 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "$ref": "#/components/schemas/JsonObject"
       },
       "error": {},
+      "evidenceLedger": {
+        "$ref": "#/components/schemas/TurnEvidenceLedger"
+      },
       "fallbackFrom": {
         "type": "string"
       },
@@ -4846,7 +4950,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
       },
       "usageRecovery": {
         "additionalProperties": false,
-        "description": "Human-confirmed new-budget receipt; never evidence that earlier unknown usage was settled.",
         "properties": {
           "budget": {
             "$ref": "#/components/schemas/UsageRecoveryBudget"
@@ -4980,7 +5083,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
   },
   "TurnReasoningResolution": {
     "additionalProperties": false,
-    "description": "Selected-slot compiler evidence, not provider hidden computation or catalog inference.",
     "properties": {
       "actualMode": {
         "maxLength": 160,
@@ -5043,7 +5145,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "string"
       },
       "modelContextRevision": {
-        "description": "Authority-derived context version. Declared display-only settled enrichment advances projectionRevision/CAS but not this version. Real model content and execution changes remain invalidating.",
         "minimum": 0,
         "type": "integer"
       },
@@ -5062,7 +5163,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         ]
       },
       "presentationId": {
-        "description": "Stable browser identity across optimistic acceptance, queue activation, and reconnect.",
         "type": "string"
       },
       "projection": {
@@ -5108,7 +5208,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
     "type": "object"
   },
   "TurnResumeOperation": {
-    "description": "Continue, checkpoint_resume and answer_guidance resume one logical Turn from retained evidence in place and never delete history: every later lane Turn and branch rooted there is preserved, and the resumed model context still reads only the lane prefix through the target. A live later Turn refuses the entire command. Internal successor execution identities fence stale writes and do not introduce a user-visible attempt or reset logical rounds. Regenerate instead clears the target's checkpoint and starts over; on a Turn that is not its lane's tail it atomically discards the later lane tail, including branches rooted there, only when discardLaterTurnIds names exactly that closure, and otherwise refuses with LaterTurnsRefusal and writes nothing.",
     "enum": [
       "continue",
       "checkpoint_resume",
@@ -5248,7 +5347,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "additionalProperties": {
           "$ref": "#/components/schemas/CoordinatorWorkerObservation"
         },
-        "description": "Worker result receipts observed by a completed Coordinator Turn, keyed by assignment ID.",
         "minProperties": 1,
         "propertyNames": {
           "maxLength": 256,
@@ -5274,7 +5372,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "$ref": "#/components/schemas/TurnTerminationEvidence"
       },
       "finishReason": {
-        "description": "Engine terminal finish reason recorded with the settlement (legacy readers).",
         "oneOf": [
           {
             "maxLength": 64,
@@ -5306,7 +5403,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "array"
       },
       "retryChain": {
-        "description": "Bounded durable receipts for discarded whole-turn automatic retries.",
         "items": {
           "$ref": "#/components/schemas/TurnRetryReceipt"
         },
@@ -5325,7 +5421,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
       },
       "usage": {
         "$ref": "#/components/schemas/JsonObject",
-        "description": "Token accounting captured with the terminal settlement.",
         "x-tofu-fixture-skip": true
       }
     },
@@ -5365,7 +5460,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
     "type": "object"
   },
   "TurnStatus": {
-    "description": "Durable lifecycle state. pending means accepted but no execution worker has entered; running means a worker has physically entered the attempt; every other value is terminal.",
     "enum": [
       "pending",
       "running",
@@ -5386,7 +5480,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "$ref": "#/components/schemas/TurnOrigin"
       },
       "text": {
-        "description": "Complete authored text (originalContent before any input translation).",
         "minLength": 1,
         "type": "string"
       }
@@ -5557,7 +5650,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         ]
       },
       "signature": {
-        "description": "Opaque provider signature of this reasoning. Never rendered; refs views of terminal Turns omit it.",
         "type": "string"
       },
       "taskId": {
@@ -6137,7 +6229,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
     "additionalProperties": true,
     "properties": {
       "tabTitle": {
-        "description": "Display-only observed page title for browser JavaScript, scoped to the execution owner/device and recorded before code runs; never a raw tab ID.",
         "maxLength": 240,
         "type": "string"
       }
@@ -6216,25 +6307,21 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "deprecated": true
       },
       "_snapshotDocumentRefs": {
-        "$ref": "#/components/schemas/SnapshotDocumentReferences",
-        "description": "Snapshot-only references for repeated, immutable request-local browser fields, including pending and running Turns. The generated browser client restores every entry from ConversationSyncSnapshot.sharedToolDocuments before TurnStore or replay patch application; live base fields are never deferred."
+        "$ref": "#/components/schemas/SnapshotDocumentReferences"
       },
       "_snapshotToolResult": {
         "$ref": "#/components/schemas/SnapshotToolResultReference"
       },
       "agentId": {
-        "description": "Legacy swarm display identity. Only unstamped historical rows infer an Inspector stream from the displaying task and agent id. New producers carry inspectorRef unchanged, including its 1-based request round and opaque invocation token.",
         "type": "string"
       },
       "assistantContent": {
         "type": "string"
       },
       "attemptId": {
-        "description": "Producing execution attempt, when present; a displaying parent must not replace it or add its own attempt to a child occurrence.",
         "type": "string"
       },
       "attentionKind": {
-        "description": "Stable semantic importance; live/error state is derived from status.",
         "enum": [
           "routine",
           "important",
@@ -6281,7 +6368,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "$ref": "#/components/schemas/InspectorRef"
       },
       "llmRound": {
-        "description": "Zero-based logical model round. Root continuation advances from the retained checkpoint without a user-visible attempt split; historical execution-local rounds remain identity-scoped.",
         "oneOf": [
           {
             "minimum": 0,
@@ -6293,7 +6379,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         ]
       },
       "parentToolCallId": {
-        "description": "Presentation-only parent edge for nested or recovery calls.",
         "maxLength": 256,
         "type": "string"
       },
@@ -6356,7 +6441,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "array"
       },
       "roundNum": {
-        "description": "Tool occurrence ordinal. Root continuation allocates after its retained checkpoint; producing invocation identity remains the receipt fence. Historical execution-local counters stay readable.",
         "minimum": 0,
         "type": "integer"
       },
@@ -6370,14 +6454,12 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "number"
       },
       "taskId": {
-        "description": "Producing invocation task, not the task or Turn that displays delegated output. Explicit producer identity survives checkpoint, settlement and replay.",
         "type": "string"
       },
       "thinking": {
         "type": "string"
       },
       "thinkingSignature": {
-        "description": "Opaque provider replay evidence. Model requests read it from storage; refs views of terminal Turns omit it.",
         "type": "string"
       },
       "toolArgs": {},
@@ -6386,7 +6468,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
       },
       "toolContent": {},
       "toolModelContent": {
-        "description": "Exact bounded model blocks; image bodies use immutable owner-scoped media references.",
         "items": {
           "additionalProperties": true,
           "type": "object"
@@ -6434,8 +6515,7 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "string"
       },
       "result": {
-        "$ref": "#/components/schemas/TurnToolResult",
-        "description": "Thin by construction: producers omit `result.content` when the sibling TurnToolRound carries `toolContent`; readers resolve the body from that round by segment `id` (or `roundRef`) and only fall back to inline content on legacy stored segments."
+        "$ref": "#/components/schemas/TurnToolResult"
       },
       "roundNum": {
         "maximum": 9007199254740991,
@@ -6443,7 +6523,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "integer"
       },
       "roundRef": {
-        "description": "In a refs snapshot, resolves input and result from the unique sibling TurnToolRound whose toolCallId equals this value.",
         "type": "string"
       },
       "taskId": {
@@ -6585,7 +6664,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
       },
       "maxTokens": {
         "default": 100000,
-        "description": "Finite renewal sized for saved input and output; a smaller explicit source cap is never increased.",
         "maximum": 9007199254740991,
         "minimum": 1,
         "type": "integer"
@@ -7500,12 +7578,46 @@ export type TurnTimingTrace = {
   "compacted"?: boolean;
 };
 
+export type TurnEvidenceSource = {
+  "id": string;
+  "url": string;
+  "domain"?: string;
+  "title": string;
+  "publisher"?: string;
+  "published"?: string;
+  "excerpt"?: string;
+  "source"?: string;
+  "fetched"?: boolean;
+  "toolCallId"?: string;
+};
+
+export type TurnEvidenceMedia = {
+  "id": string;
+  "kind": "image";
+  "assetId"?: string;
+  "url"?: string;
+  "alt": string;
+  "caption"?: string;
+  "mime"?: string;
+  "width"?: number;
+  "height"?: number;
+  "sourceId"?: string;
+  "toolCallId"?: string;
+};
+
+export type TurnEvidenceLedger = {
+  "version": 1;
+  "sources": ReadonlyArray<TurnEvidenceSource>;
+  "media": ReadonlyArray<TurnEvidenceMedia>;
+};
+
 export type TurnProjection = {
   "content"?: string;
   "thinking"?: string;
   "toolRounds"?: ReadonlyArray<TurnToolRound>;
   "activityTimeline"?: TurnActivityTimeline;
   "timingTrace"?: TurnTimingTrace;
+  "evidenceLedger"?: TurnEvidenceLedger;
   "segments"?: ReadonlyArray<TurnContentSegment>;
   "usage"?: JsonObject;
   "usageComplete"?: boolean;

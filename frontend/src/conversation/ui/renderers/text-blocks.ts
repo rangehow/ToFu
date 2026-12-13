@@ -7,7 +7,42 @@
  * stable-dom, icons, localized-copy.
  */
 import { renderRichMarkdown, disposeRichMarkdown } from '../../../rich-response/markdown';
+import {
+  disposeTurnEvidenceIfLoaded,
+  evidenceLedgerSignature,
+  hasMutatedProseEvidenceIfLoaded,
+  isInlineEvidenceCurrentIfLoaded,
+  resolveTurnEvidence,
+} from '../../../rich-response/evidence-signature';
 export { disposeRichMarkdown };
+
+type EvidencePresenterModule = typeof import('../../../rich-response/evidence-presenter');
+let loadedEvidencePresenter: EvidencePresenterModule | null = null;
+let loadingEvidencePresenter: Promise<EvidencePresenterModule> | null = null;
+const pendingEvidenceMounts = new WeakMap<HTMLElement, () => void>();
+
+function scheduleLazyTurnEvidenceMount(body: HTMLElement, run: (mod: EvidencePresenterModule) => void): void {
+  if (loadedEvidencePresenter) {
+    run(loadedEvidencePresenter);
+    return;
+  }
+  pendingEvidenceMounts.set(body, () => {
+    if (loadedEvidencePresenter && body.isConnected) run(loadedEvidencePresenter);
+  });
+  if (!loadingEvidencePresenter) {
+    loadingEvidencePresenter = import('../../../rich-response/evidence-presenter').then((mod) => {
+      loadedEvidencePresenter = mod;
+      return mod;
+    });
+  }
+  void loadingEvidencePresenter.then(() => {
+    const latest = pendingEvidenceMounts.get(body);
+    if (latest) {
+      pendingEvidenceMounts.delete(body);
+      latest();
+    }
+  });
+}
 import type { BackgroundCommandCompletion } from '../../../api/conversation-sync.generated';
 import {
   type ConversationBlockViewModel,
@@ -139,17 +174,62 @@ export function renderTextBlock(
   const turnLive = turn?.status === 'pending' || turn?.status === 'running';
   const completedText = Boolean(block.terminal) && !turnLive;
   const setBodyHtml = completedText ? setCompletedMarkdownHtml : setStreamingMarkdownHtml;
-  if (turn?.actor === 'human') disposeRichMarkdown(body);
-  if (turn?.actor === 'human' || !renderRichMarkdown(body, block.markdown, completedText, ports, turn?.source.conversationId, turn?.turnId)) setBodyHtml(body, ports.renderSafeMarkdownHtml(
-    block.displayMarkdown ?? block.markdown,
-    {
-      ...(turn?.actor === 'human' ? { escapeRawHtml: true } : {}),
-      /* Live streaming text (including text:terminal while the Turn is still
-       * running) uses the streaming hot path: skip hljs/KaTeX per frame; the
-       * terminal settlement re-render restores both. */
-      ...(!completedText ? { streaming: true } : {}),
-    },
-  ));
+  const ledger = turn?.actor === 'human' ? null : resolveTurnEvidence(turn?.source.projection);
+  const evidenceSig = turn?.actor === 'human' ? '' : evidenceLedgerSignature(turn?.source.projection);
+  if (turn?.actor === 'human') {
+    disposeRichMarkdown(body);
+    disposeTurnEvidenceIfLoaded(body);
+  }
+  const markdownSource = block.displayMarkdown ?? block.markdown;
+  const renderedRichFence = turn?.actor !== 'human'
+    && renderRichMarkdown(body, block.markdown, completedText, ports, turn?.source.conversationId, turn?.turnId);
+  const evidenceScope = `${turn?.source.conversationId ?? ''}:${turn?.turnId ?? ''}:${block.blockId}`;
+  const proseSignature = `${markdownSource}\u0000${completedText ? '1' : '0'}\u0000${renderedRichFence ? 'R' : 'M'}`;
+  if (!renderedRichFence) {
+    const inlineAlreadyCurrent = turn?.actor !== 'human'
+      && isInlineEvidenceCurrentIfLoaded(body, evidenceScope, proseSignature, evidenceSig);
+    if (!inlineAlreadyCurrent) {
+      const html = ports.renderSafeMarkdownHtml(
+        markdownSource,
+        {
+          ...(turn?.actor === 'human' ? { escapeRawHtml: true } : {}),
+          /* Live streaming text (including text:terminal while the Turn is still
+           * running) uses the streaming hot path: skip hljs/KaTeX per frame; the
+           * terminal settlement re-render restores both. */
+          ...(!completedText ? { streaming: true } : {}),
+        },
+      );
+      if (hasMutatedProseEvidenceIfLoaded(body)) {
+        resetManagedHtml(body);
+      }
+      setBodyHtml(body, html);
+    }
+  }
+  if (turn?.actor !== 'human' && ledger) {
+    scheduleLazyTurnEvidenceMount(body, (mod) => {
+      mod.mountTurnEvidence(
+        node,
+        body,
+        ledger,
+        {
+          scope: evidenceScope,
+          proseSignature,
+          evidenceSignature: evidenceSig,
+          terminal: completedText,
+          deliverable: Boolean(block.deliverable),
+        },
+        {
+          text: (key, fallback) => ports.localizedText?.(key, fallback) ?? fallback,
+          previewImage: ports.previewImage,
+          resolveMediaUrl: ports.resolveMediaUrl,
+        },
+      );
+    });
+  } else {
+    disposeTurnEvidenceIfLoaded(body);
+    node.querySelector(':scope > .rich-evidence-media-auto')?.remove();
+    node.querySelector(':scope > .rich-sources-bar')?.remove();
+  }
   renderTranslationAlternative(node, block, ports);
   let answerLabel = directClassChild<HTMLElement>(node, 'conversation-answer-label');
   // A Coordinator report is a message to the owner, not a reply's answer.

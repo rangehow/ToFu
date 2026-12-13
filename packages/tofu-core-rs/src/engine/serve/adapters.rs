@@ -21,6 +21,7 @@ pub(super) struct ProjectionAccumulator {
     file_undo_operation: Option<String>,
     file_undo_exclusive: bool,
     rolled_back: Vec<Value>,
+    evidence_ledger: Option<Value>,
     usage: TurnUsageTotals,
     projection_initialized: bool,
 }
@@ -47,6 +48,7 @@ impl LiveProjection {
                 file_undo_operation: None,
                 file_undo_exclusive,
                 rolled_back: Vec::new(),
+                evidence_ledger: None,
                 usage: TurnUsageTotals::default(),
                 projection_initialized: false,
             }),
@@ -77,6 +79,14 @@ impl LiveProjection {
             let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
             state.usage = usage;
             state.rolled_back = rolled_back;
+        }
+        self
+    }
+
+    pub(super) fn with_initial_evidence_ledger(self, ledger: Option<Value>) -> Self {
+        if let Some(value) = ledger.filter(Value::is_object) {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            state.evidence_ledger = Some(value);
         }
         self
     }
@@ -328,6 +338,9 @@ impl StorageProjection for LiveProjection {
                     if let Some(cursor) = event.get("toolSearchNextCursor") {
                         row.insert("toolSearchNextCursor".into(), cursor.clone());
                     }
+                    if let Some(ledger) = event.get("evidenceLedger").filter(|v| v.is_object()) {
+                        guard.evidence_ledger = Some(ledger.clone());
+                    }
                 }
             }
             Some("tool_complete") => {
@@ -383,6 +396,9 @@ impl StorageProjection for LiveProjection {
                     "done".to_owned()
                 };
                 row.insert("status".into(), json!(final_status));
+                if let Some(ledger) = event.get("evidenceLedger").filter(|v| v.is_object()) {
+                    guard.evidence_ledger = Some(ledger.clone());
+                }
             }
             Some("tool_compacted") => {
                 let cid = non_empty_str(event, "toolCallId");
@@ -702,6 +718,9 @@ impl StorageProjection for LiveProjection {
         }
         if !guard.rolled_back.is_empty() {
             projection.insert("rolledBack".into(), json!(guard.rolled_back));
+        }
+        if let Some(ref ledger) = guard.evidence_ledger {
+            projection.insert("evidenceLedger".into(), ledger.clone());
         }
         let mut attempt_error = Value::Null;
         let (status, event_type, settlement) = if let Some(summary) = terminal {
@@ -2533,5 +2552,55 @@ mod checkpoint_projection_tests {
             assert_eq!(seg["taskId"], "task-42", "segment missing taskId: {seg}");
             assert_eq!(seg["llmRound"], 0);
         }
+    }
+
+    #[test]
+    fn live_projection_persists_evidence_ledger_from_tool_events_before_prose() {
+        let proj = LiveProjection::new(1, 1, String::new(), String::new(), Vec::new());
+        let id = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "conv-ev".into(),
+            turn_id: "turn-ev".into(),
+            attempt_id: "att-ev".into(),
+            task_id: "task-ev".into(),
+        };
+        let ledger = json!({
+            "version": 1,
+            "sources": [{
+                "id": "S1",
+                "url": "https://blog.rust-lang.org/2025/02/20/Rust-1.85.0/",
+                "domain": "blog.rust-lang.org",
+                "title": "Announcing Rust 1.85.0",
+                "fetched": true
+            }],
+            "media": []
+        });
+        let after_tool = proj
+            .prepare(
+                &id,
+                &json!({
+                    "type": "tool_result",
+                    "roundNum": 1,
+                    "llmRound": 0,
+                    "toolCallId": "call-web-1",
+                    "toolName": "web_search",
+                    "query": "rust 1.85",
+                    "results": [{"sourceId": "S1", "title": "Announcing Rust 1.85.0", "url": "https://blog.rust-lang.org/2025/02/20/Rust-1.85.0/"}],
+                    "evidenceLedger": ledger,
+                    "status": "done"
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(after_tool.projection["evidenceLedger"], ledger);
+
+        let completed = proj
+            .prepare(
+                &id,
+                &json!({"type": "delta", "content": "Rust 1.85 stabilized async closures [S1]."}),
+                Some(&json!({"status": "completed"})),
+            )
+            .unwrap();
+        assert_eq!(completed.projection["evidenceLedger"], ledger);
     }
 }

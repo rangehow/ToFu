@@ -584,6 +584,38 @@
         ],
         "cost": {},
         "error": {},
+        "evidenceLedger": {
+          "media": [
+            {
+              "alt": "s",
+              "assetId": "s",
+              "caption": "s",
+              "height": 1,
+              "id": "M1",
+              "kind": "image",
+              "mime": "s",
+              "sourceId": "S1",
+              "toolCallId": "s",
+              "url": "s",
+              "width": 1
+            }
+          ],
+          "sources": [
+            {
+              "domain": "s",
+              "excerpt": "s",
+              "fetched": true,
+              "id": "S1",
+              "published": "s",
+              "publisher": "s",
+              "source": "s",
+              "title": "s",
+              "toolCallId": "s",
+              "url": "s"
+            }
+          ],
+          "version": 1
+        },
         "fallbackFrom": "s",
         "fallbackKind": "s",
         "fallbackModel": "s",

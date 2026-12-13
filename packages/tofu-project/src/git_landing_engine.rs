@@ -49,10 +49,7 @@ const IN_PROGRESS_MARKERS: &[&str] = &[
 const OVERLAP_ADVICE: &str =
     "Uncommitted edits in the checkout belong to another writer. Rerun after that \
 work is committed, or bring the checkout's current version of each file into \
-the worktree branch, resolve, commit there, and rerun. If those bytes are a \
-rejected or cancelled delivery's leftover, or content Git already holds at \
-that path, scripts/drop_stale_residue.py --path <path> proves it and discards \
-them with an audit entry instead of waiting for a person to run git.";
+the worktree branch, resolve, commit there, and rerun.";
 
 const APPEND_ONLY_ATTRIBUTE: &str = "tofu-append-only";
 
@@ -581,23 +578,15 @@ pub fn gi_classify_conflicts(paths: &[String]) -> Option<(Vec<String>, Vec<Strin
     Some((selected.into_iter().collect(), previews))
 }
 
-pub fn gi_command(family: &str, check: bool, python_exe: &str) -> ProjectResult<Vec<String>> {
+pub fn gi_command(family: &str, check: bool, _python_exe: &str) -> ProjectResult<Vec<String>> {
     let scripts = gi_scripts(family)
         .ok_or_else(|| ProjectError::key(format!("unknown generated family: {family}")))?;
     let script = scripts[0];
-    if script.ends_with(".py") {
-        let mut argv = vec![python_exe.to_owned(), script.to_owned()];
-        if check {
-            argv.push("--check".to_owned());
-        }
-        Ok(argv)
-    } else {
-        Ok(vec![
-            "node".to_owned(),
-            script.to_owned(),
-            if check { "--check" } else { "--write" }.to_owned(),
-        ])
-    }
+    Ok(vec![
+        "node".to_owned(),
+        script.to_owned(),
+        if check { "--check" } else { "--write" }.to_owned(),
+    ])
 }
 
 pub fn gi_catalog() -> Value {

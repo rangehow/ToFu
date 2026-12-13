@@ -648,11 +648,99 @@ fn normalize_web_result_row(obj: &Map<String, Value>, default_fetched: bool) -> 
     Some(Value::Object(row))
 }
 
+fn parse_plain_web_search_rows(output: &str) -> Vec<Value> {
+    let mut rows = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let lines: Vec<&str> = output.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        let header_title = if let Some(rest) = trimmed.strip_prefix("### Evidence [") {
+            rest.find(']').map(|close| {
+                let after = rest[close + 1..].trim();
+                after
+                    .strip_prefix('—')
+                    .or_else(|| after.strip_prefix('-'))
+                    .map(str::trim)
+                    .unwrap_or(after)
+                    .to_string()
+            })
+        } else if let Some(rest) = trimmed.strip_prefix('[') {
+            rest.find(']').and_then(|close| {
+                let inner = &rest[..close];
+                let digits = inner.strip_prefix('S').unwrap_or(inner);
+                if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                let title = rest[close + 1..].trim();
+                (!title.is_empty()).then(|| title.to_string())
+            })
+        } else {
+            None
+        };
+        let Some(title) = header_title else {
+            i += 1;
+            continue;
+        };
+        let fetched_default = trimmed.starts_with("### Evidence [");
+        i += 1;
+        let mut url = String::new();
+        let mut source = String::new();
+        let mut snippet = String::new();
+        while i < lines.len() {
+            let cur = lines[i].trim();
+            if cur.starts_with("### Evidence [") || cur.starts_with("## ") || cur == "---" {
+                break;
+            }
+            if cur.starts_with('[')
+                && cur.find(']').is_some_and(|c| {
+                    let inner = &cur[1..c];
+                    let d = inner.strip_prefix('S').unwrap_or(inner);
+                    !d.is_empty() && d.chars().all(|ch| ch.is_ascii_digit())
+                })
+            {
+                break;
+            }
+            if let Some(u) = cur.strip_prefix("URL:") {
+                if url.is_empty() {
+                    url = u.trim().to_string();
+                }
+            } else if let Some(s) = cur.strip_prefix("Source:") {
+                if source.is_empty() {
+                    source = s.trim().to_string();
+                }
+            } else if let Some(s) = cur
+                .strip_prefix("Summary:")
+                .or_else(|| cur.strip_prefix("Snippet:"))
+                .or_else(|| cur.strip_prefix("> "))
+            {
+                if snippet.is_empty() && !s.trim().is_empty() {
+                    snippet = s.trim().to_string();
+                }
+            }
+            i += 1;
+        }
+        if !url.is_empty() && seen_urls.insert(url.clone()) {
+            let mut obj = Map::new();
+            obj.insert("title".to_string(), Value::String(title));
+            obj.insert("url".to_string(), Value::String(url));
+            obj.insert("snippet".to_string(), Value::String(snippet));
+            obj.insert("source".to_string(), Value::String(source));
+            obj.insert("fetched".to_string(), Value::Bool(fetched_default));
+            if let Some(row) = normalize_web_result_row(&obj, fetched_default) {
+                rows.push(row);
+            }
+        }
+    }
+    rows
+}
+
 fn format_web_search_result(output: &str) -> ToolResultDisplay {
     let Ok(parsed) = serde_json::from_str::<Value>(output.trim()) else {
+        let rows = parse_plain_web_search_rows(output);
         return ToolResultDisplay {
             query_override: None,
-            results: None,
+            results: (!rows.is_empty()).then_some(rows),
             extra_fields: Map::new(),
         };
     };
@@ -683,15 +771,61 @@ fn format_web_search_result(output: &str) -> ToolResultDisplay {
     }
 }
 
+fn parse_plain_web_fetch_row(
+    args: &Map<String, Value>,
+    output: &str,
+    default_fetched: bool,
+) -> Option<Value> {
+    let mut url = get_trimmed(args, "url");
+    let mut title = String::new();
+    let mut snippet = String::new();
+    let mut in_body = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if !in_body {
+            if trimmed.is_empty() {
+                in_body = true;
+                continue;
+            }
+            if let Some(u) = trimmed.strip_prefix("URL:") {
+                if !u.trim().is_empty() {
+                    url = u.trim().to_string();
+                }
+            } else if let Some(t) = trimmed.strip_prefix("Title:") {
+                if !t.trim().is_empty() {
+                    title = t.trim().to_string();
+                }
+            }
+        } else if snippet.is_empty() && !trimmed.is_empty() {
+            snippet = truncate_chars(trimmed, 240);
+            break;
+        }
+    }
+    if url.is_empty() {
+        return None;
+    }
+    let mut obj = Map::new();
+    obj.insert("url".to_string(), Value::String(url));
+    if !title.is_empty() {
+        obj.insert("title".to_string(), Value::String(title));
+    }
+    if !snippet.is_empty() {
+        obj.insert("snippet".to_string(), Value::String(snippet));
+    }
+    obj.insert("source".to_string(), Value::String("web_fetch".to_string()));
+    normalize_web_result_row(&obj, default_fetched)
+}
+
 fn format_web_fetch_result(
     args: &Map<String, Value>,
     output: &str,
     is_error: bool,
 ) -> ToolResultDisplay {
     let Ok(parsed) = serde_json::from_str::<Value>(output.trim()) else {
+        let row = parse_plain_web_fetch_row(args, output, !is_error);
         return ToolResultDisplay {
             query_override: None,
-            results: None,
+            results: row.map(|r| vec![r]),
             extra_fields: Map::new(),
         };
     };

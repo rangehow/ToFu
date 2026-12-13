@@ -10,10 +10,13 @@ use crate::routes::{
     now_seconds, random_hex, sort_json_value, update_json_file_atomic, JsonFileError,
 };
 use hmac::{Hmac, Mac};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Map, Value};
 use sha2::Sha256;
-use std::io::{Read, Write};
-use std::path::Path;
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -36,11 +39,11 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 pub(crate) fn random_bytes(len: usize) -> Result<Vec<u8>, String> {
+    static RNG: OnceLock<SystemRandom> = OnceLock::new();
     let mut buf = vec![0u8; len];
-    let mut file =
-        std::fs::File::open("/dev/urandom").map_err(|err| format!("CSPRNG unavailable: {err}"))?;
-    file.read_exact(&mut buf)
-        .map_err(|err| format!("CSPRNG read failed: {err}"))?;
+    RNG.get_or_init(SystemRandom::new)
+        .fill(&mut buf)
+        .map_err(|_| "CSPRNG unavailable".to_owned())?;
     Ok(buf)
 }
 
@@ -473,11 +476,62 @@ pub(crate) fn verify_password_pbkdf2(password: &str, stored: &str) -> Option<boo
 
 // ── Operator Credential Vault (`data/config/credentials_vault.json`) ──
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct KeyFileStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    size: u64,
+    modified: SystemTime,
+}
+
+fn key_file_stamp(meta: &std::fs::Metadata) -> Option<KeyFileStamp> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(KeyFileStamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            modified: meta.modified().ok()?,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(KeyFileStamp {
+            size: meta.len(),
+            modified: meta.modified().ok()?,
+        })
+    }
+}
+
+fn key_file_cache() -> &'static Mutex<HashMap<PathBuf, (KeyFileStamp, FernetKey)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (KeyFileStamp, FernetKey)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn load_or_create_key_file(key_path: &Path) -> Result<FernetKey, String> {
-    if key_path.exists() {
+    if let Ok(meta) = std::fs::metadata(key_path) {
+        let stamp = key_file_stamp(&meta);
+        if let Some(stamp) = stamp {
+            if let Ok(cache) = key_file_cache().lock() {
+                if let Some((cached_stamp, cached_key)) = cache.get(key_path) {
+                    if *cached_stamp == stamp {
+                        return Ok(cached_key.clone());
+                    }
+                }
+            }
+        }
         let raw = std::fs::read_to_string(key_path)
             .map_err(|err| format!("vault key unreadable: {err}"))?;
-        return FernetKey::from_b64(raw.trim());
+        let key = FernetKey::from_b64(raw.trim())?;
+        if let Some(stamp) = stamp {
+            if let Ok(mut cache) = key_file_cache().lock() {
+                cache.insert(key_path.to_path_buf(), (stamp, key.clone()));
+            }
+        }
+        return Ok(key);
     }
     if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
@@ -497,7 +551,15 @@ fn load_or_create_key_file(key_path: &Path) -> Result<FernetKey, String> {
                 .map_err(|err| format!("vault key write failed: {err}"))?;
             file.sync_all()
                 .map_err(|err| format!("vault key sync failed: {err}"))?;
-            FernetKey::from_b64(&generated)
+            let key = FernetKey::from_b64(&generated)?;
+            if let Ok(meta) = std::fs::metadata(key_path) {
+                if let Some(stamp) = key_file_stamp(&meta) {
+                    if let Ok(mut cache) = key_file_cache().lock() {
+                        cache.insert(key_path.to_path_buf(), (stamp, key.clone()));
+                    }
+                }
+            }
+            Ok(key)
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             let raw = std::fs::read_to_string(key_path)

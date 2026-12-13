@@ -3369,6 +3369,13 @@ pub struct ToolResultEvent {
     /// list of {toolName,title,snippet,source}
     #[serde(rename = "results")]
     pub results: Vec<serde_json::Value>,
+    /// (optional) Turn-scoped grounded evidence snapshot {version:1, sources:[...], media:[...]} emitted by dual-channel tools
+    #[serde(
+        rename = "evidenceLedger",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub evidence_ledger: Option<serde_json::Map<String, serde_json::Value>>,
     /// display string
     #[serde(rename = "query")]
     pub query: String,
@@ -3632,6 +3639,13 @@ pub struct ToolCompleteEvent {
         skip_serializing_if = "Option::is_none"
     )]
     pub tool_result_evidence: Option<serde_json::Map<String, serde_json::Value>>,
+    /// (optional) Turn-scoped grounded evidence snapshot {version:1, sources:[...], media:[...]} emitted by dual-channel tools
+    #[serde(
+        rename = "evidenceLedger",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub evidence_ledger: Option<serde_json::Map<String, serde_json::Value>>,
     /// bool
     #[serde(rename = "isError", default, skip_serializing_if = "Option::is_none")]
     pub is_error: Option<bool>,

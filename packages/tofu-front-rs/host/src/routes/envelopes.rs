@@ -321,6 +321,65 @@ fn build_v4_envelope_bytes(data: &Value, request_id: &str, server_time_ms: i64) 
     out
 }
 
+/// Stream compact recursively key-sorted UTF-8 JSON directly into a SHA-256
+/// hasher with zero `Value` clones or intermediate string allocation.
+fn hash_sorted_json_utf8(value: &Value, hasher: &mut Sha256) {
+    match value {
+        Value::Null => hasher.update(b"null"),
+        Value::Bool(true) => hasher.update(b"true"),
+        Value::Bool(false) => hasher.update(b"false"),
+        Value::Number(num) => {
+            let _ = serde_json::to_writer(Sha256IoWriter(hasher), num);
+        }
+        Value::String(s) => {
+            let _ = serde_json::to_writer(Sha256IoWriter(hasher), s);
+        }
+        Value::Array(items) => {
+            hasher.update(b"[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b",");
+                }
+                hash_sorted_json_utf8(item, hasher);
+            }
+            hasher.update(b"]");
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&str, &Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            hasher.update(b"{");
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b",");
+                }
+                let _ = serde_json::to_writer(Sha256IoWriter(hasher), k);
+                hasher.update(b":");
+                hash_sorted_json_utf8(v, hasher);
+            }
+            hasher.update(b"}");
+        }
+    }
+}
+
+/// Compute the hex SHA-256 of `data` serialized with sorted object keys,
+/// streaming directly into the hasher without cloning `data`.
+pub(crate) fn sorted_json_sha256_hex(data: &Value) -> String {
+    let mut hasher = Sha256::new();
+    hash_sorted_json_utf8(data, &mut hasher);
+    hex::encode(hasher.finalize())
+}
+
+/// Stream a complete projected API v4 envelope directly into one `Vec<u8>`
+/// without cloning `data` or allocating an intermediate JSON string.
+pub(crate) fn encode_v4_envelope_bytes(
+    data: &Value,
+    request_id: &str,
+    server_time_ms: i64,
+) -> Vec<u8> {
+    build_v4_envelope_bytes(data, request_id, server_time_ms)
+}
+
 /// Build a projected API v4 non-conditional response (mutations `POST`/`PUT`/
 /// `PATCH`/`DELETE` and `201 Created`) matching `packages/tofu-front-rs/host/src/routes/envelopes.rs`:
 /// wraps recursively sorted `data` in `{"data":...,"meta":{"requestId":...,"serverTimeMs":...}}`

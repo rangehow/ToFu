@@ -39,8 +39,12 @@ describe('Markdown image projection', () => {
     expect(paragraphs[0].classList.contains('md-image-only')).toBe(false);
     expect(paragraphs[0].textContent).toBe('Before  after bold');
     expect(paragraphs[1].classList.contains('md-image-only')).toBe(true);
+    expect(paragraphs[1].dataset.imageCount).toBe('2');
     expect(paragraphs[2].classList.contains('md-image-only')).toBe(true);
+    expect(paragraphs[2].dataset.imageCount).toBeUndefined();
     expect(paragraphs[3].classList.contains('md-image-only')).toBe(false);
+    const quad = project('<p><img src="/api/images/1"><img src="/api/images/2"><img src="/api/images/3"><img src="/api/images/4"></p>');
+    expect(quad.querySelector('p')!.dataset.imageCount).toBe('many');
     const linked = host.querySelector('a img')!;
     expect(linked.classList.contains('md-preview-image')).toBe(false);
     expect(linked.hasAttribute('role')).toBe(false);

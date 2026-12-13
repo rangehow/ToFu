@@ -19,6 +19,108 @@ use tofu_turn_lifecycle::project_domain::{
 
 use super::tool_role_policy::{human_gate_refusal, SessionRole, HUMAN_GATE_TOOLS};
 
+/// Explicit delivery-surface policy port separating the shared Headless Agent
+/// Core from Interactive Web and text-only Channel presentation surfaces.
+///
+/// All surfaces share one execution spine (`session.rs` + `execute_job.rs`);
+/// only presentation prompt blocks, search-only UI tools, and Turn evidence
+/// side-channels vary by surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceProfile {
+    /// Headless API, benchmark/eval harnesses, delegated workers (`TaskWorkerL2`),
+    /// unattended coordinators (`ProjectCoordinatorL1`), and watchdogs:
+    /// zero UI prompt guidance, zero rich-UI tool schemas, pure semantic output.
+    Headless,
+    /// Attended browser chat (`chatMode == "chat"` with verified attended execution
+    /// identity) and attended coordinators: enables compact evidence handles
+    /// (`[S1]`, `![[M1,M2]]`), Turn `evidenceLedger` side-channel, and search-only
+    /// rich-UI tools (`publish_response_asset`, `publish_rich_response`).
+    InteractiveWeb,
+    /// External text/IM channels: grounded source handles without browser widgets.
+    ChannelText,
+}
+
+impl SurfaceProfile {
+    /// Resolve the delivery surface from role and turn config without introducing
+    /// ad-hoc switches across call sites.
+    pub fn resolve(role: SessionRole, config: &Map<String, Value>) -> Self {
+        if let Some(explicit) = config
+            .get("presentationSurface")
+            .or_else(|| config.get("presentation_surface"))
+            .or_else(|| config.get("surfaceProfile"))
+            .or_else(|| config.get("surface_profile"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match explicit.to_ascii_lowercase().as_str() {
+                "headless" | "eval" | "benchmark" | "api" => return Self::Headless,
+                "interactive_web" | "interactive-web" | "web" => return Self::InteractiveWeb,
+                "channel" | "channel_text" | "channel-text" => return Self::ChannelText,
+                _ => {}
+            }
+        }
+        if config.contains_key("headlessCheckpoint")
+            || config.get("savedConversation").and_then(Value::as_bool) == Some(false)
+            || config.get("saved_conversation").and_then(Value::as_bool) == Some(false)
+        {
+            return Self::Headless;
+        }
+        match role {
+            SessionRole::TaskWorkerL2
+            | SessionRole::ProjectCoordinatorL1
+            | SessionRole::Watchdog => return Self::Headless,
+            SessionRole::AttendedCoordinator => return Self::InteractiveWeb,
+            SessionRole::Unspecified | SessionRole::GlobalRouterL0 => {}
+        }
+        if config
+            .get("channelOrigin")
+            .or_else(|| config.get("channel_origin"))
+            .is_some_and(|v| !v.is_null())
+            || config
+                .get("channel")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Self::ChannelText;
+        }
+        let is_attended_web = config.get("chatMode").and_then(Value::as_str) == Some("chat")
+            && config
+                .get("_conversationExecutionIdentity")
+                .and_then(|v| v.get("attended"))
+                .and_then(Value::as_bool)
+                == Some(true);
+        if is_attended_web {
+            Self::InteractiveWeb
+        } else {
+            Self::Headless
+        }
+    }
+
+    pub fn is_headless(self) -> bool {
+        matches!(self, Self::Headless)
+    }
+
+    pub fn is_interactive_web(self) -> bool {
+        matches!(self, Self::InteractiveWeb)
+    }
+
+    /// Whether tools should stamp Turn-scoped `[S1]`/`[M1]` handles and emit
+    /// structured Turn `evidenceLedger` metadata.
+    pub fn emits_evidence_handles(self) -> bool {
+        matches!(self, Self::InteractiveWeb | Self::ChannelText)
+    }
+}
+
+/// Compact, byte-stable static presentation guide appended ONLY on
+/// `SurfaceProfile::InteractiveWeb` (never Headless/Benchmark/Workers) so the
+/// model uses low-token `[S1]` / `![[M1,M2]]` handles instead of verbose UI JSON.
+pub const INTERACTIVE_WEB_PRESENTATION_GUIDE: &str = "\
+# Presentation & Grounded Evidence
+- Web search and fetch results assign Turn-scoped handles (`[S1]`, `[S2]`, ...). Cite grounded factual claims inline with `[S1]` or `[S1][S2]` directly in prose — never copy URLs or excerpts into a `tofu-ui` citations JSON block; the browser renders hoverable source chips and the Sources drawer automatically from Turn evidence.
+- Published or generated images receive Turn media handles (`[M1]`, `[M2]`, ...). Display related images side-by-side inline with `![[M1,M2]]` (or standard Markdown images), never raw local workspace paths.
+- Default to clean Markdown prose, lists, and tables. Only search for `publish_rich_response` or `publish_response_asset` via `search_tools` when an interactive chart, metric grid, comparison layout, or local image publication materially improves clarity.";
+
 const DELEGATED_WORKER_ROLE_GUIDANCE: &str = "\
 You are a delegated Project Worker (`TaskWorkerL2`) executing a scoped assignment for your Coordinator. \
 You have full workspace filesystem, search, patch, git, and shell (`run_command`) tools inside your \
@@ -142,7 +244,7 @@ pub const SLIDES_WORKFLOW_GUIDE: &str = "\
 
 const COORDINATOR_DELIVERABLES_NOTE: &str = "\
 # Deliverable Delegation Capability
-Writable Project Workers (`TaskWorkerL2`) natively possess ToFu's pure-Rust Cinema/Video (`cinema_*`, `generate_image`/`generate_video`/`generate_audio_stem`, `inspect_image`/`inspect_video`), Slides/PPTX (`slides_plan`, `produce_slides`, `slides_qa`), and Report (`produce_report`) tools without any special mode toggle. When delegating media/deck/report work via `delegate_project_work`, remind the worker to write clean workspace-relative outputs (`plates/`, `renders/`, `slides/`, `reports/`) and call `cinema_cost_quote` before paid generation so the owner can approve in one click.";
+Writable Project Workers (`TaskWorkerL2`) natively possess ToFu's pure-Rust Cinema/Video (`cinema_*`, `generate_image`/`generate_video`/`generate_audio_stem`, `inspect_image`/`inspect_video`), Slides/PPTX (`slides_plan`, `produce_slides`, `slides_qa`), and Report (`produce_report`) tools without any special mode toggle. When delegating media/deck/report work via `delegate_project_work`, remind the worker to write clean workspace-relative outputs (`plates/`, `renders/`, `slides/`, `reports/`) and call `cinema_cost_quote` before paid generation to record a pre-spend budget quote for owner approval.";
 
 const COORDINATOR_RESOURCE_DOCTRINE: &str = "\
 # Resource Leverage & Supply Routing (Leads)
@@ -151,7 +253,7 @@ When delegating via `delegate_project_work`, classify intent with `work_class` (
 
 const WORKER_DELIVERABLES_NOTE: &str = "\
 # Native Deliverable Tools (Video / PPTX / Reports)
-You have native access to Cinema (`cinema_*`, `generate_*`, `inspect_image`/`inspect_video`), Slides/PPTX (`slides_plan`, `produce_slides`, `slides_qa`), and Report (`produce_report`) tools inside your workspace. For paid media generation, ALWAYS call `cinema_cost_quote` (`project_dir: \".tofu_cinema\"`) first and stop for owner approval unless already approved; visually inspect generated contact sheets/clips, run `cinema_check_clip` + `cinema_retime_clip` on video cadence defects, and check `pptx_qa` on PPTX exports.";
+You have native access to Cinema (`cinema_*`, `generate_*`, `inspect_image`/`inspect_video`), Slides/PPTX (`slides_plan`, `produce_slides`, `slides_qa`), and Report (`produce_report`) tools inside your workspace. For paid media generation, ALWAYS call `cinema_cost_quote` (`project_dir: \".tofu_cinema\"`) first and stop for owner budget approval unless already approved; visually inspect generated contact sheets/clips, run `cinema_check_clip` + `cinema_retime_clip` on video cadence defects, and check `pptx_qa` on PPTX exports.";
 
 const WORKER_RESOURCE_DOCTRINE: &str = "\
 # Resource Utilization (Workers)
@@ -232,6 +334,7 @@ pub fn compose_system_prompt(
         SessionRole::Unspecified => {}
     }
 
+    let surface = SurfaceProfile::resolve(role, config);
     if mode == "replace" {
         if let Some(c) = custom {
             if role == SessionRole::Unspecified {
@@ -239,8 +342,18 @@ pub fn compose_system_prompt(
             }
             sections.push(c.to_owned());
         }
-    } else if let Some(c) = custom {
-        sections.push(c.to_owned());
+    } else {
+        if let Some(c) = custom {
+            sections.push(c.to_owned());
+        }
+        if surface.is_interactive_web()
+            && matches!(
+                role,
+                SessionRole::Unspecified | SessionRole::AttendedCoordinator
+            )
+        {
+            sections.push(INTERACTIVE_WEB_PRESENTATION_GUIDE.to_owned());
+        }
     }
 
     if !owner_memories.is_empty()
@@ -282,10 +395,23 @@ pub fn compose_system_prompt(
     }
 }
 
+/// Borrow the memoized static table of token-lean, provider-universal OpenAI
+/// function-tool specifications for every built-in, coordination, router,
+/// watchdog, channel, DAG, memory, artifact, and scheduler tool implemented
+/// in `tofu-core-rs` (built once per process via `OnceLock`).
+pub fn all_tool_specifications_ref() -> &'static HashMap<String, Value> {
+    static SPECS: std::sync::OnceLock<HashMap<String, Value>> = std::sync::OnceLock::new();
+    SPECS.get_or_init(build_all_tool_specifications)
+}
+
 /// Token-lean, provider-universal OpenAI function-tool specifications for every
 /// built-in, coordination, router, watchdog, channel, DAG, memory, artifact,
 /// and scheduler tool implemented in `tofu-core-rs`.
 pub fn all_tool_specifications() -> HashMap<String, Value> {
+    all_tool_specifications_ref().clone()
+}
+
+fn build_all_tool_specifications() -> HashMap<String, Value> {
     let mut specs: HashMap<String, Value> = HashMap::new();
     let mut add = |name: &str, description: &str, parameters: Value| {
         specs.insert(name.to_owned(), fn_spec(name, description, parameters));
@@ -1887,11 +2013,28 @@ pub fn deferred_deliverable_tool_specs(role: SessionRole) -> Vec<Value> {
     if role != SessionRole::Unspecified {
         return Vec::new();
     }
-    let catalog = all_tool_specifications();
+    let catalog = all_tool_specifications_ref();
     DELIVERABLE_TOOL_NAMES
         .iter()
         .filter_map(|name| catalog.get(*name).cloned())
         .collect()
+}
+
+/// Return search-only rich-response and image-asset publication schemas ONLY
+/// for `SurfaceProfile::InteractiveWeb` with a verified publication root.
+/// Headless, benchmark, worker, and channel runs receive zero rich-UI schemas
+/// on either the wire prefix or the deferred catalog.
+pub fn deferred_rich_response_tool_specs(
+    surface: SurfaceProfile,
+    has_publication_root: bool,
+) -> Vec<Value> {
+    if !surface.is_interactive_web() || !has_publication_root {
+        return Vec::new();
+    }
+    vec![
+        super::response_documents::asset_specification(),
+        super::response_documents::rich_response_specification(),
+    ]
 }
 
 /// Options driving unified tool advertisement for a single Turn.
@@ -1925,7 +2068,7 @@ fn push_unique(specs: &mut Vec<Value>, catalog: &HashMap<String, Value>, names: 
 /// Populate `specs` with all role-appropriate, capability-gated OpenAI function
 /// tool definitions, then apply `disabledTools` and role human-gate pruning.
 pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_>) {
-    let catalog = all_tool_specifications();
+    let catalog = all_tool_specifications_ref();
     let disabled = disabled_tool_set(opts.config);
     let code_exec = bool_toggle(opts.config, "codeExecEnabled", "code_exec_enabled", true);
     let memory_on = bool_toggle(opts.config, "memoryEnabled", "memory_enabled", true);
@@ -1941,7 +2084,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
         SessionRole::GlobalRouterL0 => {
             push_unique(
                 specs,
-                &catalog,
+                catalog,
                 &[
                     "get_router_projects",
                     "router_project",
@@ -2000,16 +2143,16 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                 ],
             );
             if memory_on {
-                push_unique(specs, &catalog, &["search_memories", "project_memory"]);
+                push_unique(specs, catalog, &["search_memories", "project_memory"]);
             }
             if opts.conversation_input_allowed && human_on {
-                push_unique(specs, &catalog, &["ask_human"]);
+                push_unique(specs, catalog, &["ask_human"]);
             }
         }
         SessionRole::AttendedCoordinator | SessionRole::ProjectCoordinatorL1 => {
             push_unique(
                 specs,
-                &catalog,
+                catalog,
                 &[
                     "delegate_project_work",
                     "get_project_workers",
@@ -2053,19 +2196,19 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                 ],
             );
             if memory_on {
-                push_unique(specs, &catalog, &["search_memories", "project_memory"]);
+                push_unique(specs, catalog, &["search_memories", "project_memory"]);
             }
             if opts.role == SessionRole::AttendedCoordinator
                 && opts.conversation_input_allowed
                 && human_on
             {
-                push_unique(specs, &catalog, &["ask_human"]);
+                push_unique(specs, catalog, &["ask_human"]);
             }
         }
         SessionRole::Watchdog => {
             push_unique(
                 specs,
-                &catalog,
+                catalog,
                 &[
                     "watchdog_snapshot",
                     "watchdog_resolve_signals",
@@ -2087,7 +2230,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
         SessionRole::TaskWorkerL2 => {
             push_unique(
                 specs,
-                &catalog,
+                catalog,
                 &[
                     "read_file",
                     "list_files",
@@ -2116,7 +2259,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
             if opts.can_write_worker {
                 push_unique(
                     specs,
-                    &catalog,
+                    catalog,
                     &[
                         "write_file",
                         "edit_file",
@@ -2147,7 +2290,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     ],
                 );
                 if opts.has_git_workspace {
-                    push_unique(specs, &catalog, &["integration_checkpoint"]);
+                    push_unique(specs, catalog, &["integration_checkpoint"]);
                 }
             }
         }
@@ -2159,7 +2302,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
             if opts.has_project_workspace {
                 push_unique(
                     specs,
-                    &catalog,
+                    catalog,
                     &[
                         "read_file",
                         "write_file",
@@ -2208,13 +2351,13 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     ],
                 );
                 if code_exec {
-                    push_unique(specs, &catalog, &["run_command"]);
+                    push_unique(specs, catalog, &["run_command"]);
                 }
             }
             if memory_on {
                 push_unique(
                     specs,
-                    &catalog,
+                    catalog,
                     &[
                         "search_memories",
                         "create_memory",
@@ -2224,25 +2367,25 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     ],
                 );
                 if opts.has_project_workspace {
-                    push_unique(specs, &catalog, &["project_memory"]);
+                    push_unique(specs, catalog, &["project_memory"]);
                 }
                 if opts.has_project_workspace
                     || bool_toggle(opts.config, "knowledgeEnabled", "knowledge_enabled", false)
                 {
                     push_unique(
                         specs,
-                        &catalog,
+                        catalog,
                         &["knowledge_search", "knowledge_get", "knowledge_list"],
                     );
                 }
             }
             if opts.conversation_input_allowed && human_on {
-                push_unique(specs, &catalog, &["ask_human"]);
+                push_unique(specs, catalog, &["ask_human"]);
             }
             if scheduler_on {
                 push_unique(
                     specs,
-                    &catalog,
+                    catalog,
                     &["schedule_create", "schedule_list", "schedule_manage"],
                 );
             }
@@ -2264,7 +2407,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
     }
 
     if opts.ledger_active {
-        push_unique(specs, &catalog, &["recall_span", "rule_board"]);
+        push_unique(specs, catalog, &["recall_span", "rule_board"]);
     }
 
     apply_final_tool_filters(specs, opts.role, opts.config, &disabled);
@@ -3076,6 +3219,78 @@ mod tests {
             actual,
             vec!["progress", "decision", "blocked", "delivery"],
             "surface schema must match contracts/project_coordination_v1.schema.json verbatim"
+        );
+    }
+
+    #[test]
+    fn surface_profile_isolates_headless_from_interactive_web_presentation() {
+        // Default / API / benchmark / delegated worker resolve to Headless with zero UI leakage.
+        let headless_cfg = Map::new();
+        assert_eq!(
+            SurfaceProfile::resolve(SessionRole::Unspecified, &headless_cfg),
+            SurfaceProfile::Headless
+        );
+        assert_eq!(
+            SurfaceProfile::resolve(SessionRole::TaskWorkerL2, &headless_cfg),
+            SurfaceProfile::Headless
+        );
+        assert!(
+            compose_system_prompt(SessionRole::Unspecified, &headless_cfg, None, &[]).is_none()
+        );
+        assert!(deferred_rich_response_tool_specs(SurfaceProfile::Headless, true).is_empty());
+
+        // Attended browser chat resolves to InteractiveWeb: receives compact static
+        // presentation guide + search-only rich response tools (never eager on wire).
+        let mut web_cfg = Map::new();
+        web_cfg.insert("chatMode".into(), json!("chat"));
+        web_cfg.insert(
+            "_conversationExecutionIdentity".into(),
+            json!({"version": 1, "attended": true}),
+        );
+        let web_surface = SurfaceProfile::resolve(SessionRole::Unspecified, &web_cfg);
+        assert_eq!(web_surface, SurfaceProfile::InteractiveWeb);
+        let web_prompt =
+            compose_system_prompt(SessionRole::Unspecified, &web_cfg, None, &[]).unwrap();
+        assert!(web_prompt.contains("[S1]"));
+        assert!(web_prompt.contains("![[M1,M2]]"));
+
+        let deferred_rich = deferred_rich_response_tool_specs(web_surface, true);
+        let names: Vec<&str> = deferred_rich
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["publish_response_asset", "publish_rich_response"]
+        );
+
+        let proj = reconcile_turn_tool_surface_with_deferred(
+            Vec::new(),
+            &deferred_rich,
+            &web_cfg,
+            7,
+            "conv-web-rich",
+            0,
+            None,
+            &[],
+        );
+        assert!(proj.search_gateway_active);
+        assert!(!proj.wire_visible_names.contains("publish_rich_response"));
+        assert!(!proj.wire_visible_names.contains("publish_response_asset"));
+        assert!(proj
+            .executable_catalog
+            .iter()
+            .any(|s| s["function"]["name"] == "publish_rich_response"));
+        assert!(proj
+            .executable_catalog
+            .iter()
+            .any(|s| s["function"]["name"] == "publish_response_asset"));
+
+        // Explicit headless override wins even on an attended-looking config.
+        web_cfg.insert("presentationSurface".into(), json!("headless"));
+        assert_eq!(
+            SurfaceProfile::resolve(SessionRole::Unspecified, &web_cfg),
+            SurfaceProfile::Headless
         );
     }
 }

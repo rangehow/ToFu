@@ -339,7 +339,12 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         }),
 
         // ── Research (`tofu-research`) ────────────────────────────────────────
-        "produce_research" | "research_workspace" | "research_document" | super::response_documents::NAME => Some(ToolRoute::Storage),
+        "produce_research"
+        | "research_workspace"
+        | "research_document"
+        | super::response_documents::NAME
+        | super::response_documents::ASSET_NAME
+        | super::response_documents::RICH_RESPONSE_NAME => Some(ToolRoute::Storage),
         "research_search" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Research,
             op: "research_search",
@@ -442,9 +447,20 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
     }
 }
 
+/// Borrow the memoized canonical parameter schemas used by
+/// `tool_repair::parse_and_repair_tool_arguments` (built once per process).
+pub fn builtin_tool_schemas_ref() -> &'static HashMap<String, Value> {
+    static SCHEMAS: std::sync::OnceLock<HashMap<String, Value>> = std::sync::OnceLock::new();
+    SCHEMAS.get_or_init(build_builtin_tool_schemas)
+}
+
 /// Canonical parameter schemas used by `tool_repair::parse_and_repair_tool_arguments`
 /// to coerce types and reject missing required parameters before effect entry.
 pub fn builtin_tool_schemas() -> HashMap<String, Value> {
+    builtin_tool_schemas_ref().clone()
+}
+
+fn build_builtin_tool_schemas() -> HashMap<String, Value> {
     let mut map = HashMap::new();
     #[cfg(unix)]
     map.extend(super::working_facts::tool_schemas());
@@ -727,8 +743,8 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
             "required": ["items"]
         }),
     );
-    for (name, spec) in super::surface::all_tool_specifications() {
-        map.entry(name)
+    for (name, spec) in super::surface::all_tool_specifications_ref() {
+        map.entry(name.clone())
             .or_insert_with(|| spec["function"]["parameters"].clone());
     }
     for (alias, canonical) in [

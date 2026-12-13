@@ -109,7 +109,13 @@ fn execute_effect(
     if cancel
         .reason()
         .as_deref()
-        .is_some_and(|reason| reason == "server_shutdown" || reason == "worker_lease_lost")
+        // A planned restart stamps `planned_restart`, not `server_shutdown`: both
+        // are the same stop, and neither may start a Git effect under a dying lease.
+        .is_some_and(|reason| {
+            reason == "server_shutdown"
+                || reason == crate::engine::abort::PLANNED_RESTART
+                || reason == "worker_lease_lost"
+        })
         || ctx.shutdown.load(Ordering::SeqCst)
     {
         return Err("The resident cannot start the Git effect under this lease".into());

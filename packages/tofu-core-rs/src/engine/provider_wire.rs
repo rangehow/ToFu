@@ -1308,6 +1308,14 @@ pub trait StreamingTransportPort: Send + Sync {
         true
     }
 
+    /// Best-effort hook invoked when an upstream returns a proven geo-block
+    /// HTTP rejection (zero emitted deltas, pre-execution). Returns `true`
+    /// only when the transport actively switched to a different proxy route/node
+    /// so the caller may issue one fresh attempt.
+    fn heal_geo_blocked(&self, _url: &str) -> bool {
+        false
+    }
+
     fn open_stream(
         &self,
         request: &SealedRequest,
@@ -2694,6 +2702,23 @@ impl HttpStreamingTransport {
 }
 
 impl StreamingTransportPort for HttpStreamingTransport {
+    fn heal_geo_blocked(&self, url: &str) -> bool {
+        if self.route_service.is_none() {
+            return false;
+        }
+        let outcome =
+            tofu_core_utils::network_auth::mihomo_healer::heal_geo_blocked_controller_for_url(url);
+        let rotated = matches!(
+            outcome,
+            tofu_core_utils::network_auth::mihomo_healer::HealOutcome::NodeRotated { .. }
+                | tofu_core_utils::network_auth::mihomo_healer::HealOutcome::EgressBypassInjected { .. }
+        );
+        if rotated {
+            eprintln!("tofu-engine geo-block auto-heal ({url}): {outcome:?}");
+        }
+        rotated
+    }
+
     fn open_stream(
         &self,
         request: &SealedRequest,
@@ -3336,6 +3361,10 @@ impl<T: StreamingTransportPort + ?Sized> StreamingTransportPort for Arc<T> {
         (**self).allows_response_retry()
     }
 
+    fn heal_geo_blocked(&self, url: &str) -> bool {
+        (**self).heal_geo_blocked(url)
+    }
+
     fn open_stream(
         &self,
         request: &SealedRequest,
@@ -3728,9 +3757,10 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         target: &WireEndpointTarget,
         metered_protocol: Option<Protocol>,
         output_cap: Option<u64>,
+        omit_tools: bool,
     ) -> Result<PreparedRequest, String> {
         let wire_request = ProviderRequest {
-            allow_tools: request.allow_tools,
+            allow_tools: request.allow_tools && !omit_tools,
             model: target.wire_model_id.clone(),
             messages: request.messages.clone(),
             round: request.round,
@@ -3773,7 +3803,11 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             route,
             max_tokens: output_cap.map_or(target.max_tokens, |cap| cap.min(target.max_tokens)),
             temperature: self.temperature,
-            tools: self.tools.as_deref(),
+            tools: if omit_tools {
+                None
+            } else {
+                self.tools.as_deref()
+            },
             reasoning: effective_reasoning,
         };
         let mut merged_extras = self.wire_extras.clone().unwrap_or_default();
@@ -4016,55 +4050,10 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 }
                 total_attempts += 1;
 
-                let mut prepared =
-                    match self.prepare_for_target(request, target, metered_protocol, output_cap) {
-                        Ok(p) => p,
-                        Err(detail) => {
-                            last_outcome = Some(ProviderOutcome::Internal { detail });
-                            continue;
-                        }
-                    };
-                let mut admitted_facts = false;
-                if let Some(input) = fact_input.as_mut() {
-                    admitted_facts =
-                        contains_system_section(&prepared.sealed.payload, input.content)
-                            && (input.admit)();
-                    if !admitted_facts {
-                        let base = input.without_section(request);
-                        prepared = match self.prepare_for_target(
-                            &base,
-                            target,
-                            metered_protocol,
-                            output_cap,
-                        ) {
-                            Ok(p) => p,
-                            Err(detail) => {
-                                return (ProviderOutcome::Internal { detail }, total_attempts)
-                            }
-                        };
-                    }
-                }
-
-                let attempt_trace = if total_attempts == 1 {
-                    self.trace_id.clone()
-                } else {
-                    format!("{}-a{total_attempts}", self.trace_id)
-                };
-                let ep_key = target.endpoint_key();
-                if let Some(dispatch) = dispatch.as_mut() {
-                    if let Some(authorize) = dispatch.authorize.as_mut() {
-                        if let Err(detail) = authorize() {
-                            return (ProviderOutcome::Internal { detail }, total_attempts);
-                        }
-                    }
-                    dispatch.evidence.entered_transport = true;
-                }
-
-                match self
-                    .transport
-                    .open_stream(&prepared.sealed, &attempt_trace, cancel)
-                {
-                    Err(TransportFailure::Cancelled) => {
+                let mut omit_tools = false;
+                let mut geo_healed = false;
+                loop {
+                    if cancel.is_cancelled() {
                         return (
                             ProviderOutcome::Cancelled {
                                 partial_text: String::new(),
@@ -4072,104 +4061,210 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             total_attempts,
                         );
                     }
-                    Err(TransportFailure::Internal(detail)) => {
-                        return (ProviderOutcome::Internal { detail }, total_attempts);
-                    }
-                    Err(TransportFailure::Dropped(detail)) => {
-                        // Zero response headers arrived and zero deltas emitted:
-                        // safe to fail over / retry within bounded budget.
-                        if let Some(ref cb) = self.circuit_breaker {
-                            cb.record_transient_failure(&ep_key);
+                    let mut prepared = match self.prepare_for_target(
+                        request,
+                        target,
+                        metered_protocol,
+                        output_cap,
+                        omit_tools,
+                    ) {
+                        Ok(p) => p,
+                        Err(detail) => {
+                            last_outcome = Some(ProviderOutcome::Internal { detail });
+                            break;
                         }
-                        had_transient = true;
-                        last_outcome = Some(ProviderOutcome::Dropped {
-                            partial_text: String::new(),
-                            detail,
-                        });
-                    }
-                    Ok(stream) => {
-                        let header_retry_after = stream.retry_after_secs;
-                        let mut emitted_any = false;
-                        let report = stream_decode(
-                            &prepared,
-                            stream,
-                            &attempt_trace,
-                            &mut |item| {
-                                emitted_any = true;
-                                on_item(item);
-                            },
-                            cancel,
-                        );
-                        if let Some(dispatch) = dispatch.as_mut() {
-                            dispatch.evidence.usage = match metered_protocol {
-                                Some(Protocol::OpenAi) => {
-                                    report.verified_openai_chat_usage(prepared.protocol)
+                    };
+                    let mut admitted_facts = false;
+                    if let Some(input) = fact_input.as_mut() {
+                        admitted_facts =
+                            contains_system_section(&prepared.sealed.payload, input.content)
+                                && (input.admit)();
+                        if !admitted_facts {
+                            let base = input.without_section(request);
+                            prepared = match self.prepare_for_target(
+                                &base,
+                                target,
+                                metered_protocol,
+                                output_cap,
+                                omit_tools,
+                            ) {
+                                Ok(p) => p,
+                                Err(detail) => {
+                                    return (ProviderOutcome::Internal { detail }, total_attempts)
                                 }
-                                Some(Protocol::Anthropic) => {
-                                    report.verified_anthropic_messages_usage(&prepared.model)
-                                }
-                                _ => None,
                             };
                         }
-                        if retry_complete_empty_stop
-                            && prepared.protocol == Protocol::OpenAi
-                            && matches!(report.outcome, ProviderOutcome::Dropped { .. })
-                            && report.response.failure.is_none()
-                        {
-                            if let Some(Ok(StreamOutcome::Finished(done))) = &report.parsed {
-                                // Only a clean Chat stream with an explicit END and no
-                                // authoring content enters the Session's empty-stop counter.
-                                if done.state == "empty_response"
-                                    && done.saw_done
-                                    && done.saw_finish_reason
-                                    && done
-                                        .message
-                                        .keys()
-                                        .all(|key| matches!(key.as_str(), "role" | "content"))
-                                {
-                                    return (
-                                        ProviderOutcome::Completed {
-                                            text: String::new(),
-                                            tool_calls: Vec::new(),
-                                            finish_reason: "stop".to_owned(),
-                                            reasoning_blocks: Vec::new(),
-                                            usage: Value::Object(done.usage.clone()),
-                                        },
-                                        total_attempts,
-                                    );
-                                }
+                    }
+
+                    let attempt_trace = if total_attempts == 1 && !omit_tools && !geo_healed {
+                        self.trace_id.clone()
+                    } else {
+                        format!(
+                            "{}-a{}{}{}",
+                            self.trace_id,
+                            total_attempts,
+                            if omit_tools { "-notools" } else { "" },
+                            if geo_healed { "-geo" } else { "" }
+                        )
+                    };
+                    let ep_key = target.endpoint_key();
+                    if let Some(dispatch) = dispatch.as_mut() {
+                        if let Some(authorize) = dispatch.authorize.as_mut() {
+                            if let Err(detail) = authorize() {
+                                return (ProviderOutcome::Internal { detail }, total_attempts);
                             }
                         }
-                        match &report.outcome {
-                            ProviderOutcome::HttpError {
-                                status,
-                                partial_text,
-                                ..
-                            } if self.transport.allows_response_retry()
-                                && !emitted_any
-                                && partial_text.is_empty()
-                                && is_transient_http_status(*status) =>
+                        dispatch.evidence.entered_transport = true;
+                    }
+
+                    match self
+                        .transport
+                        .open_stream(&prepared.sealed, &attempt_trace, cancel)
+                    {
+                        Err(TransportFailure::Cancelled) => {
+                            return (
+                                ProviderOutcome::Cancelled {
+                                    partial_text: String::new(),
+                                },
+                                total_attempts,
+                            );
+                        }
+                        Err(TransportFailure::Internal(detail)) => {
+                            return (ProviderOutcome::Internal { detail }, total_attempts);
+                        }
+                        Err(TransportFailure::Dropped(detail)) => {
+                            // Zero response headers arrived and zero deltas emitted:
+                            // safe to fail over / retry within bounded budget.
+                            if let Some(ref cb) = self.circuit_breaker {
+                                cb.record_transient_failure(&ep_key);
+                            }
+                            had_transient = true;
+                            last_outcome = Some(ProviderOutcome::Dropped {
+                                partial_text: String::new(),
+                                detail,
+                            });
+                            break;
+                        }
+                        Ok(stream) => {
+                            let header_retry_after = stream.retry_after_secs;
+                            let mut emitted_any = false;
+                            let report = stream_decode(
+                                &prepared,
+                                stream,
+                                &attempt_trace,
+                                &mut |item| {
+                                    emitted_any = true;
+                                    on_item(item);
+                                },
+                                cancel,
+                            );
+                            if let Some(dispatch) = dispatch.as_mut() {
+                                dispatch.evidence.usage = match metered_protocol {
+                                    Some(Protocol::OpenAi) => {
+                                        report.verified_openai_chat_usage(prepared.protocol)
+                                    }
+                                    Some(Protocol::Anthropic) => {
+                                        report.verified_anthropic_messages_usage(&prepared.model)
+                                    }
+                                    _ => None,
+                                };
+                            }
+                            if retry_complete_empty_stop
+                                && prepared.protocol == Protocol::OpenAi
+                                && matches!(report.outcome, ProviderOutcome::Dropped { .. })
+                                && report.response.failure.is_none()
                             {
-                                if let Some(ref cb) = self.circuit_breaker {
-                                    cb.record_transient_failure(&ep_key);
+                                if let Some(Ok(StreamOutcome::Finished(done))) = &report.parsed {
+                                    // Only a clean Chat stream with an explicit END and no
+                                    // authoring content enters the Session's empty-stop counter.
+                                    if done.state == "empty_response"
+                                        && done.saw_done
+                                        && done.saw_finish_reason
+                                        && done
+                                            .message
+                                            .keys()
+                                            .all(|key| matches!(key.as_str(), "role" | "content"))
+                                    {
+                                        return (
+                                            ProviderOutcome::Completed {
+                                                text: String::new(),
+                                                tool_calls: Vec::new(),
+                                                finish_reason: "stop".to_owned(),
+                                                reasoning_blocks: Vec::new(),
+                                                usage: Value::Object(done.usage.clone()),
+                                            },
+                                            total_attempts,
+                                        );
+                                    }
                                 }
-                                had_transient = true;
-                                if let Some(secs) = header_retry_after {
-                                    pass_retry_after =
-                                        Some(pass_retry_after.map_or(secs, |prev| prev.max(secs)));
-                                }
-                                last_outcome = Some(report.outcome);
                             }
-                            ProviderOutcome::Completed { .. } => {
-                                if let Some(input) = fact_input.as_mut() {
-                                    input.returned = admitted_facts;
+                            match &report.outcome {
+                                ProviderOutcome::HttpError {
+                                    status,
+                                    partial_text,
+                                    detail,
+                                } if metered_protocol.is_none()
+                                    && self.transport.allows_response_retry()
+                                    && !emitted_any
+                                    && partial_text.is_empty()
+                                    && *status == 400
+                                    && !omit_tools
+                                    && request.allow_tools
+                                    && self.tools.as_ref().is_some_and(|t| !t.is_empty())
+                                    && is_function_calling_unsupported_error(detail) =>
+                                {
+                                    omit_tools = true;
+                                    continue;
                                 }
-                                if let Some(ref cb) = self.circuit_breaker {
-                                    cb.record_success(&ep_key);
+                                ProviderOutcome::HttpError {
+                                    status,
+                                    partial_text,
+                                    detail,
+                                } if metered_protocol.is_none()
+                                    && self.transport.allows_response_retry()
+                                    && !emitted_any
+                                    && partial_text.is_empty()
+                                    && !geo_healed
+                                    && is_geo_blocked_http_error(*status, detail) =>
+                                {
+                                    geo_healed = true;
+                                    if self.transport.heal_geo_blocked(&prepared.sealed.url) {
+                                        continue;
+                                    }
+                                    return (report.outcome, total_attempts);
                                 }
-                                return (report.outcome, total_attempts);
+                                ProviderOutcome::HttpError {
+                                    status,
+                                    partial_text,
+                                    ..
+                                } if self.transport.allows_response_retry()
+                                    && !emitted_any
+                                    && partial_text.is_empty()
+                                    && is_transient_http_status(*status) =>
+                                {
+                                    if let Some(ref cb) = self.circuit_breaker {
+                                        cb.record_transient_failure(&ep_key);
+                                    }
+                                    had_transient = true;
+                                    if let Some(secs) = header_retry_after {
+                                        pass_retry_after = Some(
+                                            pass_retry_after.map_or(secs, |prev| prev.max(secs)),
+                                        );
+                                    }
+                                    last_outcome = Some(report.outcome);
+                                    break;
+                                }
+                                ProviderOutcome::Completed { .. } => {
+                                    if let Some(input) = fact_input.as_mut() {
+                                        input.returned = admitted_facts;
+                                    }
+                                    if let Some(ref cb) = self.circuit_breaker {
+                                        cb.record_success(&ep_key);
+                                    }
+                                    return (report.outcome, total_attempts);
+                                }
+                                _ => return (report.outcome, total_attempts),
                             }
-                            _ => return (report.outcome, total_attempts),
                         }
                     }
                 }
@@ -4196,6 +4291,26 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             total_attempts,
         )
     }
+}
+
+fn is_function_calling_unsupported_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("function calling is not enabled")
+        || lower.contains("does not support tools")
+        || lower.contains("does not support function")
+        || lower.contains("tool use is not supported")
+        || lower.contains("tools is not supported")
+        || lower.contains("tools are not supported")
+}
+
+fn is_geo_blocked_http_error(status: u16, detail: &str) -> bool {
+    if !matches!(status, 400 | 403) {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("user location is not supported for the api use")
+        || lower.contains("unsupported_country_region_territory")
+        || lower.contains("country, region, or territory not supported")
 }
 
 fn default_gateway_profiles(base_url: &str, protocol: Protocol, wire_model_id: &str) -> Vec<Value> {

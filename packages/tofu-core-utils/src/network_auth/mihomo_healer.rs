@@ -856,6 +856,60 @@ fn build_egress_reload_payload(
 pub fn heal_origin<F>(
     client: &LoopbackControllerClient,
     target_url: &str,
+    verify_target: F,
+) -> HealOutcome
+where
+    F: FnMut(&str) -> bool,
+{
+    heal_origin_inner(client, target_url, false, verify_target)
+}
+
+/// Rotate away from a geo-blocked proxy node (e.g. Google Gemini API returning
+/// `400 FAILED_PRECONDITION: User location is not supported for the API use.`
+/// or OpenAI returning `403 unsupported_country_region_territory` from a Hong
+/// Kong exit node), filtering out commonly geo-blocked region labels before
+/// ranking candidates by delay.
+pub fn heal_geo_blocked_origin<F>(
+    client: &LoopbackControllerClient,
+    target_url: &str,
+    verify_target: F,
+) -> HealOutcome
+where
+    F: FnMut(&str) -> bool,
+{
+    heal_origin_inner(client, target_url, true, verify_target)
+}
+
+fn is_commonly_geo_blocked_node_label(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if name.contains("香港")
+        || name.contains("🇭🇰")
+        || name.contains("澳门")
+        || name.contains("澳門")
+        || name.contains("🇲🇴")
+        || name.contains("俄罗斯")
+        || name.contains("俄羅斯")
+        || name.contains("🇷🇺")
+        || name.contains("中国")
+        || name.contains("中國")
+        || name.contains("🇨🇳")
+        || lower.contains("hong kong")
+        || lower.contains("hongkong")
+        || lower.contains("macau")
+        || lower.contains("macao")
+        || lower.contains("russia")
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "hk" | "hkg" | "mo" | "cn" | "ru"))
+}
+
+fn heal_origin_inner<F>(
+    client: &LoopbackControllerClient,
+    target_url: &str,
+    avoid_geo_blocked_regions: bool,
     mut verify_target: F,
 ) -> HealOutcome
 where
@@ -1077,6 +1131,9 @@ where
                 .collect()
         })
         .unwrap_or_default();
+    if avoid_geo_blocked_regions {
+        leaf_names.retain(|name| !is_commonly_geo_blocked_node_label(name));
+    }
     if leaf_names.is_empty() {
         return HealOutcome::NoAction {
             reason: format!("selector '{target_group}' has no alternative leaf nodes"),
@@ -1202,6 +1259,19 @@ pub fn heal_discovered_controller_for_url(target_url: &str) -> HealOutcome {
     let client = LoopbackControllerClient::new(endpoint);
     // Trust delay-verified nodes when no external HTTP probe closure is supplied.
     heal_origin(&client, target_url, |_| true)
+}
+
+/// Best-effort synchronous geo-block auto-heal helper rotating a Mihomo
+/// Selector away from a geo-blocked node (e.g. HK/CN/MO/RU) onto a fast
+/// supported-region node verified via controller delay probe.
+pub fn heal_geo_blocked_controller_for_url(target_url: &str) -> HealOutcome {
+    let Some(endpoint) = discover_controller() else {
+        return HealOutcome::NoAction {
+            reason: "no local Mihomo/Clash controller detected".into(),
+        };
+    };
+    let client = LoopbackControllerClient::new(endpoint);
+    heal_geo_blocked_origin(&client, target_url, |_| true)
 }
 
 #[cfg(test)]
@@ -1633,5 +1703,52 @@ rules:
         // Disk config must remain untouched.
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), yaml);
         let _ = std::fs::remove_dir_all(cfg_path.parent().unwrap());
+    }
+
+    #[test]
+    fn heal_geo_blocked_origin_skips_hk_nodes_even_when_faster() {
+        let mut delays = std::collections::HashMap::new();
+        delays.insert("🇭🇰 香港-02".into(), Some(15));
+        delays.insert("hk-fast-03".into(), Some(20));
+        delays.insert("🇯🇵 东京-02".into(), Some(85));
+        delays.insert("🇺🇸 美国-01".into(), Some(140));
+        let state = Arc::new(Mutex::new(MockMihomoState {
+            selected: "🇭🇰 香港-01".into(),
+            proxies_override: Some(json!({
+                "PROXY": {
+                    "type": "Selector",
+                    "now": "🇭🇰 香港-01",
+                    "all": ["🇭🇰 香港-01", "🇭🇰 香港-02", "hk-fast-03", "🇯🇵 东京-02", "🇺🇸 美国-01"]
+                },
+                "🇭🇰 香港-01": {"type": "Trojan"},
+                "🇭🇰 香港-02": {"type": "Trojan"},
+                "hk-fast-03": {"type": "Trojan"},
+                "🇯🇵 东京-02": {"type": "Trojan"},
+                "🇺🇸 美国-01": {"type": "Trojan"}
+            })),
+            rules: json!([
+                {"type": "DomainSuffix", "payload": "googleapis.com", "proxy": "PROXY"}
+            ]),
+            configs_put: Vec::new(),
+            configs_patch: Vec::new(),
+            selections_log: Vec::new(),
+            delays,
+        }));
+        let (endpoint, _srv) = spawn_mock_mihomo(Arc::clone(&state));
+        let client = LoopbackControllerClient::new(endpoint);
+        let outcome = heal_geo_blocked_origin(
+            &client,
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            |_| true,
+        );
+        assert_eq!(
+            outcome,
+            HealOutcome::NodeRotated {
+                group: "PROXY".into(),
+                previous: "🇭🇰 香港-01".into(),
+                selected: "🇯🇵 东京-02".into(),
+                delay_ms: Some(85),
+            }
+        );
     }
 }

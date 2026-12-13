@@ -14,8 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use tofu_oauth::cloaking::{
-    build_claude_headers, build_codex_headers, SessionIdCache, CODEX_CLIENT_VERSION,
-    CODEX_USER_AGENT,
+    build_claude_headers, build_codex_headers, resolve_codex_client_identity_from_env,
+    SessionIdCache,
 };
 use tofu_oauth::jwt::codex_access_token_account_id;
 use tofu_oauth::providers::kimi_identity_headers;
@@ -171,11 +171,12 @@ impl OAuthTokenRecord {
                 } else {
                     codex_access_token_account_id(&self.access_token)
                 };
+                let (client_version, user_agent) = resolve_codex_client_identity_from_env();
                 build_codex_headers(
                     &Map::new(),
                     "",
-                    CODEX_CLIENT_VERSION,
-                    CODEX_USER_AGENT,
+                    &client_version,
+                    &user_agent,
                     None,
                     &account_id,
                     "",

@@ -725,9 +725,11 @@ pub(super) fn build_lookup_from_config(
     model: &str,
 ) -> RouteLookup {
     let mut lookup = RouteLookup::for_model(owner_user_id, model);
+    let model_ref = attempt_config.get("modelRef").and_then(Value::as_object);
     if let Some(creator) = attempt_config
         .get("creatorId")
         .or_else(|| attempt_config.get("creator_id"))
+        .or_else(|| model_ref.and_then(|r| r.get("creator_id").or_else(|| r.get("creatorId"))))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
@@ -741,6 +743,7 @@ pub(super) fn build_lookup_from_config(
                 .get("routing")
                 .and_then(|r| r.get("preferred_provider_id"))
         })
+        .or_else(|| model_ref.and_then(|r| r.get("provider_id").or_else(|| r.get("providerId"))))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
@@ -749,6 +752,7 @@ pub(super) fn build_lookup_from_config(
     if let Some(offering) = attempt_config
         .get("offeringId")
         .or_else(|| attempt_config.get("offering_id"))
+        .or_else(|| model_ref.and_then(|r| r.get("offering_id").or_else(|| r.get("offeringId"))))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {

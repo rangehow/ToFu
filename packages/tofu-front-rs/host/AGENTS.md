@@ -37,7 +37,7 @@ Rust HTTP/SSE front door, composed directly in-process by `packages/tofu-server/
   - Single-file domain routers in `src/routes/`: `activity`, `adapter`, `agents`, `artifacts`, `audio`, `auth_sources`, `automations`, `billing`, `capabilities`, `client_log_relay`, `client_support`, `colab`, `config_surface`, `credentials`, `daily_report`, `database_panel`, `deflate`, `dispatch`, `fernet`, `folders`, `knowledge`, `licensing`, `local_serve`, `logs`, `mcp`, `media`, `memory`, `meta`, `mobile`, `model_intelligence`, `model_routing`, `motion`, `myday`, `oauth`, `oauth_accounts`, `orchestrations`, `projects`, `proof`, `providers`, `research`, `resources_hub`, `router`, `rsa2`, `server_config`, `site_packs`, `slides`, `translate`, `turn_review`, `update`, `uploads`, `usage`, `user_context`, `users`, `video_upload`, `webhooks`.
 - **LLM wire translation (`src/llm_wire/`)**:
   - `mod.rs`, `responses_inbound.rs`, `responses_outbound.rs`, `responses_replay.rs`, `sse_framer.rs`, `support.rs`.
-- **Other top-level modules**: `src/project_dispatch_service.rs`, `src/resource_egress.rs`.
+- **Other top-level modules**: `src/frontend_bundle.rs`, `src/project_dispatch_service.rs`, `src/resource_egress.rs`.
 
 ## Critical invariants
 
@@ -46,6 +46,7 @@ Rust HTTP/SSE front door, composed directly in-process by `packages/tofu-server/
 - **Explicit owner identity**: `src/storage_auth.rs` validates via `credential.validate` (`credential.touch` is best-effort). Every route passes the validated `AuthContext.owner_user_id` explicitly into `RouteStore`; never coerce `account_user_id` into an owner ID or fall back to a global owner.
 - **Capability gate (`RequestGate`)**: Runs after authentication and before SSE/routes so `tofu-server` returns typed capability errors (e.g. `501`/`503`) rather than `404`.
 - **Streaming & bounded bodies**: Never buffer SSE streams, large static files, or uploads in memory; JSON mutation bodies enforce explicit byte limits (`413` on overflow).
+- **The served frontend names itself**: `src/frontend_bundle.rs` measures — through the renderer's own validator — which Vite manifest is rendering the shell, and projects it into `/api/health` (`frontend`) and `/api/ready` (`checks.frontend`). The `previous-manifest.json` fallback is a degradation, never a ready lifecycle (`ready:false` → `503`); digest drift against the slot's deploy receipt is named (`mismatch`) without stopping a process that serves a real published graph. Never report a served bundle without naming its digest.
 - **Project-dispatch DAG (`src/project_dispatch_service.rs`)**: Plural `/api/v4/projects/*` DAG routes (`topology-board`, `decisions/*/resolve`, `memos/*/rework`, `directives/*/revoke`) run bounded head-CAS transactions (`MAX_HEAD_CAS_RETRIES = 8`), a 15 s `spawn_sweeper` for stale redline/worker recovery, and post-CAS `DispatchEffectPort` (`docs/PROJECT_DISPATCH_DAG.md`). Native 微信 QR login lives in `src/routes/channels/wechat.rs` and local OAuth token lookup in `src/routes/oauth_local_tokens.rs`.
 
 ## Verification
@@ -64,5 +65,6 @@ cargo test --locked --offline -p tofu-server --test execution_gate_audit
 ```
 
 Integration suites under `tests/` (`static_serving.rs`, `conversation_sse.rs`,
-`native_routes*.rs`, `paper_build_route.rs`, `project_dispatch_dag.rs`,
-`request_gate.rs`, `trading_*.rs`) pin wire parity and auth/owner boundaries.
+`native_routes*.rs`, `frontend_served_manifest.rs`, `paper_build_route.rs`,
+`project_dispatch_dag.rs`, `request_gate.rs`, `trading_*.rs`) pin wire parity and
+auth/owner boundaries.

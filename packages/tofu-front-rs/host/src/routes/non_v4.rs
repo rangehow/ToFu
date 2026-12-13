@@ -851,9 +851,21 @@ async fn handle_response_artifact(
 /// Application-level readiness: a live process is not enough. The SPA shell,
 /// the Settings server-config route, and model-routing must all be owned by
 /// this binary before the manager may mark the worker ready.
+///
+/// The shell check answers "can a page render at all" (the renderer's own
+/// fallback to `static/vite/previous-manifest.json` counts), so it cannot answer
+/// "is this the bundle the release shipped". `checks.frontend` answers that: a
+/// fallback or a graph that renders nothing fails readiness, and digest drift
+/// from the deployed bundle is named there as `degraded` without stopping a
+/// process that serves a real published graph.
 fn application_readiness(routes: &NativeRoutes) -> (bool, Value) {
     let root = crate::routes::pages::resolve_checkout_root(routes);
     let shell = crate::routes::pages::application_shell_health(&root);
+    let frontend = crate::frontend_bundle::health(&root);
+    // The lifecycle asks whether the graph this release published renders the
+    // shell (`frontend.ready`), not whether every deploy-audit detail matches;
+    // drift and fallbacks are named in the same document instead of vanishing.
+    let frontend_ok = frontend["ready"].as_bool().unwrap_or(false);
     let server_config =
         crate::routes::server_config::claims_read(&Method::GET, "/api/v4/server-config");
     let server_config_write =
@@ -863,6 +875,7 @@ fn application_readiness(routes: &NativeRoutes) -> (bool, Value) {
     let auth_mode = crate::authz::operation_for("GET", "/api/v4/auth/mode").is_some();
     let shell_error = shell.err().unwrap_or_default();
     let ready = shell_error.is_empty()
+        && frontend_ok
         && server_config
         && server_config_write
         && model_routing
@@ -871,6 +884,7 @@ fn application_readiness(routes: &NativeRoutes) -> (bool, Value) {
         ready,
         json!({
             "shell": { "ok": shell_error.is_empty(), "detail": shell_error },
+            "frontend": frontend,
             "serverConfig": server_config,
             "serverConfigWrite": server_config_write,
             "modelRouting": model_routing,
@@ -897,6 +911,12 @@ pub(crate) async fn handle(
             // last exact storage outcome observed by a route call, so a busy
             // authority is reported truthfully without holding the probe.
             let storage = routes.storage_health_snapshot();
+            // Which frontend this process is serving: measured, not assumed, so
+            // a shell rendering from the renderer's fallback graph names itself
+            // here instead of passing as the released bundle.
+            let frontend = crate::frontend_bundle::health(
+                &crate::routes::pages::resolve_checkout_root(routes),
+            );
             let (mobile_client_url, mobile_client_version, ios_client_url) =
                 crate::routes::mobile::mobile_client_health_fields(routes);
             let mut health = Map::from_iter([
@@ -920,6 +940,7 @@ pub(crate) async fn handle(
                     Value::String("tofu-front-host".to_owned()),
                 ),
                 ("storage".to_owned(), storage),
+                ("frontend".to_owned(), frontend),
                 (
                     "boot".to_owned(),
                     json!({ "ready": true, "phase": "ready", "status": "ready" }),

@@ -1210,17 +1210,185 @@ mod tests {
             &json!({"requirements": {"allowedLoginMethods": ["api"]}}),
         );
         assert_eq!(restricted["issue"], json!("login_method_restricted"));
+
+        // Non-official chatgptBaseUrl is restricted; oversized or non-string allowedLoginMethods is invalid.
+        let bad_base = codex_native_extract_policy(
+            &json!({"config": {}}),
+            &json!({"requirements": {"chatgptBaseUrl": "https://evil.example"}}),
+        );
+        assert_eq!(bad_base["issue"], json!("login_method_restricted"));
+        let non_str = codex_native_extract_policy(
+            &json!({"config": {}}),
+            &json!({"requirements": {"allowedLoginMethods": [123]}}),
+        );
+        assert_eq!(non_str["issue"], json!("codex_command_invalid_response"));
+
+        // Hello validation rejects relative or oversized paths.
+        assert_eq!(
+            codex_native_validate_hello(&json!({"codexHome": "/home/u/.codex"}))["ok"],
+            true
+        );
+        assert_eq!(
+            codex_native_validate_hello(&json!({"codexHome": "relative/.codex"}))["issue"],
+            "codex_command_unsupported"
+        );
+        assert_eq!(
+            codex_native_validate_account(&json!({"account": {"type": "api_key"}}))["issue"],
+            "not_chatgpt_login"
+        );
     }
 
     #[test]
-    fn toml_parser_handles_top_level_and_sections() {
+    fn toml_parser_handles_top_level_sections_arrays_comments_and_rejects_malformed() {
         let parsed = parse_codex_config_toml(
-            "# comment\ncli_auth_credentials_store = \"file\"\n[nested]\ncli_auth_credentials_store = \"keyring\"\n",
+            "# comment\n\
+             cli_auth_credentials_store = \"file\" # inline comment\n\
+             'forced_chatgpt_workspace_id' = 'ws#123' # hash inside single quotes\n\
+             retries = 1_000\n\
+             enabled = true\n\
+             tags = [\"a\", 'b', 2]\n\
+             [nested]\n\
+             cli_auth_credentials_store = \"keyring\"\n",
         )
         .unwrap();
         assert_eq!(
             parsed.get("cli_auth_credentials_store"),
             Some(&json!("file"))
         );
+        assert_eq!(
+            parsed.get("forced_chatgpt_workspace_id"),
+            Some(&json!("ws#123"))
+        );
+        assert_eq!(parsed.get("retries"), Some(&json!(1000)));
+        assert_eq!(parsed.get("enabled"), Some(&json!(true)));
+        assert_eq!(parsed.get("tags"), Some(&json!(["a", "b", 2])));
+
+        // Malformed section header, missing '=', and unquoted invalid value fail cleanly.
+        assert_eq!(parse_codex_config_toml("[unclosed"), Err(()));
+        assert_eq!(parse_codex_config_toml("no_equals_sign"), Err(()));
+        assert_eq!(parse_codex_config_toml("k = not_a_value"), Err(()));
+        assert_eq!(parse_codex_config_toml("bad key! = \"x\""), Err(()));
+    }
+
+    #[test]
+    fn child_env_sanitization_lru_budget_eviction_and_shared_login_reconcile() {
+        // Child env strips API keys & OPENAI_IDENTITY_* secrets and pins HOME/PWD.
+        let raw_env = json!({
+            "OPENAI_API_KEY": "sk-secret",
+            "CODEX_API_KEY": "sk-secret-2",
+            "CODEX_ACCESS_TOKEN": "tok-secret",
+            "OPENAI_IDENTITY_TOKEN": "id-secret",
+            "CODEX_HOME": "/custom/.codex",
+            "PATH": "/usr/bin"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let res = codex_native_child_env_and_revision(&raw_env, "/home/u", Some("/bin/zsh"));
+        let env = res["env"].as_object().unwrap();
+        assert!(!env.contains_key("OPENAI_API_KEY"));
+        assert!(!env.contains_key("CODEX_API_KEY"));
+        assert!(!env.contains_key("CODEX_ACCESS_TOKEN"));
+        assert!(!env.contains_key("OPENAI_IDENTITY_TOKEN"));
+        assert_eq!(env["TOFU_CODEX_NATIVE_HOME"], "/custom/.codex");
+        assert_eq!(env["HOME"], "/home/u");
+        assert_eq!(env["SHELL"], "/bin/zsh");
+        assert_eq!(res["revision"].as_str().unwrap().len(), 64);
+
+        // LRU eviction keeps at most max_entries and clamps to ceiling.
+        let e1 = codex_native_learn_budget(&[], "p1", 10.0, 4.0, 20.0, 0.75, 2);
+        let e2 = codex_native_learn_budget(
+            e1["entries"].as_array().unwrap(),
+            "p2",
+            25.0,
+            4.0,
+            20.0,
+            0.75,
+            2,
+        );
+        assert_eq!(e2["learned"], 20.0);
+        let e3 = codex_native_learn_budget(
+            e2["entries"].as_array().unwrap(),
+            "p3",
+            8.0,
+            4.0,
+            20.0,
+            0.75,
+            2,
+        );
+        let keys: Vec<&str> = e3["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row[0].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, vec!["p2", "p3"]);
+
+        // Shared reference validation enforces positive non-bool owner, account_id, and kind.
+        assert_eq!(
+            codex_shared_validate_reference(
+                &json!({"owner_user_id": true, "account_id": "a1", "kind": "local"}),
+                Some(1),
+            )["issue"],
+            "invalid_reference"
+        );
+        assert_eq!(
+            codex_shared_validate_reference(
+                &json!({"owner_user_id": 1, "account_id": "a1", "kind": "local"}),
+                None,
+            )["issue"],
+            "owner_unavailable"
+        );
+        let valid_desk = codex_shared_validate_reference(
+            &json!({"owner_user_id": 1, "account_id": "a1", "kind": "desktop", "agent_id": "ag-1"}),
+            Some(1),
+        );
+        assert_eq!(valid_desk["ok"], true);
+        assert_eq!(valid_desk["agent_id"], "ag-1");
+
+        // Native source validation rejects cross-owner/cross-tenant bindings.
+        let cross_tenant = validate_native_codex_source(
+            Some(&json!({"owner_user_id": 1, "tenant_id": "tenant-a", "account_id": "acc-1"})),
+            1,
+            "tenant-b",
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            cross_tenant.error_type(),
+            "SubscriptionCredentialUnavailableError"
+        );
+        assert_eq!(cross_tenant.message(), "credential_source_binding");
+
+        // Reconcile decision respects shared_disabled when implicit, discovers when explicit & expired.
+        assert_eq!(
+            codex_shared_decide_reconcile(None, false, false, true, 1000.0)["action"],
+            "skip"
+        );
+        let disc = codex_shared_decide_reconcile(
+            Some(&json!({"account_id": "acc-1", "expire": 500.0})),
+            true,
+            true,
+            true,
+            1000.0,
+        );
+        assert_eq!(disc["action"], "discover");
+        assert_eq!(disc["expected_account_id"], "acc-1");
+
+        // Publication decision closes session & clears verified on non-transient issue.
+        let pub_dec = codex_native_decide_publication(
+            &json!({"shared_login_issue": "login_method_restricted"}),
+            "",
+            false,
+            false,
+            0.0,
+            Some(900.0),
+            1000.0,
+            60.0,
+            300.0,
+        );
+        assert_eq!(pub_dec["clear_verified"], true);
+        assert_eq!(pub_dec["close_session"], true);
     }
 }

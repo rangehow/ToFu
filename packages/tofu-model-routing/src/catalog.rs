@@ -608,4 +608,188 @@ mod tests {
             .unwrap()
             .is_empty());
     }
+
+    #[test]
+    fn inherit_discovered_metadata_inherits_missing_fields_preserves_overrides_and_skips_ambiguous()
+    {
+        let models = vec![
+            json!({
+                "creator_id": "openai",
+                "model_id": "gpt-5.4",
+                "capabilities": ["chat", "vision"],
+                "context_window": 128_000,
+            }),
+            json!({
+                "creator_id": "acme-a",
+                "model_id": "shared",
+                "capabilities": ["chat"],
+                "context_window": 32_000,
+            }),
+            json!({
+                "creator_id": "acme-b",
+                "model_id": "shared",
+                "capabilities": ["vision"],
+                "context_window": 64_000,
+            }),
+        ];
+        let rows = vec![
+            // Missing caps & context -> inherits both from unique match.
+            json!({"model_id": "gpt-5.4"}),
+            // Explicit capabilities & context_length -> preserves overrides, marks inherited_model_fields empty.
+            json!({"model_id": "gpt-5.4", "capabilities": ["chat"], "context_length": 64_000}),
+            // Ambiguous model name -> stays un-inherited (does not pick arbitrarily).
+            json!({"model_id": "shared"}),
+        ];
+
+        let out = inherit_discovered_metadata(&rows, &models).unwrap();
+        assert_eq!(out[0]["capabilities"], json!(["chat", "vision"]));
+        assert_eq!(out[0]["context_window"], 128_000);
+        assert_eq!(
+            out[0]["inherited_model_fields"],
+            json!(["capabilities", "context_window"])
+        );
+
+        assert_eq!(out[1]["capabilities"], json!(["chat"]));
+        assert_eq!(out[1]["context_window"], 64_000);
+        assert_eq!(out[1]["inherited_model_fields"], json!([]));
+
+        assert!(out[2].get("capabilities").is_none());
+        assert!(out[2].get("context_window").is_none());
+    }
+
+    #[test]
+    fn reconcile_catalog_identities_binds_pending_offerings_clamps_bounds_and_updates_grants() {
+        let mut doc = json!({
+            "models": [{
+                "creator_id": "openai",
+                "model_id": "gpt-5.4",
+                "capabilities": ["chat", "vision"],
+                "context_window": 128_000,
+            }],
+            "provider_accesses": [
+                {"provider_access_id": "pa-1", "provider_id": "openrouter"},
+                {"provider_access_id": "pa-codex", "provider_id": "oauth_codex"},
+            ],
+            "credentials": [
+                {
+                    "credential_id": "k-1",
+                    "provider_access_id": "pa-1",
+                    "kind": "api_key",
+                    "authorization": {"connection_ids": ["c-1"], "models": []}
+                },
+                {
+                    "credential_id": "k-codex",
+                    "provider_access_id": "pa-codex",
+                    "kind": "oauth",
+                    "authorization": {"connection_ids": ["c-codex"], "models": []}
+                },
+            ],
+            "offerings": [
+                {
+                    "offering_id": "o-pending",
+                    "provider_access_id": "pa-1",
+                    "identity_state": "pending_identity",
+                    "pending_model_id": "openai/gpt-5.4",
+                    "capabilities": ["chat", "nonexistent_cap"],
+                    "context_window": 999_999,
+                    "enabled": true,
+                },
+                {
+                    "offering_id": "o-codex",
+                    "provider_access_id": "pa-codex",
+                    "identity_state": "pending_identity",
+                    "pending_model_id": "gpt-5.4",
+                    "capabilities": ["chat"],
+                    "context_window": 128_000,
+                    "enabled": true,
+                },
+            ],
+            "deployments": [
+                {
+                    "deployment_id": "d-reachable",
+                    "offering_id": "o-pending",
+                    "connection_id": "c-1",
+                    "wire_model_id": "openai/gpt-5.4",
+                    "identity_confidence": "pending",
+                },
+                {
+                    "deployment_id": "d-unreachable",
+                    "offering_id": "o-pending",
+                    "connection_id": "c-other",
+                    "wire_model_id": "openai/gpt-5.4-unauth",
+                    "identity_confidence": "pending",
+                },
+                {
+                    "deployment_id": "d-codex",
+                    "offering_id": "o-codex",
+                    "connection_id": "c-codex",
+                    "wire_model_id": "gpt-5.4",
+                    "identity_confidence": "pending",
+                },
+            ]
+        });
+
+        let confirmed_count = reconcile_catalog_identities(&mut doc, None).unwrap();
+        assert_eq!(confirmed_count, 2);
+
+        // Pending offering bound to official model, capabilities filtered, context clamped.
+        assert_eq!(doc["offerings"][0]["identity_state"], "confirmed");
+        assert!(doc["offerings"][0].get("pending_model_id").is_none());
+        assert_eq!(
+            doc["offerings"][0]["model"],
+            json!({"creator_id": "openai", "model_id": "gpt-5.4"})
+        );
+        assert_eq!(doc["offerings"][0]["capabilities"], json!(["chat"]));
+        assert_eq!(doc["offerings"][0]["context_window"], 128_000);
+        assert_eq!(doc["deployments"][0]["identity_confidence"], "high");
+
+        // Non-codex credential granted model with unreachable wire excluded; oauth_codex left untouched.
+        assert_eq!(
+            doc["credentials"][0]["authorization"]["models"],
+            json!([{
+                "creator_id": "openai",
+                "model_id": "gpt-5.4",
+                "excluded_wire_model_ids": ["openai/gpt-5.4-unauth"],
+            }])
+        );
+        assert_eq!(doc["credentials"][1]["authorization"]["models"], json!([]));
+    }
+
+    #[test]
+    fn merge_missing_catalog_entities_is_idempotent_and_rejects_invalid_identities() {
+        let mut doc = json!({
+            "creators": [{"creator_id": "openai", "name": "OpenAI"}],
+            "models": [{"creator_id": "openai", "model_id": "gpt-5.4"}],
+        });
+        let incoming = json!({
+            "creators": [
+                {"creator_id": "openai", "name": "Duplicate"},
+                {"creator_id": "anthropic", "name": "Anthropic"},
+            ],
+            "models": [
+                {"creator_id": "openai", "model_id": "gpt-5.4"},
+                {"creator_id": "anthropic", "model_id": "claude-4.5"},
+            ],
+        });
+
+        merge_missing_catalog_entities(&mut doc, &incoming).unwrap();
+        assert_eq!(doc["creators"].as_array().unwrap().len(), 2);
+        assert_eq!(doc["creators"][0]["name"], "OpenAI");
+        assert_eq!(doc["creators"][1]["creator_id"], "anthropic");
+        assert_eq!(doc["models"].as_array().unwrap().len(), 2);
+
+        // Second call is a no-op.
+        merge_missing_catalog_entities(&mut doc, &incoming).unwrap();
+        assert_eq!(doc["creators"].as_array().unwrap().len(), 2);
+        assert_eq!(doc["models"].as_array().unwrap().len(), 2);
+
+        // Missing or empty identity field rejected with exact field.
+        let bad = merge_missing_catalog_entities(
+            &mut doc,
+            &json!({"models": [{"creator_id": "anthropic", "model_id": ""}]}),
+        )
+        .unwrap_err();
+        assert_eq!(bad.field, "models");
+        assert_eq!(bad.message, "invalid catalog identity");
+    }
 }

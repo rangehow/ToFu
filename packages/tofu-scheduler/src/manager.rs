@@ -1235,44 +1235,763 @@ mod tests {
     }
 
     #[test]
-    fn owner_and_command_validation_match_python() {
-        assert_eq!(owner_user_id("7"), Ok(7));
-        assert!(owner_user_id("0").is_err());
-        assert!(owner_user_id("x").is_err());
-        assert!(require_agent_command("  ").is_err());
-        assert!(require_agent_command("do work").is_ok());
+    fn owner_and_command_validation_enforce_positive_numeric_owners_and_agent_instructions() {
+        assert_eq!(owner_user_id(" 7 "), Ok(7));
+        assert_eq!(
+            owner_user_id("0"),
+            Err("scheduled task owner must be positive".to_owned())
+        );
+        assert_eq!(
+            owner_user_id("-3"),
+            Err("scheduled task owner must be positive".to_owned())
+        );
+        assert_eq!(
+            owner_user_id("x"),
+            Err("scheduled task is missing a numeric owner".to_owned())
+        );
+        assert_eq!(require_agent_command("do work"), Ok(()));
+        let blank_err = require_agent_command("  \t\n ").unwrap_err();
+        assert!(
+            blank_err.contains("task_type='agent' requires a non-empty command"),
+            "unexpected error: {blank_err}"
+        );
+
+        assert_eq!(
+            task_owner_user_id_from_value(&json!({"user_id": 12})),
+            Ok(12)
+        );
+        assert_eq!(
+            task_owner_user_id_from_value(&json!({"user_id": " 9 "})),
+            Ok(9)
+        );
+        assert_eq!(
+            task_owner_user_id_from_value(&json!({"user_id": true})),
+            Ok(1)
+        );
+        assert_eq!(
+            task_owner_user_id_from_value(&json!({"user_id": false})),
+            Err(RpcError::value("scheduled task owner must be positive"))
+        );
+        assert_eq!(
+            task_owner_user_id_from_value(&json!({})),
+            Err(RpcError::value("scheduled task is missing a numeric owner"))
+        );
+        assert_eq!(
+            task_owner_user_id_from_value(&json!({"user_id": null})),
+            Err(RpcError::value("scheduled task is missing a numeric owner"))
+        );
     }
 
     #[test]
     fn type_changes_require_schedulable_types_and_code_permission() {
-        assert!(require_schedulable_type_change("prompt", "agent", false).is_ok());
-        assert!(require_schedulable_type_change("prompt", "command", false).is_err());
-        assert!(require_schedulable_type_change("prompt", "command", true).is_ok());
-        assert!(require_schedulable_type_change("command", "python", false).is_err());
-        assert!(require_schedulable_type_change("command", "python", true).is_err());
-        assert!(require_schedulable_type_change("project_wake", "prompt", true).is_err());
+        assert_eq!(
+            require_schedulable_type_change("prompt", "agent", false),
+            Ok(())
+        );
+        assert_eq!(
+            require_schedulable_type_change("prompt", "command", true),
+            Ok(())
+        );
+
+        let code_exec_err =
+            require_schedulable_type_change("prompt", "command", false).unwrap_err();
+        assert!(
+            code_exec_err.contains("SCHEDULER_ALLOW_CODE_EXEC is off"),
+            "expected code-exec refusal, got: {code_exec_err}"
+        );
+
+        for (from, to, allow_code) in [
+            ("command", "python", false),
+            ("command", "python", true),
+            ("project_wake", "prompt", true),
+            ("storage_backup", "prompt", true),
+        ] {
+            let err = require_schedulable_type_change(from, to, allow_code).unwrap_err();
+            assert!(
+                err.contains(&format!("task_type cannot change from '{from}' to '{to}'"))
+                    && err.contains("only command, prompt, agent are interchangeable"),
+                "unexpected error for {from}->{to}: {err}"
+            );
+        }
     }
 
     #[test]
-    fn cron_and_once_validation_match_python() {
-        assert!(validate_cron_schedule("*/5 * * * *", 2026, 11, 30, 9, 0).is_ok());
-        assert!(validate_cron_schedule("0 0 31 2 *", 2026, 1, 1, 0, 0).is_err());
-        assert!(validate_schedule("once:2026-12-01 09:00", "2026-11-30T09:00:00").is_ok());
-        assert!(validate_schedule("once:2026-11-29 09:00", "2026-11-30T09:00:00").is_err());
+    fn cron_and_once_validation_report_exact_reasons() {
+        assert_eq!(
+            validate_cron_schedule("*/5 * * * *", 2026, 11, 30, 9, 0),
+            Ok(())
+        );
+        let impossible = validate_cron_schedule("0 0 31 2 *", 2026, 1, 1, 0, 0).unwrap_err();
+        assert!(
+            impossible.contains("does not match any date in the next year"),
+            "unexpected error: {impossible}"
+        );
+
+        let too_few = validate_cron_schedule("* * * *", 2026, 1, 1, 0, 0).unwrap_err();
+        assert_eq!(too_few, "Invalid cron expression (need 5 fields): * * * *");
+
+        assert_eq!(
+            validate_schedule("once:2026-12-01 09:00", "2026-11-30T09:00:00"),
+            Ok(())
+        );
+        let past_err =
+            validate_schedule("once:2026-11-29 09:00", "2026-11-30T09:00:00").unwrap_err();
+        assert!(
+            past_err.contains("is in the past"),
+            "unexpected past-schedule error: {past_err}"
+        );
+        let equal_now_err =
+            validate_schedule("once:2026-11-30 09:00", "2026-11-30T09:00:00").unwrap_err();
+        assert!(
+            equal_now_err.contains("is in the past"),
+            "exact current timestamp must be rejected as non-future: {equal_now_err}"
+        );
+        let malformed_once =
+            validate_schedule("once:not-a-timestamp", "2026-11-30T09:00:00").unwrap_err();
+        assert!(
+            malformed_once.contains("Invalid one-time schedule 'not-a-timestamp'"),
+            "unexpected malformed once error: {malformed_once}"
+        );
+        let bad_clock = validate_schedule("*/5 * * * *", "not-a-clock").unwrap_err();
+        assert_eq!(bad_clock, "invalid clock: not-a-clock");
+        let wrapped_cron = validate_schedule("*/0 * * * *", "2026-11-30T09:00:00").unwrap_err();
+        assert!(
+            wrapped_cron.starts_with("Invalid schedule: "),
+            "expected wrapped cron error, got: {wrapped_cron}"
+        );
+        let impossible_minute = validate_schedule("60 * * * *", "2026-11-30T09:00:00").unwrap_err();
+        assert!(
+            impossible_minute.contains("does not match any date in the next year"),
+            "expected unmatchable-date message, got: {impossible_minute}"
+        );
     }
 
     #[test]
-    fn due_task_batch_evaluator_handles_malformed_once_without_aborting() {
+    fn due_task_batch_evaluator_enforces_startup_priority_duplicate_exclusion_and_fault_isolation()
+    {
         let tasks = vec![
-            json!({"id": "bad", "schedule": "once:garbage", "run_count": 0, "task_type": "command"}),
-            json!({"id": "good", "schedule": "once:2026-01-01T00:00:00", "run_count": 0, "task_type": "command"}),
-            json!({"id": "cron1", "schedule": "0 9 * * *", "run_count": 0, "task_type": "prompt"}),
+            json!({"id": "bad-once", "schedule": "once:garbage", "run_count": 0, "task_type": "command"}),
+            json!({"id": "due-once", "schedule": "once:2026-01-01T00:00:00", "run_count": 0, "task_type": "command"}),
+            json!({"id": "already-ran", "schedule": "once:2026-01-01T00:00:00", "run_count": 1, "task_type": "command"}),
+            json!({"id": "already-claimed-run", "schedule": "once:2026-01-01T00:00:00", "run_count": 0, "last_run": "2026-11-30T08:59:00", "task_type": "prompt"}),
+            json!({"id": "already-claimed-poll", "schedule": "once:2026-01-01T00:00:00", "run_count": 0, "last_poll_at": "2026-11-30T08:59:00", "task_type": "agent"}),
+            json!({"id": "future-once", "schedule": "once:2026-12-01T00:00:00", "run_count": 0, "task_type": "prompt"}),
+            json!({"id": "startup-1", "schedule": "0 0 1 1 *", "run_count": 0, "task_type": "prompt"}),
+            json!({"id": "bad-cron", "schedule": "bad * * * *", "run_count": 0, "task_type": "prompt"}),
+            // 2026-11-30 is Monday (cron weekday 1); 09:00 matches
+            json!({"id": "cron-match", "schedule": "0 9 * * 1", "run_count": 0, "task_type": "prompt"}),
+            // cron weekday 0 = Sunday; must not match Monday
+            json!({"id": "cron-sunday-only", "schedule": "0 9 * * 0", "run_count": 0, "task_type": "prompt"}),
         ];
-        let actions = evaluate_due_tasks(&tasks, &[], "2026-11-30T09:00:00").unwrap();
-        assert_eq!(actions.len(), 3);
+        let actions =
+            evaluate_due_tasks(&tasks, &["startup-1".to_owned()], "2026-11-30T09:00:00").unwrap();
+        assert_eq!(actions.len(), 5);
+        assert_eq!(actions[0]["index"], 0);
         assert_eq!(actions[0]["kind"], "once_invalid");
+        assert_eq!(actions[1]["index"], 1);
         assert_eq!(actions[1]["kind"], "once_due");
-        assert_eq!(actions[2]["kind"], "cron_due");
+        assert_eq!(actions[2]["index"], 6);
+        assert_eq!(actions[2]["kind"], "startup_claim");
+        assert_eq!(actions[3]["index"], 7);
+        assert_eq!(actions[3]["kind"], "cron_invalid");
+        assert!(actions[3]["error"].as_str().unwrap().contains("0..59"));
+        assert_eq!(actions[4]["index"], 8);
+        assert_eq!(actions[4]["kind"], "cron_due");
+        assert_eq!(actions[4]["occurrence"], "2026-11-30T09:00");
+
+        let bad_clock = evaluate_due_tasks(&tasks, &[], "not-a-date").unwrap_err();
+        assert_eq!(bad_clock, RpcError::value("invalid clock"));
+    }
+
+    #[test]
+    fn prepare_create_task_enforces_reserved_keys_grants_agent_rules_and_code_exec() {
+        let valid_agent = prepare_create_task(
+            7,
+            "task-agent-1",
+            "Build Watcher",
+            "*/15 * * * *",
+            "Inspect failing builds",
+            "agent",
+            "Watch CI",
+            true,
+            false,
+            120,
+            "conv-target",
+            "conv-source",
+            &json!({"model": "fast"}),
+            5,
+            "2026-12-31T00:00:00",
+            "git status",
+            "^modified:",
+            None,
+            false,
+            "2026-11-30T09:00:00",
+        )
+        .unwrap();
+        assert_eq!(valid_agent["condition_kind"], "code");
+        assert_eq!(valid_agent["enabled"], true);
+        assert_eq!(valid_agent["tools_config"], json!({"model": "fast"}));
+
+        // Reserved tools_config keys are rejected with deterministic sorted key names.
+        let reserved_err = prepare_create_task(
+            7,
+            "t-res",
+            "Bad",
+            "*/5 * * * *",
+            "prompt body",
+            "prompt",
+            "",
+            true,
+            false,
+            60,
+            "",
+            "",
+            &json!({"ownerPaused": true, "creatorGrant": {}}),
+            0,
+            "",
+            "",
+            "",
+            None,
+            false,
+            "2026-11-30T09:00:00",
+        )
+        .unwrap_err();
+        assert_eq!(reserved_err.error_type, "ValueError");
+        assert!(
+            reserved_err
+                .message
+                .contains("tools_config cannot set creatorGrant, ownerPaused"),
+            "unexpected reserved key error: {}",
+            reserved_err.message
+        );
+
+        // Code-exec refusal when disabled.
+        let code_err = prepare_create_task(
+            7,
+            "t-cmd",
+            "Shell",
+            "*/5 * * * *",
+            "echo hi",
+            "command",
+            "",
+            true,
+            false,
+            60,
+            "",
+            "",
+            &json!({}),
+            0,
+            "",
+            "",
+            "",
+            None,
+            false,
+            "2026-11-30T09:00:00",
+        )
+        .unwrap_err();
+        assert_eq!(code_err.error_type, "ValueError");
+        assert!(code_err
+            .message
+            .contains("SCHEDULER_ALLOW_CODE_EXEC is off"));
+
+        // Creator grant is allowed on prompt and attached under creatorGrant,
+        // but refused on project_wake and agent.
+        let grant = json!({"version": 1, "scope": "project"});
+        let prompt_with_grant = prepare_create_task(
+            7,
+            "t-grant",
+            "Prompt",
+            "*/5 * * * *",
+            "Summarize",
+            "prompt",
+            "",
+            true,
+            false,
+            60,
+            "",
+            "",
+            &json!({}),
+            0,
+            "",
+            "",
+            "",
+            Some(&grant),
+            false,
+            "2026-11-30T09:00:00",
+        )
+        .unwrap();
+        assert_eq!(prompt_with_grant["tools_config"][CREATOR_GRANT_KEY], grant);
+
+        for disallowed_type in ["project_wake", "agent"] {
+            let grant_err = prepare_create_task(
+                7,
+                "t-bad-grant",
+                "BadGrant",
+                "*/5 * * * *",
+                "do work",
+                disallowed_type,
+                "",
+                true,
+                false,
+                60,
+                "",
+                "",
+                &json!({}),
+                0,
+                "",
+                "",
+                "",
+                Some(&grant),
+                true,
+                "2026-11-30T09:00:00",
+            )
+            .unwrap_err();
+            assert_eq!(grant_err.error_type, "ValueError");
+            assert!(grant_err
+                .message
+                .contains(&format!("not '{disallowed_type}'")));
+        }
+
+        // Agent task rejects invalid condition_regex and blank command.
+        let regex_err = prepare_create_task(
+            7,
+            "t-bad-rx",
+            "BadRegex",
+            "*/5 * * * *",
+            "act",
+            "agent",
+            "",
+            true,
+            false,
+            60,
+            "",
+            "",
+            &json!({}),
+            0,
+            "",
+            "echo ok",
+            "[unclosed",
+            None,
+            false,
+            "2026-11-30T09:00:00",
+        )
+        .unwrap_err();
+        assert_eq!(regex_err.error_type, "ValueError");
+        assert!(regex_err.message.contains("invalid condition_regex"));
+    }
+
+    #[test]
+    fn prepare_update_and_control_task_enforce_lifecycle_transitions() {
+        // Non-object or unknown-only kwargs produce None (no-op update).
+        assert_eq!(
+            prepare_update_task("t1", 7, &json!("bad"), None, false, "2026-11-30T09:00:00")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            prepare_update_task(
+                "t1",
+                7,
+                &json!({"unknown_field": 123, "system_key": "hack"}),
+                None,
+                false,
+                "2026-11-30T09:00:00",
+            )
+            .unwrap(),
+            None
+        );
+        // Changing task_type without current row returns None.
+        assert_eq!(
+            prepare_update_task(
+                "t1",
+                7,
+                &json!({"task_type": "agent"}),
+                None,
+                false,
+                "2026-11-30T09:00:00",
+            )
+            .unwrap(),
+            None
+        );
+
+        let current_prompt = json!({
+            "task_type": "prompt",
+            "command": "check repo",
+            "condition_command": "git status --short",
+        });
+        // Upgrading prompt -> agent recomputes condition_kind and parses stringified tools_config.
+        let updated = prepare_update_task(
+            "t1",
+            7,
+            &json!({
+                "task_type": "agent",
+                "tools_config": "{\"model\":\"fast\"}",
+                "ignored": true,
+            }),
+            Some(&current_prompt),
+            false,
+            "2026-11-30T09:05:00",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(updated["task_type"], "agent");
+        assert_eq!(updated["condition_kind"], "code");
+        assert_eq!(updated["tools_config"], json!({"model": "fast"}));
+        assert_eq!(updated["updated_at"], "2026-11-30T09:05:00");
+        assert!(updated.get("ignored").is_none());
+
+        // Blank command on agent update is refused.
+        let blank_err = prepare_update_task(
+            "t1",
+            7,
+            &json!({"task_type": "agent", "command": "   "}),
+            Some(&current_prompt),
+            false,
+            "2026-11-30T09:05:00",
+        )
+        .unwrap_err();
+        assert_eq!(blank_err.error_type, "ValueError");
+        assert!(blank_err.message.contains("requires a non-empty command"));
+
+        // Owner control lifecycle: pause/resume on project-scoped prompt toggles ownerPaused.
+        let project_prompt = json!({
+            "id": "p1",
+            "task_type": "prompt",
+            "tools_config": serde_json::to_string(&json!({
+                "creatorGrant": {
+                    "version": 1,
+                    "scope": "project",
+                    "projectPath": "/work/proj",
+                    "coordinatorId": "c1",
+                    "bindingRevision": 1,
+                    "creator": {
+                        "role": "worker",
+                        "conversationId": "c",
+                        "taskId": "t",
+                        "turnId": "turn-1",
+                        "attemptId": "att-1",
+                        "assignmentId": "assign-1",
+                        "requestAttemptId": null
+                    },
+                    "reason": "check"
+                }
+            })).unwrap()
+        });
+        let paused = prepare_control_task("disable", &project_prompt).unwrap();
+        assert_eq!(paused["mode"], "update_with_config");
+        assert_eq!(paused["scope"], "project");
+        assert_eq!(paused["enabled"], false);
+        assert_eq!(paused["tools_config"][OWNER_PAUSE_KEY], true);
+
+        let paused_row = json!({
+            "id": "p1",
+            "task_type": "prompt",
+            "tools_config": paused["tools_config"],
+        });
+        let resumed = prepare_control_task("enable", &paused_row).unwrap();
+        assert_eq!(resumed["mode"], "update_with_config");
+        assert_eq!(resumed["enabled"], true);
+        assert!(resumed["tools_config"].get(OWNER_PAUSE_KEY).is_none());
+
+        // Delete returns delete mode without mutating tools_config.
+        assert_eq!(
+            prepare_control_task("delete", &paused_row).unwrap(),
+            json!({"mode": "delete", "scope": "project"})
+        );
+
+        // User-scoped task uses plain update mode.
+        let user_row = json!({"id": "u1", "task_type": "prompt", "tools_config": "{}"});
+        assert_eq!(
+            prepare_control_task("disable", &user_row).unwrap(),
+            json!({"mode": "update", "scope": "owner", "enabled": false})
+        );
+
+        // Unknown action returns ValueError.
+        assert_eq!(
+            prepare_control_task("purge", &user_row).unwrap_err(),
+            RpcError::value("unknown owner control: 'purge'")
+        );
+    }
+
+    #[test]
+    fn claim_leasing_settlement_log_filtering_and_preflight_enforce_contracts() {
+        let agent_task =
+            json!({"id": "t-agent", "user_id": 4, "task_type": "agent", "name": "Watch"});
+        let (op, payload, cmd_id) =
+            claim_request(&agent_task, "2026-11-30T09:00:00", "node-1", &json!(55)).unwrap();
+        assert_eq!(op, "scheduler.task.claim_due");
+        assert_eq!(payload["lane"], "poll");
+        assert_eq!(payload["user_id"], 4);
+        assert_eq!(cmd_id, "scheduler.claim:t-agent:2026-11-30T09:00:00:node-1");
+        assert_eq!(run_claimed_kind("agent"), "proactive");
+        assert_eq!(run_claimed_kind("prompt"), "record");
+        assert_eq!(thread_name("t-agent"), "tofu-scheduled-t-agent");
+        assert!(claim_outcome(&json!({"claimed": true})));
+        assert!(!claim_outcome(&json!({"claimed": false})));
+        assert!(!claim_outcome(&json!({})));
+
+        let missing_id = claim_request(
+            &json!({"user_id": 4}),
+            "2026-11-30T09:00:00",
+            "n",
+            &json!(55),
+        )
+        .unwrap_err();
+        assert_eq!(missing_id, RpcError::key_error("id"));
+
+        // Settlement validation and lookup short-circuiting.
+        assert_eq!(
+            validate_settle_execution("ok", &json!("2026-11-30T09:00:00")),
+            Ok(())
+        );
+        assert_eq!(
+            validate_settle_execution("pending", &json!("2026-11-30T09:00:00")),
+            Err("Invalid execution settlement".to_owned())
+        );
+        assert_eq!(
+            validate_settle_execution("error", &json!("")),
+            Err("Invalid execution settlement".to_owned())
+        );
+        assert_eq!(
+            validate_settle_execution("error", &json!("x".repeat(65))),
+            Err("Invalid execution settlement".to_owned())
+        );
+        assert_eq!(
+            validate_execution_lookup(&json!({"indexed": false, "matched": true})),
+            Err("Invalid execution lookup response".to_owned())
+        );
+        assert_eq!(
+            validate_execution_lookup(&json!({"indexed": true, "matched": false, "extra": 1})),
+            Err("Invalid execution lookup response".to_owned())
+        );
+
+        let short_circuit = finalize_settle_execution(
+            4,
+            &json!("exec-1"),
+            "ok",
+            "2026-11-30T09:00:00",
+            &json!({"indexed": true, "matched": false}),
+            "s1",
+        )
+        .unwrap();
+        assert_eq!(short_circuit["short_circuit"], true);
+        let settle = finalize_settle_execution(
+            4,
+            &json!("exec-1"),
+            "ok",
+            "2026-11-30T09:00:00",
+            &json!({"indexed": true, "matched": true}),
+            "s1",
+        )
+        .unwrap();
+        assert_eq!(settle["short_circuit"], false);
+        assert_eq!(settle["operation"], "scheduler.task.settle_execution");
+        assert_eq!(settle["command_id"], "scheduler.settle:4:exec-1:s1");
+
+        // Execution log truncation & owner isolation filtering.
+        let long_result = "中".repeat(2500);
+        let record =
+            prepare_run_record(&agent_task, true, &long_result, "2026-11-30T09:00:00").unwrap();
+        assert_eq!(
+            record["log_entry"]["result"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            2000
+        );
+        assert_eq!(record["preview"].as_str().unwrap().chars().count(), 200);
+
+        let entries = vec![
+            json!({"user_id": 1, "task_id": "a", "seq": 1}),
+            json!({"user_id": 2, "task_id": "a", "seq": 2}),
+            json!({"user_id": 1, "task_id": "b", "seq": 3}),
+            json!({"user_id": 1, "task_id": "a", "seq": 4}),
+            json!({"user_id": "1", "task_id": "a", "seq": 5}),
+        ];
+        let last_two = filter_execution_log(&entries, 1, Some("a"), 2);
+        assert_eq!(
+            last_two
+                .iter()
+                .map(|e| e["seq"].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        let zero_limit = filter_execution_log(&entries, 1, None, 0);
+        assert_eq!(zero_limit.len(), 4);
+        let negative_limit = filter_execution_log(&entries, 1, None, -2);
+        assert_eq!(
+            negative_limit
+                .iter()
+                .map(|e| e["seq"].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+
+        // Preflight execution policy checks.
+        let blocked_backup = plan_task_execution(
+            "storage_backup",
+            "b1",
+            "Backup",
+            true,
+            false,
+            None,
+            true,
+            &[],
+        );
+        assert_eq!(blocked_backup["action"], "return");
+        assert_eq!(blocked_backup["ok"], false);
+        let blocked_cmd = plan_task_execution("command", "c1", "Cmd", false, true, None, true, &[]);
+        assert_eq!(blocked_cmd["ok"], false);
+        let missing_ws = plan_task_execution(
+            "command",
+            "c1",
+            "Cmd",
+            true,
+            true,
+            Some("/gone"),
+            false,
+            &[],
+        );
+        assert_eq!(missing_ws["ok"], false);
+        assert!(missing_ws["text"].as_str().unwrap().contains("/gone"));
+        let allowed_cmd =
+            plan_task_execution("command", "c1", "Cmd", true, true, Some("/ok"), true, &[]);
+        assert_eq!(allowed_cmd["action"], "code_exec");
+        assert_eq!(allowed_cmd["cwd"], "/ok");
+        let svc = plan_task_execution(
+            "router_watchdog_review",
+            "s1",
+            "Watchdog",
+            false,
+            false,
+            None,
+            false,
+            &["router_watchdog_review".to_owned()],
+        );
+        assert_eq!(svc["action"], "service");
+        let unknown =
+            plan_task_execution("unknown_kind", "u1", "U", false, false, None, false, &[]);
+        assert_eq!(unknown["ok"], false);
+        assert_eq!(unknown["text"], "Unknown task type: unknown_kind");
+    }
+
+    #[test]
+    fn enrich_listed_tasks_principals_formatting_and_bootstrap_plan_match_contract() {
+        let rows = vec![
+            json!({
+                "id": "cron-on",
+                "schedule": "0 9 * * *",
+                "enabled": true,
+                "task_type": "prompt",
+                "tools_config": {"k": 1},
+            }),
+            json!({
+                "id": "once-on",
+                "schedule": "once:2026-12-05 10:00",
+                "enabled": true,
+                "task_type": "prompt",
+                "tools_config": "{}",
+            }),
+            json!({
+                "id": "cron-off",
+                "schedule": "0 9 * * *",
+                "enabled": false,
+                "task_type": "prompt",
+                "tools_config": "{}",
+            }),
+        ];
+        let enriched = enrich_listed_tasks(&rows, "2026-11-30T08:00:00").unwrap();
+        assert_eq!(enriched.len(), 3);
+        assert_eq!(enriched[0]["task"]["next_run"], "2026-11-30T09:00:00");
+        assert_eq!(enriched[0]["task"]["schedule_human"], "at 09:00, daily");
+        assert_eq!(enriched[0]["task"]["tools_config"], "{\"k\":1}");
+        assert_eq!(enriched[1]["task"]["next_run"], Value::Null);
+        assert_eq!(
+            enriched[1]["task"]["schedule_human"],
+            "once at 2026-12-05 10:00"
+        );
+        assert_eq!(enriched[2]["task"]["next_run"], Value::Null);
+
+        // Principal spec for user vs system scopes.
+        let user_spec =
+            task_principal_spec(&json!({"user_id": 5}), None, Some(&json!("t-1"))).unwrap();
+        assert_eq!(user_spec["kind"], "user");
+        assert_eq!(user_spec["subject_id"], "scheduled-user:5");
+        assert_eq!(user_spec["tenant_id"], "t-1");
+        let sys_spec = task_principal_spec(&json!({"user_id": 5}), Some("backup"), None).unwrap();
+        assert_eq!(sys_spec["kind"], "system");
+        assert_eq!(sys_spec["subject_id"], "scheduler.backup");
+        assert_eq!(sys_spec["scopes"], json!(["backup"]));
+
+        // Stop timeout clamping and invalid fallback.
+        assert_eq!(parse_stop_timeout(Some(&json!(5.5))), (5.5, false));
+        assert_eq!(parse_stop_timeout(Some(&json!(-3.0))), (0.0, false));
+        assert_eq!(parse_stop_timeout(Some(&json!(" 1.25 "))), (1.25, false));
+        assert_eq!(parse_stop_timeout(Some(&json!("NaN"))), (2.0, true));
+        assert_eq!(parse_stop_timeout(None), (2.0, true));
+
+        // Bootstrap plan gating.
+        assert!(bootstrap_plan(false, true).is_empty());
+        let with_backups = bootstrap_plan(true, true);
+        let without_backups = bootstrap_plan(true, false);
+        assert!(with_backups.contains(&"storage_backup"));
+        assert!(with_backups.contains(&"storage_reclaim"));
+        assert!(!without_backups.contains(&"storage_backup"));
+        assert!(!without_backups.contains(&"storage_reclaim"));
+
+        // Output formatting, sorted JSON escaping, and built-in task specs.
+        assert_eq!(
+            format_code_output("command", "", "oops", 2, None),
+            (false, "\n[stderr] oops".to_owned())
+        );
+        assert_eq!(
+            format_code_output("command", "   ", "", 0, None),
+            (true, "(exit code: 0)".to_owned())
+        );
+        assert_eq!(
+            format_code_output("command", "out", "", 0, Some("timed out")),
+            (false, "timed out".to_owned())
+        );
+        assert_eq!(
+            format_reserve_reclaim(
+                &json!({"reclaimed": 3, "candidates": 5, "reclaimed_micro": 1200, "errors": 0})
+            ),
+            "reclaimed 3/5 hold(s), 1200µ (errors=0)"
+        );
+        assert_eq!(
+            sorted_json_result(&json!({"b": "中", "a": [1, "x\n"]})),
+            "{\"a\": [1, \"x\\n\"], \"b\": \"\\u4e2d\"}"
+        );
+        assert_eq!(
+            daily_report_result(&json!({"ok": true, "b": "中", "a": 1})),
+            (true, "{\"a\": 1, \"b\": \"中\", \"ok\": true}".to_owned())
+        );
+        assert_eq!(
+            plan_run_task_now(
+                &json!({"task_type": "provider_probe_daily", "system_key": "daily-provider-probe"}),
+                true,
+                "2026-11-30T09:00:00"
+            ),
+            json!({"found": true, "detect": true, "occurrence": "manual:2026-11-30T09:00:00"})
+        );
+        assert_eq!(
+            plan_run_task_now(
+                &json!({"task_type": "prompt", "system_key": ""}),
+                true,
+                "2026-11-30T09:00:00"
+            ),
+            json!({"found": false})
+        );
+        assert_eq!(
+            builtin_task_spec("storage-backup").unwrap()["task_type"],
+            "storage_backup"
+        );
+        assert_eq!(builtin_task_spec("nonexistent"), None);
+        assert_eq!(
+            service_task_metadata()["failures"]["project_wake"],
+            "Project wake failed (see logs)"
+        );
     }
 
     #[test]
@@ -1285,10 +2004,19 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(ok, "backup ok: b (3.0 MiB; manifest m)");
-        assert!(format_storage_backup(
-            &json!({"ok": true, "backup": "b", "manifest": "m", "bytes": true})
-        )
-        .is_err());
+        let expected_backup_err = RpcError::runtime("storage backup returned an invalid result");
+        for invalid in [
+            json!({"ok": true, "backup": "b", "manifest": "m", "bytes": true}),
+            json!({"ok": false, "backup": "b", "manifest": "m", "bytes": 10}),
+            json!({"ok": true, "backup": "  ", "manifest": "m", "bytes": 10}),
+            json!({"ok": true, "backup": "b", "manifest": "m", "bytes": -1}),
+            json!("not-an-object"),
+        ] {
+            assert_eq!(
+                format_storage_backup(&invalid).unwrap_err(),
+                expected_backup_err
+            );
+        }
         let reclaim = format_storage_reclaim(&json!({
             "reclaimed": 2,
             "reclaimed_bytes": 1024 * 1024,
@@ -1299,6 +2027,10 @@ mod tests {
         assert_eq!(
             reclaim,
             "reclaim requested: 2 blocks (1.0 MiB) freed over 3 passes since the storage engine started; a pass is running"
+        );
+        assert_eq!(
+            format_storage_reclaim(&json!(null)).unwrap_err(),
+            RpcError::runtime("storage reclaim returned an invalid result")
         );
     }
 

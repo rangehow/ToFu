@@ -99,6 +99,10 @@
       "guard": "packages/tofu-resource-fabric/tests/contract.rs"
     },
     {
+      "path": "contracts/resource_supply_v1.schema.json",
+      "guard": "packages/tofu-resource-fabric/tests/contract.rs"
+    },
+    {
       "path": "contracts/resource_capability_v1.schema.json",
       "guard": "packages/tofu-resource-fabric/tests/contract.rs"
     },

@@ -25,6 +25,9 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::time::Instant;
+use tofu_model_routing::subscriptions::{
+    classify_provider, known_plan_subscription_ids, ProviderRole,
+};
 use tofu_resource_fabric::hub::{
     builtin_presets, clean_endpoint, clean_mount_path, clean_optional_text, clean_required_text,
     clean_subtype, clean_tags, filter_hub_items, is_http_probeable, summarize_hub, valid_item_id,
@@ -33,10 +36,17 @@ use tofu_resource_fabric::hub::{
     HUB_CONTRACT, HUB_ITEMS_NAMESPACE, HUB_SECRET_PURPOSE, MAX_CUSTOM_ITEMS_PER_OWNER,
     MAX_NAME_LEN, MAX_NOTES_LEN, MAX_PROVIDER_LEN, MAX_REGION_LEN, MAX_SUBSCRIPTION_LEN,
 };
+use tofu_resource_fabric::supply::{
+    build_waterfall, is_local_hosted_provider, is_zero_cost_offering, ResourceCharter,
+    ResourceOpportunity, ResourceStrategy, SupplyHealthLedger, SupplyTier, SupplyUnit,
+    WorkerResourceGrants, CHARTER_NAMESPACE, CHARTER_SCHEMA, SUPPLY_HEALTH_NAMESPACE,
+};
 
 const HUB_PATH: &str = "/api/v4/resources/hub";
 const ITEMS_PATH: &str = "/api/v4/resources/hub/items";
 const ITEMS_PREFIX: &str = "/api/v4/resources/hub/items/";
+const CHARTER_PATH: &str = "/api/v4/resources/charter";
+const SUPPLY_RESET_PATH: &str = "/api/v4/resources/supply/reset-health";
 const ITEM_PAGE_LIMIT: usize = 256;
 const GIB: f64 = (1u64 << 30) as f64;
 
@@ -83,11 +93,24 @@ enum HubRoute {
     PatchItem(String),
     DeleteItem(String),
     ProbeItem(String),
+    GetCharter,
+    PutCharter,
+    ResetSupplyHealth,
 }
 
 fn match_route(method: &Method, path: &str) -> Option<HubRoute> {
     if path == HUB_PATH {
         return matches!(*method, Method::GET | Method::HEAD).then_some(HubRoute::Snapshot);
+    }
+    if path == CHARTER_PATH {
+        return match *method {
+            Method::GET | Method::HEAD => Some(HubRoute::GetCharter),
+            Method::PUT => Some(HubRoute::PutCharter),
+            _ => None,
+        };
+    }
+    if path == SUPPLY_RESET_PATH {
+        return (*method == Method::POST).then_some(HubRoute::ResetSupplyHealth);
     }
     if path == ITEMS_PATH {
         return match *method {
@@ -125,6 +148,8 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
                 | HubRoute::PatchItem(_)
                 | HubRoute::DeleteItem(_)
                 | HubRoute::ProbeItem(_)
+                | HubRoute::PutCharter
+                | HubRoute::ResetSupplyHealth
         )
     )
 }
@@ -168,6 +193,16 @@ pub(crate) async fn handle(
         HubRoute::ProbeItem(item_id) => {
             Some(handle_probe_item(routes, method, path, &item_id, principal, request_id).await)
         }
+        HubRoute::GetCharter => Some(
+            handle_get_charter(routes, method, path, query, headers, principal, request_id).await,
+        ),
+        HubRoute::PutCharter => Some(
+            handle_put_charter(routes, method, path, headers, body, principal, request_id).await,
+        ),
+        HubRoute::ResetSupplyHealth => Some(
+            handle_reset_supply_health(routes, method, path, headers, body, principal, request_id)
+                .await,
+        ),
     }
 }
 
@@ -447,6 +482,108 @@ async fn load_routing_doc(
     }
 }
 
+async fn load_charter(
+    routes: &NativeRoutes,
+    owner: i64,
+    project_path: Option<&str>,
+) -> (ResourceCharter, bool) {
+    let now = now_millis();
+    let owner_u64 = u64::try_from(owner).unwrap_or(0);
+    if let Some(raw) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let canonical = std::path::Path::new(raw)
+            .canonicalize()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned))
+            .unwrap_or_else(|| raw.to_owned());
+        let pkey = ResourceCharter::project_storage_key(owner_u64, &canonical);
+        if let Ok(row) = routes
+            .query(
+                "record.get",
+                json_map(json!({
+                    "namespace": CHARTER_NAMESPACE,
+                    "key": pkey,
+                    "user_id": owner,
+                })),
+            )
+            .await
+        {
+            if !row.is_null() {
+                if let Ok(mut charter) =
+                    serde_json::from_value::<ResourceCharter>(row["value"].clone())
+                {
+                    charter.version = row["version"].as_i64();
+                    return (charter, false);
+                }
+            }
+        }
+    }
+    let gkey = ResourceCharter::global_storage_key(owner_u64);
+    if let Ok(row) = routes
+        .query(
+            "record.get",
+            json_map(json!({
+                "namespace": CHARTER_NAMESPACE,
+                "key": gkey,
+                "user_id": owner,
+            })),
+        )
+        .await
+    {
+        if !row.is_null() {
+            if let Ok(mut charter) = serde_json::from_value::<ResourceCharter>(row["value"].clone())
+            {
+                charter.version = row["version"].as_i64();
+                return (charter, project_path.is_some());
+            }
+        }
+    }
+    (ResourceCharter::global_default(now), project_path.is_some())
+}
+
+async fn load_supply_health_ledger(routes: &NativeRoutes, owner: i64) -> SupplyHealthLedger {
+    let owner_u64 = u64::try_from(owner).unwrap_or(0);
+    let key = SupplyHealthLedger::storage_key(owner_u64);
+    routes
+        .query(
+            "record.get",
+            json_map(json!({
+                "namespace": SUPPLY_HEALTH_NAMESPACE,
+                "key": key,
+                "user_id": owner,
+            })),
+        )
+        .await
+        .ok()
+        .filter(|row| !row.is_null())
+        .and_then(|row| serde_json::from_value::<SupplyHealthLedger>(row["value"].clone()).ok())
+        .unwrap_or_default()
+}
+
+fn read_opencode_free_catalog(data_dir: &std::path::Path, owner: i64) -> Vec<String> {
+    let path = data_dir
+        .join("runtime-catalog-cache")
+        .join(format!("opencode_u{owner}.json"));
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(models) = doc.get("models").and_then(Value::as_array) {
+        for row in models {
+            if row["free"].as_bool() == Some(true) {
+                if let Some(id) = row["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !out.iter().any(|existing| existing == id) {
+                        out.push(id.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 async fn handle_snapshot(
     routes: &NativeRoutes,
     method: &Method,
@@ -483,7 +620,17 @@ async fn handle_snapshot(
         }
     }
 
-    let (fabric_res, custom_res, colab_res, gdrive_res, remote_res, browser_res, routing_res) = tokio::join!(
+    let (
+        fabric_res,
+        custom_res,
+        colab_res,
+        gdrive_res,
+        remote_res,
+        browser_res,
+        routing_res,
+        charter_pair,
+        health_ledger,
+    ) = tokio::join!(
         devices::fabric::hub_resource_center(routes, owner),
         list_custom_records(routes, owner),
         colab::hub_summary(routes, owner),
@@ -491,10 +638,15 @@ async fn handle_snapshot(
         remote_access::hub_summary(routes, owner),
         browser::bridge_status(routes, owner),
         load_routing_doc(routes, principal, owner),
+        load_charter(routes, owner, None),
+        load_supply_health_ledger(routes, owner),
     );
+    let (global_charter, _) = charter_pair;
+    let now_ms = now_millis();
 
     let mut sources = BTreeMap::new();
     let mut items: Vec<HubResourceItem> = Vec::new();
+    let mut supply_units: Vec<SupplyUnit> = Vec::new();
     let mut highlights = HubHighlights::default();
     let mut aggregate_rev: i64 = 0;
 
@@ -574,6 +726,8 @@ async fn handle_snapshot(
                                 kind: "observe_node".into(),
                                 target: Some(node_id.clone()),
                             }),
+                            supply_tier: None,
+                            free_quota: None,
                             meta: Some(json!({ "node_id": node_id })),
                         });
                     }
@@ -668,6 +822,8 @@ async fn handle_snapshot(
                             format!("node:{node_id}")
                         }),
                     }),
+                    supply_tier: None,
+                    free_quota: None,
                     meta: Some(json!({
                         "node_id": node_id,
                         "is_home": is_home,
@@ -677,6 +833,22 @@ async fn handle_snapshot(
 
                 for res in &node.resources {
                     if res.kind == tofu_resource_fabric::domain::ResourceKind::ModelService {
+                        highlights.local_models += 1;
+                        supply_units.push(SupplyUnit {
+                            id: format!("model_svc:{node_id}:{}", res.id),
+                            label: format!("{} ({})", res.name, node.name),
+                            provider: node.name.clone(),
+                            tier: SupplyTier::LocalHosted,
+                            runtime: Some("tofu_native".into()),
+                            model_id: Some(res.name.clone()),
+                            family: Some("local".into()),
+                            local_only: true,
+                            enabled: node.online,
+                            resets_at_ms: None,
+                            expires_at_ms: None,
+                            used_percent: None,
+                            unit_cost_usd_per_mtok: Some(0.0),
+                        });
                         items.push(HubResourceItem {
                             id: format!("model_svc:{node_id}:{}", res.id),
                             category: HubCategory::Subscriptions,
@@ -703,6 +875,8 @@ async fn handle_snapshot(
                                 kind: "ask_chat".into(),
                                 target: Some(res.name.clone()),
                             }),
+                            supply_tier: Some(SupplyTier::LocalHosted),
+                            free_quota: Some(true),
                             meta: None,
                         });
                     }
@@ -776,6 +950,8 @@ async fn handle_snapshot(
                             .map(|b| b.uri.clone())
                             .or_else(|| Some(ws.name.clone())),
                     }),
+                    supply_tier: None,
+                    free_quota: None,
                     meta: Some(json!({ "workspace_id": ws.id.to_string() })),
                 });
             }
@@ -822,6 +998,8 @@ async fn handle_snapshot(
                         kind: "ask_chat".into(),
                         target: Some(net.address.clone()),
                     }),
+                    supply_tier: None,
+                    free_quota: None,
                     meta: None,
                 });
             }
@@ -873,6 +1051,8 @@ async fn handle_snapshot(
                 kind: "open_device".into(),
                 target: Some("self".into()),
             }),
+            supply_tier: None,
+            free_quota: None,
             meta: Some(json!({ "is_home": true })),
         });
     }
@@ -924,6 +1104,8 @@ async fn handle_snapshot(
                 kind: "open_settings_tab".into(),
                 target: Some("database".into()),
             }),
+            supply_tier: None,
+            free_quota: None,
             meta: Some(json!({ "backend": backend })),
         });
         sources.insert("database".into(), "ok".into());
@@ -1008,6 +1190,8 @@ async fn handle_snapshot(
                     kind: "open_colab".into(),
                     target: None,
                 }),
+                supply_tier: None,
+                free_quota: Some(true),
                 meta: Some(json!({
                     "configured": colab_state.configured,
                     "connected": colab_state.connected,
@@ -1123,6 +1307,8 @@ async fn handle_snapshot(
                     kind: "open_gdrive".into(),
                     target: None,
                 }),
+                supply_tier: None,
+                free_quota: Some(true),
                 meta: Some(json!({
                     "configured": gd.configured,
                     "connected": gd.connected,
@@ -1204,6 +1390,8 @@ async fn handle_snapshot(
                     kind: "open_remote_access".into(),
                     target: None,
                 }),
+                supply_tier: None,
+                free_quota: Some(true),
                 meta: Some(json!({
                     "active": ra.active,
                     "provider": ra.provider.as_str(),
@@ -1285,6 +1473,8 @@ async fn handle_snapshot(
                             kind: "open_device".into(),
                             target: Some(format!("browser:{cid}")),
                         }),
+                        supply_tier: None,
+                        free_quota: None,
                         meta: None,
                     });
                 }
@@ -1364,6 +1554,8 @@ async fn handle_snapshot(
                         kind: "open_settings_tab".into(),
                         target: Some("network".into()),
                     }),
+                    supply_tier: None,
+                    free_quota: None,
                     meta: None,
                 });
             }
@@ -1406,6 +1598,8 @@ async fn handle_snapshot(
                         kind: "open_settings_tab".into(),
                         target: Some("network".into()),
                     }),
+                    supply_tier: None,
+                    free_quota: None,
                     meta: None,
                 });
             }
@@ -1501,8 +1695,168 @@ async fn handle_snapshot(
                             kind: "open_settings_tab".into(),
                             target: Some("subscriptions".into()),
                         }),
+                        supply_tier: Some(SupplyTier::Subscription),
+                        free_quota: None,
                         meta: Some(json!({ "provider_id": pid })),
                     });
+                    supply_units.push(SupplyUnit {
+                        id: format!("sub:{pid}"),
+                        label: name.to_owned(),
+                        provider: name.to_owned(),
+                        tier: SupplyTier::Subscription,
+                        runtime: Some("tofu_native".into()),
+                        model_id: None,
+                        family: Some(brand.to_ascii_lowercase()),
+                        local_only: false,
+                        enabled: connected,
+                        resets_at_ms: None,
+                        expires_at_ms: None,
+                        used_percent: None,
+                        unit_cost_usd_per_mtok: None,
+                    });
+                }
+            }
+
+            // 6b. OpenCode Free CLI Pool (zero-cost coding & general models with auto-failover)
+            {
+                let opencode_cli_installed = tofu_oauth::opencode::find_cli().is_some();
+                let opencode_free_models = read_opencode_free_catalog(&routes.data_dir(), owner);
+                let mut healthy_free = 0usize;
+                let mut cooled_free = 0usize;
+                for mid in &opencode_free_models {
+                    let sid = format!("opencode:{mid}");
+                    if health_ledger.is_admissible(&sid, now_ms) {
+                        healthy_free += 1;
+                    } else {
+                        cooled_free += 1;
+                    }
+                    supply_units.push(SupplyUnit {
+                        id: sid,
+                        label: format!("OpenCode Free · {mid}"),
+                        provider: "OpenCode Free".into(),
+                        tier: SupplyTier::Free,
+                        runtime: Some("opencode_acp".into()),
+                        model_id: Some(mid.clone()),
+                        family: Some("opencode".into()),
+                        local_only: false,
+                        enabled: opencode_cli_installed,
+                        resets_at_ms: None,
+                        expires_at_ms: None,
+                        used_percent: None,
+                        unit_cost_usd_per_mtok: Some(0.0),
+                    });
+                }
+                highlights.free_models += opencode_free_models.len();
+                let status = if opencode_cli_installed && healthy_free > 0 {
+                    HubHealthStatus::Online
+                } else if opencode_cli_installed && cooled_free > 0 {
+                    HubHealthStatus::Degraded
+                } else if opencode_cli_installed {
+                    HubHealthStatus::Ready
+                } else {
+                    HubHealthStatus::Unconfigured
+                };
+                let summary = if opencode_cli_installed && !opencode_free_models.is_empty() {
+                    if cooled_free > 0 {
+                        format!(
+                            "{healthy_free}/{} free model(s) ready · {cooled_free} cooling (auto-failover active)",
+                            opencode_free_models.len()
+                        )
+                    } else {
+                        format!(
+                            "{healthy_free} free model(s) ready · Leads auto-route bulk/coding workers here with native failover"
+                        )
+                    }
+                } else if opencode_cli_installed {
+                    "CLI installed · Open Subscription Login → OpenCode to probe free model catalog"
+                        .into()
+                } else {
+                    "Install OpenCode CLI in Settings → Subscriptions to unlock zero-cost worker quotas".into()
+                };
+                items.push(HubResourceItem {
+                    id: "sub:opencode_free".into(),
+                    category: HubCategory::Subscriptions,
+                    subtype: "free_cli_pool".into(),
+                    name: "OpenCode Free Pool".into(),
+                    provider: Some("OpenCode CLI".into()),
+                    status,
+                    summary,
+                    location: Some("Local CLI".into()),
+                    endpoint: None,
+                    mount_path: None,
+                    access_mode: None,
+                    linked_subscription: Some("Free Quota".into()),
+                    metrics: vec![
+                        HubMetric::text("Free Models", opencode_free_models.len().to_string())
+                            .with_tone(if healthy_free > 0 { "success" } else { "muted" }),
+                        HubMetric::text(
+                            "Failover",
+                            if global_charter.auto_fallback_on_free_failure {
+                                "Auto → Native"
+                            } else {
+                                "Manual"
+                            },
+                        ),
+                    ],
+                    tags: vec![
+                        "free".into(),
+                        "opencode".into(),
+                        "cli".into(),
+                        "auto-failover".into(),
+                    ],
+                    notes: None,
+                    source: HubSourceKind::OAuth,
+                    managed: false,
+                    enabled: true,
+                    has_secret: false,
+                    version: None,
+                    last_probe: None,
+                    action: Some(HubActionHint {
+                        kind: "open_settings_tab".into(),
+                        target: Some("subscriptions".into()),
+                    }),
+                    supply_tier: Some(SupplyTier::Free),
+                    free_quota: Some(true),
+                    meta: Some(json!({
+                        "cli_installed": opencode_cli_installed,
+                        "free_models": opencode_free_models,
+                        "healthy_count": healthy_free,
+                        "cooled_count": cooled_free,
+                    })),
+                });
+            }
+
+            let plan_ids = known_plan_subscription_ids();
+            let mut free_offerings_by_provider: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            if let Some(offerings) = routing_val["document"]
+                .get("offerings")
+                .and_then(Value::as_array)
+            {
+                for off in offerings {
+                    if off.get("enabled").and_then(Value::as_bool) == Some(false) {
+                        continue;
+                    }
+                    let pid = off.get("provider_id").and_then(Value::as_str).unwrap_or("");
+                    let mid = off
+                        .get("model")
+                        .and_then(|m| m.get("model_id").and_then(Value::as_str))
+                        .or_else(|| off.get("wire_model_id").and_then(Value::as_str))
+                        .unwrap_or("");
+                    if pid.is_empty() || mid.is_empty() {
+                        continue;
+                    }
+                    let inp = off
+                        .get("pricing")
+                        .and_then(|p| p.get("input_per_million").and_then(Value::as_f64));
+                    let out = off
+                        .get("pricing")
+                        .and_then(|p| p.get("output_per_million").and_then(Value::as_f64));
+                    if is_zero_cost_offering(pid, mid, inp, out) {
+                        free_offerings_by_provider
+                            .entry(pid.to_owned())
+                            .or_default()
+                            .push(mid.to_owned());
+                    }
                 }
             }
 
@@ -1534,41 +1888,144 @@ async fn handle_snapshot(
                         .and_then(Value::as_array)
                         .map(Vec::len)
                         .unwrap_or(0);
+                    let (role, linked_sub) = classify_provider(pid, &plan_ids);
+                    let local = is_local_hosted_provider(pid, base_url.as_deref());
+                    let free_models = free_offerings_by_provider.get(pid);
+                    let free_model_count = free_models.map(Vec::len).unwrap_or(0);
+                    highlights.free_models += free_model_count;
+                    let supply_tier = if local {
+                        highlights.local_models += 1;
+                        SupplyTier::LocalHosted
+                    } else {
+                        match role {
+                            ProviderRole::SubscriptionPrimary => SupplyTier::Subscription,
+                            ProviderRole::SubscriptionApiCredit => {
+                                highlights.companion_credits += 1;
+                                SupplyTier::CompanionCredit
+                            }
+                            ProviderRole::Standalone
+                                if free_model_count > 0 && free_model_count == model_count =>
+                            {
+                                SupplyTier::Free
+                            }
+                            ProviderRole::Standalone => SupplyTier::PaidByo,
+                        }
+                    };
+                    supply_units.push(SupplyUnit {
+                        id: format!("provider:{pid}"),
+                        label: name.to_owned(),
+                        provider: name.to_owned(),
+                        tier: supply_tier,
+                        runtime: Some("tofu_native".into()),
+                        model_id: None,
+                        family: linked_sub.clone().or_else(|| Some(pid.clone())),
+                        local_only: local,
+                        enabled: true,
+                        resets_at_ms: None,
+                        expires_at_ms: None,
+                        used_percent: None,
+                        unit_cost_usd_per_mtok: if local || supply_tier == SupplyTier::Free {
+                            Some(0.0)
+                        } else {
+                            None
+                        },
+                    });
+                    if let Some(fmodels) = free_models {
+                        for mid in fmodels.iter().take(12) {
+                            supply_units.push(SupplyUnit {
+                                id: format!("free_api:{pid}:{mid}"),
+                                label: format!("{name} (Free) · {mid}"),
+                                provider: format!("{name} (:free)"),
+                                tier: SupplyTier::Free,
+                                runtime: Some("tofu_native".into()),
+                                model_id: Some(mid.clone()),
+                                family: Some(pid.clone()),
+                                local_only: false,
+                                enabled: true,
+                                resets_at_ms: None,
+                                expires_at_ms: None,
+                                used_percent: None,
+                                unit_cost_usd_per_mtok: Some(0.0),
+                            });
+                        }
+                    }
+                    let mut metrics = Vec::new();
+                    if model_count > 0 {
+                        metrics.push(HubMetric::text("Models", model_count.to_string()));
+                    }
+                    if free_model_count > 0 {
+                        metrics.push(
+                            HubMetric::text("Free", format!("{free_model_count} free"))
+                                .with_tone("success"),
+                        );
+                    }
+                    if supply_tier == SupplyTier::CompanionCredit {
+                        metrics
+                            .push(HubMetric::text("Tier", "API Credit 赠金").with_tone("success"));
+                    } else if local {
+                        metrics.push(HubMetric::text("Tier", "Local Free").with_tone("success"));
+                    }
+                    let mut tags = vec!["provider".into(), "llm".into()];
+                    if supply_tier == SupplyTier::CompanionCredit {
+                        tags.push("credit".into());
+                    }
+                    if free_model_count > 0 || local {
+                        tags.push("free".into());
+                    }
                     items.push(HubResourceItem {
                         id: format!("provider:{pid}"),
                         category: HubCategory::Subscriptions,
-                        subtype: "model_provider".into(),
+                        subtype: if supply_tier == SupplyTier::CompanionCredit {
+                            "companion_credit".into()
+                        } else if local {
+                            "local_llm_serve".into()
+                        } else {
+                            "model_provider".into()
+                        },
                         name: name.to_owned(),
-                        provider: Some("Model API".into()),
+                        provider: Some(match supply_tier {
+                            SupplyTier::CompanionCredit => "Companion API Credit".into(),
+                            SupplyTier::LocalHosted => "Local GPU LLM".into(),
+                            SupplyTier::Free => "Free Model API".into(),
+                            _ => "Model API".into(),
+                        }),
                         status: HubHealthStatus::Online,
-                        summary: if model_count > 0 {
+                        summary: if free_model_count > 0 {
+                            format!(
+                                "{model_count} model(s) · {free_model_count} zero-cost free tier"
+                            )
+                        } else if model_count > 0 {
                             format!("{model_count} model(s) configured")
                         } else {
                             "Configured LLM provider".into()
                         },
-                        location: None,
+                        location: local.then(|| "Local / LAN".into()),
                         endpoint: base_url,
                         mount_path: None,
                         access_mode: None,
-                        linked_subscription: None,
-                        metrics: if model_count > 0 {
-                            vec![HubMetric::text("Models", model_count.to_string())]
-                        } else {
-                            vec![]
-                        },
-                        tags: vec!["provider".into(), "llm".into()],
+                        linked_subscription: linked_sub,
+                        metrics,
+                        tags,
                         notes: None,
                         source: HubSourceKind::Providers,
                         managed: false,
                         enabled: true,
-                        has_secret: true,
+                        has_secret: !local,
                         version: None,
                         last_probe: None,
                         action: Some(HubActionHint {
                             kind: "open_settings_tab".into(),
-                            target: Some("api".into()),
+                            target: Some(if supply_tier == SupplyTier::CompanionCredit {
+                                "subscriptions".into()
+                            } else {
+                                "api".into()
+                            }),
                         }),
-                        meta: Some(json!({ "provider_id": pid })),
+                        supply_tier: Some(supply_tier),
+                        free_quota: (free_model_count > 0 || local).then_some(true),
+                        meta: Some(
+                            json!({ "provider_id": pid, "free_model_count": free_model_count }),
+                        ),
                     });
                 }
             }
@@ -1627,6 +2084,8 @@ async fn handle_snapshot(
                     kind: "open_settings_tab".into(),
                     target: Some("mcp".into()),
                 }),
+                supply_tier: None,
+                free_quota: None,
                 meta: None,
             });
         }
@@ -1646,6 +2105,72 @@ async fn handle_snapshot(
         }
     }
 
+    let active_incidents = health_ledger.active_incidents(now_ms);
+    highlights.cooled_supplies = active_incidents.len();
+    let supply_waterfall = build_waterfall(&supply_units, &health_ledger, now_ms);
+
+    let mut opportunities: Vec<ResourceOpportunity> = Vec::new();
+    if !active_incidents.is_empty() {
+        opportunities.push(ResourceOpportunity {
+            id: "resilience:cooled".into(),
+            kind: "failover_active".into(),
+            title: format!(
+                "{} free/external route(s) cooling — automatic failover active",
+                active_incidents.len()
+            ),
+            detail: "Circuit breaker is skipping degraded free sources and seamlessly falling back to healthy tiers until recovery.".into(),
+            tone: "warn".into(),
+            action_kind: Some("reset_supply_health".into()),
+            action_target: None,
+        });
+    }
+    if highlights.free_models > 0 {
+        opportunities.push(ResourceOpportunity {
+            id: "free:models_ready".into(),
+            kind: "free_ready".into(),
+            title: format!("{} zero-cost free model route(s) active", highlights.free_models),
+            detail: format!(
+                "Strategy '{}' lets Leads route bulk/coding Workers to free pools first with lossless native failover.",
+                global_charter.strategy.as_str()
+            ),
+            tone: "accent".into(),
+            action_kind: None,
+            action_target: None,
+        });
+    } else {
+        opportunities.push(ResourceOpportunity {
+            id: "free:unlock_opencode".into(),
+            kind: "unconfigured_free".into(),
+            title: "Unlock free Worker models (OpenCode CLI / :free APIs / Local GPU)".into(),
+            detail: "Connect OpenCode CLI, OpenRouter :free, Gemini Free, Groq, ModelScope, or local Ollama to run routine Workers at $0.".into(),
+            tone: "info".into(),
+            action_kind: Some("open_settings_tab".into()),
+            action_target: Some("subscriptions".into()),
+        });
+    }
+    if !highlights.colab_connected {
+        opportunities.push(ResourceOpportunity {
+            id: "free:colab_gpu".into(),
+            kind: "unconfigured_free".into(),
+            title: "Connect Google Colab for free T4 / L4 / A100 GPU".into(),
+            detail: "Once connected, both Leads and Workers can offload ML/Python compute directly via resource_execute.".into(),
+            tone: "info".into(),
+            action_kind: Some("open_colab".into()),
+            action_target: None,
+        });
+    }
+    if highlights.companion_credits > 0 {
+        opportunities.push(ResourceOpportunity {
+            id: "credit:linked".into(),
+            kind: "companion_credit".into(),
+            title: format!("{} companion API credit pool(s) linked", highlights.companion_credits),
+            detail: "Configured as automatic overflow capacity right after primary subscriptions before paid BYO APIs.".into(),
+            tone: "accent".into(),
+            action_kind: Some("open_settings_tab".into()),
+            action_target: Some("subscriptions".into()),
+        });
+    }
+
     // Compute summary on the full unfiltered inventory so pillar counts remain truthful
     let summary = summarize_hub(&items, highlights);
     let filtered = filter_hub_items(items, category_filter, query_filter.as_deref());
@@ -1653,16 +2178,227 @@ async fn handle_snapshot(
 
     let snapshot = HubSnapshot {
         schema: HUB_CONTRACT.into(),
-        generated_at_ms: now_millis(),
+        generated_at_ms: now_ms,
         rev: aggregate_rev,
         can_manage,
         summary,
         sources,
         items: filtered,
         presets: builtin_presets(),
+        supply_waterfall,
+        opportunities,
+        resilience: active_incidents,
+        charter: Some(global_charter),
     };
     let value = serde_json::to_value(snapshot).unwrap_or_else(|_| json!({}));
     v4_conditional_read_response(method, headers, &value, request_id)
+}
+
+async fn handle_get_charter(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let owner = match require_read_owner(method, path, principal, request_id) {
+        Ok(owner) => owner,
+        Err(resp) => return resp,
+    };
+    let project_path = parse_query_pairs(query)
+        .into_iter()
+        .find(|(k, _)| k == "path")
+        .map(|(_, v)| v)
+        .filter(|v| !v.trim().is_empty());
+    let (charter, inherited_from_global) =
+        load_charter(routes, owner, project_path.as_deref()).await;
+    let payload = json!({
+        "charter": charter,
+        "inherited_from_global": inherited_from_global,
+    });
+    v4_conditional_read_response(method, headers, &payload, request_id)
+}
+
+async fn handle_put_charter(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let owner = match require_admin_owner(method, path, principal, request_id) {
+        Ok(owner) => owner,
+        Err(resp) => return resp,
+    };
+    let payload = match parse_json_body(body, headers, false, true, None) {
+        Ok(map) => map,
+        Err(err) => return v4_bad_request(method, &err, path, request_id),
+    };
+    let project_path = payload
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let (mut charter, _) = load_charter(routes, owner, project_path.as_deref()).await;
+    let owner_u64 = u64::try_from(owner).unwrap_or(0);
+    let key = match project_path.as_deref() {
+        Some(raw) => {
+            let canonical = std::path::Path::new(raw)
+                .canonicalize()
+                .ok()
+                .and_then(|p| p.to_str().map(str::to_owned))
+                .unwrap_or_else(|| raw.to_owned());
+            charter.scope = format!("project:{canonical}");
+            ResourceCharter::project_storage_key(owner_u64, &canonical)
+        }
+        None => {
+            charter.scope = "global".to_owned();
+            ResourceCharter::global_storage_key(owner_u64)
+        }
+    };
+    charter.schema = CHARTER_SCHEMA.to_owned();
+
+    if let Some(raw_strategy) = payload.get("strategy").and_then(Value::as_str) {
+        let Some(parsed) = ResourceStrategy::parse(raw_strategy) else {
+            return v4_bad_request(
+                method,
+                "strategy must be one of free_first, balanced, quality_first, local_private.",
+                path,
+                request_id,
+            );
+        };
+        charter.strategy = parsed;
+    }
+    if let Some(val) = payload
+        .get("allow_free_external_workers")
+        .and_then(Value::as_bool)
+    {
+        charter.allow_free_external_workers = val;
+    }
+    if let Some(val) = payload
+        .get("auto_fallback_on_free_failure")
+        .and_then(Value::as_bool)
+    {
+        charter.auto_fallback_on_free_failure = val;
+    }
+    if let Some(grants_val) = payload.get("worker_grants") {
+        let grants: WorkerResourceGrants = match serde_json::from_value(grants_val.clone()) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return v4_bad_request(
+                    method,
+                    &format!("Invalid worker_grants: {err}"),
+                    path,
+                    request_id,
+                );
+            }
+        };
+        charter.worker_grants = grants;
+    }
+    charter.updated_at_ms = now_millis();
+    if let Err(err) = charter.validate() {
+        return v4_bad_request(method, &err, path, request_id);
+    }
+
+    let suffix = match random_hex(12) {
+        Ok(s) => s,
+        Err(err) => {
+            return v4_storage_problem(method, &integrity_err(err), path, request_id, false)
+        }
+    };
+    let receipt = match routes
+        .command(
+            "record.put",
+            json_map(json!({
+                "namespace": CHARTER_NAMESPACE,
+                "key": key,
+                "user_id": owner,
+                "value": charter,
+            })),
+            Some(format!("resource-charter-put:{suffix}")),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+    charter.version = receipt["version"].as_i64();
+    routes.notify_devices_changed(owner);
+    v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({ "charter": charter, "inherited_from_global": false }),
+        request_id,
+    )
+}
+
+async fn handle_reset_supply_health(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let owner = match require_admin_owner(method, path, principal, request_id) {
+        Ok(owner) => owner,
+        Err(resp) => return resp,
+    };
+    let supply_id = if body.is_empty() {
+        None
+    } else {
+        match parse_json_body(body, headers, false, false, None) {
+            Ok(map) => map
+                .get("supply_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            Err(err) => return v4_bad_request(method, &err, path, request_id),
+        }
+    };
+    let now_ms = now_millis();
+    let mut ledger = load_supply_health_ledger(routes, owner).await;
+    let cleared = ledger.reset(supply_id.as_deref(), now_ms);
+    let owner_u64 = u64::try_from(owner).unwrap_or(0);
+    let key = SupplyHealthLedger::storage_key(owner_u64);
+    let suffix = match random_hex(12) {
+        Ok(s) => s,
+        Err(err) => {
+            return v4_storage_problem(method, &integrity_err(err), path, request_id, false)
+        }
+    };
+    if let Err(err) = routes
+        .command(
+            "record.put",
+            json_map(json!({
+                "namespace": SUPPLY_HEALTH_NAMESPACE,
+                "key": key,
+                "user_id": owner,
+                "value": ledger,
+            })),
+            Some(format!("supply-health-reset:{suffix}")),
+        )
+        .await
+    {
+        return v4_storage_problem(method, &err, path, request_id, false);
+    }
+    routes.notify_devices_changed(owner);
+    v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "cleared": cleared,
+            "remaining": ledger.active_incidents(now_ms).len(),
+        }),
+        request_id,
+    )
 }
 
 async fn handle_list_items(
@@ -2264,6 +3000,24 @@ mod tests {
             &Method::POST,
             "/api/v4/resources/hub/items/x/probe"
         ));
+        assert!(matches!(
+            match_route(&Method::GET, "/api/v4/resources/charter"),
+            Some(HubRoute::GetCharter)
+        ));
+        assert!(matches!(
+            match_route(&Method::PUT, "/api/v4/resources/charter"),
+            Some(HubRoute::PutCharter)
+        ));
+        assert!(matches!(
+            match_route(&Method::POST, "/api/v4/resources/supply/reset-health"),
+            Some(HubRoute::ResetSupplyHealth)
+        ));
+        assert!(claims_mutation(&Method::PUT, "/api/v4/resources/charter"));
+        assert!(claims_mutation(
+            &Method::POST,
+            "/api/v4/resources/supply/reset-health"
+        ));
+        assert!(!claims_mutation(&Method::GET, "/api/v4/resources/charter"));
         assert!(!claims_mutation(&Method::GET, "/api/v4/resources/hub"));
     }
 

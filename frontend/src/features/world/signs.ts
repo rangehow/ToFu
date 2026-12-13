@@ -3,20 +3,23 @@
 import { fitLabel } from './label-fit';
 import { rr, type Ctx } from './paint';
 import type { Team } from './model';
+import { formatWageCny } from './payroll';
 
 const PADDING = 8;
 const GAP = 8;
 const CHIP = 8;
 const BAR = 24;
 const BAR_GAP = 5;
+const WAGE_PAD = 6;
 const CREAM = '#fbf1da';
 const MUTED = '#deccb1';
+const GOLD = '#f5ca6f';
 const NAME_RAIL = 2;
 const roomTitleSize = (scale: number) => Math.max(13, Math.round(14 * scale));
 export const roomSignHeight = (scale: number) => roomTitleSize(scale) + PADDING;
 
 export function layoutRoomSign(name: string, tally: string, routine: string, maxWidth: number,
-  measureName: (text: string) => number, measureMeta: (text: string) => number) {
+  measureName: (text: string) => number, measureMeta: (text: string) => number, wage = '') {
   const titleWidth = measureName(name);
   const hasChip = PADDING + CHIP + GAP + titleWidth + PADDING <= maxWidth;
   // Reclaim the chip's slot for glyphs in a tight room; the colour still marks the edge of the sign.
@@ -25,6 +28,9 @@ export function layoutRoomSign(name: string, tally: string, routine: string, max
   const title = fitLabel(name, maxWidth - textStart - endPad, measureName);
   if (!title || title === '…') return null;
   let width = textStart + measureName(title) + endPad;
+  const wageWidth = wage ? GAP + measureMeta(wage) + WAGE_PAD : 0;
+  const showWage = Boolean(wageWidth && width + wageWidth <= maxWidth);
+  if (showWage) width += wageWidth;
   const tallyWidth = tally ? GAP + measureMeta(tally) : 0;
   const showTally = Boolean(tallyWidth && width + tallyWidth <= maxWidth);
   if (showTally) width += tallyWidth;
@@ -33,7 +39,7 @@ export function layoutRoomSign(name: string, tally: string, routine: string, max
   if (showRoutine) width += routineWidth;
   const showBar = showTally && width + BAR + BAR_GAP <= maxWidth;
   if (showBar) width += BAR + BAR_GAP;
-  return { title, textStart, width, hasChip, showTally, showRoutine, showBar };
+  return { title, textStart, width, hasChip, showWage, showTally, showRoutine, showBar };
 }
 
 function plaque(ctx: Ctx, x: number, y: number, width: number, height: number) {
@@ -61,11 +67,12 @@ export function createRoomSigns(family: string) {
       const name = team.kind === 'router' ? team.lead.name : team.name;
       const board = team.board?.total ? team.board : null;
       const tally = board ? `${board.done}/${board.total}` : '';
+      const wage = team.wageCny ? formatWageCny(team.wageCny, true) : '';
       const titleSize = roomTitleSize(scale);
       const metaSize = Math.max(11, Math.round(11 * scale));
       const height = roomSignHeight(scale);
       const space = Math.floor(maxWidth);
-      const key = JSON.stringify([name, team.color, tally, routine, team.failed, titleSize, metaSize, space, density]);
+      const key = `${name}|${team.color}|${wage}|${tally}|${routine}|${team.failed}|${titleSize}|${metaSize}|${space}|${density}`;
       let sign = signs.get(team.key);
       if (sign?.key !== key) {
         const layer = document.createElement('canvas');
@@ -73,7 +80,7 @@ export function createRoomSigns(family: string) {
         if (!g) return;
         const titleFont = `750 ${titleSize}px ${family}`, metaFont = `600 ${metaSize}px ${family}`;
         const measure = (font: string, value: string) => { g.font = font; return g.measureText(value).width; };
-        const layout = layoutRoomSign(name, tally, routine, space, text => measure(titleFont, text), text => measure(metaFont, text));
+        const layout = layoutRoomSign(name, tally, routine, space, text => measure(titleFont, text), text => measure(metaFont, text), wage);
         sign = { key, layer: layout ? layer : null };
         signs.set(team.key, sign);
         if (layout) {
@@ -89,6 +96,15 @@ export function createRoomSigns(family: string) {
           g.font = titleFont; g.fillStyle = CREAM; g.fillText(layout.title, layout.textStart, mid + 0.5);
           let left = layout.textStart + g.measureText(layout.title).width + GAP;
           g.font = metaFont;
+          if (wage && layout.showWage) {
+            const wWidth = g.measureText(wage).width + WAGE_PAD;
+            const pillH = Math.max(13, metaSize + 3);
+            rr(g, left, mid - pillH / 2, wWidth, pillH, pillH / 2);
+            g.fillStyle = 'rgba(232, 176, 74, 0.18)'; g.fill();
+            g.strokeStyle = 'rgba(245, 202, 111, 0.45)'; g.lineWidth = 0.8; g.stroke();
+            g.fillStyle = GOLD; g.fillText(wage, left + WAGE_PAD / 2, mid + 0.5);
+            left += wWidth + GAP;
+          }
           if (board && layout.showTally) {
             if (layout.showBar) {
               rr(g, left, mid - 1.5, BAR, 3, 1.5); g.fillStyle = 'rgba(251, 241, 218, 0.23)'; g.fill();

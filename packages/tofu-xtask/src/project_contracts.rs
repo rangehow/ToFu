@@ -380,6 +380,11 @@ const ROUTER_EXPORTS: &[(&str, &str)] = &[
     ("RouterOwnerDelegationRequest", "ownerDelegationRequest"),
     ("RouterOfficeFact", "officeFact"),
     ("RouterOfficeFacts", "officeFacts"),
+    ("RouterOfficePayrollModel", "officePayrollModel"),
+    ("RouterOfficePayrollStaff", "officePayrollStaff"),
+    ("RouterOfficePayrollDepartment", "officePayrollDepartment"),
+    ("RouterOfficePayrollCompany", "officePayrollCompany"),
+    ("RouterOfficePayroll", "officePayroll"),
     (
         "RouterOwnerQuestionConfirmRequest",
         "ownerQuestionConfirmRequest",

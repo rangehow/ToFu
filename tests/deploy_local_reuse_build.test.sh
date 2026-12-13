@@ -776,8 +776,11 @@ assert_contains "$DEPLOY_OUT" "REUSED (published the audited bytes, build skippe
     "case 9: it did publish the audited bytes before dying"
 assert_absent "$DEPLOY_OUT" "Deploy complete and verified" "case 9: it does not claim success"
 SLOT9="$(current_slot "$CASE9")"
-assert_equals "$(receipt_field "$SLOT9" state)" "failed" "case 9: the receipt records the abort"
+assert_equals "$(receipt_field "$SLOT9" state)" "unverified" "case 9: the receipt records the abort (published bytes are live), not 'failed'"
 assert_contains "$(last_history_field "$SLOT9" detail)" "smoke" "case 9: it names the phase the deploy died in"
+assert_equals "$(receipt_field "$SLOT9" smoke.ran)" "true" "case 9: the receipt records that the smoke gate ran"
+assert_equals "$(receipt_field "$SLOT9" retry.policy)" "reverify-only" \
+    "case 9: the retry policy re-derives the verdict instead of re-deploying"
 assert_equals "$(receipt_field "$SLOT9" build.reused)" "true" \
     "case 9: the aborted receipt still says an audited build was published"
 assert_equals "$(receipt_field "$SLOT9" build.receiptSha256)" "$RECEIPT1_SHA" \

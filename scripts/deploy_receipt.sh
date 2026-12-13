@@ -17,13 +17,42 @@
 #    started    the slot directory is being populated (current still old)
 #    published  `current` was switched to this slot
 #    restarting a supervisor restart was requested for this slot
+#    restarted  the supervisor ACCEPTED that restart (or the worker already
+#               served these bytes), so this slot's bytes may be the ones
+#               serving traffic from here on
 #    verified   the live worker served this exact digest, the smoke gate
 #               passed, and (when the deploy published a manager) the
 #               published manager is the EXECUTING manager
-#    failed / rolled-back   the deploy gave up; `current` may already be back
+#    failed / rolled-back   the deploy gave up and NOTHING it published is
+#               live: re-running the deploy publishes and restarts again, and
+#               there is no serving process to disturb first
+#    unverified             the deploy gave up AFTER the restart it asked for:
+#               `publishedLive` says whether the live server serves these bytes
+#               (true), does not (false), or could not be measured (null).
+#               `stoppedAt` names the phase and `reason` the exact command and
+#               exit code, and `smoke` records whether the smoke gate ran.
 #
 #  A kill leaves the last completed state behind, so a killed deploy reads as
 #  `unverified` with the phase it reached — never as a verified release.
+#
+#  THE RETRY RULE. `failed` and `unverified` are not two spellings of the same
+#  thing, because what an operator should do next is not the same:
+#    `failed`      nothing this deploy published is serving, so re-running the
+#                  deploy is safe (`retry.policy: "safe"`).
+#    `unverified`  the bytes may already be live, so another deploy would
+#                  publish and POST /restart AGAIN — restarting the engine that
+#                  just cancelled every Worker it was running, for a reason that
+#                  was only bookkeeping. `retry.policy: "reverify-only"`, and
+#                  `reverify` (which re-runs the gates against the running
+#                  release and never restarts it) is the way back to `verified`.
+#  The 2026-12-13 failure this encodes: a `--reuse-build` deploy published,
+#  restarted the engine, and then died ONE SECOND after the new server answered
+#  `/api/health` — in `frontend-serve`, reporting `live manifest none (HTTP 200)`
+#  because the sink it hashed (`mktemp` under the inherited `TMPDIR`) had been
+#  removed with the sandbox of the engine that the restart itself shut down. The
+#  receipt read `failed` with `smoke.ran=false`, so it looked like nothing had
+#  shipped and was retried into another restart.
+#  `retry` answers that question for a driver instead of leaving it to prose.
 #
 #  Publishing a manager (`--manager-sha`) is not activating it. The receipt
 #  therefore carries the measurement the deploy made (`manager` command):
@@ -116,8 +145,30 @@
 #                              source is a silent third option.
 #                              exit 2 an unusable --build, 7 provenance for
 #                              bytes other than the ones this release published
-#    deploy_receipt.sh fail    --release-dir DIR [--state failed|rolled-back]
-#                              [--detail TEXT]
+#    deploy_receipt.sh restarted --release-dir DIR [--http-status CODE]
+#                              [--already-serving] record that the restart this
+#                              slot asked for was ACCEPTED (or that the worker
+#                              already served these bytes, so none was needed);
+#                              changes the state to `restarted`, nothing else
+#    deploy_receipt.sh smoke   --release-dir DIR --exit N [--ok|--failed]
+#                              [--detail TEXT] record that the smoke gate RAN and
+#                              what it decided, without ending the receipt: a
+#                              gate that ran and failed must not read the same as
+#                              one that never ran (`smoke.ran=false`)
+#    deploy_receipt.sh fail    --release-dir DIR [--state failed|rolled-back|unverified]
+#                              [--stopped-at PHASE] [--reason "CMD EXIT N"]
+#                              [--published-live true|false|unknown]
+#                              [--detail TEXT] the state follows from whether the
+#                              published bytes are live: `failed` when they are
+#                              not, `unverified` when they are or cannot be told
+#                              apart, and the receipt gains `stoppedAt`, `reason`,
+#                              `publishedLive` and the `retry` rule
+#    deploy_receipt.sh retry   [--release-dir DIR | --release-root DIR] [--json]
+#                              the one question a driver has to ask before
+#                              re-running the deploy: exit 0 re-running is safe
+#                              (nothing published is live), 4 DO NOT — the bytes
+#                              are (or may be) live, run `reverify` instead,
+#                              5 nothing to retry (already verified), 1 no receipt
 #    deploy_receipt.sh reverify --release-dir DIR [--server URL]
 #                              [--supervisor URL] [--smoke-script PATH]
 #                              [--prover PATH] [--execution-service PATH]
@@ -176,6 +227,12 @@ SUPERVISOR_URL=""
 SMOKE_SCRIPT=""
 PROVER=""
 EXECUTION_SERVICE=""
+STOPPED_AT=""
+REASON=""
+PUBLISHED_LIVE=""
+SMOKE_OK=""
+SMOKE_EXIT=""
+ALREADY_SERVING=0
 JSON=0
 
 while [ "$#" -gt 0 ]; do
@@ -205,6 +262,13 @@ while [ "$#" -gt 0 ]; do
         --smoke-script) SMOKE_SCRIPT="${2:?--smoke-script needs a path}"; shift 2 ;;
         --prover) PROVER="${2:?--prover needs a path}"; shift 2 ;;
         --execution-service) EXECUTION_SERVICE="${2:?--execution-service needs a path}"; shift 2 ;;
+        --stopped-at) STOPPED_AT="${2:?--stopped-at needs a phase}"; shift 2 ;;
+        --reason) REASON="${2:?--reason needs a sentence}"; shift 2 ;;
+        --published-live) PUBLISHED_LIVE="${2:?--published-live needs true|false|unknown}"; shift 2 ;;
+        --exit) SMOKE_EXIT="${2:?--exit needs a status}"; shift 2 ;;
+        --ok) SMOKE_OK=1; shift ;;
+        --failed) SMOKE_OK=0; shift ;;
+        --already-serving) ALREADY_SERVING=1; shift ;;
         --json) JSON=1; shift ;;
         -h|--help)
             usage
@@ -215,7 +279,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$COMMAND" in
-    begin|stage|manager|confirm|fail|reverify|provenance|show|verify-chain) ;;
+    begin|stage|manager|confirm|fail|reverify|provenance|show|verify-chain|restarted|smoke|retry) ;;
     "")
         usage >&2
         exit 2
@@ -260,7 +324,8 @@ export DEPLOY_RECEIPT_PROJECT DEPLOY_RECEIPT_SERVER DEPLOY_RECEIPT_SUPERVISOR \
 exec node - "$COMMAND" "$JSON" "$RELEASE_DIR" "$RELEASE_ROOT" "$STATE" "$DETAIL" \
     "$HTTP_STATUS" "$LIVE_DIGEST" "$REVISION" "$SERVER_SHA" "$MANAGER_SHA" \
     "$PREVIOUS_SHA" "$DEPLOY_ID" "$PUBLISHED_SHA" "$RUNNING_SHA" "$RUNNING_PID" \
-    "$RUNNING_EXE" "$EVIDENCE" "$ACTIVATION" <<'NODE'
+    "$RUNNING_EXE" "$EVIDENCE" "$ACTIVATION" "$STOPPED_AT" "$REASON" \
+    "$PUBLISHED_LIVE" "$SMOKE_OK" "$SMOKE_EXIT" "$ALREADY_SERVING" <<'NODE'
 const childProcess = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
@@ -287,6 +352,12 @@ const [
   runningExeArg,
   evidenceArg,
   activationArg,
+  stoppedAtArg,
+  reasonArg,
+  publishedLiveArg,
+  smokeOkArg,
+  smokeExitArg,
+  alreadyServingArg,
 ] = process.argv.slice(2);
 
 const liveFrontendManifestSha = String(process.env.DEPLOY_RECEIPT_LIVE_FRONTEND || "").trim().toLowerCase();
@@ -300,6 +371,13 @@ const RECEIPT_FILE = "deploy-receipt.json";
 const MANIFEST_FILE = "manifest.json";
 const HISTORY_LIMIT = 40;
 const VERIFIED = "verified";
+// The two ways a deploy can give up, which are NOT interchangeable: `failed`
+// says nothing this deploy published is serving, `unverified` says the restart it
+// asked for was accepted, so these bytes may already be serving traffic.
+const FAILED = "failed";
+const ROLLED_BACK = "rolled-back";
+const UNVERIFIED_STATE = "unverified";
+const RESTARTED = "restarted";
 const MANAGER_ACTIVE = "active";
 const MANAGER_PENDING = "pending";
 const MANAGER_NOT_PUBLISHED = "not-published";
@@ -396,6 +474,85 @@ function trusty(value) {
   if (typeof value === "string") return value.trim() !== "" && value !== "0" && value !== "false";
   if (typeof value === "number") return value !== 0;
   return false;
+}
+
+// ── the retry rule ──────────────────────────────────────────────────────────
+// What a driver (an operator, an agent, a script) must do next, derived from
+// what this receipt MEASURED about the live server — never from the wording of
+// the state it happens to end in. `failed` and `unverified` are different
+// answers:
+//   verified               nothing to retry.
+//   publishedLive false    nothing this deploy published is serving, so a
+//                          re-deploy disturbs no serving process: `safe`.
+//   publishedLive true     these bytes are live NOW. Another deploy would
+//                          publish and POST /restart again, and each restart
+//                          stops the engine that is running every Worker: only
+//                          re-run the gates (`reverify`), which never restarts.
+//   publishedLive null     live-ness was not measured. "Probably not live" is
+//                          not proof, so it gets the same answer as `true`.
+const RETRY_DEPLOY = "safe";
+const RETRY_REVERIFY = "reverify-only";
+const RETRY_NONE = "none";
+
+// `undefined` (the field is absent, e.g. a receipt written before the rule
+// existed) is distinct from `null` (it was measured and could not be told) and
+// is reported as such: the first is a gap in the record, the second a fact.
+function parseLiveFlag(value) {
+  if (value === true || value === "true") return true;
+  if (value === false || value === "false") return false;
+  if (value === null || value === "unknown" || value === undefined || value === "") return null;
+  return undefined;
+}
+
+function retryRuleFor(document, override) {
+  const recorded = arguments.length > 1 ? override : parseLiveFlag(document.publishedLive);
+  const known = arguments.length > 1 ? true : Object.prototype.hasOwnProperty.call(document, "publishedLive");
+  const state = str(document.state);
+  const slot = str(document.releaseDir) || "data/releases/current";
+  const reverify = `scripts/deploy_receipt.sh reverify --release-dir ${slot}`;
+  if (state === VERIFIED) {
+    return {
+      policy: RETRY_NONE,
+      publishedLive: recorded,
+      why: "the release is verified: re-running the deploy would publish and restart it again for nothing",
+      how: "",
+    };
+  }
+  if (recorded === false) {
+    return {
+      policy: RETRY_DEPLOY,
+      publishedLive: false,
+      why: "nothing this deploy published is serving (the live server reports other bytes), so re-running the deploy disturbs no serving process",
+      how: "make deploy",
+    };
+  }
+  if (recorded === true) {
+    return {
+      policy: RETRY_REVERIFY,
+      publishedLive: true,
+      why: "the published bytes are ALREADY LIVE: re-running the deploy would publish and POST /restart again, stopping the engine that is serving them and cancelling every Worker it runs",
+      how: reverify,
+    };
+  }
+  return {
+    policy: RETRY_REVERIFY,
+    publishedLive: null,
+    why: known
+      ? "the live server could not be measured, so 'nothing is live' is not proven: re-running the deploy could stop an engine that is serving these bytes"
+      : "this receipt does not record whether the published bytes are live (it predates the retry rule), so re-running the deploy could stop an engine that is serving them",
+    how: reverify,
+  };
+}
+
+// One line a human reads before deciding to press enter again.
+function retrySentence(rule) {
+  if (rule.policy === RETRY_DEPLOY) {
+    return `retry: safe to re-run the deploy — ${rule.why}`;
+  }
+  if (rule.policy === RETRY_REVERIFY) {
+    return `retry: DO NOT re-run the deploy — ${rule.why}; re-derive the verdict with '${rule.how}'`;
+  }
+  return `retry: nothing to retry — ${rule.why}`;
 }
 
 // A receipt that published a manager is only verified when the deploy proved
@@ -532,12 +689,24 @@ function describe(verdict) {
     return "no published release: data/releases/current does not resolve";
   }
   const document = verdict.receipt;
-  const smoke = document.smoke && typeof document.smoke === "object"
-    ? `ran=${trusty(document.smoke.ran)} ok=${trusty(document.smoke.ok)}`
-    : "not-recorded";
+  // `ran=false` and `ran=true ok=false` are different failures and must not
+  // print the same word: one gate never ran, the other ran and said no.
+  const smokeRecorded = document.smoke && typeof document.smoke === "object";
+  const smoke = !smokeRecorded
+    ? "not-recorded"
+    : trusty(document.smoke.ran)
+      ? `ran=true ok=${trusty(document.smoke.ok)}`
+      : "ran=false (the smoke gate was never reached)";
+  const stopped = str(document.stoppedAt)
+    ? `, stoppedAt='${str(document.stoppedAt)}'${str(document.reason) ? `, reason: ${str(document.reason)}` : ""}`
+    : "";
+  const rule = retryRuleFor({ ...document, releaseDir: verdict.dir });
+  const tail = rule.policy === RETRY_DEPLOY
+    ? `— nothing this deploy published is serving. ${retrySentence(rule)}`
+    : `— treat it as an unconfirmed publish, not a verified deploy. ${retrySentence(rule)}`;
   return `release ${shortSlot(verdict.slot)} is LIVE BUT UNVERIFIED (${verdict.reason}): deploy ${str(document.deployId) || "?"} `
     + `last recorded state '${str(document.state) || "none"}' at ${str(document.updatedAt) || "unknown"}, `
-    + `finishedAt=${str(document.finishedAt) || "none"}, smoke=${smoke}${managerLine(document)}${buildLine(document)} — treat it as an unconfirmed publish, not a verified deploy`;
+    + `finishedAt=${str(document.finishedAt) || "none"}, smoke=${smoke}${stopped}${managerLine(document)}${buildLine(document)} ${tail}`;
 }
 
 function historyOf(document) {
@@ -677,7 +846,7 @@ function chainLine(chain) {
     + `found ${chain.found})`;
 }
 
-function transition(dir, state, extra = {}, note = "", historyExtra = null) {
+function transition(dir, state, extra = {}, note = "", historyExtra = null, documentState = "") {
   const existing = readReceipt(dir);
   const document = existing.document ? { ...existing.document } : {};
   const at = formatLocalIso();
@@ -698,7 +867,12 @@ function transition(dir, state, extra = {}, note = "", historyExtra = null) {
     fail(`refusing to append to this history: ${error.message}`, 1);
   }
   document.history.push(entry);
-  document.state = state;
+  // A measurement that names a step (`smoke`) records an entry WITHOUT
+  // pretending the receipt reached a new state: the state stays the last step
+  // that moved the world, so `smoke.ran=true` can never be mistaken for a
+  // verified release, and a gate that ran and failed never reads like one that
+  // never ran.
+  document.state = documentState || state;
   document.updatedAt = at;
   Object.assign(document, extra);
   return writeReceipt(dir, document);
@@ -729,6 +903,13 @@ if (command === "show") {
         managerActivation: str(verdict.receipt.managerActivation),
         reverified: verdict.receipt.reverified === true,
         reverifiedAt: str(verdict.receipt.reverifiedAt),
+        // What stopped the last run, and what a driver must do next: the retry
+        // rule is derived here exactly as `retry` derives it, so a reader of
+        // `show --json` never has to interpret the state word itself.
+        stoppedAt: str(verdict.receipt.stoppedAt),
+        stoppedReason: str(verdict.receipt.reason),
+        publishedLive: parseLiveFlag(verdict.receipt.publishedLive),
+        retry: retryRuleFor({ ...verdict.receipt, releaseDir: verdict.dir }),
         // Whether the trail is provably the trail: ok | unanchored-prefix | broken.
         historyChain: verifyChain(verdict.receipt),
         // Which build produced these bytes, and whether that build was audited.
@@ -807,6 +988,72 @@ if (command === "stage") {
     extra.publishedAt = formatLocalIso();
   }
   const written = transition(dir, stateArg, extra, detail);
+  process.stdout.write(`${written}\n`);
+  process.exit(0);
+}
+
+// `restarted`: the supervisor ACCEPTED the restart this slot asked for, or the
+// live worker already served these bytes so no restart was needed. Both mean the
+// same thing for a reader: from here on, these bytes may be the ones serving
+// traffic, which is exactly what `failed` must never be able to say.
+if (command === "restarted") {
+  const existing = readReceipt(dir).document || {};
+  if (!Object.keys(existing).length) {
+    fail(`no receipt to record a restart in: ${path.join(dir, RECEIPT_FILE)}`, 1);
+  }
+  const before = str(existing.state);
+  if (before === VERIFIED || before === FAILED || before === ROLLED_BACK || before === UNVERIFIED_STATE) {
+    fail(`refusing to record a restart for a receipt that already ended '${before}'`, 4);
+  }
+  const alreadyServing = String(alreadyServingArg || "0") === "1";
+  const previous = existing.restart && typeof existing.restart === "object" ? existing.restart : {};
+  const at = formatLocalIso();
+  const accepted = str(httpStatus) || str(previous.httpStatus);
+  const restart = {
+    requested: alreadyServing ? previous.requested === true : true,
+    at: str(previous.at),
+    httpStatus: accepted,
+    acceptedAt: at,
+    performed: !alreadyServing,
+    skippedReason: alreadyServing ? "the live worker already served these bytes; no restart was requested" : "",
+  };
+  // Live-ness is measured, not assumed: the digest the deploy read from
+  // `/api/health` compared with the digest this slot published.
+  const published = str(existing.serverSha256) || str(existing.releaseSha256);
+  const measuredDigest = str(liveDigest).trim().toLowerCase();
+  const extra = { restart };
+  if (measuredDigest) {
+    extra.liveDigest = measuredDigest;
+    extra.publishedLive = measuredDigest === published;
+  }
+  const note = detail || (alreadyServing
+    ? `the worker already served ${shortSlot(published)}: no restart was requested, these bytes are the ones serving`
+    : `the supervisor accepted the restart${accepted ? ` (HTTP ${accepted})` : ""}${measuredDigest ? ` and /api/health reported ${shortSlot(measuredDigest)}` : ""}: this slot's bytes may be serving from now on`);
+  const written = transition(dir, RESTARTED, extra, note);
+  process.stdout.write(`${written}\n`);
+  process.exit(0);
+}
+
+// `smoke`: the gate RAN and this is its verdict. Recorded without ending the
+// receipt, because the deploy still has to confirm (or abort) after it — and
+// because `smoke.ran=false` on an abort must mean "never reached", not "failed".
+if (command === "smoke") {
+  const existing = readReceipt(dir).document || {};
+  if (!Object.keys(existing).length) {
+    fail(`no receipt to record the smoke verdict in: ${path.join(dir, RECEIPT_FILE)}`, 1);
+  }
+  const ok = String(smokeOkArg || "0") === "1";
+  const status = str(smokeExitArg);
+  const at = formatLocalIso();
+  const smoke = {
+    ran: true,
+    ok,
+    at,
+    exit: status === "" ? (ok ? 0 : 1) : Number(status) || 0,
+    detail: detail || `smoke gate exited ${status === "" ? (ok ? 0 : 1) : status}`,
+  };
+  const current = str(existing.state) || RESTARTED;
+  const written = transition(dir, "smoke", { smoke }, smoke.detail, null, current);
   process.stdout.write(`${written}\n`);
   process.exit(0);
 }
@@ -1010,7 +1257,7 @@ if (command === "provenance") {
 if (command === "confirm") {
   const at = formatLocalIso();
   const existing = readReceipt(dir).document || {};
-  if (str(existing.state) === "rolled-back" || str(existing.state) === "failed") {
+  if ([FAILED, ROLLED_BACK, UNVERIFIED_STATE].includes(str(existing.state))) {
     fail(`refusing to confirm a receipt that already ended as '${str(existing.state)}'`, 4);
   }
   // A receipt must not end `verified` while its own provenance describes other
@@ -1111,6 +1358,10 @@ if (command === "confirm") {
         at,
         detail: detail || "smoke_server.sh passed",
       },
+      stoppedAt: "",
+      reason: "",
+      publishedLive: true,
+      retry: retryRuleFor({ state: VERIFIED }, true),
     },
     detail || "live digest matched the published release and smoke passed",
   );
@@ -1118,12 +1369,70 @@ if (command === "confirm") {
   process.exit(0);
 }
 
+// `fail`: the deploy gave up. WHICH state it ends in is not a matter of taste —
+// it is what the deploy measured about the live server, so the next reader can
+// tell "nothing shipped, try again" from "these bytes are serving, do not
+// restart them again". A caller that names a state must name a matching
+// `--published-live`, and a caller that names neither gets the conservative one.
 if (command === "fail") {
-  const state = stateArg || "failed";
+  const allowed = [FAILED, ROLLED_BACK, UNVERIFIED_STATE];
+  const requested = stateArg || "";
+  if (requested && !allowed.includes(requested)) {
+    fail(`fail --state accepts ${allowed.join("|")}`, 2);
+  }
+  const declared = parseLiveFlag(publishedLiveArg);
+  if (publishedLiveArg && declared === undefined) {
+    fail(`fail --published-live accepts true|false|unknown, not '${publishedLiveArg}'`, 2);
+  }
+  const existing = readReceipt(dir).document || {};
   const at = formatLocalIso();
-  const written = transition(dir, state, { finishedAt: at }, detail || `deploy ended as ${state}`);
+  const stoppedAt = str(stoppedAtArg) || str(existing.stoppedAt);
+  const reason = str(reasonArg) || str(detail);
+  // No declaration means the deploy could not measure live-ness.
+  const publishedLive = publishedLiveArg ? declared : null;
+  const state = requested
+    || (publishedLive === false ? FAILED : UNVERIFIED_STATE);
+  if (state === FAILED && publishedLive === true) {
+    fail("refusing to record 'failed' while the published bytes are live: that reads as nothing-happened", 2);
+  }
+  if (state === UNVERIFIED_STATE && publishedLive === false) {
+    // A live-ness measurement of `false` is the definition of `failed`.
+    fail("refusing to record 'unverified' for bytes measured NOT live: that is 'failed'", 2);
+  }
+  const rule = retryRuleFor({ ...existing, state, releaseDir: dir }, publishedLive);
+  const extra = { finishedAt: at, stoppedAt, reason, publishedLive, retry: rule };
+  const note = detail
+    || `deploy ended as ${state}${stoppedAt ? ` in phase '${stoppedAt}'` : ""}${reason ? `: ${reason}` : ""}`;
+  const written = transition(dir, state, extra, note);
   process.stdout.write(`${written}\n`);
   process.exit(0);
+}
+
+// `retry`: the one question a driver has before running the deploy again, asked
+// of the receipt instead of a human memory of what the last run got through.
+if (command === "retry") {
+  if (!fs.existsSync(dir) || !fs.existsSync(path.join(dir, RECEIPT_FILE))) {
+    fail(`no published release receipt to judge a retry by: ${path.join(dir, RECEIPT_FILE)}`, 1);
+  }
+  const receipt = readReceipt(dir);
+  if (!receipt.document) {
+    fail(`unreadable receipt at ${receipt.file}${receipt.error ? ` (${receipt.error})` : ""}`, 1);
+  }
+  const rule = retryRuleFor({ ...receipt.document, releaseDir: dir });
+  const sentence = retrySentence(rule);
+  if (jsonFlag === "1") {
+    process.stdout.write(`${JSON.stringify({
+      ...rule,
+      state: str(receipt.document.state),
+      stoppedAt: str(receipt.document.stoppedAt),
+      reason: str(receipt.document.reason),
+      path: receipt.file,
+      summary: sentence,
+    })}\n`);
+  } else {
+    process.stdout.write(`${sentence}\n`);
+  }
+  process.exit(rule.policy === RETRY_DEPLOY ? 0 : rule.policy === RETRY_REVERIFY ? 4 : 5);
 }
 
 // ── reverify ────────────────────────────────────────────────────────────────
@@ -1621,6 +1930,13 @@ if (command === "reverify") {
       at,
       detail: `reverify re-ran ${smokeScript} against ${serverUrl}: exit 0`,
     },
+    // A verified release is by definition live and verified: the retry rule is
+    // answered by the state, and the fields an abort leaves behind are cleared
+    // so a reader never sees a stale `stoppedAt`/`reason` beside `verified`.
+    stoppedAt: "",
+    reason: "",
+    publishedLive: true,
+    retry: retryRuleFor({ state: VERIFIED }, true),
     reverified: true,
     reverifiedAt: at,
     reverify: {

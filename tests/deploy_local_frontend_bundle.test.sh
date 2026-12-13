@@ -529,7 +529,14 @@ assert_absent "$DEPLOY_OUT" "Deploy complete and verified" "case 5: it does not 
 SLOT5="$(current_slot "$CASE5")"
 if [ -n "$SLOT5" ]; then
     ok "case 5: the publish itself happened (the refusal is about what is SERVED)"
-    assert_contains "$(receipt_field "$SLOT5" state)" "failed" "case 5: the receipt records the abort"
+    # The publish and the restart both happened, so the published bytes may be the
+    # ones serving; only the SERVED bundle is not the measured one. That is
+    # `unverified` (re-derive the verdict), never `failed` (nothing shipped, retry):
+    # a retry would publish and restart a serving worker again.
+    assert_contains "$(receipt_field "$SLOT5" state)" "unverified" \
+        "case 5: the receipt records the abort as unverified, not failed"
+    assert_equals "$(receipt_field "$SLOT5" retry.policy)" "reverify-only" \
+        "case 5: the retry policy re-derives the verdict instead of re-deploying"
     assert_contains "$(last_history_field "$SLOT5" detail)" "phase 'frontend-serve'" \
         "case 5: the recorded abort names the phase it died in"
 else

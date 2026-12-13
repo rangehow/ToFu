@@ -14,7 +14,12 @@
 //! The publish step therefore writes one receipt *inside the slot it
 //! publishes* (`data/releases/<sha256>/deploy-receipt.json`) and moves it
 //! through explicit states (`started` → `published` → `restarting` →
-//! `verified`). [`evaluate`] is the single Rust reader of that contract: a
+//! `restarted` → `verified`), ending in exactly one of `verified`,
+//! `unverified`, `failed` or `rolled-back`. `failed` is reserved for a deploy
+//! that measured nothing it published *serving*: a publish that reached the live
+//! server ends `unverified`, because a retry driver reads `failed` as "nothing
+//! shipped, re-run it" and re-running would publish and restart a serving worker.
+//! [`evaluate`] is the single Rust reader of that contract: a
 //! slot whose receipt is absent, unreadable, bound to another slot or short of
 //! `state=verified` with a smoke result is reported as *unverified*, and the
 //! manager projects that verdict into its `/status` document instead of
@@ -88,8 +93,16 @@ pub const RELEASES_RELATIVE: &str = "data/releases";
 pub const STATE_STARTED: &str = "started";
 pub const STATE_PUBLISHED: &str = "published";
 pub const STATE_RESTARTING: &str = "restarting";
+/// Written only after the supervisor answered and `/api/health` reported the
+/// published digest: the restart happened, and only `smoke` stands between this
+/// and `verified`.
+pub const STATE_RESTARTED: &str = "restarted";
 pub const STATE_VERIFIED: &str = "verified";
 pub const STATE_FAILED: &str = "failed";
+/// A deploy that published and did not prove the release, with the published
+/// bytes live or unmeasurable — never "retry is safe", which is what `failed`
+/// means to a driver.
+pub const STATE_UNVERIFIED: &str = "unverified";
 pub const STATE_ROLLED_BACK: &str = "rolled-back";
 
 /// Reason codes shared with `scripts/deploy_receipt.sh`; the parity test fails

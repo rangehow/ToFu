@@ -367,7 +367,12 @@ test('a restart request that produced no status still fails the deploy', (t) => 
   assert.match(transcript, /Supervisor \/restart was not accepted/, 'the deploy names the refused phase');
 
   const receipt = readReceipt(fixture);
-  assert.equal(receipt.state, 'failed', 'the receipt records the failure');
+  // `failed` would read as "nothing shipped, retry it". This deploy PUBLISHED and
+  // then asked for a restart whose answer never arrived, so the bytes it published
+  // may well be serving: the honest state is `unverified`, and the retry rule that
+  // follows from it (`reverify-only`) is never a second publish + restart.
+  assert.equal(receipt.state, 'unverified', 'the receipt records the unmeasured restart, not `failed`');
+  assert.equal(receipt.retry?.policy, 'reverify-only', 'a retry re-derives the verdict instead of re-deploying');
   const states = historyStates(receipt);
   assert.ok(!states.includes('verified'), `an unconfirmed restart never verifies: ${states.join(' -> ')}`);
   discard(fixture);
@@ -383,7 +388,11 @@ test('a concatenated status is refused rather than matched against 200', (t) => 
 
   assert.equal(run.status, 1, `200000 is not an answer:\n${transcript}`);
   assert.match(transcript, /returned no HTTP status/, 'the corrupted capture is treated as no answer');
-  assert.equal(readReceipt(fixture).state, 'failed', 'the receipt records the failure');
+  // Not `failed`: the deploy published and asked for a restart, so a retry driver
+  // must not read this as "nothing shipped, publish it again".
+  const receipt = readReceipt(fixture);
+  assert.equal(receipt.state, 'unverified', 'the receipt records the unmeasured restart, not `failed`');
+  assert.equal(receipt.retry?.policy, 'reverify-only', 'a retry re-derives the verdict instead of re-deploying');
   discard(fixture);
 });
 

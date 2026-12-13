@@ -167,13 +167,19 @@ impl Fixture {
             "fail",
             "--release-dir",
             &slot_arg,
+            // The abort the verb exists for: the release DID go live (that is what
+            // the engine record below proves), so the receipt says `unverified` —
+            // `failed` is reserved for a deploy that measured nothing serving, and
+            // a retry driver reads it as "safe to re-run".
+            "--published-live",
+            "true",
             "--detail",
             "bookkeeping abort after the release went live",
         ]);
         assert!(failed.status.success(), "{}", report(&failed));
         assert_eq!(
             self.recorded()["state"],
-            json!("failed"),
+            json!("unverified"),
             "the fixture starts from the receipt reverify must re-derive"
         );
     }
@@ -375,7 +381,7 @@ fn a_plan_digest_cannot_stand_in_for_the_executing_engine() {
     );
     let after = fs::read_to_string(fixture.receipt_path()).unwrap();
     assert_eq!(before, after, "a refused reverify writes nothing at all");
-    assert_eq!(fixture.recorded()["state"], json!("failed"));
+    assert_eq!(fixture.recorded()["state"], json!("unverified"));
 }
 
 /// The pre-fix shape: the record carries only the manager's plan digest, which
@@ -423,7 +429,7 @@ fn a_dead_engine_pid_cannot_speak_for_the_published_digest() {
         "{}",
         report(&out)
     );
-    assert_eq!(fixture.recorded()["state"], json!("failed"));
+    assert_eq!(fixture.recorded()["state"], json!("unverified"));
 }
 
 /// The pid exists but belongs to a different process now (`processStartTime`

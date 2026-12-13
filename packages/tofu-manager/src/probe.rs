@@ -11,6 +11,7 @@
 use crate::json::Object;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use serde_json::{json, Value};
+use std::fmt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, OnceLock};
@@ -20,6 +21,43 @@ pub const HTTP_PROBE_RESPONSE_LIMIT: usize = 64 * 1024;
 /// The SPA shell is HTML and can exceed the JSON envelope bound (the index is
 /// roughly 300 KiB). Read a bounded prefix large enough to contain its head.
 pub const HTTP_PROBE_TEXT_LIMIT: usize = 1024 * 1024;
+
+/// Why a loopback probe produced no answer.
+///
+/// The two arms are different facts and a gate must not merge them: a refused
+/// connection is *positive proof* that nothing listens on the port (no request
+/// can be accepted there), while a timeout, a reset or an unparseable answer
+/// proves nothing at all about what the peer is doing. Collapsing them into one
+/// `Err(String)` is how "could not measure" becomes "measured zero".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbeFailure {
+    /// The connect was refused (`ECONNREFUSED`): nothing is listening.
+    Refused { detail: String },
+    /// No proof either way: timeout, reset, TLS failure, or a body that is not a
+    /// JSON object.
+    Unreached { detail: String },
+}
+
+impl ProbeFailure {
+    /// The peer refused the connection, so nothing can be accepted on that port.
+    pub fn is_refused(&self) -> bool {
+        matches!(self, Self::Refused { .. })
+    }
+
+    fn unreached(detail: impl Into<String>) -> Self {
+        Self::Unreached {
+            detail: detail.into(),
+        }
+    }
+}
+
+impl fmt::Display for ProbeFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused { detail } | Self::Unreached { detail } => formatter.write_str(detail),
+        }
+    }
+}
 
 fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
@@ -112,6 +150,13 @@ pub fn get_json(port: u16, path: &str, timeout: f64) -> Result<(u16, Object), St
     get_json_over(port, path, timeout, "http")
 }
 
+/// [`get_json`], keeping the difference between "nothing listens" and "no
+/// answer": the restart gate releases a boot hold on the first and must never
+/// read the second as a measurement (see `http::FrontDoorProof`).
+pub fn get_json_proof(port: u16, path: &str, timeout: f64) -> Result<(u16, Object), ProbeFailure> {
+    get_json_over_proof(port, path, timeout, "http")
+}
+
 /// One bounded GET on loopback over `scheme` (`http` or `https`).
 pub fn get_json_over(
     port: u16,
@@ -119,6 +164,16 @@ pub fn get_json_over(
     timeout: f64,
     scheme: &str,
 ) -> Result<(u16, Object), String> {
+    get_json_over_proof(port, path, timeout, scheme).map_err(|error| error.to_string())
+}
+
+/// [`get_json_over`], with the failure's kind preserved.
+pub fn get_json_over_proof(
+    port: u16,
+    path: &str,
+    timeout: f64,
+    scheme: &str,
+) -> Result<(u16, Object), ProbeFailure> {
     let (status, body) = get_body_over(
         port,
         path,
@@ -127,7 +182,7 @@ pub fn get_json_over(
         "application/json",
         HTTP_PROBE_RESPONSE_LIMIT,
     )?;
-    let text = String::from_utf8(body).map_err(|e| e.to_string())?;
+    let text = String::from_utf8(body).map_err(|e| ProbeFailure::unreached(e.to_string()))?;
     let text = if text.trim().is_empty() {
         "{}".to_owned()
     } else {
@@ -135,8 +190,10 @@ pub fn get_json_over(
     };
     match serde_json::from_str::<Value>(&text) {
         Ok(Value::Object(map)) => Ok((status, map)),
-        Ok(_) => Err("probe response must be a JSON object".into()),
-        Err(error) => Err(error.to_string()),
+        Ok(_) => Err(ProbeFailure::unreached(
+            "probe response must be a JSON object",
+        )),
+        Err(error) => Err(ProbeFailure::unreached(error.to_string())),
     }
 }
 
@@ -157,7 +214,8 @@ pub fn get_text_over(
         scheme,
         "text/html,application/json;q=0.9,*/*;q=0.8",
         HTTP_PROBE_TEXT_LIMIT,
-    )?;
+    )
+    .map_err(|error| error.to_string())?;
     Ok((status, String::from_utf8(body).map_err(|e| e.to_string())?))
 }
 
@@ -166,13 +224,22 @@ pub fn get_text_over(
 /// answer an existing route with a large HTML or JSON body. Read only through
 /// the header terminator and drop the connection.
 fn get_status_over(port: u16, path: &str, timeout: f64, scheme: &str) -> Result<u16, String> {
+    get_status_over_proof(port, path, timeout, scheme).map_err(|error| error.to_string())
+}
+
+fn get_status_over_proof(
+    port: u16,
+    path: &str,
+    timeout: f64,
+    scheme: &str,
+) -> Result<u16, ProbeFailure> {
     let mut stream = connect_stream(port, timeout, scheme)?;
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
     stream
         .write_all(request.as_bytes())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ProbeFailure::unreached(e.to_string()))?;
     let mut raw = Vec::new();
     let mut buffer = [0u8; 8192];
     loop {
@@ -190,40 +257,59 @@ fn get_status_over(port: u16, path: &str, timeout: f64, scheme: &str) -> Result<
                         .next()
                         .and_then(|line| line.split_whitespace().nth(1))
                         .and_then(|code| code.parse().ok())
-                        .ok_or_else(|| "probe response has no status line".to_owned());
+                        .ok_or_else(|| {
+                            ProbeFailure::unreached("probe response has no status line")
+                        });
                 }
                 if raw.len() > HTTP_PROBE_RESPONSE_LIMIT {
-                    return Err(format!(
+                    return Err(ProbeFailure::unreached(format!(
                         "probe response headers exceed {HTTP_PROBE_RESPONSE_LIMIT} bytes"
-                    ));
+                    )));
                 }
             }
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(ProbeFailure::unreached(error.to_string())),
         }
     }
-    Err("probe response has no header terminator".into())
+    Err(ProbeFailure::unreached(
+        "probe response has no header terminator",
+    ))
 }
 
 trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
 
-fn connect_stream(port: u16, timeout: f64, scheme: &str) -> Result<Box<dyn ReadWrite>, String> {
+fn connect_stream(
+    port: u16,
+    timeout: f64,
+    scheme: &str,
+) -> Result<Box<dyn ReadWrite>, ProbeFailure> {
     let address: SocketAddr = ([127, 0, 0, 1], port).into();
     let duration = Duration::from_secs_f64(timeout.max(0.05));
-    let stream = TcpStream::connect_timeout(&address, duration).map_err(|e| e.to_string())?;
+    let stream = TcpStream::connect_timeout(&address, duration).map_err(|error| {
+        // Only `ECONNREFUSED` is proof that no peer exists on the port. A
+        // timeout or an unreachable route proves nothing: the peer may be up
+        // and simply not answering.
+        if error.kind() == std::io::ErrorKind::ConnectionRefused {
+            ProbeFailure::Refused {
+                detail: error.to_string(),
+            }
+        } else {
+            ProbeFailure::unreached(error.to_string())
+        }
+    })?;
     let _ = stream.set_nodelay(true);
     stream
         .set_read_timeout(Some(duration))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ProbeFailure::unreached(e.to_string()))?;
     stream
         .set_write_timeout(Some(duration))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ProbeFailure::unreached(e.to_string()))?;
     if scheme == "https" {
         let connection = rustls::ClientConnection::new(
-            tls_config()?,
+            tls_config().map_err(ProbeFailure::unreached)?,
             ServerName::IpAddress(std::net::Ipv4Addr::LOCALHOST.into()),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ProbeFailure::unreached(e.to_string()))?;
         return Ok(Box::new(rustls::StreamOwned::new(connection, stream)));
     }
     Ok(Box::new(stream))
@@ -236,7 +322,7 @@ fn get_body_over(
     scheme: &str,
     accept: &str,
     limit: usize,
-) -> Result<(u16, Vec<u8>), String> {
+) -> Result<(u16, Vec<u8>), ProbeFailure> {
     let mut stream = connect_stream(port, timeout, scheme)?;
     read_response(&mut *stream, port, path, accept, limit)
 }
@@ -247,13 +333,13 @@ fn read_response(
     path: &str,
     accept: &str,
     limit: usize,
-) -> Result<(u16, Vec<u8>), String> {
+) -> Result<(u16, Vec<u8>), ProbeFailure> {
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: {accept}\r\nConnection: close\r\n\r\n"
     );
     stream
         .write_all(request.as_bytes())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ProbeFailure::unreached(e.to_string()))?;
     let mut raw = Vec::new();
     let mut buffer = [0u8; 8192];
     loop {
@@ -266,33 +352,37 @@ fn read_response(
             Ok(read) => {
                 raw.extend_from_slice(&buffer[..read]);
                 if raw.len() > limit + 16 * 1024 {
-                    return Err(format!("probe response exceeds {limit} bytes"));
+                    return Err(ProbeFailure::unreached(format!(
+                        "probe response exceeds {limit} bytes"
+                    )));
                 }
             }
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(ProbeFailure::unreached(error.to_string())),
         }
     }
     let header_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or("probe response has no header terminator")?;
+        .ok_or_else(|| ProbeFailure::unreached("probe response has no header terminator"))?;
     let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
     let status: u16 = head
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse().ok())
-        .ok_or("probe response has no status line")?;
+        .ok_or_else(|| ProbeFailure::unreached("probe response has no status line"))?;
     let chunked = head.lines().any(|line| {
         line.to_ascii_lowercase().starts_with("transfer-encoding:")
             && line.to_ascii_lowercase().contains("chunked")
     });
     let mut body = raw[header_end + 4..].to_vec();
     if chunked {
-        body = decode_chunked(&body)?;
+        body = decode_chunked(&body).map_err(ProbeFailure::unreached)?;
     }
     if body.len() > limit {
-        return Err(format!("probe response exceeds {limit} bytes"));
+        return Err(ProbeFailure::unreached(format!(
+            "probe response exceeds {limit} bytes"
+        )));
     }
     Ok((status, body))
 }

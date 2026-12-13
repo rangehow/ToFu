@@ -330,6 +330,58 @@ pub fn restart_quiesce_poll_s() -> f64 {
     env_seconds(RESTART_QUIESCE_POLL_ENV, RESTART_QUIESCE_DEFAULT_POLL_S)
 }
 
+/// What asking the front door's `GET /health/quiescence` proved.
+///
+/// Three outcomes, named, because two of them used to be one `Option`:
+/// `None` meant both "nothing is listening" and "I could not read it", and the
+/// boot-release guard read that `None` as zero (`unwrap_or(0)`). The first is
+/// proof that no attempt can be accepted; the second proves nothing at all and
+/// must never release a hold. This is the doctrine
+/// [`RestartTriggerObservation::combine_with_record`] already applies to the
+/// engine — `None` is unknown, unknown is never quiet — now applied to the front
+/// door.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontDoorProof {
+    /// The front door answered `2xx` with an integer `in_flight`: a measurement.
+    Counted(usize),
+    /// Nothing can be accepted on the port the worker record names: the connect
+    /// was refused (`ECONNREFUSED`), or the record names no port at all. Positive
+    /// proof that the front door holds no attempt — the signature of an
+    /// incarnation that has not bound yet.
+    Refused,
+    /// The front door may be up and its count is unavailable: a non-`2xx` status
+    /// (even one whose body claims a count), a timeout, or a `2xx` body without
+    /// an integer `in_flight`. No proof either way.
+    Unknown,
+}
+
+impl FrontDoorProof {
+    /// The measured count, when there was a measurement.
+    pub fn count(self) -> Option<usize> {
+        match self {
+            Self::Counted(count) => Some(count),
+            Self::Refused | Self::Unknown => None,
+        }
+    }
+
+    /// How the restart record names this proof (`counted` | `refused` |
+    /// `unknown`), so a reader can tell "I looked and it was zero" from "I could
+    /// not look".
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Counted(_) => "counted",
+            Self::Refused => "refused",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// This proof can carry a release: it measured zero attempts, or it proved no
+    /// attempt can be accepted on the port.
+    fn proves_nothing_in_flight(self) -> bool {
+        matches!(self, Self::Counted(0) | Self::Refused)
+    }
+}
+
 /// One observation of the serving worker's live work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RestartTriggerObservation {
@@ -337,8 +389,9 @@ pub struct RestartTriggerObservation {
     pub quiet: bool,
     /// Attempts in flight, taken from the largest count any source reported.
     pub in_flight: Option<usize>,
-    /// Attempts the front door reported on `GET /health/quiescence`.
-    pub front_door_in_flight: Option<usize>,
+    /// What the front door proved on `GET /health/quiescence` (see
+    /// [`FrontDoorProof`]: a count, a refusal, or no proof).
+    pub front_door: FrontDoorProof,
     /// Attempts the engine itself reported (`activeTurns` on its resident control
     /// surface).
     pub engine_in_flight: Option<usize>,
@@ -379,7 +432,7 @@ impl RestartTriggerObservation {
     ///   time, never work.
     /// * **no source at all** — the caller reports [`RestartProbe::NotServing`] for a
     ///   worker that is not running, never a guessed zero.
-    pub fn combine(front_door: Option<(bool, Option<usize>)>, engine: Option<usize>) -> Self {
+    pub fn combine(front_door: FrontDoorProof, engine: Option<usize>) -> Self {
         Self::combine_with_record(front_door, engine, None)
     }
 
@@ -390,21 +443,20 @@ impl RestartTriggerObservation {
     /// "unreadable engine" that must fail closed — it is an engine that has
     /// nothing to settle yet.
     pub fn combine_with_record(
-        front_door: Option<(bool, Option<usize>)>,
+        front_door: FrontDoorProof,
         engine: Option<usize>,
         engine_record: Option<EngineRecordState>,
     ) -> Self {
-        let front_door_in_flight = front_door.and_then(|(_, count)| count);
         Self {
             // Only the engine can say zero. `None` is unknown, and unknown is
             // never quiet.
             quiet: engine == Some(0),
             // Unknown while the engine is unobservable: the front door's count is
             // the constant that never measured the registry, so it is reported as
-            // `front_door_in_flight` (forensics only) and never as the attempt
-            // count the restart is released on.
+            // `front_door` (forensics only) and never as the attempt count the
+            // restart is released on.
             in_flight: engine,
-            front_door_in_flight,
+            front_door,
             engine_in_flight: engine,
             engine_record,
         }
@@ -416,6 +468,12 @@ impl RestartTriggerObservation {
     /// Fail closed where it matters: any front-door count above zero outranks the
     /// record, so a pre-serving record can never shorten a hold over work some
     /// source can see.
+    ///
+    /// The release rests on a *proof*, never on the absence of an answer: a
+    /// counted zero or a refused port
+    /// ([`FrontDoorProof::proves_nothing_in_flight`]). An unmeasurable front door
+    /// is `unknown`, and unknown holds the full budget — `unwrap_or(0)` here is
+    /// how "could not measure" became "nothing in flight".
     fn is_booting_with_nothing_to_settle(&self) -> bool {
         if !self
             .engine_record
@@ -423,7 +481,7 @@ impl RestartTriggerObservation {
         {
             return false;
         }
-        self.engine_in_flight.is_none() && self.front_door_in_flight.unwrap_or(0) == 0
+        self.engine_in_flight.is_none() && self.front_door.proves_nothing_in_flight()
     }
 }
 
@@ -499,12 +557,13 @@ pub struct RestartTriggerDecision {
     pub in_flight_at_start: Option<usize>,
     /// Attempts in flight at the last observation.
     pub in_flight_at_release: Option<usize>,
-    /// The front door's count on the first observation (its blind source).
-    pub front_door_at_start: Option<usize>,
+    /// What the front door proved on the first observation: the count it
+    /// reported, its refusal, or nothing at all (its blind source).
+    pub front_door_at_start: FrontDoorProof,
     /// The engine's own count on the first observation (the source of truth).
     pub engine_at_start: Option<usize>,
-    /// The front door's count at the last observation.
-    pub front_door_at_release: Option<usize>,
+    /// What the front door proved at the last observation.
+    pub front_door_at_release: FrontDoorProof,
     /// The engine's own count at the last observation.
     pub engine_at_release: Option<usize>,
     /// The engine record's own lifecycle word at the last observation, when it said
@@ -617,9 +676,15 @@ impl RestartTriggerDecision {
             "maxWaitClampedFromS": self.max_wait_clamped_from,
             "inFlightAtStart": self.in_flight_at_start,
             "inFlightAtRelease": self.in_flight_at_release,
-            "frontDoorAtStart": self.front_door_at_start,
+            // The count only when it was measured, and the proof beside it: a
+            // reader can tell "I looked and it was zero" (`counted` + `0`) from
+            // "I could not look" (`unknown` + `null`) and from "nothing can be
+            // accepted on that port" (`refused` + `null`).
+            "frontDoorAtStart": self.front_door_at_start.count(),
+            "frontDoorProof": self.front_door_at_start.as_str(),
             "engineAtStart": self.engine_repr(false),
-            "frontDoorAtRelease": self.front_door_at_release,
+            "frontDoorAtRelease": self.front_door_at_release.count(),
+            "frontDoorProofAtRelease": self.front_door_at_release.as_str(),
             "engineAtRelease": self.engine_repr(true),
             "engineRecordState": self.engine_record_at_release.map(EngineRecordState::as_str),
             "probes": self.probes,
@@ -661,15 +726,21 @@ impl RestartTriggerDecision {
             None if self.outcome == "engine-not-ready" => "not-ready".to_owned(),
             None => "unknown".to_owned(),
         };
+        let front_door = |proof: FrontDoorProof| match proof {
+            FrontDoorProof::Counted(count) => count.to_string(),
+            FrontDoorProof::Refused => "refused".to_owned(),
+            FrontDoorProof::Unknown => "unknown".to_owned(),
+        };
         format!(
-            "door={} cause={} actor={} outcome={} observed={} observedSkipReason={} frontDoor={} engine={} engineAtRelease={} engineRecordState={} inFlightAtStart={} inFlightAtRelease={} waitedS={:.1} heldForS={:.1} maxWaitS={:.1} maxWaitClampedFromS={} maxWaitCeilingS={} settlement={}",
+            "door={} cause={} actor={} outcome={} observed={} observedSkipReason={} frontDoor={} frontDoorProof={} engine={} engineAtRelease={} engineRecordState={} inFlightAtStart={} inFlightAtRelease={} waitedS={:.1} heldForS={:.1} maxWaitS={:.1} maxWaitClampedFromS={} maxWaitCeilingS={} settlement={}",
             self.door.as_str(),
             self.cause,
             self.actor,
             self.outcome,
             self.observed,
             self.observed_skip_reason.as_deref().unwrap_or("none"),
-            count(self.front_door_at_start),
+            front_door(self.front_door_at_start),
+            self.front_door_at_start.as_str(),
             engine(self.engine_at_start),
             engine(self.engine_at_release),
             self.engine_record_at_release
@@ -817,9 +888,11 @@ where
         max_wait_clamped_from: budget.clamped().then_some(budget.requested_s),
         in_flight_at_start: None,
         in_flight_at_release: None,
-        front_door_at_start: None,
+        // Nothing was asked yet: `unknown`, never a zero the gate could later
+        // mistake for a measurement.
+        front_door_at_start: FrontDoorProof::Unknown,
         engine_at_start: None,
-        front_door_at_release: None,
+        front_door_at_release: FrontDoorProof::Unknown,
         engine_at_release: None,
         engine_record_at_release: None,
         probes: 0,
@@ -863,11 +936,11 @@ where
                 // must stay the *start* sample, never the latest one.
                 if decision.probes == 1 {
                     decision.in_flight_at_start = observation.in_flight;
-                    decision.front_door_at_start = observation.front_door_in_flight;
+                    decision.front_door_at_start = observation.front_door;
                     decision.engine_at_start = observation.engine_in_flight;
                 }
                 decision.in_flight_at_release = observation.in_flight;
-                decision.front_door_at_release = observation.front_door_in_flight;
+                decision.front_door_at_release = observation.front_door;
                 decision.engine_at_release = observation.engine_in_flight;
                 decision.engine_record_at_release = observation.engine_record;
                 // The deferred door's `0` budget: the one observation it owes is
@@ -1520,24 +1593,7 @@ impl Server {
         front_door_port: u16,
         engine_record: &Object,
     ) -> RestartProbe {
-        let front_door = if front_door_port == 0 {
-            None
-        } else {
-            probe::get_json(front_door_port, "/health/quiescence", 2.0)
-                .ok()
-                .filter(|(code, _)| *code == 200)
-                .map(|(_, payload)| {
-                    let in_flight = ["in_flight", "inFlight", "activeTurns"]
-                        .into_iter()
-                        .find_map(|key| payload.get(key).and_then(Value::as_u64))
-                        .map(|count| usize::try_from(count).unwrap_or(usize::MAX));
-                    let quiet = ["quiet", "quiescent"]
-                        .into_iter()
-                        .find_map(|key| payload.get(key).and_then(Value::as_bool))
-                        .unwrap_or(in_flight == Some(0));
-                    (quiet, in_flight)
-                })
-        };
+        let front_door = Self::observe_front_door(front_door_port);
         // The record's own lifecycle word, beside the count it may or may not
         // answer with: `starting`/`booting` is the manager's pre-`bind` record and
         // proves this incarnation has published no attempt, while `ready` is an
@@ -1558,6 +1614,41 @@ impl Server {
             engine,
             engine_state,
         ))
+    }
+
+    /// What the front door proved on one probe: a count, a refusal, or nothing.
+    ///
+    /// The three outcomes are kept apart because the gate releases a boot hold on
+    /// two of them and must never read the third as a zero:
+    ///
+    /// * `2xx` with an integer `in_flight` → [`FrontDoorProof::Counted`]. The body's
+    ///   own `quiet`/`quiescent` booleans are not read: the front host answers them
+    ///   as constants (`{"quiet":true,"quiescent":true,"in_flight":0}`), so only
+    ///   the integer is evidence.
+    /// * a refused connect (or no port at all) → [`FrontDoorProof::Refused`]:
+    ///   positive proof no attempt can be accepted on that port.
+    /// * anything else → [`FrontDoorProof::Unknown`]: a non-`2xx` (a `500` whose
+    ///   body claims `in_flight:3` is not a measurement — the front door is up and
+    ///   its real count may be above zero), a timeout (the 2 s probe accepted the
+    ///   connection and never answered), or a `2xx` body with no integer
+    ///   `in_flight` (a bare `{}` is not a count of zero).
+    fn observe_front_door(front_door_port: u16) -> FrontDoorProof {
+        if front_door_port == 0 {
+            // The worker record names no port: nothing can be accepted there,
+            // which is the same fact as a refused connect.
+            return FrontDoorProof::Refused;
+        }
+        match probe::get_json_proof(front_door_port, "/health/quiescence", 2.0) {
+            Ok((200, payload)) => ["in_flight", "inFlight", "activeTurns"]
+                .into_iter()
+                .find_map(|key| payload.get(key).and_then(Value::as_u64))
+                .map(|count| FrontDoorProof::Counted(usize::try_from(count).unwrap_or(usize::MAX)))
+                .unwrap_or(FrontDoorProof::Unknown),
+            // A non-2xx is not a count, whatever its body says.
+            Ok((_status, _payload)) => FrontDoorProof::Unknown,
+            Err(error) if error.is_refused() => FrontDoorProof::Refused,
+            Err(_) => FrontDoorProof::Unknown,
+        }
     }
 
     fn reload_candidate_executable(&self, expected_fingerprint: Option<&str>) -> PathBuf {

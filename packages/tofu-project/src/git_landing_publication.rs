@@ -162,6 +162,7 @@ impl Default for LandingState {
 }
 
 /// The named outcome an attempt reports when it withdraws its own record.
+// landing-fix: f16332b68 aborted-before-mutation
 const ABORTED_NOTE: &str = "state=aborted-before-mutation: no planned path, index byte or ref \
 changed and the pending landing record was withdrawn, so this landing needs no recovery";
 

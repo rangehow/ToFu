@@ -105,6 +105,11 @@ fn sample_staged_pipeline() -> StagedPipelineSpec {
                         role: Some("invariant".to_string()),
                     },
                     DiagramBlock {
+                        title: "Mass Anchor".to_string(),
+                        subtitle: Some("Exact softmax mass".to_string()),
+                        role: Some("invariant".to_string()),
+                    },
+                    DiagramBlock {
                         title: "Energy Gauge".to_string(),
                         subtitle: Some("Closed-form bound".to_string()),
                         role: Some("novel".to_string()),
@@ -727,7 +732,7 @@ fn sample_algorithm() -> AlgorithmSpec {
 fn sample_takeaway_box() -> TakeawayBoxSpec {
     TakeawayBoxSpec {
         title: "Key Insight".to_string(),
-        body: "Long-context retrieval collapse stems from breaking Gram conservation $\\mathbf{K}_e^\\top \\mathbf{V}_e$ rather than low local attention scores; rank-$r$ spectral folding preserves 96.8% of Full-KV accuracy at 12.5% memory.".to_string(),
+        body: "Long-context retrieval collapse stems from breaking Gram conservation $\\mathbf{K}_e^\\top \\mathbf{V}_e$ rather than low local attention scores; by Theorem~\\ref{thm:gram}, \\textsc{SpecFold} preserves 96.8% of Full-KV accuracy at 12.5% memory.".to_string(),
         tone: Some("insight".to_string()),
     }
 }

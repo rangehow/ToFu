@@ -85,6 +85,79 @@ pub fn tex_escape_math_aware(text: &str) -> String {
             i += 2;
             continue;
         }
+        // Preserve non-breaking tie `~` immediately preceding a LaTeX reference/citation
+        // (e.g. `Theorem~\ref{thm:bound}`, `Eq.~\eqref{eq:fold}`) instead of `\textasciitilde{}`.
+        if ch == '~' && i + 1 < n && chars[i + 1] == '\\' {
+            let rest: String = chars[i + 2..(i + 12).min(n)].iter().collect();
+            if rest.starts_with("ref{")
+                || rest.starts_with("eqref{")
+                || rest.starts_with("autoref{")
+                || rest.starts_with("cref{")
+                || rest.starts_with("Cref{")
+                || rest.starts_with("cite")
+            {
+                out.push('~');
+                i += 1;
+                continue;
+            }
+        }
+        // Preserve safe inline LaTeX cross-references and formatting macros (`\ref{...}`,
+        // `\eqref{...}`, `\citep{...}`, `\citet{...}`, `\cite{...}`, `\textsc{...}`, `\emph{...}`,
+        // `\textbf{...}`, `\textit{...}`) inside takeaway boxes, case studies, and captions.
+        if ch == '\\' && i + 1 < n && chars[i + 1].is_ascii_alphabetic() {
+            let mut k = i + 1;
+            while k < n && chars[k].is_ascii_alphabetic() {
+                k += 1;
+            }
+            let cmd: String = chars[i + 1..k].iter().collect();
+            let is_ident_cmd = matches!(
+                cmd.as_str(),
+                "ref" | "eqref" | "autoref" | "cref" | "Cref" | "cite" | "citep" | "citet"
+            );
+            let is_style_cmd = matches!(cmd.as_str(), "textsc" | "emph" | "textbf" | "textit");
+            if (is_ident_cmd || is_style_cmd) && k < n && chars[k] == '{' {
+                let mut depth = 0usize;
+                let mut m = k;
+                let mut close = None;
+                while m < n {
+                    if chars[m] == '\n' {
+                        break;
+                    }
+                    if chars[m] == '\\' && m + 1 < n {
+                        m += 2;
+                        continue;
+                    }
+                    if chars[m] == '{' {
+                        depth += 1;
+                    } else if chars[m] == '}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(m);
+                            break;
+                        }
+                    }
+                    m += 1;
+                }
+                if let Some(end_brace) = close {
+                    let inner: String = chars[k + 1..end_brace].iter().collect();
+                    if is_ident_cmd {
+                        out.push('\\');
+                        out.push_str(&cmd);
+                        out.push('{');
+                        out.push_str(&inner);
+                        out.push('}');
+                    } else {
+                        out.push('\\');
+                        out.push_str(&cmd);
+                        out.push('{');
+                        out.push_str(&tex_escape_math_aware(&inner));
+                        out.push('}');
+                    }
+                    i = end_brace + 1;
+                    continue;
+                }
+            }
+        }
         // Raw LaTeX line break `\\` inside a single-line label would trigger
         // `! LaTeX Error: There's no line here to end.` inside unaligned TikZ nodes;
         // collapse to a clean space.
@@ -2632,6 +2705,7 @@ pub fn render_staged_pipeline_tex(spec: &StagedPipelineSpec) -> String {
     let mut stage_fit_lists: Vec<(String, String)> = Vec::new();
     let mut stage_anchors: Vec<String> = Vec::new();
     let mut min_y = 0.0_f64;
+    let mut max_top_y = f64::NEG_INFINITY;
 
     for (sidx, stage) in spec.stages.iter().take(n_stages).enumerate() {
         let x = (sidx as f64) * step_x;
@@ -2655,6 +2729,7 @@ pub fn render_staged_pipeline_tex(spec: &StagedPipelineSpec) -> String {
             }
         }
         let top_y = ((n_blocks as f64 - 1.0) * 0.5) * row_gap + box_h * 0.5 + 0.48;
+        max_top_y = max_top_y.max(top_y);
         let hdr = format!("sh{sidx}");
         out.push_str(&format!(
             "  \\node[font=\\sffamily\\scriptsize\\bfseries, color=tofuPrimary, anchor=center] ({hdr}) at ({x:.2}, {top_y:.2}) {{{}}};\n",
@@ -2706,8 +2781,15 @@ pub fn render_staged_pipeline_tex(spec: &StagedPipelineSpec) -> String {
         if from_idx < stage_anchors.len() && to_idx < stage_anchors.len() && from_idx != to_idx {
             let from_box = &stage_anchors[from_idx];
             let to_box = &stage_anchors[to_idx];
+            // Route overhead skip strictly above the tallest stage container so tall middle stages
+            // (e.g. a 3-block stage between 2-block stages) are never intersected by the skip line!
+            let skip_y = if max_top_y.is_finite() {
+                max_top_y + 0.92
+            } else {
+                2.50
+            };
             out.push_str(&format!(
-                "  \\draw[skipArrow] ({from_box}.north) -- ++(0, 0.56) -| node[pos=0.25, above, font=\\sffamily\\scriptsize\\bfseries, color=tofuPrimary] {{{}}} ({to_box}.north);\n",
+                "  \\draw[skipArrow] ({from_box}.north) -- ({from_box}.north |- 0,{skip_y:.2}) -- node[midway, above=2pt, font=\\sffamily\\scriptsize\\bfseries, color=tofuPrimary] {{{}}} ({to_box}.north |- 0,{skip_y:.2}) -- ({to_box}.north);\n",
                 tex_escape_math_aware(skip_label)
             ));
         }
@@ -4310,6 +4392,12 @@ mod tests {
         }))
         .unwrap();
         assert!(render_booktabs_table_tex(&tab).contains("\\textbf{Ours}"));
+
+        // Live LaTeX cross-references and formatting macros inside takeaway boxes must stay live!
+        assert_eq!(
+            tex_escape_math_aware(r"See Theorem~\ref{thm:bound} and \textsc{SpecFold} (96.8%)."),
+            r"See Theorem~\ref{thm:bound} and \textsc{SpecFold} (96.8\%)."
+        );
 
         // Already-escaped `\%`, `\&`, `\_` in JSON labels must NOT double-escape to `\textbackslash{}\%`!
         assert_eq!(

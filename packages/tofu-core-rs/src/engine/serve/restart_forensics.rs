@@ -44,10 +44,19 @@
 //! Schema compatibility: `verdict` / `reason` keep their meaning and the record
 //! keeps `version` / `recentStartMs`; new keys (`exitCode`, `signal`, `panic`,
 //! `observedBy`, `finishedAtMs`, `hint`, `previousRun`, `inFlight`,
-//! `placeholder`, `shuttingDown`, `intent`, `shutdownRequestedAtMs`) are
-//! additive.
+//! `placeholder`, `shuttingDown`, `intent`, `shutdownRequestedAtMs`, and the
+//! bounded boot-side `recentRuns` outcome history) are additive.
 
 use super::*;
+
+/// The recorded `lastRun.reason` of a stop that was asked for and whose drain
+/// never finished inside the budget it ran under.
+///
+/// It is deliberately **`clean`**, not a crash: the process ended because
+/// someone stopped it. What went wrong is that the drain did not complete, which
+/// is a hang signature the separate
+/// [`super::DRAIN_TIMEOUT_REPEAT_GUARD`] guard counts — never this module.
+pub(super) const DRAIN_TIMEOUT_REASON: &str = "shutdown_intent_drain_timeout";
 
 /// Captured Rust panic evidence (message + source location).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -303,7 +312,7 @@ pub(super) fn settle_shutdown_intent_run(
     settled.insert(
         "reason".into(),
         json!(if drain_timed_out {
-            "shutdown_intent_drain_timeout"
+            DRAIN_TIMEOUT_REASON
         } else {
             "stopped_for_restart"
         }),

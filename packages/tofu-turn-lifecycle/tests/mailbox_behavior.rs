@@ -284,7 +284,7 @@ fn prepared_message_identity_is_deterministic_and_body_bound() {
 }
 
 #[test]
-fn restart_pause_reason_guards_storm_and_manual_shutdown_only() {
+fn restart_pause_reason_guards_storm_manual_shutdown_and_repeated_unfinished_stops() {
     // Storm takes precedence; the writer (engine serve) persists a bool.
     let storm = restart_session::pause_reason(&json!({
         "restart_storm": true, "verdict": "clean", "reason": "manual"
@@ -308,4 +308,47 @@ fn restart_pause_reason_guards_storm_and_manual_shutdown_only() {
     // Non-object shutdown records never pause (and never panic).
     assert_eq!(restart_session::pause_reason(&Value::Null), None);
     assert_eq!(restart_session::pause_reason(&json!("clean")), None);
+}
+
+#[test]
+fn restart_pause_reason_names_unfinished_stops_without_calling_them_crashes() {
+    // Stops that keep not finishing are their own guard, and it only applies to
+    // that shape: a plain clean stop stays silent.
+    let repeat = restart_session::pause_reason(&json!({
+        "restart_storm": false,
+        "verdict": "clean",
+        "reason": "shutdown_intent_drain_timeout",
+        "drain_timeout_repeat": true,
+    }))
+    .expect("repeated unfinished stops pause auto-resume");
+    assert_eq!(repeat["guard"], "drain_timeout_repeat");
+    assert_ne!(repeat["guard"], "restart_storm", "{repeat}");
+    let reason = repeat["reason"].as_str().unwrap_or_default().to_lowercase();
+    assert!(
+        reason.contains("asked to stop") && reason.contains("draining"),
+        "the reason must state the honest shape: {repeat}"
+    );
+    for forbidden in ["crash", "crash loop"] {
+        assert!(
+            !reason.contains(forbidden),
+            "a drain that did not finish is not a crash, so {forbidden:?} must not appear: {repeat}"
+        );
+    }
+    // One unfinished stop is not a pattern.
+    assert_eq!(
+        restart_session::pause_reason(&json!({
+            "verdict": "clean",
+            "reason": "shutdown_intent_drain_timeout",
+            "drain_timeout_repeat": false,
+        })),
+        None
+    );
+    let unresolved = restart_session::pause_reason(&json!({
+        "verdict": "clean",
+        "reason": "shutdown_intent_drain_timeout",
+    }));
+    assert!(
+        unresolved.is_none(),
+        "an absent flag never pauses: {unresolved:?}"
+    );
 }

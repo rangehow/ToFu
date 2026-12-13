@@ -109,6 +109,18 @@ pub fn pause_reason(previous_shutdown: &Value) -> Option<Value> {
             "reason": "manual shutdown: the owner stopped the server, so nothing resumes by itself",
         }));
     }
+    // A second, separately named guard for a different shape: stops that were
+    // asked for and never finished draining. It is deliberately worded as a
+    // hang, not a crash loop — a drain timeout is a `clean` stop, and calling it
+    // a crash is the lie the three-state settlement removed. Nothing is lost by
+    // keeping it out of `restart_storm`: the two never share evidence (a drain
+    // timeout is `clean`, which the crash gate skips by design).
+    if obj.get("drain_timeout_repeat").is_some_and(is_truthy) {
+        return Some(json!({
+            "guard": "drain_timeout_repeat",
+            "reason": "repeated unfinished stops: the engine was asked to stop and did not finish draining, over and over, so automatic resume stands down and cannot re-run paid turns into it; Continue it once a stop finishes draining again",
+        }));
+    }
     None
 }
 

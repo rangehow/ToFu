@@ -37,7 +37,9 @@ use super::vfx::{apply_vfx, ProceduralVfx};
 
 fn temp_test_dir(tag: &str) -> std::path::PathBuf {
     let base = std::env::temp_dir().join(format!("tofu-cinema-test-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    if base.exists() {
+        std::fs::remove_dir_all(&base).expect("clear stale temp test dir");
+    }
     std::fs::create_dir_all(&base).expect("create temp test dir");
     base
 }
@@ -188,7 +190,7 @@ fn anchor_lock_detects_parabola_and_locks_crest_under_half_percent() {
     assert!(ff_out.is_file());
     assert_eq!(ff["framing_binding_digest"].as_str().unwrap().len(), 64);
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
 }
 
 #[test]
@@ -338,7 +340,7 @@ fn forensics_detects_cuts_polarity_flip_and_glitches() {
     );
     assert!(cuts[0]["crest_jump_pct"].as_f64().unwrap() < 1.0);
     assert!(cuts[0]["edge_match"].as_f64().unwrap() > 0.8);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
 }
 
 #[test]
@@ -435,7 +437,12 @@ fn vfx_is_deterministic_on_arbitrary_seek_and_compositor_renders_cutlist() {
     // Immutable cutlist snapshot + refusal on duplicate version + diff on v2
     let snap1 = save_versioned_cutlist(&dir, &cutlist, "initial rough cut").unwrap();
     assert_eq!(snap1["version"], 1);
-    assert!(save_versioned_cutlist(&dir, &cutlist, "overwrite attempt").is_err());
+    let overwrite_err = save_versioned_cutlist(&dir, &cutlist, "overwrite attempt").unwrap_err();
+    assert_eq!(overwrite_err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(
+        overwrite_err.to_string().contains("increment version to 2"),
+        "{overwrite_err}"
+    );
 
     let mut cutlist_v2 = cutlist.clone();
     cutlist_v2.version = 2;
@@ -482,7 +489,7 @@ fn vfx_is_deterministic_on_arbitrary_seek_and_compositor_renders_cutlist() {
     assert!(png_bytes.starts_with(b"\x89PNG"));
     assert!(meta["output_width"].as_u64().unwrap() <= 128);
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
 }
 
 #[test]
@@ -629,7 +636,7 @@ fn audio_stem_analysis_yin_pitch_and_score_render_work_pure_rust() {
             >= 0.5
     );
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
 }
 
 #[test]
@@ -668,9 +675,29 @@ fn budget_quote_approval_token_and_ledger_gate_enforce_caps() {
     let qhash = quote["quote_hash"].as_str().unwrap();
 
     let token = issue_approval_token(qhash, "user:1", 0.50);
-    assert!(verify_approval_token(&token, qhash, 0.35).is_ok());
-    assert!(verify_approval_token(&token, qhash, 0.75).is_err());
-    assert!(verify_approval_token(&token, "wrong-hash", 0.10).is_err());
+    assert_eq!(verify_approval_token(&token, qhash, 0.35), Ok(()));
+    let over_cap = verify_approval_token(&token, qhash, 0.75).unwrap_err();
+    assert_eq!(
+        over_cap,
+        "estimated spend $0.7500 exceeds approved cap $0.5000"
+    );
+    let wrong_hash = verify_approval_token(&token, "wrong-hash", 0.10).unwrap_err();
+    assert!(
+        wrong_hash.starts_with("approval token quote_hash mismatch (expected wrong-hash, got "),
+        "{wrong_hash}"
+    );
+    let mut tampered = token.clone();
+    tampered.max_usd = 50.0;
+    assert_eq!(
+        verify_approval_token(&tampered, qhash, 0.10),
+        Err("approval token signature verification failed".to_string())
+    );
+    let mut no_approver = token.clone();
+    no_approver.approved_by = "   ".to_string();
+    assert_eq!(
+        verify_approval_token(&no_approver, qhash, 0.10),
+        Err("approval token missing approved_by identity".to_string())
+    );
 
     // Durable approval persistence round-trip
     let approval_path = save_approval_record(&dir, &token).unwrap();
@@ -750,5 +777,190 @@ fn budget_quote_approval_token_and_ledger_gate_enforce_caps() {
         dispatch_cinema_op("cinema_taste_summary", &json!({ "ratings": ratings })).unwrap();
     assert_eq!(dispatched["ok"], true);
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
+}
+
+#[test]
+fn cutlist_validation_and_diff_catch_structural_violations_and_summarize_edits() {
+    use super::cutlist::validate_cutlist;
+
+    let bad = CinemaCutList {
+        contract_version: "wrong-v0".into(),
+        version: 0,
+        fps: 240.0,
+        width: 1921,
+        height: 1080,
+        anchor_mode: AnchorMode::ConvexArc,
+        target_x: 0.5,
+        target_y: 0.5,
+        sag_target: 0.14,
+        max_scale: 1.5,
+        grade: GradeConfig::default(),
+        title_overlay: None,
+        credit_overlay: None,
+        audio_path: None,
+        shots: vec![
+            CutShot {
+                id: "s1".into(),
+                modality: ShotModality::Still,
+                plate_name: None,
+                source_path: "".into(),
+                frames: 0,
+                source_start_frame: 0,
+                zoom_rate: 0.0,
+                zoom_start_scale: 1.0,
+                dc_offset: 0.0,
+                moving: false,
+                is_locked_first_frame: false,
+                vfx: vec![],
+                tags: vec![],
+                notes: None,
+            },
+            CutShot {
+                id: "s1".into(),
+                modality: ShotModality::Video,
+                plate_name: None,
+                source_path: "clip.mp4".into(),
+                frames: 24,
+                source_start_frame: 0,
+                zoom_rate: 0.0,
+                zoom_start_scale: 1.0,
+                dc_offset: 0.0,
+                moving: true,
+                is_locked_first_frame: false,
+                vfx: vec![],
+                tags: vec![],
+                notes: None,
+            },
+        ],
+    };
+    let findings = validate_cutlist(&bad).join("\n");
+    for expected in [
+        "unsupported contract_version 'wrong-v0'",
+        "cutlist version must be >= 1",
+        "must be positive even integers",
+        "fps 240 must be in [1.0, 120.0]",
+        "duplicate shot id 's1'",
+        "shot 's1' has frames == 0",
+        "shot 's1' has empty source_path",
+    ] {
+        assert!(
+            findings.contains(expected),
+            "missing `{expected}` in:\n{findings}"
+        );
+    }
+
+    let mk_shot = |id: &str, frames: usize, modality: ShotModality| CutShot {
+        id: id.into(),
+        modality,
+        plate_name: None,
+        source_path: format!("{id}.png"),
+        frames,
+        source_start_frame: 0,
+        zoom_rate: 0.0,
+        zoom_start_scale: 1.0,
+        dc_offset: 0.0,
+        moving: false,
+        is_locked_first_frame: false,
+        vfx: vec![],
+        tags: vec![],
+        notes: None,
+    };
+    let base = CinemaCutList {
+        contract_version: CUTLIST_CONTRACT_VERSION.into(),
+        version: 1,
+        fps: 24.0,
+        width: 1920,
+        height: 1080,
+        anchor_mode: AnchorMode::ConvexArc,
+        target_x: 0.5,
+        target_y: 0.5,
+        sag_target: 0.14,
+        max_scale: 1.5,
+        grade: GradeConfig::default(),
+        title_overlay: None,
+        credit_overlay: None,
+        audio_path: None,
+        shots: vec![
+            mk_shot("a", 24, ShotModality::Still),
+            mk_shot("b", 48, ShotModality::Still),
+        ],
+    };
+    assert!(validate_cutlist(&base).is_empty());
+    let mut next = base.clone();
+    next.version = 2;
+    next.shots = vec![
+        mk_shot("b", 36, ShotModality::Video),
+        mk_shot("c", 24, ShotModality::Frames),
+    ];
+    let diff = diff_cutlists(&base, &next);
+    assert_eq!(diff["added"], json!(["c"]));
+    assert_eq!(diff["removed"], json!(["a"]));
+    assert_eq!(diff["frame_delta"], json!(-12));
+    let b_changes = diff["modified"][0]["changes"].as_array().unwrap();
+    assert!(b_changes.iter().any(|c| c == "order:1->0"), "{b_changes:?}");
+    assert!(
+        b_changes.iter().any(|c| c == "frames:48->36"),
+        "{b_changes:?}"
+    );
+    assert!(
+        b_changes.iter().any(|c| c == "modality:Still->Video"),
+        "{b_changes:?}"
+    );
+}
+
+#[test]
+fn optical_flow_warping_clamps_boundaries_and_consistency_measures_cancellation() {
+    use super::flow::{compute_dense_flow, forward_backward_error, warp_rgb_by_flow, FlowField};
+    use super::image_ops::GrayF32;
+
+    // Tiny or mismatched inputs fail safely to zero flow field without panicking.
+    let small = GrayF32::zeros(4, 4);
+    let f_small = compute_dense_flow(&small, &small);
+    assert!(f_small.u.iter().all(|&v| v == 0.0) && f_small.v.iter().all(|&v| v == 0.0));
+
+    // Known pixel grid warped with alpha=0 (identity), alpha=1 (shift by +2px in x), and extreme out-of-bounds flow.
+    let mut src = RgbF32::zeros(16, 12);
+    for y in 0..12 {
+        for x in 0..16 {
+            src.set(x, y, [x as f32 / 15.0, y as f32 / 11.0, 0.5]);
+        }
+    }
+    let mut flow = FlowField::zeros(16, 12);
+    for y in 0..12 {
+        for x in 0..16 {
+            flow.set(x, y, 2.0, 0.0);
+        }
+    }
+    let id = warp_rgb_by_flow(&src, &flow, 0.0);
+    assert_eq!(id.get(7, 5), src.get(7, 5));
+
+    let shifted = warp_rgb_by_flow(&src, &flow, 1.0);
+    // dst(7, 5) = src(7 - 2, 5) = src(5, 5).
+    assert!((shifted.get(7, 5)[0] - src.get(5, 5)[0]).abs() < 1e-5);
+
+    // Extreme flow reflects cleanly at boundaries and produces finite pixels in [0, 1].
+    let mut huge = FlowField::zeros(16, 12);
+    for y in 0..12 {
+        for x in 0..16 {
+            huge.set(x, y, 500.0, -500.0);
+        }
+    }
+    let warped_huge = warp_rgb_by_flow(&src, &huge, 1.0);
+    assert!(warped_huge
+        .data
+        .iter()
+        .all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+
+    // Exact inverse flow gives zero forward-backward error; identical forward flows give 2*|u|.
+    let mut rev = FlowField::zeros(16, 12);
+    for y in 0..12 {
+        for x in 0..16 {
+            rev.set(x, y, -2.0, 0.0);
+        }
+    }
+    let zero_err = forward_backward_error(&flow, &rev);
+    assert!(zero_err.data.iter().all(|&e| e < 1e-5));
+    let double_err = forward_backward_error(&flow, &flow);
+    assert!((double_err.get(6, 6) - 4.0).abs() < 1e-5);
 }

@@ -24,7 +24,9 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if self.0.exists() {
+            fs::remove_dir_all(&self.0).expect("cleanup scratch dir");
+        }
     }
 }
 
@@ -299,7 +301,10 @@ fn concurrent_admission_assigns_one_owned_job_and_rejects_invalid_input() {
         job_manifest(&one.workdir, 11, 23).unwrap()["state"],
         "queued"
     );
-    assert!(job_manifest(&one.workdir, 12, 23).is_err());
+    assert_eq!(
+        job_manifest(&one.workdir, 12, 23).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
     assert_ne!(
         accept_initial_video(&root.0, 12, 23, &original)
             .unwrap()
@@ -380,8 +385,13 @@ fn render_failure_and_denied_commit_never_expose_a_finished_film() {
     let root = Scratch::new();
     let failed = accept_initial_video(&root.0, 11, 23, &spec()).unwrap();
     let mut failure = |_: &mut Command| Err(io::Error::other("codec fixture failed"));
-    let retry = render_initial_video(&render(&failed), &mut failure, || false, || true);
-    assert!(retry.is_err());
+    let retry_err =
+        render_initial_video(&render(&failed), &mut failure, || false, || true).unwrap_err();
+    assert_eq!(retry_err.kind(), io::ErrorKind::Other);
+    assert!(
+        retry_err.to_string().contains("codec fixture failed"),
+        "{retry_err}"
+    );
     assert_eq!(
         job_manifest(&failed.workdir, 11, 23).unwrap()["state"],
         "failed"
@@ -418,7 +428,8 @@ fn durable_publication_recovers_without_rendering_again() {
             true
         },
     );
-    assert!(result.is_err());
+    let pub_err = result.unwrap_err();
+    assert_eq!(pub_err.kind(), io::ErrorKind::NotFound);
     assert!(scene_publication::is_pending(&job.workdir).unwrap());
     assert_eq!(
         job_manifest(&job.workdir, 11, 23).unwrap()["state"],

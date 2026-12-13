@@ -559,8 +559,90 @@ mod tests {
 
     #[test]
     fn test_measured_numbers_skip_versions() {
-        let s = "GPT-3.5 scores 95.4% and 2.8 vs Claude-1.3 on 10 tasks.";
+        let s = "GPT-3.5 scores 95.4% and 2.8 vs Claude-1.3 on 10 tasks in v1.2.3 §4.2.";
         let got = measured_number_strings(s);
         assert_eq!(got, vec!["2.8", "95.4"]);
+    }
+
+    #[test]
+    fn references_figure_index_parse_inventory_and_assign_coverage_track_evidence_gaps() {
+        let refs = references("See Fig. 3, Figure 10, Table 2, 图 3 and 表 2.");
+        assert_eq!(
+            refs,
+            BTreeSet::from([
+                "Figure 3".to_string(),
+                "Figure 10".to_string(),
+                "Table 2".to_string(),
+            ])
+        );
+
+        let cards = vec![
+            json!({"id": "M1", "kind": "material", "point": "Figure 1: Throughput scaling across batch sizes."}),
+            json!({"id": "M2", "kind": "material", "point": "In Figure 1, throughput rises from 12.5 to 48.0 tok/s (+284%)."}),
+            json!({"id": "M3", "kind": "material", "point": "Memory footprint stays 4.2 GB."}),
+        ];
+        let figs = figure_index(&cards);
+        let fig_map = figs.as_object().expect("figures object");
+        assert_eq!(fig_map["Figure 1"]["caption"], json!("M1"));
+        assert_eq!(fig_map["Figure 1"]["units"], json!(["M2"]));
+        assert_eq!(
+            fig_map["Figure 1"]["numbers"],
+            json!(["12.5", "284", "48.0"])
+        );
+
+        // parse_inventory keeps grounded numbers from cited units and drops hallucinated ones.
+        let reply = r#"{"results": [
+            {"claim": "Throughput reaches 48.0 tok/s in Figure 1", "units": ["M2"], "figures": ["Figure 1"], "numbers": ["48.0", "999"]},
+            {"claim": "Memory stays 4.2 GB", "units": ["M3"], "figures": [], "numbers": ["4.2"]}
+        ]}"#;
+        let inv = parse_inventory(reply, &cards, fig_map, 5).expect("parse inventory");
+        assert_eq!(inv.len(), 2);
+        assert_eq!(inv[0]["numbers"], json!(["48.0"]));
+        assert_eq!(inv[1]["numbers"], json!(["4.2"]));
+
+        // Malformed inventory reply fails closed with ValueError.
+        let no_json = parse_inventory("no json here", &cards, fig_map, 5).unwrap_err();
+        assert_eq!(no_json.error_type, "ValueError");
+        assert_eq!(
+            no_json.message,
+            "coverage inventory reply has no JSON object"
+        );
+
+        // assign_coverage assigns carried claims and flags uncarried headline + unvalued figure.
+        let pages = vec![
+            json!({
+                "pageType": "content",
+                "key_message": "Throughput reaches 48.0 tok/s",
+                "content_notes": "Figure 1 shows 48.0 tok/s",
+                "sources": [cards[1].clone()]
+            }),
+            json!({
+                "pageType": "content",
+                "key_message": "See Figure 1 trend",
+                "content_notes": "Upward curve without numbers",
+                "sources": []
+            }),
+        ];
+        let coverage = json!({"inventory": inv, "figures": figs});
+        let (assigned, gaps) = assign_coverage(Some(&coverage), &pages);
+        assert_eq!(assigned[0].len(), 2); // result H1 + Figure 1
+        assert_eq!(gaps.len(), 2);
+        assert!(
+            gaps[0].contains("[H2]") && gaps[0].contains("4.2"),
+            "{gaps:?}"
+        );
+        assert!(
+            gaps[1].contains("page 2 presents Figure 1 without its values"),
+            "{gaps:?}"
+        );
+
+        assert!(shows_entry(
+            &json!({"kind": "figure", "numbers": ["48.0"]}),
+            &["Hit 48.0 tok/s".to_string()]
+        ));
+        assert!(!shows_entry(
+            &json!({"kind": "figure", "numbers": ["48.0"]}),
+            &["Hit v48.0.1".to_string()]
+        ));
     }
 }

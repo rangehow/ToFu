@@ -1751,3 +1751,304 @@ pub fn extract_review_values(review_body: &str, title: &str) -> Value {
         "confidence": pick_score(conf_line),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn venue_and_language_keys_parse_normalize_and_fallback_cleanly() {
+        assert!(is_review_lang("review:neurips:en"));
+        assert!(is_review_lang("review"));
+        assert!(!is_review_lang("rebuttal:neurips:en"));
+        assert!(!is_review_lang(""));
+        assert!(is_rebuttal_lang("rebuttal:iclr:zh"));
+        assert!(is_review_family("rebuttal:iclr:zh"));
+        assert!(!is_review_family("zh"));
+
+        assert_eq!(
+            parse_report_lang("review:NeurIPS:zh", None),
+            json!({"kind": "review", "venue": "neurips", "ui_lang": "zh"})
+        );
+        assert_eq!(
+            parse_report_lang("rebuttal:UNKNOWN:fr", None),
+            json!({"kind": "rebuttal", "venue": "generic", "ui_lang": "en"})
+        );
+        assert_eq!(
+            parse_report_lang("zh", None),
+            json!({"kind": "report", "venue": null, "ui_lang": "zh"})
+        );
+        assert_eq!(
+            parse_report_lang("", None),
+            json!({"kind": "report", "venue": null, "ui_lang": "en"})
+        );
+
+        assert_eq!(make_review_lang("ICML", "zh", None), "review:icml:zh");
+        assert_eq!(make_review_lang("bogus", "de", None), "review:generic:en");
+        assert_eq!(make_rebuttal_lang("ACL", "en", None), "rebuttal:acl:en");
+        assert_eq!(make_rebuttal_lang("", "zh", None), "rebuttal:generic:zh");
+
+        let venues = list_venues(None);
+        assert!(venues
+            .iter()
+            .any(|v| v["key"] == "neurips" && v["name"] == "NeurIPS"));
+        assert!(venues
+            .iter()
+            .any(|v| v["key"] == "nlpcc" && v["name"] == "NLPCC"));
+
+        let mut custom = Map::new();
+        custom.insert("sigmod".into(), json!({"name": "SIGMOD"}));
+        assert_eq!(
+            parse_report_lang("review:sigmod:en", Some(&custom))["venue"],
+            "sigmod"
+        );
+    }
+
+    #[test]
+    fn smarten_quotes_and_strip_slop_dashes_preserve_code_math_links_and_numeric_ranges() {
+        let input = r#"She said "don't miss the '90s 'classic'" while `x = "raw"` and $f'(x) = "a"$ and ```python
+s = "keep"
+``` and https://example.test/"q""#;
+        let smart = smarten_quotes(input);
+        assert!(
+            smart.contains(
+                "\u{201c}don\u{2019}t miss the \u{2019}90s \u{2018}classic\u{2019}\u{201d}"
+            ),
+            "smart={smart}"
+        );
+        assert!(
+            smart.contains(r#"`x = "raw"`"#),
+            "inline code altered: {smart}"
+        );
+        assert!(smart.contains(r#"$f'(x) = "a"$"#), "math altered: {smart}");
+        assert!(
+            smart.contains("s = \"keep\""),
+            "fenced code altered: {smart}"
+        );
+        assert!(
+            smart.contains("https://example.test/\"q\""),
+            "url altered: {smart}"
+        );
+
+        let dashed = "The score is 1\u{2013}10 \u{2014} clearly strong; 中文\u{2014}继续，还有 `a \u{2014} b` and $1 \u{2014} 2$.";
+        let clean = strip_slop_dashes(dashed);
+        assert!(
+            clean.contains("1\u{2013}10, clearly strong"),
+            "clean={clean}"
+        );
+        assert!(
+            clean.contains("中文\u{ff0c}继续"),
+            "CJK em-dash should become fullwidth comma: {clean}"
+        );
+        assert!(
+            clean.contains("`a \u{2014} b`"),
+            "code span must stay intact: {clean}"
+        );
+        assert!(
+            clean.contains("$1 \u{2014} 2$"),
+            "math span must stay intact: {clean}"
+        );
+    }
+
+    #[test]
+    fn finalize_review_and_rebuttal_bodies_strip_tables_fix_emphasis_and_relocate_scorecard_idempotently(
+    ) {
+        let raw = "# Review\n\n## Summary\nGood paper*.\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n<table><tr><td>drop</td></tr></table>\n\n```md\n| keep | code |\n|---|---|\n```\n\n## Quantitative Scores\n- **Overall Rating**: 7\n- **Confidence**: 4\n";
+        let once = finalize_review_body(raw, "en");
+        assert!(
+            once.contains("Good paper."),
+            "dangling star not stripped: {once}"
+        );
+        assert!(
+            !once.contains("| A | B |"),
+            "markdown table not stripped: {once}"
+        );
+        assert!(!once.contains("<table>"), "html table not stripped: {once}");
+        assert!(
+            once.contains("| keep | code |"),
+            "fenced table was stripped: {once}"
+        );
+        assert!(once.contains(SCORECARD_SEPARATOR_EN));
+        let sep_pos = once.find(SCORECARD_SEPARATOR_EN).unwrap();
+        let score_pos = once.find("## Quantitative Scores").unwrap();
+        assert!(score_pos > sep_pos, "scorecard must sit below separator");
+
+        // Finalizing an already-finalized review is idempotent.
+        let twice = finalize_review_body(&once, "en");
+        assert_eq!(twice, once);
+
+        let raw_reb = "# Response to Authors\n\n## Overall\nThanks*.\n\n| X | Y |\n|---|---|\n| 1 | 2 |\n\n<<<SCORE DECISION>>>\nORIGINAL_OVERALL: 5\nNEW_OVERALL: 6\n";
+        let reb = finalize_rebuttal_body(raw_reb, "en");
+        assert!(reb.contains("Thanks."));
+        assert!(!reb.contains("| X | Y |"));
+        assert!(reb.contains("<<<SCORE DECISION>>>\nORIGINAL_OVERALL: 5\nNEW_OVERALL: 6\n"));
+    }
+
+    #[test]
+    fn parse_rebuttal_decision_prefers_actual_score_comparison_over_self_reported_flag() {
+        assert_eq!(parse_rebuttal_decision("")["present"], false);
+        assert_eq!(
+            parse_rebuttal_decision("No decision block here")["present"],
+            false
+        );
+
+        // Actual score changed (5 -> 7) overrides contradictory `CHANGED: no`.
+        let raised = parse_rebuttal_decision(
+            "Reply body.\n<<<SCORE DECISION>>>\n\
+             - **ORIGINAL_OVERALL**: 5\n\
+             - **NEW_OVERALL**: 7\n\
+             - **ORIGINAL_CONFIDENCE**: 4\n\
+             - **NEW_CONFIDENCE**: 4\n\
+             - **CHANGED**: no\n\
+             - **REASON**: Ablation resolved the main concern.\n",
+        );
+        assert_eq!(raised["present"], true);
+        assert_eq!(raised["origOverall"], "5");
+        assert_eq!(raised["newOverall"], "7");
+        assert_eq!(raised["overallChanged"], true);
+        assert_eq!(raised["confidenceChanged"], false);
+        assert_eq!(raised["changed"], true);
+        assert_eq!(raised["reason"], "Ablation resolved the main concern.");
+
+        // Equal scores override contradictory `CHANGED: yes` to `false`.
+        let unchanged = parse_rebuttal_decision(
+            "<<<SCORE DECISION>>>\nORIGINAL_OVERALL: 6\nNEW_OVERALL: 6\nCHANGED: yes\n",
+        );
+        assert_eq!(unchanged["changed"], false);
+        assert_eq!(unchanged["overallChanged"], false);
+
+        // Unfilled placeholders `<...>` fall back to `CHANGED` token (including Chinese tokens).
+        let fallback_zh = parse_rebuttal_decision(
+            "<<<SCORE DECISION>>>\nORIGINAL_OVERALL: <unchanged>\nNEW_OVERALL: <same>\nCHANGED：是\n",
+        );
+        assert_eq!(fallback_zh["present"], true);
+        assert_eq!(fallback_zh["changed"], true);
+    }
+
+    #[test]
+    fn prompt_dossier_and_scaffold_builders_produce_venue_authentic_structures() {
+        let en_prompt = build_review_prompt("neurips", "en", None);
+        assert!(en_prompt.contains("NeurIPS (Conference on Neural Information Processing Systems)"));
+        assert!(en_prompt.contains("Overall Rating"));
+        let zh_prompt = build_review_prompt("nlpcc", "zh", None);
+        assert!(zh_prompt.contains("NLPCC"));
+        assert!(zh_prompt.contains("# 评审意见"));
+        assert!(build_review_tool_instruction("en").contains("web_search"));
+        assert!(build_review_tool_instruction("zh").contains("新颖性核查"));
+
+        let reb_en = build_rebuttal_prompt("iclr", "en", None);
+        assert!(reb_en.contains("ICLR"));
+        assert!(reb_en.contains(REBUTTAL_DECISION_MARKER));
+        let reb_zh = build_rebuttal_prompt("acl", "zh", None);
+        assert!(reb_zh.contains("ACL / ARR"));
+        assert!(build_rebuttal_tool_instruction("en").contains("# Response to Authors"));
+        assert!(build_rebuttal_tool_instruction("zh").contains("# 对作者的回复"));
+
+        let tex = r"\begin{abstract}We improve sparse attention.\end{abstract}
+\section{Introduction}
+Long context models suffer from quadratic cost.
+
+Second paragraph.
+\section{Method}
+We cluster keys hierarchically.
+\begin{figure}\caption[Short]{Main architecture diagram.}\end{figure}
+\section{Conclusion}
+Our method scales linearly.";
+        let bib = "@inproceedings{vaswani2017,\n  title={Attention Is All You Need}\n}\n";
+        let dossier = build_review_dossier_from_sources(
+            &[("main.tex".into(), tex.into())],
+            &[("refs.bib".into(), bib.into())],
+            "main.tex",
+            20_000,
+        );
+        assert!(dossier.contains("# Peer-review dossier: `main.tex`"));
+        assert!(dossier.contains("We improve sparse attention."));
+        assert!(dossier.contains("Main architecture diagram."));
+        assert!(dossier.contains("`vaswani2017` (inproceedings, refs.bib:1)"));
+
+        // Custom scaffold deduplicates colliding section slugs; empty sections fall back to default 4.
+        let scaffold = build_scaffold(
+            "  Sparse   Attention  ",
+            &["Intro!".into(), "Intro?".into(), "!!!".into()],
+            "refs",
+        );
+        assert_eq!(scaffold["title"], "Sparse Attention");
+        let files = scaffold["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0]["path"], "sections/intro.tex");
+        assert_eq!(files[1]["path"], "sections/intro-2.tex");
+        assert_eq!(files[2]["path"], "sections/section.tex");
+        assert!(scaffold["main_tex"]
+            .as_str()
+            .unwrap()
+            .contains("\\bibliography{refs}"));
+
+        let default_scaffold = build_scaffold("", &[], "references");
+        assert_eq!(default_scaffold["title"], "Untitled");
+        assert_eq!(default_scaffold["files"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn openreview_autofill_never_plans_submit_actions_and_extracts_scorecard_values() {
+        assert!(is_openreview_url("https://openreview.net/forum?id=abc"));
+        assert!(!is_openreview_url("https://arxiv.org/abs/2501.00001"));
+
+        let elements = vec![
+            json!({"selector": "#title", "tag": "input", "type": "text", "label": "Review Title"}),
+            json!({"selector": "#review-input", "tag": "input", "type": "text", "label": "Review"}),
+            json!({"selector": "#review-area", "tag": "textarea", "label": "Detailed Comments"}),
+            json!({"selector": "#rating", "tag": "select", "label": "Overall Assessment"}),
+            json!({"selector": "#conf", "tag": "input", "type": "number", "label": "Confidence"}),
+            json!({"selector": "#submit-btn", "tag": "button", "text": "Submit Review"}),
+            json!({"selector": "", "tag": "textarea", "label": "Review"}),
+        ];
+        let classified = classify_review_form(&elements);
+        // Textarea wins over text input for `review` field.
+        assert_eq!(classified["fields"]["review"]["selector"], "#review-area");
+        assert_eq!(classified["fields"]["title"]["selector"], "#title");
+        assert_eq!(classified["fields"]["overall"]["selector"], "#rating");
+        assert_eq!(classified["fields"]["confidence"]["selector"], "#conf");
+        assert_eq!(classified["submit_controls"].as_array().unwrap().len(), 1);
+        assert_eq!(classified["submit_controls"][0]["selector"], "#submit-btn");
+
+        let review_body = format!(
+            "# Review\n\n## Summary\nSolid empirical work.\n\n{SCORECARD_SEPARATOR_EN}\n\n\
+             ## Quantitative Scores\n\
+             - **Overall Assessment (OA)**: 5 (1–6 scale, good paper)\n\
+             - **Confidence**: 4\n"
+        );
+        let values = extract_review_values(&review_body, "  Strong empirical study  ");
+        assert_eq!(values["title"], "Strong empirical study");
+        assert_eq!(
+            values["review"],
+            "# Review\n\n## Summary\nSolid empirical work."
+        );
+        assert_eq!(values["overall"], "5");
+        assert_eq!(values["confidence"], "4");
+        assert_eq!(pick_score("Overall 1–10 score is 8"), "8");
+
+        let plan = build_fill_plan(&classified, &values);
+        assert!(!plan_has_submit_action(&plan));
+        let actions = plan["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 4);
+        assert_eq!(actions[0]["op"], "fill");
+        assert_eq!(actions[2]["op"], "click");
+        assert_eq!(actions[2]["resolve_option"], true);
+        assert_eq!(actions[3]["op"], "fill");
+
+        // If a classified field selector collides with a submit control, it is refused and skipped.
+        let mut tampered = classified.clone();
+        tampered["fields"]["title"]["selector"] = json!("#submit-btn");
+        let safe_plan = build_fill_plan(&tampered, &values);
+        assert!(!plan_has_submit_action(&safe_plan));
+        assert!(safe_plan["skipped"].as_array().unwrap().iter().any(|s| {
+            s["field"] == "title" && s["reason"].as_str().unwrap().contains("submit control")
+        }));
+        assert!(plan_has_submit_action(
+            &json!({"actions": [{"op": "submit"}]})
+        ));
+        assert!(plan_has_submit_action(
+            &json!({"actions": [{"op": "click", "commit": true}]})
+        ));
+    }
+}

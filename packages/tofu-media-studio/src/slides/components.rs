@@ -534,3 +534,123 @@ pub fn expand_page_components(page: &Value) -> RpcResult<Vec<Value>> {
     }
     Ok(elements)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_all_semantic_components_and_escapes_code_html() {
+        let page = json!({
+            "elements": [{
+                "elementId": "existing",
+                "elementType": "text",
+                "bounds": [40, 20, 400, 60],
+                "content": {"text": "Title"}
+            }],
+            "components": [
+                {
+                    "componentId": "kpi-1",
+                    "componentType": "metric",
+                    "bounds": [40, 100, 300, 180],
+                    "value": "94.2%",
+                    "label": "Accuracy",
+                    "support": "+3.1 pts vs baseline"
+                },
+                {
+                    "componentId": "q-1",
+                    "componentType": "quote",
+                    "bounds": [360, 100, 400, 180],
+                    "quote": "Simplicity scales.",
+                    "attribution": "Author 2025"
+                },
+                {
+                    "componentId": "cmp-1",
+                    "componentType": "comparison",
+                    "bounds": [40, 300, 600, 220],
+                    "left": {"heading": "Before", "points": ["Slow", "Dense"]},
+                    "right": {"heading": "After", "points": ["Fast", "Sparse"]}
+                },
+                {
+                    "componentId": "tl-1",
+                    "componentType": "timeline",
+                    "bounds": [40, 540, 600, 140],
+                    "items": [
+                        {"label": "2024", "detail": "Prototype"},
+                        {"label": "2025", "detail": "Release"}
+                    ]
+                },
+                {
+                    "componentId": "proc-1",
+                    "componentType": "process",
+                    "bounds": [660, 300, 560, 180],
+                    "items": [
+                        {"label": "Ingest", "detail": "Parse"},
+                        {"label": "Verify", "detail": "Check"}
+                    ]
+                },
+                {
+                    "componentId": "code-1",
+                    "componentType": "code",
+                    "bounds": [660, 500, 560, 180],
+                    "title": "Rust",
+                    "code": "if a < b && c > 0 {}"
+                }
+            ]
+        });
+        let expanded = expand_page_components(&page).unwrap();
+        assert_eq!(expanded[0]["elementId"], "existing");
+        assert!(expanded
+            .iter()
+            .any(|e| e["elementId"] == "kpi-1--value" && e["content"]["text"] == "94.2%"));
+        assert!(expanded.iter().any(|e| e["elementId"] == "q-1--quote"));
+        assert!(expanded.iter().any(|e| e["elementId"] == "tl-1--rail"));
+        assert!(expanded
+            .iter()
+            .any(|e| e["elementId"] == "proc-1--item-1-shape"));
+        let code_el = expanded
+            .iter()
+            .find(|e| e["elementId"] == "code-1--code")
+            .unwrap();
+        assert_eq!(
+            code_el["content"]["text"],
+            "if a &lt; b &amp;&amp; c &gt; 0 {}"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_component_types_duplicate_ids_and_bad_bounds() {
+        let non_arr = expand_page_components(&json!({"components": "bad"})).unwrap_err();
+        assert_eq!(non_arr.error_type, "ValueError");
+        assert_eq!(non_arr.message, "page components must be an array");
+
+        let bad_type = expand_page_components(&json!({
+            "components": [{"componentId": "c1", "componentType": "carousel", "bounds": [0, 0, 100, 100]}]
+        }))
+        .unwrap_err();
+        assert_eq!(bad_type.error_type, "ValueError");
+        assert!(bad_type
+            .message
+            .contains("unsupported componentType 'carousel'"));
+
+        let dup_id = expand_page_components(&json!({
+            "components": [
+                {"componentId": "m1", "componentType": "metric", "bounds": [0, 0, 100, 100], "value": "1", "label": "A"},
+                {"componentId": "m1", "componentType": "metric", "bounds": [120, 0, 100, 100], "value": "2", "label": "B"}
+            ]
+        }))
+        .unwrap_err();
+        assert_eq!(dup_id.error_type, "ValueError");
+        assert!(dup_id.message.contains("unique componentId"));
+
+        let bad_bounds = expand_page_components(&json!({
+            "components": [{"componentId": "m1", "componentType": "metric", "bounds": [0, 0, -10, 50], "value": "1", "label": "A"}]
+        }))
+        .unwrap_err();
+        assert_eq!(bad_bounds.error_type, "ValueError");
+        assert_eq!(
+            bad_bounds.message,
+            "component bounds must be [x,y,w,h] positive numbers"
+        );
+    }
+}

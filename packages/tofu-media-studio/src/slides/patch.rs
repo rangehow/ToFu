@@ -544,3 +544,120 @@ pub fn apply_ops(deck_root: &str, raw_in: &Value, ops: &[Value]) -> Value {
         "errors": errors,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_ops_mutate_idempotently_and_refuse_missing_targets_bad_props_and_path_escapes() {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-patch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(dir.join("assets/new.png"), b"png").unwrap();
+        let root = dir.to_string_lossy().to_string();
+
+        let page = json!({
+            "elements": [
+                {
+                    "elementId": "title",
+                    "elementType": "text",
+                    "bounds": [40, 40, 600, 80],
+                    "content": {"text": "Old Title", "fontSize": 32}
+                },
+                {
+                    "elementId": "hero",
+                    "elementType": "image",
+                    "bounds": [40, 140, 400, 300],
+                    "src": "assets/old.png"
+                }
+            ],
+            "components": [{
+                "componentId": "kpi",
+                "componentType": "metric",
+                "bounds": [500, 140, 300, 160],
+                "value": "80%",
+                "label": "Old Label"
+            }]
+        });
+
+        let ops = vec![
+            json!({"op": "set_text", "target": "title", "text": "New Title"}),
+            json!({"op": "set_text", "target": "kpi", "field": "label", "text": "New Label"}),
+            json!({"op": "set_style", "target": "title", "props": {"bold": true, "fontSize": 36}}),
+            json!({"op": "set_bounds", "target": "title", "bounds": [60, 50, 640, 90]}),
+            json!({"op": "swap_image", "target": "hero", "src": "assets/new.png"}),
+            json!({"op": "duplicate", "target": "title", "newId": "title-copy", "dx": 10, "dy": 20}),
+            json!({"op": "delete", "target": "title-copy"}),
+        ];
+        let res = apply_ops(&root, &page, &ops);
+        assert!(
+            res["errors"].as_array().unwrap().is_empty(),
+            "errors={}",
+            res["errors"]
+        );
+        assert_eq!(res["changes"].as_array().unwrap().len(), 7);
+        assert_eq!(res["raw"]["elements"][0]["content"]["text"], "New Title");
+        assert_eq!(res["raw"]["elements"][0]["content"]["bold"], true);
+        assert_eq!(
+            res["raw"]["elements"][0]["bounds"],
+            json!([60.0, 50.0, 640.0, 90.0])
+        );
+        assert_eq!(res["raw"]["elements"][1]["src"], "assets/new.png");
+        assert_eq!(res["raw"]["components"][0]["label"], "New Label");
+        assert_eq!(res["raw"]["elements"].as_array().unwrap().len(), 2);
+
+        // Re-applying set_text + set_style + set_bounds is idempotent.
+        let idempotent_ops = vec![
+            json!({"op": "set_text", "target": "title", "text": "New Title"}),
+            json!({"op": "set_style", "target": "title", "props": {"bold": true, "fontSize": 36}}),
+            json!({"op": "set_bounds", "target": "title", "bounds": [60, 50, 640, 90]}),
+        ];
+        let res2 = apply_ops(&root, &res["raw"], &idempotent_ops);
+        assert!(res2["errors"].as_array().unwrap().is_empty());
+        assert_eq!(res2["raw"], res["raw"]);
+
+        // Error refusals: unknown op, missing target, deleted target, unknown style key, image traversal.
+        let bad = apply_ops(
+            &root,
+            &page,
+            &[
+                json!({"op": "teleport", "target": "title"}),
+                json!({"op": "set_text", "target": "nonexistent", "text": "x"}),
+                json!({"op": "set_text", "target": "hero", "text": "not text"}),
+                json!({"op": "set_style", "target": "title", "props": {"evilProp": 1}}),
+                json!({"op": "swap_image", "target": "hero", "src": "../escape.png"}),
+                json!({"op": "delete", "target": "title"}),
+                json!({"op": "set_text", "target": "title", "text": "after delete"}),
+            ],
+        );
+        let errs = bad["errors"].as_array().unwrap();
+        assert_eq!(errs.len(), 6, "errs={errs:?}");
+        assert!(errs[0].as_str().unwrap().contains("unknown op 'teleport'"));
+        assert!(errs[1]
+            .as_str()
+            .unwrap()
+            .contains("no element or component with id 'nonexistent'"));
+        assert!(errs[2]
+            .as_str()
+            .unwrap()
+            .contains("only writes text elements"));
+        assert!(errs[3].as_str().unwrap().contains("evilProp"));
+        assert!(errs[4]
+            .as_str()
+            .unwrap()
+            .contains("escapes the deck directory"));
+        assert!(errs[5]
+            .as_str()
+            .unwrap()
+            .contains("no element or component with id 'title'"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

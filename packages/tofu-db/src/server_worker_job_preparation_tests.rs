@@ -31,9 +31,7 @@ impl WorkerClaimReadProbe {
         let gate = *self.gate();
         match gate {
             WorkerClaimReadGate::Open => Ok(()),
-            WorkerClaimReadGate::Fault => Err(io::Error::other(
-                "worker claim cold read fault",
-            )),
+            WorkerClaimReadGate::Fault => Err(io::Error::other("worker claim cold read fault")),
             WorkerClaimReadGate::Block => {
                 if self.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
                     self.entered.send(()).unwrap();
@@ -234,7 +232,9 @@ fn worker_claim_cold_read_prepares_outside_writer_and_revalidates_queue_write() 
     assert_eq!(concurrent["job"]["taskId"], "concurrent");
     let prepared = match prepared {
         ParallelPreparationOutcome::Prepared(prepared) => prepared,
-        ParallelPreparationOutcome::Fallback => panic!("claim preparation fell back"),
+        ParallelPreparationOutcome::Fallback | ParallelPreparationOutcome::FallbackWarmed => {
+            panic!("claim preparation fell back")
+        }
         ParallelPreparationOutcome::Finished(RequestDispatch::Responded(response)) => panic!(
             "claim preparation failed: status={} code={:?} message={:?}",
             response.status, response.error_code, response.error_message,

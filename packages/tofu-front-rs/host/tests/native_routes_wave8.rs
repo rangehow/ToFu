@@ -23,6 +23,8 @@ use tokio::net::{TcpListener, TcpStream};
 #[path = "support/strict_storage.rs"]
 mod strict_storage;
 
+static UPDATE_APPLY_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Default)]
 struct Wave8MockStore {
     records: Mutex<BTreeMap<(String, String), (Value, i64)>>,
@@ -33,11 +35,19 @@ struct Wave8MockStore {
     model_routing_doc: Mutex<Option<Value>>,
     artifacts: Mutex<HashMap<(i64, String), Value>>,
     oauth_tokens: Mutex<HashMap<(i64, String), Value>>,
+    allow_census_fallback: bool,
 }
 
 impl Wave8MockStore {
     fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    fn new_for_census() -> Arc<Self> {
+        Arc::new(Self {
+            allow_census_fallback: true,
+            ..Self::default()
+        })
     }
 
     fn set_mock_provider(&self, base_url: &str) {
@@ -351,8 +361,13 @@ impl ApiStoragePort for Wave8MockStore {
             | "orchestration.run.get"
             | "orchestration.definition.get"
             | "paper.document.get"
+            | "paper.podcast.get"
             | "daily_report.get" => Ok(Value::Null),
-            other => Ok(strict_storage::known_query_fallback(other)),
+            other if self.allow_census_fallback => Ok(strict_storage::known_query_fallback(other)),
+            other => panic!(
+                "Wave8MockStore strict mode: unexpected storage query {other:?} (payload={payload:?}); \
+                 handle explicitly in mock or use Wave8MockStore::new_for_census() only for full-index census audits"
+            ),
         }
     }
 
@@ -522,11 +537,18 @@ impl ApiStoragePort for Wave8MockStore {
             | "desktop.egress_agent.set"
             | "paper.library.delete"
             | "paper.note.delete"
+            | "paper.podcast.upsert"
             | "project.recent.clear"
             | "scheduler.task.delete"
             | "scheduler.task.update"
             | "scheduler.poll.log" => Ok(json!({ "ok": true })),
-            other => Ok(strict_storage::known_command_fallback(other)),
+            other if self.allow_census_fallback => {
+                Ok(strict_storage::known_command_fallback(other))
+            }
+            other => panic!(
+                "Wave8MockStore strict mode: unexpected storage command {other:?} (payload={payload:?}); \
+                 handle explicitly in mock or use Wave8MockStore::new_for_census() only for full-index census audits"
+            ),
         }
     }
 }
@@ -1011,7 +1033,7 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
     // `origin` answers `git ls-remote` in milliseconds instead of waiting on
     // GitHub's network timeout.
     init_isolated_git_project(&isolated_project_root, &tmp.0.join("audit8-origin.git"));
-    let routes = NativeRoutes::with_store(Wave8MockStore::new())
+    let routes = NativeRoutes::with_store(Wave8MockStore::new_for_census())
         .with_data_dir(tmp.0.join("data"))
         .with_logs_dir(tmp.0.join("logs"))
         .with_uploads_dir(tmp.0.join("uploads"))
@@ -1114,6 +1136,11 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
             continue;
         }
 
+        let _update_guard = if method == Method::POST && path == "/api/v4/update/apply" {
+            Some(UPDATE_APPLY_GATE.lock().await)
+        } else {
+            None
+        };
         let response = if method == Method::GET {
             routes
                 .handle_with_peer(
@@ -1150,6 +1177,13 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
                 None
             }
         };
+        if _update_guard.is_some()
+            && response
+                .as_ref()
+                .is_some_and(|r| r.status() == StatusCode::OK)
+        {
+            wait_for_update_apply_idle(&routes, &headers, &admin).await;
+        }
 
         if let Some(response) = response {
             let status = response.status();
@@ -2151,7 +2185,7 @@ async fn wave8_paper_pipeline_external_and_conditional_routes() {
     let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
         .with_data_dir(tmp.0.join("data"))
         .with_uploads_dir(tmp.0.join("uploads"))
-        .with_project_root(isolated_repo);
+        .with_project_root(&isolated_repo);
     let admin = make_principal(1, "k-paper", &["admin"]);
     let mut json_hdr = HeaderMap::new();
     json_hdr.insert(CONTENT_TYPE, "application/json".parse().unwrap());
@@ -2302,68 +2336,376 @@ async fn wave8_paper_pipeline_external_and_conditional_routes() {
         assert_eq!(r.status(), StatusCode::OK, "{ep} failed");
     }
 
-    // 3. Closed conditionals + external update/auth-sources
-    for (m, p, b) in [
-        (
-            Method::GET,
-            "/api/v4/daily-report/calendar/2026/12",
-            &b""[..],
-        ),
-        (
-            Method::POST,
-            "/api/v4/daily-report/generate",
-            &br#"{"date":"2026-12-02"}"#[..],
-        ),
-        (
-            Method::POST,
-            "/api/v4/desktop/build",
-            &br#"{"os":"linux"}"#[..],
-        ),
-        (
-            Method::GET,
-            "/api/v4/model-intelligence/openrouter-pricing",
-            &b""[..],
-        ),
-        (Method::GET, "/api/v4/update/check", &b""[..]),
-        (
+    // 3. Closed conditionals + external update/auth-sources (exact status + payload assertions)
+    let call_json =
+        |method: Method, path: &'static str, body: &'static [u8], req_id: &'static str| {
+            let routes = Arc::clone(&routes);
+            let json_hdr = json_hdr.clone();
+            let admin = admin.clone();
+            async move {
+                let r = routes
+                    .handle(
+                        &method,
+                        path,
+                        None,
+                        &json_hdr,
+                        Bytes::from_static(body),
+                        Some(&admin),
+                        req_id,
+                    )
+                    .await
+                    .unwrap_or_else(|| panic!("{method} {path} returned None"));
+                let status = r.status();
+                let content_type = r
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                let bytes = r.into_body().collect().await.unwrap().to_bytes();
+                let payload: Value = serde_json::from_slice(&bytes)
+                    .unwrap_or_else(|e| panic!("{method} {path} invalid JSON ({e}): {bytes:?}"));
+                (status, content_type, payload)
+            }
+        };
+
+    // 3a. Daily report calendar returns 200 OK with month structure.
+    let (status, _, cal) = call_json(
+        Method::GET,
+        "/api/v4/daily-report/calendar/2026/12",
+        b"",
+        "cond-cal",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "daily-report calendar: {cal}");
+    assert_eq!(cal["meta"]["requestId"], "cond-cal");
+    assert_eq!(cal["data"]["year"], 2026);
+    assert_eq!(cal["data"]["month"], 12);
+    assert!(cal["data"]["days"].is_object());
+    assert!(cal["data"]["cost_days"].is_object());
+
+    // 3b. Daily report generate returns 200 OK with starting progress envelope.
+    let (status, _, gen_resp) = call_json(
+        Method::POST,
+        "/api/v4/daily-report/generate",
+        br#"{"date":"2026-12-02"}"#,
+        "cond-gen",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "daily-report generate: {gen_resp}");
+    assert_eq!(gen_resp["meta"]["requestId"], "cond-gen");
+    assert_eq!(gen_resp["data"]["status"], "generating");
+    assert_eq!(gen_resp["data"]["progress"]["stage"], "starting");
+
+    // 3c. Desktop build start returns 202 Accepted with queued linux full build descriptor.
+    let (status, _, build_resp) = call_json(
+        Method::POST,
+        "/api/v4/desktop/build",
+        br#"{"os":"linux"}"#,
+        "cond-build",
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "desktop build: {build_resp}");
+    assert_eq!(build_resp["meta"]["requestId"], "cond-build");
+    assert_eq!(build_resp["data"]["state"], "queued");
+    assert_eq!(build_resp["data"]["os"], "linux");
+    assert_eq!(build_resp["data"]["kind"], "full");
+    assert_eq!(build_resp["data"]["reason"], "api");
+
+    // 3d. OpenRouter pricing without disk cache returns 200 OK with explicit status="unavailable".
+    let (status, _, pricing_resp) = call_json(
+        Method::GET,
+        "/api/v4/model-intelligence/openrouter-pricing",
+        b"",
+        "cond-pricing",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "openrouter pricing: {pricing_resp}");
+    assert_eq!(pricing_resp["meta"]["requestId"], "cond-pricing");
+    assert_eq!(
+        pricing_resp["data"]["openrouter_pricing"]["status"],
+        "unavailable"
+    );
+
+    // 3e. Update check on isolated git checkout returns 200 OK with clean git status.
+    let (status, _, check_resp) =
+        call_json(Method::GET, "/api/v4/update/check", b"", "cond-upd-check").await;
+    assert_eq!(status, StatusCode::OK, "update check: {check_resp}");
+    assert_eq!(check_resp["meta"]["requestId"], "cond-upd-check");
+    assert_eq!(check_resp["data"]["git_available"], true);
+    assert_eq!(check_resp["data"]["update_method"], "git");
+    assert_eq!(check_resp["data"]["dirty"], false);
+
+    // 3f. Update apply on clean isolated git repo returns exact 200 OK with dryRun taskId,
+    //     and on a dirty tracked file returns exact 409 Conflict RFC 7807 problem.
+    {
+        let _update_guard = UPDATE_APPLY_GATE.lock().await;
+        let (status, _, apply_resp) = call_json(
             Method::POST,
             "/api/v4/update/apply",
-            &br#"{"dry_run":true}"#[..],
-        ),
-    ] {
-        let r = routes
-            .handle(
-                &m,
-                p,
-                None,
-                &json_hdr,
-                Bytes::from(b.to_vec()),
-                Some(&admin),
-                "cond",
-            )
-            .await
-            .unwrap_or_else(|| panic!("{m} {p} returned None"));
+            br#"{"dry_run":true}"#,
+            "cond-upd-apply",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "clean update apply: {apply_resp}");
+        assert_eq!(apply_resp["meta"]["requestId"], "cond-upd-apply");
+        assert_eq!(apply_resp["data"]["started"], true);
+        assert_eq!(apply_resp["data"]["dryRun"], true);
+        assert_eq!(apply_resp["data"]["method"], "git");
         assert!(
-            r.status().is_success() || r.status() == StatusCode::CONFLICT,
-            "{m} {p} unexpected status {}",
-            r.status()
+            apply_resp["data"]["taskId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("upd_")),
+            "expected upd_* taskId: {apply_resp}"
+        );
+        wait_for_update_apply_idle(&routes, &json_hdr, &admin).await;
+
+        std::fs::write(isolated_repo.join("VERSION"), "0.0.0-wave8-dirty\n").unwrap();
+        let (dirty_status, dirty_ct, dirty_resp) = call_json(
+            Method::POST,
+            "/api/v4/update/apply",
+            br#"{"dry_run":true}"#,
+            "cond-upd-dirty",
+        )
+        .await;
+        assert_eq!(
+            dirty_status,
+            StatusCode::CONFLICT,
+            "dirty update apply must 409: {dirty_resp}"
+        );
+        assert!(
+            dirty_ct.starts_with("application/problem+json"),
+            "unexpected content-type: {dirty_ct}"
+        );
+        assert_eq!(dirty_resp["status"], 409);
+        assert_eq!(dirty_resp["code"], "conflict");
+        assert!(
+            dirty_resp["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("uncommitted tracked changes")),
+            "unexpected dirty conflict detail: {dirty_resp}"
         );
     }
 
-    // auth-sources login returns structured 503 unavailable natively (never None).
-    let r = routes
-        .handle(
-            &Method::POST,
-            "/api/v4/auth-sources/example.com/login",
-            None,
-            &json_hdr,
-            Bytes::from_static(br#"{"timeout":60}"#),
-            Some(&admin),
-            "as1",
-        )
-        .await
-        .expect("auth-sources login");
-    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // 3g. auth-sources login without a connected browser extension bridge returns structured
+    //     503 unavailable RFC 7807 problem (never None).
+    let (status, ct, auth_src_resp) = call_json(
+        Method::POST,
+        "/api/v4/auth-sources/example.com/login",
+        br#"{"timeout":60}"#,
+        "as1",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(ct.starts_with("application/problem+json"), "ct={ct}");
+    assert_eq!(auth_src_resp["status"], 503);
+    assert_eq!(auth_src_resp["code"], "unavailable");
+    assert!(
+        auth_src_resp["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("example.com")),
+        "unexpected auth-sources 503 detail: {auth_src_resp}"
+    );
+}
+
+async fn wait_for_update_apply_idle(
+    routes: &Arc<NativeRoutes>,
+    headers: &HeaderMap,
+    admin: &AuthContext,
+) {
+    let probe_dir = new_temp_dir("upd-lock-probe");
+    let probe_routes = NativeRoutes::with_store(Wave8MockStore::new())
+        .with_data_dir(probe_dir.0.join("data"))
+        .with_project_root(probe_dir.0.join("not-a-git-repo"));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let resp = routes
+            .handle(
+                &Method::GET,
+                "/api/v4/update/check",
+                None,
+                headers,
+                Bytes::new(),
+                Some(admin),
+                "upd-idle-check",
+            )
+            .await
+            .expect("update check");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        if body["data"]["apply_in_progress"].is_null() {
+            // Confirm the process-global `update_running_lock` has also been cleared:
+            // against a non-git root, `/api/v4/update/apply` returns 409 while the lock
+            // is held and 400 the instant the background task releases it.
+            let probe = probe_routes
+                .handle(
+                    &Method::POST,
+                    "/api/v4/update/apply",
+                    None,
+                    headers,
+                    Bytes::from_static(br#"{"dry_run":true}"#),
+                    Some(admin),
+                    "upd-lock-probe",
+                )
+                .await
+                .expect("update lock probe");
+            if probe.status() == StatusCode::BAD_REQUEST {
+                return;
+            }
+            assert_eq!(probe.status(), StatusCode::CONFLICT);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for update/apply background task to release lock: {body}"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn auth_sources_login_reflects_browser_bridge_connected_vs_disconnected() {
+    use std::sync::atomic::AtomicBool;
+    use tofu_browser::bridge::{BridgePort, CookiePresence, CookiePresenceRequest, PollError};
+
+    struct ToggleBrowserBridge {
+        connected: AtomicBool,
+        has_cookies: AtomicBool,
+    }
+
+    impl BridgePort for ToggleBrowserBridge {
+        fn poll(&self, _owner: u64, _body: &Value) -> Result<Value, PollError> {
+            Ok(json!({"commands": []}))
+        }
+
+        fn status(&self, _owner: u64) -> Result<Value, PollError> {
+            if self.connected.load(Ordering::Acquire) {
+                Ok(json!({
+                    "clients": [{
+                        "client_id": "ext-live-1",
+                        "profile": "Work Chrome",
+                        "lastPoll": 1_700_000_000.0,
+                    }]
+                }))
+            } else {
+                Ok(json!({ "clients": [] }))
+            }
+        }
+
+        fn cookie_presence(
+            self: Arc<Self>,
+            _owner: u64,
+            request: CookiePresenceRequest,
+        ) -> Result<CookiePresence, PollError> {
+            assert_eq!(request.domain, "example.com");
+            assert_eq!(request.client_id.as_deref(), Some("ext-live-1"));
+            let has_cookies = self.has_cookies.load(Ordering::Acquire);
+            Ok(CookiePresence {
+                extension: true,
+                matched: Vec::new(),
+                has_cookies,
+            })
+        }
+    }
+
+    let tmp = new_temp_dir("auth-sources-login");
+    let store = Wave8MockStore::new();
+    let bridge = Arc::new(ToggleBrowserBridge {
+        connected: AtomicBool::new(false),
+        has_cookies: AtomicBool::new(false),
+    });
+    let routes = NativeRoutes::with_store(store)
+        .with_data_dir(tmp.0.join("data"))
+        .with_browser_bridge(Arc::clone(&bridge) as Arc<dyn BridgePort>);
+    let admin = make_principal(1, "k-auth-src", &["admin"]);
+    let mut json_hdr = HeaderMap::new();
+    json_hdr.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+
+    let invoke = |method: Method, path: &'static str, body: &'static [u8]| {
+        let routes = Arc::clone(&routes);
+        let json_hdr = json_hdr.clone();
+        let admin = admin.clone();
+        async move {
+            let r = routes
+                .handle(
+                    &method,
+                    path,
+                    None,
+                    &json_hdr,
+                    Bytes::from_static(body),
+                    Some(&admin),
+                    "auth-src-req",
+                )
+                .await
+                .unwrap();
+            let status = r.status();
+            let bytes = r.into_body().collect().await.unwrap().to_bytes();
+            let json: Value = serde_json::from_slice(&bytes).unwrap();
+            (status, json)
+        }
+    };
+
+    // 1. Disconnected bridge (no active clients) -> 503 Service Unavailable with code="unavailable".
+    let (status, disconnected) = invoke(
+        Method::POST,
+        "/api/v4/auth-sources/example.com/login",
+        br#"{"timeout":60}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(disconnected["code"], "unavailable");
+
+    // 2. Connected bridge without cookies -> 200 OK with live_session=false, status="awaiting_login".
+    bridge.connected.store(true, Ordering::Release);
+    let (status, awaiting) = invoke(
+        Method::POST,
+        "/api/v4/auth-sources/example.com/login",
+        br#"{"timeout":60}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{awaiting}");
+    assert_eq!(awaiting["meta"]["requestId"], "auth-src-req");
+    assert_eq!(awaiting["data"]["ok"], true);
+    assert_eq!(awaiting["data"]["domain"], "example.com");
+    assert_eq!(awaiting["data"]["client_id"], "ext-live-1");
+    assert_eq!(awaiting["data"]["profile"], "Work Chrome");
+    assert_eq!(awaiting["data"]["extension"], true);
+    assert_eq!(awaiting["data"]["live_session"], false);
+    assert_eq!(awaiting["data"]["status"], "awaiting_login");
+    assert_eq!(awaiting["data"]["mode"], "browser_extension");
+
+    // 3. Connected bridge with unknown clientId -> 400 Bad Request.
+    let (status, bad_client) = invoke(
+        Method::POST,
+        "/api/v4/auth-sources/example.com/login",
+        br#"{"clientId":"missing-client"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_client}");
+    assert_eq!(bad_client["status"], 400);
+
+    // 4. Connected bridge with live cookies -> 200 OK authenticated AND persists enabled source.
+    bridge.has_cookies.store(true, Ordering::Release);
+    let (status, authed) = invoke(
+        Method::POST,
+        "/api/v4/auth-sources/example.com/login",
+        br#"{"timeout":60}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{authed}");
+    assert_eq!(authed["data"]["live_session"], true);
+    assert_eq!(authed["data"]["status"], "authenticated");
+    assert_eq!(authed["data"]["mode"], "browser_extension");
+
+    let (list_status, list_body) = invoke(Method::GET, "/api/v4/auth-sources", b"").await;
+    assert_eq!(list_status, StatusCode::OK, "{list_body}");
+    let sources = list_body["data"]["sources"].as_array().expect("sources");
+    assert!(
+        sources
+            .iter()
+            .any(|s| s["domain"] == "example.com" && s["enabled"] == true),
+        "authenticated login must persist enabled source: {list_body}"
+    );
 }
 
 #[tokio::test]
@@ -2793,7 +3135,7 @@ async fn paper_report_lookup_reconnects_only_the_exact_native_run() {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
     exchange.release.notify_one();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let response = routes
             .handle(
@@ -2820,8 +3162,11 @@ async fn paper_report_lookup_reconnects_only_the_exact_native_run() {
             break;
         }
         assert_eq!(snapshot["status"], "running", "{snapshot}");
-        assert!(std::time::Instant::now() < deadline);
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "paper report background task did not finish: {snapshot}"
+        );
+        tokio::task::yield_now().await;
     }
     let cached = post(&routes, &owner, lookup_path, data).await;
     assert_eq!(cached["cached"], true);

@@ -243,6 +243,8 @@ pub fn dag_worker_tool(name: &str, can_write: bool) -> bool {
                 | "produce_slides"
                 | "patch_slides"
                 | "restyle_slides"
+                | "revert_slides"
+                | "slides_to_video"
                 | "cinema_lock_anchor"
                 | "cinema_prepare_first_frame"
                 | "cinema_retime_clip"

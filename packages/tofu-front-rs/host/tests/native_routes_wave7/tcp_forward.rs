@@ -40,9 +40,9 @@ async fn tcp_origin(greeting: &'static [u8; 5]) -> (String, tokio::task::JoinHan
 }
 
 #[tokio::test]
-#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
+#[ignore = "real tofu-node binary certification; set TOFU_TEST_NATIVE_NODE_BINARY or build target/{debug,release}/tofu-node and run with --ignored"]
 async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
-    let binary = std::env::var_os("TOFU_TEST_NATIVE_NODE_BINARY").unwrap();
+    let binary = super::native_workspace::resolve_native_node_binary();
     let directory = new_temp_dir("paired-tcp");
     let provider_root = directory.0.join("provider-workspace");
     let consumer_root = directory.0.join("consumer-workspace");
@@ -1726,4 +1726,531 @@ async fn stop_workspace_tcp(data: &std::path::Path, cwd: &str, workspace_root: &
     );
     assert!(TcpStream::connect(socket).await.is_err());
     assert!(!workspace_root.join("after-stop").exists());
+}
+
+/// Hermetic non-ignored protocol test exercising the full `FrontHost` <->
+/// `desktop_domain` TCP forward wire path (`/api/desktop/poll`, `share_tcp_service`,
+/// `/api/desktop/tcp-forward`, `OPEN_COMMAND`, full-duplex `/api/desktop/workspace-stream/{id}`
+/// GET + PUT streams for both paired nodes and Home commands, and `revoke_tcp_service`)
+/// using an in-process mock paired provider node.
+#[tokio::test]
+async fn hermetic_mock_node_tcp_forward_duplex_relay_and_revocation() {
+    use bytes::Bytes;
+    use http::{Method, StatusCode};
+    use http_body_util::{BodyExt, Empty};
+    use hyper::body::Frame;
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tofu_resource_fabric::{
+        network::{
+            relay_socket,
+            tcp_service::{TcpService, FEATURE, OPEN_COMMAND},
+        },
+        ServiceId,
+    };
+    use tokio::sync::mpsc;
+
+    struct ChannelBody {
+        rx: mpsc::UnboundedReceiver<Bytes>,
+    }
+
+    impl hyper::body::Body for ChannelBody {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+            match self.rx.poll_recv(cx) {
+                Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    async fn open_download_stream(
+        address: std::net::SocketAddr,
+        stream_id: &str,
+        secret: &str,
+    ) -> hyper::body::Incoming {
+        let sock = TcpStream::connect(address).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(sock))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = http::Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/desktop/workspace-stream/{stream_id}"))
+            .header("Host", "localhost")
+            .header("X-Bridge-Secret", secret)
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.into_body()
+    }
+
+    async fn open_upload_stream(
+        address: std::net::SocketAddr,
+        stream_id: &str,
+        secret: &str,
+    ) -> (
+        mpsc::UnboundedSender<Bytes>,
+        tokio::task::JoinHandle<StatusCode>,
+    ) {
+        let sock = TcpStream::connect(address).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(sock))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let req = http::Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/api/desktop/workspace-stream/{stream_id}"))
+            .header("Host", "localhost")
+            .header("X-Bridge-Secret", secret)
+            .body(ChannelBody { rx })
+            .unwrap();
+        let handle = tokio::spawn(async move {
+            let resp = sender.send_request(req).await.unwrap();
+            resp.status()
+        });
+        (tx, handle)
+    }
+
+    let directory = new_temp_dir("hermetic-tcp-forward");
+    let (endpoint, origin_server) = tcp_origin(b"ready").await;
+    let service_id = ServiceId::parse("fixture").unwrap();
+    let tcp_service = TcpService::parse(&service_id, &endpoint).unwrap();
+
+    let store = Wave7MockStore::new();
+    for (node, key) in [
+        ("tcp-provider", "provider-key"),
+        ("tcp-consumer", "consumer-key"),
+    ] {
+        store.records.lock().unwrap().insert(
+            ("desktop.node.v1".into(), format!("1:{node}")),
+            (
+                json!({"version":1,"owner":1,"nodeId":node,"state":"active","credentialId":key,"name":node}),
+                1,
+            ),
+        );
+    }
+    store.records.lock().unwrap().insert(
+        ("desktop.device_policy.v1".into(), "1".into()),
+        (
+            json!({
+                "version":1,"owner":1,"defaults":{"computer":null,"server":null,"browser":null},
+                "ceilings":{
+                    "tcp-provider":{"write":false,"exec":false,"gui":false,"egress":true,"codex_login":false},
+                    "tcp-consumer":{"write":false,"exec":false,"gui":false,"egress":false,"codex_login":false}
+                }
+            }),
+            1,
+        ),
+    );
+    let principal = |id, scopes: &[&str]| {
+        let mut p = make_principal(1, id, scopes, false);
+        p.tenant_id = None;
+        p
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&directory.0);
+    let _relay =
+        tofu_front_host::resource_egress::Listener::bind(&directory.0, 1, routes.clone(), |pid| {
+            pid == std::process::id()
+        })
+        .unwrap();
+    let host = FrontHost::new(Config {
+        listen: address,
+        static_root: directory.0.clone(),
+        index_file: directory.0.join("index.html"),
+    })
+    .unwrap()
+    .with_auth(Arc::new(AuthGate::with_policy(
+        Arc::new(TestValidator {
+            tokens: HashMap::from([
+                ("owner-token".into(), principal("owner", &["admin"])),
+                (
+                    "tcp-provider-token".into(),
+                    principal("provider-key", &["agents:bridge"]),
+                ),
+                (
+                    "tcp-consumer-token".into(),
+                    principal("consumer-key", &["agents:bridge"]),
+                ),
+            ]),
+        }),
+        AuthMode::MultiUser,
+        false,
+    )))
+    .with_native_routes(routes);
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let front = tokio::spawn(async move {
+        let _ = serve(listener, host, stopped).await;
+    });
+
+    // 1. Mock provider registers its TCP service offer via `/api/desktop/poll`.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let provider_agent = json!({
+        "agent_id": "tcp-provider",
+        "protocol_version": 3,
+        "execution_slots": 0,
+        "active_command_ids": [],
+        "protocol_features": {
+            "resource_manifest": 1,
+            (FEATURE): 1,
+        },
+        "capabilities": { "egress": true },
+        "manifest": {
+            "schema": "tofu.node-manifest/v1",
+            "node": {
+                "id": "tcp-provider",
+                "name": "tcp-provider",
+                "kind": "server",
+                "platform": "linux",
+                "architecture": "x86_64",
+                "boot_id": "tcp-boot-1",
+            },
+            "inventory": {
+                "generation": 1,
+                "discovery_state": "complete",
+                "discovery_source": "native",
+                "collected_at": now,
+                "ttl_seconds": 300,
+            },
+            "network": {
+                "exported_services": [{
+                    "service_id": "fixture",
+                    "target": tcp_service.target(),
+                    "protocol": "tcp",
+                    "bridge_kind": "service_relay",
+                }],
+                "reachability": [{
+                    "source_node_id": "tcp-provider",
+                    "target": tcp_service.target(),
+                    "access_kind": "native",
+                    "protocol": "tcp",
+                    "state": "reachable",
+                    "evidence_source": "probe",
+                    "observed_at": now,
+                    "ttl_seconds": 300,
+                    "revision": 1,
+                }]
+            }
+        }
+    });
+    let (status, _, first) = send_raw(
+        address,
+        "POST",
+        "/api/desktop/poll",
+        &[
+            ("X-Bridge-Secret", "tcp-provider-token"),
+            ("Content-Type", "application/json"),
+        ],
+        json!({"agent": provider_agent, "results": [], "streams": []})
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["manifest_resync_required"], false, "{first}");
+
+    let owner_headers = [
+        ("Authorization", "Bearer owner-token"),
+        ("Content-Type", "application/json"),
+    ];
+    let consumer_headers = [
+        ("X-Bridge-Secret", "tcp-consumer-token"),
+        ("Content-Type", "application/json"),
+    ];
+    let open_req = json!({"node_id": "tcp-consumer", "service_id": "fixture"}).to_string();
+
+    // 2. Fail-closed authorization before sharing: 401 unauthenticated, 404 unshared, 403 forged node.
+    assert_eq!(
+        send_raw(address, "POST", OPEN_PATH, &[], open_req.as_bytes())
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        send_raw(
+            address,
+            "POST",
+            OPEN_PATH,
+            &consumer_headers,
+            open_req.as_bytes(),
+        )
+        .await
+        .0,
+        404
+    );
+    assert_eq!(
+        send_raw(
+            address,
+            "POST",
+            OPEN_PATH,
+            &consumer_headers,
+            json!({"node_id": "tcp-provider", "service_id": "fixture"})
+                .to_string()
+                .as_bytes(),
+        )
+        .await
+        .0,
+        403
+    );
+
+    // 3. Owner approves `share_tcp_service` for both Home and paired nodes.
+    let reviews = "/api/v4/resources/changes";
+    let (status, _, draft) = send_raw(
+        address,
+        "POST",
+        reviews,
+        &owner_headers,
+        json!({
+            "operation": "share_tcp_service",
+            "endpoint": endpoint,
+            "service_id": "fixture",
+            "audience": "home_and_paired_nodes",
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 201, "{draft}");
+    let confirm = format!(
+        "{reviews}/{}/confirm",
+        draft["data"]["id"].as_str().unwrap()
+    );
+    let (status, _, receipt) = send_raw(address, "POST", &confirm, &owner_headers, b"{}").await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["data"]["state"], "applied");
+
+    // 4. Spawn in-process mock provider handling `OPEN_COMMAND` and bridging full-duplex TCP streams.
+    let stop_provider = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop_provider);
+    let provider_task = tokio::spawn(async move {
+        let mut steady = provider_agent;
+        steady.as_object_mut().unwrap().remove("manifest");
+        let mut results: Vec<Value> = Vec::new();
+        while !worker_stop.load(Ordering::Acquire) {
+            let batch_results = std::mem::take(&mut results);
+            let (status, _, reply) = send_raw(
+                address,
+                "POST",
+                "/api/desktop/poll",
+                &[
+                    ("X-Bridge-Secret", "tcp-provider-token"),
+                    ("Content-Type", "application/json"),
+                ],
+                json!({"agent": steady, "results": batch_results, "streams": []})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .await;
+            assert_eq!(status, 200, "{reply}");
+            let commands = reply["commands"].as_array().cloned().unwrap_or_default();
+            if commands.is_empty() {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            for cmd in commands {
+                assert_eq!(cmd["type"], OPEN_COMMAND);
+                let cmd_id = cmd["id"].as_str().unwrap().to_owned();
+                let target = cmd["params"]["target"].as_str().unwrap().to_owned();
+                let parsed = TcpService::from_target(&target).expect("valid tcp target");
+                let (host, port) = parsed.connect_address();
+                let origin = TcpStream::connect((host, port)).await.unwrap();
+                let (mut origin_read, mut origin_write) = origin.into_split();
+                let dl_id = cmd["params"]["streams"]["download"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let ul_id = cmd["params"]["streams"]["upload"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+
+                // Attach provider download + upload concurrently with returning `connected: true`.
+                tokio::spawn(async move {
+                    let mut dl = open_download_stream(address, &dl_id, "tcp-provider-token").await;
+                    let (ul_tx, ul_done) =
+                        open_upload_stream(address, &ul_id, "tcp-provider-token").await;
+                    let c_to_o = tokio::spawn(async move {
+                        while let Some(Ok(frame)) = dl.frame().await {
+                            if let Ok(data) = frame.into_data() {
+                                if origin_write.write_all(&data).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = origin_write.shutdown().await;
+                    });
+                    let o_to_c = tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = origin_read.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if ul_tx.send(Bytes::copy_from_slice(&buf[..n])).is_err() {
+                                break;
+                            }
+                        }
+                        drop(ul_tx);
+                        let _ = ul_done.await;
+                    });
+                    let _ = tokio::join!(c_to_o, o_to_c);
+                });
+                results.push(json!({"id": cmd_id, "error": null, "result": {"connected": true}}));
+            }
+        }
+    });
+
+    // 5. Paired-node duplex forward: receive server-first "ready", send "ping", receive "ping" + "done".
+    let (status, _, opened) = timeout(
+        Duration::from_secs(10),
+        send_raw(
+            address,
+            "POST",
+            OPEN_PATH,
+            &consumer_headers,
+            open_req.as_bytes(),
+        ),
+    )
+    .await
+    .expect("paired tcp-forward open timed out");
+    assert_eq!(status, 200, "{opened}");
+    let consumer_dl = opened["download"].as_str().unwrap().to_owned();
+    let consumer_ul = opened["upload"].as_str().unwrap().to_owned();
+
+    let (mut dl_body, (ul_tx, ul_done)) = tokio::join!(
+        open_download_stream(address, &consumer_dl, "tcp-consumer-token"),
+        open_upload_stream(address, &consumer_ul, "tcp-consumer-token"),
+    );
+    let mut received = Vec::new();
+    timeout(Duration::from_secs(10), async {
+        while received.len() < 5 {
+            let frame = dl_body.frame().await.expect("greeting frame").unwrap();
+            if let Ok(data) = frame.into_data() {
+                received.extend_from_slice(&data);
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for server-first greeting");
+    assert_eq!(&received[..5], b"ready");
+    ul_tx.send(Bytes::from_static(b"ping")).unwrap();
+    drop(ul_tx);
+    assert_eq!(
+        timeout(Duration::from_secs(10), ul_done)
+            .await
+            .expect("upload finish")
+            .unwrap(),
+        StatusCode::NO_CONTENT
+    );
+    timeout(Duration::from_secs(10), async {
+        while let Some(frame) = dl_body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                received.extend_from_slice(&data);
+            }
+        }
+    })
+    .await
+    .expect("timed out draining echo + tail");
+    assert_eq!(&received, b"readypingdone");
+
+    // 6. Home command duplex forward through the local relay socket.
+    let data_dir = directory.0.clone();
+    let (_control, local_port) = tokio::task::spawn_blocking(move || {
+        let mut control = relay_socket::connect(&data_dir, Duration::from_secs(10))?;
+        let id = ServiceId::parse("fixture").unwrap();
+        let ports = relay_socket::request_command_tcp_ports(&mut control, 1, &[id])?;
+        Ok::<_, std::io::Error>((
+            control,
+            std::net::SocketAddr::from(([127, 0, 0, 1], ports[0])),
+        ))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let mut home_sock = TcpStream::connect(local_port).await.unwrap();
+    let mut greeting = [0u8; 5];
+    timeout(Duration::from_secs(10), home_sock.read_exact(&mut greeting))
+        .await
+        .expect("home greeting")
+        .unwrap();
+    assert_eq!(&greeting, b"ready");
+    home_sock.write_all(b"ping").await.unwrap();
+    home_sock.shutdown().await.unwrap();
+    let mut tail = Vec::new();
+    timeout(Duration::from_secs(10), home_sock.read_to_end(&mut tail))
+        .await
+        .expect("home tail")
+        .unwrap();
+    assert_eq!(&tail, b"pingdone");
+
+    // 7. Revoking the TCP service immediately blocks both paired nodes (404) and Home commands (PermissionDenied).
+    let (status, _, revoke_draft) = send_raw(
+        address,
+        "POST",
+        reviews,
+        &owner_headers,
+        json!({"operation": "revoke_tcp_service", "service_id": "fixture"})
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 201, "{revoke_draft}");
+    let revoke_confirm = format!(
+        "{reviews}/{}/confirm",
+        revoke_draft["data"]["id"].as_str().unwrap()
+    );
+    let (status, _, revoke_receipt) =
+        send_raw(address, "POST", &revoke_confirm, &owner_headers, b"{}").await;
+    assert_eq!(status, 200, "{revoke_receipt}");
+    assert_eq!(revoke_receipt["data"]["state"], "applied");
+    assert_eq!(
+        send_raw(
+            address,
+            "POST",
+            OPEN_PATH,
+            &consumer_headers,
+            open_req.as_bytes(),
+        )
+        .await
+        .0,
+        404
+    );
+    let data_dir = directory.0.clone();
+    let revoked_home = tokio::task::spawn_blocking(move || {
+        let mut control = relay_socket::connect(&data_dir, Duration::from_secs(10))?;
+        let id = ServiceId::parse("fixture").unwrap();
+        relay_socket::request_command_tcp_ports(&mut control, 1, &[id])
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        revoked_home.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
+    stop_provider.store(true, Ordering::Release);
+    let _ = provider_task.await;
+    origin_server.abort();
+    let _ = stop.send(());
+    let _ = front.await;
 }

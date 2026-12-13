@@ -964,13 +964,24 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                         .collect();
                     (Some((cid, mid)), matching_offerings)
                 } else {
-                    // Fallback: check if `lookup.model_id` directly names a deployment `wire_model_id`
-                    // or a `pending_identity` offering's `pending_model_id`.
+                    // Fallback: check if `lookup.model_id` (or the reconstructed
+                    // `"{creator_id}/{model_id}"` raw ID for slash-containing provider
+                    // IDs like `"models/gemini-3-flash-preview"` or `"Qwen/Qwen3-..."`)
+                    // directly names a deployment `wire_model_id` or a `pending_identity`
+                    // offering's `pending_model_id`.
+                    let mut raw_candidates = vec![lookup.model_id.clone()];
+                    if let Some(ref prefix) = lookup.creator_id {
+                        let reconstructed = format!("{prefix}/{}", lookup.model_id);
+                        if reconstructed != lookup.model_id {
+                            raw_candidates.push(reconstructed);
+                        }
+                    }
+                    let matches_raw = |val: Option<&str>| -> bool {
+                        val.is_some_and(|s| raw_candidates.iter().any(|c| c == s))
+                    };
                     let mut wire_offering_ids: HashSet<&str> = HashSet::new();
                     for dep in &deployments {
-                        if dep.get("wire_model_id").and_then(Value::as_str)
-                            == Some(lookup.model_id.as_str())
-                        {
+                        if matches_raw(dep.get("wire_model_id").and_then(Value::as_str)) {
                             if let Some(oid) = dep.get("offering_id").and_then(Value::as_str) {
                                 wire_offering_ids.insert(oid);
                             }
@@ -979,19 +990,20 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     for (oid, off) in &offerings {
                         if off.get("identity_state").and_then(Value::as_str)
                             == Some("pending_identity")
-                            && off.get("pending_model_id").and_then(Value::as_str)
-                                == Some(lookup.model_id.as_str())
+                            && matches_raw(off.get("pending_model_id").and_then(Value::as_str))
                         {
                             wire_offering_ids.insert(oid);
                         }
                     }
                     if wire_offering_ids.is_empty() {
+                        let display_id = lookup
+                            .creator_id
+                            .as_deref()
+                            .map(|p| format!("{p}/{}", lookup.model_id))
+                            .unwrap_or_else(|| lookup.model_id.clone());
                         return Err(RouteResolveError::new(
                             RouteResolveErrorKind::ModelNotFound,
-                            format!(
-                                "model {:?} is not registered in owner routing",
-                                lookup.model_id
-                            ),
+                            format!("model {:?} is not registered in owner routing", display_id),
                         ));
                     }
                     let matching_offerings: Vec<&Map<String, Value>> = wire_offering_ids
@@ -2806,5 +2818,75 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn resolves_slash_prefixed_pending_identity_google_models() {
+        let key = test_fernet_key();
+        let secret_ct = seal_secret(
+            r#"{"format":"tofu.credential-secret/v1","api_key":"google-key-1"}"#,
+            7,
+            "sec-google",
+            &key,
+            [0x11u8; 16],
+            1_700_000_000,
+        )
+        .unwrap();
+        let doc = json!({
+            "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
+            "revision": 1,
+            "creators": [],
+            "revocation_history": [],
+            "providers": [{"provider_id": "sub_credit_antigravity", "name": "Antigravity API", "scope": "owner"}],
+            "provider_accesses": [{"provider_access_id": "pa_ag", "provider_id": "sub_credit_antigravity", "enabled": true}],
+            "connections": [{
+                "connection_id": "conn_ag",
+                "provider_access_id": "pa_ag",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                "protocol": "openai_chat",
+                "enabled": true,
+                "priority": 100
+            }],
+            "credentials": [{
+                "credential_id": "cred_ag",
+                "provider_access_id": "pa_ag",
+                "kind": "api_key",
+                "secret_reference": "sec-google",
+                "enabled": true,
+                "authorization": {
+                    "connection_ids": ["conn_ag"],
+                    "offering_ids": ["off_ag_pending"]
+                }
+            }],
+            "offerings": [{
+                "offering_id": "off_ag_pending",
+                "provider_access_id": "pa_ag",
+                "identity_state": "pending_identity",
+                "pending_model_id": "models/gemini-3-flash-preview",
+                "enabled": true,
+                "stale": false,
+                "priority": 100
+            }],
+            "deployments": [{
+                "deployment_id": "dep_ag_pending",
+                "offering_id": "off_ag_pending",
+                "connection_id": "conn_ag",
+                "wire_model_id": "models/gemini-3-flash-preview",
+                "priority": 100
+            }],
+            "models": []
+        });
+        let store = MockModelRoutingStore::new(
+            7,
+            Some(json!({"revision": 1, "document": doc})),
+            vec![("sec-google", secret_ct)],
+        );
+        let resolver = StorageProviderResolver::new(store, SecretKeySource::Explicit(key));
+        let route = resolver
+            .resolve(&RouteLookup::for_model(7, "models/gemini-3-flash-preview"))
+            .expect("slash-prefixed pending_identity model must resolve cleanly");
+        assert_eq!(route.provider_id, "sub_credit_antigravity");
+        assert_eq!(route.wire_model_id, "models/gemini-3-flash-preview");
+        assert_eq!(route.dialect, ProviderDialect::Chat);
     }
 }

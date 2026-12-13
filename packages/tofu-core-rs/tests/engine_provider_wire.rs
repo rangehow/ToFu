@@ -1843,3 +1843,132 @@ fn http_streaming_transport_with_route_service_routes_via_admitted_proxy() {
     }));
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn resilient_provider_retries_without_tools_and_geo_heals_on_location_block() {
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tofu_core_rs::engine::ports::ProviderRequest;
+    use tofu_core_rs::engine::provider_wire::{
+        ResilientStreamingProvider, RetryBackoffConfig, StreamingHttpBody, StreamingTransportPort,
+        TransportFailure, WireEndpointTarget,
+    };
+    use tofu_core_rs::engine::types::{Message, ProviderOutcome, Role};
+    use tofu_core_rs::wire::{Protocol, SealedRequest};
+
+    struct SequenceTransport {
+        calls: AtomicUsize,
+        healed: AtomicBool,
+        bodies: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl StreamingTransportPort for SequenceTransport {
+        fn heal_geo_blocked(&self, _url: &str) -> bool {
+            self.healed.store(true, Ordering::SeqCst);
+            true
+        }
+
+        fn open_stream(
+            &self,
+            request: &SealedRequest,
+            _trace_id: &str,
+            _cancel: &CancelToken,
+        ) -> Result<StreamingHttpBody, TransportFailure> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let parsed: serde_json::Value = serde_json::from_slice(&request.payload).unwrap();
+            self.bodies.lock().unwrap().push(parsed);
+            match n {
+                0 => Ok(StreamingHttpBody {
+                    status: 400,
+                    retry_after_secs: None,
+                    reader: Box::new(Cursor::new(
+                        br#"[{"error":{"code":400,"message":"Function calling is not enabled for models/antigravity-preview-latest","status":"INVALID_ARGUMENT"}}]"#
+                            .to_vec(),
+                    )),
+                }),
+                1 => Ok(StreamingHttpBody {
+                    status: 400,
+                    retry_after_secs: None,
+                    reader: Box::new(Cursor::new(
+                        br#"[{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}]"#
+                            .to_vec(),
+                    )),
+                }),
+                _ => Ok(StreamingHttpBody {
+                    status: 200,
+                    retry_after_secs: None,
+                    reader: Box::new(Cursor::new(
+                        concat!(
+                            "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        )
+                        .as_bytes()
+                        .to_vec(),
+                    )),
+                }),
+            }
+        }
+    }
+
+    let transport = Arc::new(SequenceTransport {
+        calls: AtomicUsize::new(0),
+        healed: AtomicBool::new(false),
+        bodies: Mutex::new(Vec::new()),
+    });
+    let mut routes = std::collections::HashMap::new();
+    routes.insert(
+        "models/antigravity-preview-latest".to_owned(),
+        vec![WireEndpointTarget {
+            wire_model_id: "models/antigravity-preview-latest".into(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+            api_key: "test-key".into(),
+            protocol: Protocol::OpenAi,
+            extra_headers: vec![],
+            inference_profile: None,
+            max_tokens: 1024,
+        }],
+    );
+    let provider = ResilientStreamingProvider {
+        routes,
+        transport: Arc::clone(&transport),
+        retry: RetryBackoffConfig::default(),
+        temperature: None,
+        tools: Some(vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "ping",
+                "description": "ping tool",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        })]),
+        reasoning: None,
+        lineage: String::new(),
+        working_dir: String::new(),
+        trace_id: "trace-ag-heal".into(),
+        sleep_fn: None,
+        circuit_breaker: None,
+        wire_extras: None,
+    };
+    let req = ProviderRequest::new(
+        "models/antigravity-preview-latest".into(),
+        vec![Message::text(Role::User, "Reply OK")],
+        0,
+        true,
+    );
+    let (outcome, _) = provider.stream_with_stats(&req, &mut |_| {}, &CancelToken::new());
+    match outcome {
+        ProviderOutcome::Completed { text, .. } => assert_eq!(text, "OK"),
+        other => panic!("expected Completed OK after tool-less + geo-heal retries, got {other:?}"),
+    }
+    assert!(transport.healed.load(Ordering::SeqCst));
+    let bodies = transport.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[0].get("tools").is_some(), "attempt 0 sent tools");
+    assert!(bodies[1].get("tools").is_none(), "attempt 1 omitted tools");
+    assert!(
+        bodies[2].get("tools").is_none(),
+        "attempt 2 kept tools omitted after geo-heal"
+    );
+}

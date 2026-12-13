@@ -207,17 +207,25 @@ placeholder has id 0; a stored LOCAL row, which is optional, has another).
   Opening This phone puts it in front at once, before it is ready.
   Nothing is decided before the kernel is Ready, and an unknown answer keeps
   it running. The notification's Stop always works.
-- **Running-work signal.** `GET /health/quiescence` (`packages/tofu-front-rs/host/src/routes/mod.rs`), the
-  server's process-wide running-task count for lifecycle owners: the same
-  judge as the update-restart guard, busy when its registry fails, and public
-  on the local kernel (`/health/*`). Schedules: `GET /api/v4/scheduler/tasks`
-  (enabled tasks only). Both are native calls with `Authorization: Bearer`.
-  They are read on events (front, visibility, toggle, kernel state) and,
-  only while the user is away from This phone and the kernel is Ready, at the
-  app's existing server-status cadence, `ServerLifecycle.START_POLL_INTERVAL_MS`
-  (also the desktop supervisor's cadence for the same probe). The answer
-  drives `LocalKernel.setHasRunningWork`, the partial wakelock. Schedules are
-  read again after a task finishes, since a one-shot schedule may have ended.
+- **Running-work signal.** `GET /health/quiescence`
+  (`packages/tofu-front-rs/host/src/routes/quiescence.rs`), the engine's live
+  attempt count for lifecycle owners: the same judge as the update-restart
+  guard, public on the local kernel (`/health/*`). The body says what it is —
+  `"state":"measured"` with `quiet`/`in_flight` read from the engine's own
+  registry, or `"state":"unknown"` with `quiet: null` and the reason the front
+  door could not see its engine (it no longer prints a constant `quiet: true`).
+  Only a measured zero means idle; an unknown or unreadable answer is `null`
+  here, which never stops the kernel and keeps the wakelock. A kernel that
+  predates `state` answered the old constant, so its `quiet: true` decides
+  nothing while its `quiet: false` still proves work. Schedules:
+  `GET /api/v4/scheduler/tasks` (enabled tasks only). Both are native calls
+  with `Authorization: Bearer`. They are read on events (front, visibility,
+  toggle, kernel state) and, only while the user is away from This phone and
+  the kernel is Ready, at the app's existing server-status cadence,
+  `ServerLifecycle.START_POLL_INTERVAL_MS` (also the desktop supervisor's
+  cadence for the same probe). The answer drives
+  `LocalKernel.setHasRunningWork`, the partial wakelock. Schedules are read
+  again after a task finishes, since a one-shot schedule may have ended.
 - **The card** shows "Keep running in background" and Stop (while it starts or
   runs) where the kernel can run here, and "Open-source licences"
   (`ui/LicencesScreen.kt`: proot, GPL-2.0-or-later conveyed under
@@ -375,10 +383,30 @@ push hub carries per-task chat frames and per-conversation wake hints).
 Decision: `GET /health/quiescence`, the judge lifecycle owners already use,
 read when the front, visibility, toggle or kernel state change, and in between
 only while the user is away from This phone, at
-`ServerLifecycle.START_POLL_INTERVAL_MS`. Alternatives: a native push-hub
-client (a second socket with its own reconnect policy, and every token delta
-of every task); a signal from the SPA (absent exactly when This phone is not
-in front); a new server event (a server change for a fact one probe gives).
+`ServerLifecycle.START_POLL_INTERVAL_MS`. Only a `"state":"measured"` answer
+decides (K8a); anything else leaves the kernel running with the wakelock held.
+Alternatives: a native push-hub client (a second socket with its own reconnect
+policy, and every token delta of every task); a signal from the SPA (absent
+exactly when This phone is not in front); a new server event (a server change
+for a fact one probe gives).
+
+**K8a — a "quiet" the kernel did not measure is not evidence.** Problem: the
+front door answered `{"quiet":true,"quiescent":true,"in_flight":0}` as a
+constant with no engine behind it (the front host does not own attempts), so
+the lifecycle could stop a kernel that was running turns, and dropped the
+wakelock while it did. Decision (2026-11, with
+`packages/tofu-front-rs/host/src/routes/quiescence.rs`): the route reports the
+engine's count with `"state":"measured"`, or `"state":"unknown"` plus the
+reason when nothing that owns the attempts could answer; `quiet`, `quiescent`
+and `in_flight` are `null` then. The app reads only a measured answer: unknown
+is `null` (never `false`), so the kernel keeps running and
+`setHasRunningWork` keeps the wakelock for the work it may be doing. Bodies
+with no `state` come from a kernel that answered the old constant: their
+`quiet: true` is ignored, their `quiet: false` still counts as busy.
+Alternatives rejected: keeping the constant (it is the outage this fixes);
+treating unknown as idle (stops a kernel on a guess); treating unknown as busy
+for the stop decision but idle for the wakelock (releases the CPU a live turn
+needs).
 
 **K9 — a start shows at once.** Problem: `LocalKernel.start` returned before
 the foreground service ran the supervisor, so a caller awaiting "the outcome

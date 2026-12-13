@@ -73,7 +73,9 @@ pub fn evaluate_feature_for_tier(
             },
             _ => AccessDecision::Allowed,
         },
-        CommercialTier::Lab | CommercialTier::Enterprise => AccessDecision::Allowed,
+        CommercialTier::SelfHosted | CommercialTier::Lab | CommercialTier::Enterprise => {
+            AccessDecision::Allowed
+        }
     }
 }
 
@@ -100,6 +102,23 @@ pub fn evaluate_features(
         map.insert(feature, decision);
     }
     map
+}
+
+pub fn self_hosted_report(subject: LicenseSubject) -> EntitlementReport {
+    EntitlementReport {
+        schema: ENTITLEMENTS_SCHEMA.to_string(),
+        tier: CommercialTier::SelfHosted,
+        status: LicenseStatus::SelfHosted,
+        subject,
+        license_id: None,
+        key_id: None,
+        issued_at: None,
+        expires_at: None,
+        grace_until: None,
+        seats: 1,
+        max_devices: CommercialTier::SelfHosted.default_max_devices(),
+        features: evaluate_features(CommercialTier::SelfHosted, &[], &[]),
+    }
 }
 
 pub fn community_report(status: LicenseStatus, subject: LicenseSubject) -> EntitlementReport {

@@ -8,44 +8,49 @@
 <p align="center">
   <img src="https://raw.githubusercontent.com/rangehow/ToFu/main/static/icons/tofu-welcome.svg" width="140" height="160" alt="Tofu logo" /><br/>
   <img src="https://raw.githubusercontent.com/rangehow/ToFu/main/static/icons/tofu-brand-title.svg" width="280" height="78" alt="Tofu" /><br/>
-  <sub>Your 24/7 Local AI Office &amp; Zero-Hallucination Research Studio — plus one production agent kernel you can embed anywhere.</sub>
+  <sub>Local-First 24/7 Private AI Workforce &amp; Verified Deliverable Platform — Pure-Rust Single-Binary Runtime.</sub>
 </p>
 
 <p align="center">
   <a href="https://github.com/rangehow/ToFu/blob/main/README_CN.md">中文</a> ·
   <a href="https://github.com/rangehow/ToFu/blob/main/site/index.html">Landing Page</a> ·
-  <a href="https://github.com/rangehow/ToFu/blob/main/docs/COMMERCIALIZATION.md">Editions &amp; Licensing</a> ·
+  <a href="https://github.com/rangehow/ToFu/blob/main/docs/COMMERCIALIZATION.md">Positioning &amp; Editions</a> ·
   <a href="https://github.com/rangehow/ToFu/blob/main/docs/DEVELOPER_RUNTIME.md">Developer runtime</a> ·
   <a href="https://github.com/rangehow/ToFu/blob/main/docs/README.md">Documentation</a> ·
   <a href="https://github.com/rangehow/ToFu/blob/main/CONTRIBUTING.md">Development</a>
 </p>
 
-# Tofu Studio
+# Tofu
 
-**Turn your computer and every AI subscription you already pay for into a live 24/7 AI Office and a hard-gated deliverable studio — 100% local-first.**
+**Keep your data local and your deliverables verifiable — turn your machines and existing AI subscriptions into a 24/7 private AI team commanded from WeChat, WeCom, Feishu, or desktop.**
 
-Most AI tools stop at a chat box that invents citations, hallucinates numbers, and leaves you copy-pasting across vendor subscriptions. **Tofu** combines an always-on **2D AI Virtual Office** you command from WeChat, Feishu, QQ, or desktop with **deterministic, machine-gated production pipelines** for papers, bilingual PDFs, Morph slides, and explainer videos.
+Cloud chatbots fail serious work in two ways: you cannot hand over unpublished manuscripts, private codebases, or intranet logins, and raw LLM outputs routinely invent citations and numbers. **Tofu** solves both in one unified architecture:
+- **Execution Sovereignty (Core Platform):** Global Router → Project Leads → isolated Git-worktree Workers visualized in a live 2D Office (`#/world`), commanded from WeChat / WeCom / Feishu / QQ / GitHub, paired with a real logged-in browser bridge, multi-subscription overflow routing, and multi-device Resource Fabric.
+- **Verified Deliverables (Flagship Packs):** Hard-gated production pipelines that trace every metric to source files and every citation to real OpenAlex/Crossref PIDs — shipping conference-ready LaTeX papers, column-preserving bilingual PDFs, editable Morph PPTX decks, podcasts, and narrated explainer videos.
 
-## Flagship capabilities
+## Core architecture & flagship packs
 
-| Engine | What it does | Why it matters |
+| Layer | Capability | Why it matters |
 |---|---|---|
-| **Live 2D AI Virtual Office (`#/world`)** | Global Router (Chief of Staff) → Project Leads → isolated Git-worktree Workers + Watchdog, visualized on a live 2D studio floor | Assign work from WeChat / Feishu / QQ / GitHub and review decisions & deliverables instead of babysitting chat logs |
-| **Zero-Hallucination Paper & Research Studio** | 11-stage checkpointed pipeline for ACL / EMNLP / ICLR / NeurIPS / ICML (`docs/DOCUMENT_PIPELINE.md`) | Machine gates enforce **zero invented numbers** (traced to source files), **PID-verified OpenAlex/Crossref citations**, official annual LaTeX templates, and **blind A/B** revision adoption |
-| **Verified Deliverable Recipes** | Column-preserving bilingual PDF translation, editable Morph PPTX, Paper Podcasts, and narrated Motion explainer videos | Drop one PDF or brief and ship publication-ready deliverables across every format |
-| **Multi-Subscription Overflow Routing** | Unifies ChatGPT Codex, Claude, Gemini/Antigravity, Kimi, and Coding Plans with companion API credits ("API 增金") | Deterministic tier routing (`primary → companion API credits → BYO`) squeezes full value out of subscriptions you already own |
-| **Logged-in Browser Bridge & Multi-Device Fabric** | Chrome/Edge extension operates inside your real logged-in tabs; Resource Fabric pairs laptops, workstations, and lab GPU servers | Reach intranet/paywalled pages and route heavy runs across machines with zero-trust `tofu://` workspaces |
-| **TofuDB & Pure-Rust Hybrid Index** | Personal default Rust storage authority (`packages/tofu-db`) with native gram-posting search projection, plus standalone zero-unsafe BM25+HNSW library crate (`packages/tofu-harness-index`) | Crash-safe WAL, B+Tree entities, certified O(delta) context continuations, native gram-posting full-text search, and a standalone Unicode/CJK BM25 + pure-Rust HNSW vector ANN library with zero C-SQLite in the default path |
+| **Private Execution** | **24/7 Virtual AI Team & IM Command (`#/world`)** | Assign long-running work from WeChat / WeCom / Feishu / QQ / GitHub and review decisions & finished deliverables instead of babysitting chat logs |
+| **Private Execution** | **Logged-in Browser Bridge, Sub Overflow & Multi-Device Fabric** | Work inside real logged-in tabs behind paywalls/intranets; unify existing AI subscriptions (`primary → companion API credits → BYO`); link laptops & lab GPUs via zero-trust `tofu://` |
+| **Verified Deliverables** | **Zero-Hallucination Academic & Paper Studio** ([`docs/DOCUMENT_PIPELINE.md`](docs/DOCUMENT_PIPELINE.md)) | 11-stage checkpointed pipeline enforcing **zero invented numbers**, **PID-verified OpenAlex/Crossref citations**, official annual ACL/EMNLP/ICLR/NeurIPS/ICML LaTeX kits, and blind A/B adoption |
+| **Verified Deliverables** | **Publication-Grade Multi-Format Studio** | Drop one PDF or brief to ship column-preserving bilingual PDFs, editable Morph PPTX decks, paper podcasts, and narrated explainer videos |
+| **ToB Deployment Moat** | **Pure-Rust Single Binary & TofuDB** | Zero Python/Conda runtime tax for air-gapped university clusters and enterprise intranets, with crash-safe TofuDB + native BM25/HNSW search and drop-in PostgreSQL multi-user authority |
 
-## Editions (Open Core + Commercial)
+## Self-Hosted & Commercial Editions (ToC + ToB)
 
-| Edition | Best for | Highlights |
-|---|---|---|
-| **Community (MIT Open Core)** | Personal exploration & developers | Full local workspace, native Rust runtime & TypeScript SDK, `tofu-search`, standard 2D Office view, full paper audit summaries & preview exports |
-| **Studio Pro** | Researchers, PhDs, indie builders & solo founders | Watermark-free LaTeX/PDF/PPTX/HD video exports, multi-subscription overflow routing, zero-config WeChat/Feishu/Telegram cloud relay, up to 5 Resource Fabric devices (BYOK — no token markup; offline Ed25519 license) |
-| **Research Lab & Team** | University labs & R&D teams (10–50 seats) | Air-gapped / intranet deployment on lab GPU clusters, multi-user PostgreSQL authority, unlimited nodes, shared venue templates & private overlays |
+> **Open-source guarantee:** Building and self-hosting from this MIT repository runs in **`SelfHosted` (unrestricted)** mode by default — all local capabilities unlocked, unlimited devices, zero paywalls. Commercial tier enforcement applies only to official commercial distributions carrying `TOFU_LICENSE_PUBLIC_KEYS`. See [Commercialization & China ToC/ToB GTM](docs/COMMERCIALIZATION.md).
 
-See [Commercialization & Licensing](docs/COMMERCIALIZATION.md) and the bilingual product landing page at [`site/index.html`](site/index.html). Offline license minting & verification live in [`packages/tofu-front-rs/host/src/licensing/`](packages/tofu-front-rs/host/src/licensing/).
+| Edition | Best for | Pricing (Global / China) | Highlights |
+|---|---|---|---|
+| **Self-Hosted (MIT Source)** | Developers, researchers & contributors building from source | **$0 / ¥0 forever** | Unrestricted local workspace, unlimited devices, native Rust runtime & TypeScript SDK |
+| **Sprint Credit Packs (ToC)** | Deadline-driven individuals (zero setup) | **$5 / $15 / $49** (¥19 / ¥49 / ¥199) | Zero API-key setup, no annual lock-in — run your first verified paper audit, PDF translation, or Morph deck in 60 seconds |
+| **Studio Pro (ToC)** | PhDs, indie builders, solo founders & analysts | **$19/mo · $149/yr** (Early Bird **$99/yr**)<br>¥39/mo · ¥299/yr (Early Bird **¥199/yr** · Student **¥99/yr**) | Official desktop installers & auto-update, zero-config WeChat/WeCom/Feishu cloud relay, encrypted multi-device tunneling (5 devices), maintained venue/slide packs, clean exports & SHA-256 receipts (BYOK zero markup) |
+| **Research Lab & Team (ToB)** | University labs, PIs & hospital research teams | **$2,900/yr** · **¥19,800/yr** (25 seats; Dept ¥49,800/yr for 100 seats) | Priced inside university direct-procurement thresholds; air-gapped Ed25519 offline license, unlimited GPU/SSH nodes, multi-user isolation, shared local models & 1-page printable procurement brief ([`site/lab-brief.html`](site/lab-brief.html)) |
+| **Enterprise Private & Overlay (ToB)** | R&D orgs, consulting & regulated enterprises | **$8,900/yr+** · **¥58,000/yr+** (Custom overlays ¥120k–¥300k+) | Private WeCom/Feishu/DingTalk & SSO/LDAP overlays via `tofu.bundles` ([`PUBLIC_CORE.md`](docs/PUBLIC_CORE.md)), PostgreSQL audit governance, single-binary offline Linux delivery |
+
+See [Commercialization & Licensing](docs/COMMERCIALIZATION.md), the bilingual landing page at [`site/index.html`](site/index.html), and the Rust offline licensing engine at [`packages/tofu-front-rs/host/src/licensing/`](packages/tofu-front-rs/host/src/licensing/).
 
 ---
 

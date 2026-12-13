@@ -832,18 +832,58 @@ paths:
       tags:
       - legacy
       summary: common.quiescence_check
-      description: ''
+      description: >-
+        The engine's live attempt count, or an honest `unknown` when this front
+        door cannot see the engine. A reader may only conclude "idle" from
+        `state: measured` with `in_flight: 0`; the manager's deferred-restart
+        gate and the Android local-kernel lifecycle both hold on anything else.
       parameters: []
       responses:
         '200':
-          description: OK
+          description: >-
+            `state: measured` with `quiet`/`in_flight` read from the engine's
+            live-attempt source, or `state: unknown` with `quiet`, `quiescent`
+            and `in_flight` null plus the `reason` it could not look.
           content:
             application/json:
               schema:
                 type: object
+                required:
+                - ok
+                - state
                 properties:
                   ok:
                     type: boolean
+                  state:
+                    type: string
+                    enum:
+                    - measured
+                    - unknown
+                  source:
+                    type: string
+                    description: >-
+                      The live-attempt source that answered (`engine_registry`,
+                      `engine_control_health`) or `none` when no source is
+                      attached to this front door.
+                  quiet:
+                    type:
+                    - boolean
+                    - 'null'
+                  quiescent:
+                    type:
+                    - boolean
+                    - 'null'
+                    description: Legacy spelling of `quiet`, kept for readers that predate it.
+                  in_flight:
+                    type:
+                    - integer
+                    - 'null'
+                    description: The engine's live attempt count; null unless `state` is `measured`.
+                  ts:
+                    type: integer
+                  reason:
+                    type: string
+                    description: Why the count could not be read; present only when `state` is `unknown`.
         '400':
           description: Bad Request
           content:

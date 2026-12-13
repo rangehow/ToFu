@@ -42,6 +42,7 @@ mod integration_service;
 #[cfg(unix)]
 mod knowledge_enrichment;
 pub mod lifecycle;
+pub mod live_attempts;
 pub mod logging;
 pub mod manager;
 mod manual_compaction;

@@ -187,6 +187,11 @@
   border-color: var(--studio-brass-bright);
   color: var(--studio-cream);
 }
+.w-edition[data-tier="self_hosted"] {
+  background: var(--studio-walnut-raised);
+  border-color: var(--world-hairline);
+  color: var(--studio-cream-muted);
+}
 .w-edition[data-tier="pro"],
 .w-edition[data-tier="lab"],
 .w-edition[data-tier="enterprise"] {

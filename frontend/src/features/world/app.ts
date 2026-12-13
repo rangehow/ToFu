@@ -48,7 +48,7 @@ export interface WorldShell {
   openPaper?(): void;
   openSubscriptions?(): void;
   openEdition?(): void;
-  readEditionTier?(): Promise<'community' | 'pro' | 'lab' | 'enterprise' | null>;
+  readEditionTier?(): Promise<'self_hosted' | 'community' | 'pro' | 'lab' | 'enterprise' | null>;
   push: PushPort | null;
 }
 export interface WorldOptions {

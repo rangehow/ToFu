@@ -2059,7 +2059,7 @@ probes, concurrent health sweeps, or zero-config local discovery.
   `stat`, `read`, `write`, and `mkdir` over an abstract `CloudHttpTransport`
   reused identically by both HTTP routes (`ResourceNetwork`) and resident
   `tofu-mcp` (`NetworkClient`), obeying `docs/NETWORK.md` proxy/TLS authority.
-- **6-pillar Resource Hub & live subsystem aggregation (`packages/tofu-resource-fabric/src/hub.rs`, `packages/tofu-front-rs/host/src/routes/resources_hub{,_cloud}.rs`)**:
+- **6-pillar Resource Hub & live subsystem aggregation (`packages/tofu-resource-fabric/src/hub.rs`, `packages/tofu-front-rs/host/src/routes/resources_hub.rs`, `packages/tofu-front-rs/host/src/routes/resources_hub_cloud.rs`)**:
   expanded `HubCategory` to `nodes`, `compute`, `storage`, `knowledge`,
   `network`, and `subscriptions`; added 29 curated domestic + global templates
   with inline setup guides and console links; aggregated Tofu Knowledge Base

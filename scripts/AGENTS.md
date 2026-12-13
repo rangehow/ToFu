@@ -78,6 +78,22 @@ same object. Both commands are the same one-liners:
 `bash tests/deploy_local_reuse_build.test.sh` drives both in a throwaway git
 project, red against the pre-change deploy via `DEPLOY_LOCAL_OVERRIDE`.
 
+The frontend bundle — `static/vite` is gitignored build output, so a complete
+checkout can still have no servable UI. `frontend_bundle_digest.mjs` is the one
+measurement (manifest digest + tree digest over the files the manifest reaches);
+the deploy asserts it on every path that would serve it and refuses by name
+(`frontend-bundle-missing` 28, `frontend-bundle-malformed` 29,
+`frontend-bundle-mismatch` 30 — absent, unusable, or not the audited/served
+bundle), records `frontend.source: checkout` plus both digests in the deploy
+receipt, and the smoke gate requires the page's module script to be a chunk the
+served manifest names:
+
+```sh
+node scripts/frontend_bundle_digest.mjs --project . --path static/vite
+bash tests/deploy_local_frontend_bundle.test.sh
+node --test tests/server_smoke_gate.test.cjs
+```
+
 Restart status capture — same conditions (stubs on a scratch `PATH`, ports 1/2,
 nothing built, published or restarted). It drives the shipped `deploy_local.sh`
 end to end so a `200` that curl printed before dying still reaches a `verified`

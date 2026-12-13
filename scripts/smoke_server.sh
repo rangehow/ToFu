@@ -5,6 +5,25 @@
 # the Vite entry can be missing, or a Settings route can be absent. This gate
 # fails before a release is marked ready when any of those is true.
 #
+# "The Vite entry can be missing" is checked against the SERVED manifest, not
+# against a string that happens to be in the HTML. `f021ef08c` stopped tracking
+# `static/vite/manifest.json`, so a checkout no longer implies a bundle; the host
+# renders the shell from `previous-manifest.json` when the current manifest is
+# unusable, so `/` can carry a plausible-looking `static/vite/...` script tag for
+# a chunk the current build does not name. This gate therefore resolves the
+# served bundle the way a browser would and refuses a fallback shell:
+#
+#   GET /static/vite/manifest.json        200, JSON, >= 1 entry, an entry chunk
+#   GET /static/vite/<entry chunk>        200, > 1024 bytes, JavaScript
+#   GET /                                every module script src it carries is
+#                                        named by that manifest, and the manifest
+#                                        says EXACTLY ONE entry chunk
+#
+# `TOFU_SMOKE_FRONTEND_MANIFEST_SHA256` (optional) makes the gate also require the
+# served manifest to be the byte sequence the deploy measured and published,
+# which is how "the live server serves the published bundle" is proven instead of
+# assumed.
+#
 # Usage: scripts/smoke_server.sh [BASE_URL]
 #   BASE_URL defaults to http://127.0.0.1:${PORT:-15000}
 set -euo pipefail
@@ -85,6 +104,140 @@ else
     fi
 fi
 
+# ── the served frontend bundle ──────────────────────────────────────────────
+# A page that mentions `static/vite/` is not a page that loads a built bundle.
+# Resolve the served manifest, its entry chunk and the shell's own script srcs,
+# and make "a bundle was deployed" a measurement instead of an inference.
+SCRIPTS_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+DIGEST_TOOL="$SCRIPTS_DIR/frontend_bundle_digest.mjs"
+FRONTEND_READY=0
+if [ ! -f "$DIGEST_TOOL" ]; then
+    fail "cannot read $DIGEST_TOOL, so the served bundle cannot be resolved (broken scripts/ install)"
+else
+    code="$(request /static/vite/manifest.json "$WORK/vite-manifest.json")"
+    if [ "$code" != "200" ]; then
+        fail "GET /static/vite/manifest.json -> HTTP $code (no published frontend manifest; the shell would render from a fallback or not at all)"
+    else
+        if [ -n "${TOFU_SMOKE_FRONTEND_MANIFEST_SHA256:-}" ]; then
+            served_sha="$(sha256sum "$WORK/vite-manifest.json" | awk '{print $1}')"
+            if [ "$served_sha" != "$TOFU_SMOKE_FRONTEND_MANIFEST_SHA256" ]; then
+                fail "GET /static/vite/manifest.json is ${served_sha:0:12} but the published bundle manifest is ${TOFU_SMOKE_FRONTEND_MANIFEST_SHA256:0:12}: the live server is not serving the deployed bundle"
+            fi
+        fi
+        FRONTEND_VERDICT="$(SMOKE_MANIFEST="$WORK/vite-manifest.json" SMOKE_ROOT="$WORK/root" \
+            SMOKE_DIGEST_TOOL="$DIGEST_TOOL" node - <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+
+const fail = (message) => {
+  process.stdout.write(`error\t${message.replace(/[\t\r\n]+/g, " ")}\n`);
+  process.exit(0);
+};
+
+(async () => {
+  const modulo = await import(require("node:url").pathToFileURL(process.env.SMOKE_DIGEST_TOOL).href);
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(process.env.SMOKE_MANIFEST, "utf8"));
+  } catch (error) {
+    fail(`it is not JSON (${error.message})`);
+  }
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) fail("it is not a JSON object");
+  const entries = Object.keys(manifest).length;
+  if (entries === 0) fail("it names no entries");
+  const entry = modulo.entryChunk(manifest);
+  if (!entry) fail("it names no entry chunk (no 'frontend/src/main.ts' and no entry with isEntry=true)");
+  const named = new Set(modulo.referencedFiles(manifest));
+  if (!named.has(String(entry).replace(/^\/+/, ""))) fail(`its entry chunk '${entry}' is not one of its own files`);
+
+  let html = "";
+  try {
+    html = fs.readFileSync(process.env.SMOKE_ROOT, "utf8");
+  } catch (error) {
+    fail(`GET / could not be read (${error.message})`);
+  }
+  const sources = [];
+  for (const tag of html.match(/<script\b[^>]*>/gi) || []) {
+    if (!/type\s*=\s*["']module["']/i.test(tag)) continue;
+    const src = (tag.match(/src\s*=\s*["']([^"']+)["']/i) || [])[1];
+    if (!src) continue;
+    const normalised = src.replace(/^\.?\//, "").split("?")[0].split("#")[0];
+    if (/^(?:[a-z]+:)?\/\//i.test(normalised)) continue;
+    sources.push({ raw: src, normalised });
+  }
+  const served = sources.filter((source) => source.normalised.startsWith("static/vite/"));
+  if (served.length === 0) {
+    fail(`the shell's module scripts (${sources.map((source) => source.raw).join(", ") || "none"}) load nothing from static/vite/, so it is not the application shell of a built bundle`);
+  }
+  for (const source of served) {
+    const inside = source.normalised.slice("static/vite/".length);
+    if (!named.has(inside)) {
+      fail(`the shell loads '${source.raw}', which the served manifest does not name (a fallback or stale shell: the deployed bundle is not the one being served)`);
+    }
+  }
+  const expected = `static/vite/${String(entry).replace(/^\/+/, "")}`;
+  if (!served.some((source) => source.normalised === expected)) {
+    fail(`the shell does not load the served manifest's entry chunk '${expected}' (it loads ${served.map((source) => source.raw).join(", ")})`);
+  }
+  process.stdout.write(`entry\t${String(entry).replace(/^\/+/, "")}\n`);
+  for (const source of served) {
+    process.stdout.write(`scriptsrc\t${source.normalised.slice("static/vite/".length)}\n`);
+  }
+  process.stdout.write(`files\t${[...named].join(",")}\n`);
+})();
+NODE
+)" || FRONTEND_VERDICT="error	the bundle resolver exited without a verdict"
+        FRONTEND_READY=1
+    fi
+fi
+
+if [ "$FRONTEND_READY" -eq 1 ]; then
+    FRONTEND_ENTRY=""
+    while IFS=$'\t' read -r kind value; do
+        case "$kind" in
+            error)
+                fail "GET /static/vite/manifest.json does not describe a servable bundle: $value"
+                FRONTEND_READY=0
+                ;;
+            entry) FRONTEND_ENTRY="$value" ;;
+            scriptsrc) printf '%s\n' "$value" >>"$WORK/vite-scripts" ;;
+        esac
+    done <<<"$FRONTEND_VERDICT"
+
+    # The entry chunk first: it is the file whose absence produced a 500 on `/`
+    # in production, and its size is what "the build wrote real output" means.
+    check_bundle_script() { # relative-path label
+        local relative="$1" label="$2" status size first
+        status="$(request "/static/vite/$relative" "$WORK/bundle-script")"
+        if [ "$status" != "200" ]; then
+            fail "GET /static/vite/$relative -> HTTP $status ($label)"
+            return 0
+        fi
+        size="$(wc -c <"$WORK/bundle-script" | tr -d ' ')"
+        if [ "$size" -le 1024 ]; then
+            fail "GET /static/vite/$relative -> $size bytes ($label; a real chunk is larger than 1 KiB)"
+            return 0
+        fi
+        first="$(head -c 64 "$WORK/bundle-script" | tr -d '[:space:]' | cut -c1)"
+        if [ "$first" = "<" ]; then
+            fail "GET /static/vite/$relative served HTML ($label; the bundle is not there)"
+            return 0
+        fi
+        if ! grep -Eq '(function|=>|const |let |var |export |import |class )' "$WORK/bundle-script"; then
+            fail "GET /static/vite/$relative is not JavaScript ($label)"
+        fi
+    }
+    if [ -n "$FRONTEND_ENTRY" ]; then
+        check_bundle_script "$FRONTEND_ENTRY" "the manifest entry chunk"
+    fi
+    if [ -f "$WORK/vite-scripts" ]; then
+        while IFS= read -r relative; do
+            [ "$relative" = "$FRONTEND_ENTRY" ] && continue
+            check_bundle_script "$relative" "a module script the shell loads"
+        done <"$WORK/vite-scripts"
+    fi
+fi
+
 route_exists /api/v4/server-config
 route_exists /api/v4/model-routing
 
@@ -98,4 +251,4 @@ if [ "$FAILED" -ne 0 ]; then
     say "smoke gate failed for $BASE"
     exit 1
 fi
-say "smoke gate passed: health, ready, app shell, server-config, model-routing, auth-mode"
+say "smoke gate passed: health, ready, app shell, frontend-bundle, server-config, model-routing, auth-mode"

@@ -9,8 +9,8 @@
 #    ./scripts/deploy_local.sh --status         # check running vs disk drift
 #    ./scripts/deploy_local.sh --skip-frontend  # Rust-only deploy
 #    ./scripts/deploy_local.sh --no-prune       # keep older data/releases/<sha> directories
-#    ./scripts/deploy_local.sh --reuse-build data/releases/build-<rev>-<artifact>.json
-#                                               # publish an audited build: no cargo compile
+#    ./scripts/deploy_local.sh --reuse-build data/releases/build-<rev>-<artifact>.json --skip-frontend
+#                                               # publish an audited build: no cargo compile, no bundle rebuild
 #    ./scripts/deploy_local.sh --rebuild        # explicit: compile in this deploy (the default)
 #    ./scripts/deploy_local.sh --no-build       # publish target/release as-is (nothing proves it)
 #    ./scripts/deploy_local.sh --print-build-plan  # the cargo argv + artifact roles, as JSON
@@ -64,6 +64,35 @@
 #    build-not-locked        25  the build was not run with --locked
 #    build-provider-mismatch 26  a different provider/command/artifact set
 #    build-gate-unavailable  27  the gate could not decide (fail closed)
+#    frontend-bundle-missing 28  there is no static/vite/manifest.json to serve
+#    frontend-bundle-malformed 29  the manifest does not describe a servable
+#                                 bundle (bad JSON, no entries, no entry chunk,
+#                                 or it names a file that is not on disk)
+#    frontend-bundle-mismatch 30  the bundle on disk is not the audited one, or
+#                                 the live server is not serving the measured one
+#
+#  A fourth property: THE FRONTEND BUNDLE IS AN ARTIFACT WITH A NAME, NOT A SIDE
+#  EFFECT. `f021ef08c` stopped tracking `static/vite/manifest.json` — right, it
+#  is pure build output — and with it went the only reason a checkout was likely
+#  to HAVE one. Nothing replaced that: `--skip-frontend` never looked at
+#  `static/vite` at all, a full deploy printed `(missing)` and exited 0, the
+#  release slot carried binaries only, and `smoke_server.sh` accepted any page
+#  that mentioned `static/vite/` — which the host's FALLBACK shell (rendered from
+#  `previous-manifest.json`) also does. So the frontend is now the fourth
+#  artifact ROLE in the build plan and the build receipt
+#  (`scripts/frontend_bundle_digest.mjs` defines exactly what is measured and why
+#  it is enough: the manifest's own sha256 plus the sha256 of every file the
+#  manifest names), every deploy asserts the bundle by name BEFORE it publishes
+#  anything, the receipt declares where the served bytes come from
+#  (`frontend.source`, `checkout` today: a slot publishes binaries only, so the
+#  checkout's `static/vite` IS what the server serves), and after the restart the
+#  deploy proves the LIVE server serves the manifest it measured.
+#
+#  The invariant that keeps that assertion honest: `static/vite` is a generated
+#  path in the build plan AND ignored by `.gitignore` (`/static/vite`), so the
+#  bundle can never become a tracked file that a dirty-tree check or an update
+#  merge rewrites mid-deploy — which is precisely why it needs its own assertion
+#  instead of riding along with the binary digests.
 #
 set -euo pipefail
 
@@ -134,6 +163,15 @@ if [ -n "$BUILD_REUSE_RECEIPT" ] && [ "${BUILD_REUSE_RECEIPT#-}" != "$BUILD_REUS
     echo "--reuse-build needs a path to a build receipt, not the option '$BUILD_REUSE_RECEIPT'." >&2
     exit 2
 fi
+# An audited build is a tuple: the binaries AND the frontend bundle that build
+# produced. Publishing its binaries while rebuilding the bundle in the same
+# command would ship a frontend no receipt ever measured, under a command that
+# says "publish the audited build". So the bundle comes from the audited tree
+# (`--skip-frontend`) or the command is a different one.
+if [ -n "$BUILD_REUSE_RECEIPT" ] && [ "$SKIP_FRONTEND" -eq 0 ] && [ "$MODE" = "full" ]; then
+    echo "--reuse-build publishes the frontend bundle the audited build produced, so it cannot rebuild that bundle in the same command: add --skip-frontend (and build the bundle first with --frontend-only if it changed)." >&2
+    exit 2
+fi
 
 say() { printf '[deploy %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 
@@ -145,6 +183,20 @@ json_field() {
 const value = JSON.parse(process.argv[1] || "{}");
 const key = process.argv[2];
 process.stdout.write(String(value[key] === undefined || value[key] === null ? "" : value[key]));
+' "$1" "$2"
+}
+
+# The same reader for a nested field (`frontend.manifestSha256`), because the
+# build block now records the frontend as a block of its own.
+json_path() {
+    node -e '
+const value = JSON.parse(process.argv[1] || "{}");
+let cursor = value;
+for (const key of String(process.argv[2] || "").split(".")) {
+  if (cursor === null || cursor === undefined) break;
+  cursor = cursor[key];
+}
+process.stdout.write(cursor === undefined || cursor === null ? "" : String(cursor));
 ' "$1" "$2"
 }
 
@@ -266,10 +318,19 @@ receipt_fail() {
     "$RECEIPT" fail --release-dir "$RELEASE_DIR" --detail "$*" >/dev/null 2>&1 || true
     return 0
 }
+# `die REASON [EXIT-CODE]`: the optional status lets a NAMED refusal carry its
+# own exit code out of the script (the frontend gates do: 28/29/30), while the
+# EXIT finalizer still records the phase and the reason it stopped — one abort
+# mechanism, not a second one beside it.
 die() {
-    printf '[deploy %s] ERROR: %s\n' "$(date +%H:%M:%S)" "$*" >&2
-    receipt_fail "$(failure_detail "$*" "${DEPLOY_CHILD_RC:-0}")"
-    exit 1
+    local reason="$1" status="${2:-1}"
+    printf '[deploy %s] ERROR: %s\n' "$(date +%H:%M:%S)" "$reason" >&2
+    if [ "$status" -eq 1 ]; then
+        receipt_fail "$(failure_detail "$reason" "${DEPLOY_CHILD_RC:-0}")"
+    else
+        receipt_fail "$(failure_detail "$reason" "$status")"
+    fi
+    exit "$status"
 }
 
 # The finalizer: an abort must be durable, and must not describe a deploy that
@@ -362,13 +423,31 @@ BUILD_CARGO_ARGS=(
 # three runtime binaries are what the slot serves; the manager is published too
 # (`--manager`), so a reused build must not pair audited bytes with an unaudited
 # manager: all four are re-hashed or the deploy refuses.
-BUILD_ARTIFACT_ROLES=(server engine sql-authority manager)
+#
+# `frontend` is the fourth role, and the only TREE: `static/vite` is a directory
+# of build output, so it is measured by `scripts/frontend_bundle_digest.mjs`
+# rather than by hashing a single file. It belongs here because the thing that
+# gets served is the bundle, and a deploy that publishes a server binary while
+# saying nothing about the bundle has published half a release: that is exactly
+# how a checkout with no manifest reached the browser tonight.
+BUILD_ARTIFACT_ROLES=(server engine sql-authority manager frontend)
 BUILD_ARTIFACT_PATHS=(
     target/release/tofu-server
     target/release/tofu-engine
     target/release/tofu-sql-authority
     target/release/tofu-manager
+    static/vite
 )
+BUILD_ARTIFACT_KINDS=(file file file file tree)
+# Where the served frontend comes from, recorded in the receipt. A release slot
+# holds binaries (`scripts/release_server.sh` copies nothing else) and the host
+# serves `$PROJECT/static`, so the truth today is "the checkout" — declared here
+# so a reader of a receipt knows which bytes were on the wire, and so a future
+# slot-served frontend has to name itself instead of silently changing meaning.
+BUILD_FRONTEND_SOURCE="checkout"
+BUILD_FRONTEND_PATH="static/vite"
+BUILD_FRONTEND_MANIFEST="static/vite/manifest.json"
+FRONTEND_DIGEST_TOOL="$PROJECT/scripts/frontend_bundle_digest.mjs"
 # Tracked paths a build or a deploy legitimately rewrites. The source gate
 # refuses tracked modifications OUTSIDE these: a build from a modified tree is
 # not a build of the revision its receipt names. This list is code, and a receipt
@@ -386,6 +465,10 @@ BUILD_SOURCE_REVISION=""
 # says "built in this deploy, no independent audit" — the field that lets a
 # reader tell the two apart, which the 2026-12-12 receipt could not.
 BUILD_PROVENANCE_JSON=""
+# The measured frontend bundle (scripts/frontend_bundle_digest.mjs) and the
+# manifest digest the LIVE server must be serving once the restart is done.
+FRONTEND_BUNDLE_JSON=""
+EXPECTED_FRONTEND_MANIFEST_SHA=""
 
 print_build_plan() {
     DEPLOY_PLAN_PROJECT="$PROJECT" \
@@ -394,15 +477,22 @@ print_build_plan() {
     DEPLOY_PLAN_ARGV="$(printf '%s\n' "${BUILD_CARGO_ARGS[@]}")" \
     DEPLOY_PLAN_ROLES="$(printf '%s\n' "${BUILD_ARTIFACT_ROLES[@]}")" \
     DEPLOY_PLAN_PATHS="$(printf '%s\n' "${BUILD_ARTIFACT_PATHS[@]}")" \
+    DEPLOY_PLAN_KINDS="$(printf '%s\n' "${BUILD_ARTIFACT_KINDS[@]}")" \
     DEPLOY_PLAN_GENERATED="$(printf '%s\n' "${BUILD_GENERATED_PATHS[@]}")" \
+    DEPLOY_PLAN_FRONTEND_PATH="$BUILD_FRONTEND_PATH" \
+    DEPLOY_PLAN_FRONTEND_MANIFEST="$BUILD_FRONTEND_MANIFEST" \
+    DEPLOY_PLAN_FRONTEND_SOURCE="$BUILD_FRONTEND_SOURCE" \
         node - <<'NODE'
 const env = process.env;
 const lines = (value) => String(value || "").split("\n").filter((line) => line !== "");
 const argv = ["cargo", ...lines(env.DEPLOY_PLAN_ARGV)];
 const roles = lines(env.DEPLOY_PLAN_ROLES);
 const paths = lines(env.DEPLOY_PLAN_PATHS);
-if (roles.length !== paths.length) {
-  process.stderr.write(`deploy_local: the build plan has ${roles.length} artifact roles but ${paths.length} paths\n`);
+const kinds = lines(env.DEPLOY_PLAN_KINDS);
+if (roles.length !== paths.length || roles.length !== kinds.length) {
+  process.stderr.write(
+    `deploy_local: the build plan has ${roles.length} artifact roles, ${paths.length} paths and ${kinds.length} kinds\n`,
+  );
   process.exit(2);
 }
 const plan = {
@@ -415,8 +505,19 @@ const plan = {
   // Measured from the argv that actually runs, never asserted.
   locked: argv.includes("--locked"),
   offline: argv.includes("--offline"),
-  artifacts: roles.map((role, index) => ({ role, path: paths[index] })),
+  // `kind` is how the artifact is measured: a `file` is hashed directly, a
+  // `tree` (the frontend bundle) through scripts/frontend_bundle_digest.mjs.
+  artifacts: roles.map((role, index) => ({ role, path: paths[index], kind: kinds[index] })),
   generatedPaths: lines(env.DEPLOY_PLAN_GENERATED),
+  // Which bytes the release actually SERVES, and where they come from. Declared
+  // once, next to the artifact set, so the receipt can quote it instead of
+  // implying it.
+  frontend: {
+    role: "frontend",
+    path: env.DEPLOY_PLAN_FRONTEND_PATH,
+    manifestPath: env.DEPLOY_PLAN_FRONTEND_MANIFEST,
+    source: env.DEPLOY_PLAN_FRONTEND_SOURCE,
+  },
 };
 process.stdout.write(`${JSON.stringify(plan)}\n`);
 NODE
@@ -441,6 +542,7 @@ build_provenance() { # gate|inline|prebuilt [receipt-path]
     DEPLOY_BUILD_MODE="$1" \
     DEPLOY_BUILD_PLAN="$(build_plan)" \
     DEPLOY_PROJECT="$PROJECT" \
+    DEPLOY_FRONTEND_TOOL="$FRONTEND_DIGEST_TOOL" \
     DEPLOY_BUILD_RECEIPT="${2:-}" \
         node - <<'NODE'
 const childProcess = require("node:child_process");
@@ -459,10 +561,18 @@ const GATE_EXIT = {
   "build-not-locked": 25,
   "build-provider-mismatch": 26,
   "build-gate-unavailable": 27,
+  // The frontend bundle: the role `f021ef08c` removed the guarantee for. Its
+  // digests are the tool's, so a bundle that is absent, unparsable or different
+  // from the audited one refuses under its own name instead of hiding inside a
+  // binary artifact comparison.
+  "frontend-bundle-missing": 28,
+  "frontend-bundle-malformed": 29,
+  "frontend-bundle-mismatch": 30,
 };
 
 const plan = JSON.parse(process.env.DEPLOY_BUILD_PLAN || "{}");
 const project = String(process.env.DEPLOY_PROJECT || "");
+const frontendTool = String(process.env.DEPLOY_FRONTEND_TOOL || "");
 const mode = String(process.env.DEPLOY_BUILD_MODE || "gate");
 const receiptArg = String(process.env.DEPLOY_BUILD_RECEIPT || "");
 const short = (value) => String(value || "").slice(0, 12) || "unknown";
@@ -514,14 +624,95 @@ function head() {
   return out ? out.trim() : "";
 }
 
-function measure(role, relative) {
+// A `file` artifact is one byte sequence; a `tree` artifact (the frontend
+// bundle) is measured by the ONE implementation of that question,
+// scripts/frontend_bundle_digest.mjs, so the build receipt, this gate and the
+// tests cannot disagree about what "the same bundle" means.
+function measureTree(role, relative) {
+  const tool = path.isAbsolute(frontendTool) ? frontendTool : path.join(project, frontendTool);
+  const result = childProcess.spawnSync(process.execPath, [tool, "--project", project, "--path", relative], {
+    encoding: "utf8",
+  });
+  const stderr = String(result.stderr || "").trim();
+  if (result.error || result.status !== 0) {
+    const named = /^(frontend-bundle-[a-z]+):\s*(.*)$/m.exec(stderr);
+    if (named && GATE_EXIT[named[1]]) refuse(named[1], oneLine(named[2]));
+    refuse(
+      "build-gate-unavailable",
+      `the frontend bundle measurement exited ${result.status === null ? "without a status" : result.status}: ${oneLine(stderr || result.error || "no reason given")}`,
+    );
+  }
+  const lines = String(result.stdout || "").split("\n").filter((line) => line.trim() !== "");
+  let bundle;
+  try {
+    bundle = JSON.parse(lines[lines.length - 1] || "{}");
+  } catch (error) {
+    refuse("build-gate-unavailable", `the frontend bundle measurement printed no usable JSON (${error.message})`);
+  }
+  if (!/^[0-9a-f]{64}$/.test(text(bundle.treeSha256)) || !/^[0-9a-f]{64}$/.test(text(bundle.manifestSha256))) {
+    refuse("build-gate-unavailable", "the frontend bundle measurement returned no digests");
+  }
+  return {
+    role,
+    kind: "tree",
+    path: relative,
+    file: resolveArtifact(relative),
+    sha256: text(bundle.treeSha256),
+    size: Number(bundle.bytes) || 0,
+    manifestSha256: text(bundle.manifestSha256),
+    files: Number(bundle.files) || 0,
+    entries: Number(bundle.entries) || 0,
+    entryChunk: text(bundle.entryChunk),
+    source: text((plan.frontend || {}).source),
+  };
+}
+
+function measure(role, relative, kind) {
+  if (kind === "tree") return measureTree(role, relative);
   const file = resolveArtifact(relative);
   const sha256 = sha256File(file);
-  return { role, path: relative, file, sha256, size: sizeOf(file) };
+  return { role, kind: "file", path: relative, file, sha256, size: sizeOf(file) };
+}
+
+// The artifact record a receipt keeps: a tree artifact also states WHAT was
+// measured (manifest digest, file count) and WHERE the served bytes come from,
+// so a reader never has to infer either from a single hex string.
+function artifactRecord(artifact) {
+  const record = { role: artifact.role, path: artifact.path, sha256: artifact.sha256, size: artifact.size };
+  if (artifact.kind !== "tree") return record;
+  return {
+    ...record,
+    kind: "tree",
+    source: artifact.source || "",
+    manifestSha256: artifact.manifestSha256,
+    files: artifact.files,
+    entries: artifact.entries,
+    entryChunk: artifact.entryChunk,
+  };
+}
+
+// The `frontend` block of a receipt: which bytes the release SERVES and where
+// they come from. A tree artifact without a declared source would be a silent
+// third option ("somehow"), so `scripts/deploy_receipt.sh` refuses one.
+function frontendBlock(artifacts) {
+  const bundle = artifacts.find((artifact) => artifact.role === "frontend" && artifact.kind === "tree");
+  if (!bundle) return null;
+  return {
+    source: bundle.source || text((plan.frontend || {}).source),
+    path: bundle.path,
+    manifestPath: text((plan.frontend || {}).manifestPath),
+    manifestSha256: bundle.manifestSha256,
+    treeSha256: bundle.sha256,
+    files: bundle.files,
+    entries: bundle.entries,
+    entryChunk: bundle.entryChunk,
+  };
 }
 
 function emit(build, artifacts) {
-  process.stdout.write(`build-json\t${JSON.stringify(build)}\n`);
+  const frontend = frontendBlock(artifacts);
+  const document = frontend ? { ...build, frontend } : build;
+  process.stdout.write(`build-json\t${JSON.stringify(document)}\n`);
   for (const artifact of artifacts) {
     process.stdout.write(`artifact\t${artifact.role}\t${artifact.file}\t${artifact.sha256}\n`);
   }
@@ -529,8 +720,8 @@ function emit(build, artifacts) {
 
 if (mode === "inline" || mode === "prebuilt") {
   const provider = mode === "prebuilt" ? "prebuilt-on-disk" : "deploy-inline-cargo";
-  const artifacts = plan.artifacts.map(({ role, path: relative }) => {
-    const measured = measure(role, relative);
+  const artifacts = plan.artifacts.map(({ role, path: relative, kind }) => {
+    const measured = measure(role, relative, kind || "file");
     if (!measured.sha256) {
       refuse(
         "build-artifact-mismatch",
@@ -551,7 +742,7 @@ if (mode === "inline" || mode === "prebuilt") {
     reused: false,
     receipt: "",
     receiptSha256: "",
-    artifacts: artifacts.map(({ role, path: relative, sha256, size }) => ({ role, path: relative, sha256, size })),
+    artifacts: artifacts.map(artifactRecord),
   }, artifacts);
   process.exit(0);
 }
@@ -601,6 +792,14 @@ for (const entry of document.artifacts) {
   if (!/^[0-9a-f]{64}$/.test(text(entry.sha256).toLowerCase())) {
     incomplete(`the '${entry.role}' artifact in the build receipt has no sha256`);
   }
+  if (text(entry.kind) === "tree") {
+    if (!/^[0-9a-f]{64}$/.test(text(entry.manifestSha256).toLowerCase())) {
+      incomplete(`the '${entry.role}' artifact in the build receipt is a tree but records no manifest sha256`);
+    }
+    if (!text(entry.source).trim()) {
+      incomplete(`the '${entry.role}' artifact in the build receipt does not say where the served bytes come from ('source')`);
+    }
+  }
 }
 if (!/^[0-9a-f]{40}$/.test(text(document.sourceRevision).trim().toLowerCase())) {
   incomplete(
@@ -631,6 +830,14 @@ for (const planned of plan.artifacts) {
     refuse(
       "build-provider-mismatch",
       `the receipt puts '${planned.role}' at '${entry.path}' but this deploy builds it at '${planned.path}'`,
+    );
+  }
+  // Measurement kind is part of the artifact's identity: a receipt that measured
+  // `static/vite` as one file cannot be compared with a tree measurement.
+  if (text(entry.kind || "file") !== text(planned.kind || "file")) {
+    refuse(
+      "build-provider-mismatch",
+      `the receipt measures '${planned.role}' as a '${text(entry.kind || "file")}' but this deploy measures it as a '${text(planned.kind || "file")}'`,
     );
   }
 }
@@ -692,9 +899,38 @@ if (dirtyLines.length > 0) {
 const artifacts = plan.artifacts.map((planned) => {
   const entry = document.artifacts.find((candidate) => text(candidate.role) === planned.role);
   const recorded = text(entry.sha256).toLowerCase();
-  const measured = measure(planned.role, planned.path);
+  // A tree artifact is measured by the bundle tool, which refuses by name when
+  // the bundle is absent (28) or does not describe a servable bundle (29); those
+  // refusals are the deploy's own words, not "artifact mismatch".
+  const measured = measure(planned.role, planned.path, planned.kind || "file");
   if (!measured.sha256) {
     refuse("build-artifact-mismatch", `the receipt's '${planned.role}' artifact '${planned.path}' is not on disk`);
+  }
+  if (planned.kind === "tree") {
+    // Compare the two halves separately so the refusal says WHICH one moved: a
+    // changed manifest means the audited graph is not this graph, a changed tree
+    // digest with the same manifest means a chunk's bytes are not the audited
+    // chunk's bytes.
+    const recordedManifest = text(entry.manifestSha256).toLowerCase();
+    if (measured.manifestSha256 !== recordedManifest) {
+      refuse(
+        "frontend-bundle-mismatch",
+        `the audited frontend manifest ${planned.path}/manifest.json hashes to ${short(recordedManifest)} but this checkout's is ${short(measured.manifestSha256)}; the audited bundle is not the bundle that would be served`,
+      );
+    }
+    if (measured.sha256 !== recorded) {
+      refuse(
+        "frontend-bundle-mismatch",
+        `the audited frontend bundle ${planned.path} digests to ${short(recorded)} but this checkout's is ${short(measured.sha256)} (same manifest, different asset bytes: ${measured.files} files measured); the audited bundle is not the bundle that would be served`,
+      );
+    }
+    if (text(entry.source) !== text(measured.source)) {
+      refuse(
+        "frontend-bundle-mismatch",
+        `the receipt says the served frontend comes from '${text(entry.source)}' but this deploy would serve it from '${measured.source}'`,
+      );
+    }
+    return measured;
   }
   if (measured.sha256 !== recorded) {
     refuse(
@@ -720,7 +956,7 @@ emit({
   reused: true,
   receipt: receiptPath,
   receiptSha256,
-  artifacts: artifacts.map(({ role, path: relative, sha256, size }) => ({ role, path: relative, sha256, size })),
+  artifacts: artifacts.map(artifactRecord),
 }, artifacts);
 process.exit(0);
 NODE
@@ -734,6 +970,12 @@ refuse_build() { # gate detail exit-code
     say "  build receipt: ${BUILD_REUSE_RECEIPT}"
     say "  reason: ${detail}"
     say "  nothing was compiled and nothing was published: the audited bytes are not these bytes."
+    case "$gate" in
+        frontend-*)
+            say "  the audited build's frontend bundle is not the bundle this checkout would serve, and a deploy never"
+            say "  substitutes one for the other. Reproduce that build (it re-measures the bundle it produces):"
+            ;;
+    esac
     say "  rebuild from this source with an explicit, differently-named command — this one never falls back on its own:"
     say "      ./scripts/deploy_local.sh --rebuild    # cargo build runs inside the deploy (provider 'deploy-inline-cargo')"
     say "      ./scripts/build_release_binaries.sh    # builds AND writes a receipt for --reuse-build"
@@ -778,7 +1020,7 @@ reuse_build_gate() {
     fi
     BUILD_REUSED=1
     say "REUSED (published the audited bytes, build skipped) — build receipt $(basename "$BUILD_RECEIPT_PATH")"
-    say "  source revision ${BUILD_SOURCE_REVISION}, --locked, ${#BUILD_ARTIFACT_ROLES[@]} artifacts re-hashed; server sha256 ${EXPECTED_SHA}"
+    say "  source revision ${BUILD_SOURCE_REVISION}, --locked, ${#BUILD_ARTIFACT_ROLES[@]} artifacts re-hashed (binaries + the frontend bundle, source '${BUILD_FRONTEND_SOURCE}'); server sha256 ${EXPECTED_SHA}"
 }
 
 # The other half of the same honesty: a deploy that DID compile says so in the
@@ -962,10 +1204,52 @@ NODE
     fi
 }
 
+# THE ASSERTION `f021ef08c` LACKED. Stopping to track `static/vite/manifest.json`
+# was right (pure build output), but it removed the only reason a fresh checkout
+# had one, and nothing took over the job of saying so: a full deploy printed
+# `(missing)` and exited 0, `--skip-frontend` never looked, and the release slot
+# carried binaries only. So "there is a bundle to serve" is now measured at the
+# moment it matters — after the bundle build, and on every skip path — by the one
+# implementation that defines it, with the refusal named (28/29) and recorded in
+# a named phase (`frontend-assert`) so an abort reads as that phase instead of a
+# bare exit status.
+assert_frontend_bundle() { # why-it-matters
+    local why="$1" err rc=0 out gate detail manifest_sha tree_sha
+    phase frontend-assert
+    err="$(mktemp "${TMPDIR:-/tmp}/tofu-frontend-assert.XXXXXX")" || err=""
+    out="$(node "$FRONTEND_DIGEST_TOOL" --project "$PROJECT" --path "$BUILD_FRONTEND_PATH" 2>"${err:-/dev/null}")" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        detail="$(head -n 1 "${err:-/dev/null}" 2>/dev/null || true)"
+        case "$detail" in
+            frontend-bundle-missing:*) gate="frontend-bundle-missing" ;;
+            frontend-bundle-malformed:*) gate="frontend-bundle-malformed" ;;
+            *)
+                gate="build-gate-unavailable"
+                rc=27
+                detail="${detail:-the bundle measurement exited with no reason}"
+                ;;
+        esac
+        [ -n "$err" ] && rm -f -- "$err" 2>/dev/null
+        say "REFUSED (${gate}) in phase '${DEPLOY_PHASE}' — exit ${rc}"
+        say "  bundle: ${BUILD_FRONTEND_PATH} (manifest ${BUILD_FRONTEND_MANIFEST})"
+        say "  reason: ${detail}"
+        say "  ${why}"
+        say "  build it with './scripts/deploy_local.sh --frontend-only', or re-run without --skip-frontend; nothing was published."
+        die "the frontend bundle is not servable (${gate}): ${detail}" "$rc"
+    fi
+    [ -n "$err" ] && rm -f -- "$err" 2>/dev/null
+    FRONTEND_BUNDLE_JSON="$out"
+    manifest_sha="$(json_path "$out" manifestSha256)"
+    tree_sha="$(json_path "$out" treeSha256)"
+    EXPECTED_FRONTEND_MANIFEST_SHA="$manifest_sha"
+    say "Frontend bundle asserted: ${BUILD_FRONTEND_PATH} manifest ${manifest_sha:0:12}, tree ${tree_sha:0:12}, $(json_path "$out" files) files (source '${BUILD_FRONTEND_SOURCE}')."
+}
+
 build_frontend() {
     say "Building frontend bundle (static/vite)..."
     guard frontend-build build_frontend_bundle
     say "Frontend bundle published."
+    assert_frontend_bundle "the build command completed, so a bundle must exist now: a build that leaves no manifest is a deploy with nothing to serve."
 }
 
 # The bundle build is its own command so `guard` can name it as a phase (a
@@ -1013,6 +1297,12 @@ fi
 
 if [ "$SKIP_FRONTEND" -eq 0 ]; then
     build_frontend
+else
+    # `--skip-frontend` is the path that made tonight's gap reachable: the deploy
+    # never looked at `static/vite` at all, so a checkout whose bundle was never
+    # built (or was built for another revision) published a server that would
+    # serve a fallback shell. Skipping the BUILD does not skip the assertion.
+    assert_frontend_bundle "no bundle is built under --skip-frontend, so this assertion is the only thing standing between the checkout and a shell with no bundle behind it."
 fi
 
 if [ "$BUILD_REUSED" -eq 1 ]; then
@@ -1077,6 +1367,19 @@ if [ -n "$RELEASE_DIR" ] && [ -n "$BUILD_PROVENANCE_JSON" ] && [ -x "$RECEIPT" ]
     else
         say "Receipt for $RELEASE_DIR now records provider '$(json_field "$BUILD_PROVENANCE_JSON" provider)' (no audited build receipt)."
     fi
+fi
+
+# The frontend half of the same claim. The provenance block carries the measured
+# bundle (`frontend.source=checkout`, the manifest and tree digests), so the slot
+# receipt answers "which bundle did this release serve?" without anyone having to
+# inspect the checkout afterwards. The live check below then proves the server is
+# actually serving it.
+RECORDED_FRONTEND_MANIFEST_SHA="$(json_path "$BUILD_PROVENANCE_JSON" frontend.manifestSha256)"
+if [ -n "$RECORDED_FRONTEND_MANIFEST_SHA" ]; then
+    EXPECTED_FRONTEND_MANIFEST_SHA="$RECORDED_FRONTEND_MANIFEST_SHA"
+fi
+if [ -n "$EXPECTED_FRONTEND_MANIFEST_SHA" ]; then
+    say "Published frontend bundle: ${BUILD_FRONTEND_PATH} manifest ${EXPECTED_FRONTEND_MANIFEST_SHA:0:12} (source '${BUILD_FRONTEND_SOURCE}')."
 fi
 
 # Publication is not activation. `manager-current` is a symlink; the process
@@ -1202,6 +1505,37 @@ for _ in $(seq 1 60); do
 done
 [ "$MATCHED" -eq 1 ] || die "Server did not come up with expected binary SHA $EXPECTED_SHA (got: ${LIVE_SHA:-none})"
 
+# The binary digest says which BINARIES are live; it says nothing about the
+# bundle. `frontend.source=checkout` is exactly the case where that matters: a
+# second checkout, or a rebuild under a running server, can change what `/`
+# serves without touching the binary. So the deploy measures the LIVE manifest
+# and refuses by name when it is not the one it recorded (exit 30). This is the
+# "served bytes are the published bytes" half of the frontend story: the slot
+# publishes binaries, and this proves the bundle the receipt names is what the
+# server is handing out.
+if [ -n "$EXPECTED_FRONTEND_MANIFEST_SHA" ]; then
+    phase frontend-serve
+    LIVE_FRONTEND_FILE="$(mktemp "${TMPDIR:-/tmp}/tofu-live-frontend.XXXXXX")" || LIVE_FRONTEND_FILE=""
+    LIVE_FRONTEND_CODE="$(curl -sS -m 10 -o "${LIVE_FRONTEND_FILE:-/dev/null}" -w '%{http_code}' \
+        "$SERVER/static/vite/manifest.json" 2>/dev/null)" || LIVE_FRONTEND_CODE="000"
+    LIVE_FRONTEND_SHA=""
+    if [ -s "${LIVE_FRONTEND_FILE:-/dev/null}" ]; then
+        LIVE_FRONTEND_SHA="$(sha256sum "$LIVE_FRONTEND_FILE" | awk '{print $1}')"
+    fi
+    [ -n "$LIVE_FRONTEND_FILE" ] && rm -f -- "$LIVE_FRONTEND_FILE" 2>/dev/null
+    if [ "$LIVE_FRONTEND_CODE" != "200" ] || [ "$LIVE_FRONTEND_SHA" != "$EXPECTED_FRONTEND_MANIFEST_SHA" ]; then
+        say "REFUSED (frontend-bundle-mismatch) in phase '${DEPLOY_PHASE}' — exit 30"
+        say "  published manifest: ${EXPECTED_FRONTEND_MANIFEST_SHA} (${BUILD_FRONTEND_MANIFEST})"
+        say "  live manifest:      ${LIVE_FRONTEND_SHA:-none} (HTTP $LIVE_FRONTEND_CODE from $SERVER/static/vite/manifest.json)"
+        say "  the server publishes binaries from the slot and serves static/ from a checkout: this deploy must not be called verified while the live bundle is not the measured one."
+        die "the live server is not serving the published frontend bundle (frontend-bundle-mismatch): live manifest ${LIVE_FRONTEND_SHA:-none} (HTTP $LIVE_FRONTEND_CODE) != published ${EXPECTED_FRONTEND_MANIFEST_SHA}" 30
+    fi
+    say "Live frontend bundle matches the published one: manifest ${LIVE_FRONTEND_SHA:0:12} (HTTP 200)."
+    # The smoke gate re-checks the same digest from inside the gate, so a bundle
+    # swapped between this check and the gate still fails.
+    export TOFU_SMOKE_FRONTEND_MANIFEST_SHA256="$EXPECTED_FRONTEND_MANIFEST_SHA"
+fi
+
 say "Running smoke verification against $SERVER..."
 # The smoke gate is the child that killed the 2026-12-12 deploy without
 # `die()`: it is guarded so its exit status and stderr tail reach the receipt
@@ -1245,8 +1579,12 @@ fi
 if [ -n "$RELEASE_DIR" ] && [ -x "$RECEIPT" ]; then
     [ "$MANAGER_ACTIVE" -eq 1 ] || die "the published manager $(json_field "$ACTIVATION_JSON" publishedSha256) is not the executing manager (activation '$ACTIVATION_STATE', evidence '$(json_field "$ACTIVATION_JSON" evidence)', running '$(json_field "$ACTIVATION_JSON" runningSha256)'): $(json_field "$ACTIVATION_JSON" detail); the release stays unverified"
     phase receipt-confirm
-    "$RECEIPT" confirm --release-dir "$RELEASE_DIR" --live-digest "$EXPECTED_SHA" \
-        --detail "smoke_server.sh passed; /api/health digest matched $EXPECTED_SHA" >/dev/null \
+    CONFIRM_ARGS=(--release-dir "$RELEASE_DIR" --live-digest "$EXPECTED_SHA")
+    if [ -n "$EXPECTED_FRONTEND_MANIFEST_SHA" ]; then
+        CONFIRM_ARGS+=(--live-frontend-manifest-sha "$EXPECTED_FRONTEND_MANIFEST_SHA")
+    fi
+    "$RECEIPT" confirm "${CONFIRM_ARGS[@]}" \
+        --detail "smoke_server.sh passed; /api/health digest matched $EXPECTED_SHA; /static/vite/manifest.json matched ${EXPECTED_FRONTEND_MANIFEST_SHA:0:12}" >/dev/null \
         || die "could not confirm the deploy receipt for $RELEASE_DIR (the release stays unverified)"
     say "Deploy receipt confirmed: $EXPECTED_SHA is verified."
 fi

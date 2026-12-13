@@ -140,6 +140,7 @@ new_fixture() { # name -> prints the fixture directory
     cp "$DEPLOY_LOCAL_SRC" "$dir/project/scripts/deploy_local.sh"
     cp "$REPO_SCRIPTS/deploy_receipt.sh" "$dir/project/scripts/deploy_receipt.sh"
     cp "$REPO_SCRIPTS/build_release_binaries.sh" "$dir/project/scripts/build_release_binaries.sh"
+    cp "$REPO_SCRIPTS/frontend_bundle_digest.mjs" "$dir/project/scripts/frontend_bundle_digest.mjs"
 
     # cargo: the build only has to produce the artifacts the receipt describes.
     # `STUB_CARGO_LOG` records an invocation, so a reuse run can prove it never
@@ -165,7 +166,23 @@ STUB
 #!/usr/bin/env bash
 set -euo pipefail
 url="${!#}"
+# `curl -o FILE -w '%{http_code}'`: the frontend gate writes the body to a file
+# and reads the status from stdout, so the stub honours both.
+out=""; fmt=""; previous=""
+for argument in "$@"; do
+    case "$previous" in
+        -o) out="$argument" ;;
+        -w) fmt="$argument" ;;
+    esac
+    previous="$argument"
+done
 case "$url" in
+    */static/vite/manifest.json)
+        bundle="$STUB_PROJECT/static/vite/manifest.json"
+        if [ -n "$out" ]; then cat "$bundle" > "$out"; else cat "$bundle"; fi
+        [ -z "$fmt" ] || printf '200'
+        exit 0
+        ;;
     */api/health)
         published="$STUB_PROJECT/data/releases/current/tofu-server"
         [ -f "$published" ] || published="$STUB_PROJECT/target/release/tofu-server"
@@ -259,7 +276,44 @@ STUB
     git -C "$dir/project" -c user.email=test@example.invalid -c user.name=TofuTest \
         -c commit.gpgsign=false commit -q -m "fixture base"
 
+    # The frontend bundle, in the shape `npm run build:frontend` leaves behind.
+    # It is written AFTER the commit on purpose: `static/vite` is a generated path
+    # in the real checkout (untracked), and the build plan excludes it from the
+    # source-clean check.
+    install_frontend_bundle "$dir/project"
+
     printf '%s\n' "$dir"
+}
+
+# A servable bundle: a manifest naming hashed chunks that exist on disk. The
+# entry chunk is deliberately larger than 1 KiB, the size the smoke gate uses to
+# tell a real chunk from a 404 page or a stub.
+install_frontend_bundle() { # project-dir
+    node -e '
+const fs = require("node:fs");
+const path = require("node:path");
+const vite = path.join(process.argv[1], "static", "vite");
+fs.mkdirSync(path.join(vite, "assets"), { recursive: true });
+fs.writeFileSync(
+  path.join(vite, "assets", "main-fixture.js"),
+  `/* entry chunk */\nconst pad = "${"x".repeat(4096)}";\nexport default pad;\n`,
+);
+fs.writeFileSync(path.join(vite, "assets", "main-fixture.css"), "body{margin:0}\n");
+fs.writeFileSync(
+  path.join(vite, "assets", "vendor-fixture.js"),
+  `export const vendor = "${"v".repeat(2048)}";\n`,
+);
+const manifest = {
+  "frontend/src/main.ts": {
+    file: "assets/main-fixture.js",
+    isEntry: true,
+    css: ["assets/main-fixture.css"],
+    imports: ["_vendor.js"],
+  },
+  "_vendor.js": { file: "assets/vendor-fixture.js" },
+};
+fs.writeFileSync(path.join(vite, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+' "$1"
 }
 
 # Build the artifacts and the receipt with the SHIPPED builder, then swap cargo

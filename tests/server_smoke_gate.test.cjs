@@ -1,40 +1,83 @@
 // The release smoke gate must reject a live process that cannot serve the
-// application shell or a Settings-critical route. Each case starts a separate
-// HTTP stub process and runs the real scripts/smoke_server.sh against it.
+// application shell, the frontend bundle that shell loads, or a
+// Settings-critical route. Each case starts a separate HTTP stub process and
+// runs the real scripts/smoke_server.sh against it.
+//
+// The bundle cases exist because `f021ef08c` untracked `static/vite/manifest.json`
+// and nothing replaced the guarantee: the gate accepted any page mentioning
+// `static/vite/`, and the host renders a FALLBACK shell from
+// `previous-manifest.json` when the current manifest will not load — so a
+// checkout with no bundle (or an older one) still passed. The gate now reads the
+// served manifest, resolves its entry chunk, and requires the page's module
+// script to be a chunk that manifest names.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
 
 const script = path.join(__dirname, '..', 'scripts', 'smoke_server.sh');
 
+// A real chunk is far larger than 1 KiB; the gate uses that size to tell a chunk
+// from a JSON error body or a stub.
+const chunkBody = `/* entry chunk */\nconst pad = "${'x'.repeat(4096)}";\nexport default pad;\n`;
+const manifestBody = `${JSON.stringify({
+  'frontend/src/main.ts': { file: 'assets/main-new.js', isEntry: true, css: ['assets/main-new.css'] },
+}, null, 2)}\n`;
+
 const stub = String.raw`
 const http = require('node:http');
 const mode = process.argv[1];
+const chunk = ${JSON.stringify(chunkBody)};
+const manifest = ${JSON.stringify(manifestBody)};
 const routes = {
   '/api/health': '{"ok":true}',
   '/api/ready': '{"ok":true,"ready":true,"checks":{"shell":{"ok":true}}}',
-  '/': '<script type="module" src="static/vite/assets/main-abc.js"></script>',
   '/api/v4/server-config': '{"data":{"presets":{}}}',
   '/api/v4/model-routing': '{"data":{"model_routing":{}}}',
   '/api/v4/auth/mode': '{"mode":"open"}',
 };
+function frontend(url) {
+  if (url === '/') {
+    // A fallback shell loads a chunk the CURRENT manifest no longer names.
+    const src = mode === 'fallback-shell'
+      ? 'static/vite/assets/main-OLD.js'
+      : 'static/vite/assets/main-new.js';
+    return { body: '<html><head><script type="module" src="' + src + '"></script></head><body></body></html>' };
+  }
+  if (url === '/static/vite/manifest.json') {
+    if (mode === 'no-manifest') return { status: 404, body: '{"code":"not_found"}' };
+    return { body: manifest };
+  }
+  if (url === '/static/vite/assets/main-new.css') return { body: 'body{margin:0}\n' };
+  if (url === '/static/vite/assets/main-new.js' || url === '/static/vite/assets/main-OLD.js') {
+    if (mode === 'thin-entry') return { body: 'const x = 1;\n' };
+    if (mode === 'html-entry') return { body: '<!doctype html><h1>' + 'nope'.repeat(400) + '</h1>' };
+    return { body: chunk };
+  }
+  return null;
+}
 const server = http.createServer((request, response) => {
   const url = request.url.split('?')[0];
   let status = 200;
-  let body = routes[url] ?? '{}';
+  let found = routes[url] === undefined ? frontend(url) : { body: routes[url] };
   if (mode === 'sign-in' && url === '/') {
-    body = '<h1>Sign in required</h1>';
+    found = { body: '<h1>Sign in required</h1>' };
   } else if (mode === 'missing-config' && url === '/api/v4/server-config') {
-    status = 404;
-    body = '{"code":"not_found"}';
+    found = { status: 404, body: '{"code":"not_found"}' };
   } else if (mode === 'stale-ready' && url === '/api/ready') {
-    body = '{"ok":true,"ready":true}';
+    found = { body: '{"ok":true,"ready":true}' };
   }
-  response.writeHead(status, {
-    'content-type': url === '/' ? 'text/html; charset=utf-8' : 'application/json',
-  });
-  response.end(body);
+  if (!found) {
+    response.writeHead(404, { 'content-type': 'application/json' });
+    response.end('{"code":"not_found"}');
+    return;
+  }
+  const type = url === '/' ? 'text/html; charset=utf-8'
+    : url.endsWith('.json') ? 'application/json'
+      : 'text/javascript';
+  response.writeHead(found.status || 200, { 'content-type': type });
+  response.end(found.body);
 });
 server.listen(0, '127.0.0.1', () => console.log('PORT=' + server.address().port));
 `;
@@ -57,14 +100,17 @@ function startStub(mode) {
   });
 }
 
-function smoke(port) {
-  return spawnSync(script, [`http://127.0.0.1:${port}`], { encoding: 'utf8' });
+function smoke(port, env = {}) {
+  return spawnSync(script, [`http://127.0.0.1:${port}`], {
+    encoding: 'utf8',
+    env: { ...process.env, ...env },
+  });
 }
 
-async function runCase(mode) {
+async function runCase(mode, env = {}) {
   const { child, port } = await startStub(mode);
   try {
-    return smoke(port);
+    return smoke(port, env);
   } finally {
     child.kill();
   }
@@ -74,6 +120,47 @@ test('passes a complete application surface', async () => {
   const result = await runCase('good');
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /smoke gate passed/);
+  assert.match(result.stdout, /frontend-bundle/);
+});
+
+test('passes when the live manifest is the published bundle', async () => {
+  const digest = crypto.createHash('sha256').update(manifestBody).digest('hex');
+  const result = await runCase('good', { TOFU_SMOKE_FRONTEND_MANIFEST_SHA256: digest });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
+test('rejects a served manifest that is not the published bundle', async () => {
+  const result = await runCase('good', {
+    TOFU_SMOKE_FRONTEND_MANIFEST_SHA256: crypto.createHash('sha256').update('{"other":true}').digest('hex'),
+  });
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /is [0-9a-f]{12} but the published bundle manifest is/);
+  assert.match(result.stdout, /published bundle/);
+});
+
+test('rejects a fallback shell whose chunk the manifest does not name', async () => {
+  const result = await runCase('fallback-shell');
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /main-OLD\.js/);
+  assert.match(result.stdout, /fallback or stale shell/);
+});
+
+test('rejects a server with no frontend manifest', async () => {
+  const result = await runCase('no-manifest');
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /static\/vite\/manifest\.json -> HTTP 404/);
+});
+
+test('rejects an entry chunk too small to be a chunk', async () => {
+  const result = await runCase('thin-entry');
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /bytes \(the manifest entry chunk/);
+});
+
+test('rejects an entry chunk that is really an HTML page', async () => {
+  const result = await runCase('html-entry');
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /served HTML/);
 });
 
 test('rejects a sign-in shell', async () => {

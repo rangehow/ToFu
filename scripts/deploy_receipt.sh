@@ -99,14 +99,21 @@
 #                              [--activation active|stale|unmeasured]
 #                              [--detail TEXT]
 #    deploy_receipt.sh confirm --release-dir DIR [--live-digest SHA]
+#                              [--live-frontend-manifest-sha SHA]
 #                              [--detail TEXT]      exit 5 if the manager is
-#                              published but not proven to be executing
+#                              published but not proven to be executing,
+#                              exit 7 if the live frontend manifest is not the
+#                              one the build block names
 #    deploy_receipt.sh provenance --release-dir DIR --build JSON
 #                              record WHERE the published bytes came from: the
 #                              build receipt an audited build wrote, or the fact
 #                              that this deploy compiled them. Changes no state
 #                              and appends no history entry (the phases are the
 #                              history; this is a measurement of the artifacts).
+#                              A `kind: "tree"` artifact (the frontend bundle)
+#                              must also declare `source` — WHERE the served
+#                              bytes come from — because a tree with no declared
+#                              source is a silent third option.
 #                              exit 2 an unusable --build, 7 provenance for
 #                              bytes other than the ones this release published
 #    deploy_receipt.sh fail    --release-dir DIR [--state failed|rolled-back]
@@ -150,6 +157,7 @@ STATE=""
 DETAIL=""
 HTTP_STATUS=""
 LIVE_DIGEST=""
+LIVE_FRONTEND_MANIFEST_SHA=""
 REVISION=""
 SERVER_SHA=""
 MANAGER_SHA=""
@@ -178,6 +186,7 @@ while [ "$#" -gt 0 ]; do
         --detail|--deploy-detail) DETAIL="${2:-}"; shift 2 ;;
         --http-status) HTTP_STATUS="${2:-}"; shift 2 ;;
         --live-digest) LIVE_DIGEST="${2:-}"; shift 2 ;;
+        --live-frontend-manifest-sha|--live-frontend-digest) LIVE_FRONTEND_MANIFEST_SHA="${2:-}"; shift 2 ;;
         --revision|--source-revision) REVISION="${2:-}"; shift 2 ;;
         --server-sha) SERVER_SHA="${2:-}"; shift 2 ;;
         --manager-sha) MANAGER_SHA="${2:-}"; shift 2 ;;
@@ -241,9 +250,12 @@ DEPLOY_RECEIPT_EXECUTION_SERVICE="$EXECUTION_SERVICE"
 # in the environment; the deploy uses the environment so the block never has to
 # survive shell quoting.
 DEPLOY_RECEIPT_BUILD="${BUILD_JSON:-${DEPLOY_RECEIPT_BUILD:-}}"
+# What the LIVE server was measured serving (`/static/vite/manifest.json`), so a
+# receipt cannot end `verified` while the browser would fetch another bundle.
+DEPLOY_RECEIPT_LIVE_FRONTEND="$LIVE_FRONTEND_MANIFEST_SHA"
 export DEPLOY_RECEIPT_PROJECT DEPLOY_RECEIPT_SERVER DEPLOY_RECEIPT_SUPERVISOR \
     DEPLOY_RECEIPT_SMOKE DEPLOY_RECEIPT_PROVER DEPLOY_RECEIPT_EXECUTION_SERVICE \
-    DEPLOY_RECEIPT_BUILD
+    DEPLOY_RECEIPT_BUILD DEPLOY_RECEIPT_LIVE_FRONTEND
 
 exec node - "$COMMAND" "$JSON" "$RELEASE_DIR" "$RELEASE_ROOT" "$STATE" "$DETAIL" \
     "$HTTP_STATUS" "$LIVE_DIGEST" "$REVISION" "$SERVER_SHA" "$MANAGER_SHA" \
@@ -276,6 +288,8 @@ const [
   evidenceArg,
   activationArg,
 ] = process.argv.slice(2);
+
+const liveFrontendManifestSha = String(process.env.DEPLOY_RECEIPT_LIVE_FRONTEND || "").trim().toLowerCase();
 
 const SCHEMA = "tofu.deploy-receipt/v2";
 // v1 receipts were written before the deploy measured manager activation.
@@ -465,24 +479,41 @@ function managerLine(document) {
 // the deploy re-hashed (`--reuse-build`), or a compile that happened inside the
 // deploy. The 2026-12-12 receipt could not answer that question at all, so a
 // verified second build read exactly like the audited first one.
+// The frontend half of the same answer. A receipt that says which binary serves
+// traffic but not which bundle is served cannot be audited from its own bytes:
+// that is how a checkout with no manifest read as verified.
+function frontendLine(document) {
+  const build = document.build && typeof document.build === "object" ? document.build : null;
+  const frontend = build && build.frontend && typeof build.frontend === "object" ? build.frontend : null;
+  if (!frontend) return "";
+  const manifest = shortSlot(str(frontend.manifestSha256));
+  const tree = shortSlot(str(frontend.treeSha256));
+  const source = str(frontend.source) || "unrecorded-source";
+  const files = Number(frontend.files) || 0;
+  const entry = str(frontend.entryChunk);
+  return `, frontend ${str(frontend.path) || "static/vite"} served from '${source}'`
+    + ` (manifest ${manifest}, tree ${tree}, ${files} files${entry ? `, entry ${entry}` : ""})`;
+}
+
 function buildLine(document) {
   const build = document.build && typeof document.build === "object" ? document.build : null;
   if (!build) return "";
   const provider = str(build.provider) || "unknown";
   const artifacts = Array.isArray(build.artifacts) ? build.artifacts.length : 0;
   const locked = trusty(build.locked) ? "--locked" : "NOT --locked";
+  const frontend = frontendLine(document);
   if (trusty(build.reused)) {
     const receipt = str(build.receipt) ? path.basename(str(build.receipt)) : "an unnamed receipt";
     const revision = shortSlot(str(build.sourceRevision));
     const receiptSha = shortSlot(str(build.receiptSha256));
-    return `, bytes from the audited build ${receipt} (${revision}, ${locked}, ${artifacts} artifacts re-hashed, receipt sha256 ${receiptSha})`;
+    return `, bytes from the audited build ${receipt} (${revision}, ${locked}, ${artifacts} artifacts re-hashed, receipt sha256 ${receiptSha})${frontend}`;
   }
   if (provider === "prebuilt-on-disk") {
     // `--no-build`: the operator asked for the bytes already on disk. Say that,
     // instead of "built in this deploy", which would be a false measurement.
-    return `, bytes taken from target/release with no build receipt (--no-build, ${locked}, ${artifacts} artifacts re-hashed)`;
+    return `, bytes taken from target/release with no build receipt (--no-build, ${locked}, ${artifacts} artifacts re-hashed)${frontend}`;
   }
-  return `, bytes built in this deploy by ${provider} (${locked}; no audited build receipt)`;
+  return `, bytes built in this deploy by ${provider} (${locked}; no audited build receipt)${frontend}`;
 }
 
 function describe(verdict) {
@@ -868,7 +899,39 @@ if (command === "provenance") {
     if (!role || !artifactPath || !/^[0-9a-f]{64}$/.test(digest)) {
       fail(`--build has an unusable artifact entry (${JSON.stringify(entry)})`, 2);
     }
-    return { role, path: artifactPath, sha256: digest, size: Number(entry && entry.size) || 0 };
+    const record = { role, path: artifactPath, sha256: digest, size: Number(entry && entry.size) || 0 };
+    if (str(entry && entry.kind).trim() === "tree") {
+      // A tree artifact is a directory of build output (the frontend bundle), so
+      // which BYTES it names is not obvious from one digest. It must therefore
+      // say which manifest it measured and where the served copies live; both
+      // are compared again at `confirm` against what the live server returns.
+      const manifestDigest = str(entry && entry.manifestSha256).trim().toLowerCase();
+      const source = str(entry && entry.source).trim();
+      if (!/^[0-9a-f]{64}$/.test(manifestDigest)) {
+        fail(
+          `--build has a tree artifact '${role}' with no 'manifestSha256': without the manifest digest the claim `
+          + "\"this bundle\" cannot be re-measured against a checkout or a live server",
+          2,
+        );
+      }
+      if (!source) {
+        fail(
+          `--build has a tree artifact '${role}' with no 'source': say WHERE the served bytes come from `
+          + "(today that is 'checkout'), because a tree with no declared source would be a silent third option",
+          2,
+        );
+      }
+      return {
+        ...record,
+        kind: "tree",
+        source,
+        manifestSha256: manifestDigest,
+        files: Number(entry && entry.files) || 0,
+        entries: Number(entry && entry.entries) || 0,
+        entryChunk: str(entry && entry.entryChunk).trim(),
+      };
+    }
+    return record;
   });
   const server = artifacts.find((artifact) => artifact.role === "server");
   if (!server) fail("--build must describe the 'server' artifact: it is the release identity", 2);
@@ -893,6 +956,33 @@ if (command === "provenance") {
       7,
     );
   }
+  // The bundle the release serves, kept as a block of its own next to the
+  // artifacts: `source` is the declaration that used to be missing entirely
+  // (`checkout` — a release slot holds binaries, so the checkout's `static/vite`
+  // is what the server hands out), and the two digests are what `confirm`
+  // compares against the live server before it may call the receipt `verified`.
+  const suppliedFrontend = supplied.frontend && typeof supplied.frontend === "object" && !Array.isArray(supplied.frontend)
+    ? supplied.frontend
+    : null;
+  let frontend = null;
+  if (suppliedFrontend) {
+    const source = str(suppliedFrontend.source).trim();
+    const manifestDigest = str(suppliedFrontend.manifestSha256).trim().toLowerCase();
+    const treeDigest = str(suppliedFrontend.treeSha256).trim().toLowerCase();
+    if (!source) fail("--build.frontend needs a 'source': say where the served bytes come from ('checkout')", 2);
+    if (!/^[0-9a-f]{64}$/.test(manifestDigest)) fail("--build.frontend needs the measured 'manifestSha256'", 2);
+    if (!/^[0-9a-f]{64}$/.test(treeDigest)) fail("--build.frontend needs the measured 'treeSha256'", 2);
+    frontend = {
+      source,
+      path: str(suppliedFrontend.path).trim(),
+      manifestPath: str(suppliedFrontend.manifestPath).trim(),
+      manifestSha256: manifestDigest,
+      treeSha256: treeDigest,
+      files: Number(suppliedFrontend.files) || 0,
+      entries: Number(suppliedFrontend.entries) || 0,
+      entryChunk: str(suppliedFrontend.entryChunk).trim(),
+    };
+  }
   const recordedAt = formatLocalIso();
   const build = {
     provider,
@@ -905,6 +995,7 @@ if (command === "provenance") {
     receipt: reused ? path.resolve(process.env.DEPLOY_RECEIPT_PROJECT || ".", receiptPath) : "",
     receiptSha256: reused ? receiptSha256 : "",
     artifacts,
+    ...(frontend ? { frontend } : {}),
     recordedAt,
   };
   const written = writeReceipt(dir, { ...existing, build, updatedAt: recordedAt });
@@ -959,6 +1050,40 @@ if (command === "confirm") {
         7,
       );
     }
+    // The bundle the release SERVES, checked the same way as the binaries: the
+    // measured digest is in the receipt, the live digest comes from the running
+    // server. A release that serves a bundle other than the one it recorded is
+    // `LIVE BUT UNVERIFIED`, and naming the refusal (30) keeps it from being
+    // mistaken for a binary mismatch.
+    const recordedFrontend = recordedBuild.frontend && typeof recordedBuild.frontend === "object"
+      ? recordedBuild.frontend
+      : null;
+    const liveFrontend = liveFrontendManifestSha;
+    if (liveFrontend && !recordedFrontend) {
+      fail(
+        "frontend-bundle-mismatch: refusing to confirm: the deploy reported the live frontend manifest "
+        + `${liveFrontend.slice(0, 12)} but the receipt records no frontend bundle to compare it with`,
+        7,
+      );
+    }
+    if (recordedFrontend) {
+      const recordedManifest = str(recordedFrontend.manifestSha256).trim().toLowerCase();
+      const recordedSource = str(recordedFrontend.source).trim();
+      if (!/^[0-9a-f]{64}$/.test(recordedManifest) || !recordedSource) {
+        fail(
+          "frontend-bundle-mismatch: refusing to confirm: the receipt's frontend block does not name the manifest "
+          + "digest and the source of the served bytes",
+          7,
+        );
+      }
+      if (liveFrontend && liveFrontend !== recordedManifest) {
+        fail(
+          `frontend-bundle-mismatch: refusing to confirm: the live server serves manifest ${liveFrontend.slice(0, 12)} `
+          + `but this release recorded ${recordedManifest.slice(0, 12)} (source '${recordedSource}')`,
+          7,
+        );
+      }
+    }
   }
   if (!managerExecuting(existing)) {
     const published = str(existing.managerSha256);
@@ -979,6 +1104,7 @@ if (command === "confirm") {
     {
       finishedAt: at,
       liveDigest: liveDigest || "",
+      liveFrontendManifestSha256: liveFrontendManifestSha,
       smoke: {
         ran: true,
         ok: true,

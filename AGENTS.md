@@ -16,6 +16,7 @@ The repository is **Rust-only** (Python backend, tests, oracles, reverse-proxy, 
   - Fast core workspace: `make test` | Composed suites: `make test-api`, `make test-engine`, `make test-storage`, `make test-frontend`
   - Whole workspace & gates: `make fmt`, `make clippy`, `make package-map-check`, `make docs-paths-check`, `make contracts-check`, `make test-full`, `make ci`
 - Batch mechanical edits, but inspect and test semantic boundaries (fault injection, rollback, authority, typed errors) separately. Update the owning current-state doc with the change and delete superseded plans instead of archiving them in `docs/`. Review tool calls before finishing; fewer calls win only when the same verification passes.
+- **The frontend bundle is an artifact, never an assumption**: `static/vite` is gitignored build output, so a checkout can be complete and still have no servable UI. `scripts/frontend_bundle_digest.mjs` is the single measurement (manifest digest + tree digest over the files the manifest reaches); `scripts/deploy_local.sh` asserts it on every path that would serve it (exit `28` missing / `29` malformed / `30` not the audited or not the served bundle), records `frontend.source: checkout` plus both digests in the deploy receipt, and `scripts/smoke_server.sh` requires the page's module script to be a chunk the served manifest names. Never reintroduce a tracked manifest file inside `static/vite`, and never add a deploy path that publishes without asserting the bundle.
 
 ## High-value entry points (1-hop map)
 

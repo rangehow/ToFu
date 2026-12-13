@@ -154,6 +154,7 @@ new_fixture() {
         "$dir/project/target/release"
     cp "$DEPLOY_LOCAL_SRC" "$dir/project/scripts/deploy_local.sh"
     cp "$REPO_SCRIPTS/deploy_receipt.sh" "$dir/project/scripts/deploy_receipt.sh"
+    cp "$REPO_SCRIPTS/frontend_bundle_digest.mjs" "$dir/project/scripts/frontend_bundle_digest.mjs"
 
     # cargo: the deploy only needs the published binaries to exist and to hash.
     cat > "$dir/bin/cargo" <<'STUB'
@@ -173,7 +174,23 @@ STUB
 #!/usr/bin/env bash
 set -euo pipefail
 url="${!#}"
+# `curl -o FILE -w '%{http_code}'`: the frontend gate writes the body to a file
+# and reads the status from stdout, so the stub honours both.
+out=""; fmt=""; previous=""
+for argument in "$@"; do
+    case "$previous" in
+        -o) out="$argument" ;;
+        -w) fmt="$argument" ;;
+    esac
+    previous="$argument"
+done
 case "$url" in
+    */static/vite/manifest.json)
+        b="$STUB_PROJECT/static/vite/manifest.json"
+        if [ -n "$out" ]; then cat "$b" > "$out"; else cat "$b"; fi
+        [ -z "$fmt" ] || printf '200'
+        exit 0
+        ;;
     */api/health)
         digest="$(sha256sum "$STUB_PROJECT/target/release/tofu-server" | awk '{print $1}')"
         printf '{"ok":true,"pid":4242,"codeFingerprint":{"digest":"%s"}}\n' "$digest"
@@ -266,7 +283,33 @@ STUB
         "$dir/project/scripts/manager_activation.sh" \
         "$dir/project/scripts/supervisor_restart.sh" \
         "$dir/project/scripts/smoke_server.sh"
+
+    # The frontend bundle: every case here deploys `--skip-frontend`, and that
+    # path now asserts the bundle exists instead of assuming it (`f021ef08c`).
+    install_frontend_bundle "$dir/project"
     printf '%s\n' "$dir"
+}
+
+# A servable bundle in the shape `npm run build:frontend` leaves behind: a
+# manifest naming hashed chunks that exist on disk, entry chunk > 1 KiB.
+install_frontend_bundle() { # project-dir
+    local vite="$1/static/vite"
+    mkdir -p "$vite/assets"
+    {
+        printf '/* entry chunk */\nconst pad = "'
+        printf 'x%.0s' $(seq 1 4096)
+        printf '";\nexport default pad;\n'
+    } > "$vite/assets/main-fixture.js"
+    printf 'body{margin:0}\n' > "$vite/assets/main-fixture.css"
+    cat > "$vite/manifest.json" <<'MANIFEST'
+{
+  "frontend/src/main.ts": {
+    "file": "assets/main-fixture.js",
+    "isEntry": true,
+    "css": ["assets/main-fixture.css"]
+  }
+}
+MANIFEST
 }
 
 run_deploy() { # fixture-dir [deploy args...]

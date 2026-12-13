@@ -296,10 +296,11 @@ could tell the two apart. The abort was a child dying under
 because `deploy_local.sh` had no trap at all.
 
 `scripts/deploy_local.sh` now runs every step inside a NAMED phase
-(`build-reuse`, `frontend-build`, `rust-build`, `build-provenance`, `publish`,
+(`build-reuse`, `frontend-build`, `frontend-assert`, `rust-build`,
+`build-provenance`, `publish`,
 `receipt-build`, `manager-activation`,
-`receipt-manager`, `receipt-restarting`, `restart`, `live-digest`, `smoke`,
-`prune`, `receipt-confirm`, `status`) and installs an `EXIT` finalizer that
+`receipt-manager`, `receipt-restarting`, `restart`, `live-digest`,
+`frontend-serve`, `smoke`, `prune`, `receipt-confirm`, `status`) and installs an `EXIT` finalizer that
 writes `failed` whenever it stops without a `verified` receipt. The `failed`
 entry names the phase, the exit status, the failing command and the child's
 stderr tail (each phase's stderr is kept in `data/scratch/deploy/<stamp>-<pid>/`,
@@ -352,6 +353,84 @@ scripts/deploy_local.sh --reuse-build data/releases/build-<rev>-<sha>.json
 
 `tests/deploy_local_reuse_build.test.sh` drives both against stubbed publish and
 smoke steps, red against the pre-change deploy via `DEPLOY_LOCAL_OVERRIDE`.
+
+### The frontend bundle is an artifact with a name, not a side effect
+
+**Problem.** `f021ef08c` untracked the manifest under `static/vite`, which was right
+— it is pure build output, and a tracked copy only ever recorded one machine's
+serialization of the same graph. But it was the only thing that stopped a
+checkout without a bundle from deploying: `--skip-frontend` never looked at
+`static/vite`, a full deploy printed `Frontend build (missing)` and exited 0, the
+release slot carried binaries and no assets, and the page renderer's fallback
+(`previous-manifest.json`, `packages/tofu-front-rs/host/src/routes/pages.rs`)
+made an older bundle look like a working one. The proof was in the failure
+shape: "the deploy succeeded" and "the UI has no bundle" could be the same
+receipt.
+
+**Decision.** The bundle is measured, named and refusable.
+
+- `scripts/frontend_bundle_digest.mjs` is the ONE implementation of the
+  question. It emits `manifestSha256` (the name → chunk graph), `treeSha256`
+  (sha256 over `path\0sha256` lines of every file the manifest reaches), `files`,
+  `entries`, `entryChunk` and the per-file digests. It exits `28`
+  (`frontend-bundle-missing`) when that manifest file is absent or
+  unreadable, and `29` (`frontend-bundle-malformed`) when the manifest is not
+  JSON, carries no `isEntry`, or names a chunk that is not on disk. Files the
+  manifest does not reach are not part of what the page loads, so they are not
+  part of the digest either.
+- `deploy_local.sh` makes `frontend` a role of the artifact tuple
+  (`kind: tree`). `--print-build-plan` declares it with `source: checkout`, so
+  the audited build (`build_release_binaries.sh`) and the deploying build measure
+  the same tree, and a receipt cannot describe a bundle it never measured.
+- `assert_frontend_bundle` runs inside a named phase (`frontend-assert`)
+  wherever a bundle would be served: after `--frontend-only` or a full build, and
+  — the path the defect lived on — under `--skip-frontend`, where no build runs
+  at all. It refuses with the tool's own name and exit code and says which
+  command produces a bundle. The invariant that keeps this consistent with the
+  source checks: `static/vite` is a generated path in the build plan AND ignored
+  by `.gitignore` (`/static/vite`), so the frontend can never become a tracked
+  file that a dirty-tree check or a `git merge --ff-only` rewrites mid-deploy.
+- `--reuse-build` is audited as a whole tuple, so it requires `--skip-frontend`:
+  the digests in a build receipt describe one build, and a deploy that compiles a
+  fresh bundle and then publishes would serve bytes the receipt never measured
+  (exit `2`, usage error).
+- The deploy receipt declares where the served frontend comes from.
+  `build.frontend` carries `source` (only `checkout` is accepted — there is no
+  silent third option between "audited build" and "built by this deploy"),
+  `manifestSha256`, `treeSha256`, `files`, `entries`, `entryChunk`; the tree
+  artifact repeats the same digests. `deploy_receipt.sh provenance` refuses a
+  tree artifact without a declared source (exit `2`), and `confirm` compares the
+  live manifest digest with the recorded one (`--live-frontend-manifest-sha`,
+  exit `7` naming `frontend-bundle-mismatch`).
+- After the restart, `deploy_local.sh` fetches the LIVE `/static/vite/manifest.json`
+  and compares it with the measured manifest (named phase `frontend-serve`,
+  exit `30`). A publish that happened is then recorded `failed` with that phase,
+  so a release whose assets did not travel reads "published but not verified",
+  never "verified".
+- The smoke gate checks the served bundle structurally, without needing the
+  checkout: the page's module script must be a chunk the SERVED manifest names,
+  the manifest must resolve an entry that exists, the entry must be larger than
+  1 KiB and must not be an HTML page, and — when the deploy exports
+  `TOFU_SMOKE_FRONTEND_MANIFEST_SHA256` — the served manifest must hash to the
+  published one. That is what turns "the host rendered the fallback shell" into a
+  failed gate instead of a passing page.
+
+Named refusals, all fail-closed and all before or at publish:
+`frontend-bundle-missing` `28`, `frontend-bundle-malformed` `29`,
+`frontend-bundle-mismatch` `30`. `tests/deploy_local_frontend_bundle.test.sh`
+drives the shipped scripts through each one (plus the happy path's recorded
+digests, the `--reuse-build` tuple rule, the live-serve refusal, and the real
+smoke gate against a fallback-shell server);
+`tests/server_smoke_gate.test.cjs` pins the bundle shapes the smoke gate rejects
+(sign-in shell, absent manifest, chunk the manifest does not name, entry under
+1 KiB, entry that is really HTML, manifest that is not the published one) and
+the shapes it must still accept.
+
+```sh
+./scripts/deploy_local.sh --frontend-only     # (re)build static/vite from this checkout
+./scripts/deploy_local.sh --skip-frontend     # asserts an existing bundle; still refuses if absent
+node scripts/frontend_bundle_digest.mjs --project . --path static/vite   # what a receipt records
+```
 
 ### The restart answer is the status, not the transport exit
 
@@ -438,7 +517,8 @@ at the published digest while different bytes execute — and `reverify` wrote
 `verified` for each.
 
 The engine now measures itself exactly as the server does
-(`routes/non_v4.rs` → `/api/health.codeFingerprint.digest`): it opens the
+(`packages/tofu-front-rs/host/src/routes/non_v4.rs` →
+`/api/health.codeFingerprint.digest`): it opens the
 kernel's own link to its inode, `sha256(/proc/self/exe)`, never the argv path,
 so a release slot replaced by `mv -f` cannot change what it reports
 (`engine/serve/self_image.rs`). It publishes that digest plus

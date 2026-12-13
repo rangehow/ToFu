@@ -472,6 +472,7 @@ pub fn compose_with_resident(
                             &report.content,
                             report.error_detail.as_deref(),
                             &settle_data_dir,
+                            None,
                         );
                     }
                     // 2. Watchdog fault signal parity + event-driven convergence for embedded sessions.

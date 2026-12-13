@@ -287,7 +287,18 @@ fn held_inflight_terminal_foreign_and_unproven_sources_refuse() {
                 _ => {}
             }
         }
-        assert!(target.handoff("new", &lineage()).is_err(), "{fault}");
+        let expected_err = match fault {
+            "changed_binding" | "unknown_usage" => Error::Invalid,
+            "held" | "inflight" | "terminal" | "foreign_owner" | "no_authority" => {
+                Error::Ineligible
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            target.handoff("new", &lineage()).err(),
+            Some(expected_err),
+            "{fault}"
+        );
         assert!(store.header(7, "target").unwrap().is_none(), "{fault}");
     }
 }
@@ -508,10 +519,14 @@ fn pending_wallet_malformed_invoice_never_retires_source() {
         }
         old.pending(&state).unwrap();
         let before = store.header(7, "source").unwrap().unwrap();
-        assert!(
-            journal(&store, "target")
-                .handoff("new", &lineage())
-                .is_err(),
+        let expected_err = match fault {
+            "missing" => Error::Ineligible,
+            "owner" | "task" | "wallet" | "reserve" | "fee" | "count" | "tokens" => Error::Invalid,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            journal(&store, "target").handoff("new", &lineage()).err(),
+            Some(expected_err),
             "{fault}"
         );
         assert_eq!(
@@ -578,6 +593,12 @@ fn completed_previous_handoff_does_not_fence_a_new_generation() {
             "counter" => bad["snapshot"]["tokens"] = json!(999999),
             _ => unreachable!(),
         }
-        assert!(verify(&bad).is_err(), "{damage}");
+        let expected_err = match damage {
+            "unmoved" => Error::Ineligible,
+            "counter" => Error::Conflict,
+            "null" | "same_root" | "missing" => Error::Invalid,
+            _ => unreachable!(),
+        };
+        assert_eq!(verify(&bad), Err(expected_err), "{damage}");
     }
 }

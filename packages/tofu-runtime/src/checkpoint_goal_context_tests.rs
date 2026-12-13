@@ -104,7 +104,13 @@ fn accepted_read_port_returns_exact_context_without_changing_records() {
     assert!(remaining < 16384);
     assert_eq!(authority.reads, 9);
     let exact = 16384 - remaining;
-    assert!(inspect(&mut authority, &mut exact.clone()).is_ok());
+    let mut exact_remaining = exact;
+    let exact_actual = inspect(&mut authority, &mut exact_remaining).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&exact_actual).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
+    assert_eq!(exact_remaining, 0);
     assert_eq!(
         inspect(&mut authority, &mut (exact - 1))
             .unwrap_err()
@@ -114,8 +120,52 @@ fn accepted_read_port_returns_exact_context_without_changing_records() {
 }
 #[test]
 fn malformed_run_or_forged_successor_never_produces_a_context() {
-    for fault in [
-        "owner", "tenant", "run", "cursor", "input", "human", "command", "limits", "admitted",
+    for (fault, expected_kind, expected_msg) in [
+        (
+            "owner",
+            io::ErrorKind::InvalidData,
+            "Goal run identity or projection differs",
+        ),
+        (
+            "tenant",
+            io::ErrorKind::InvalidData,
+            "Goal run identity or projection differs",
+        ),
+        (
+            "run",
+            io::ErrorKind::InvalidData,
+            "Goal run identity or projection differs",
+        ),
+        (
+            "cursor",
+            io::ErrorKind::InvalidData,
+            "Goal run cursor is invalid",
+        ),
+        (
+            "input",
+            io::ErrorKind::InvalidData,
+            "Goal run identity or projection differs",
+        ),
+        (
+            "human",
+            io::ErrorKind::InvalidData,
+            "Goal claim continuation is not the accepted command chain",
+        ),
+        (
+            "command",
+            io::ErrorKind::InvalidData,
+            "Goal claim continuation is not the accepted command chain",
+        ),
+        (
+            "limits",
+            io::ErrorKind::InvalidData,
+            "Goal claim has no accepted successor lineage",
+        ),
+        (
+            "admitted",
+            io::ErrorKind::InvalidData,
+            "Goal claim successor already admitted execution",
+        ),
     ] {
         let mut authority = fixture();
         match fault {
@@ -155,7 +205,9 @@ fn malformed_run_or_forged_successor_never_produces_a_context() {
             }
             _ => unreachable!(),
         }
-        assert!(inspect(&mut authority, &mut 16384).is_err(), "{fault}");
+        let err = inspect(&mut authority, &mut 16384).unwrap_err();
+        assert_eq!(err.kind(), expected_kind, "{fault}");
+        assert_eq!(err.to_string(), expected_msg, "{fault}");
     }
 }
 #[test]

@@ -644,4 +644,172 @@ mod tests {
         assert_eq!(rounded_ratio(1.0, 2.0, 4), Some(0.5));
         assert_eq!(rounded_ratio(1.0, 0.0, 4), None);
     }
+
+    #[test]
+    fn public_normalize_and_update_config_manage_lifecycle_and_noop_saves() {
+        let default_cfg = normalize_config(&Value::Null, false).unwrap();
+        assert_eq!(default_cfg["enabled"], false);
+        assert_eq!(default_cfg["lifecycle"], "draft");
+        assert!(default_cfg["spec"]["specDigest"].is_string());
+
+        // Saving identical default over None returns Ok(None) (no-op)
+        let noop = update_config(None, &json!({"enabled": false}), 1_700_000_000_000).unwrap();
+        assert_eq!(noop, None);
+
+        // Enabling transitions draft -> running and stamps started_at_ms
+        let running = update_config(
+            None,
+            &json!({
+                "enabled": true,
+                "experiment_id": "cost-live-v1",
+                "traffic_percent": 25,
+                "treatment_percent": 50,
+                "min_sample_size": 20,
+            }),
+            1_700_000_001_000,
+        )
+        .unwrap()
+        .expect("enabling should produce updated config");
+        assert_eq!(running["lifecycle"], "running");
+        assert_eq!(running["started_at_ms"], 1_700_000_001_000_i64);
+
+        // Disabling transitions running -> sealed and stamps sealed_at_ms
+        let sealed = update_config(
+            Some(&running),
+            &json!({
+                "enabled": false,
+                "experiment_id": "cost-live-v1",
+                "traffic_percent": 25,
+                "treatment_percent": 50,
+                "min_sample_size": 20,
+            }),
+            1_700_000_009_000,
+        )
+        .unwrap()
+        .expect("sealing should produce updated config");
+        assert_eq!(sealed["lifecycle"], "sealed");
+        assert_eq!(sealed["sealed_at_ms"], 1_700_000_009_000_i64);
+
+        // Corrupt persisted spec matching experimentId is rejected under strict=true and neutralized under strict=false
+        let bad_spec_raw = json!({
+            "enabled": true,
+            "experiment_id": "cost-live-v1",
+            "spec": {"experimentId": "cost-live-v1", "contractVersion": "broken"},
+        });
+        let err = normalize_config(&bad_spec_raw, true).unwrap_err();
+        assert_eq!(err.error_type, "CostExperimentBadRequest");
+        assert!(err.message.contains("invalid persisted experiment spec"));
+
+        let degraded = normalize_config(&bad_spec_raw, false).unwrap();
+        assert_eq!(degraded["enabled"], false);
+        assert_eq!(degraded["lifecycle"], "sealed");
+        assert_eq!(degraded["invalid_reason"], "invalid_persisted_spec");
+    }
+
+    #[test]
+    fn repository_rejects_invalid_bounds_and_malformed_storage_pages() {
+        let err = repository::op_repo_validate_bounds(&json!({
+            "user_id": 0, "completed_at_gte": 0, "experiment_id": "exp", "limit": 10
+        }))
+        .unwrap_err();
+        assert_eq!(err.error_type, "CostExperimentStorageProtocolError");
+
+        let err = repository::op_repo_validate_bounds(&json!({
+            "user_id": 1, "completed_at_gte": -5, "experiment_id": "exp", "limit": 10
+        }))
+        .unwrap_err();
+        assert_eq!(err.error_type, "CostExperimentStorageProtocolError");
+
+        let bounds = repository::op_repo_validate_bounds(&json!({
+            "user_id": 1, "completed_at_gte": 0, "experiment_id": "exp", "limit": 10
+        }))
+        .unwrap();
+        let err = repository::op_repo_step_page(&json!({
+            "bounds": &bounds,
+            "cursor": "",
+            "scanned": 0,
+            "invalid": 0,
+            "source_capped": false,
+            "result_is_mapping": false,
+            "result": [],
+        }))
+        .unwrap_err();
+        assert_eq!(err.error_type, "CostExperimentStorageProtocolError");
+    }
+
+    #[test]
+    fn scan_and_aggregate_detect_cross_arm_units_pending_exposures_and_extraction_failures() {
+        let now_ms = 1_700_000_000_000_i64;
+        let opt = json!({
+            "experiment_id": "context-cost-v1",
+            "arm": "optimized",
+            "status": "assigned",
+            "completedAt": now_ms,
+            "metrics": {"costUsd": 0.10, "promptTokens": 100, "uncachedInputTokens": 100, "outputTokens": 10, "cacheReadTokens": 0, "cacheWriteTokens": 0, "rounds": 1},
+            "quality": {"terminalWithoutError": true, "compactions": 0},
+        });
+        let ctrl = json!({
+            "experiment_id": "context-cost-v1",
+            "arm": "control",
+            "status": "assigned",
+            "completedAt": now_ms + 100,
+            "metrics": {"costUsd": 0.20, "promptTokens": 100, "uncachedInputTokens": 100, "outputTokens": 10, "cacheReadTokens": 0, "cacheWriteTokens": 0, "rounds": 1},
+            "quality": {"terminalWithoutError": true, "compactions": 0},
+        });
+        let scan = aggregate::op_scan_experiment_rows(&json!({
+            "rows": [
+                {
+                    "id": "conv-cross",
+                    "updated_at": now_ms,
+                    "messages": [
+                        {"role": "assistant", "costExperiment": &opt},
+                        {"role": "assistant", "costExperiment": &ctrl},
+                    ],
+                },
+                {
+                    "id": "conv-pending",
+                    "updated_at": now_ms,
+                    "messages": [
+                        {
+                            "role": "assistant",
+                            "costExperiment": {
+                                "experiment_id": "context-cost-v1",
+                                "arm": "optimized",
+                                "status": "assigned",
+                                "exposureStatus": "applied",
+                                "exposedAt": now_ms,
+                            }
+                        }
+                    ],
+                },
+            ],
+            "experiment_id": "context-cost-v1",
+            "days": 14,
+            "now_ms": now_ms + 200,
+            "analysis_start_ms": now_ms - 1000,
+            "analysis_sealed_ms": now_ms + 5000,
+            "source_invalid_rows": 1,
+        }))
+        .unwrap();
+        let analysis = aggregate::op_build_analysis_input(&json!({
+            "state": &scan["state"],
+            "extracted": [
+                {"ok": false, "error": "extractor boom"},
+                {"ok": true, "values": {"tofu.context-cost/cost.usd": 0.20}},
+            ],
+            "experiment_id": "context-cost-v1",
+            "min_sample_size": 10,
+            "fixed_horizon": 40,
+            "spec_digest": "a".repeat(64),
+            "analysis_closed": false,
+            "analysis_start_ms": now_ms - 1000,
+            "analysis_sealed_ms": now_ms + 5000,
+            "truncated": false,
+        }))
+        .unwrap();
+        let shell = &analysis["report_shell"];
+        assert!(shell["invalidRows"].as_i64().unwrap() >= 1);
+        assert!(shell["funnel"]["crossArmUnits"].as_i64().unwrap() >= 1);
+        assert!(shell["funnel"]["metricExtractionErrors"].as_i64().unwrap() >= 1);
+    }
 }

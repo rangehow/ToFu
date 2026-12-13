@@ -335,3 +335,329 @@ impl LifecycleManager {
         Self::reap_retired_worker(s, &retired);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+
+    struct ScratchManager {
+        dir: PathBuf,
+        mgr: Arc<LifecycleManager>,
+    }
+
+    impl ScratchManager {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tofu-exit-acct-{label}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).expect("clean prior scratch");
+            }
+            std::fs::create_dir_all(dir.join("data")).expect("create data dir");
+            std::fs::write(dir.join("data/.keep"), "")
+                .expect("populate data dir for intree layout");
+            std::fs::write(dir.join(".env"), "TOFU_DATA_LAYOUT=intree\n").expect("write .env");
+            let mgr = LifecycleManager::new(&dir, dir.clone()).expect("construct manager");
+            Self { dir, mgr }
+        }
+    }
+
+    impl Drop for ScratchManager {
+        fn drop(&mut self) {
+            if self.dir.exists() {
+                std::fs::remove_dir_all(&self.dir).expect("cleanup scratch");
+            }
+        }
+    }
+
+    fn write_shutdown_marker(mgr: &LifecycleManager, s: &Inner, marker: Value) {
+        let dir = mgr.storage_data_dir(s);
+        std::fs::create_dir_all(&dir).expect("create storage dir");
+        std::fs::write(dir.join(".server_shutdown.json"), marker.to_string())
+            .expect("write shutdown marker");
+    }
+
+    fn wait_child_zombie(pid: i64, mut pipe: std::process::ChildStdout) {
+        let mut sink = Vec::new();
+        pipe.read_to_end(&mut sink).expect("wait for pipe EOF");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !procfs::stat_fields(pid).is_some_and(|fields| fields[0] == "Z") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child pid={pid} never entered zombie state"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn clean_exit_marker_validates_pid_host_reason_bounds_and_consumption() {
+        let fx = ScratchManager::new("marker");
+        let mut s = fx.mgr.lock();
+        let t = now();
+        let here = hostname();
+        s.state.insert(
+            "worker".into(),
+            json!({"pid": 4242, "host": here, "spawnedAt": t - 10.0}),
+        );
+
+        // Valid marker accepted.
+        write_shutdown_marker(
+            &fx.mgr,
+            &s,
+            json!({"state": "clean", "pid": 4242, "host": here, "reason": "restart", "clean_ts": t - 2.0}),
+        );
+        let parsed = fx.mgr.clean_exit_marker(&s).expect("valid marker accepted");
+        assert_eq!(parsed.i64_of("pid"), Some(4242));
+        assert_eq!(parsed.str_of("reason"), "restart");
+        assert!(!parsed.truthy("alreadyConsumed"));
+        let marker_key = parsed.str_of("markerKey").to_owned();
+
+        // Consumed marker flagged when matching lastConsumedExitMarker.
+        s.state
+            .insert("lastConsumedExitMarker".into(), json!(marker_key));
+        let consumed = fx
+            .mgr
+            .clean_exit_marker(&s)
+            .expect("consumed marker still parses");
+        assert!(consumed.truthy("alreadyConsumed"));
+
+        // Wrong PID, wrong host, unsupported reason, out-of-window timestamps all rejected.
+        for bad in [
+            json!({"state": "clean", "pid": 9999, "host": here, "reason": "manual", "clean_ts": t - 2.0}),
+            json!({"state": "clean", "pid": 4242, "host": "other-host", "reason": "manual", "clean_ts": t - 2.0}),
+            json!({"state": "dirty", "pid": 4242, "host": here, "reason": "manual", "clean_ts": t - 2.0}),
+            json!({"state": "clean", "pid": 4242, "host": here, "reason": "crash", "clean_ts": t - 2.0}),
+            json!({"state": "clean", "pid": 4242, "host": here, "reason": "manual", "clean_ts": t - 20.0}),
+            json!({"state": "clean", "pid": 4242, "host": here, "reason": "manual", "clean_ts": t + 30.0}),
+        ] {
+            write_shutdown_marker(&fx.mgr, &s, bad);
+            assert_eq!(fx.mgr.clean_exit_marker(&s), None);
+        }
+    }
+
+    #[test]
+    fn departed_worker_exit_classifies_planned_intents_ready_signals_and_failures() {
+        let fx = ScratchManager::new("departed");
+        let mut s = fx.mgr.lock();
+        let t = now();
+        let here = hostname();
+        s.state.insert(
+            "worker".into(),
+            json!({"pid": 5150, "host": here, "spawnedAt": t - 20.0}),
+        );
+
+        // No marker -> failure.
+        assert_eq!(fx.mgr.departed_worker_exit(&s).str_of("kind"), "failure");
+
+        // Manual clean exit -> planned with empty recovery source.
+        write_shutdown_marker(
+            &fx.mgr,
+            &s,
+            json!({"state": "clean", "pid": 5150, "host": here, "reason": "manual", "clean_ts": t - 1.0}),
+        );
+        let manual = fx.mgr.departed_worker_exit(&s);
+        assert_eq!(manual.str_of("kind"), "planned");
+        assert_eq!(manual.str_of("reason"), "manual");
+        assert_eq!(manual.str_of("recoverySource"), "");
+
+        // Signal exit with matching pending restart intent -> promoted to planned restart using intent recoverySource.
+        write_shutdown_marker(
+            &fx.mgr,
+            &s,
+            json!({"state": "clean", "pid": 5150, "host": here, "reason": "signal", "clean_ts": t - 1.0}),
+        );
+        s.state.insert(
+            "pendingWorkerExitIntent".into(),
+            json!({"pid": 5150, "host": here, "reason": "restart", "requestedAt": t - 5.0, "recoverySource": "deploy-restart"}),
+        );
+        let promoted = fx.mgr.departed_worker_exit(&s);
+        assert_eq!(promoted.str_of("kind"), "planned");
+        assert_eq!(promoted.str_of("reason"), "restart");
+        assert_eq!(promoted.str_of("recoverySource"), "deploy-restart");
+
+        // Signal without intent BEFORE workerReadyLoggedAt -> unintended_signal failure.
+        s.state.insert("pendingWorkerExitIntent".into(), json!({}));
+        s.state.insert("workerReadyLoggedAt".into(), json!(0.0));
+        let unintended = fx.mgr.departed_worker_exit(&s);
+        assert_eq!(unintended.str_of("kind"), "failure");
+        assert_eq!(unintended.str_of("exitCause"), "unintended_signal");
+        assert!(unintended.str_of("failureReason").contains("5150"));
+
+        // Signal without intent AFTER workerReadyLoggedAt -> planned external-drain-recovery.
+        s.state
+            .insert("workerReadyLoggedAt".into(), json!(t - 10.0));
+        let drained = fx.mgr.departed_worker_exit(&s);
+        assert_eq!(drained.str_of("kind"), "planned");
+        assert_eq!(drained.str_of("reason"), "signal");
+        assert_eq!(drained.str_of("recoverySource"), "external-drain-recovery");
+
+        // memory_recycle marker -> accounted as memory_recycle failure.
+        write_shutdown_marker(
+            &fx.mgr,
+            &s,
+            json!({"state": "clean", "pid": 5150, "host": here, "reason": "memory_recycle", "clean_ts": t - 1.0}),
+        );
+        let recycled = fx.mgr.departed_worker_exit(&s);
+        assert_eq!(recycled.str_of("kind"), "failure");
+        assert_eq!(recycled.str_of("exitCause"), "memory_recycle");
+
+        // Expired pending intent (> DEFAULT_EXIT_INTENT_WINDOW) is ignored.
+        s.state.insert(
+            "pendingWorkerExitIntent".into(),
+            json!({"pid": 5150, "host": here, "reason": "manual", "requestedAt": t - DEFAULT_EXIT_INTENT_WINDOW - 10.0}),
+        );
+        assert!(LifecycleManager::pending_exit_intent(&s, 5150, t - 1.0).is_empty());
+    }
+
+    #[test]
+    fn record_planned_exit_is_idempotent_and_preserves_failure_budget() {
+        let fx = ScratchManager::new("planned-idempotent");
+        let mut s = fx.mgr.lock();
+        s.state
+            .insert("worker".into(), json!({"pid": 7777, "host": hostname()}));
+        let key = "7777:100.000000:restart";
+
+        assert!(fx.mgr.record_planned_exit(
+            &mut s,
+            "restart",
+            Some(7777),
+            key,
+            "clean-restart-recovery",
+            Some(100.0),
+        ));
+        assert_eq!(s.state.i64_of("plannedExitCount"), Some(1));
+        assert_eq!(s.state.i64_of("workerFailureCount"), Some(0));
+        assert_eq!(s.state.str_of("lastWorkerExitKind"), "planned");
+        assert_eq!(s.state.str_of("lastWorkerExitReason"), "restart");
+        assert_eq!(
+            s.state.str_of("pendingRecoverySource"),
+            "clean-restart-recovery"
+        );
+        assert!(s.state.obj_of("worker").is_empty());
+
+        // Duplicate consumption of the same marker key is a no-op.
+        assert!(!fx.mgr.record_planned_exit(
+            &mut s,
+            "restart",
+            Some(7777),
+            key,
+            "clean-restart-recovery",
+            Some(100.0),
+        ));
+        assert_eq!(s.state.i64_of("plannedExitCount"), Some(1));
+    }
+
+    #[test]
+    fn worker_exit_observation_captures_exit_code_fatal_signal_and_reaps_child() {
+        let fx = ScratchManager::new("reap");
+        let mut s = fx.mgr.lock();
+
+        // 1. Non-zero exit code child.
+        let mut exit_child = Command::new("sh")
+            .args(["-c", "exit 7"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn exit-7 child");
+        let exit_pid = i64::from(exit_child.id());
+        let exit_ticks = procfs::start_ticks(exit_pid).expect("child start ticks");
+        let exit_pipe = exit_child.stdout.take().expect("stdout pipe");
+        s.worker_process = Some(exit_child);
+        s.state.insert(
+            "worker".into(),
+            json!({"pid": exit_pid, "host": hostname(), "processStartTime": exit_ticks}),
+        );
+        wait_child_zombie(exit_pid, exit_pipe);
+
+        let (_at, recent, failures, retired) = fx.mgr.account_worker_failure(&mut s, "", "", None);
+        assert_eq!(recent, 1);
+        assert_eq!(failures, 1);
+        assert_eq!(s.state.str_of("lastExitCause"), "unexpected_exit");
+        assert_eq!(s.state["lastWorkerProcessExit"]["exitCode"], json!(7));
+        assert_eq!(s.state.i64_of("workerFailureCount"), Some(1));
+        assert_eq!(s.state.i64_of("restartCount"), Some(1));
+        LifecycleManager::reap_retired_worker(&mut s, &retired);
+        assert!(s.worker_process.is_none());
+
+        // 2. Fatal SIGKILL signal child.
+        let mut sig_child = Command::new("sh")
+            .args(["-c", "kill -KILL $$"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn sigkill child");
+        let sig_pid = i64::from(sig_child.id());
+        let sig_ticks = procfs::start_ticks(sig_pid).expect("sig child start ticks");
+        let sig_pipe = sig_child.stdout.take().expect("sig stdout pipe");
+        s.worker_process = Some(sig_child);
+        s.state.insert(
+            "worker".into(),
+            json!({"pid": sig_pid, "host": hostname(), "processStartTime": sig_ticks}),
+        );
+        wait_child_zombie(sig_pid, sig_pipe);
+
+        let (_at, recent, failures, retired) = fx.mgr.account_worker_failure(&mut s, "", "", None);
+        assert_eq!(recent, 2);
+        assert_eq!(failures, 2);
+        assert_eq!(s.state.str_of("lastExitCause"), "fatal_signal");
+        assert!(
+            s.state.str_of("lastFailureReason").contains("SIGKILL"),
+            "expected SIGKILL in reason: {}",
+            s.state.str_of("lastFailureReason")
+        );
+        assert_eq!(s.state["lastWorkerProcessExit"]["signal"], json!(9));
+        assert_eq!(
+            s.state["lastWorkerProcessExit"]["signalName"],
+            json!("SIGKILL")
+        );
+        LifecycleManager::reap_retired_worker(&mut s, &retired);
+        assert!(s.worker_process.is_none());
+    }
+
+    #[test]
+    fn settle_departed_worker_records_unobserved_exits_and_skips_remote_hosts() {
+        let fx = ScratchManager::new("unobserved");
+        let mut s = fx.mgr.lock();
+
+        // Remote host worker is never settled or retired locally.
+        s.state.insert(
+            "worker".into(),
+            json!({"pid": 999999, "host": "remote-node.invalid"}),
+        );
+        fx.mgr.settle_departed_worker(&mut s);
+        assert_eq!(s.state.obj_of("worker").i64_of("pid"), Some(999999));
+        assert_eq!(s.state.i64_of("workerFailureCount"), Some(0));
+
+        // Local unobserved dead worker with no clean marker is recorded as a failure.
+        s.state.insert(
+            "worker".into(),
+            json!({"pid": 999999, "host": hostname(), "spawnedAt": now() - 5.0}),
+        );
+        fx.mgr.settle_departed_worker(&mut s);
+        assert!(s.state.obj_of("worker").is_empty());
+        assert_eq!(s.state.i64_of("workerFailureCount"), Some(1));
+        assert_eq!(s.state.str_of("lastWorkerExitKind"), "failure");
+
+        // Local unobserved dead worker with clean manual marker is recorded as planned.
+        let t = now();
+        s.state.insert(
+            "worker".into(),
+            json!({"pid": 888888, "host": hostname(), "spawnedAt": t - 5.0}),
+        );
+        write_shutdown_marker(
+            &fx.mgr,
+            &s,
+            json!({"state": "clean", "pid": 888888, "host": hostname(), "reason": "manual", "clean_ts": t - 1.0}),
+        );
+        fx.mgr.settle_departed_worker(&mut s);
+        assert!(s.state.obj_of("worker").is_empty());
+        assert_eq!(s.state.i64_of("plannedExitCount"), Some(1));
+        assert_eq!(s.state.i64_of("workerFailureCount"), Some(1));
+        assert_eq!(s.state.str_of("lastWorkerExitKind"), "planned");
+    }
+}

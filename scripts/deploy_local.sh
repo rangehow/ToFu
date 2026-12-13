@@ -56,6 +56,14 @@
 #  operator asked for the bytes on disk" stays distinguishable from both an
 #  audited build and a compile in the deploy.
 #
+#  A receipt is only publishable while it still describes ONE tree. It names the
+#  revision the bytes were compiled from (`sourceRevision` == `headAtStart`), the
+#  HEAD the build ended on (`headAtFinish`) and whether those differ
+#  (`sourceMovedDuringBuild`); this deploy refuses a receipt that says the tree
+#  moved under it (32) or that predates those readings (22), because a build
+#  stamped with whatever HEAD held when its receipt was written names a tree its
+#  bytes never came from (2026-12-13: started on be80504f6, stamped e1c01141f).
+#
 #  The named refusals:
 #
 #    build-receipt-missing   20  no readable receipt at the path given
@@ -73,6 +81,8 @@
 #    frontend-bundle-mismatch 30  the bundle on disk is not the audited one, or
 #                                 the live server is not serving the measured one
 #    frontend-unmeasured     31  the live bundle could not be MEASURED at all
+#    build-source-moved      32  the receipt says HEAD moved while it compiled,
+#                                 so its bytes belong to no single tree
 #                                 (no answer, no status, or an empty body). Not a
 #                                 mismatch: a mismatch is a measurement.
 #
@@ -713,6 +723,7 @@ build_provenance() { # gate|inline|prebuilt [receipt-path]
     DEPLOY_PROJECT="$PROJECT" \
     DEPLOY_FRONTEND_TOOL="$FRONTEND_DIGEST_TOOL" \
     DEPLOY_BUILD_RECEIPT="${2:-}" \
+    DEPLOY_LOCAL_HEAD_AT_START="${LOCAL_BUILD_HEAD_AT_START:-}" \
         node - <<'NODE'
 const childProcess = require("node:child_process");
 const crypto = require("node:crypto");
@@ -737,6 +748,12 @@ const GATE_EXIT = {
   "frontend-bundle-missing": 28,
   "frontend-bundle-malformed": 29,
   "frontend-bundle-mismatch": 30,
+  // The source MOVED under the build. `sourceRevision` vs HEAD cannot catch this
+  // on its own: on 2026-12-13 a build started from be80504f6, e1c01141f landed
+  // mid-compile, and the receipt was stamped with the landing — so the receipt
+  // and HEAD agreed while the bytes came from the older tree. The receipt now
+  // records both readings, and a pair that differs refuses by name.
+  "build-source-moved": 32,
 };
 
 const plan = JSON.parse(process.env.DEPLOY_BUILD_PLAN || "{}");
@@ -907,7 +924,14 @@ if (mode === "inline" || mode === "prebuilt") {
     locked: plan.locked === true,
     offline: plan.offline === true,
     profile: plan.profile,
-    sourceRevision: head(),
+    // A compile-in-the-deploy names the tree it STARTED from (the shell above
+    // read HEAD before cargo ran) and says whether that tree survived the build;
+    // 'head()' here is the END reading, never the claim.
+    sourceRevision: text(process.env.DEPLOY_LOCAL_HEAD_AT_START).trim().toLowerCase() || head(),
+    headAtStart: text(process.env.DEPLOY_LOCAL_HEAD_AT_START).trim().toLowerCase() || head(),
+    headAtFinish: head(),
+    sourceMovedDuringBuild: Boolean(text(process.env.DEPLOY_LOCAL_HEAD_AT_START).trim())
+      && text(process.env.DEPLOY_LOCAL_HEAD_AT_START).trim().toLowerCase() !== head().trim().toLowerCase(),
     reused: false,
     receipt: "",
     receiptSha256: "",
@@ -973,6 +997,25 @@ for (const entry of document.artifacts) {
 if (!/^[0-9a-f]{40}$/.test(text(document.sourceRevision).trim().toLowerCase())) {
   incomplete(
     "the build receipt does not record a full 40-hex source revision, so the source it was built from is unnameable",
+  );
+}
+// `headAtStart`/`headAtFinish`/`sourceMovedDuringBuild` are what make "the tree did
+// not move under this build" a measurement instead of an assumption. A receipt
+// without them was written by the builder that stamped HEAD at write time — the
+// builder this gate exists to distrust — so it is refused rather than trusted.
+if (typeof document.sourceMovedDuringBuild !== "boolean") {
+  incomplete(
+    `the build receipt has no 'sourceMovedDuringBuild' (it was written by a scripts/build_release_binaries.sh that stamped HEAD when it wrote the receipt), so it cannot show the tree held still while it compiled; rebuild with ./scripts/build_release_binaries.sh`,
+  );
+}
+for (const field of ["headAtStart", "headAtFinish"]) {
+  if (!/^[0-9a-f]{40}$/.test(text(document[field]).trim().toLowerCase())) {
+    incomplete(`the build receipt has no '${field}' revision, so the two ends of the build cannot be compared`);
+  }
+}
+if (text(document.headAtStart).trim().toLowerCase() !== text(document.sourceRevision).trim().toLowerCase()) {
+  incomplete(
+    `the build receipt says it started at ${short(document.headAtStart)} but names ${short(document.sourceRevision)} as its source revision`,
   );
 }
 
@@ -1062,6 +1105,19 @@ if (dirtyLines.length > 0) {
     `the checkout has tracked modifications outside the declared generated paths (${plan.generatedPaths.join(", ")}): ${dirtyLines.slice(0, 4).join(" | ")}`,
   );
 }
+// 4b. The source must not have MOVED under the build. Step 4 above proves the
+//     checkout is the receipt's revision NOW; it cannot see the tree that was
+//     checked out while cargo ran, because a landing during the build rewrites
+//     HEAD and — under the old builder — the receipt's revision with it. That is
+//     why the receipt carries both readings, and why a pair that differs is
+//     refused instead of published: the bytes describe neither tree alone.
+if (document.sourceMovedDuringBuild !== false) {
+  refuse(
+    "build-source-moved",
+    `the tree moved while this build compiled: it started at ${short(document.headAtStart)} and ended at ${short(document.headAtFinish)}; `
+    + `the bytes are the ${short(recordedRevision)} tree's, but that tree no longer owns this checkout — rebuild from the tree you mean to publish`,
+  );
+}
 
 // 5. The artifacts: re-hash every one. The receipt is a claim; the disk is the
 //    fact, and only the fact gets published.
@@ -1122,6 +1178,13 @@ emit({
   offline: document.offline === true,
   profile: plan.profile,
   sourceRevision: recordedRevision,
+  // Carry the two ends of the audited build into the deploy receipt as well, so
+  // the slot's own evidence can say "this build held one tree" without a reader
+  // having to find the build receipt again — and so `deploy_receipt.sh` can
+  // refuse a moved build block on its own (a hand-passed `--build` too).
+  headAtStart: text(document.headAtStart).trim().toLowerCase(),
+  headAtFinish: text(document.headAtFinish).trim().toLowerCase(),
+  sourceMovedDuringBuild: document.sourceMovedDuringBuild,
   reused: true,
   receipt: receiptPath,
   receiptSha256,
@@ -1517,6 +1580,12 @@ if [ "$SKIP_FRONTEND" -eq 0 ] && [ "$BUILD_REUSED" -eq 0 ] && [ "$BUILD_NO_BUILD
     if [ "$REBUILD_EXPLICIT" -eq 1 ]; then
         say "REBUILT FROM SOURCE (--rebuild): this deploy compiles, so the receipt records provider 'deploy-inline-cargo', not an audited build"
     fi
+    # The deploy's OWN compile has the same hazard the build receipt just
+    # stopped making: HEAD is read after cargo returns, so a landing during
+    # the compile would stamp this provenance block with a tree its bytes
+    # never came from. Read it first, again afterwards, and let the block
+    # carry both.
+    LOCAL_BUILD_HEAD_AT_START="$(git -C "$PROJECT" rev-parse HEAD 2>/dev/null || true)"
     fe_log="$RUN_DIR/frontend-build.log"
     rs_log="$RUN_DIR/rust-build.log"
     phase "frontend+rust-build"
@@ -1576,6 +1645,10 @@ else
             MANAGER_BIN="$PROJECT/target/release/tofu-manager"
             measure_local_artifacts prebuilt
         else
+            # Same hazard, same answer as the concurrent build above: read the tree
+            # BEFORE cargo runs, so a landing mid-compile cannot be stamped as this
+            # build's source.
+            LOCAL_BUILD_HEAD_AT_START="$(git -C "$PROJECT" rev-parse HEAD 2>/dev/null || true)"
             guard rust-build build_rust_runtime
 
             SERVER_BIN="$PROJECT/target/release/tofu-server"
@@ -1590,11 +1663,23 @@ else
     fi
 fi
 
+# The slot manifest names the tree the published bytes came from. Say it here
+# instead of letting `release_server.sh` default to `git rev-parse HEAD` at
+# publish time: the gate verified HEAD a moment ago, and another landing in
+# between would stamp the manifest with a tree whose bytes are NOT in the slot —
+# the same mislabelling the build receipt just stopped making, one step further
+# down the chain (and the manager trusts this manifest to decide whether a
+# release may be reused).
+PUBLISH_PROVENANCE_ARGS=()
+if [ -n "${BUILD_SOURCE_REVISION:-}" ]; then
+    PUBLISH_PROVENANCE_ARGS=(--source-revision "$BUILD_SOURCE_REVISION")
+fi
 say "Publishing unified release tuple (server=$EXPECTED_SHA)..."
 guard publish "$PROJECT/scripts/release_server.sh" "$SERVER_BIN" \
     --engine "$ENGINE_BIN" \
     --sql-authority "$SQL_BIN" \
     --manager "$MANAGER_BIN" \
+    ${PUBLISH_PROVENANCE_ARGS[@]+"${PUBLISH_PROVENANCE_ARGS[@]}"} \
     --no-restart
 RELEASE_DIR="$(readlink -f "$PROJECT/data/releases/current" 2>/dev/null || true)"
 say "Release $EXPECTED_SHA is published but NOT yet verified (receipt: ${RELEASE_DIR:-none})."

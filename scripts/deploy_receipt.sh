@@ -1471,6 +1471,18 @@ if (command === "provenance") {
       7,
     );
   }
+  // The provenance block must describe ONE tree. A block whose own two readings
+  // say the tree moved while it compiled — a build that read be80504f6 for part
+  // of its life and e1c01141f for the rest, the 2026-12-13 shape — cannot be
+  // recorded as the provenance of any release, whoever handed it in.
+  if (supplied.sourceMovedDuringBuild === true) {
+    fail(
+      `build-source-moved: the build started at ${str(supplied.headAtStart).slice(0, 12) || "an unrecorded revision"} and ended at `
+      + `${str(supplied.headAtFinish).slice(0, 12) || "an unrecorded revision"}, so its bytes belong to no single tree; `
+      + `refusing to record them as the provenance of ${str(publishedServer).slice(0, 12) || "this release"}`,
+      7,
+    );
+  }
   // The bundle the release serves, kept as a block of its own next to the
   // artifacts: `source` is the declaration that used to be missing entirely
   // (`checkout` — a release slot holds binaries, so the checkout's `static/vite`
@@ -1506,6 +1518,12 @@ if (command === "provenance") {
     offline: supplied.offline === true,
     profile: str(supplied.profile).trim(),
     sourceRevision: str(supplied.sourceRevision).trim().toLowerCase(),
+    // Both ends of the build, kept next to the revision they bracket: a reader
+    // can see that the tree held still for the whole compile instead of having
+    // to look the build receipt up again.
+    headAtStart: str(supplied.headAtStart).trim().toLowerCase(),
+    headAtFinish: str(supplied.headAtFinish).trim().toLowerCase(),
+    sourceMovedDuringBuild: supplied.sourceMovedDuringBuild === true,
     reused,
     receipt: reused ? path.resolve(process.env.DEPLOY_RECEIPT_PROJECT || ".", receiptPath) : "",
     receiptSha256: reused ? receiptSha256 : "",

@@ -56,6 +56,14 @@
 #  operator asked for the bytes on disk" stays distinguishable from both an
 #  audited build and a compile in the deploy.
 #
+#  A receipt is only publishable while it still describes ONE tree. It names the
+#  revision the bytes were compiled from (`sourceRevision` == `headAtStart`), the
+#  HEAD the build ended on (`headAtFinish`) and whether those differ
+#  (`sourceMovedDuringBuild`); this deploy refuses a receipt that says the tree
+#  moved under it (32) or that predates those readings (22), because a build
+#  stamped with whatever HEAD held when its receipt was written names a tree its
+#  bytes never came from (2026-12-13: started on be80504f6, stamped e1c01141f).
+#
 #  The named refusals:
 #
 #    build-receipt-missing   20  no readable receipt at the path given
@@ -73,6 +81,8 @@
 #    frontend-bundle-mismatch 30  the bundle on disk is not the audited one, or
 #                                 the live server is not serving the measured one
 #    frontend-unmeasured     31  the live bundle could not be MEASURED at all
+#    build-source-moved      32  the receipt says HEAD moved while it compiled,
+#                                 so its bytes belong to no single tree
 #                                 (no answer, no status, or an empty body). Not a
 #                                 mismatch: a mismatch is a measurement.
 #
@@ -737,6 +747,12 @@ const GATE_EXIT = {
   "frontend-bundle-missing": 28,
   "frontend-bundle-malformed": 29,
   "frontend-bundle-mismatch": 30,
+  // The source MOVED under the build. `sourceRevision` vs HEAD cannot catch this
+  // on its own: on 2026-12-13 a build started from be80504f6, e1c01141f landed
+  // mid-compile, and the receipt was stamped with the landing — so the receipt
+  // and HEAD agreed while the bytes came from the older tree. The receipt now
+  // records both readings, and a pair that differs refuses by name.
+  "build-source-moved": 32,
 };
 
 const plan = JSON.parse(process.env.DEPLOY_BUILD_PLAN || "{}");
@@ -975,6 +991,25 @@ if (!/^[0-9a-f]{40}$/.test(text(document.sourceRevision).trim().toLowerCase())) 
     "the build receipt does not record a full 40-hex source revision, so the source it was built from is unnameable",
   );
 }
+// `headAtStart`/`headAtFinish`/`sourceMovedDuringBuild` are what make "the tree did
+// not move under this build" a measurement instead of an assumption. A receipt
+// without them was written by the builder that stamped HEAD at write time — the
+// builder this gate exists to distrust — so it is refused rather than trusted.
+if (typeof document.sourceMovedDuringBuild !== "boolean") {
+  incomplete(
+    `the build receipt has no 'sourceMovedDuringBuild' (it was written by a scripts/build_release_binaries.sh that stamped HEAD when it wrote the receipt), so it cannot show the tree held still while it compiled; rebuild with ./scripts/build_release_binaries.sh`,
+  );
+}
+for (const field of ["headAtStart", "headAtFinish"]) {
+  if (!/^[0-9a-f]{40}$/.test(text(document[field]).trim().toLowerCase())) {
+    incomplete(`the build receipt has no '${field}' revision, so the two ends of the build cannot be compared`);
+  }
+}
+if (text(document.headAtStart).trim().toLowerCase() !== text(document.sourceRevision).trim().toLowerCase()) {
+  incomplete(
+    `the build receipt says it started at ${short(document.headAtStart)} but names ${short(document.sourceRevision)} as its source revision`,
+  );
+}
 
 // 2. Provider: the receipt must describe the build THIS deploy would run. A
 //    different provider, command line, profile or artifact set means the receipt
@@ -1060,6 +1095,19 @@ if (dirtyLines.length > 0) {
   refuse(
     "build-stale-source",
     `the checkout has tracked modifications outside the declared generated paths (${plan.generatedPaths.join(", ")}): ${dirtyLines.slice(0, 4).join(" | ")}`,
+  );
+}
+// 4b. The source must not have MOVED under the build. Step 4 above proves the
+//     checkout is the receipt's revision NOW; it cannot see the tree that was
+//     checked out while cargo ran, because a landing during the build rewrites
+//     HEAD and — under the old builder — the receipt's revision with it. That is
+//     why the receipt carries both readings, and why a pair that differs is
+//     refused instead of published: the bytes describe neither tree alone.
+if (document.sourceMovedDuringBuild !== false) {
+  refuse(
+    "build-source-moved",
+    `the tree moved while this build compiled: it started at ${short(document.headAtStart)} and ended at ${short(document.headAtFinish)}; `
+    + `the bytes are the ${short(recordedRevision)} tree's, but that tree no longer owns this checkout — rebuild from the tree you mean to publish`,
   );
 }
 

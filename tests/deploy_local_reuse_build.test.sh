@@ -119,6 +119,14 @@ assert_equals() { # actual expected label
     fi
 }
 
+assert_not_equals() { # actual forbidden label
+    if [ "$1" != "$2" ]; then
+        ok "$3"
+    else
+        bad "$3 — got '$1', which is the value it must NOT be"
+    fi
+}
+
 assert_file_absent() { # path label
     if [ -e "$1" ]; then
         bad "$2 — '$1' exists but should not"
@@ -188,6 +196,8 @@ new_fixture() { # name -> prints the fixture directory
     # cargo: the build only has to produce the artifacts the receipt describes.
     # `STUB_CARGO_LOG` records an invocation, so a reuse run can prove it never
     # compiled anything (a compile is therefore a test failure, not a slow test).
+    # `STUB_CARGO_LAND` is the concurrent-landing hook: while this "compiler" runs,
+    # a commit lands — the 2026-12-13 event that renamed a receipt mid-build.
     cat > "$dir/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -201,6 +211,12 @@ for name in tofu-server tofu-engine tofu-sql-authority tofu-manager; do
         chmod +x "target/release/$name"
     fi
 done
+if [ -n "${STUB_CARGO_LAND:-}" ]; then
+    printf 'a commit that landed while cargo ran\n' >> labeled.txt
+    git add -A >/dev/null 2>&1 || true
+    git -c user.email=test@example.invalid -c user.name=TofuTest \
+        -c commit.gpgsign=false commit -q -m "${STUB_CARGO_LAND}"
+fi
 STUB
 
     # npm: a fixture deploy must NEVER build the frontend. The fixture project has
@@ -374,8 +390,8 @@ fs.writeFileSync(path.join(vite, "manifest.json"), `${JSON.stringify(manifest, n
 # Build the artifacts and the receipt with the SHIPPED builder, then swap cargo
 # for a stub that records (and refuses) any invocation: from here on, a compile
 # is a test failure.
-build_receipt() { # fixture-dir name -> receipt path (copied into $RECEIPTS)
-    local dir="$1" name="$2" built receipt
+build_receipt() { # fixture-dir name [landing-message] -> receipt path (copied into $RECEIPTS)
+    local dir="$1" name="$2" land="${3:-}" built receipt
     # The build plan is a property of the CURRENT deploy script, so the receipt is
     # always produced with the shipped one; only the deploy under test is swapped
     # by DEPLOY_LOCAL_OVERRIDE. That is what makes the pre-change run red for the
@@ -385,6 +401,7 @@ build_receipt() { # fixture-dir name -> receipt path (copied into $RECEIPTS)
     built="$(
         cd "$dir" || exit 1
         PATH="$dir/bin:$PATH" TMPDIR="$dir/tmp" STUB_CARGO_LOG="$dir/build-cargo.log" \
+            STUB_CARGO_LAND="$land" \
             bash "$dir/project/scripts/build_release_binaries.sh" --project "$dir/project" 2>"$dir/build.log" \
             | tee "$dir/build.out" | tail -1
     )" || { bad "could not build a build receipt for $dir (see $dir/build.log)"; return 1; }
@@ -901,6 +918,70 @@ assert_equals "$CONFIRM13_RC" "7" "case 13: confirm refuses with exit 7"
 assert_contains "$CONFIRM13" "build-artifact-mismatch" "case 13: it names the contradiction"
 assert_equals "$(receipt_field "$SLOT13" state)" "verified" \
     "case 13: the refusal did not rewrite the receipt"
+
+# ═══════════════════════════════════════════
+# case 14: THE TREE MOVED WHILE THE BUILD COMPILED
+#
+# The measured 2026-12-13 defect: the build STARTED on `be80504f6`, `e1c01141f`
+# landed at 20:31:23 while cargo was still running, and the receipt was stamped
+# with the HEAD of the moment it was written — so the receipt named the landing.
+# No gate could catch it, because `sourceRevision` and HEAD both said
+# `e1c01141f`; a `dev-host` literal probing 0 was the only clue that the bytes
+# came from the older tree.
+#
+# The receipt now carries both readings, and this case drives the refusal with a
+# build whose stub cargo LANDS A COMMIT mid-compile. The checkout is then reset
+# back onto the built tree — the only shape where the movement flag is the last
+# line of defence, because every other checkout trips the revision comparison
+# (case 2) first — and the deploy must still refuse: a build that read two trees
+# cannot publish as one, however well the digests line up.
+# ═══════════════════════════════════════════
+printf '\n== case 14: HEAD moved while the audited build compiled ==\n'
+CASE14="$(new_fixture case14)"
+BUILT14="$(git -C "$CASE14/project" rev-parse HEAD)"
+RECEIPT14="$(build_receipt "$CASE14" case14 "a landing that moved HEAD mid-build")" || true
+LANDED14="$(git -C "$CASE14/project" rev-parse HEAD)"
+assert_not_equals "$LANDED14" "$BUILT14" "case 14: the stub landed a commit mid-build (setup check)"
+assert_equals "$(node -e 'process.stdout.write(String(require(process.argv[1]).sourceMovedDuringBuild))' "$RECEIPT14" 2>/dev/null)" \
+    "true" "case 14: the receipt records that the tree moved"
+assert_equals "$(node -e 'process.stdout.write(String(require(process.argv[1]).sourceRevision))' "$RECEIPT14" 2>/dev/null)" \
+    "$BUILT14" "case 14: the receipt names the tree the bytes came from, not the landing"
+assert_equals "$(node -e 'process.stdout.write(String(require(process.argv[1]).headAtStart))' "$RECEIPT14" 2>/dev/null)" \
+    "$BUILT14" "case 14: headAtStart records the pre-compile HEAD"
+assert_equals "$(node -e 'process.stdout.write(String(require(process.argv[1]).headAtFinish))' "$RECEIPT14" 2>/dev/null)" \
+    "$LANDED14" "case 14: headAtFinish records the HEAD the build ended on"
+# Throwaway fixture: this reset destroys nothing anyone else can see.
+git -C "$CASE14/project" -c user.email=test@example.invalid -c user.name=TofuTest \
+    -c commit.gpgsign=false reset --hard --quiet "$BUILT14"
+assert_equals "$(git -C "$CASE14/project" rev-parse HEAD)" "$BUILT14" \
+    "case 14: the checkout is back on the built tree (setup check)"
+run_deploy "$CASE14" --reuse-build "$RECEIPT14" --skip-frontend
+assert_refused "$CASE14" "32" "build-source-moved" "case 14"
+assert_contains "$DEPLOY_OUT" "the tree moved while this build compiled" \
+    "case 14: it says the tree moved under the build"
+assert_contains "$DEPLOY_OUT" "${BUILT14:0:12}" "case 14: it names the tree the build started from"
+assert_contains "$DEPLOY_OUT" "${LANDED14:0:12}" "case 14: it names the tree the build ended on"
+assert_contains "$DEPLOY_OUT" "rebuild from the tree you mean to publish" \
+    "case 14: it says what to do instead"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 15: a receipt written before the movement was measurable
+#
+# Receipts from the old builder cannot prove the tree held still — that is the
+# defect, not a formatting gap — so they are refused by name (22) with the
+# command that replaces them, instead of being trusted on the strength of
+# `sourceRevision` alone.
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 15: a receipt without the movement readings ==\n'
+CASE15="$(clone_fixture "$CASE1" case15)"
+RECEIPT15="$RECEIPTS/case15.json"
+cp "$RECEIPT1" "$RECEIPT15"
+mutate_receipt "$RECEIPT15" sourceMovedDuringBuild "<DELETE>"
+run_deploy "$CASE15" --reuse-build "$RECEIPT15" --skip-frontend
+assert_refused "$CASE15" "22" "build-receipt-incomplete" "case 15"
+assert_contains "$DEPLOY_OUT" "sourceMovedDuringBuild" "case 15: it names the field it cannot reason without"
+assert_contains "$DEPLOY_OUT" "./scripts/build_release_binaries.sh" \
+    "case 15: it says which command writes the field"
 
 printf '\n== summary ==\n'
 printf '%s passed, %s failed\n' "$PASSED" "$FAILED"

@@ -219,6 +219,7 @@ pub fn compose_with_resident(
     #[cfg(target_os = "linux")]
     let resource_egress_resident_state = resident_control.clone();
     let dispatch_resident_control = resident_control.clone();
+    let live_attempts_resident_control = resident_control.clone();
     let (execution, model_factory) = native_execution(
         &config,
         storage.client.clone(),
@@ -251,6 +252,15 @@ pub fn compose_with_resident(
         .client
         .as_ref()
         .map(|client| ConversationSse::with_storage_client(Arc::clone(client)));
+    // The engine's live attempts for `GET /health/quiescence`. The process that
+    // owns the attempts answers — this process's own registry when it runs the
+    // engine, the resident control surface when it is the split API front door —
+    // and the route says `unknown` when neither can be read (`live_attempts`).
+    let live_attempts = crate::live_attempts::for_front_door(
+        live_attempts_resident_control.as_deref(),
+        owner_id,
+        model_factory.command_registry().cloned(),
+    );
     let routes = match &conversation_sse {
         Some(sse) => NativeRoutes::with_storage_client(Arc::clone(
             storage.client.as_ref().expect("SSE implies a client"),
@@ -263,6 +273,10 @@ pub fn compose_with_resident(
             .with_push_hub(Arc::clone(&push_hub))
             .with_task_execution(Arc::clone(&task_execution))
             .with_dispatch_effects(Arc::clone(&dispatch_effects)),
+    };
+    let routes = match live_attempts {
+        Some(probe) => routes.with_live_attempts(probe),
+        None => routes,
     };
     let routes = routes.with_project_root(crate::config::project_root());
     tofu_front_host::routes::update::capture_source_identity(&crate::config::project_root());

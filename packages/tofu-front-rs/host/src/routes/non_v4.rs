@@ -992,16 +992,15 @@ pub(crate) async fn handle(
             ));
         }
         (&Method::GET | &Method::HEAD, "/health/quiescence") => {
+            // What the engine still runs, or `state: "unknown"` when this process
+            // cannot see it. This route no longer serializes a constant `quiet`:
+            // the manager's restart gate and the Android kernel lifecycle both
+            // read this answer as a measurement (see `routes::quiescence`).
+            let observed = super::quiescence::observe(routes.live_attempts_probe()).await;
             return Some(raw_json_response(
                 method,
                 StatusCode::OK,
-                &json!({
-                    "ok": true,
-                    "quiet": true,
-                    "quiescent": true,
-                    "in_flight": 0,
-                    "ts": now_millis(),
-                }),
+                &observed.to_json(now_millis()),
             ));
         }
         (&Method::GET | &Method::HEAD, "/metrics") => {

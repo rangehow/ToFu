@@ -101,6 +101,17 @@ impl SessionPool {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn acquire(
+        &self,
+        timeout: Duration,
+        cancellation: Option<&Cancellation>,
+        factory: impl Fn(Duration, Option<&Cancellation>) -> TransportResult<Box<dyn SessionTransport>>,
+    ) -> StorageResult<Acquire> {
+        self.acquire_at(Instant::now(), timeout, cancellation, factory)
+            .map(|(acquire, _)| acquire)
+    }
+
     /// Claim immediately, then validate the exclusive socket unlocked.
     /// Shares the caller's `now` clock sample and returns the post-checkout
     /// clock sample so [`crate::StorageV2Client::exchange`] avoids redundant

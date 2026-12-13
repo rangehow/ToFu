@@ -1016,7 +1016,7 @@ mod tests {
 
     use serde_json::json;
     use tofu_contracts::storage_protocol::{
-        read_frame_or_eof_with_admission, write_frame, Message, Response, ResponseChunk,
+        read_frame_or_eof_with_admission, write_frame, Message, Request, Response, ResponseChunk,
     };
 
     use super::*;

@@ -1158,6 +1158,81 @@ where
             continue;
         }
         if verify_target(target_url) {
+            if avoid_geo_blocked_regions {
+                if let Ok(runtime_cfg) = client.get_configs() {
+                    let mixed_port = runtime_cfg
+                        .get("mixed-port")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let http_port = runtime_cfg.get("port").and_then(Value::as_u64).unwrap_or(0);
+                    let socks_port = runtime_cfg
+                        .get("socks-port")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    // When the live controller owns no default proxy port (e.g. an
+                    // orphaned Mihomo instance holds the env proxy port while this
+                    // controller owns `external-controller` + `tofu-egress`), return
+                    // this controller's authenticated `tofu-egress` listener URL so
+                    // the caller immediately routes through the newly rotated node.
+                    if mixed_port == 0 && http_port == 0 && socks_port == 0 {
+                        if let Ok(reload_payload) = build_egress_reload_payload(
+                            client.endpoint(),
+                            &runtime_cfg,
+                            &target_group,
+                        ) {
+                            let egress_addr =
+                                SocketAddr::from(([127, 0, 0, 1], DEFAULT_EGRESS_PORT as u16));
+                            let existing_listener_url = match &reload_payload {
+                                ReloadPayload::Yaml { listener_url, .. }
+                                | ReloadPayload::Json { listener_url, .. } => listener_url.clone(),
+                            };
+                            if TcpStream::connect_timeout(&egress_addr, CONNECT_TIMEOUT).is_ok() {
+                                return HealOutcome::EgressBypassInjected {
+                                    group: target_group,
+                                    listener_url: existing_listener_url,
+                                };
+                            }
+                            let restore_plan = proxy_control::dispatch(
+                                "http_transport.egress_extract_runtime_restore",
+                                &json!({ "proxies": proxies, "runtime": runtime_cfg }),
+                            )
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| json!({}));
+                            let (put_res, listener_url) = match reload_payload {
+                                ReloadPayload::Yaml { yaml, listener_url } => {
+                                    (client.put_configs_yaml_in_memory(&yaml), listener_url)
+                                }
+                                ReloadPayload::Json {
+                                    config,
+                                    listener_url,
+                                } => (client.put_configs_in_memory(&config), listener_url),
+                            };
+                            if put_res.is_ok() {
+                                if let Some(patch_fields) = restore_plan
+                                    .get("patch_fields")
+                                    .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                                {
+                                    let _ = client.patch_configs(patch_fields);
+                                }
+                                if let Some(selections) = restore_plan["selections"].as_object() {
+                                    for (sel_group, chosen) in selections {
+                                        if let Some(node) = chosen.as_str() {
+                                            let _ = client.select_proxy(sel_group, node);
+                                        }
+                                    }
+                                }
+                                // Keep our newly selected non-geo-blocked node active.
+                                let _ = client.select_proxy(&target_group, &candidate);
+                                return HealOutcome::EgressBypassInjected {
+                                    group: target_group,
+                                    listener_url,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
             return HealOutcome::NodeRotated {
                 group: target_group,
                 previous,

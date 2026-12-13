@@ -13,7 +13,7 @@
 //! An input outside the port returns `Unsupported`, never guessed output.
 
 mod anthropic;
-mod errors;
+pub(crate) mod errors;
 mod framer;
 mod gemini;
 mod pattern;

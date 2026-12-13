@@ -524,11 +524,28 @@ pub fn parse_and_repair_tool_arguments(
     raw_arguments: &str,
     schema: Option<&Value>,
 ) -> Result<RepairedToolInput, ToolInputError> {
+    parse_and_repair_tool_arguments_for_finish(tool_name, raw_arguments, schema, false)
+}
+
+/// Repair, alias-normalize, coerce, and validate raw tool-call JSON arguments,
+/// disabling delimiter-balancing JSON salvage when the provider stream ended
+/// with `finish_reason == "length"` (max-tokens truncation) so half-truncated
+/// mutating arguments are refused cleanly before entry rather than silently
+/// synthesized and executed.
+pub fn parse_and_repair_tool_arguments_for_finish(
+    tool_name: &str,
+    raw_arguments: &str,
+    schema: Option<&Value>,
+    truncated_at_length: bool,
+) -> Result<RepairedToolInput, ToolInputError> {
     let trimmed = raw_arguments.trim();
     let mut notes = Vec::new();
     let mut repaired = false;
 
     let mut value: Value = if trimmed.is_empty() {
+        if truncated_at_length {
+            return Err(truncated_tool_call_error(tool_name));
+        }
         Value::Object(Map::new())
     } else if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
         v
@@ -538,6 +555,8 @@ pub fn parse_and_repair_tool_arguments(
         if let Ok(v) = serde_json::from_str::<Value>(&stripped) {
             notes.push("stripped_leaked_syntax".into());
             v
+        } else if truncated_at_length {
+            return Err(truncated_tool_call_error(tool_name));
         } else {
             let salvaged = salvage_json_text(&stripped);
             match serde_json::from_str::<Value>(&salvaged) {
@@ -560,16 +579,25 @@ pub fn parse_and_repair_tool_arguments(
     // Unwrap double-encoded JSON string (e.g. `"{\"path\":\"a.txt\"}"`).
     if let Value::String(inner) = &value {
         let stripped = strip_leaked_tool_call_syntax(inner);
-        let candidate = serde_json::from_str::<Value>(&stripped)
-            .or_else(|_| serde_json::from_str::<Value>(&salvage_json_text(&stripped)));
+        let candidate = if truncated_at_length {
+            serde_json::from_str::<Value>(&stripped)
+        } else {
+            serde_json::from_str::<Value>(&stripped)
+                .or_else(|_| serde_json::from_str::<Value>(&salvage_json_text(&stripped)))
+        };
         if let Ok(Value::Object(map)) = candidate {
             value = Value::Object(map);
             repaired = true;
             notes.push("unwrapped_stringified_object".into());
+        } else if truncated_at_length {
+            return Err(truncated_tool_call_error(tool_name));
         }
     }
 
     let Some(obj) = value.as_object_mut() else {
+        if truncated_at_length {
+            return Err(truncated_tool_call_error(tool_name));
+        }
         return Err(ToolInputError {
             message: "tool arguments must decode to a JSON object".into(),
             schema_hint: Some("Pass named parameters as a JSON object `{...}`.".into()),
@@ -588,6 +616,18 @@ pub fn parse_and_repair_tool_arguments(
         repaired,
         notes,
     })
+}
+
+pub(crate) fn truncated_tool_call_error(tool_name: &str) -> ToolInputError {
+    ToolInputError {
+        message: format!(
+            "tool call `{tool_name}` arguments were truncated because the response hit max_tokens (finish_reason=length); refusing to execute incomplete arguments"
+        ),
+        schema_hint: Some(
+            "Your output reached the max_tokens limit before completing this tool call. Split large writes or edits into smaller incremental chunks or targeted edits and retry."
+                .into(),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -635,5 +675,52 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("content: string"));
+    }
+
+    #[test]
+    fn refuses_truncated_tool_call_when_finish_reason_is_length() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["path", "content"]
+        });
+        let truncated = r#"{"path":"src/app.rs","content":"fn main() {\n    println!(\"half"#;
+        // Normal finish allows salvage for slightly malformed quotes/braces.
+        let salvaged = parse_and_repair_tool_arguments_for_finish(
+            "write_file",
+            truncated,
+            Some(&schema),
+            false,
+        );
+        assert!(salvaged.is_ok());
+
+        // `finish_reason == "length"` MUST refuse incomplete JSON instead of
+        // synthesizing closing quotes/braces and executing a corrupted write.
+        let refused = parse_and_repair_tool_arguments_for_finish(
+            "write_file",
+            truncated,
+            Some(&schema),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            refused.message.contains("max_tokens") || refused.message.contains("length"),
+            "{refused:?}"
+        );
+        assert!(
+            refused
+                .schema_hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("smaller"),
+            "{refused:?}"
+        );
+
+        // Complete valid JSON object still succeeds even when `finish_reason == "length"`.
+        let complete = r#"{"path":"src/app.rs","content":"fn main() {}\n"}"#;
+        let ok =
+            parse_and_repair_tool_arguments_for_finish("write_file", complete, Some(&schema), true)
+                .unwrap();
+        assert_eq!(ok.args["path"], "src/app.rs");
     }
 }

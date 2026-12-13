@@ -220,6 +220,10 @@ fn current_env_snapshot(project_root: &Path, force_refresh: bool) -> EnvSnapshot
 }
 
 pub(crate) fn read_features_flags(routes: &NativeRoutes) -> Map<String, Value> {
+    read_features_flags_in_dir(&routes.config_dir())
+}
+
+fn read_features_flags_in_dir(config_dir: &Path) -> Map<String, Value> {
     let env_bool = |name: &str, default: bool| -> bool {
         match std::env::var(name) {
             Ok(v) => {
@@ -238,7 +242,7 @@ pub(crate) fn read_features_flags(routes: &NativeRoutes) -> Map<String, Value> {
     let mut debug_mode = env_bool("DEBUG_MODE", false);
     let artifacts = env_bool("ARTIFACTS_ENABLED", true);
 
-    let features_path = routes.config_dir().join("features.json");
+    let features_path = config_dir.join("features.json");
     let saved = read_features_file(&features_path);
     if let Some(saved) = &saved {
         if let Some(v) = saved.get("pptx_translate_enabled").and_then(Value::as_bool) {
@@ -264,12 +268,11 @@ fn read_features_file(path: &Path) -> Option<Map<String, Value>> {
     serde_json::from_str(&text).ok()
 }
 
-fn read_relay_summary(routes: &NativeRoutes) -> Value {
-    let mode = routes.auth_mode_state().mode.as_str().to_owned();
+fn read_relay_summary_in_dir(config_dir: &Path, mode: &str) -> Value {
     let mut signup_enabled = false;
     let mut billing_enabled = true;
     let mut model_relay_enabled = true;
-    let relay_path = routes.config_dir().join("relay.json");
+    let relay_path = config_dir.join("relay.json");
     if let Ok(text) = std::fs::read_to_string(&relay_path) {
         if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) {
             if let Some(v) = obj.get("signup_enabled").and_then(Value::as_bool) {
@@ -319,13 +322,26 @@ pub async fn handle(
     match (method, path) {
         (&Method::GET | &Method::HEAD, "/api/v4/capabilities") => {
             let root = routes.project_root();
-            let env_snap = tokio::task::spawn_blocking(move || current_env_snapshot(&root, false))
-                .await
-                .unwrap_or_else(|_| EnvSnapshot {
-                    revision: 1,
-                    local_kernel: false,
-                    unavailable: BTreeMap::new(),
-                });
+            let config_dir = routes.config_dir();
+            let mode = routes.auth_mode_state().mode.as_str().to_owned();
+            let (env_snap, all_feats, relay) = tokio::task::spawn_blocking(move || {
+                let env_snap = current_env_snapshot(&root, false);
+                let all_feats = read_features_flags_in_dir(&config_dir);
+                let relay = read_relay_summary_in_dir(&config_dir, &mode);
+                (env_snap, all_feats, relay)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                (
+                    EnvSnapshot {
+                        revision: 1,
+                        local_kernel: false,
+                        unavailable: BTreeMap::new(),
+                    },
+                    Map::new(),
+                    json!({}),
+                )
+            });
             let mut payload = capabilities_static_doc()
                 .as_object()
                 .cloned()
@@ -334,7 +350,6 @@ pub async fn handle(
                 "tofu_version".to_owned(),
                 Value::String(routes.server_build().to_owned()),
             );
-            let all_feats = read_features_flags(routes);
             let mut cap_feats = Map::new();
             for k in ["artifacts_enabled", "pptx_translate_enabled"] {
                 if let Some(v) = all_feats.get(k) {
@@ -342,7 +357,7 @@ pub async fn handle(
                 }
             }
             payload.insert("features".to_owned(), Value::Object(cap_feats));
-            payload.insert("relay".to_owned(), read_relay_summary(routes));
+            payload.insert("relay".to_owned(), relay);
             payload.insert("environment".to_owned(), env_snap.to_json());
             let sandbox_on = std::env::var("TOFU_CUSTOM_TOOLS_ALLOW_SANDBOX")
                 .ok()
@@ -403,12 +418,13 @@ pub async fn handle(
                 ));
             };
             payload.insert("generated_at".to_owned(), json!(now_seconds()));
-            let saved_feats =
-                std::fs::read_to_string(routes.config_dir().join("server_config.json"))
-                    .ok()
-                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                    .and_then(|v| v.get("features").and_then(Value::as_object).cloned())
-                    .unwrap_or_default();
+            let config_path = routes.config_dir().join("server_config.json");
+            let saved_feats = tokio::fs::read_to_string(config_path)
+                .await
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| v.get("features").and_then(Value::as_object).cloned())
+                .unwrap_or_default();
             if let Some(ref_obj) = payload.get_mut("reference").and_then(Value::as_object_mut) {
                 for (src_k, dst_k) in [
                     ("browserEnabled", "browser_enabled"),

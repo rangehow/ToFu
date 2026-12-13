@@ -137,10 +137,10 @@ fn native_execution(
         .expect("native factory owns live commands");
     let human_gates = Arc::clone(factory.human_gates());
     let launcher: Arc<dyn SessionLauncher> = Arc::new(CoreSessionLauncher::new(factory.clone()));
-    let host = Arc::new(NativeExecutionHost::with_event_sink(
-        launcher,
-        Arc::new(NullEventSink),
-    ));
+    let host = Arc::new(
+        NativeExecutionHost::with_event_sink(launcher, Arc::new(NullEventSink))
+            .with_compact_settled_reports(storage_client.is_some()),
+    );
     let execution = NativeExecution::new(host)
         .with_command_registry(commands)
         .with_human_gates(human_gates)
@@ -280,6 +280,8 @@ pub fn compose_with_resident(
     };
     let routes = routes.with_project_root(crate::config::project_root());
     tofu_front_host::routes::update::capture_source_identity(&crate::config::project_root());
+    // TODO(enterprise): fan out knowledge enrichment across all active tenant
+    // owners instead of binding a single storage_owner_id.
     #[cfg(unix)]
     let (routes, knowledge_enrichment) = if let Some(client) = storage.client.as_ref() {
         let owner = i64::try_from(client.owner_id())
@@ -372,6 +374,7 @@ pub fn compose_with_resident(
     let routes = routes
         .with_colab_transport(resource_network.clone())
         .with_gdrive_transport(resource_network.clone())
+        .with_cloud_drive_transport(resource_network.clone())
         .with_remote_access_supervisor(remote_access_supervisor)
         .with_oauth_reachability(resource_network.clone())
         .with_plan_quota_network(resource_network.clone())
@@ -674,6 +677,8 @@ impl Composition {
         logger: &crate::logging::Logger,
         stop: Arc<crate::timer_schedule::Stop>,
     ) {
+        // TODO(enterprise): iterate timer schedules across all active tenant
+        // owners instead of a single storage_owner_id.
         let (Some(owner), Some(storage)) = (self.storage_owner_id, &self._storage.client) else {
             return;
         };
@@ -741,6 +746,8 @@ impl Composition {
     pub(crate) fn bind_resource_egress(
         &self,
     ) -> std::io::Result<Option<tofu_front_host::resource_egress::Listener>> {
+        // TODO(enterprise): derive tenant/owner identity per authenticated
+        // egress request instead of binding a single storage_owner_id.
         let Some(owner) = self.storage_owner_id else {
             return Ok(None);
         };

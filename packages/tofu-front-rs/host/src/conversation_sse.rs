@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tofu_storage_client::{Cancellation, StorageError, StorageV2Client};
@@ -735,77 +735,106 @@ impl ConversationWakeSubscription {
     }
 }
 
-struct BrokerState {
-    subscriptions: HashMap<ScopeKey, HashMap<u64, Arc<ConversationWakeSubscription>>>,
-    latest_sequence: HashMap<ScopeKey, i64>,
+struct OwnerBrokerState {
+    subscriptions: HashMap<String, HashMap<u64, Arc<ConversationWakeSubscription>>>,
+    latest_sequence: HashMap<String, i64>,
     stream_owners: HashMap<OwnerKey, Arc<ConversationWakeSubscription>>,
     owner_generations: HashMap<OwnerKey, i64>,
-    // Recency order as an ordered `(tick, key)` set plus a key->tick index:
-    // touching an owner is a remove+insert by tick instead of the previous
-    // linear position scan and memmove over the whole 4096-entry deque.
-    owner_order: BTreeSet<(u64, OwnerKey)>,
-    owner_ticks: HashMap<OwnerKey, u64>,
+    // Eviction order containing ONLY inactive OwnerKeys (those absent from
+    // `stream_owners`), so trimming is an O(1) `pop_first` and never scans
+    // across active streams.
+    inactive_owner_order: BTreeSet<(u64, OwnerKey)>,
+    inactive_owner_ticks: HashMap<OwnerKey, u64>,
     owner_clock: u64,
     owner_history_capacity: usize,
 }
 
-impl BrokerState {
+impl OwnerBrokerState {
     fn new(owner_history_capacity: usize) -> Self {
         Self {
             subscriptions: HashMap::new(),
             latest_sequence: HashMap::new(),
             stream_owners: HashMap::new(),
             owner_generations: HashMap::new(),
-            owner_order: BTreeSet::new(),
-            owner_ticks: HashMap::new(),
+            inactive_owner_order: BTreeSet::new(),
+            inactive_owner_ticks: HashMap::new(),
             owner_clock: 0,
             owner_history_capacity: owner_history_capacity.max(1),
         }
     }
 
-    fn touch_owner_order(&mut self, key: &OwnerKey) {
+    fn mark_owner_active(&mut self, key: &OwnerKey) {
+        if let Some(old_tick) = self.inactive_owner_ticks.remove(key) {
+            self.inactive_owner_order.remove(&(old_tick, key.clone()));
+        }
+    }
+
+    fn mark_owner_inactive(&mut self, key: &OwnerKey) {
+        if !self.owner_generations.contains_key(key) {
+            return;
+        }
         self.owner_clock += 1;
         let tick = self.owner_clock;
-        if let Some(old_tick) = self.owner_ticks.insert(key.clone(), tick) {
-            self.owner_order.remove(&(old_tick, key.clone()));
+        if let Some(old_tick) = self.inactive_owner_ticks.insert(key.clone(), tick) {
+            self.inactive_owner_order.remove(&(old_tick, key.clone()));
         }
-        self.owner_order.insert((tick, key.clone()));
+        self.inactive_owner_order.insert((tick, key.clone()));
     }
 
     fn trim_owner_history(&mut self) {
         while self.owner_generations.len() > self.owner_history_capacity {
-            let removable = self
-                .owner_order
-                .iter()
-                .find(|(_, key)| !self.stream_owners.contains_key(key))
-                .cloned();
-            let Some((tick, key)) = removable else {
+            let Some((_, key)) = self.inactive_owner_order.pop_first() else {
                 return;
             };
-            self.owner_order.remove(&(tick, key.clone()));
-            self.owner_ticks.remove(&key);
+            self.inactive_owner_ticks.remove(&key);
             self.owner_generations.remove(&key);
         }
     }
 }
 
-type ScopeListener = dyn Fn(Option<&[ScopeKey]>) + Send + Sync;
+pub(crate) type ScopeListener = dyn Fn(Option<&[ScopeKey]>) + Send + Sync;
 
 pub struct ConversationWakeBroker {
-    state: Mutex<BrokerState>,
-    scope_listener: OnceLock<Arc<ScopeListener>>,
+    owners: std::sync::RwLock<HashMap<i64, Arc<Mutex<OwnerBrokerState>>>>,
+    scope_listeners: Mutex<Vec<Arc<ScopeListener>>>,
 }
 
 impl ConversationWakeBroker {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(BrokerState::new(OWNER_HISTORY_CAPACITY)),
-            scope_listener: OnceLock::new(),
+            owners: std::sync::RwLock::new(HashMap::new()),
+            scope_listeners: Mutex::new(Vec::new()),
         })
     }
 
     pub(crate) fn add_scope_listener(&self, listener: Arc<ScopeListener>) {
-        let _ = self.scope_listener.set(listener);
+        self.scope_listeners
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(listener);
+    }
+
+    fn owner_shard(&self, user_id: i64) -> Option<Arc<Mutex<OwnerBrokerState>>> {
+        self.owners
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&user_id)
+            .cloned()
+    }
+
+    fn get_or_create_owner_shard(&self, user_id: i64) -> Arc<Mutex<OwnerBrokerState>> {
+        if let Some(shard) = self.owner_shard(user_id) {
+            return shard;
+        }
+        let mut owners = self
+            .owners
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        Arc::clone(
+            owners.entry(user_id).or_insert_with(|| {
+                Arc::new(Mutex::new(OwnerBrokerState::new(OWNER_HISTORY_CAPACITY)))
+            }),
+        )
     }
 
     pub fn subscribe(
@@ -842,10 +871,8 @@ impl ConversationWakeBroker {
         let mut stale = false;
         let mut previous: Option<Arc<ConversationWakeSubscription>> = None;
         {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let shard = self.get_or_create_owner_shard(user_id);
+            let mut state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
             if let Some(key) = &owner_key {
                 if let Some(&latest) = state.owner_generations.get(key) {
                     if stream_generation < latest {
@@ -856,7 +883,7 @@ impl ConversationWakeBroker {
                     state
                         .owner_generations
                         .insert(key.clone(), stream_generation);
-                    state.touch_owner_order(key);
+                    state.mark_owner_active(key);
                     previous = state
                         .stream_owners
                         .insert(key.clone(), Arc::clone(&subscription));
@@ -866,7 +893,7 @@ impl ConversationWakeBroker {
             if !stale {
                 state
                     .subscriptions
-                    .entry(scope)
+                    .entry(conversation_id.to_owned())
                     .or_default()
                     .insert(id, Arc::clone(&subscription));
             }
@@ -880,15 +907,15 @@ impl ConversationWakeBroker {
     }
 
     fn unsubscribe(&self, id: u64, scope: &ScopeKey, owner_key: Option<&OwnerKey>) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(entries) = state.subscriptions.get_mut(scope) {
+        let Some(shard) = self.owner_shard(scope.0) else {
+            return;
+        };
+        let mut state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(entries) = state.subscriptions.get_mut(&scope.1) {
             entries.remove(&id);
             if entries.is_empty() {
-                state.subscriptions.remove(scope);
-                state.latest_sequence.remove(scope);
+                state.subscriptions.remove(&scope.1);
+                state.latest_sequence.remove(&scope.1);
             }
         }
         if let Some(key) = owner_key {
@@ -898,6 +925,7 @@ impl ConversationWakeBroker {
                 .is_some_and(|current| current.id == id)
             {
                 state.stream_owners.remove(key);
+                state.mark_owner_inactive(key);
             }
         }
         state.trim_owner_history();
@@ -905,29 +933,38 @@ impl ConversationWakeBroker {
 
     /// Wake every active subscriber for `(user_id, conversation_id)`.
     pub fn wake(&self, user_id: i64, conversation_id: &str, sequence: Option<i64>) {
-        let scope = (user_id, conversation_id.to_owned());
+        let Some(shard) = self.owner_shard(user_id) else {
+            return;
+        };
         let subscribers: Vec<Arc<ConversationWakeSubscription>> = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
             if !state
                 .subscriptions
-                .get(&scope)
+                .get(conversation_id)
                 .is_some_and(|entries| !entries.is_empty())
             {
                 return;
             }
             if let Some(seq) = sequence {
-                let prev = state.latest_sequence.get(&scope).copied().unwrap_or(-1);
+                let prev = state
+                    .latest_sequence
+                    .get(conversation_id)
+                    .copied()
+                    .unwrap_or(-1);
                 if seq <= prev {
                     return;
                 }
-                state.latest_sequence.insert(scope.clone(), seq);
+                if let Some(slot) = state.latest_sequence.get_mut(conversation_id) {
+                    *slot = seq;
+                } else {
+                    state
+                        .latest_sequence
+                        .insert(conversation_id.to_owned(), seq);
+                }
             }
             state
                 .subscriptions
-                .get(&scope)
+                .get(conversation_id)
                 .map(|entries| entries.values().cloned().collect())
                 .unwrap_or_default()
         };
@@ -939,26 +976,39 @@ impl ConversationWakeBroker {
     /// Invalidate specific scopes or (`None`) every active subscriber after an
     /// authority epoch change or commit-watch gap.
     pub fn invalidate(&self, scopes: Option<&[(i64, String)]>) {
-        let subscribers: Vec<Arc<ConversationWakeSubscription>> = {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            match scopes {
-                None => state
-                    .subscriptions
+        let subscribers: Vec<Arc<ConversationWakeSubscription>> = match scopes {
+            None => {
+                let shards: Vec<Arc<Mutex<OwnerBrokerState>>> = self
+                    .owners
+                    .read()
+                    .unwrap_or_else(|poison| poison.into_inner())
                     .values()
-                    .flat_map(|entries| entries.values().cloned())
-                    .collect(),
-                Some(scopes) => {
-                    let mut out = Vec::new();
-                    for scope in scopes {
-                        if let Some(entries) = state.subscriptions.get(scope) {
-                            out.extend(entries.values().cloned());
-                        }
-                    }
-                    out
+                    .cloned()
+                    .collect();
+                let mut out = Vec::new();
+                for shard in shards {
+                    let state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
+                    out.extend(
+                        state
+                            .subscriptions
+                            .values()
+                            .flat_map(|entries| entries.values().cloned()),
+                    );
                 }
+                out
+            }
+            Some(scopes) => {
+                let mut out = Vec::new();
+                for (user_id, conversation_id) in scopes {
+                    let Some(shard) = self.owner_shard(*user_id) else {
+                        continue;
+                    };
+                    let state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
+                    if let Some(entries) = state.subscriptions.get(conversation_id) {
+                        out.extend(entries.values().cloned());
+                    }
+                }
+                out
             }
         };
         for subscriber in subscribers {
@@ -971,17 +1021,23 @@ impl ConversationWakeBroker {
     /// typed `stream.closed` frame instead of holding the front door's
     /// connection drain until its timeout.
     pub fn close_all(&self, reason: &str) -> usize {
-        let subscribers: Vec<Arc<ConversationWakeSubscription>> = {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            state
-                .subscriptions
-                .values()
-                .flat_map(|entries| entries.values().cloned())
-                .collect()
-        };
+        let shards: Vec<Arc<Mutex<OwnerBrokerState>>> = self
+            .owners
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let mut subscribers = Vec::new();
+        for shard in shards {
+            let state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
+            subscribers.extend(
+                state
+                    .subscriptions
+                    .values()
+                    .flat_map(|entries| entries.values().cloned()),
+            );
+        }
         let mut closed = 0;
         for subscriber in subscribers {
             if subscriber.close(reason) {
@@ -993,18 +1049,37 @@ impl ConversationWakeBroker {
 
     fn committed_scopes(&self, scopes: Option<&[ScopeKey]>) {
         self.invalidate(scopes);
-        if let Some(listener) = self.scope_listener.get() {
+        let listeners: Vec<Arc<ScopeListener>> = self
+            .scope_listeners
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        for listener in listeners {
             listener(scopes);
         }
     }
 
     /// Active subscriber count for diagnostics and tests.
     pub fn active_count(&self) -> usize {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        state.subscriptions.values().map(HashMap::len).sum()
+        let shards: Vec<Arc<Mutex<OwnerBrokerState>>> = self
+            .owners
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        shards
+            .into_iter()
+            .map(|shard| {
+                shard
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .subscriptions
+                    .values()
+                    .map(HashMap::len)
+                    .sum::<usize>()
+            })
+            .sum()
     }
 }
 
@@ -3284,6 +3359,54 @@ mod tests {
 
         // Closing again is a no-op: the first reason stands.
         assert_eq!(broker.close_all("server_shutdown"), 0);
+    }
+
+    #[test]
+    fn broker_supports_multiple_scope_listeners_and_inactive_only_eviction() {
+        use std::sync::atomic::AtomicUsize;
+
+        let broker = ConversationWakeBroker::new();
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let a_clone = Arc::clone(&hits_a);
+        let b_clone = Arc::clone(&hits_b);
+        broker.add_scope_listener(Arc::new(move |_| {
+            a_clone.fetch_add(1, Ordering::Relaxed);
+        }));
+        broker.add_scope_listener(Arc::new(move |_| {
+            b_clone.fetch_add(1, Ordering::Relaxed);
+        }));
+        broker.committed_scopes(Some(&[(7, "conv-1".to_owned())]));
+        assert_eq!(hits_a.load(Ordering::Relaxed), 1);
+        assert_eq!(hits_b.load(Ordering::Relaxed), 1);
+
+        // Active owner is never tracked in `inactive_owner_order`; disconnecting
+        // moves it there so trimming stays O(1) without scanning active owners.
+        let active = broker.subscribe(7, "conv-1", "p", "client-a", 1);
+        {
+            let shard = broker.owner_shard(7).unwrap();
+            let state = shard.lock().unwrap();
+            assert!(state.inactive_owner_order.is_empty());
+        }
+        active.close("done");
+        {
+            let shard = broker.owner_shard(7).unwrap();
+            let state = shard.lock().unwrap();
+            assert_eq!(state.inactive_owner_order.len(), 1);
+        }
+        // Re-subscribing with newer generation removes it from inactive order.
+        let active2 = broker.subscribe(7, "conv-1", "p", "client-a", 2);
+        assert!(!active2.is_closed());
+        {
+            let shard = broker.owner_shard(7).unwrap();
+            let state = shard.lock().unwrap();
+            assert!(state.inactive_owner_order.is_empty());
+        }
+        // Stale generation is still rejected after active/inactive transitions.
+        let stale = broker.subscribe(7, "conv-1", "p", "client-a", 1);
+        assert!(stale.is_closed());
+        assert_eq!(stale.close_reason(), "stale_generation");
+        active2.close("done");
     }
 
     #[test]

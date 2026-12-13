@@ -15,6 +15,7 @@ import {createOAuthUsageClient, type OAuthLoginUsage, type OAuthPlanQuota,
   type OAuthSubscriptionPriceTier, type OAuthSubscriptionPricing,
   type OAuthUsageSummary} from '../../api/oauth-usage.generated';
 import {currentSettingsReadSession} from './panel-read-session';
+import {subscriptionDisplayName} from './subscription-guides';
 
 /** Display window of the detail chart; the server projection carries all days. */
 const CHART_DAYS = 14;
@@ -218,8 +219,9 @@ function metaForProvider(provider: string): SubscriptionValueMeta {
   };
   const card = document.getElementById(ids[provider] ?? `oauthPlanDetail-${provider}`);
   const holder = card?.closest<HTMLElement>('[data-subscription-brand]') ?? card;
+  const fallback = card?.querySelector<HTMLElement>('.oauth-provider-name')?.textContent?.trim() || provider;
   return {
-    name: card?.querySelector<HTMLElement>('.oauth-provider-name')?.textContent?.trim() || provider,
+    name: subscriptionDisplayName(provider, fallback),
     brand: holder?.dataset.subscriptionBrand || '',
   };
 }
@@ -446,7 +448,8 @@ function valueRow(row: SubscriptionValueRow, firstUnit: number | null, open: boo
   if (quota) {
     quotaValue = `${Math.round(quota.used * 10) / 10}%`;
     quotaUnit = `/ ${Math.round((100 - quota.used) * 10) / 10}%`;
-  } else if (summary?.plans?.[row.provider] && quotaState.phase === 'loading') {
+  } else if ((summary?.plans?.[row.provider] || row.provider === 'codex' || row.provider === 'claude' || row.provider === 'kimi')
+    && quotaState.phase === 'loading') {
     quotaValue = t('settings.subscriptionValueQuotaReadingShort');
   }
   headline.append(main,
@@ -501,6 +504,8 @@ function paintValue(): void {
       : '';
   }
   const hasRows = !!(projection.ranked.length || projection.zero.length || projection.unranked.length);
+  const columnsHeader = document.getElementById('oauthSubscriptionValueColumns');
+  if (columnsHeader) columnsHeader.hidden = !hasRows;
   paintUsageStatus(hasRows);
   paintQuotaStatus(hasRows);
 }
@@ -675,7 +680,9 @@ function paintCard(card: HTMLElement): void {
   if (!section) {
     section = document.createElement('section');
     section.className = 'oauth-usage';
-    card.append(section);
+    const creditHost = card.querySelector<HTMLElement>(':scope > .oauth-credit-host');
+    if (creditHost) card.insertBefore(section, creditHost);
+    else card.append(section);
   }
   section.dataset.generation = String(generation);
   section.setAttribute('aria-label', t('settings.subscriptionUsageHeading'));
@@ -723,7 +730,13 @@ function paintDetails(): void {
 
 /** Reuse the directory selection; charts are built only when opened. */
 function showDetail(card: HTMLElement | null): void {
-  selectedDetail = card?.querySelector<HTMLElement>('.oauth-provider-card') ?? card;
+  if (!card) {
+    selectedDetail = null;
+    return;
+  }
+  selectedDetail = card.dataset.planKey
+    ? card
+    : card.querySelector<HTMLElement>('.oauth-provider-card') ?? card;
   paintDetails();
 }
 
@@ -850,6 +863,9 @@ function ensureQuotas(force = false): Promise<void> {
     if (result.ok) {
       quotaState = {phase: 'ready', planQuotas: result.planQuotas,
                     readAt: result.readAt ?? Math.floor(Date.now() / 1000), reason: ''};
+      window.dispatchEvent(new CustomEvent('tofu:oauth-quotas-updated', {
+        detail: {planQuotas: result.planQuotas, readAt: quotaState.readAt},
+      }));
     } else {
       quotaState = {phase: 'failed', planQuotas: retained,
                     readAt: quotaState.readAt, reason: result.reason};

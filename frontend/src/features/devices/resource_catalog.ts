@@ -24,12 +24,14 @@ export interface ResourceCatalogSelection {
   id: string;
   name: string;
   address?: string;
+  customPrompt?: string;
   registration?: { kind: 'service' } | { kind: 'workspace'; node: string };
 }
 
 export function resourceChatPrompt(resource?: ResourceCatalogSelection): string {
   const add = t('devicesPage.resources.chatAdd').trim();
   if (!resource) return add;
+  if (resource.customPrompt) return resource.customPrompt;
   if (resource.registration?.kind === 'workspace') {
     return [add, `${t('devicesPage.change.registerWorkspace')} · ${resource.id}`,
       `${t('devicesPage.drawer.colDevice')} · ${resource.registration.node}`].join('\n');

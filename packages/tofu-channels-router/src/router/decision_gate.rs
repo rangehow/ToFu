@@ -622,8 +622,14 @@ mod tests {
         reserved.insert("/workspace/_router_home".to_owned());
 
         // 1. 旧广播入口无论传 all 还是 include_workers=true 均被硬拦截
-        assert!(guard_legacy_broadcast_disabled(&["all".into()], false).is_err());
-        assert!(guard_legacy_broadcast_disabled(&["/workspace/proj-alpha".into()], true).is_err());
+        assert!(guard_legacy_broadcast_disabled(&["all".into()], false)
+            .unwrap_err()
+            .contains("Broadcast or wildcard target"));
+        assert!(
+            guard_legacy_broadcast_disabled(&["/workspace/proj-alpha".into()], true)
+                .unwrap_err()
+                .contains("include_workers=true")
+        );
 
         // 2. 通配符目标直接报错
         let bad = build_validated_scoped_directive(
@@ -640,7 +646,7 @@ mod tests {
             &bound,
             &reserved,
         );
-        assert!(bad.is_err());
+        assert!(bad.unwrap_err().contains("Broadcast or wildcard target"));
 
         // 3. 精准单播：记录其余未被打扰项目数量 = 1
         let (dir, receipt) = build_validated_scoped_directive(
@@ -690,7 +696,9 @@ mod tests {
             &mut memos,
             5_000,
         );
-        assert!(worker_err.is_err());
+        assert!(worker_err
+            .unwrap_err()
+            .contains("TaskWorkerL2 is forbidden"));
 
         // L2 乐观默认先行：0 阻塞待办，生成可一键返工的 Memo
         let l2 = evaluate_decision_proposal(
@@ -947,23 +955,24 @@ mod tests {
             "proj/sub"
         );
         assert_eq!(normalize_exact_project_path("//").unwrap(), "/");
-        for bad in [
-            "",
-            "  ",
-            "*",
-            "all",
-            "ALL",
-            ".",
-            "..",
-            "/a/../b",
-            "a/../b",
-            "a\\..\\b",
-            "wild*card",
-            "what?",
+        for (bad, needle) in [
+            ("", "cannot be empty"),
+            ("  ", "cannot be empty"),
+            ("*", "Broadcast or wildcard target"),
+            ("all", "Broadcast or wildcard target"),
+            ("ALL", "Broadcast or wildcard target"),
+            (".", "Broadcast or wildcard target"),
+            ("..", "Broadcast or wildcard target"),
+            ("/a/../b", "Path traversal"),
+            ("a/../b", "Path traversal"),
+            ("a\\..\\b", "Path traversal"),
+            ("wild*card", "Invalid wildcard"),
+            ("what?", "Invalid wildcard"),
         ] {
+            let err = normalize_exact_project_path(bad).unwrap_err();
             assert!(
-                normalize_exact_project_path(bad).is_err(),
-                "must reject {bad:?}"
+                err.contains(needle),
+                "must reject {bad:?} with {needle:?}, got {err:?}"
             );
         }
         // The same redline proposed under two spellings dedupes to one card.
@@ -1013,7 +1022,8 @@ mod tests {
             tier3(600_000, "DROP COLUMN legacy_blob"),
             CallerRole::TaskWorkerL2
         )
-        .is_err());
+        .unwrap_err()
+        .contains("TaskWorkerL2 is forbidden"));
         // Tier1 blanks.
         for (solution, rationale) in [("", "r"), ("s", "  "), (" ", " ")] {
             assert!(eval(
@@ -1025,7 +1035,8 @@ mod tests {
                 },
                 CallerRole::ProjectCoordinatorL1
             )
-            .is_err());
+            .unwrap_err()
+            .contains("Tier1Engineering requires non-empty"));
         }
         assert!(eval(
             DecisionProposal::Tier1Engineering {
@@ -1036,7 +1047,8 @@ mod tests {
             },
             CallerRole::ProjectCoordinatorL1
         )
-        .is_err());
+        .unwrap_err()
+        .contains("Broadcast or wildcard target"));
         // Tier2 blanks: identity fields, default, template, alternatives.
         let tier2 = |title: &str, task: &str, default: &str, alts: Vec<DecisionOption>| {
             DecisionProposal::Tier2OptimisticDefault {
@@ -1058,24 +1070,32 @@ mod tests {
             tier2("", "n", "d", one_alt.clone()),
             CallerRole::ProjectCoordinatorL1
         )
-        .is_err());
+        .unwrap_err()
+        .contains("non-empty title and task_node_id"));
         assert!(eval(
             tier2("t", " ", "d", one_alt.clone()),
             CallerRole::ProjectCoordinatorL1
         )
-        .is_err());
+        .unwrap_err()
+        .contains("non-empty title and task_node_id"));
         assert!(eval(
             tier2("t", "n", " ", one_alt.clone()),
             CallerRole::ProjectCoordinatorL1
         )
-        .is_err());
+        .unwrap_err()
+        .contains("applied_default_option"));
         assert!(eval(
             tier2("t", "n", "d", vec![]),
             CallerRole::ProjectCoordinatorL1
         )
-        .is_err());
+        .unwrap_err()
+        .contains("alternative_options"));
         // Tier3: short evidence, identity blanks, dangling fallback option.
-        assert!(eval(tier3(600_000, "short"), CallerRole::ProjectCoordinatorL1).is_err());
+        assert!(
+            eval(tier3(600_000, "short"), CallerRole::ProjectCoordinatorL1)
+                .unwrap_err()
+                .contains("concrete redline_evidence")
+        );
         let mut dangling = tier3(600_000, "DROP COLUMN legacy_blob");
         if let DecisionProposal::Tier3Redline {
             timeout_fallback, ..
@@ -1085,7 +1105,9 @@ mod tests {
                 option_id: "ghost".into(),
             };
         }
-        assert!(eval(dangling, CallerRole::ProjectCoordinatorL1).is_err());
+        assert!(eval(dangling, CallerRole::ProjectCoordinatorL1)
+            .unwrap_err()
+            .contains("option_id 'ghost' not found"));
         assert!(
             decisions.is_empty() && memos.is_empty(),
             "rejected proposals store nothing"
@@ -1155,7 +1177,8 @@ mod tests {
             "conv-r".into(),
             8_000
         )
-        .is_err());
+        .unwrap_err()
+        .contains("already superseded"));
         assert!(trigger_optimistic_memo_rework(
             &mut memos,
             "memo:missing",
@@ -1163,7 +1186,8 @@ mod tests {
             "conv-r".into(),
             8_000
         )
-        .is_err());
+        .unwrap_err()
+        .contains("not found"));
         assert!(active_optimistic_memos(&memos).is_empty());
     }
 
@@ -1247,10 +1271,20 @@ mod tests {
             "ttl clamps at the cap"
         );
         // Resolve failures: unknown id, unknown option, at/after expiry.
-        assert!(resolve_redline_by_owner(&mut decisions, "dec:nope", "keep", 11_000).is_err());
-        assert!(resolve_redline_by_owner(&mut decisions, &decision_id, "ghost", 11_000).is_err());
         assert!(
-            resolve_redline_by_owner(&mut decisions, &decision_id, "keep", expires_at_ms).is_err()
+            resolve_redline_by_owner(&mut decisions, "dec:nope", "keep", 11_000)
+                .unwrap_err()
+                .contains("not found")
+        );
+        assert!(
+            resolve_redline_by_owner(&mut decisions, &decision_id, "ghost", 11_000)
+                .unwrap_err()
+                .contains("Option 'ghost' is not valid")
+        );
+        assert!(
+            resolve_redline_by_owner(&mut decisions, &decision_id, "keep", expires_at_ms)
+                .unwrap_err()
+                .contains("already expired")
         );
         // Sweep precedence: revoked > terminal > dag > context > expiry.
         let ctx = |revoked: bool, terminal: bool, rev: u64, sha: &str| {
@@ -1344,7 +1378,11 @@ mod tests {
         assert!(
             matches!(resolved.state, DecisionLifecycleState::ResolvedByOwner { chosen_option_id, resolved_at_ms: 12_000 } if chosen_option_id == "drop")
         );
-        assert!(resolve_redline_by_owner(&mut decisions, &decision_id, "keep", 12_001).is_err());
+        assert!(
+            resolve_redline_by_owner(&mut decisions, &decision_id, "keep", 12_001)
+                .unwrap_err()
+                .contains("is no longer pending")
+        );
     }
 
     #[test]
@@ -1369,7 +1407,10 @@ mod tests {
         .unwrap();
         // Constraints are cleaned; objective trimming is consistent.
         assert_eq!(dir.constraints, vec!["keep".to_owned()]);
-        assert!(mark_directive_revoked(&mut dir, "  ", 200).is_err());
+        assert_eq!(
+            mark_directive_revoked(&mut dir, "  ", 200).unwrap_err(),
+            "revoke reason cannot be empty"
+        );
         let first = mark_directive_revoked(&mut dir, "owner revoked", 200).unwrap();
         // Second revoke (even with another reason/time) keeps the first.
         let second = mark_directive_revoked(&mut dir, "different reason", 999).unwrap();
@@ -1393,10 +1434,16 @@ mod tests {
                 &BTreeSet::from(["/workspace/sys".to_owned()]),
             )
         };
-        assert!(build("/workspace/unbound").is_err());
-        assert!(build("/workspace/sys").is_err());
+        assert!(build("/workspace/unbound")
+            .unwrap_err()
+            .contains("not registered"));
+        assert!(build("/workspace/sys")
+            .unwrap_err()
+            .contains("Reserved system workspace"));
         assert!(
-            build("/workspace/p1/../p1").is_err(),
+            build("/workspace/p1/../p1")
+                .unwrap_err()
+                .contains("Path traversal"),
             "traversal respelling rejected"
         );
     }

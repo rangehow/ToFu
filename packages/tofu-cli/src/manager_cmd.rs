@@ -57,18 +57,18 @@ fn print_usage() {
     eprintln!("usage: tofu manager [--source-root PATH] [--stop-source-on-exit]");
 }
 
-/// Run `tofu manager` in-process.
-///
-/// `full_args` is the complete process `argv` (used when `/reload` re-execs
-/// `current_exe()` with `&full_args[1..]`), and `sub_args` are the arguments
-/// after `tofu manager`.
-pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedArgs {
+    source_root: Option<PathBuf>,
+    stop_source_on_exit: bool,
+}
+
+fn parse_args(sub_args: &[String]) -> Result<Option<ParsedArgs>, String> {
     if matches!(
         sub_args.first().map(String::as_str),
         Some("-h" | "--help" | "help")
     ) {
-        print_usage();
-        return 0;
+        return Ok(None);
     }
 
     // Accept an optional redundant `manager` verb for callers migrating from
@@ -89,23 +89,51 @@ pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
             index += 1;
         } else if arg == "--source-root" {
             let Some(value) = flag_args.get(index + 1) else {
-                print_usage();
-                return 2;
+                return Err("--source-root requires a path".into());
             };
             source_root = Some(PathBuf::from(value));
             index += 2;
         } else if let Some(value) = arg.strip_prefix("--source-root=") {
             if value.is_empty() {
-                print_usage();
-                return 2;
+                return Err("--source-root requires a non-empty path".into());
             }
             source_root = Some(PathBuf::from(value));
             index += 1;
         } else {
+            return Err(format!("unknown manager argument: {arg}"));
+        }
+    }
+
+    Ok(Some(ParsedArgs {
+        source_root,
+        stop_source_on_exit,
+    }))
+}
+
+fn bind_listener(host: &str, port: u16) -> Result<std::net::TcpListener, String> {
+    std::net::TcpListener::bind((host, port))
+        .map_err(|error| format!("cannot bind {host}:{port}: {error}"))
+}
+
+/// Run `tofu manager` in-process.
+///
+/// `full_args` is the complete process `argv` (used when `/reload` re-execs
+/// `current_exe()` with `&full_args[1..]`), and `sub_args` are the arguments
+/// after `tofu manager`.
+pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
+    let parsed = match parse_args(sub_args) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => {
+            print_usage();
+            return 0;
+        }
+        Err(_) => {
             print_usage();
             return 2;
         }
-    }
+    };
+    let source_root = parsed.source_root;
+    let stop_source_on_exit = parsed.stop_source_on_exit;
 
     manager::capture_inherited_children();
     resident::close_inherited_descriptors_on_exec();
@@ -120,15 +148,10 @@ pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
 
     // Bind before constructing managers: a second manager fails without
     // touching desired state or racing the active owner.
-    let listener = match std::net::TcpListener::bind((config.host.as_str(), config.port)) {
+    let listener = match bind_listener(config.host.as_str(), config.port) {
         Ok(listener) => listener,
         Err(error) => {
-            slog!(
-                Error,
-                "cannot bind {}:{}: {error}",
-                config.host,
-                config.port
-            );
+            slog!(Error, "{error}");
             return 1;
         }
     };
@@ -159,14 +182,34 @@ pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
     slog!(Info, "Supervisor stopped.");
 
     if let Some(request) = server.reload_request() {
+        // The exec's own line names the requester: a line that only says which
+        // generation is about to run cannot answer "who asked for this?" after
+        // the re-exec, which is exactly the 2026-12-13 defect.
+        let record = server.pending_reload_record();
         slog!(
             Warning,
-            "Re-executing Supervisor for source generation {} (source={}).",
+            "Re-executing Supervisor for source generation {} (source={}, requestedBy={}, requestId={}, {} -> {}).",
             request
                 .get("expectedFingerprint")
                 .and_then(|v| v.as_str())
                 .unwrap_or(""),
-            request.get("source").and_then(|v| v.as_str()).unwrap_or("")
+            request.get("source").and_then(|v| v.as_str()).unwrap_or(""),
+            record
+                .as_ref()
+                .map(|record| record.requested_by.as_str())
+                .unwrap_or("unknown"),
+            record
+                .as_ref()
+                .map(|record| record.request_id.as_str())
+                .unwrap_or(""),
+            record
+                .as_ref()
+                .map(|record| record.prev_sha256.as_str())
+                .unwrap_or(""),
+            record
+                .as_ref()
+                .map(|record| record.candidate_sha256.as_str())
+                .unwrap_or(""),
         );
         server.prepare_exec();
         let executable = std::env::current_exe().unwrap_or_else(|_| {
@@ -185,4 +228,115 @@ pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
     }
 
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_args_handles_help_redundant_verb_and_both_source_root_forms() {
+        for help in ["-h", "--help", "help"] {
+            assert_eq!(parse_args(&s(&[help])), Ok(None));
+            assert_eq!(run(&s(&["tofu", "manager", help]), &s(&[help])), 0);
+        }
+
+        assert_eq!(
+            parse_args(&s(&[])),
+            Ok(Some(ParsedArgs {
+                source_root: None,
+                stop_source_on_exit: false,
+            }))
+        );
+        assert_eq!(
+            parse_args(&s(&[
+                "manager",
+                "--source-root",
+                "/srv/tofu",
+                "--stop-source-on-exit"
+            ])),
+            Ok(Some(ParsedArgs {
+                source_root: Some(PathBuf::from("/srv/tofu")),
+                stop_source_on_exit: true,
+            }))
+        );
+        assert_eq!(
+            parse_args(&s(&["--source-root=/opt/tofu-release"])),
+            Ok(Some(ParsedArgs {
+                source_root: Some(PathBuf::from("/opt/tofu-release")),
+                stop_source_on_exit: false,
+            }))
+        );
+    }
+
+    #[test]
+    fn parse_args_and_run_reject_malformed_flags_and_missing_source_root() {
+        assert_eq!(
+            parse_args(&s(&["--source-root"])).unwrap_err(),
+            "--source-root requires a path"
+        );
+        assert_eq!(
+            parse_args(&s(&["--source-root="])).unwrap_err(),
+            "--source-root requires a non-empty path"
+        );
+        assert_eq!(
+            parse_args(&s(&["--unknown-flag"])).unwrap_err(),
+            "unknown manager argument: --unknown-flag"
+        );
+        assert_eq!(
+            parse_args(&s(&["manager", "extra-positional"])).unwrap_err(),
+            "unknown manager argument: extra-positional"
+        );
+
+        assert_eq!(
+            run(&s(&["tofu", "manager", "--bogus"]), &s(&["--bogus"])),
+            2
+        );
+        assert_eq!(
+            run(
+                &s(&["tofu", "manager", "--source-root="]),
+                &s(&["--source-root="])
+            ),
+            2
+        );
+        assert_eq!(
+            run(
+                &s(&["tofu", "manager", "--source-root"]),
+                &s(&["--source-root"])
+            ),
+            2
+        );
+
+        let missing = std::env::temp_dir().join(format!(
+            "tofu-manager-cmd-missing-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let missing_str = missing.to_string_lossy().into_owned();
+        assert_eq!(
+            run(
+                &s(&["tofu", "manager", "--source-root", &missing_str]),
+                &s(&["--source-root", &missing_str])
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn bind_listener_fails_closed_when_address_is_already_bound() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+        let port = held.local_addr().expect("local addr").port();
+        let err = bind_listener("127.0.0.1", port).unwrap_err();
+        assert!(
+            err.starts_with(&format!("cannot bind 127.0.0.1:{port}:")),
+            "unexpected bind error: {err}"
+        );
+        drop(held);
+        let rebound = bind_listener("127.0.0.1", port).expect("port bindable after release");
+        assert_eq!(rebound.local_addr().expect("rebound addr").port(), port);
+    }
 }

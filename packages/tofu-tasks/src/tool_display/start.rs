@@ -2158,19 +2158,53 @@ const GENERIC_SUMMARY_KEYS: &[&str] = &[
     "id",
 ];
 
+fn is_sensitive_arg_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("token")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("credential")
+        || lower.contains("private_key")
+        || lower.contains("privatekey")
+        || lower.contains("authorization")
+        || lower.contains("cookie")
+        || lower.contains("access_key")
+}
+
 fn format_generic_fallback(tool_name: &str, args: &Map<String, Value>) -> String {
     let label = humanize_tool_name(tool_name);
     for key in GENERIC_SUMMARY_KEYS {
         if let Some(val) = args.get(*key) {
             if let Some(summary) = scalar_arg_summary(val) {
-                return format!("{label}: {}", one_line(&summary, 80));
+                let safe = if *key == "url" || summary.contains("://") {
+                    short_url(&summary, 80)
+                } else {
+                    one_line(&summary, 80)
+                };
+                if !safe.is_empty() {
+                    return format!("{label}: {safe}");
+                }
             }
         }
     }
-    // Fallback to first short scalar string/number value in args (never JSON object/array dumps)
-    for val in args.values() {
+    // Fallback to first short scalar string/number value in args (never JSON object/array dumps
+    // and never sensitive credential/secret/token keys).
+    for (key, val) in args {
+        if is_sensitive_arg_key(key) {
+            continue;
+        }
         if let Some(summary) = scalar_arg_summary(val) {
-            return format!("{label}: {}", one_line(&summary, 80));
+            let safe = if summary.contains("://") {
+                short_url(&summary, 80)
+            } else {
+                one_line(&summary, 80)
+            };
+            if !safe.is_empty() {
+                return format!("{label}: {safe}");
+            }
         }
     }
     label

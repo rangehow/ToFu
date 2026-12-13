@@ -93,7 +93,14 @@ impl LifecycleManager {
 
     pub(super) fn port_conflict(&self, s: &Inner, status: &Object) -> (bool, Vec<i64>) {
         let port = self.port(s);
-        let pids = lockstatus::listener_pids(port);
+        let expected_pid = if status.truthy("running") {
+            status.i64_of("pid")
+        } else {
+            Self::worker(s).i64_of("pid")
+        }
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|&pid| pid > 0);
+        let pids = lockstatus::listener_pids_hinted(port, expected_pid);
         let mut worker_pid = if status.truthy("running") {
             status.i64_of("pid")
         } else {
@@ -297,5 +304,299 @@ impl LifecycleManager {
             );
         }
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    struct ScratchManager {
+        dir: PathBuf,
+        mgr: Arc<LifecycleManager>,
+    }
+
+    impl ScratchManager {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tofu-identity-{label}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).expect("clean prior scratch");
+            }
+            std::fs::create_dir_all(dir.join("data")).expect("create data dir");
+            std::fs::write(dir.join("data/.keep"), "")
+                .expect("populate data dir for intree layout");
+            std::fs::write(dir.join(".env"), "TOFU_DATA_LAYOUT=intree\n").expect("write .env");
+            let mgr = LifecycleManager::new(&dir, dir.clone()).expect("construct manager");
+            Self { dir, mgr }
+        }
+    }
+
+    impl Drop for ScratchManager {
+        fn drop(&mut self) {
+            if self.dir.exists() {
+                std::fs::remove_dir_all(&self.dir).expect("cleanup scratch");
+            }
+        }
+    }
+
+    #[test]
+    fn identity_error_checks_host_cmdline_cwd_owner_and_pid_reuse() {
+        let fx = ScratchManager::new("checks");
+        let mut s = fx.mgr.lock();
+        let pid = 999_999_999i64;
+
+        // Stopped status produces no identity error.
+        assert_eq!(
+            fx.mgr
+                .identity_error(&s, &obj(json!({"running": false, "pid": pid}))),
+            None
+        );
+
+        // Remote host lock rejected.
+        let err = fx
+            .mgr
+            .identity_error(
+                &s,
+                &obj(json!({"running": true, "pid": pid, "sameHost": false, "host": "node-b"})),
+            )
+            .expect("remote host must fail");
+        assert_eq!(err, "lock belongs to host node-b");
+
+        // Missing cmdline rejected.
+        let err = fx
+            .mgr
+            .identity_error(
+                &s,
+                &obj(json!({"running": true, "pid": pid, "sameHost": true})),
+            )
+            .expect("missing cmdline must fail");
+        assert_eq!(err, format!("cannot verify cmdline for pid {pid}"));
+
+        // Non-server cmdline rejected.
+        let err = fx
+            .mgr
+            .identity_error(
+                &s,
+                &obj(json!({"running": true, "pid": pid, "sameHost": true, "cmdline": "sleep 60"})),
+            )
+            .expect("non-server cmdline must fail");
+        assert!(err.contains("is not the serving entrypoint"), "{err}");
+
+        // Wrong working directory rejected.
+        let err = fx
+            .mgr
+            .identity_error(
+                &s,
+                &obj(json!({
+                    "running": true, "pid": pid, "sameHost": true,
+                    "cmdline": "tofu-server serve", "projectMatches": false, "processCwd": "/other"
+                })),
+            )
+            .expect("wrong cwd must fail");
+        assert_eq!(err, format!("pid {pid} cwd is /other, not this project"));
+
+        // Foreign external owner rejected.
+        let err = fx
+            .mgr
+            .identity_error(
+                &s,
+                &obj(json!({
+                    "running": true, "pid": pid, "sameHost": true,
+                    "cmdline": "tofu-server serve", "projectMatches": true, "externalOwner": "systemd"
+                })),
+            )
+            .expect("foreign owner must fail");
+        assert_eq!(
+            err,
+            format!("pid {pid} is owned by systemd, not tofu-manager")
+        );
+
+        // PID reuse (start ticks changed) rejected.
+        s.state.insert(
+            "worker".into(),
+            json!({"pid": pid, "processStartTime": 12345}),
+        );
+        let err = fx
+            .mgr
+            .identity_error(
+                &s,
+                &obj(json!({
+                    "running": true, "pid": pid, "sameHost": true,
+                    "cmdline": "tofu-server serve", "projectMatches": true,
+                    "externalOwner": "supervisor", "processStartTime": 67890
+                })),
+            )
+            .expect("pid reuse must fail");
+        assert_eq!(
+            err,
+            format!("pid {pid} was reused (process start time changed)")
+        );
+
+        // Valid supervisor-owned tofu-server with matching start time accepted.
+        assert_eq!(
+            fx.mgr.identity_error(
+                &s,
+                &obj(json!({
+                    "running": true, "pid": pid, "sameHost": true,
+                    "cmdline": "tofu-server serve", "projectMatches": true,
+                    "externalOwner": "supervisor", "processStartTime": 12345
+                })),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn live_worker_port_reconciliation_updates_state_env_overrides_and_server_args() {
+        let fx = ScratchManager::new("port-reconcile");
+        let mut s = fx.mgr.lock();
+        s.state.insert("port".into(), json!(15000));
+        s.state
+            .insert("serverArgs".into(), json!(["--port", "15000", "--no-tls"]));
+
+        let status = obj(json!({
+            "pid": 999_999_999,
+            "cmdline": "tofu-server serve --port 18442"
+        }));
+        assert_eq!(
+            LifecycleManager::live_worker_port(&status),
+            (Some(18442), "argv".into())
+        );
+        assert!(fx.mgr.reconcile_live_worker_port(&mut s, &status));
+        assert_eq!(fx.mgr.port(&s), 18442);
+        assert_eq!(s.state["serverEnv"]["PORT"], json!("18442"));
+        assert_eq!(s.state["serverEnvOverrides"]["PORT"], json!("18442"));
+        assert_eq!(
+            s.state["serverArgs"],
+            json!(["--port", "18442", "--no-tls"])
+        );
+        assert_eq!(s.state["lastPortReconciledFrom"], json!(15000));
+        assert_eq!(s.state["lastPortReconciledSource"], json!("argv"));
+
+        // Second identical call is a no-op.
+        assert!(!fx.mgr.reconcile_live_worker_port(&mut s, &status));
+
+        // `--port=N` style is also rewritten cleanly.
+        s.state.insert("serverArgs".into(), json!(["--port=18442"]));
+        let status_eq = obj(json!({
+            "pid": 999_999_999,
+            "cmdline": "tofu-server serve --port=18443"
+        }));
+        assert!(fx.mgr.reconcile_live_worker_port(&mut s, &status_eq));
+        assert_eq!(s.state["serverArgs"], json!(["--port=18443"]));
+    }
+
+    #[test]
+    fn port_conflict_distinguishes_free_port_foreign_listener_and_own_worker() {
+        let fx = ScratchManager::new("port-conflict");
+        let mut s = fx.mgr.lock();
+
+        // Bind a real ephemeral loopback socket owned by this test process.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let bound_port = listener.local_addr().expect("local addr").port();
+        let my_pid = i64::from(std::process::id());
+        s.state.insert("port".into(), json!(bound_port));
+
+        // With no running worker, this listener is a foreign conflict naming our PID.
+        let (conflict, owners) = fx.mgr.port_conflict(&s, &obj(json!({"running": false})));
+        assert!(conflict, "occupied port must report conflict");
+        assert!(
+            owners.contains(&my_pid),
+            "expected our pid {my_pid} in {owners:?}"
+        );
+
+        // When status identifies a different worker PID, our listener is still a foreign conflict.
+        let (conflict_other, owners_other) = fx
+            .mgr
+            .port_conflict(&s, &obj(json!({"running": true, "pid": 999_999_999})));
+        assert!(conflict_other);
+        assert!(
+            owners_other.contains(&my_pid),
+            "expected our pid {my_pid} in {owners_other:?}"
+        );
+
+        // When status identifies our PID as the running worker, our own PID is excluded from
+        // foreign owners (port_conflict filters worker_pid out of the listener set).
+        let (conflict_self, owners_self) = fx
+            .mgr
+            .port_conflict(&s, &obj(json!({"running": true, "pid": my_pid})));
+        assert!(
+            !owners_self.contains(&my_pid),
+            "own worker pid must be excluded from foreign owners: {owners_self:?}"
+        );
+        assert_eq!(conflict_self, !owners_self.is_empty());
+
+        // After releasing the listener, our PID is no longer reported as owning the port.
+        drop(listener);
+        let (conflict_after, owners_after) =
+            fx.mgr.port_conflict(&s, &obj(json!({"running": false})));
+        assert!(
+            !owners_after.contains(&my_pid),
+            "released listener must no longer report our pid: {owners_after:?}"
+        );
+        assert_eq!(conflict_after, !owners_after.is_empty());
+    }
+
+    #[test]
+    fn foreign_owner_boot_grace_and_remember_worker_preserve_invariants() {
+        let fx = ScratchManager::new("foreign-and-remember");
+        let mut s = fx.mgr.lock();
+
+        // Remote worker in state reports foreign owner.
+        s.state.insert(
+            "worker".into(),
+            json!({"pid": 123, "host": "other-box.invalid"}),
+        );
+        let msg = LifecycleManager::foreign_owner(&s, &obj(json!({})));
+        assert!(msg.contains("other-box.invalid"), "{msg}");
+        assert!(msg.contains("123"), "{msg}");
+
+        // Remote lock status reports foreign owner even when worker state is empty.
+        s.state.insert("worker".into(), json!({}));
+        let msg2 = LifecycleManager::foreign_owner(
+            &s,
+            &obj(json!({"sameHost": false, "pid": 456, "host": "peer-box.invalid"})),
+        );
+        assert!(msg2.contains("peer-box.invalid"), "{msg2}");
+        assert!(msg2.contains("456"), "{msg2}");
+
+        // Local host -> no foreign owner.
+        assert_eq!(
+            LifecycleManager::foreign_owner(&s, &obj(json!({"sameHost": true}))),
+            ""
+        );
+
+        // remember_worker initializes spawnedAt once and preserves it across updates.
+        LifecycleManager::remember_worker(
+            &mut s,
+            &obj(json!({"pid": 9001, "processStartTime": 55, "processCwd": "/p"})),
+            "manual-start",
+        );
+        let first_spawned = s.state.obj_of("worker").f64_of("spawnedAt");
+        assert!(first_spawned > 0.0);
+        assert_eq!(s.state.str_of("launchSource"), "manual-start");
+        LifecycleManager::remember_worker(
+            &mut s,
+            &obj(json!({"pid": 9001, "processStartTime": 55, "processCwd": "/p"})),
+            "",
+        );
+        assert_eq!(s.state.obj_of("worker").f64_of("spawnedAt"), first_spawned);
+        assert_eq!(s.state.str_of("launchSource"), "manual-start");
+
+        // Boot grace boundaries.
+        assert!(LifecycleManager::worker_within_boot_grace(&s));
+        s.state.insert(
+            "worker".into(),
+            json!({"pid": 9001, "spawnedAt": now() - DEFAULT_BOOT_GRACE - 5.0}),
+        );
+        assert!(!LifecycleManager::worker_within_boot_grace(&s));
+        assert!(!LifecycleManager::launcher_is_alive(&s));
     }
 }

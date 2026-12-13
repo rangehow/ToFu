@@ -457,3 +457,232 @@ impl ResourceGraph {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::AccessKind;
+    use crate::discovery::{
+        AcceleratorFact, ComputeFacts, DiscoverySource, DiscoveryState, InventoryMeta,
+        ManifestNodeKind, NodeIdentityFacts, NodeManifest, RuntimeFacts, ToolchainFact,
+    };
+    use crate::fixtures::{fixture_inventory, now};
+    use crate::ids::{GrantId, ServiceId};
+    use crate::network::reachability::{EvidenceSource, NetworkObservation, ReachabilityState};
+    use crate::network::service_exports::{
+        BridgeKind, DataPolicy, NetworkServiceExport, TaskNetworkGrant,
+    };
+    use crate::service::{Environment, ServiceEntry};
+
+    #[test]
+    fn resource_graph_projects_storage_runtimes_services_network_and_blocks_cross_home_exports() {
+        let mut inv = fixture_inventory();
+        let home = NodeId::parse("home").unwrap();
+        let backend = NodeId::parse("backend-server").unwrap();
+
+        inv.manifests.push(NodeManifest {
+            schema: "tofu.node-manifest/v1".into(),
+            protocol: None,
+            node: NodeIdentityFacts {
+                id: backend.clone(),
+                name: "Backend".into(),
+                kind: ManifestNodeKind::Server,
+                platform: "linux".into(),
+                architecture: "x86_64".into(),
+                boot_id: None,
+                home_id: Some(home.clone()),
+            },
+            inventory: InventoryMeta {
+                generation: 1,
+                discovery_state: DiscoveryState::Complete,
+                discovery_source: DiscoverySource::Native,
+                collected_at: now(),
+                ttl_seconds: 300.0,
+            },
+            compute: Some(ComputeFacts {
+                cpu_cores: Some(16),
+                memory_gib: Some(64.0),
+                accelerators: vec![AcceleratorFact {
+                    kind: "cuda".into(),
+                    model: Some("RTX 4090".into()),
+                    count: 1,
+                    memory_gib_per_device: Some(24.0),
+                }],
+            }),
+            storage: None,
+            runtime: Some(RuntimeFacts {
+                toolchains: BTreeMap::from([
+                    (
+                        "rust".into(),
+                        ToolchainFact {
+                            available: true,
+                            version: Some("1.85".into()),
+                        },
+                    ),
+                    (
+                        "unavailable_tool".into(),
+                        ToolchainFact {
+                            available: false,
+                            version: None,
+                        },
+                    ),
+                ]),
+                shells: vec!["sh".into()],
+            }),
+            network: None,
+            models: Vec::new(),
+            services: Vec::new(),
+            interaction: None,
+            dynamic_state: None,
+            capabilities: BTreeSet::new(),
+            policy: None,
+        });
+
+        inv.services.push(ServiceEntry {
+            id: ServiceId::parse("api-svc").unwrap(),
+            node_id: backend.clone(),
+            workspace_id: inv.workspaces.first().map(|w| w.id.clone()),
+            revision: None,
+            endpoint_ref: Some("http://api.internal".into()),
+            protocol: "http".into(),
+            environment: Environment::Production,
+            health: Health::Healthy,
+            dependencies: vec![ServiceId::parse("db-svc").unwrap()],
+        });
+
+        inv.network_observations.push(NetworkObservation {
+            source_node_id: backend.clone(),
+            target: "https://crates.io".into(),
+            access_kind: AccessKind::Native,
+            protocol: "https".into(),
+            state: ReachabilityState::Reachable,
+            evidence_source: EvidenceSource::RealRequest,
+            observed_at: now(),
+            ttl_seconds: 300.0,
+            revision: 1,
+            http_status: Some(200),
+            latency_ms: Some(15.0),
+            detail: None,
+        });
+
+        // Own-home export is projected; foreign-home export is NEVER projected.
+        inv.network_exports.push(NetworkServiceExport {
+            id: "own-exp".into(),
+            provider_node_id: backend.clone(),
+            owner_home_id: Some(home.clone()),
+            bridge_kind: BridgeKind::ServiceRelay,
+            target: "https://own.example.com".into(),
+            service_scope: "web".into(),
+            protocol: "https".into(),
+            home_allowed: true,
+            node_exported: true,
+            resource_allowed: true,
+            allowed_consumers: BTreeSet::new(),
+            allowed_task_scopes: BTreeSet::new(),
+            max_hops: 1,
+            data_policy: DataPolicy::default(),
+            expires_at: None,
+            revoked: false,
+        });
+        inv.network_exports.push(NetworkServiceExport {
+            id: "foreign-exp".into(),
+            provider_node_id: backend.clone(),
+            owner_home_id: Some(NodeId::parse("other-home").unwrap()),
+            bridge_kind: BridgeKind::ServiceRelay,
+            target: "https://foreign.example.com".into(),
+            service_scope: "web".into(),
+            protocol: "https".into(),
+            home_allowed: true,
+            node_exported: true,
+            resource_allowed: true,
+            allowed_consumers: BTreeSet::new(),
+            allowed_task_scopes: BTreeSet::new(),
+            max_hops: 1,
+            data_policy: DataPolicy::default(),
+            expires_at: None,
+            revoked: false,
+        });
+
+        // Active task grant projects a Task -> NetworkEndpoint UsesNetwork edge; settled grant is skipped.
+        inv.task_network_grants.push(TaskNetworkGrant {
+            id: GrantId::parse("tg-active").unwrap(),
+            task_id: "task-1".into(),
+            export_id: "own-exp".into(),
+            consumer_node_id: home.clone(),
+            provider_node_id: backend.clone(),
+            target: "https://own.example.com".into(),
+            bridge_kind: BridgeKind::ServiceRelay,
+            granted_at: now(),
+            expires_at: Some(now() + 60.0),
+            revoked: false,
+            settled: false,
+            settled_reason: None,
+            data_policy: DataPolicy::default(),
+        });
+        inv.task_network_grants.push(TaskNetworkGrant {
+            id: GrantId::parse("tg-settled").unwrap(),
+            task_id: "task-old".into(),
+            export_id: "own-exp".into(),
+            consumer_node_id: home,
+            provider_node_id: backend,
+            target: "https://own.example.com".into(),
+            bridge_kind: BridgeKind::ServiceRelay,
+            granted_at: now(),
+            expires_at: Some(now() + 60.0),
+            revoked: true,
+            settled: true,
+            settled_reason: Some("completed".into()),
+            data_policy: DataPolicy::default(),
+        });
+
+        let graph = ResourceGraph::project(&inv, now()).unwrap();
+        assert_eq!(graph.schema, RESOURCE_GRAPH_SCHEMA);
+
+        // Shared storage fs-backend links both backend and shared workspaces via BackedBy.
+        let backed_by_backend_fs: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::BackedBy && e.to == "storage:fs-backend")
+            .collect();
+        assert_eq!(backed_by_backend_fs.len(), 2);
+
+        // Available runtime & accelerator projected; unavailable_tool omitted.
+        assert!(graph
+            .entities
+            .iter()
+            .any(|e| e.id == "runtime:backend-server:rust" && e.kind == EntityKind::Runtime));
+        assert!(!graph
+            .entities
+            .iter()
+            .any(|e| e.id == "runtime:backend-server:unavailable_tool"));
+        assert!(graph
+            .entities
+            .iter()
+            .any(|e| e.id == "compute:backend-server:cuda" && e.label == "RTX 4090"));
+
+        // Service dependency edge projected.
+        assert!(graph.edges.iter().any(|e| {
+            e.from == "service:api-svc" && e.to == "service:db-svc" && e.kind == EdgeKind::DependsOn
+        }));
+
+        // Reaches query returns authorized reaching nodes.
+        assert_eq!(
+            graph.nodes_reaching("https://crates.io"),
+            vec!["node:backend-server".to_string()]
+        );
+
+        // Own-home export projected, foreign-home export strictly omitted.
+        assert!(graph
+            .entities
+            .iter()
+            .any(|e| e.id == "network:https://own.example.com"));
+        assert!(!graph
+            .entities
+            .iter()
+            .any(|e| e.id == "network:https://foreign.example.com"));
+
+        // Active task grant projected, settled task grant omitted.
+        assert!(graph.entities.iter().any(|e| e.id == "task:task-1"));
+        assert!(!graph.entities.iter().any(|e| e.id == "task:task-old"));
+    }
+}

@@ -60,6 +60,22 @@ fn provider_templates_doc() -> &'static Value {
     })
 }
 
+pub(crate) fn find_provider_template(key: &str) -> Option<&'static Map<String, Value>> {
+    provider_templates_doc()
+        .get("items")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_object)
+        .find(|tpl| tpl.get("key").and_then(Value::as_str) == Some(key))
+}
+
+pub(crate) fn compile_provider_template_bundle(
+    template: &Map<String, Value>,
+    current_document: &Value,
+) -> Result<Value, String> {
+    compile_template_bundle(template, current_document, None)
+}
+
 enum ProvidersExtRoute {
     TemplatesList,
     TemplatesCompile,

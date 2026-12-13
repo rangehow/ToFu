@@ -8,7 +8,10 @@ use tofu_browser::bridge::{BridgePort, BrowserBridge, CommandAccess, CommandErro
 use tofu_browser::content::observed_url_str_with_policy;
 use tofu_browser::network_evidence::{redact_json, redact_text, redact_url_str};
 
-use super::super::{cancel::CancelToken, types::ToolRun};
+use super::super::{
+    cancel::CancelToken,
+    types::{MessageImage, ToolRun},
+};
 
 #[derive(Clone)]
 pub struct BrowserTools {
@@ -330,6 +333,7 @@ impl BrowserTools {
         tab_id: u64,
         args: &Value,
         cancel: &CancelToken,
+        stage_image: &mut dyn FnMut(String, MessageImage),
     ) -> Result<Value, CommandError> {
         let frame = args
             .get("frame_id")
@@ -439,16 +443,31 @@ impl BrowserTools {
                 .as_str()
                 .or_else(|| result["data_url"].as_str())
                 .unwrap_or_default();
+            let format = result["format"].as_str().unwrap_or("png");
+            let redacted_url = redact_url_str(frame_url);
+            let width = result["width"].clone();
+            let height = result["height"].clone();
+            let (visually_staged, decoded_bytes) = if let Some((img, _mime, bytes)) =
+                super::media_inspect::decode_data_url_image(data_url, format)
+            {
+                let dims = match (width.as_u64(), height.as_u64()) {
+                    (Some(w), Some(h)) => format!(" {w}x{h}"),
+                    _ => String::new(),
+                };
+                stage_image(format!("browser_screenshot({redacted_url}){dims}"), img);
+                (true, bytes)
+            } else {
+                (false, 0)
+            };
             return Ok(json!({
-                "ok": !data_url.is_empty(),
-                "url": redact_url_str(frame_url),
-                "format": result["format"].as_str().unwrap_or("png"),
+                "ok": visually_staged,
+                "url": redacted_url,
+                "format": format,
                 "full_page": result["fullPage"].as_bool().unwrap_or(false),
-                "width": result["width"],
-                "height": result["height"],
-                "data_url_bytes": data_url.len(),
-                "data_url": if data_url.len() <= 512_000 { Value::String(data_url.to_owned()) } else { Value::Null },
-                "truncated_data_url": data_url.len() > 512_000,
+                "width": width,
+                "height": height,
+                "bytes": decoded_bytes,
+                "visually_staged": visually_staged,
                 "fallback_reason": result["fallbackReason"],
             }));
         }
@@ -522,6 +541,7 @@ impl BrowserTools {
         name: &str,
         args: &Value,
         cancel: &CancelToken,
+        stage_image: &mut dyn FnMut(String, MessageImage),
     ) -> Result<Value, CommandError> {
         let explicit_device = args["client_id"].as_str();
         if !args["client_id"].is_null() && explicit_device.is_none_or(str::is_empty) {
@@ -638,11 +658,22 @@ impl BrowserTools {
                 cancel,
             );
         }
-        self.observe_or_act(owner, &device, name, tab_id, args, cancel)
+        self.observe_or_act(owner, &device, name, tab_id, args, cancel, stage_image)
     }
 
     pub fn run(&self, owner: u64, name: &str, args: &Value, cancel: &CancelToken) -> ToolRun {
-        match self.perform(owner, name, args, cancel) {
+        self.run_with_image_sink(owner, name, args, cancel, |_, _| {})
+    }
+
+    pub(in crate::engine) fn run_with_image_sink(
+        &self,
+        owner: u64,
+        name: &str,
+        args: &Value,
+        cancel: &CancelToken,
+        mut stage_image: impl FnMut(String, MessageImage),
+    ) -> ToolRun {
+        match self.perform(owner, name, args, cancel, &mut stage_image) {
             Ok(result) => ToolRun::Finished { output: result.to_string(), is_error: false },
             Err(CommandError::Refused(reason)) => ToolRun::RefusedBeforeEntry { reason },
             Err(CommandError::Cancelled { entered }) => ToolRun::Cancelled { entered },
@@ -779,5 +810,107 @@ mod tests {
             json!({"status":"captured","items":[]})
         );
         assert!(legacy.get("record_observation").is_none());
+    }
+
+    #[test]
+    fn browser_screenshot_stages_large_png_over_512kb_for_vision_with_compact_output() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        const PAGE: &str = "https://dashboard.example/metrics";
+        let workspace =
+            std::env::temp_dir().join(format!("tofu-browser-shot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&workspace);
+        fs::create_dir(&workspace).unwrap();
+        let bridge = BrowserBridge::new(workspace.clone());
+
+        // Construct a >512 KB valid PNG-prefixed payload (well above the old 512KB deletion cliff).
+        let mut big_png = Vec::with_capacity(600_000);
+        big_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        big_png.extend_from_slice(&13u32.to_be_bytes());
+        big_png.extend_from_slice(b"IHDR");
+        big_png.extend_from_slice(&1280u32.to_be_bytes());
+        big_png.extend_from_slice(&720u32.to_be_bytes());
+        big_png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        big_png.resize(600_000, 0x42);
+        let data_url = format!("data:image/png;base64,{}", STANDARD.encode(&big_png));
+        assert!(data_url.len() > 512_000);
+
+        let data_url_for_ext = data_url.clone();
+        let extension = {
+            let bridge = Arc::clone(&bridge);
+            thread::spawn(move || {
+                let mut poll = json!({
+                    "clientId": "laptop",
+                    "profile": "work",
+                    "protocolVersion": 2,
+                    "capabilities": ["screenshot", "frame_authority"],
+                    "results": []
+                });
+                let state = bridge.poll(7, &poll).unwrap();
+                let cmd = &state["commands"][0];
+                assert_eq!(cmd["type"], "page_state");
+                poll["results"] = json!([{
+                    "id": cmd["id"],
+                    "error": null,
+                    "result": {
+                        "url": PAGE,
+                        "frame": {"frameId": 0, "url": PAGE, "documentId": "doc-shot-1"}
+                    }
+                }]);
+                let shot = bridge.poll(7, &poll).unwrap();
+                let cmd = &shot["commands"][0];
+                assert_eq!(cmd["type"], "screenshot_tab");
+                poll["results"] = json!([{
+                    "id": cmd["id"],
+                    "error": null,
+                    "result": {
+                        "dataUrl": data_url_for_ext,
+                        "format": "png",
+                        "fullPage": true,
+                        "width": 1280,
+                        "height": 720
+                    }
+                }]);
+                let _ = bridge.poll(7, &poll);
+            })
+        };
+
+        let ready = Instant::now() + Duration::from_secs(5);
+        while bridge.select_device(7, Some("laptop")).is_err() {
+            assert!(Instant::now() < ready, "fixture browser did not register");
+            thread::yield_now();
+        }
+        let browser = BrowserTools::for_turn(&bridge, &json!({})).unwrap();
+        let mut port = ProductionToolPort::new(workspace.clone(), 7, "shot-task", None, None);
+        port.browser = Some(browser);
+        let call = ToolCall {
+            id: "shot-1".into(),
+            name: "browser_screenshot".into(),
+            arguments: json!({"tab_id": 11, "full_page": true}).to_string(),
+        };
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = port.run(&call, &CancelToken::new())
+        else {
+            panic!("browser_screenshot failed");
+        };
+        let staged = port.drain_pending_tool_images();
+        bridge.close();
+        extension.join().unwrap();
+        let _ = fs::remove_dir_all(&workspace);
+
+        assert_eq!(staged.len(), 1, "screenshot must be visually staged");
+        assert!(staged[0].0.contains("browser_screenshot"));
+        assert_eq!(staged[0].1.bytes().map(<[u8]>::len), Some(600_000));
+
+        // Tool text output stays compact metadata (no raw base64 stuffed into text!).
+        assert!(
+            output.len() < 2_048,
+            "screenshot tool output should be compact metadata, got {} bytes",
+            output.len()
+        );
+        assert!(output.contains("\"visually_staged\":true"), "{output}");
+        assert!(!output.contains("data:image/png;base64,"), "{output}");
     }
 }

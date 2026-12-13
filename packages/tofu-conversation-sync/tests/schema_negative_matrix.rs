@@ -249,16 +249,30 @@ fn adversarial_schema_documents_never_panic() {
                         continue;
                     }
                     for (label, value) in hostile_values() {
-                        if catch_unwind(AssertUnwindSafe(|| {
-                            let _ = set.check(&name, &value);
-                            let _ = set.validate(&name, &value, "$");
-                            let _ = set.decode(&name, &value);
-                        }))
-                        .is_err()
-                        {
-                            failures.push(format!(
+                        match catch_unwind(AssertUnwindSafe(|| {
+                            let check_res = set.check(&name, &value);
+                            let val_res = set.validate(&name, &value, "$");
+                            let dec_res = set.decode(&name, &value);
+                            (check_res, val_res, dec_res)
+                        })) {
+                            Err(_) => failures.push(format!(
                                 "schema {name} of document {index} panicked on {label}"
-                            ));
+                            )),
+                            Ok((Ok(checked), Ok(violations), dec_res)) => {
+                                if checked != violations.is_empty() {
+                                    failures.push(format!(
+                                        "schema {name} of document {index} check/validate disagreed on {label}: check={checked}, violations={violations:?}"
+                                    ));
+                                }
+                                if checked != dec_res.is_ok() {
+                                    failures.push(format!(
+                                        "schema {name} of document {index} check/decode disagreed on {label}: check={checked}, decode={dec_res:?}"
+                                    ));
+                                }
+                            }
+                            Ok((check_res, val_res, dec_res)) => failures.push(format!(
+                                "registered schema {name} of document {index} returned unexpected lookup error on {label}: check={check_res:?}, validate={val_res:?}, decode={dec_res:?}"
+                            )),
                         }
                     }
                 }
@@ -345,9 +359,12 @@ fn long_reference_chains_and_fan_out_stay_cheap() {
     // (fan-out). The bound is generous so the test only fails on a regression.
     let started = Instant::now();
     let chain = compile(&ref_chain(3_000)).expect("schemas object");
-    assert!(
-        chain.check("S0", &json!("x")).is_ok(),
-        "3000-link chain is not evaluated"
+    // 3000-link chain exceeds MAX_REF_EVAL_DEPTH (256), so it fails closed as Ok(false)
+    // rather than overflowing the stack.
+    assert_eq!(
+        chain.check("S0", &json!("x")),
+        Ok(false),
+        "3000-link chain must hit ref depth bound and return Ok(false)"
     );
     assert!(
         started.elapsed() < Duration::from_secs(5),
@@ -394,8 +411,9 @@ fn recursive_schemas_still_validate_by_descending() {
             Ok(true),
             "depth {depth} rejected"
         );
-        assert!(
-            set.decode("Node", &value).is_ok(),
+        assert_eq!(
+            set.decode("Node", &value),
+            Ok(()),
             "depth {depth} rejected by decode"
         );
     }

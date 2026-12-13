@@ -240,9 +240,11 @@ pub(super) async fn handle_list_memories(
         .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
     let data_dir = routes.data_dir();
-    let project_path = resolve_project_path(routes, query);
+    let raw_project_path = query_param(query, "project_path");
+    let project_root = routes.project_root();
     let scope_for_disk = scope.clone();
     let Some(mut memories) = tokio::task::spawn_blocking(move || {
+        let project_path = resolve_project_path_from(raw_project_path, project_root);
         scan_flat_memories(&data_dir, &project_path, &scope_for_disk, summary, false)
     })
     .await
@@ -318,7 +320,8 @@ pub(super) async fn handle_get_memory(
         return Some(v4_not_found(method, "Memory not found", path, request_id));
     }
     let data_dir = routes.data_dir();
-    let project_path = resolve_project_path(routes, query);
+    let raw_project_path = query_param(query, "project_path");
+    let project_root = routes.project_root();
     let id_owned = memory_id.to_owned();
 
     enum ProbeOutcome {
@@ -328,6 +331,7 @@ pub(super) async fn handle_get_memory(
     }
 
     let Ok(outcome) = tokio::task::spawn_blocking(move || {
+        let project_path = resolve_project_path_from(raw_project_path, project_root);
         run_storage_migrations(&data_dir, &project_path);
         // Check server global skills package shadow first.
         let global_pkg = data_dir.join("skills").join("global").join(&id_owned);
@@ -417,8 +421,10 @@ pub(super) async fn handle_preview_clear_memories(
         ));
     }
     let data_dir = routes.data_dir();
-    let project_path = resolve_project_path(routes, query);
+    let raw_project_path = query_param(query, "project_path");
+    let project_root = routes.project_root();
     let Some(memories) = tokio::task::spawn_blocking(move || {
+        let project_path = resolve_project_path_from(raw_project_path, project_root);
         scan_flat_memories(&data_dir, &project_path, "all", true, false)
     })
     .await
@@ -863,13 +869,15 @@ pub(super) async fn handle_create_memory(
         };
 
     let data_dir = routes.data_dir();
-    let project_path = resolve_project_path(routes, query);
+    let raw_project_path = query_param(query, "project_path");
+    let project_root = routes.project_root();
     enum WriteOutcome {
         Created(Value),
         IoError(String),
     }
 
     let Ok(outcome) = tokio::task::spawn_blocking(move || {
+        let project_path = resolve_project_path_from(raw_project_path, project_root);
         run_storage_migrations(&data_dir, &project_path);
         let dirpath = target_memory_dir(&data_dir, &project_path, &scope);
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
@@ -962,12 +970,13 @@ pub(super) async fn handle_update_memory(
 
     let edit_prov = build_write_provenance(headers, query, peer_ip, ctx, owner_id);
     let data_dir = routes.data_dir();
-    let project_path = parsed
+    let explicit_project_path = parsed
         .get("project_path")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| resolve_project_path(routes, query));
+        .map(PathBuf::from);
+    let raw_project_path = query_param(query, "project_path");
+    let project_root = routes.project_root();
 
     enum UpdateOutcome {
         Updated(Value),
@@ -981,6 +990,8 @@ pub(super) async fn handle_update_memory(
     let updates_for_storage = updates.clone();
     let id_for_storage = id_clean.clone();
     let Ok(outcome) = tokio::task::spawn_blocking(move || {
+        let project_path = explicit_project_path
+            .unwrap_or_else(|| resolve_project_path_from(raw_project_path, project_root));
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         let (filepath, scope, mut target, retained_frontmatter, revision) =
             match locate_flat_memory(&data_dir, &project_path, &id_clean) {
@@ -1092,7 +1103,8 @@ pub(super) async fn handle_delete_memory(
         };
     let id_for_storage = id_clean.clone();
     let data_dir = routes.data_dir();
-    let project_path = resolve_project_path(routes, query);
+    let raw_project_path = query_param(query, "project_path");
+    let project_root = routes.project_root();
 
     enum DeleteOutcome {
         Deleted,
@@ -1103,6 +1115,7 @@ pub(super) async fn handle_delete_memory(
     }
 
     let Ok(outcome) = tokio::task::spawn_blocking(move || {
+        let project_path = resolve_project_path_from(raw_project_path, project_root);
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         match locate_flat_memory(&data_dir, &project_path, &id_clean) {
             LocatedMemory::Flat(flat) => {
@@ -1219,7 +1232,8 @@ pub(super) async fn handle_toggle_memory(
     };
 
     let data_dir = routes.data_dir();
-    let project_path = resolve_project_path(routes, query);
+    let raw_project_path = query_param(query, "project_path");
+    let project_root = routes.project_root();
     enum ToggleOutcome {
         Ok(Value),
         NotFound,
@@ -1235,6 +1249,7 @@ pub(super) async fn handle_toggle_memory(
 
     let id_for_storage = id_clean.clone();
     let Ok(outcome) = tokio::task::spawn_blocking(move || {
+        let project_path = resolve_project_path_from(raw_project_path, project_root);
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         let owner_package =
             skills::owner_global_skills_dir(&data_dir, owner_user_id).join(&id_clean);
@@ -1445,7 +1460,8 @@ pub(super) async fn handle_merge_memories(
     };
     let prov = build_write_provenance(headers, query, peer_ip, ctx, owner_id);
     let data_dir = routes.data_dir();
-    let project_path = resolve_project_path(routes, query);
+    let raw_project_path = query_param(query, "project_path");
+    let project_root = routes.project_root();
 
     enum MergeOutcome {
         Merged(Value),
@@ -1456,6 +1472,7 @@ pub(super) async fn handle_merge_memories(
     }
 
     let Ok(outcome) = tokio::task::spawn_blocking(move || {
+        let project_path = resolve_project_path_from(raw_project_path, project_root);
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         if has_pending_legacy_migration(&data_dir, &project_path) {
             return MergeOutcome::SourceUnavailable(
@@ -1720,8 +1737,10 @@ pub(super) async fn handle_clear_memories(
         ));
     }
     let data_dir = routes.data_dir();
-    let project_path = resolve_project_path(routes, query);
+    let raw_project_path = query_param(query, "project_path");
+    let project_root = routes.project_root();
     let Some(result) = tokio::task::spawn_blocking(move || {
+        let project_path = resolve_project_path_from(raw_project_path, project_root);
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         let memories = scan_flat_memories(&data_dir, &project_path, "all", true, false)?;
         let total = memories.len();

@@ -571,7 +571,11 @@ pub fn compile_conversation_turns(turns: &[Value]) -> Value {
             }
 
             // Per-provider account summary (receipt scope is per provider).
-            if let Some(ref m) = marker {
+            // Attribute both OAuth (`subscriptionProvider`) and plan-key
+            // (`providerId` when no `subscriptionProvider` marker is set) turns
+            // so coding-plan inventories show real local usage instead of 0.
+            let acct_provider = marker.as_ref().or(provider_str.as_ref());
+            if let Some(m) = acct_provider {
                 let p_seen = acct_seen.entry(m.clone()).or_default();
                 let take_acct = match &receipt {
                     None => true,
@@ -693,7 +697,7 @@ pub fn aggregate_account_usage(
                 if row.len() < 8 {
                     continue;
                 }
-                if row[1].as_str() != Some(provider) {
+                if row[1].as_str().or_else(|| row[3].as_str()) != Some(provider) {
                     continue;
                 }
                 if let Some(receipt) = row[0].as_str() {
@@ -890,6 +894,30 @@ mod tests {
         assert_eq!(summary["accounts"]["oa_1"]["tokens"], 150);
         assert_eq!(summary["unknown"]["requests"], 1);
         assert_eq!(summary["unknown"]["tokens"], 15);
+    }
+
+    #[test]
+    fn compile_and_aggregate_attributes_plan_key_providers() {
+        let turns = vec![json!({
+            "apiRounds": [{
+                "providerId": "bailian_token_plan",
+                "accountId": "oa_plan_1",
+                "usageReceiptId": "rp1",
+                "requestTimestampMs": 1_700_000_000_000_i64,
+                "usage": {"prompt_tokens": 3000, "completion_tokens": 1200},
+                "cost": {"costUsd": 0.08}
+            }]
+        })];
+        let compiled = compile_conversation_turns(&turns);
+        let agg = aggregate_account_usage(
+            &[compiled.clone(), compiled],
+            "bailian_token_plan",
+            &["oa_plan_1".to_owned()],
+            2,
+        );
+        assert_eq!(agg["accounts"]["oa_plan_1"]["requests"], 1);
+        assert_eq!(agg["accounts"]["oa_plan_1"]["tokens"], 4200);
+        assert_eq!(agg["unknown"]["requests"], 0);
     }
 
     #[test]

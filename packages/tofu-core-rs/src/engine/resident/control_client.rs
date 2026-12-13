@@ -332,9 +332,12 @@ impl CommandControlClient {
             code: "control_unavailable".into(),
             detail: format!("read response failed: {err}"),
         })?;
-        // Only return the socket to the pool when the server kept it alive
-        // (`error` is null and the call is eligible for keep-alive reuse).
-        if allow_pool && response.get("error").is_none_or(Value::is_null) {
+        // Only return the socket to the pool when the server explicitly
+        // advertised keep-alive on this response frame and no error occurred.
+        if allow_pool
+            && response.get("error").is_none_or(Value::is_null)
+            && response.get("keepAlive").and_then(Value::as_bool) == Some(true)
+        {
             return_pooled_stream(endpoint, stream);
         }
         Ok(response)

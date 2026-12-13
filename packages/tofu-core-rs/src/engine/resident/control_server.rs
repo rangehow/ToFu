@@ -1733,12 +1733,15 @@ fn serve_connection(
             && method_name != "paper_build"
             && !shared.closing.load(Ordering::SeqCst);
 
-        let response = json!({
+        let mut response = json!({
             "format": FORMAT,
             "requestId": request_id,
             "result": result,
             "error": error,
         });
+        if keep_alive {
+            response["keepAlive"] = Value::Bool(true);
+        }
         let write_ok = match encode_frame(&response) {
             Ok(encoded) => {
                 if let Err(err) = stream.write_all(&encoded).and_then(|()| stream.flush()) {

@@ -467,6 +467,67 @@ route answers `404`.
 node scripts/frontend_bundle_digest.mjs --project . --path static/vite   # what a receipt records
 ```
 
+### The served frontend names itself, between deploys too
+
+**Problem.** Everything above measures a bundle at DEPLOY time, by asking the
+server right after it restarted. Nothing measured it afterwards, and
+`routes/pages.rs` falls back to `static/vite/previous-manifest.json` whenever the
+published manifest cannot be used — deliberately, so a checkout is never left
+with no UI. The two together reproduce the deploy defect inside a running
+process: with `static/vite/manifest.json` deleted the live host answered
+`HTTP 200`, `/api/ready` answered `ready:true`, `/` rendered a December bundle,
+and the manager's own probe called that application readiness. The surface said
+fine while the real thing was missing (measured 2026-12-13 against the live
+host: manifest absent, HTTP 200, `ready:true`, a Dec-12 chunk on the wire).
+
+**Decision.** The process measures what it serves and names it in the two
+documents it already publishes.
+
+- `packages/tofu-front-rs/host/src/frontend_bundle.rs` is the one measurement. It
+  calls the renderer's own validator (`build_vite_asset_tags_from_manifest`, the
+  function that decides whether a page can render) for the published manifest,
+  then for the fallback, and reports which file won — so health and the rendered
+  page cannot disagree: the digest reported is the digest of the manifest that
+  produced the tags on the wire. It is memoised on the `(mtime, length)` of both
+  candidate manifests, so a probe costs two stats and a rewrite (copy, then
+  atomic rename) can never be masked.
+- `GET /api/health` carries a `frontend` projection next to the existing
+  `storage` one: `state` (`ready` | `fallback` | `mismatch` | `unavailable`),
+  `ready`, `degraded`, `fallback`, `code`, `manifestPath`, `manifestSha256` (what
+  is rendering the shell), `servedManifest` (the fallback, when one is used),
+  `entryChunk`, `expectedManifestSha256`, `expectedSource` and a `detail`
+  sentence that names the condition. Paths are checkout-relative; no install path
+  is exposed on an unauthenticated route.
+- The expected digest is not a hand-edited pin: it is the deploy receipt in the
+  slot `current` points at (`data/releases/current/deploy-receipt.json`;
+  `frontend.manifestSha256` → `liveFrontendManifestSha256` →
+  `build.artifacts[role=frontend].manifestSha256`). When no deploy recorded a
+  graph, `expectedSource` says `unrecorded` and `expectedDetail` names the file
+  that was not there, so the document reports what it did serve instead of
+  inventing a comparison.
+- Two verdicts, because two questions. `ready` is the lifecycle's — does the
+  graph this release published render the shell? `/api/ready` now requires it, so
+  a fallback shell is `503` `status:"degraded"` with `checks.frontend` naming the
+  fallback instead of passing as the built application. `degraded` is the
+  audit's — is what renders exactly the bundle the deploy verified? — and fires
+  on digest drift too: a frontend rebuilt after the deploy and before the next
+  one, `state:"mismatch"`, `code:"frontend-bundle-mismatch"`. Drift does not stop
+  readiness, because bouncing a process that serves a real published graph
+  repairs nothing and any rebuild puts the live host in exactly that state; the
+  drift is named, not hidden. The codes are the deploy gate's own names
+  (`frontend-bundle-missing` `28`, `frontend-bundle-malformed` `29`,
+  `frontend-bundle-mismatch` `30`), so a health reading and a deploy log speak
+  one vocabulary.
+- The fallback keeps working: this measures the renderer rather than forbidding
+  it, so a checkout is never left with no UI — only with one that says what it
+  is. `tests/frontend_served_manifest.rs` (`tofu-front-host`) pins the four
+  states over the native route surface: fallback (digest in use plus the expected
+  digest, `/api/ready` `503`), healthy (the real on-disk digest, `200`), mismatch
+  (named in health, readiness untouched) and no bundle at all.
+
+`curl -s localhost:<port>/api/health | jq .frontend` answers "which frontend am I
+being served, and was that the deployed one" without reading the filesystem.
+
 ### The restart answer is the status, not the transport exit
 
 `POST /restart` answers and then the worker it replaced goes away, so the socket

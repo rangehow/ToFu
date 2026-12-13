@@ -6,9 +6,10 @@
 //! model identity whether reached through Tofu or through a vendor CLI.
 //!
 //! Entry points: [`contracts`], [`context`], [`routing`], [`session`],
-//! [`codex`] and [`acp`]. The binary is a local stdio JSON-RPC service used by
-//! the Python application boundary; it owns no conversation or storage
-//! authority and never reads vendor credential material.
+//! [`transition`], [`pool`], [`scope`], [`codex`], [`claude`], and [`acp`].
+//! Invoked in-process by `tofu-core-rs` (and also available as a local stdio
+//! JSON-RPC binary); it owns no conversation or storage authority and never
+//! reads vendor credential material.
 
 pub mod acp;
 pub mod approval;

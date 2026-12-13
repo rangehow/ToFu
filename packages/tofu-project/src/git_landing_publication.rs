@@ -1277,6 +1277,24 @@ pub(super) fn verify_queue_checkout(
     Ok((top, index))
 }
 
+pub(super) fn land_verified(
+    top: &str,
+    index: &Path,
+    branch: &str,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    if branch.is_empty() || branch.starts_with('-') {
+        return Err(ProjectError::value("expected a branch name or commit"));
+    }
+    publish_verified(
+        top.to_owned(),
+        index.to_path_buf(),
+        branch,
+        PublicationMode::Publish,
+        env,
+    )
+}
+
 pub(super) fn land_queued_verified(
     top: &str,
     index: &Path,

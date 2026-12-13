@@ -668,6 +668,124 @@ impl LandingQueue {
         self.reconcile().map(|_| ())
     }
 
+    /// Submit and immediately publish a single branch through the verified
+    /// merge queue path (`submit` -> `driver_lock` -> crash recovery ->
+    /// `publication::land_verified` -> `settle` -> ancestor verification).
+    ///
+    /// Uses `PublicationMode::Publish` so unrelated local edits in a user's
+    /// canonical checkout are preserved while overlapping edits are still
+    /// refused atomically under `index.lock`.
+    ///
+    /// Returns a structured receipt:
+    /// - `status: "landed", landed: true, commit, base, branch_tip` when commits
+    ///   were verified to reach `self.target`
+    /// - `status: "already-merged", landed: false, base, branch_tip, reason` when
+    ///   the branch tip has no commits beyond `base`
+    /// - `status: "branch_tip_unavailable", landed: false, base, branch_tip: null, reason`
+    ///   when `branch` does not resolve to a commit
+    /// - `status: "refused" | "replan"` with refusal diagnostics when publication
+    ///   is refused or blocked.
+    pub fn land_branch(&self, branch: &str, owner: &str, user_id: i64) -> ProjectResult<Value> {
+        let base = cl_rev(&self.checkout, &self.target, &self.env)?;
+        if base.is_empty() {
+            return Err(landing_err(format!(
+                "cannot resolve target ref {} in {}",
+                self.target,
+                self.checkout.display()
+            )));
+        }
+        let branch_ref = format!("refs/heads/{branch}");
+        let branch_tip = cl_rev(&self.checkout, &branch_ref, &self.env)?;
+        if branch_tip.is_empty() {
+            return Ok(json!({
+                "status": "branch_tip_unavailable",
+                "landed": false,
+                "base": base,
+                "branch_tip": Value::Null,
+                "reason": format!(
+                    "cannot resolve branch tip {branch:?} in {}",
+                    self.checkout.display()
+                ),
+            }));
+        }
+        let already_contained =
+            branch_tip == base || bl_is_ancestor(&self.checkout, &branch_tip, &base, &self.env)?;
+        if already_contained {
+            return Ok(json!({
+                "status": "already-merged",
+                "landed": false,
+                "base": base,
+                "branch_tip": branch_tip,
+                "reason": format!("branch {branch} has no commits beyond base; nothing to land"),
+            }));
+        }
+
+        let record = self.submit(branch, owner, user_id)?;
+        let _driver = self.driver_lock()?;
+        if Self::current_branch(&self.checkout, &self.env)? != self.target {
+            return Err(landing_err("the integration checkout changed branches"));
+        }
+        if self.pending_publication.try_exists()? {
+            let recovered = publication::recover(&self.checkout, &self.env)?;
+            if !matches!(field(&recovered, "status"), "no_pending_landing" | "landed") {
+                return Err(landing_err(format!(
+                    "cannot recover the integration checkout: {recovered}"
+                )));
+            }
+        }
+        let (verified_top, verified_index) =
+            publication::verify_queue_checkout(&self.checkout, &self.env)?;
+        let result = publication::land_verified(&verified_top, &verified_index, branch, &self.env)?;
+        let status = field(&result, "status");
+        if status != "replan"
+            && field(&result, "reason") != "local edits overlap the landing"
+            && !field(&result, "reason").contains("operation in progress")
+        {
+            let attempted_head = result
+                .get("previous_head")
+                .and_then(Value::as_str)
+                .unwrap_or(&base);
+            self.settle(&record, &result, attempted_head)?;
+        }
+        match status {
+            "landed" => {
+                let merged_head = cl_rev(&self.checkout, &self.target, &self.env)?;
+                let verified = !merged_head.is_empty()
+                    && merged_head != base
+                    && bl_is_ancestor(&self.checkout, &branch_tip, &merged_head, &self.env)?;
+                if !verified {
+                    return Err(landing_err(format!(
+                        "landing of {branch} reported landed but {branch_tip} is not an ancestor of {} ({merged_head}, base {base})",
+                        self.target
+                    )));
+                }
+                Ok(json!({
+                    "status": "landed",
+                    "landed": true,
+                    "commit": merged_head,
+                    "base": base,
+                    "branch_tip": branch_tip,
+                }))
+            }
+            "already-merged" => Ok(json!({
+                "status": "already-merged",
+                "landed": false,
+                "base": base,
+                "branch_tip": branch_tip,
+                "reason": format!("branch {branch} has no commits beyond base; nothing to land"),
+            })),
+            _ => {
+                let mut annotated = result;
+                if let Some(obj) = annotated.as_object_mut() {
+                    obj.insert("landed".into(), json!(false));
+                    obj.insert("base".into(), json!(base));
+                    obj.insert("branch_tip".into(), json!(branch_tip));
+                }
+                Ok(annotated)
+            }
+        }
+    }
+
     fn queue_file_stamp(&self) -> Option<(u64, Option<SystemTime>)> {
         fs::metadata(&self.queue_file)
             .ok()

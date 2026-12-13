@@ -28,6 +28,7 @@ pub type ChannelOutboxWake = Arc<dyn Fn(u64) + Send + Sync>;
 
 pub const COORDINATION_BINDING_NAMESPACE: &str = "project.coordination.binding.v1";
 pub const WORKER_ASSIGNMENT_NAMESPACE: &str = "project.worker.assignment.v1";
+pub const REVIEW_LOOP_NAMESPACE: &str = "project.review_loops.v1";
 pub const PROJECT_MAILBOX_NAMESPACE: &str = "project.conversation_messages.v1";
 pub const QUESTIONS_NAMESPACE: &str = "router.proactive.questions.v1";
 pub const ROUTER_AUDIT_NAMESPACE: &str = "router.audit.v1";
@@ -880,23 +881,259 @@ struct LandFailure {
     base: Option<String>,
 }
 
-/// Merge a Worker branch into the canonical checkout, honestly.
+/// Land a Worker branch into the canonical checkout through the unified
+/// transactional `tofu_project::git_landing_engine::queue::LandingQueue`
+/// (`LandingQueue::open` -> `LandingQueue::land_branch`).
 ///
-/// A worker branch is created at the canonical HEAD (`git worktree add … HEAD`),
-/// so a bare `git merge --no-ff <branch>` on a Worker that never committed is a
-/// guaranteed no-op that still exits 0 ("Already up to date."). Treating that
-/// exit code as a landing reported `landed_sha == base` and let projects believe
-/// uncommitted work had shipped. This function therefore:
-/// 1. captures `base = rev-parse HEAD` before touching anything,
-/// 2. resolves the branch tip and fails loudly when it does not exist,
-/// 3. reports `landed: false` (never "Merged") when the tip adds nothing,
-/// 4. re-verifies the merge with `merge-base --is-ancestor <tip> HEAD`.
+/// Guarantees:
+/// 1. captures `base` before touching anything,
+/// 2. fails loudly with `branch_tip_unavailable` when `branch` does not exist,
+/// 3. reports `landed: false` (never "Merged") when the tip adds no commits,
+/// 4. submits, pins, publishes under `index.lock` with crash-recovery journaling,
+///    settles the queue record, and verifies `merge-base --is-ancestor <tip> HEAD`.
 ///
-/// TODO(landing-queue): this duplicates the verified path in
-/// `packages/tofu-project/src/git_landing_queue.rs` (`LandingQueue::checkpoint`,
-/// which refuses with `LANDING_ERROR` via the same ancestor check). The two
-/// paths should be unified on the queue; until then this one stays honest.
+/// Falls back to direct `publication::land` only when the repo's queue document
+/// is already bound to a different dedicated integration checkout, or to
+/// `git merge --no-ff` when `project_path` is on a detached HEAD.
 fn land_worker_branch(
+    project_path: &Path,
+    branch: &str,
+    assignment_id: &str,
+) -> Result<LandOutcome, LandFailure> {
+    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let owner_tag = if assignment_id.is_empty() {
+        "worker-landing"
+    } else {
+        assignment_id
+    };
+
+    match tofu_project::git_landing_engine::queue::LandingQueue::open(project_path, env.clone()) {
+        Ok(queue) => {
+            let receipt = queue
+                .land_branch(branch, owner_tag, 1)
+                .map_err(|err| LandFailure {
+                    error: "merge_failed",
+                    detail: err.to_string(),
+                    branch_tip: None,
+                    base: None,
+                })?;
+            return interpret_landing_receipt(project_path, branch, receipt, "landing queue");
+        }
+        Err(open_err) => {
+            let err_text = open_err.to_string();
+            let detached = git_output(project_path, &["symbolic-ref", "--quiet", "HEAD"]).is_err();
+            if detached {
+                return land_worker_branch_detached(project_path, branch, assignment_id);
+            }
+            if err_text.contains("different integration checkout") {
+                let base = git_output(project_path, &["rev-parse", "HEAD"]).map_err(|err| {
+                    LandFailure {
+                        error: "base_head_unavailable",
+                        detail: format!(
+                            "cannot resolve HEAD in {} before landing {branch}: {err}",
+                            project_path.display()
+                        ),
+                        branch_tip: None,
+                        base: None,
+                    }
+                })?;
+                let branch_tip = git_output(
+                    project_path,
+                    &["rev-parse", "--verify", &format!("{branch}^{{commit}}")],
+                )
+                .map_err(|err| LandFailure {
+                    error: "branch_tip_unavailable",
+                    detail: format!(
+                        "cannot resolve branch tip {branch:?} in {}: {err}",
+                        project_path.display()
+                    ),
+                    branch_tip: None,
+                    base: Some(base.clone()),
+                })?;
+                if branch_tip == base
+                    || git_is_ancestor(project_path, &branch_tip, "HEAD").map_err(|err| {
+                        LandFailure {
+                            error: "ancestor_check_failed",
+                            detail: err,
+                            branch_tip: Some(branch_tip.clone()),
+                            base: Some(base.clone()),
+                        }
+                    })?
+                {
+                    return Ok(LandOutcome {
+                        landed: false,
+                        landed_sha: None,
+                        reason: Some(format!(
+                            "branch {branch} has no commits beyond base; nothing to land"
+                        )),
+                        note: format!(
+                            "Landing skipped: {branch} has no commits beyond base ({base}); nothing to merge into {}",
+                            project_path.display()
+                        ),
+                        branch_tip,
+                        base,
+                    });
+                }
+                let mut receipt =
+                    tofu_project::git_landing_engine::publication::land(project_path, branch, &env)
+                        .map_err(|err| LandFailure {
+                            error: "merge_failed",
+                            detail: err.to_string(),
+                            branch_tip: Some(branch_tip.clone()),
+                            base: Some(base.clone()),
+                        })?;
+                if let Some(obj) = receipt.as_object_mut() {
+                    obj.entry("base".to_owned()).or_insert_with(|| json!(base));
+                    obj.entry("branch_tip".to_owned())
+                        .or_insert_with(|| json!(branch_tip));
+                }
+                return interpret_landing_receipt(
+                    project_path,
+                    branch,
+                    receipt,
+                    "transactional publisher",
+                );
+            }
+            return Err(LandFailure {
+                error: "base_head_unavailable",
+                detail: format!(
+                    "cannot open landing queue in {} before landing {branch}: {err_text}",
+                    project_path.display()
+                ),
+                branch_tip: None,
+                base: None,
+            });
+        }
+    }
+}
+
+fn interpret_landing_receipt(
+    project_path: &Path,
+    branch: &str,
+    receipt: Value,
+    source_label: &str,
+) -> Result<LandOutcome, LandFailure> {
+    let base = receipt["base"].as_str().unwrap_or("").to_owned();
+    let branch_tip = receipt["branch_tip"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    match receipt["status"].as_str() {
+        Some("branch_tip_unavailable") => Err(LandFailure {
+            error: "branch_tip_unavailable",
+            detail: receipt["reason"]
+                .as_str()
+                .unwrap_or("branch tip unavailable")
+                .to_owned(),
+            branch_tip: None,
+            base: (!base.is_empty()).then_some(base),
+        }),
+        Some("already-merged") => {
+            let tip = branch_tip.unwrap_or_else(|| base.clone());
+            let reason = receipt["reason"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    format!("branch {branch} has no commits beyond base; nothing to land")
+                });
+            Ok(LandOutcome {
+                landed: false,
+                landed_sha: None,
+                reason: Some(reason),
+                note: format!(
+                    "Landing skipped: {branch} has no commits beyond base ({base}); nothing to merge into {}",
+                    project_path.display()
+                ),
+                branch_tip: tip,
+                base,
+            })
+        }
+        Some("landed" | "ok") => {
+            let merged_head = receipt["commit"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .map(Ok)
+                .unwrap_or_else(|| git_output(project_path, &["rev-parse", "HEAD"]))
+                .map_err(|err| LandFailure {
+                    error: "merged_head_unavailable",
+                    detail: format!(
+                        "landing of {branch} into {} succeeded but HEAD is unreadable: {err}",
+                        project_path.display()
+                    ),
+                    branch_tip: branch_tip.clone(),
+                    base: (!base.is_empty()).then_some(base.clone()),
+                })?;
+            let tip = branch_tip.unwrap_or_else(|| merged_head.clone());
+            let verified =
+                git_is_ancestor(project_path, &tip, "HEAD").map_err(|err| LandFailure {
+                    error: "ancestor_check_failed",
+                    detail: err,
+                    branch_tip: Some(tip.clone()),
+                    base: (!base.is_empty()).then_some(base.clone()),
+                })?;
+            if !verified || merged_head == base {
+                return Err(LandFailure {
+                    error: "merge_unverified",
+                    detail: format!(
+                        "landing of {branch} did not advance HEAD cleanly: branch tip \
+                         {tip} is not an ancestor of HEAD {merged_head} (base {base})"
+                    ),
+                    branch_tip: Some(tip),
+                    base: (!base.is_empty()).then_some(base),
+                });
+            }
+            Ok(LandOutcome {
+                landed: true,
+                landed_sha: Some(merged_head.clone()),
+                branch_tip: tip,
+                base,
+                reason: None,
+                note: format!(
+                    "Merged {branch} into {} (verified {merged_head}, {source_label})",
+                    project_path.display(),
+                ),
+            })
+        }
+        Some("refused") => {
+            let reason = receipt["reason"].as_str().unwrap_or("landing_refused");
+            let advice = receipt["advice"].as_str().unwrap_or("");
+            let paths = receipt["paths"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let mut detail = format!("landing refused ({reason})");
+            if !paths.is_empty() {
+                detail.push_str(&format!(": [{paths}]"));
+            }
+            if !advice.is_empty() {
+                detail.push_str(&format!(" — {advice}"));
+            }
+            Err(LandFailure {
+                error: "merge_failed",
+                detail,
+                branch_tip,
+                base: (!base.is_empty()).then_some(base),
+            })
+        }
+        other => Err(LandFailure {
+            error: "merge_failed",
+            detail: format!(
+                "unexpected landing publication status {:?}: {}",
+                other, receipt
+            ),
+            branch_tip,
+            base: (!base.is_empty()).then_some(base),
+        }),
+    }
+}
+
+fn land_worker_branch_detached(
     project_path: &Path,
     branch: &str,
     assignment_id: &str,
@@ -923,17 +1160,14 @@ fn land_worker_branch(
         branch_tip: None,
         base: Some(base.clone()),
     })?;
-
-    // Nothing to land: the tip is the base, or it is already contained in HEAD
-    // (a re-accept of previously landed work). Reported, never merged.
-    let already_contained = branch_tip == base
+    if branch_tip == base
         || git_is_ancestor(project_path, &branch_tip, "HEAD").map_err(|err| LandFailure {
             error: "ancestor_check_failed",
             detail: err,
             branch_tip: Some(branch_tip.clone()),
             base: Some(base.clone()),
-        })?;
-    if already_contained {
+        })?
+    {
         return Ok(LandOutcome {
             landed: false,
             landed_sha: None,
@@ -941,100 +1175,32 @@ fn land_worker_branch(
                 "branch {branch} has no commits beyond base; nothing to land"
             )),
             note: format!(
-                "Landing skipped: {branch} has no commits beyond base ({base}); nothing to merge \
-                 into {}",
+                "Landing skipped: {branch} has no commits beyond base ({base}); nothing to merge into {}",
                 project_path.display()
             ),
             branch_tip,
             base,
         });
     }
-
-    // Publish through the transactional Rust landing publisher
-    // (`tofu_project::git_landing_engine::publication::land`) first so unrelated
-    // local edits in the canonical checkout are safely carried forward under
-    // `index.lock` with a crash-recovery journal instead of failing with
-    // "local changes would be overwritten". Fall back to `git merge --no-ff`
-    // only if the checkout is on a detached HEAD.
-    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
-    let mut published_via_engine = false;
-    match tofu_project::git_landing_engine::publication::land(project_path, branch, &env) {
-        Ok(result) => match result["status"].as_str() {
-            Some("landed" | "already-merged" | "ok") => {
-                published_via_engine = true;
-            }
-            Some("refused") => {
-                let reason = result["reason"].as_str().unwrap_or("landing_refused");
-                let advice = result["advice"].as_str().unwrap_or("");
-                let paths = result["paths"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
-                let mut detail = format!("landing refused ({reason})");
-                if !paths.is_empty() {
-                    detail.push_str(&format!(": [{paths}]"));
-                }
-                if !advice.is_empty() {
-                    detail.push_str(&format!(" — {advice}"));
-                }
-                return Err(LandFailure {
-                    error: "merge_failed",
-                    detail,
-                    branch_tip: Some(branch_tip.clone()),
-                    base: Some(base.clone()),
-                });
-            }
-            other => {
-                return Err(LandFailure {
-                    error: "merge_failed",
-                    detail: format!(
-                        "unexpected landing publication status {:?}: {}",
-                        other, result
-                    ),
-                    branch_tip: Some(branch_tip.clone()),
-                    base: Some(base.clone()),
-                });
-            }
-        },
-        Err(pub_err) => {
-            let err_text = pub_err.to_string();
-            let detached = git_output(project_path, &["symbolic-ref", "--quiet", "HEAD"]).is_err();
-            if detached {
-                git_output(
-                    project_path,
-                    &[
-                        "merge",
-                        "--no-ff",
-                        branch,
-                        "-m",
-                        &format!("Merge worker assignment {assignment_id} ({branch})"),
-                    ],
-                )
-                .map_err(|err| {
-                    let _ = git_output(project_path, &["merge", "--abort"]);
-                    LandFailure {
-                        error: "merge_failed",
-                        detail: err,
-                        branch_tip: Some(branch_tip.clone()),
-                        base: Some(base.clone()),
-                    }
-                })?;
-            } else {
-                return Err(LandFailure {
-                    error: "merge_failed",
-                    detail: err_text,
-                    branch_tip: Some(branch_tip.clone()),
-                    base: Some(base.clone()),
-                });
-            }
+    git_output(
+        project_path,
+        &[
+            "merge",
+            "--no-ff",
+            branch,
+            "-m",
+            &format!("Merge worker assignment {assignment_id} ({branch})"),
+        ],
+    )
+    .map_err(|err| {
+        let _ = git_output(project_path, &["merge", "--abort"]);
+        LandFailure {
+            error: "merge_failed",
+            detail: err,
+            branch_tip: Some(branch_tip.clone()),
+            base: Some(base.clone()),
         }
-    }
-
+    })?;
     let merged_head =
         git_output(project_path, &["rev-parse", "HEAD"]).map_err(|err| LandFailure {
             error: "merged_head_unavailable",
@@ -1070,13 +1236,8 @@ fn land_worker_branch(
         base,
         reason: None,
         note: format!(
-            "Merged {branch} into {} (verified {merged_head}{})",
-            project_path.display(),
-            if published_via_engine {
-                ", transactional publisher"
-            } else {
-                ""
-            }
+            "Merged {branch} into {} (verified {merged_head}, detached HEAD)",
+            project_path.display()
         ),
     })
 }
@@ -1362,17 +1523,42 @@ pub(super) fn tool_delegate_project_work(
         if let Ok(Some((_, existing_val, _))) =
             find_assignment(cc.storage.client, cc.storage.owner_user_id, &assignment_id)
         {
+            let mut replay = json!({
+                "ok": true,
+                "replayed": true,
+                "assignment": existing_val,
+            });
+            if let Some(loop_id) = existing_val
+                .get("review_loop_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                replay["review_loop_id"] = json!(loop_id);
+            }
             return ToolRun::Finished {
-                output: json!({
-                    "ok": true,
-                    "replayed": true,
-                    "assignment": existing_val,
-                })
-                .to_string(),
+                output: replay.to_string(),
                 is_error: false,
             };
         }
     }
+
+    // Validate optional independent review loop spec before creating any
+    // worktree or Worker so malformed review configs fail cleanly before entry.
+    let review_spec = match args.get("review").filter(|v| !v.is_null()) {
+        Some(raw_review) => match validate_review_config(raw_review) {
+            Ok(validated) => Some(validated),
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: format!("Error: {err}"),
+                    is_error: true,
+                };
+            }
+        },
+        None => None,
+    };
+    let review_loop_id = review_spec
+        .as_ref()
+        .map(|_| tofu_turn_lifecycle::review_loops::loop_id_for(&seed));
 
     let title = args
         .get("title")
@@ -1499,24 +1685,68 @@ pub(super) fn tool_delegate_project_work(
             .and_then(|settings| settings.get("workerRuntime").cloned())
     });
     let settings_opencode = settings_runtime.as_ref() == Some(&opencode_selection);
-    let charter_prefers_opencode =
-        runtime_arg.is_none() && charter.prefers_free_external_worker(work_class);
-    let requested_opencode_explicit = match runtime_arg {
-        Some("opencode_acp") => true,
+    let settings_codex = settings_runtime
+        .as_ref()
+        .and_then(|v| v.get("runtime"))
+        .and_then(Value::as_str)
+        == Some("codex_app_server");
+    let settings_claude = settings_runtime
+        .as_ref()
+        .and_then(|v| v.get("runtime"))
+        .and_then(Value::as_str)
+        == Some("claude_code");
+    let charter_prefers_opencode = runtime_arg.is_none()
+        && !settings_codex
+        && !settings_claude
+        && charter.prefers_free_external_worker(work_class);
+    let (requested_opencode_explicit, requested_vendor_runtime) = match runtime_arg {
+        Some("opencode_acp") => (true, None),
+        Some("codex_app_server") => (false, Some(("codex_app_server", "codex"))),
+        Some("claude_code") => (false, Some(("claude_code", "claude"))),
         Some(other) => {
             return ToolRun::Finished {
                 output: format!("Error: unsupported worker runtime `{other}`"),
                 is_error: true,
             };
         }
-        None => false,
+        None => (false, None),
     };
     let mut use_opencode = false;
+    let mut external_runtime_driver: Option<&'static str> = None;
+    let mut external_runtime_selection: Option<Value> = None;
     let mut opencode_fallback_models: Vec<String> = Vec::new();
     let mut skipped_cooled_free: Vec<String> = Vec::new();
     let mut supply_resolution = "native_owner_route";
 
-    if requested_opencode_explicit || settings_opencode {
+    if let Some((driver, subscription)) = requested_vendor_runtime.or_else(|| {
+        if settings_codex {
+            Some(("codex_app_server", "codex"))
+        } else if settings_claude {
+            Some(("claude_code", "claude"))
+        } else {
+            None
+        }
+    }) {
+        external_runtime_driver = Some(driver);
+        external_runtime_selection = Some(json!({
+            "runtime": driver,
+            "subscription": subscription,
+        }));
+        if let Some(chosen) = explicit_model.clone() {
+            worker_model = chosen;
+        } else if worker_model == "default" {
+            worker_model = if driver == "codex_app_server" {
+                "gpt-5.3-codex".to_owned()
+            } else {
+                "claude-sonnet-4-6".to_owned()
+            };
+        }
+        supply_resolution = if driver == "codex_app_server" {
+            "codex_app_server_cli"
+        } else {
+            "claude_code_cli"
+        };
+    } else if requested_opencode_explicit || settings_opencode {
         if !settings_opencode && !charter.allow_free_external_workers {
             return ToolRun::Finished {
                 output: "Error: OpenCode worker runtime is not configured for this conversation or project Resource Charter (enable allow_free_external_workers in Resource Hub or set workerRuntime in conversation settings first)".into(),
@@ -1656,6 +1886,8 @@ pub(super) fn tool_delegate_project_work(
         worker_cfg.insert("resourceHints".into(), json!(resource_hints));
     }
     if use_opencode {
+        external_runtime_driver = Some("opencode_acp");
+        external_runtime_selection = Some(opencode_selection.clone());
         worker_cfg.insert("externalRuntime".into(), opencode_selection.clone());
         worker_cfg.insert("nativeFallbackModel".into(), json!(native_fallback_model));
         worker_cfg.insert(
@@ -1668,6 +1900,8 @@ pub(super) fn tool_delegate_project_work(
                 json!(opencode_fallback_models),
             );
         }
+    } else if let Some(ref ext_sel) = external_runtime_selection {
+        worker_cfg.insert("externalRuntime".into(), ext_sel.clone());
     }
     worker_cfg.insert("sessionRole".into(), json!("task_worker_l2"));
     worker_cfg.insert("projectPath".into(), json!(worker_workspace_str));
@@ -1688,8 +1922,8 @@ pub(super) fn tool_delegate_project_work(
         "codeExecEnabled": !read_only,
         "workerReadOnly": read_only,
     });
-    if use_opencode {
-        defaults_settings["externalRuntime"] = opencode_selection.clone();
+    if let Some(ref ext_sel) = external_runtime_selection {
+        defaults_settings["externalRuntime"] = ext_sel.clone();
     }
     let defaults = json!({
         "allowCreate": true,
@@ -1716,8 +1950,9 @@ pub(super) fn tool_delegate_project_work(
         "role": role_label,
         "tier": tier,
         "model": worker_model,
-        "runtime": if use_opencode { "opencode_acp" } else { "tofu" },
-        "external_runtime": if use_opencode { opencode_selection.clone() } else { Value::Null },
+        "runtime": external_runtime_driver.unwrap_or("tofu"),
+        "external_runtime": external_runtime_selection.clone().unwrap_or(Value::Null),
+        "review_loop_id": review_loop_id,
         "read_only": read_only,
         "status": "pending",
         "turn_id": "",
@@ -1872,6 +2107,67 @@ pub(super) fn tool_delegate_project_work(
         }
     }
 
+    let mut review_loop_summary: Option<Value> = None;
+    if let (Some(spec), Some(loop_id)) = (&review_spec, &review_loop_id) {
+        let subject = spec["subject"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(objective);
+        let binding_rev = record_get(
+            cc.storage.client,
+            cc.storage.owner_user_id,
+            COORDINATION_BINDING_NAMESPACE,
+            &binding_key(cc.storage.owner_user_id, &project_path),
+        )
+        .ok()
+        .and_then(|row| row.get("version").and_then(Value::as_u64));
+        let loop_record = json!({
+            "loopId": loop_id,
+            "owner": cc.storage.owner_user_id,
+            "projectPath": project_path,
+            "coordinatorId": cc.storage.conversation_id,
+            "tenantId": cc.storage.client.tenant_id(),
+            "bindingRevision": binding_rev,
+            "title": title,
+            "subject": subject,
+            "reviewers": spec["reviewers"],
+            "authorAssignmentId": assignment_id,
+            "rounds": [],
+            "outcome": Value::Null,
+            "createdAt": now_ms,
+            "updatedAt": now_ms,
+        });
+        let loop_key = review_loop_key(cc.storage.owner_user_id, &project_path, loop_id);
+        if let Err(err) = record_put(
+            cc.storage.client,
+            cc.storage.owner_user_id,
+            REVIEW_LOOP_NAMESPACE,
+            &loop_key,
+            loop_record.clone(),
+            None,
+            &cc.storage.cmd_id(&format!("review-loop-init:{loop_id}")),
+        ) {
+            return ToolRun::Finished {
+                output: format!(
+                    "Worker enqueued (assignment={assignment_id}) but review loop persistence failed ({loop_id}): {err}"
+                ),
+                is_error: true,
+            };
+        }
+        review_loop_summary = Some(tofu_turn_lifecycle::review_loops::loop_summary(
+            &loop_record,
+            &[json!(assignment_id)],
+            &[],
+        ));
+    }
+
+    let note = if let Some(ref loop_id) = review_loop_id {
+        format!(
+            "Worker is executing asynchronously inside independent review loop {loop_id}. Poll {loop_id} (not the author assignment) to advance review rounds and await final pass or impasse."
+        )
+    } else {
+        "Worker is executing asynchronously with workspace/shell and charter-granted resource tools and will automatically wake you upon completion; you may also check status via poll or get_project_workers.".to_owned()
+    };
     let mut tool_output = json!({
         "ok": true,
         "assignment_id": assignment_id,
@@ -1884,13 +2180,21 @@ pub(super) fn tool_delegate_project_work(
         "turn_id": turn_id,
         "attempt_id": attempt_id,
         "task_id": task_id,
-        "note": "Worker is executing asynchronously with workspace/shell and charter-granted resource tools and will automatically wake you upon completion; you may also check status via poll or get_project_workers."
+        "note": note
     });
+    if let Some(ref loop_id) = review_loop_id {
+        tool_output["review_loop_id"] = json!(loop_id);
+    }
+    if let Some(summary) = review_loop_summary {
+        tool_output["review_loop"] = summary;
+    }
     if let Some(wc) = work_class {
         tool_output["work_class"] = json!(wc.as_str());
     }
+    if let Some(driver) = external_runtime_driver {
+        tool_output["runtime"] = json!(driver);
+    }
     if use_opencode {
-        tool_output["runtime"] = json!("opencode_acp");
         tool_output["native_fallback_model"] = json!(native_fallback_model);
         tool_output["auto_fallback_on_free_failure"] = json!(charter.auto_fallback_on_free_failure);
         if !opencode_fallback_models.is_empty() {
@@ -5212,8 +5516,894 @@ pub(super) fn tool_consider_project_message(cc: &CoordinationContext<'_>, args: 
     }
 }
 
-/// Inspect delegated Worker assignment status AND `project.dispatch` DAG task
-/// nodes for Coordinator `poll` calls.
+fn review_loop_key(owner: u64, project_path: &str, loop_id: &str) -> String {
+    let prefix = tofu_turn_lifecycle::domain_batch2_ops::review_loop_prefix(
+        owner as i64,
+        &normalize_project_path(project_path),
+    );
+    format!("{prefix}{loop_id}")
+}
+
+fn validate_review_config(review: &Value) -> Result<Value, String> {
+    let validated =
+        tofu_turn_lifecycle::review_loops::validate_spec(review).map_err(|e| e.message)?;
+    let reviewers = validated["reviewers"]
+        .as_array()
+        .ok_or_else(|| "review.reviewers must be a non-empty list".to_owned())?;
+    if reviewers.is_empty() {
+        return Err("review.reviewers must contain at least one reviewer".to_owned());
+    }
+    for reviewer in reviewers {
+        let role = reviewer["role"].as_str().unwrap_or("");
+        if !matches!(role, "correctness" | "overclaim" | "references" | "custom") {
+            return Err(format!(
+                "review.reviewers: unsupported reviewer role {role:?} (expected correctness, overclaim, references, or custom)"
+            ));
+        }
+    }
+    Ok(validated)
+}
+
+fn build_review_loop_scope(
+    client: &StorageV2Client,
+    owner: u64,
+    coordinator_id: &str,
+    project_path: &str,
+) -> Value {
+    let norm_proj = normalize_project_path(project_path);
+    let binding_rev = record_get(
+        client,
+        owner,
+        COORDINATION_BINDING_NAMESPACE,
+        &binding_key(owner, &norm_proj),
+    )
+    .ok()
+    .and_then(|row| row.get("version").and_then(Value::as_u64));
+    json!({
+        "user_id": owner,
+        "project_path": norm_proj,
+        "conversation_id": coordinator_id,
+        "tenant_id": client.tenant_id(),
+        "binding_revision": binding_rev,
+    })
+}
+
+fn assignment_to_review_worker_view(doc: &Value) -> Value {
+    let status = doc["status"].as_str().unwrap_or("pending");
+    let revoked = status == "cancelled";
+    let attempt_id = doc
+        .get("settled_attempt_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            doc.get("attempt_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+    json!({
+        "revoked": revoked,
+        "checkpointSha": doc.get("head_commit").cloned().unwrap_or(Value::Null),
+        "execution": {
+            "status": status,
+            "attemptId": if attempt_id.is_empty() { Value::Null } else { json!(attempt_id) },
+            "result": {
+                "content": doc.get("final_answer").and_then(Value::as_str).unwrap_or(""),
+            }
+        }
+    })
+}
+
+fn verify_reviewer_facts_in_storage(
+    client: &StorageV2Client,
+    owner: u64,
+    rev_conv_id: &str,
+    facts: &[(String, i64)],
+) -> Result<(), String> {
+    if facts.is_empty() {
+        return Ok(());
+    }
+    let tenant_str = client.tenant_id().map(|id| id.to_string());
+    let scoped = tofu_contracts::working_facts_records::ScopedRecord::new(
+        owner,
+        tenant_str.as_deref(),
+        rev_conv_id,
+        sha256_hex,
+    );
+    let req = scoped.request();
+    let Ok(row) = client.query("record.get", Some(&req), None, None) else {
+        return Ok(());
+    };
+    let Ok(Some(view)) = scoped.view(&row) else {
+        return Ok(());
+    };
+    let stored_facts = view.document.get("facts").and_then(Value::as_object);
+    let Some(stored_facts) = stored_facts else {
+        return Ok(());
+    };
+    let certified = facts.iter().any(|(id, rev)| {
+        stored_facts.get(id).is_some_and(|fact| {
+            let matches_rev = fact.get("revision").and_then(Value::as_i64) == Some(*rev);
+            let is_observation = fact.get("kind").and_then(Value::as_str) != Some("derived");
+            matches_rev && is_observation
+        })
+    });
+    if !certified {
+        return Err(
+            "cited REVIEW_FACT id@revision does not match a current observed working fact in the reviewer conversation".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_review_loop_reviewer(
+    client: &StorageV2Client,
+    owner: u64,
+    coordinator_id: &str,
+    project_path: &str,
+    data_root: Option<&Path>,
+    loop_id: &str,
+    round_number: i64,
+    label: &str,
+    role: &str,
+    brief: &str,
+) -> Result<(String, String), String> {
+    let seed = format!("review-worker:{owner}:{coordinator_id}:{loop_id}:r{round_number}:{label}");
+    let assignment_id = short_id("asgn", &seed);
+    let assignment_key = worker_assignment_key(owner, &assignment_id);
+    let worker_conv_id = format!("worker-{}", &sha256_hex(assignment_id.as_bytes())[..16]);
+
+    if let Ok(Some((_, existing, _))) = find_assignment(client, owner, &assignment_id) {
+        let existing_conv = existing["worker_conversation_id"]
+            .as_str()
+            .unwrap_or(&worker_conv_id)
+            .to_owned();
+        return Ok((assignment_id, existing_conv));
+    }
+
+    let worker_model = resolve_worker_model(
+        client,
+        owner,
+        coordinator_id,
+        "reviewer",
+        "standard",
+        data_root,
+    )
+    .unwrap_or_else(|| "default".to_owned());
+    let title = format!("Review ({label}) · round {round_number}");
+    let now_ms = now_unix_ms();
+    let scope = json!({
+        "owner": owner,
+        "assignmentId": assignment_id,
+        "parentConversationId": coordinator_id,
+        "projectPath": project_path,
+        "workspace": project_path,
+        "branch": Value::Null,
+        "baseCommit": Value::Null,
+        "title": title,
+        "role": "reviewer",
+        "readOnly": true,
+        "reviewLoopId": loop_id,
+        "reviewRound": round_number,
+        "reviewerLabel": label,
+        "createdAtMs": now_ms,
+    });
+
+    let mut worker_cfg = Map::new();
+    worker_cfg.insert("model".into(), json!(worker_model));
+    worker_cfg.insert("sessionRole".into(), json!("task_worker_l2"));
+    worker_cfg.insert("projectPath".into(), json!(project_path));
+    worker_cfg.insert("workspace".into(), json!(project_path));
+    worker_cfg.insert("canonicalProjectPath".into(), json!(project_path));
+    worker_cfg.insert("codeExecEnabled".into(), json!(false));
+    worker_cfg.insert("workerReadOnly".into(), json!(true));
+    worker_cfg.insert(DELEGATED_WORKER_SCOPE_KEY.into(), scope);
+
+    let defaults = json!({
+        "allowCreate": true,
+        "title": title,
+        "createdAt": now_ms,
+        "settings": {
+            "model": worker_model,
+            "projectPath": project_path,
+            "canonicalProjectPath": project_path,
+            "sessionRole": "task_worker_l2",
+            "workerAssignmentId": assignment_id,
+            "parentConversationId": coordinator_id,
+            "_coordinatorSource": coordinator_id,
+            "codeExecEnabled": false,
+            "workerReadOnly": true,
+        }
+    });
+
+    let mut assignment_doc = json!({
+        "owner": owner,
+        "assignment_id": assignment_id,
+        "worker_conversation_id": worker_conv_id,
+        "parent_conversation_id": coordinator_id,
+        "project_path": project_path,
+        "workspace": project_path,
+        "branch": Value::Null,
+        "base_commit": Value::Null,
+        "title": title,
+        "objective": brief,
+        "role": role,
+        "reviewer_label": label,
+        "review_loop_id": loop_id,
+        "review_round": round_number,
+        "tier": "standard",
+        "model": worker_model,
+        "runtime": "tofu",
+        "external_runtime": Value::Null,
+        "read_only": true,
+        "status": "pending",
+        "turn_id": "",
+        "attempt_id": "",
+        "task_id": "",
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+        "created_at_ms": now_ms,
+    });
+    let init_rec = record_put(
+        client,
+        owner,
+        WORKER_ASSIGNMENT_NAMESPACE,
+        &assignment_key,
+        assignment_doc.clone(),
+        None,
+        &format!("review-rev-init:{loop_id}:r{round_number}:{label}"),
+    )?;
+    let init_ver = init_rec.get("version").and_then(Value::as_u64);
+
+    let created = match enqueue_live_turn(
+        client,
+        owner,
+        &worker_conv_id,
+        brief,
+        "virtual_user",
+        worker_cfg,
+        Some(defaults),
+        None,
+        true,
+        false,
+        &format!("review-rev-turn:{loop_id}:r{round_number}:{label}"),
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = record_delete(
+                client,
+                owner,
+                WORKER_ASSIGNMENT_NAMESPACE,
+                &assignment_key,
+                None,
+                &format!("review-rev-rollback:{loop_id}:r{round_number}:{label}"),
+            );
+            return Err(format!(
+                "failed to enqueue reviewer {label} for {loop_id} round {round_number}: {err}"
+            ));
+        }
+    };
+
+    assignment_doc["status"] = json!("running");
+    assignment_doc["turn_id"] = json!(created["turn"]["turnId"]
+        .as_str()
+        .or_else(|| created["outputTurn"]["turnId"].as_str())
+        .unwrap_or(""));
+    assignment_doc["attempt_id"] = json!(created["attempt"]["attemptId"].as_str().unwrap_or(""));
+    assignment_doc["task_id"] = json!(created["attempt"]["taskId"].as_str().unwrap_or(""));
+    assignment_doc["updated_at"] = json!(now_iso());
+    let _ = record_put(
+        client,
+        owner,
+        WORKER_ASSIGNMENT_NAMESPACE,
+        &assignment_key,
+        assignment_doc,
+        init_ver,
+        &format!("review-rev-run:{loop_id}:r{round_number}:{label}"),
+    );
+    Ok((assignment_id, worker_conv_id))
+}
+
+fn dispatch_review_loop_rework(
+    client: &StorageV2Client,
+    owner: u64,
+    author_aid: &str,
+    loop_id: &str,
+    round_number: i64,
+    instruction: &str,
+) -> Result<Option<String>, String> {
+    let Some((key, mut doc, version)) = find_assignment(client, owner, author_aid)? else {
+        return Err(format!("author assignment {author_aid} not found"));
+    };
+    let worker_conv = doc["worker_conversation_id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let workspace = doc["workspace"].as_str().unwrap_or("").to_owned();
+    let project_path = doc["project_path"].as_str().unwrap_or("").to_owned();
+    let read_only = doc["read_only"].as_bool().unwrap_or(false);
+    let model = doc["model"].as_str().unwrap_or("default").to_owned();
+
+    let mut cfg = Map::new();
+    cfg.insert("model".into(), json!(model));
+    cfg.insert("sessionRole".into(), json!("task_worker_l2"));
+    cfg.insert("projectPath".into(), json!(workspace));
+    cfg.insert("workspace".into(), json!(workspace));
+    cfg.insert("canonicalProjectPath".into(), json!(project_path));
+    cfg.insert("codeExecEnabled".into(), json!(!read_only));
+    cfg.insert("workerReadOnly".into(), json!(read_only));
+    if let Some(ext) = doc.get("external_runtime").filter(|v| v.is_object()) {
+        cfg.insert("externalRuntime".into(), ext.clone());
+    }
+    cfg.insert(
+        DELEGATED_WORKER_SCOPE_KEY.into(),
+        json!({
+            "owner": owner,
+            "assignmentId": author_aid,
+            "parentConversationId": doc["parent_conversation_id"],
+            "projectPath": project_path,
+            "workspace": workspace,
+            "branch": doc["branch"],
+            "baseCommit": doc["base_commit"],
+            "title": doc["title"],
+            "readOnly": read_only,
+            "reviewLoopId": loop_id,
+            "reviewRound": round_number,
+        }),
+    );
+
+    let cmd_id = format!("review-rework:{loop_id}:r{round_number}:{author_aid}");
+    let res = enqueue_or_steer_live_turn(
+        client,
+        owner,
+        &worker_conv,
+        instruction,
+        "virtual_user",
+        cfg,
+        None,
+        None,
+        false,
+        true,
+        "peer_msg",
+        &cmd_id,
+    )?;
+
+    let new_attempt_id = res["attempt"]["attemptId"]
+        .as_str()
+        .or_else(|| res["attempt_id"].as_str())
+        .map(str::to_owned);
+    doc["status"] = json!("running");
+    if let Some(ref att) = new_attempt_id {
+        doc["attempt_id"] = json!(att);
+    }
+    if let Some(obj) = doc.as_object_mut() {
+        obj.remove("settled_attempt_id");
+    }
+    doc["updated_at"] = json!(now_iso());
+    let _ = record_put(
+        client,
+        owner,
+        WORKER_ASSIGNMENT_NAMESPACE,
+        &key,
+        doc,
+        version,
+        &format!("review-rework-rec:{loop_id}:r{round_number}:{author_aid}"),
+    );
+    Ok(new_attempt_id)
+}
+
+fn find_validated_review_loop(
+    client: &StorageV2Client,
+    owner: u64,
+    coordinator_id: &str,
+    loop_id: &str,
+) -> Result<(String, Value, Option<u64>), String> {
+    let prefix = format!("{owner}:");
+    let rows = record_list_all(client, owner, REVIEW_LOOP_NAMESPACE, Some(&prefix))?;
+    let suffix = format!(":{loop_id}");
+    let matched = rows.into_iter().find(|row| {
+        row.get("key")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k.ends_with(&suffix))
+    });
+    let Some(row) = matched else {
+        return Err(format!(
+            "{loop_id} is not a review loop of this lead; delegate_project_work with review returns review_loop_id"
+        ));
+    };
+    let key = row["key"].as_str().unwrap_or("").to_owned();
+    let project_path = row["value"]["projectPath"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let scope = build_review_loop_scope(client, owner, coordinator_id, &project_path);
+    let validated = tofu_turn_lifecycle::domain_batch2_ops::validate_review_loop_record(&json!({
+        "row": row,
+        "scope": scope,
+        "loop_id": loop_id,
+    }))
+    .map_err(|e| e.message)?;
+    let version = validated.get("version").and_then(Value::as_u64);
+    Ok((key, validated["value"].clone(), version))
+}
+
+fn changed_paths_between_checkpoints(
+    project_path: &str,
+    prev_cp: Option<&str>,
+    curr_cp: Option<&str>,
+) -> Option<Vec<String>> {
+    let (Some(prev), Some(curr)) = (prev_cp, curr_cp) else {
+        return None;
+    };
+    let dir = Path::new(project_path);
+    if !dir.is_dir() || !is_git_repo(dir) {
+        return None;
+    }
+    let out = git_output(dir, &["diff", "--name-only", prev, curr]).ok()?;
+    Some(
+        out.lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// Evaluate and advance one durable review loop (`review-loop-*`) via
+/// `tofu_turn_lifecycle::review_loops` and return its updated summary.
+pub(super) fn advance_and_summarize_review_loop(
+    client: &StorageV2Client,
+    owner: u64,
+    coordinator_id: &str,
+    data_root: Option<&Path>,
+    loop_id: &str,
+) -> Result<Value, String> {
+    use tofu_turn_lifecycle::review_loops;
+
+    let (key, mut loop_obj, mut version) =
+        find_validated_review_loop(client, owner, coordinator_id, loop_id)?;
+
+    if loop_obj.get("outcome").is_some_and(|v| !v.is_null()) {
+        return Ok(review_loops::loop_summary(&loop_obj, &[], &[]));
+    }
+
+    let load_views = |obj: &Value| -> (Map<String, Value>, Map<String, Value>, Vec<Value>) {
+        let active = review_loops::active_workers(obj);
+        let mut views = Map::new();
+        let mut missing = Vec::new();
+        for aid in active.keys() {
+            match find_assignment(client, owner, aid) {
+                Ok(Some((_, doc, _))) => {
+                    views.insert(aid.clone(), assignment_to_review_worker_view(&doc));
+                }
+                _ => {
+                    missing.push(json!(aid));
+                }
+            }
+        }
+        (active, views, missing)
+    };
+
+    let (active, views, missing) = load_views(&loop_obj);
+    let pending = review_loops::pending_workers(&active, &views);
+    if !pending.is_empty() {
+        let pending_vals: Vec<Value> = pending.into_iter().map(Value::String).collect();
+        return Ok(review_loops::loop_summary(
+            &loop_obj,
+            &pending_vals,
+            &missing,
+        ));
+    }
+
+    let project_path = loop_obj["projectPath"].as_str().unwrap_or("").to_owned();
+    let rounds_len = loop_obj["rounds"].as_array().map_or(0, Vec::len);
+    let in_author_phase = rounds_len == 0
+        || loop_obj["rounds"][rounds_len - 1]
+            .get("rework")
+            .is_some_and(|v| v.is_object());
+
+    if in_author_phase {
+        let author_aid = if rounds_len == 0 {
+            loop_obj["authorAssignmentId"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned()
+        } else {
+            loop_obj["rounds"][rounds_len - 1]["rework"]["assignmentId"]
+                .as_str()
+                .or_else(|| loop_obj["authorAssignmentId"].as_str())
+                .unwrap_or("")
+                .to_owned()
+        };
+        let author_doc = find_assignment(client, owner, &author_aid)?
+            .map(|(_, d, _)| d)
+            .ok_or_else(|| format!("author assignment {author_aid} is missing"))?;
+        let author_status = author_doc["status"].as_str().unwrap_or("unknown");
+        let author_content = author_doc["final_answer"].as_str().unwrap_or("");
+        let author_attempt_id = author_doc
+            .get("settled_attempt_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| author_doc.get("attempt_id").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_owned();
+        let checkpoint_sha = author_doc
+            .get("head_commit")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        if author_status != "completed" {
+            loop_obj["outcome"] = json!({
+                "status": "impasse",
+                "reason": format!("author assignment {author_aid} ended {author_status}"),
+            });
+            loop_obj["updatedAt"] = json!(now_unix_ms());
+            record_put(
+                client,
+                owner,
+                REVIEW_LOOP_NAMESPACE,
+                &key,
+                loop_obj.clone(),
+                version,
+                &format!("review-loop-author-end:{loop_id}:r{rounds_len}"),
+            )?;
+            return Ok(review_loops::loop_summary(&loop_obj, &[], &[]));
+        }
+
+        if review_loops::has_author_impasse(author_content) {
+            loop_obj["outcome"] = json!({
+                "status": "impasse",
+                "reason": format!("author assignment {author_aid} reported AUTHOR_VERDICT: impasse"),
+            });
+            loop_obj["updatedAt"] = json!(now_unix_ms());
+            record_put(
+                client,
+                owner,
+                REVIEW_LOOP_NAMESPACE,
+                &key,
+                loop_obj.clone(),
+                version,
+                &format!("review-loop-author-impasse:{loop_id}:r{rounds_len}"),
+            )?;
+            return Ok(review_loops::loop_summary(&loop_obj, &[], &[]));
+        }
+
+        // Start a new independent review round.
+        let round_number = rounds_len as i64 + 1;
+        let author_info = json!({
+            "assignmentId": author_aid,
+            "attemptId": author_attempt_id,
+            "checkpointSha": checkpoint_sha,
+            "resultRevision": round_number,
+        });
+        let configured_reviewers = loop_obj["reviewers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let prior_round = (rounds_len > 0).then(|| &loop_obj["rounds"][rounds_len - 1]);
+        let prev_cp = prior_round
+            .and_then(|r| r.get("author"))
+            .and_then(|a| a.get("checkpointSha"))
+            .and_then(Value::as_str);
+        let changed =
+            changed_paths_between_checkpoints(&project_path, prev_cp, checkpoint_sha.as_deref());
+        let selected_reviewers = review_loops::select_reviewers_for_rework_round(
+            &configured_reviewers,
+            prior_round,
+            changed.as_deref(),
+        );
+
+        let mut spawned_reviewers = Vec::with_capacity(selected_reviewers.len());
+        for (idx, reviewer) in selected_reviewers.iter().enumerate() {
+            let label = review_loops::reviewer_label(reviewer, idx);
+            let role = reviewer["role"].as_str().unwrap_or("custom");
+            let focus = reviewer["focus"].as_str().unwrap_or("");
+            let brief =
+                review_loops::reviewer_brief(&loop_obj, round_number, reviewer, &author_info);
+            let (rev_aid, rev_conv_id) = spawn_review_loop_reviewer(
+                client,
+                owner,
+                coordinator_id,
+                &project_path,
+                data_root,
+                loop_id,
+                round_number,
+                &label,
+                role,
+                &brief,
+            )?;
+            spawned_reviewers.push(json!({
+                "label": label,
+                "role": role,
+                "focus": focus,
+                "assignmentId": rev_aid,
+                "workerConversationId": rev_conv_id,
+                "verdict": Value::Null,
+                "findings": Value::Null,
+            }));
+        }
+
+        let mut round_entry = json!({
+            "round": round_number,
+            "author": author_info,
+            "reviewers": spawned_reviewers,
+            "findings": Value::Null,
+            "rework": Value::Null,
+        });
+        if checkpoint_sha.is_none() {
+            round_entry["subjectDiagnostic"] = json!("exact_author_result_lookup_unsupported");
+        }
+        if let Some(arr) = loop_obj["rounds"].as_array_mut() {
+            arr.push(round_entry);
+        }
+        loop_obj["updatedAt"] = json!(now_unix_ms());
+        let saved = record_put(
+            client,
+            owner,
+            REVIEW_LOOP_NAMESPACE,
+            &key,
+            loop_obj.clone(),
+            version,
+            &format!("review-loop-start-round:{loop_id}:r{round_number}"),
+        )?;
+        version = saved.get("version").and_then(Value::as_u64);
+        let _ = version;
+        let (next_active, next_views, next_missing) = load_views(&loop_obj);
+        let next_pending: Vec<Value> = review_loops::pending_workers(&next_active, &next_views)
+            .into_iter()
+            .map(Value::String)
+            .collect();
+        return Ok(review_loops::loop_summary(
+            &loop_obj,
+            &next_pending,
+            &next_missing,
+        ));
+    }
+
+    // Reviewing phase settled: evaluate all reviewer verdicts.
+    let last_idx = rounds_len - 1;
+    let round_number = loop_obj["rounds"][last_idx]["round"]
+        .as_i64()
+        .unwrap_or(rounds_len as i64);
+    let mut statuses: HashMap<String, String> = HashMap::new();
+    let mut uncertified: HashMap<String, String> = HashMap::new();
+    let mut failures: Vec<(String, String)> = Vec::new();
+    let mut evaluated_reviewers = loop_obj["rounds"][last_idx]["reviewers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+
+    for rev in &mut evaluated_reviewers {
+        let label = rev["label"].as_str().unwrap_or("").to_owned();
+        let rev_aid = rev["assignmentId"].as_str().unwrap_or("").to_owned();
+        let rev_doc = find_assignment(client, owner, &rev_aid)?.map(|(_, d, _)| d);
+        let status = rev_doc
+            .as_ref()
+            .and_then(|d| d["status"].as_str())
+            .unwrap_or("unknown")
+            .to_owned();
+        let content = rev_doc
+            .as_ref()
+            .and_then(|d| d["final_answer"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        let rev_conv_id = rev_doc
+            .as_ref()
+            .and_then(|d| d["worker_conversation_id"].as_str())
+            .or_else(|| rev["workerConversationId"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        statuses.insert(label.clone(), status.clone());
+
+        let parsed_verdict = if status == "completed" {
+            review_loops::reviewer_verdict(&content)
+        } else {
+            None
+        };
+        let facts = review_loops::extract_review_facts(&content);
+        let final_verdict = match parsed_verdict.as_deref() {
+            Some("pass") => {
+                if let Err(reason) =
+                    verify_reviewer_facts_in_storage(client, owner, &rev_conv_id, &facts)
+                {
+                    uncertified.insert(label.clone(), reason);
+                    "missing".to_owned()
+                } else {
+                    "pass".to_owned()
+                }
+            }
+            Some("fail") => {
+                failures.push((label.clone(), content.clone()));
+                "fail".to_owned()
+            }
+            Some("impasse") => "impasse".to_owned(),
+            _ => "missing".to_owned(),
+        };
+        rev["verdict"] = json!(final_verdict);
+        rev["findings"] = json!(content);
+        if !facts.is_empty() {
+            let fact_rows: Vec<Value> = facts
+                .into_iter()
+                .map(|(id, revision)| json!({"id": id, "revision": revision}))
+                .collect();
+            rev["reviewFacts"] = Value::Array(fact_rows);
+        }
+    }
+
+    let prior_round = last_idx
+        .checked_sub(1)
+        .and_then(|idx| loop_obj["rounds"].get(idx))
+        .cloned();
+    let evaluation = review_loops::evaluate_review_round_verdicts_with_history(
+        &evaluated_reviewers,
+        &statuses,
+        &uncertified,
+        round_number,
+        prior_round.as_ref(),
+    );
+
+    loop_obj["rounds"][last_idx]["reviewers"] = Value::Array(evaluated_reviewers);
+    let decision = evaluation["decision"].as_str().unwrap_or("impasse");
+    match decision {
+        "passed" | "impasse" => {
+            let reason = evaluation["reason"].as_str().unwrap_or(decision).to_owned();
+            loop_obj["outcome"] = json!({
+                "status": decision,
+                "reason": reason,
+            });
+            loop_obj["updatedAt"] = json!(now_unix_ms());
+            record_put(
+                client,
+                owner,
+                REVIEW_LOOP_NAMESPACE,
+                &key,
+                loop_obj.clone(),
+                version,
+                &format!("review-loop-settle:{loop_id}:r{round_number}:{decision}"),
+            )?;
+            Ok(review_loops::loop_summary(&loop_obj, &[], &[]))
+        }
+        _ => {
+            let instruction = review_loops::rework_instruction(round_number, &failures);
+            let combined_findings = failures
+                .iter()
+                .map(|(lbl, body)| format!("### {lbl} reviewer\n{}", body.trim()))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let author_aid = loop_obj["rounds"][last_idx]["author"]["assignmentId"]
+                .as_str()
+                .or_else(|| loop_obj["authorAssignmentId"].as_str())
+                .unwrap_or("")
+                .to_owned();
+            let prev_attempt = loop_obj["rounds"][last_idx]["author"]["attemptId"].clone();
+            let new_attempt = dispatch_review_loop_rework(
+                client,
+                owner,
+                &author_aid,
+                loop_id,
+                round_number,
+                &instruction,
+            )?;
+            loop_obj["rounds"][last_idx]["findings"] = json!(combined_findings);
+            loop_obj["rounds"][last_idx]["rework"] = json!({
+                "assignmentId": author_aid,
+                "fromAttemptId": prev_attempt,
+                "attemptId": new_attempt,
+                "dispatchedAt": now_unix_ms(),
+            });
+            loop_obj["updatedAt"] = json!(now_unix_ms());
+            record_put(
+                client,
+                owner,
+                REVIEW_LOOP_NAMESPACE,
+                &key,
+                loop_obj.clone(),
+                version,
+                &format!("review-loop-rework:{loop_id}:r{round_number}"),
+            )?;
+            let (next_active, next_views, next_missing) = load_views(&loop_obj);
+            let next_pending: Vec<Value> = review_loops::pending_workers(&next_active, &next_views)
+                .into_iter()
+                .map(Value::String)
+                .collect();
+            Ok(review_loops::loop_summary(
+                &loop_obj,
+                &next_pending,
+                &next_missing,
+            ))
+        }
+    }
+}
+
+/// Poll one or more `review-loop-*` handles, advancing each loop when its
+/// active phase has settled.
+pub(super) fn poll_review_loops(
+    client: &StorageV2Client,
+    owner: u64,
+    coordinator_id: &str,
+    data_root: Option<&Path>,
+    loop_ids: &[String],
+) -> Value {
+    let mut loops = Vec::new();
+    let mut errors = Vec::new();
+    for loop_id in loop_ids {
+        match advance_and_summarize_review_loop(client, owner, coordinator_id, data_root, loop_id) {
+            Ok(summary) => loops.push(summary),
+            Err(err) => errors.push(json!({"loop_id": loop_id, "error": err})),
+        }
+    }
+    let mut out = json!({
+        "count": loops.len(),
+        "review_loops": loops,
+    });
+    if !errors.is_empty() {
+        out["errors"] = Value::Array(errors);
+    }
+    if loop_ids.len() == 1 {
+        if let Some(single) = out["review_loops"].get(0).cloned() {
+            out["review_loop"] = single;
+        }
+    }
+    out
+}
+
+/// List all non-terminal independent review loops belonging to `(owner, coordinator_id)`
+/// using `tofu_turn_lifecycle::domain_batch2_ops::filter_pending_review_loops`.
+pub(super) fn list_pending_review_loops(
+    client: &StorageV2Client,
+    owner: u64,
+    coordinator_id: &str,
+    known_projects: &std::collections::BTreeSet<String>,
+) -> Vec<Value> {
+    let prefix = format!("{owner}:");
+    let Ok(rows) = record_list_all(client, owner, REVIEW_LOOP_NAMESPACE, Some(&prefix)) else {
+        return Vec::new();
+    };
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut projects = known_projects.clone();
+    for row in &rows {
+        if row["value"]["coordinatorId"].as_str() == Some(coordinator_id) {
+            if let Some(p) = row["value"]["projectPath"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                projects.insert(normalize_project_path(p));
+            }
+        }
+    }
+    let mut summaries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for proj in projects {
+        let scope = build_review_loop_scope(client, owner, coordinator_id, &proj);
+        let filtered =
+            tofu_turn_lifecycle::domain_batch2_ops::filter_pending_review_loops(&json!({
+                "rows": rows,
+                "scope": scope,
+            }));
+        for item in filtered {
+            if let Some(lid) = item["loop_id"].as_str() {
+                if seen.insert(lid.to_owned()) {
+                    summaries.push(item);
+                }
+            }
+        }
+    }
+    summaries.sort_by(|a, b| {
+        let ca = a.get("created_at").and_then(Value::as_i64).unwrap_or(0);
+        let cb = b.get("created_at").and_then(Value::as_i64).unwrap_or(0);
+        let la = a.get("loop_id").and_then(Value::as_str).unwrap_or("");
+        let lb = b.get("loop_id").and_then(Value::as_str).unwrap_or("");
+        (ca, la).cmp(&(cb, lb))
+    });
+    summaries
+}
+
+/// Inspect delegated Worker assignment status, `project.dispatch` DAG task
+/// nodes, AND pending independent review loops for Coordinator `poll` calls.
 pub(super) fn poll_delegated_workers(
     client: &StorageV2Client,
     owner: u64,
@@ -5292,11 +6482,19 @@ pub(super) fn poll_delegated_workers(
         }
     }
 
+    let review_loops = if ids.is_empty() {
+        list_pending_review_loops(client, owner, parent_conv_id, &project_paths)
+    } else {
+        Vec::new()
+    };
+
     json!({
         "count": items.len(),
         "workers": items,
         "dag_node_count": dag_nodes.len(),
         "dag_nodes": dag_nodes,
+        "review_loop_count": review_loops.len(),
+        "review_loops": review_loops,
     })
 }
 

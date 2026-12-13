@@ -942,12 +942,47 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
                 "work_class": {"type": "string", "enum": ["bulk_free", "standard_coding", "deep_reasoning", "independent_review", "local_private"]},
                 "resource_hints": {"type": "array", "items": {"type": "string"}},
                 "model": {"type": "string"},
-                "runtime": {"type": "string", "enum": ["opencode_acp"]},
+                "runtime": {"type": "string", "enum": ["opencode_acp", "codex_app_server", "claude_code"]},
                 "use_worktree": {"type": "boolean"},
                 "read_only": {"type": "boolean"},
                 "dependencies": {"type": "array", "items": {"type": "string"}},
                 "board_task_keys": {"type": "array", "items": {"type": "string"}},
-                "idempotency_key": {"type": "string"}
+                "idempotency_key": {"type": "string"},
+                "review": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["reviewers"],
+                    "description": "Independent review loop for this Worker's result (docs/PROJECT_COORDINATION.md, \"Review loops\"). When the Worker finishes, each reviewer is started as its own Worker with no author context; findings of a failed audit go back to this Worker as a follow_up and fresh reviewers re-audit, until every reviewer passes or an impasse is reported. Poll the returned review_loop_id.",
+                    "properties": {
+                        "reviewers": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["role"],
+                                "properties": {
+                                    "role": {
+                                        "type": "string",
+                                        "enum": ["correctness", "overclaim", "references", "custom"],
+                                        "description": "correctness: recompute numbers, tables and figures from sources (data audit); overclaim: claims versus evidence; references: citations and cross-references; custom: the audit named in focus."
+                                    },
+                                    "focus": {
+                                        "type": "string",
+                                        "maxLength": 2048,
+                                        "description": "Extra audit instructions for this reviewer; required for custom."
+                                    }
+                                }
+                            }
+                        },
+                        "subject": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 65536,
+                            "description": "What the reviewers audit: the artifact paths, the claims and their sources. Defaults to objective. Reviewers see this, the author's checkpoint and earlier findings, never the author's transcript."
+                        }
+                    }
+                }
             },
             "required": ["objective"]
         }),

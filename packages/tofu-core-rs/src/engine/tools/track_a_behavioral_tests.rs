@@ -3227,6 +3227,7 @@ fn worker_settlement_wake_is_idempotent_per_attempt_and_watchdog_flags_idle_queu
             "Verified clean.",
             None,
             &root,
+            None,
         );
     }
     let turns = client

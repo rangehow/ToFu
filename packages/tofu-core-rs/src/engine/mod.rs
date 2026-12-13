@@ -58,6 +58,7 @@ pub mod serve;
 pub mod session;
 pub mod settlement;
 pub mod steer;
+pub mod stop_attribution;
 pub mod storage_v2;
 pub mod tool_effect;
 pub mod tool_repair;

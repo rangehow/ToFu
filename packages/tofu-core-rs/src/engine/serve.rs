@@ -980,6 +980,28 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let wake_state = Arc::new((Mutex::new(false), Condvar::new()));
     let watch_wake = WatchWake::new(Arc::clone(&wake_state));
 
+    // The identity of the restart this stop belongs to, read from the record the
+    // supervisor that owns this process published for it (`--state-file`, which
+    // carries the manager's `lastRestart`). Nothing is derived from process
+    // evidence: when the supervisor recorded no restart, the attribution prints
+    // `restart=not-passed` rather than borrowing an identity.
+    let stop_identity: Arc<
+        dyn Fn() -> Option<crate::engine::stop_attribution::RestartIdentity> + Send + Sync,
+    > = {
+        let state_file = config.state_file.clone();
+        let manager_pid = config.manager_pid;
+        Arc::new(move || {
+            let path = state_file.as_ref()?;
+            let raw = fs::read_to_string(path).ok()?;
+            let record: Value = serde_json::from_str(&raw).ok()?;
+            crate::engine::stop_attribution::RestartIdentity::from_supervisor_record(
+                &record,
+                manager_pid,
+            )
+        })
+    };
+    let supervised = config.manager_fd.is_some();
+
     let trigger_shutdown: Arc<dyn Fn(&str) + Send + Sync> = {
         let stop_flag = Arc::clone(&shutdown);
         let stop_reason = Arc::clone(&shutdown_reason);
@@ -988,6 +1010,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         let stop_swarms = Arc::clone(&handler.swarms);
         let stop_browser = Arc::clone(&browser);
         let stop_channels = channel_stop.clone();
+        let stop_identity = Arc::clone(&stop_identity);
         Arc::new(move |reason: &str| {
             {
                 let mut slot = stop_reason.lock().unwrap_or_else(|e| e.into_inner());
@@ -1004,7 +1027,26 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             // `server_shutdown` and make the drain's own cancel report `0` newly
             // cancelled: the attempts would still die, uncounted and unnamed.
             if !crate::engine::restart_drain::settles_through_the_drain(reason) {
-                stop_registry.cancel_all(reason);
+                // Every other stop cancels here, and each attempt it settles must
+                // still carry the stop's own cause and the restart its supervisor
+                // named (`engine::stop_attribution`), not an anonymous cancel.
+                let stop = crate::engine::restart_drain::StopKind::classify(
+                    signals::stop_signal(),
+                    Some(reason),
+                    supervised,
+                );
+                match crate::engine::stop_attribution::StopAttribution::new(
+                    stop.reason(),
+                    stop_identity(),
+                    false,
+                ) {
+                    Some(attribution) => {
+                        stop_registry.cancel_all_for_stop(&attribution);
+                    }
+                    None => {
+                        stop_registry.cancel_all(reason);
+                    }
+                }
             }
             stop_swarms.cancel_all(reason);
             stop_channels.cancel(reason);
@@ -1462,7 +1504,8 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             .as_deref(),
         config.manager_fd.is_some(),
     );
-    let drain = crate::engine::restart_drain::drain_for_stop(&registry, budget, stop);
+    let drain =
+        crate::engine::restart_drain::drain_for_stop_with(&registry, budget, stop, stop_identity());
     // Attempts whose loops outlived even the drain's settle grace are settled
     // through the drain's own accounting, not by an opaque cancel: they keep the
     // name of the stop they belong to and stay counted in `forceSettled`, and the

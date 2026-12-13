@@ -145,6 +145,7 @@ pub(super) fn settle_panicked_job(ctx: &ServeContext, job: &Value, detail: &str)
                 "",
                 Some("execution_thread_panicked"),
                 &ctx.data_root,
+                None,
             );
         }
     }
@@ -792,6 +793,7 @@ fn execute_conversation_attempt(
                     "",
                     Some("external_runtime_admission_required"),
                     &ctx.data_root,
+                    None,
                 );
             }
             return;
@@ -1150,6 +1152,10 @@ fn execute_conversation_attempt(
                         &content,
                         error["code"].as_str(),
                         &ctx.data_root,
+                        cancel
+                            .reason()
+                            .and_then(|reason| ctx.registry.stop_attribution_for(task_id, &reason))
+                            .as_ref(),
                     );
                 }
                 let external_role = super::super::tools::SessionRole::resolve_from_config(
@@ -3189,6 +3195,10 @@ fn execute_conversation_attempt(
                     &session_outcome.content,
                     session_outcome.error_kind.as_deref(),
                     &ctx.data_root,
+                    cancel
+                        .reason()
+                        .and_then(|reason| ctx.registry.stop_attribution_for(task_id, &reason))
+                        .as_ref(),
                 );
             }
             let cancel_reason = cancel.reason();
@@ -3224,6 +3234,7 @@ fn execute_conversation_attempt(
                     "",
                     Some(&detail),
                     &ctx.data_root,
+                    None,
                 );
             }
             settle_channel_outbox_delivery(

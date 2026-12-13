@@ -33,6 +33,7 @@
 
 use crate::engine::abort::PLANNED_RESTART;
 use crate::engine::resident::ActiveTurnRegistry;
+use crate::engine::stop_attribution::{RestartIdentity, StopAttribution};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -226,6 +227,9 @@ impl Default for DrainBudget {
 pub struct RestartDrainReport {
     /// Which stop this drain served, as observed ([`StopKind::classify`]).
     pub stop: StopKind,
+    /// The restart that asked for this stop, as its supervisor recorded it —
+    /// `None` when nothing named it (`engine::stop_attribution`).
+    pub restart: Option<RestartIdentity>,
     /// The abort reason force-settled attempts carry ([`StopKind::reason`]).
     pub reason: String,
     /// New attempt admissions are closed for the rest of this process.
@@ -279,6 +283,8 @@ impl RestartDrainReport {
             "settlement": self.settlement(),
             "stop": self.stop.as_str(),
             "cause": self.reason,
+            "restart": self.restart.as_ref().map(RestartIdentity::to_json),
+            "attribution": self.attribution().map(|stop| stop.render()),
             "quiesced": self.quiesced,
             "runningAtStart": self.running_at_start,
             "settledQuietly": self.settled_quietly,
@@ -295,8 +301,18 @@ impl RestartDrainReport {
         self.still_running == 0
             && self.running_at_start == self.settled_quietly + self.force_settled
     }
-}
 
+    /// The attribution this drain stamps on the attempts it settles: the stop's
+    /// own cause, the restart its supervisor named (never a guess), and whether
+    /// the attempt was force-settled past the drain's deadline.
+    pub fn attribution(&self) -> Option<StopAttribution> {
+        StopAttribution::new(
+            self.stop.reason(),
+            self.restart.clone(),
+            self.force_settled > 0,
+        )
+    }
+}
 fn wait_until(count: impl Fn() -> usize, deadline: Instant, poll: Duration) -> usize {
     loop {
         let remaining = count();
@@ -320,15 +336,28 @@ fn wait_until(count: impl Fn() -> usize, deadline: Instant, poll: Duration) -> u
 /// `budget.settle_grace` for the cancelled loops to unwind. The report is
 /// recorded on the registry (`ActiveTurnRegistry::last_drain_report`) so the
 /// settlement of the restart is coordinator-visible, and returned.
-pub fn drain_for_stop(
+///
+/// The stop's attribution (`engine::stop_attribution`) is recorded on the
+/// registry before the deadline cancel, so every attempt this drain settles
+/// names the cause and the restart in its own record. `restart` is the identity
+/// the supervisor published for this restart; nothing is derived when it is
+/// `None`.
+pub fn drain_for_stop_with(
     registry: &Arc<ActiveTurnRegistry>,
     budget: DrainBudget,
     stop: StopKind,
+    restart: Option<RestartIdentity>,
 ) -> RestartDrainReport {
     let started = Instant::now();
     registry.begin_quiesce();
     let quiesced = registry.is_quiescing();
     let running_at_start = registry.active_count();
+    // An attempt the stop itself cancelled earlier (the shutdown hook fires
+    // before this drain) already carries `forced: false`; repeating the same
+    // attribution at the drain's start keeps the identity on it.
+    if let Some(attribution) = StopAttribution::new(stop.reason(), restart.clone(), false) {
+        registry.record_stop_attribution(&attribution);
+    }
 
     let deadline = started + budget.max_wait;
     let mut remaining = wait_until(|| registry.active_count(), deadline, budget.poll);
@@ -342,8 +371,16 @@ pub fn drain_for_stop(
         // reason, and `cancel_all` would report `0` for it while the work still
         // died. The count is the loss; the reason is the stop.
         let at_deadline = registry.active_count();
-        // Explicit cause naming this stop, never an opaque abort.
-        registry.cancel_all(stop.reason());
+        // Explicit cause naming this stop, never an opaque abort — and stamped on
+        // each attempt it settles, with the restart that asked for it.
+        match StopAttribution::new(stop.reason(), restart.clone(), true) {
+            Some(attribution) => {
+                registry.cancel_all_for_stop(&attribution);
+            }
+            None => {
+                registry.cancel_all(stop.reason());
+            }
+        }
         force_settled = at_deadline;
         let grace_end = Instant::now() + budget.settle_grace;
         remaining = wait_until(|| registry.active_count(), grace_end, budget.poll);
@@ -351,6 +388,7 @@ pub fn drain_for_stop(
 
     let report = RestartDrainReport {
         stop,
+        restart,
         reason: stop.reason().to_owned(),
         quiesced,
         running_at_start,
@@ -362,6 +400,15 @@ pub fn drain_for_stop(
     };
     registry.record_drain_report(report.to_json());
     report
+}
+
+/// [`drain_for_stop_with`] for a stop with no restart identity passed down.
+pub fn drain_for_stop(
+    registry: &Arc<ActiveTurnRegistry>,
+    budget: DrainBudget,
+    stop: StopKind,
+) -> RestartDrainReport {
+    drain_for_stop_with(registry, budget, stop, None)
 }
 
 /// [`drain_for_stop`] for a supervisor's planned restart.
@@ -390,7 +437,16 @@ pub fn settle_leftovers_for_stop(
 ) -> RestartDrainReport {
     let started = Instant::now();
     let registered = registry.active_count();
-    registry.cancel_all(report.stop.reason());
+    // The leftovers are force-settled here, past the deadline, so their record
+    // says `forced: true` and keeps the restart identity the drain was given.
+    match StopAttribution::new(report.stop.reason(), report.restart.clone(), true) {
+        Some(attribution) => {
+            registry.cancel_all_for_stop(&attribution);
+        }
+        None => {
+            registry.cancel_all(report.stop.reason());
+        }
+    }
     let remaining = if registered == 0 {
         0
     } else {

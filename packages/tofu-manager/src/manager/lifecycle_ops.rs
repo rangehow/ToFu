@@ -493,7 +493,14 @@ impl LifecycleManager {
             s.trace_requested_at = requested_at;
             s.state.insert(
                 "lastRestart".into(),
-                json!({"source": source, "outcome": "started", "startedAt": now(),
+                json!({"source": source, "outcome": "started",
+                       // The identity of the restart in progress. The engine this
+                       // restart stops reads it from this record (`--state-file`)
+                       // and names it in every attempt the stop settles, so a
+                       // Worker's record says which restart ended it instead of
+                       // leaving the settlement to be guessed from process evidence.
+                       "restartId": format!("restart:{:.6}:{}", now(), std::process::id()),
+                       "cause": "restart", "startedAt": now(),
                        "requestedAt": requested_at.unwrap_or_else(now), "uncleanCloses": [],
                        "preparation": {"phase": "checking", "elapsedSeconds": 0, "updatedAt": now()}}),
             );

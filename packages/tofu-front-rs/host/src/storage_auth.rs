@@ -23,6 +23,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tofu_contracts::generated_api_v1::Operation;
@@ -107,6 +108,20 @@ pub trait CredentialValidator: Send + Sync {
     fn validate_async<'a>(&'a self, _token: &'a str) -> Option<AsyncValidateFuture<'a>> {
         None
     }
+
+    /// Explicitly invalidate any validator-local state associated with a raw
+    /// credential token (e.g., immediately after revocation or logout).
+    fn invalidate_token(&self, _token: &str) {}
+
+    /// Explicitly invalidate any validator-local state associated with a
+    /// credential id (`key_id`).
+    fn invalidate_key_id(&self, _key_id: &str) {}
+
+    /// Explicitly invalidate any validator-local state associated with an owner.
+    fn invalidate_owner(&self, _owner_user_id: i64) {}
+
+    /// Explicitly invalidate all validator-local state.
+    fn invalidate_all(&self) {}
 }
 
 /// The two storage operations the auth owner needs. The production
@@ -215,26 +230,22 @@ impl CredentialStore for StorageClientStore {
 pub struct StorageAuth {
     store: Arc<dyn CredentialStore>,
     owner_id: u64,
+    /// Best-effort audit-touch throttle keyed by credential id (`key_id`).
+    /// Only throttles `credential.touch` write amplification; never caches
+    /// credential validity.
     touches: Mutex<BTreeMap<String, Instant>>,
     /// In-flight validations by secret hash: concurrent requests carrying
     /// the same credential (the browser page-load burst) coalesce onto one
     /// storage RPC instead of one RPC per request. Followers receive the
     /// leader's outcome; the deferred touch is executed by the leader only.
+    ///
+    /// Positive validations are intentionally NEVER cached across sequential
+    /// requests with a TTL: desktop bridge tokens, password sessions, and API
+    /// keys are revocable both in-process and out-of-process, so every new
+    /// non-coalesced request validates against the storage authority directly
+    /// over the multiplexed async transport and observes revocation immediately.
     inflight: Arc<Mutex<BTreeMap<String, Arc<InflightValidation>>>>,
-    /// Positive validations by secret hash, bounded by the audit-touch
-    /// window (`TOUCH_INTERVAL`) and the credential's own `expires_at`:
-    /// within that window a repeated request reuses the validated context
-    /// instead of one storage RPC per request, while revocation or
-    /// disable performed elsewhere takes effect within the same bounded
-    /// window the touch throttle already defines as one use-episode.
-    /// Negative results are never cached.
-    validated: Mutex<BTreeMap<String, CachedValidation>>,
-}
-
-struct CachedValidation {
-    context: AuthContext,
-    valid_until: Instant,
-    expires_at: Option<f64>,
+    invalidation_generation: AtomicU64,
 }
 
 struct InflightValidation {
@@ -324,7 +335,7 @@ impl StorageAuth {
             owner_id,
             touches: Mutex::new(BTreeMap::new()),
             inflight: Arc::new(Mutex::new(BTreeMap::new())),
-            validated: Mutex::new(BTreeMap::new()),
+            invalidation_generation: AtomicU64::new(0),
         }
     }
 
@@ -340,12 +351,44 @@ impl StorageAuth {
             owner_id,
             touches: Mutex::new(BTreeMap::new()),
             inflight: Arc::new(Mutex::new(BTreeMap::new())),
-            validated: Mutex::new(BTreeMap::new()),
+            invalidation_generation: AtomicU64::new(0),
         }
     }
 
     pub fn owner_id(&self) -> u64 {
         self.owner_id
+    }
+
+    pub fn invalidation_generation(&self) -> u64 {
+        self.invalidation_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn invalidate_token(&self, _token: &str) {
+        self.invalidation_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn invalidate_key_id(&self, key_id: &str) {
+        self.touches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key_id);
+        self.invalidation_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn invalidate_owner(&self, _owner_user_id: i64) {
+        self.touches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.invalidation_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn invalidate_all(&self) {
+        self.touches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.invalidation_generation.fetch_add(1, Ordering::SeqCst);
     }
 
     fn validate_only_sync(
@@ -360,9 +403,6 @@ impl StorageAuth {
             return Ok((None, None));
         }
         let secret_hash = sha256_hex(normalized);
-        if let Some(context) = self.cached_context(&secret_hash) {
-            return Ok((Some(context), None));
-        }
         let (flight, leader) = {
             let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
             match map.get(&secret_hash) {
@@ -409,36 +449,6 @@ impl StorageAuth {
         outcome
     }
 
-    fn cached_context(&self, secret_hash: &str) -> Option<AuthContext> {
-        let mut cache = self.validated.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = cache.get(secret_hash)?;
-        let now_secs = unix_seconds();
-        let expired = entry.expires_at.is_some_and(|expiry| expiry <= now_secs);
-        if Instant::now() >= entry.valid_until || expired {
-            cache.remove(secret_hash);
-            return None;
-        }
-        Some(entry.context.clone())
-    }
-
-    fn cache_context(&self, secret_hash: &str, context: &AuthContext, expires_at: Option<f64>) {
-        let mut cache = self.validated.lock().unwrap_or_else(|e| e.into_inner());
-        cache.insert(
-            secret_hash.to_owned(),
-            CachedValidation {
-                context: context.clone(),
-                valid_until: Instant::now() + TOUCH_INTERVAL,
-                expires_at,
-            },
-        );
-        while cache.len() > TOUCH_CACHE_MAX {
-            let Some(first) = cache.keys().next().cloned() else {
-                break;
-            };
-            cache.remove(&first);
-        }
-    }
-
     fn validate_uncached(
         &self,
         secret_hash: &str,
@@ -449,8 +459,6 @@ impl StorageAuth {
             return Ok((None, None));
         };
         let context = context_from_row(&row)?;
-        let expires_at = row.get("expires_at").and_then(Value::as_f64);
-        self.cache_context(secret_hash, &context, expires_at);
         let touch_payload = self.prepare_touch_payload(&row, now);
         Ok((Some(context), touch_payload))
     }
@@ -517,16 +525,11 @@ impl StorageAuth {
 }
 
 impl CredentialValidator for StorageAuth {
-    fn try_cached(&self, token: &str) -> Option<AuthContext> {
-        let normalized = token.trim();
-        if !TOKEN_PREFIXES
-            .iter()
-            .any(|prefix| normalized.starts_with(prefix))
-        {
-            return None;
-        }
-        let secret_hash = sha256_hex(normalized);
-        self.cached_context(&secret_hash)
+    fn try_cached(&self, _token: &str) -> Option<AuthContext> {
+        // Mutable storage credentials (desktop bridge tokens, sessions, API keys)
+        // can be revoked in-process or out-of-process at any time; never serve
+        // an unvalidated TTL-cached credential.
+        None
     }
 
     fn validate(&self, token: &str) -> Result<Option<AuthContext>, AuthError> {
@@ -556,19 +559,14 @@ impl CredentialValidator for StorageAuth {
             return Some(Box::pin(async { Ok((None, None)) }));
         }
         let secret_hash = sha256_hex(normalized);
-        if let Some(context) = self.cached_context(&secret_hash) {
-            return Some(Box::pin(async move { Ok((Some(context), None)) }));
-        }
         let now = unix_seconds();
-        let fut = self.store.validate_async(secret_hash.clone(), now)?;
+        let fut = self.store.validate_async(secret_hash, now)?;
         Some(Box::pin(async move {
             let row = fut.await?;
             let Some(row) = row else {
                 return Ok((None, None));
             };
             let context = context_from_row(&row)?;
-            let expires_at = row.get("expires_at").and_then(Value::as_f64);
-            self.cache_context(&secret_hash, &context, expires_at);
             let touch_payload = self.prepare_touch_payload(&row, now);
             let touch = touch_payload.map(|payload| {
                 if let Some(fut) = self.store.touch_async(payload.clone()) {
@@ -587,6 +585,22 @@ impl CredentialValidator for StorageAuth {
             });
             Ok((Some(context), touch))
         }))
+    }
+
+    fn invalidate_token(&self, token: &str) {
+        StorageAuth::invalidate_token(self, token);
+    }
+
+    fn invalidate_key_id(&self, key_id: &str) {
+        StorageAuth::invalidate_key_id(self, key_id);
+    }
+
+    fn invalidate_owner(&self, owner_user_id: i64) {
+        StorageAuth::invalidate_owner(self, owner_user_id);
+    }
+
+    fn invalidate_all(&self) {
+        StorageAuth::invalidate_all(self);
     }
 }
 
@@ -827,6 +841,22 @@ impl AuthGate {
 
     pub fn mode(&self) -> AuthMode {
         self.mode
+    }
+
+    pub fn invalidate_token(&self, token: &str) {
+        self.validator.invalidate_token(token);
+    }
+
+    pub fn invalidate_key_id(&self, key_id: &str) {
+        self.validator.invalidate_key_id(key_id);
+    }
+
+    pub fn invalidate_owner(&self, owner_user_id: i64) {
+        self.validator.invalidate_owner(owner_user_id);
+    }
+
+    pub fn invalidate_all(&self) {
+        self.validator.invalidate_all();
     }
 
     /// Admit the packaged app's in-process node with the launcher-provided
@@ -1745,60 +1775,224 @@ mod credential_store_tests {
             "concurrent same-token validations must share one storage RPC"
         );
 
-        // A later (non-concurrent) validation within the touch window is
-        // served by the bounded positive cache, still without a new call.
+        // A later sequential validation re-checks the authority directly so
+        // any revocation committed in-process or out-of-process takes effect
+        // immediately (no stale TTL window).
         assert!(auth.validate("tofu_live_abc").unwrap().is_some());
-        assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
-    #[test]
-    fn sequential_validations_reuse_the_bounded_positive_cache() {
-        struct CountingStore {
-            row: Value,
+    #[tokio::test]
+    async fn revoked_desktop_session_and_api_credentials_immediately_return_unauthorized() {
+        struct RevocableStore {
+            rows: Mutex<BTreeMap<String, Value>>,
             calls: std::sync::atomic::AtomicUsize,
         }
 
-        impl CredentialStore for CountingStore {
-            fn validate(&self, _secret_hash: &str, _now: f64) -> Result<Option<Value>, AuthError> {
-                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(Some(self.row.clone()))
+        impl RevocableStore {
+            fn new() -> Self {
+                Self {
+                    rows: Mutex::new(BTreeMap::new()),
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                }
+            }
+
+            fn insert_token(&self, token: &str, row: Value) {
+                self.rows
+                    .lock()
+                    .unwrap()
+                    .insert(sha256_hex(token.trim()), row);
+            }
+
+            fn revoke_token(&self, token: &str) {
+                self.rows.lock().unwrap().remove(&sha256_hex(token.trim()));
+            }
+        }
+
+        impl CredentialStore for RevocableStore {
+            fn validate(&self, secret_hash: &str, _now: f64) -> Result<Option<Value>, AuthError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.rows.lock().unwrap().get(secret_hash).cloned())
             }
 
             fn touch(&self, _payload: &Map<String, Value>) -> Result<(), AuthError> {
                 Ok(())
             }
+
+            fn validate_async<'a>(
+                &'a self,
+                secret_hash: String,
+                _now: f64,
+            ) -> Option<Pin<Box<dyn Future<Output = Result<Option<Value>, AuthError>> + Send + 'a>>>
+            {
+                Some(Box::pin(async move {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(self.rows.lock().unwrap().get(&secret_hash).cloned())
+                }))
+            }
         }
 
-        // No expiry on the row: the touch-window bound serves repeats.
-        let store = Arc::new(CountingStore {
-            row: row(),
-            calls: std::sync::atomic::AtomicUsize::new(0),
-        });
-        let auth = StorageAuth::with_store(store.clone(), 1);
-        for _ in 0..3 {
-            assert!(auth.validate("tofu_live_abc").unwrap().is_some());
-        }
-        assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        // A different token still validates against the store.
-        assert!(auth.validate("tofu_live_other").unwrap().is_some());
-        assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let store = Arc::new(RevocableStore::new());
+        let desktop_token = "tofu_live_desktop_bridge_1";
+        let session_token = "tofu_live_password_session_1";
+        let api_token = "tofu_live_owner_api_key_1";
+        store.insert_token(
+            desktop_token,
+            json!({
+                "id": "desktop-1",
+                "name": "Desktop Node",
+                "scopes": ["agents:bridge"],
+                "owner_user_id": 7,
+                "account_user_id": "",
+                "tenant_id": null,
+            }),
+        );
+        store.insert_token(
+            session_token,
+            json!({
+                "id": "session-1",
+                "name": "Browser Session",
+                "scopes": ["usage", "chat"],
+                "owner_user_id": 7,
+                "account_user_id": "acct-1",
+                "tenant_id": null,
+            }),
+        );
+        store.insert_token(
+            api_token,
+            json!({
+                "id": "api-key-1",
+                "name": "API Key",
+                "scopes": ["usage"],
+                "owner_user_id": 7,
+                "account_user_id": "acct-1",
+                "tenant_id": null,
+            }),
+        );
 
-        // An already-expired credential is never served from cache: the
-        // expires_at bound wins over the touch window on every repeat.
-        let mut expired_row = row();
-        expired_row
-            .as_object_mut()
-            .unwrap()
-            .insert("expires_at".into(), json!(unix_seconds() - 1.0));
-        let store = Arc::new(CountingStore {
-            row: expired_row,
-            calls: std::sync::atomic::AtomicUsize::new(0),
-        });
-        let auth = StorageAuth::with_store(store.clone(), 1);
-        for _ in 0..2 {
-            assert!(auth.validate("tofu_live_abc").unwrap().is_some());
-        }
-        assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let auth = Arc::new(StorageAuth::with_store(
+            Arc::clone(&store) as Arc<dyn CredentialStore>,
+            7,
+        ));
+        let gate = AuthGate::with_policy(
+            Arc::clone(&auth) as Arc<dyn CredentialValidator>,
+            AuthMode::Private,
+            false,
+        );
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 50000));
+
+        // 1. Desktop bridge token: allowed before revocation, IMMEDIATELY 401 after revoke/replace.
+        let mut desktop_headers = HeaderMap::new();
+        desktop_headers.insert(
+            "x-bridge-secret",
+            http::HeaderValue::from_static(desktop_token),
+        );
+        assert!(matches!(
+            gate.authorize(
+                &desktop_headers,
+                "POST",
+                "/api/desktop/poll",
+                None,
+                loopback,
+                "front"
+            )
+            .await,
+            GateDecision::Allow(Some(_))
+        ));
+        assert!(auth.try_cached(desktop_token).is_none());
+        store.revoke_token(desktop_token);
+        gate.invalidate_key_id("desktop-1");
+        assert_eq!(
+            gate.authorize(
+                &desktop_headers,
+                "POST",
+                "/api/desktop/poll",
+                None,
+                loopback,
+                "front"
+            )
+            .await,
+            GateDecision::Unauthorized,
+            "revoked desktop token must never return a stale cached 200 OK"
+        );
+
+        // 2. Session cookie token: allowed before logout, IMMEDIATELY 401 after logout/revoke
+        //    (even when revoked out-of-process without calling gate.invalidate_*).
+        let mut session_headers = HeaderMap::new();
+        session_headers.insert(
+            http::header::COOKIE,
+            http::HeaderValue::from_str(&format!("tofu_session={session_token}")).unwrap(),
+        );
+        assert!(matches!(
+            gate.authorize(
+                &session_headers,
+                "GET",
+                "/api/v4/usage",
+                None,
+                loopback,
+                "front"
+            )
+            .await,
+            GateDecision::Allow(Some(_))
+        ));
+        store.revoke_token(session_token);
+        assert_eq!(
+            gate.authorize(
+                &session_headers,
+                "GET",
+                "/api/v4/usage",
+                None,
+                loopback,
+                "front"
+            )
+            .await,
+            GateDecision::Unauthorized,
+            "logged-out session cookie must immediately fail with 401"
+        );
+
+        // 3. API bearer token: allowed before revocation, IMMEDIATELY 401 on HTTP & push after revoke.
+        let mut api_headers = HeaderMap::new();
+        api_headers.insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_str(&format!("Bearer {api_token}")).unwrap(),
+        );
+        assert!(matches!(
+            gate.authorize(
+                &api_headers,
+                "GET",
+                "/api/v4/usage",
+                None,
+                loopback,
+                "front"
+            )
+            .await,
+            GateDecision::Allow(Some(_))
+        ));
+        assert!(matches!(
+            gate.authorize_push(&api_headers, loopback, "front").await,
+            GateDecision::Allow(Some(_))
+        ));
+        store.revoke_token(api_token);
+        assert_eq!(
+            gate.authorize(
+                &api_headers,
+                "GET",
+                "/api/v4/usage",
+                None,
+                loopback,
+                "front"
+            )
+            .await,
+            GateDecision::Unauthorized
+        );
+        assert_eq!(
+            gate.authorize_push(&api_headers, loopback, "front").await,
+            GateDecision::Unauthorized
+        );
+        assert!(auth.validate(api_token).unwrap().is_none());
+        assert_eq!(auth.invalidation_generation(), 1);
+        gate.invalidate_all();
+        assert_eq!(auth.invalidation_generation(), 2);
     }
 
     #[test]

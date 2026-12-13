@@ -168,7 +168,7 @@ async fn adapter_status_uses_only_the_current_authorized_egress_binding() {
                 if let Some(command) = commands.as_array().and_then(|commands| commands.first()) {
                     break command.clone();
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::task::yield_now().await;
             }
         })
         .await

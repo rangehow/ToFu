@@ -1,15 +1,21 @@
 //! Empirically grounded CCF-A academic writing-craft blueprints, deterministic
-//! anti-AI-slop & defensive-fence linting, and reviewer checklists.
+//! anti-AI-slop & transition-stuffing linting, depth/density auditing, and
+//! reviewer checklists.
 //!
-//! Calibrated against `docs/CCFA_CORPUS_ANALYSIS.md` (127 high-citation CCF-A
-//! papers, 1.16M body words) and `docs/PAPER_STYLE_EVIDENCE.md`:
-//! - Never bans calibrated scientific hedging (`suggests`, `likely`, `may`,
+//! Calibrated against:
+//! - `docs/CCFA_CORPUS_ANALYSIS.md` (127 high-citation CCF-A papers, 1.16M body words)
+//! - 30 real 2023–2026 CCF-A Best Paper / Outstanding / Oral manuscripts
+//!   (median 5,502 body words, 8 figures, 3 tables, 12 display equations, 64 citations,
+//!   active agency 2.57/1k, causal reasoning 2.66/1k, additive filler transitions
+//!   `crucially` 0.01 / `importantly` 0.12 / `furthermore` 0.26 / `notably` 0.27 /
+//!   `additionally` 0.33 / `moreover` 0.37 per 1k words)
+//! - `docs/PAPER_STYLE_EVIDENCE.md`:
+//!   Never bans calibrated scientific hedging (`suggests`, `likely`, `may`,
 //!   `indicates`, `under these assumptions`).
-//! - Flags defensive fence clichés outside `limitations`/`conclusion`,
-//!   universal overclaims, pipeline-internal leaks, placeholders, and phrases
-//!   with near-zero empirical frequency in human CCF-A papers.
 
 use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 /// Strip unescaped `%...` line comments and math spans (`$...$`, `\[...\]`,
@@ -123,6 +129,12 @@ pub fn lint_academic_prose(section_id: &str, latex: &str) -> Vec<String> {
         "paramount importance",
         "groundbreaking advancement",
         "revolutionizes the field",
+        "underscore the importance",
+        "underscores the importance",
+        "it is worth noting that",
+        "holistic framework",
+        "a comprehensive exploration",
+        "sheds light on",
     ];
     for phrase in AI_SLOP_PHRASES {
         if lower.contains(phrase) {
@@ -212,7 +224,160 @@ pub fn lint_academic_prose(section_id: &str, latex: &str) -> Vec<String> {
         );
     }
 
+    // 8. Additive transition stuffing (empirically 0.01–0.37/1k words each across 30 real
+    // 2023–2026 CCF-A Best/Outstanding papers; combined median ~1.36/1k words).
+    // Flag only clear overuse (>= 3 occurrences AND > 6.0 per 1,000 words in >= 150-word sections).
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    if words.len() >= 150 {
+        static RE_FILLER_TRANS: OnceLock<Regex> = OnceLock::new();
+        let re_trans = RE_FILLER_TRANS.get_or_init(|| {
+            Regex::new(r"\b(?:furthermore|moreover|additionally|notably|crucially|importantly)\b")
+                .unwrap()
+        });
+        let hits = re_trans.find_iter(&lower).count();
+        let rate_per_1k = (hits as f64) * 1000.0 / (words.len() as f64);
+        if hits >= 3 && rate_per_1k > 6.0 {
+            findings.push(format!(
+                "additive transition stuffing ({hits} occurrences of furthermore/moreover/additionally/notably/crucially/importantly in {} words = {rate_per_1k:.1}/1k vs. Best Paper median 1.4/1k); replace additive padding with causal/contrastive links (because, since, whereas, however)",
+                words.len()
+            ));
+        }
+    }
+
     findings
+}
+
+/// Count plain natural-language prose words in a LaTeX section (excluding comments,
+/// LaTeX command names, and math blocks).
+pub fn count_prose_words(latex: &str) -> usize {
+    let prose = prose_only_view(latex);
+    static RE_CMD: OnceLock<Regex> = OnceLock::new();
+    let re_cmd = RE_CMD.get_or_init(|| Regex::new(r"\\[A-Za-z@]+\*?").unwrap());
+    let cleaned = re_cmd.replace_all(&prose, " ");
+    cleaned
+        .split_whitespace()
+        .filter(|tok| tok.chars().any(|c| c.is_ascii_alphanumeric()))
+        .count()
+}
+
+/// Audit whole-manuscript depth, cross-reference coverage, mathematical formalism,
+/// citation density, and causal explanation density against the 30-paper 2023–2026
+/// CCF-A Best Paper empirical profile (median 5,502 body words, 12 display equations,
+/// 9.6 citations/1k, 2.66 causal markers/1k, zero orphan figures/tables).
+pub fn audit_manuscript_depth(
+    sections: &[Value],
+    page_limit: u64,
+    expected_labels: &[String],
+) -> Value {
+    let mut warnings: Vec<String> = Vec::new();
+    let mut section_words: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut total_body_words = 0usize;
+    let mut method_equations = 0usize;
+    let mut all_body = String::new();
+
+    static RE_EQ: OnceLock<Regex> = OnceLock::new();
+    let re_eq = RE_EQ.get_or_init(|| {
+        Regex::new(r"\\begin\{(?:equation|align|gather|multline)\*?\}|\\\[|\$\$").unwrap()
+    });
+    static RE_CITE: OnceLock<Regex> = OnceLock::new();
+    let re_cite = RE_CITE.get_or_init(|| Regex::new(r"\\cite[a-zA-Z*]*\{").unwrap());
+    static RE_CAUSAL: OnceLock<Regex> = OnceLock::new();
+    let re_causal = RE_CAUSAL.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:because|since|therefore|thus|due to|arises from|driven by|stems from|leads to|induces)\b")
+            .unwrap()
+    });
+    static RE_REF: OnceLock<Regex> = OnceLock::new();
+    let re_ref =
+        RE_REF.get_or_init(|| Regex::new(r"\\(?:ref|eqref|autoref|cref|Cref)\{([^}]+)\}").unwrap());
+
+    for sec in sections {
+        let sid = sec["id"].as_str().unwrap_or("").trim().to_lowercase();
+        let latex = sec["latex"].as_str().unwrap_or("");
+        let wc = count_prose_words(latex);
+        section_words.insert(sid.clone(), json!(wc));
+        if sid != "abstract" {
+            total_body_words += wc;
+            all_body.push_str(latex);
+            all_body.push('\n');
+        }
+        if sid == "method" || sid.contains("method") || sid.contains("approach") {
+            method_equations += re_eq.find_iter(latex).count();
+        }
+        if sid == "abstract" && !(80..=300).contains(&wc) {
+            warnings.push(format!(
+                "abstract length is {wc} words (CCF-A sweet spot: 150–230 words)"
+            ));
+        }
+    }
+
+    // Calibrated depth floor scaled to venue page limit (~550–650 words/page in 8–9 page Best Papers).
+    let expected_min_words = ((page_limit.clamp(4, 12) as usize) * 320).min(2800);
+    if total_body_words < expected_min_words {
+        warnings.push(format!(
+            "manuscript body has {total_body_words} words (< {expected_min_words}-word CCF-A depth baseline for a {page_limit}-page venue; Best Paper median is 5,502 words); expand Method derivations, experimental analysis, and ablations"
+        ));
+    }
+
+    if method_equations == 0 {
+        warnings.push(
+            "method section has 0 display equations (Best Paper median: 12); formalize the core mechanism with numbered \\begin{equation} blocks".to_string(),
+        );
+    }
+
+    // Verify EVERY generated/planned figure, table, or algorithm label is referenced in prose.
+    let referenced: HashSet<String> = re_ref
+        .captures_iter(&all_body)
+        .map(|c| c[1].trim().to_string())
+        .collect();
+    let mut unreferenced_labels: Vec<String> = Vec::new();
+    for raw_lbl in expected_labels {
+        let lbl = raw_lbl.split_whitespace().next().unwrap_or("").trim();
+        if !lbl.is_empty() && !referenced.contains(lbl) {
+            unreferenced_labels.push(lbl.to_string());
+        }
+    }
+    if !unreferenced_labels.is_empty() {
+        warnings.push(format!(
+            "orphan visual/table labels never referenced via \\ref{{...}} in prose: {unreferenced_labels:?}"
+        ));
+    }
+
+    let cite_count = re_cite.find_iter(&all_body).count();
+    let cite_per_1k = if total_body_words > 0 {
+        (cite_count as f64) * 1000.0 / (total_body_words as f64)
+    } else {
+        0.0
+    };
+    if total_body_words >= 800 && cite_count < 6 {
+        warnings.push(format!(
+            "low citation engagement ({cite_count} inline citations = {cite_per_1k:.1}/1k words vs. Best Paper median 9.6/1k); ground claims and baselines in listed references"
+        ));
+    }
+
+    let prose_all = prose_only_view(&all_body);
+    let causal_count = re_causal.find_iter(&prose_all).count();
+    let causal_per_1k = if total_body_words > 0 {
+        (causal_count as f64) * 1000.0 / (total_body_words as f64)
+    } else {
+        0.0
+    };
+    if total_body_words >= 800 && causal_count < 3 {
+        warnings.push(format!(
+            "thin causal explanation density ({causal_count} causal markers = {causal_per_1k:.1}/1k vs. Best Paper median 2.66/1k); explain WHY the mechanism works and WHY baselines fail"
+        ));
+    }
+
+    json!({
+        "passed": warnings.is_empty(),
+        "total_body_words": total_body_words,
+        "section_words": section_words,
+        "method_display_equations": method_equations,
+        "inline_citations": cite_count,
+        "citations_per_1k": (cite_per_1k * 10.0).round() / 10.0,
+        "causal_markers_per_1k": (causal_per_1k * 10.0).round() / 10.0,
+        "unreferenced_labels": unreferenced_labels,
+        "warnings": warnings,
+    })
 }
 
 /// Authoritative CCF-A section writing blueprint calibrated against high-citation
@@ -225,48 +390,50 @@ pub fn section_writing_blueprint(section_id: &str, venue_label: &str) -> String 
     };
     let body = match section_id.trim().to_lowercase().as_str() {
         "abstract" => {
-            "Write a tight, self-contained 150–210 word abstract in ONE paragraph:\n\
+            "Target length: 150–215 words in ONE tight, self-contained paragraph (Best Paper median: 185w):\n\
              1. Sentence 1: Direct substantive technical hook or immediate method introduction (NEVER start with \"In recent years\" or \"With the rapid development\").\n\
              2. Sentences 2–3: Pinpoint the structural flaw or shared assumption in existing SOTA.\n\
              3. Sentences 4–5: State our exact core mechanism and formal insight clearly.\n\
-             4. Final 1–2 sentences: Report concrete headline numbers from the dossier (relative gain + absolute metric + efficiency/overhead if measured) with calibrated scope."
+             4. Final 1–2 sentences: Report concrete headline numbers from the dossier (absolute score + relative gain over strongest baseline + efficiency/latency/memory if measured) with calibrated scope."
         }
         "introduction" => {
-            "Write a crisp, persuasive 4-paragraph Introduction with unmistakable CCF-A reviewer flow:\n\
+            "Target length: 550–800 words (Best Paper median: 632w) with unmistakable CCF-A reviewer flow:\n\
              - Paragraph 1 (Problem & Stakes): Concrete motivating problem and why it matters scientifically/practically.\n\
-             - Paragraph 2 (Structural Bottleneck in Prior Art): Name the closest prior paradigms with \\citep{...} and explain the exact shared assumption or causal mechanism causing them to fail.\n\
-             - Paragraph 3 (Our Insight & Mechanism): Introduce our key principle cleanly and point the reader to Figure~\\ref{fig:overview} (if present) so the paradigm contrast is immediately visual.\n\
-             - Paragraph 4 (Summary of Contributions): 3 concise bulleted or \\paragraph{...} contributions (mechanism/theory, empirical headline gains with sourced numbers, ablation/diagnostic insight). Avoid generic hype."
+             - Paragraph 2 (Structural Bottleneck in Prior Art): Name the closest prior paradigms with \\citep{...} and explain the exact shared assumption or causal mechanism causing them to fail (use causal links: because, due to, arises from).\n\
+             - Paragraph 3 (Our Insight & Mechanism): Introduce our key principle cleanly and explicitly walk through Figure~\\ref{fig:overview} (if present) so the paradigm contrast is immediately visual.\n\
+             - Paragraph 4 (Summary of Contributions): 3–4 crisp bulleted or \\paragraph{...} contributions: (1) formal insight/mechanism + Theorem/Algorithm ref, (2) architecture/implementation property, (3) empirical headline gains with exact sourced numbers across benchmarks, (4) distinguishing ablation/diagnostic takeaway. Avoid additive filler (furthermore/moreover/crucially)."
         }
         "related_work" => {
-            "Organize Related Work into 2–3 thematic \\paragraph{...} clusters grouped by underlying mechanism or assumption (NEVER a flat chronological laundry list):\n\
-             - For each cluster, synthesize what prior works assume and why that assumption breaks in our target regime.\n\
+            "Target length: 450–750 words (Best Paper median: 555w) organized into 2–3 thematic \\paragraph{...} clusters grouped by underlying mechanism or assumption (NEVER a flat chronological laundry list):\n\
+             - For each cluster, synthesize what prior works assume with \\citep{...}/\\citet{...} and explain causally why that assumption breaks in our target regime.\n\
              - End each cluster with a crisp 1-sentence contrast stating the exact mechanism-level difference of our approach relative to the closest named 2024–2026 citations."
         }
         "method" => {
-            "Write a crystal-clear, mathematically airtight Method section:\n\
+            "Target length: 1,100–2,000 words (~30–35% of paper; Best Paper median: 1,803w, 12 display equations):\n\
              - \\subsection{Problem Formulation and Notation}: Define inputs, outputs, objective, and every symbol strictly matching the shared notation glossary.\n\
-             - \\subsection{Key Insight and Mechanism}: Motivate *why* existing approaches break, refer to Figure~\\ref{fig:overview} where helpful, and present the exact equations (numbered `\\begin{equation}`) defining our mechanism.\n\
-             - \\subsection{Theoretical Properties and Complexity}: State a concise Proposition/Theorem (or invariant analysis) with explicit assumptions, plus asymptotic time/memory cost so reviewers see zero hidden overhead."
+             - \\subsection{Key Insight and Mechanism}: Motivate *why* existing approaches break with a concrete diagnostic or decomposition, reference Figure~\\ref{fig:overview} / Figure~\\ref{fig:pipeline} (if present), and present exact numbered equations (`\\begin{equation}`) defining every component of our operator.\n\
+             - \\subsection{Algorithm, Theoretical Properties, and Complexity}: Reference Algorithm~\\ref{alg:...} (if present), state a concise Proposition/Theorem (or invariant/error bound) with explicit assumptions, plus exact asymptotic time and memory complexity so reviewers see zero hidden overhead."
         }
         "experiments" => {
-            "Write a rigorous, easy-to-scan Experiments section with strong narrative signposting via \\paragraph{...}:\n\
-             - \\subsection{Experimental Setup}: Benchmarks, strong contemporary baselines, exact evaluation metrics, and uncertainty/seed protocol.\n\
-             - \\subsection{Main Results}: Lead with the core takeaway first, then walk through Table~\\ref{tab:main} (or reported metrics) citing exact sourced numbers (with $\\pm$ uncertainty if provided) and highlighting both quality and efficiency trade-offs.\n\
-             - \\subsection{Ablation Studies and Analysis}: Isolate each component via distinguishing ablations, reference every figure/table explicitly, and explain *why* the mechanism behaves as observed (including scaling or sensitivity regimes)."
+            "Target length: 1,200–1,900 words (~30% of paper; Best Paper median: 1,718w) with strong narrative signposting via \\paragraph{...}:\n\
+             - \\subsection{Experimental Setup}: Benchmarks, strong contemporary baselines with \\citep{...}, exact evaluation metrics, hardware/compute, and uncertainty/seed protocol.\n\
+             - \\subsection{Main Results}: Lead with the core analytical takeaway FIRST, then dissect Table~\\ref{tab:main} citing exact sourced numbers (with $\\pm$ uncertainty if provided) and contrasting both quality and efficiency trade-offs.\n\
+               * BAD (passive recitation): \"Table 1 shows that Ours gets 82.1, SnapKV gets 63.4, and H2O gets 54.6.\"\n\
+               * GOOD (analytical synthesis): \"Table~\\ref{tab:main} shows that \\textsc{SpecFold} retains 96.8\\% of Full-KV QA quality at 12.5\\% memory (+18.7 points over SnapKV), because preserving the key-value Gram operator eliminates the long-range retrieval cliff that degrades eviction heuristics beyond 32K tokens.\"\n\
+             - \\subsection{Ablation Studies and Analysis}: Explicitly discuss EVERY generated figure and table (`Figure~\\ref{...}`, `Table~\\ref{...}`), isolate each component via distinguishing ablations, and explain *why* sensitivity, scaling, and qualitative regimes behave as observed."
         }
         "limitations" | "limitation" => {
-            "Write an honest, concrete 1–2 paragraph Limitations section (valued highly by CCF-A PCs):\n\
+            "Limitations (target length: 180–320 words; Best Paper median: 293w with Conclusion) — honest, concrete, valued highly by CCF-A PCs:\n\
              - Name specific technical regimes, theoretical assumptions, or compute/data boundaries where gains shrink or fail.\n\
              - Distinguish verified empirical boundaries from open extensions without apologetic filler."
         }
         "conclusion" => {
-            "Write a concise 1–2 paragraph Conclusion:\n\
+            "Conclusion (target length: 160–260 words in 1–2 tight paragraphs):\n\
              - Synthesize the conceptual shift and verified empirical takeaway without copying the abstract verbatim.\n\
              - Close with 1–2 concrete forward-looking scientific implications grounded in your findings."
         }
         _ => {
-            "Write clear, direct, publication-grade LaTeX prose using \\paragraph{...} signposting where helpful, consistent notation, concrete sourced evidence, and calibrated scientific claims."
+            "Write clear, direct, publication-grade LaTeX prose using \\paragraph{...} signposting, active agency ('we show/find/observe'), causal reasoning ('because/due to/arises from'), consistent notation, concrete sourced evidence, and calibrated scientific claims."
         }
     };
     format!("Target venue: {venue}.\n{body}")
@@ -432,5 +599,42 @@ mod tests {
                 "empty critique description for {required_key}"
             );
         }
+    }
+
+    #[test]
+    fn lint_catches_additive_transition_stuffing_without_banning_normal_prose() {
+        // 160 words stuffed with 4 filler transitions (~25/1k vs Best Paper 1.4/1k).
+        let padding = "we evaluate streaming spectral compression across long sequences on benchmark tasks with consistent seeds. ".repeat(12);
+        let stuffed = format!(
+            "Furthermore, {padding} Moreover, the memory drops sharply. Additionally, latency falls. Crucially, accuracy stays high."
+        );
+        let issues = lint_academic_prose("experiments", &stuffed);
+        assert!(
+            issues
+                .iter()
+                .any(|s| s.contains("additive transition stuffing")),
+            "expected stuffing warning, got {issues:?}"
+        );
+        // Normal prose with 1 transition passes cleanly.
+        let clean =
+            format!("Moreover, {padding} Because Gram energy is conserved, accuracy remains flat.");
+        assert!(
+            lint_academic_prose("experiments", &clean).is_empty(),
+            "{:?}",
+            lint_academic_prose("experiments", &clean)
+        );
+    }
+
+    #[test]
+    fn depth_audit_flags_orphan_floats_and_missing_equations() {
+        let secs = vec![
+            json!({"id": "abstract", "latex": "Short stub."}),
+            json!({"id": "method", "latex": "We compress cache entries without equations."}),
+            json!({"id": "experiments", "latex": "See Table~\\ref{tab:main} for numbers."}),
+        ];
+        let audit = audit_manuscript_depth(&secs, 8, &["fig:overview".into(), "tab:main".into()]);
+        assert_eq!(audit["passed"], false);
+        assert_eq!(audit["unreferenced_labels"], json!(["fig:overview"]));
+        assert_eq!(audit["method_display_equations"], 0);
     }
 }

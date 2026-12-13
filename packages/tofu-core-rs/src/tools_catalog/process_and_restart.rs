@@ -136,7 +136,6 @@ const TEST_PROGRAMS: &[&str] = &["pytest", "py.test", "vitest", "jest", "mocha",
 const TEST_TARGETS: &[&str] = &["test", "check", "lint", "verify", "typecheck"];
 const PACKAGE_RUNNERS: &[&str] = &["npm", "pnpm", "yarn"];
 const PYTHON_TEST_MODULES: &[&str] = &["pytest", "unittest"];
-const PYTHON_TEST_SCRIPTS: &[&str] = &["scripts/verify.py"];
 const FIND_EXECUTES: &[&str] = &[
     "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls",
 ];
@@ -207,7 +206,7 @@ fn python_test_words(words: &[String]) -> bool {
                 .is_some_and(|w| PYTHON_TEST_MODULES.contains(&w.as_str()));
         }
         if !word.starts_with('-') {
-            return PYTHON_TEST_SCRIPTS.contains(&posix_normpath(word).as_str());
+            return false;
         }
     }
     false

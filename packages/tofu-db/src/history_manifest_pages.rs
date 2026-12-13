@@ -184,6 +184,7 @@ impl HistoryManifest {
         root.ok_or_else(|| invalid_input("history manifest has no pages"))
     }
 
+    #[cfg(test)]
     pub(crate) fn publish_pages(pages: &[Vec<u8>], blocks: &BlockStore) -> io::Result<BlockId> {
         let mut root = None;
         for page in pages {

@@ -1758,11 +1758,11 @@ pub fn render_score_buffer(
     // 4x oversampled tanh soft-clipper
     soft_clip_4x(&mut master, spec.soft_clip_drive);
 
-    // Pure-Rust RMS loudness trim to approximate target_lufs (then FFmpeg loudnorm refines to ±0.15 LUFS)
-    let cur_rms = rms_db(&master);
+    // Pure-Rust ITU-R BS.1770-4 K-weighted loudness trim to target_lufs (then FFmpeg loudnorm refines to ±0.15 LUFS)
+    let cur_lufs = measure_k_weighted_lufs(&master, sr);
     let peak = master.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
-    if cur_rms > -80.0 && peak > 1e-5 {
-        let desired_gain_db = (spec.target_lufs - cur_rms).clamp(-24.0, 18.0) as f32;
+    if cur_lufs > -70.0 && peak > 1e-5 {
+        let desired_gain_db = (spec.target_lufs - cur_lufs).clamp(-24.0, 24.0) as f32;
         let max_gain_for_tp =
             (db_to_lin(spec.true_peak_db as f32) / peak).min(db_to_lin(desired_gain_db));
         for s in &mut master {
@@ -1884,6 +1884,165 @@ fn compute_activity_ratio(stereo: &[f32], sr: u32) -> f64 {
     ((active as f64 / blocks.max(1) as f64) * 1000.0).round() / 1000.0
 }
 
+/// Pure-Rust ITU-R BS.1770-4 K-weighted integrated loudness estimator (LUFS) for
+/// interleaved stereo buffers at 48 kHz (exact stage-1 high-shelf + stage-2 RLB high-pass).
+pub fn measure_k_weighted_lufs(stereo: &[f32], sample_rate: u32) -> f64 {
+    let frames = stereo.len() / 2;
+    if frames == 0 {
+        return -96.0;
+    }
+    // ITU-R BS.1770-4 exact biquad coefficients for 48 kHz (also accurate within ~0.3 LU at 44.1 kHz).
+    let _ = sample_rate;
+    const S1_B: [f64; 3] = [1.53512485958697, -2.69169618940638, 1.19839281085285];
+    const S1_A: [f64; 2] = [-1.69065929318241, 0.73248077421585];
+    const S2_B: [f64; 3] = [1.0, -2.0, 1.0];
+    const S2_A: [f64; 2] = [-1.99004745483398, 0.99007225036621];
+
+    let apply_biquad = |input: &[f64], b: [f64; 3], a: [f64; 2]| -> Vec<f64> {
+        let mut out = vec![0.0f64; input.len()];
+        let (mut x1, mut x2, mut y1, mut y2) = (0.0, 0.0, 0.0, 0.0);
+        for (i, &x0) in input.iter().enumerate() {
+            let y0 = b[0] * x0 + b[1] * x1 + b[2] * x2 - a[0] * y1 - a[1] * y2;
+            out[i] = y0;
+            x2 = x1;
+            x1 = x0;
+            y2 = y1;
+            y1 = y0;
+        }
+        out
+    };
+
+    let mut ch_l = Vec::with_capacity(frames);
+    let mut ch_r = Vec::with_capacity(frames);
+    for i in 0..frames {
+        ch_l.push(stereo[i * 2] as f64);
+        ch_r.push(stereo[i * 2 + 1] as f64);
+    }
+    let kl = apply_biquad(&apply_biquad(&ch_l, S1_B, S1_A), S2_B, S2_A);
+    let kr = apply_biquad(&apply_biquad(&ch_r, S1_B, S1_A), S2_B, S2_A);
+
+    // 400 ms gating blocks with 75% overlap (100 ms hop) per ITU-R BS.1770-4
+    let block = ((sample_rate as f64 * 0.4).round() as usize)
+        .max(1)
+        .min(frames);
+    let hop = ((sample_rate as f64 * 0.1).round() as usize).max(1);
+    let mut block_powers = Vec::new();
+    let mut start = 0usize;
+    while start + block <= frames {
+        let mut sum = 0.0f64;
+        for i in start..(start + block) {
+            sum += kl[i] * kl[i] + kr[i] * kr[i];
+        }
+        let z = sum / block as f64;
+        let lufs = -0.691 + 10.0 * z.max(1e-12).log10();
+        if lufs > -70.0 {
+            block_powers.push(z);
+        }
+        start += hop;
+    }
+    if block_powers.is_empty() {
+        let mut sum = 0.0f64;
+        for i in 0..frames {
+            sum += kl[i] * kl[i] + kr[i] * kr[i];
+        }
+        let z = sum / frames as f64;
+        return (-0.691 + 10.0 * z.max(1e-12).log10()).max(-96.0);
+    }
+    let mean_abs = block_powers.iter().sum::<f64>() / block_powers.len() as f64;
+    let rel_thresh = mean_abs * 10.0f64.powf(-10.0 / 10.0);
+    let gated: Vec<f64> = block_powers
+        .into_iter()
+        .filter(|&z| z >= rel_thresh)
+        .collect();
+    let final_z = if gated.is_empty() {
+        mean_abs
+    } else {
+        gated.iter().sum::<f64>() / gated.len() as f64
+    };
+    ((-0.691 + 10.0 * final_z.max(1e-12).log10()) * 10.0).round() / 10.0
+}
+
+/// Synthesize a clean, royalty-free stereo ambient pad WAV for zero-cost background music
+/// (`ambient_editorial`, `ambient_tech`, `ambient_warm`).
+pub fn synthesize_ambient_bgm_wav(
+    preset: &str,
+    duration_s: f64,
+    out_wav: &Path,
+) -> io::Result<AudioBuffer> {
+    const SR: u32 = 48000;
+    let dur = duration_s.clamp(1.0, 3600.0);
+    let frames = (dur * SR as f64).round() as usize;
+    let chords: &[[f64; 4]] = match preset.trim().to_ascii_lowercase().as_str() {
+        "ambient_tech" | "midnight_tech" => &[
+            [130.81, 196.00, 246.94, 293.66], // Cmaj9
+            [110.00, 164.81, 220.00, 261.63], // Am7
+            [146.83, 220.00, 261.63, 329.63], // Dm9
+            [98.00, 196.00, 246.94, 293.66],  // G6
+        ],
+        "ambient_warm" | "warm_studio" => &[
+            [174.61, 220.00, 261.63, 329.63], // Fmaj7
+            [130.81, 196.00, 246.94, 329.63], // Cmaj7
+            [146.83, 220.00, 261.63, 349.23], // Dm7
+            [196.00, 246.94, 293.66, 392.00], // G
+        ],
+        _ => &[
+            [146.83, 220.00, 277.18, 329.63], // Dmaj9
+            [123.47, 185.00, 220.00, 293.66], // Bm7
+            [98.00, 146.83, 196.00, 246.94],  // Gmaj7
+            [110.00, 164.81, 220.00, 277.18], // A6
+        ],
+    };
+
+    let bar_s = 4.0f64;
+    let mut samples = vec![0.0f32; frames * 2];
+    for i in 0..frames {
+        let t = i as f64 / SR as f64;
+        let bar_pos = t / bar_s;
+        let bar_idx = (bar_pos.floor() as usize) % chords.len();
+        let next_idx = (bar_idx + 1) % chords.len();
+        let frac = bar_pos - bar_pos.floor();
+        let xfade = if frac > 0.85 {
+            (frac - 0.85) / 0.15
+        } else {
+            0.0
+        };
+        let c_a = chords[bar_idx];
+        let c_b = chords[next_idx];
+        let swell = 0.72 + 0.28 * (2.0 * std::f64::consts::PI * t / (bar_s * 2.0)).sin();
+
+        let mut l = 0.0f64;
+        let mut r = 0.0f64;
+        for (k, (&fa, &fb)) in c_a.iter().zip(c_b.iter()).enumerate() {
+            let amp = 0.075 / (1.0 + k as f64 * 0.35);
+            let detune_l = 1.0 - 0.0018 * (k as f64 + 1.0);
+            let detune_r = 1.0 + 0.0018 * (k as f64 + 1.0);
+            let va = (2.0 * std::f64::consts::PI * fa * detune_l * t).sin()
+                + 0.22 * (4.0 * std::f64::consts::PI * fa * detune_l * t).sin();
+            let vb = (2.0 * std::f64::consts::PI * fb * detune_l * t).sin()
+                + 0.22 * (4.0 * std::f64::consts::PI * fb * detune_l * t).sin();
+            let vr_a = (2.0 * std::f64::consts::PI * fa * detune_r * t).sin()
+                + 0.22 * (4.0 * std::f64::consts::PI * fa * detune_r * t).sin();
+            let vr_b = (2.0 * std::f64::consts::PI * fb * detune_r * t).sin()
+                + 0.22 * (4.0 * std::f64::consts::PI * fb * detune_r * t).sin();
+            l += amp * (va * (1.0 - xfade) + vb * xfade);
+            r += amp * (vr_a * (1.0 - xfade) + vr_b * xfade);
+        }
+        let fade_in = (t / 0.6).min(1.0);
+        let fade_out = ((dur - t) / 0.8).clamp(0.0, 1.0);
+        let env = swell * fade_in * fade_out;
+        samples[i * 2] = (l * env) as f32;
+        samples[i * 2 + 1] = (r * env) as f32;
+    }
+
+    let buf = AudioBuffer {
+        sample_rate: SR,
+        channels: 2,
+        samples,
+    };
+    write_wav_file(&buf, out_wav)?;
+    Ok(buf)
+}
+
 pub fn compute_audio_qa(
     buf: &AudioBuffer,
     ducked_buses: &[String],
@@ -1901,6 +2060,7 @@ pub fn compute_audio_qa(
         -96.0
     };
     let rms = (rms_db(&stereo.samples) * 10.0).round() / 10.0;
+    let integrated_lufs = measure_k_weighted_lufs(&stereo.samples, stereo.sample_rate);
     let active_ratio = compute_activity_ratio(&stereo.samples, stereo.sample_rate);
     let silence_ratio = ((1.0 - active_ratio).max(0.0) * 1000.0).round() / 1000.0;
     let is_silent = peak < 1e-4 || rms < -60.0;
@@ -1910,6 +2070,7 @@ pub fn compute_audio_qa(
         "sample_rate": buf.sample_rate,
         "channels": buf.channels,
         "rms_dbfs": rms,
+        "integrated_lufs": integrated_lufs,
         "peak_dbfs": peak_dbfs,
         "silence_ratio": silence_ratio,
         "is_silent": is_silent,

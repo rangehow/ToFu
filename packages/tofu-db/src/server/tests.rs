@@ -437,7 +437,7 @@ fn validation_fence_names_its_literal_while_other_invalid_input_stays_opaque() {
             .as_deref()
             .unwrap_or("")
             .contains("private user-body"),
-        "opaque invalid-input refusal must never echo request bytes"
+        "opaque error message must never echo request values"
     );
 }
 

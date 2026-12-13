@@ -113,6 +113,38 @@ impl CommandControlClient {
         )
     }
 
+    /// Snapshot active (and optionally settled) tasks owned by `owner_id`.
+    pub fn list_active_tasks(
+        endpoint: &ControlEndpoint,
+        owner_id: u64,
+        include_settled: bool,
+    ) -> Result<Value, ControlClientError> {
+        Self::call(
+            endpoint,
+            "list_active_tasks",
+            "",
+            owner_id,
+            json!({ "includeSettled": include_settled }),
+            None,
+        )
+    }
+
+    /// Remove a settled task owned by `owner_id` from the resident registry.
+    pub fn remove_settled_task(
+        endpoint: &ControlEndpoint,
+        owner_id: u64,
+        task_id: &str,
+    ) -> Result<Value, ControlClientError> {
+        Self::call(
+            endpoint,
+            "remove_settled_task",
+            task_id,
+            owner_id,
+            json!({}),
+            None,
+        )
+    }
+
     fn call_inner(
         endpoint: &ControlEndpoint,
         method: &str,

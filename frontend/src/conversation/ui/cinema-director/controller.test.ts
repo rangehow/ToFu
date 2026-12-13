@@ -131,8 +131,10 @@ describe('cinema-director controller, categorized drawer, Video Theater & Intera
 
     // Open Video Theater Lightbox with subtitle track & adjust playback speed
     document.getElementById('launchVideo')?.click();
+    await vi.waitFor(() => {
+      expect(document.getElementById('cinemaLightbox')).toBeTruthy();
+    });
     const lb = document.getElementById('cinemaLightbox')!;
-    expect(lb).toBeTruthy();
     expect(lb.querySelector('video track[kind="subtitles"]')?.getAttribute('src')).toContain('demo.vtt');
     lb.querySelector<HTMLButtonElement>('[data-cinema-action="video-speed"][data-speed="1.5"]')?.click();
     expect(lb.querySelector<HTMLVideoElement>('video')?.playbackRate).toBe(1.5);
@@ -141,9 +143,11 @@ describe('cinema-director controller, categorized drawer, Video Theater & Intera
 
     // Open Interactive Slide Deck Studio modal, edit text + notes, and switch theme preset
     document.getElementById('launchStudio')?.click();
-    await new Promise((r) => setTimeout(r, 20));
+    await vi.waitFor(() => {
+      expect(document.getElementById('cinemaSlideStudioModal')).toBeTruthy();
+      expect(document.querySelector('[data-studio-iframe]')).toBeTruthy();
+    });
     const modal = document.getElementById('cinemaSlideStudioModal')!;
-    expect(modal).toBeTruthy();
     const iframe = modal.querySelector<HTMLIFrameElement>('[data-studio-iframe]')!;
     expect(iframe.getAttribute('sandbox')).toBe('allow-same-origin');
     expect(iframe.getAttribute('src')).toContain('/api/v4/motion/cinema/slides/page-html');
@@ -172,10 +176,237 @@ describe('cinema-director controller, categorized drawer, Video Theater & Intera
       theme_preset: 'executive_navy',
     });
 
-    // Convert PPT notes to narrated video handoff
+    // Convert PPT notes to narrated video handoff (fallback prompt when cinemaSlidesToVideo is absent)
     modal.querySelector<HTMLButtonElement>('[data-studio-action="to-narrated-video"]')?.click();
     expect(document.getElementById('cinemaSlideStudioModal')).toBeNull();
     expect(sentPrompts[0]).toContain('slides/q4.pptx');
-    expect(sentPrompts[0]).toContain('generate_speech');
+    expect(sentPrompts[0]).toContain('slides_to_video');
+  });
+
+  it('supports flicker-free page switching, miniature rail previews, chart/table/bounds/add-element editing, page ops, undo/redo, direct slides_to_video, and Video Theater subtitle redub', async () => {
+    setupDom();
+    const patchPayloads: Record<string, unknown>[] = [];
+    const videoExports: Record<string, unknown>[] = [];
+    const subtitleSaves: Record<string, unknown>[] = [];
+
+    const makeManifest = (opts?: { canUndo?: boolean; canRedo?: boolean; pageCount?: number }) => ({
+      ok: true,
+      editable: true,
+      title: 'Bilingual Pitch',
+      width: 1280,
+      height: 720,
+      slide_count: opts?.pageCount ?? 2,
+      theme_preset: 'editorial_ink',
+      history: {
+        version: 2,
+        cursor: 1,
+        total: 2,
+        can_undo: opts?.canUndo ?? true,
+        can_redo: opts?.canRedo ?? false,
+      },
+      pages: [
+        {
+          page: 1,
+          title: 'Revenue Chart',
+          layout: 'chart_insight',
+          notes: '[Host]: Revenue grew 42% YoY.',
+          elements: [
+            {
+              elementId: 'p1-chart',
+              elementType: 'chart',
+              bounds: [80, 140, 640, 420],
+              chart: {
+                chartType: 'column',
+                title: 'Quarterly Revenue',
+                categories: ['Q1', 'Q2', 'Q3'],
+                series: [{ name: 'ARR', values: [12, 18, 26] }],
+              },
+            },
+            {
+              elementId: 'p1-table',
+              elementType: 'table',
+              bounds: [760, 140, 440, 260],
+              table: {
+                rows: [
+                  ['Metric', 'Value'],
+                  ['NRR', '128%'],
+                ],
+              },
+            },
+          ],
+        },
+        {
+          page: 2,
+          title: 'Next Steps',
+          layout: 'closing',
+          notes: '[Analyst]: Ship in Q4.',
+          elements: [
+            { elementId: 'p2-title', elementType: 'text', bounds: [80, 100, 1000, 80], text: 'Next Steps' },
+          ],
+        },
+      ],
+      pptx_qa: { ok: true, slide_count: 2, issues: [] },
+    });
+
+    const api: CinemaApiFacade = {
+      cinemaFileUrl: (cid, p) => `/api/v4/motion/cinema/file?conv_id=${encodeURIComponent(cid)}&path=${encodeURIComponent(p)}`,
+      cinemaWorkspace: vi.fn(async () => ({ data: { conv_id: 'conv-1', has_deliverables: true, artifacts: [] } })),
+      cinemaApproveQuote: vi.fn(async () => ({ ok: true })),
+      cinemaSubmitTaste: vi.fn(async () => ({ ok: true })),
+      cinemaSlidesManifest: vi.fn(async () => ({ data: makeManifest() })),
+      cinemaSlidesPageHtmlUrl: (cid, p, page, rev) =>
+        `/api/v4/motion/cinema/slides/page-html?conv_id=${cid}&path=${encodeURIComponent(p)}&page=${page}&v=${rev || 1}`,
+      cinemaSlidesPatch: vi.fn(async (body) => {
+        patchPayloads.push(body);
+        return {
+          data: {
+            ok: true,
+            manifest: makeManifest({
+              canUndo: true,
+              canRedo: body.history_action === 'undo',
+            }),
+          },
+        };
+      }),
+      cinemaSlidesToVideo: vi.fn(async (body) => {
+        videoExports.push(body);
+        return {
+          data: {
+            ok: true,
+            mp4_path: 'slides/q4.mp4',
+            subtitle_vtt_path: 'slides/q4.vtt',
+          },
+        };
+      }),
+      cinemaVideoSubtitles: vi.fn(async () => ({
+        data: {
+          ok: true,
+          video_path: 'slides/q4.mp4',
+          vtt_path: 'slides/q4.vtt',
+          can_redub: true,
+          cues: [
+            { index: 1, page: 1, speaker: 'Host', start_s: 0.0, end_s: 3.5, text: 'Revenue grew 42% YoY.' },
+            { index: 2, page: 2, speaker: 'Analyst', start_s: 3.5, end_s: 6.2, text: 'Ship in Q4.' },
+          ],
+        },
+      })),
+      cinemaVideoSubtitlesSave: vi.fn(async (body) => {
+        subtitleSaves.push(body);
+        return {
+          data: {
+            ok: true,
+            subtitles: {
+              ok: true,
+              can_redub: true,
+              cues: body.cues,
+            },
+          },
+        };
+      }),
+    };
+
+    const ctrl = createCinemaDirectorController({
+      getConvId: () => 'conv-1',
+      getApi: () => api,
+      sendPrompt: () => {},
+      fillPrompt: () => {},
+      showToast: () => {},
+    });
+    ctrl.install(document);
+
+    // Open Slide Studio (lazy dynamic import)
+    document.getElementById('launchStudio')?.click();
+    await vi.waitFor(() => {
+      expect(document.getElementById('cinemaSlideStudioModal')).toBeTruthy();
+      expect(document.querySelector('[data-studio-iframe]')).toBeTruthy();
+    });
+    const modal = document.getElementById('cinemaSlideStudioModal')!;
+
+    // Miniature preview iframes exist in the rail
+    expect(modal.querySelectorAll('.slide-studio-thumb-iframe').length).toBe(2);
+
+    // Flicker-free page switch: header & stage iframe node identity stays intact (no shell.innerHTML wipe)
+    const headerBefore = modal.querySelector('.slide-studio-header');
+    const iframeBefore = modal.querySelector('[data-studio-iframe]');
+    modal.querySelector<HTMLButtonElement>('[data-studio-action="select-page"][data-page="2"]')?.click();
+    expect(modal.querySelector('.slide-studio-header')).toBe(headerBefore);
+    expect(modal.querySelector('[data-studio-iframe]')).toBe(iframeBefore);
+    expect(modal.querySelector('[data-studio-page-counter]')?.textContent).toBe('2 / 2');
+
+    // Switch back to page 1 and edit native chart + geometry bounds
+    modal.querySelector<HTMLButtonElement>('[data-studio-action="select-page"][data-page="1"]')?.click();
+    const chartTitle = modal.querySelector<HTMLInputElement>('[data-studio-chart-title]')!;
+    chartTitle.value = 'FY26 Revenue';
+    const chartSeries = modal.querySelector<HTMLTextAreaElement>('[data-studio-chart-series]')!;
+    chartSeries.value = 'ARR: 15, 22, 34';
+    const boundW = modal.querySelector<HTMLInputElement>('[data-studio-bound="w"]')!;
+    boundW.value = '700';
+    modal.querySelector<HTMLButtonElement>('[data-studio-action="save-page"]')?.click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(patchPayloads[0]).toMatchObject({
+      page: 1,
+      ops: [
+        expect.objectContaining({ op: 'set_bounds', target: 'p1-chart', bounds: [80, 140, 700, 420] }),
+        expect.objectContaining({
+          op: 'set_chart',
+          target: 'p1-chart',
+          chart: expect.objectContaining({
+            title: 'FY26 Revenue',
+            series: [{ name: 'ARR', values: [15, 22, 34] }],
+          }),
+        }),
+      ],
+    });
+
+    // Select table element, add a row, edit cell, and save
+    const elSelect = modal.querySelector<HTMLSelectElement>('[data-studio-el-select]')!;
+    elSelect.value = 'p1-table';
+    elSelect.dispatchEvent(new Event('change'));
+    modal.querySelector<HTMLButtonElement>('[data-studio-action="table-add-row"]')?.click();
+    const newCell = modal.querySelector<HTMLInputElement>('[data-table-r="2"][data-table-c="0"]')!;
+    newCell.value = 'GM';
+    modal.querySelector<HTMLButtonElement>('[data-studio-action="save-page"]')?.click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(patchPayloads[1]).toMatchObject({
+      page: 1,
+      ops: [expect.objectContaining({ op: 'set_table', target: 'p1-table' })],
+    });
+
+    // Add a new shape element, add a page, and Undo
+    modal.querySelector<HTMLButtonElement>('[data-studio-action="add-el"][data-el-type="shape"]')?.click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(patchPayloads[2]).toMatchObject({ ops: [{ op: 'add_element', elementType: 'shape' }] });
+
+    modal.querySelector<HTMLButtonElement>('[data-studio-action="add-page"]')?.click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(patchPayloads[3]).toMatchObject({ page_ops: [expect.objectContaining({ op: 'add_page' })] });
+
+    modal.querySelector<HTMLButtonElement>('[data-studio-action="undo"]')?.click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(patchPayloads[4]).toMatchObject({ history_action: 'undo' });
+
+    // One-click deterministic slides_to_video export -> automatically opens Video Theater with subtitle editor
+    modal.querySelector<HTMLButtonElement>('[data-studio-action="to-narrated-video"]')?.click();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(videoExports[0]).toMatchObject({ conv_id: 'conv-1', path: 'slides/q4.pptx', tts_backend: 'auto' });
+    expect(document.getElementById('cinemaSlideStudioModal')).toBeNull();
+
+    await vi.waitFor(() => {
+      expect(document.getElementById('cinemaLightbox')).toBeTruthy();
+      expect(document.querySelector('[data-cue-input="0"]')).toBeTruthy();
+    });
+    const theater = document.getElementById('cinemaLightbox')!;
+    const cueInput = theater.querySelector<HTMLTextAreaElement>('[data-cue-input="0"]')!;
+    expect(cueInput.value).toContain('Revenue grew 42%');
+    cueInput.value = 'Revenue accelerated 45% YoY.';
+
+    // Save subtitles + incremental re-dub
+    theater.querySelector<HTMLButtonElement>('[data-theater-action="redub-subs"]')?.click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(subtitleSaves[0]).toMatchObject({
+      conv_id: 'conv-1',
+      path: 'slides/q4.mp4',
+      redub: true,
+    });
   });
 });

@@ -142,6 +142,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "paper_search"
         | "paper_read"
         | "paper_cite"
+        | "paper_audit"
         | "research_search"
         | "research_status"
         | "channels_list"
@@ -206,7 +207,8 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "generate_image"
         | "generate_video"
         | "generate_audio_stem"
-        | "generate_speech" => Some(ToolRoute::Native),
+        | "generate_speech"
+        | "slides_to_video" => Some(ToolRoute::Native),
 
         // ── Native filesystem, search, shell, patch, git, LSP, repo_map, PTC gateway ──
         "read_file" | "read_files" | "write_file" | "edit_file" | "multi_edit" | "delete_file"
@@ -321,8 +323,14 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
             op: "skills_manage",
         }),
 
-        // ── Paper & academic (`tofu-paper`) ───────────────────────────────────
-        "paper_build" => Some(ToolRoute::Native),
+        // ── Paper & academic (`tofu-paper` + native Paper Studio) ────────────
+        "paper_build"
+        | "paper_frame"
+        | "paper_figure"
+        | "paper_table"
+        | "paper_algorithm"
+        | "paper_compile"
+        | "paper_audit" => Some(ToolRoute::Native),
         "paper_search" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Paper,
             op: "paper_search",
@@ -339,7 +347,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
             domain: DomainKind::Paper,
             op: "paper_review",
         }),
-        "paper_write" | "paper_compile" | "produce_paper" => Some(ToolRoute::DomainCli {
+        "paper_write" | "produce_paper" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Paper,
             op: "paper_compile",
         }),
@@ -380,6 +388,10 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         "restyle_slides" => Some(ToolRoute::DomainCli {
             domain: DomainKind::MediaStudio,
             op: "restyle_slides",
+        }),
+        "revert_slides" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::MediaStudio,
+            op: "revert_slides",
         }),
         "slides_qa" | "slides_inspect" => Some(ToolRoute::DomainCli {
             domain: DomainKind::MediaStudio,

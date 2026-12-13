@@ -82,26 +82,48 @@ impl Drop for FixtureNode {
     }
 }
 
+/// Locate a locally built `tofu-node` binary for the real-binary certification
+/// tests: honors `TOFU_TEST_NATIVE_NODE_BINARY` first and otherwise checks the
+/// workspace `target/{debug,release}/tofu-node` build outputs.
+pub(super) fn resolve_native_node_binary() -> std::ffi::OsString {
+    if let Some(explicit) = std::env::var_os("TOFU_TEST_NATIVE_NODE_BINARY") {
+        if !explicit.is_empty() {
+            return explicit;
+        }
+    }
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let exe = format!("tofu-node{}", std::env::consts::EXE_SUFFIX);
+    for profile in ["debug", "release"] {
+        let candidate = workspace.join("target").join(profile).join(&exe);
+        if candidate.is_file() {
+            return candidate.into_os_string();
+        }
+    }
+    panic!(
+        "real tofu-node binary not found; set TOFU_TEST_NATIVE_NODE_BINARY or run `cargo build -p tofu-node`"
+    );
+}
+
 #[tokio::test]
-#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
+#[ignore = "real tofu-node binary certification; set TOFU_TEST_NATIVE_NODE_BINARY or build target/{debug,release}/tofu-node and run with --ignored"]
 async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
     exercise_native_workspace_migration(false, false).await;
 }
 
 #[tokio::test]
-#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
+#[ignore = "real tofu-node binary certification; set TOFU_TEST_NATIVE_NODE_BINARY or build target/{debug,release}/tofu-node and run with --ignored"]
 async fn native_workspace_migration_registers_an_advertised_destination_at_cutover() {
     exercise_native_workspace_migration(true, false).await;
 }
 
 #[tokio::test]
-#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
+#[ignore = "real tofu-node binary certification; set TOFU_TEST_NATIVE_NODE_BINARY or build target/{debug,release}/tofu-node and run with --ignored"]
 async fn native_workspace_migration_approves_execution_in_the_same_cutover() {
     exercise_native_workspace_migration(true, true).await;
 }
 
 async fn exercise_native_workspace_migration(register_on_move: bool, execution_on_move: bool) {
-    let binary = std::env::var_os("TOFU_TEST_NATIVE_NODE_BINARY").unwrap();
+    let binary = resolve_native_node_binary();
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().join("home-workspace");
     let target = scratch.path().join("native-workspace");
@@ -1124,6 +1146,551 @@ async fn exercise_native_workspace_migration(register_on_move: bool, execution_o
     );
 
     drop(node);
+    let _ = shutdown.send(());
+    let _ = server.await;
+}
+
+/// Hermetic non-ignored protocol test exercising the full `FrontHost` <->
+/// `desktop_domain` native workspace wire path (`/api/desktop/poll`,
+/// `tofu.node-manifest/v1`, `/api/desktop/workspace-stream/{id}` GET + PUT,
+/// `register_workspace`, `move_workspace` import/export, and local relay
+/// `workspace_list` / `workspace_read`) using an in-process mock paired node.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hermetic_mock_node_workspace_migration_read_and_export() {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Empty, Full};
+    use hyper_util::rt::TokioIo;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tofu_resource_fabric::{
+        migration::{export_tree, import_tree, list_directory, read_file_prefix, tree_version},
+        native_workspace::{
+            NativeWorkspaceCommand, NativeWorkspaceList, NativeWorkspaceRead, EXPORT, FEATURE,
+            IMPORT, LIST, LIST_FEATURE, READ, READ_FEATURE, STREAM_PREFIX, VERSION,
+        },
+    };
+
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("home-workspace");
+    let target = scratch.path().join("native-workspace");
+    let returned = scratch.path().join("returned-home-workspace");
+    let data = scratch.path().join("server-data");
+    for root in [&source, &target, &data] {
+        std::fs::create_dir(root).unwrap();
+    }
+    let payload: Vec<u8> = (0..128 * 1024)
+        .map(|position| (position % 251) as u8)
+        .collect();
+    std::fs::write(source.join("payload.bin"), &payload).unwrap();
+
+    let store = Wave7MockStore::new();
+    {
+        let mut records = store.records.lock().unwrap();
+        records.insert(
+            ("desktop.node.v1".into(), "1:fixture-native".into()),
+            (
+                json!({
+                    "version":1,"owner":1,"nodeId":"fixture-native","state":"active",
+                    "credentialId":"fixture-bridge","name":"Native fixture"
+                }),
+                1,
+            ),
+        );
+        records.insert(
+            ("desktop.device_policy.v1".into(), "1".into()),
+            (
+                json!({
+                    "version":1,"owner":1,"defaults":{"computer":null,"server":null,"browser":null},
+                    "ceilings":{"fixture-native":{"write":true,"exec":false,"gui":false,"egress":false,"codex_login":false}}
+                }),
+                1,
+            ),
+        );
+        records.insert(
+            ("resource_fabric_config".into(), "1".into()),
+            (
+                json!({
+                    "home_roots":[
+                        {"resource_id":"home-workspace","name":"Home","path":source,"filesystem_id":"home-volume"},
+                        {"resource_id":"returned-volume","name":"Returned","path":returned,"filesystem_id":"returned-volume"}
+                    ],
+                    "grants":[
+                        {"id":"home-access","node_id":"home","resource_id":"home-workspace","capabilities":["workspace.read","workspace.search","workspace.write"]},
+                        {"id":"returned-access","node_id":"home","resource_id":"returned-volume","capabilities":["workspace.read","workspace.search","workspace.write"]}
+                    ],
+                    "workspaces":[{"id":"fixture-project","name":"Fixture","bindings":[
+                        {"alias":"files","node_id":"home","resource_id":"home-workspace","mode":"read_write","primary":true}
+                    ]}]
+                }),
+                1,
+            ),
+        );
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let gate = Arc::new(AuthGate::with_policy(
+        Arc::new(TestValidator {
+            tokens: HashMap::from([
+                (
+                    "fixture-admin-token".into(),
+                    personal_principal(1, "fixture-admin", &["admin"]),
+                ),
+                (
+                    "fixture-bridge-token".into(),
+                    personal_principal(1, "fixture-bridge", &["agents:bridge"]),
+                ),
+                (
+                    "other-bridge-token".into(),
+                    personal_principal(1, "other-bridge", &["agents:bridge"]),
+                ),
+            ]),
+        }),
+        AuthMode::MultiUser,
+        false,
+    ));
+    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data);
+    let _relay =
+        tofu_front_host::resource_egress::Listener::bind(&data, 1, Arc::clone(&routes), |pid| {
+            pid == std::process::id()
+        })
+        .unwrap();
+    let host = FrontHost::new(Config {
+        listen: address,
+        static_root: scratch.path().into(),
+        index_file: scratch.path().join("index.html"),
+    })
+    .unwrap()
+    .with_auth(gate)
+    .with_native_routes(routes);
+    let (shutdown, shutting_down) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let _ = serve(listener, host, shutting_down).await;
+    });
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let bridge_headers = [
+        ("X-Bridge-Secret", "fixture-bridge-token"),
+        ("Content-Type", "application/json"),
+    ];
+    let initial_agent = json!({
+        "agent_id": "fixture-native",
+        "protocol_version": 3,
+        "execution_slots": 0,
+        "active_command_ids": [],
+        "protocol_features": {
+            "resource_manifest": 1,
+            (FEATURE): 1,
+            (READ_FEATURE): 1,
+            (LIST_FEATURE): 1,
+        },
+        "capabilities": { "write": true, "exec": false },
+        "manifest": {
+            "schema": "tofu.node-manifest/v1",
+            "node": {
+                "id": "fixture-native",
+                "name": "Native fixture",
+                "kind": "server",
+                "platform": "linux",
+                "architecture": "x86_64",
+                "boot_id": "mock-boot-1",
+            },
+            "protocol": {
+                "bridge_version": 1,
+                "features": { "resource_manifest": 1, "workspace_transfer": 1 },
+            },
+            "inventory": {
+                "generation": 1,
+                "discovery_state": "complete",
+                "discovery_source": "native",
+                "collected_at": now,
+                "ttl_seconds": 300,
+            },
+            "storage": {
+                "roots": [{
+                    "id": "fixture-native.destination",
+                    "name": "destination",
+                    "path": target,
+                    "access": "read_write",
+                    "filesystem_id": "native-volume",
+                }]
+            }
+        }
+    });
+    let poll_body = json!({"agent": initial_agent, "results": [], "streams": []});
+    let (status, _, first_poll) = send_raw(
+        address,
+        "POST",
+        "/api/desktop/poll",
+        &bridge_headers,
+        poll_body.to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 200, "{first_poll}");
+    assert_eq!(
+        first_poll["manifest_resync_required"], false,
+        "{first_poll}"
+    );
+
+    let admin = [
+        ("Authorization", "Bearer fixture-admin-token"),
+        ("Content-Type", "application/json"),
+    ];
+    let collection = "/api/v4/resources/changes";
+
+    // 1. Discovery surfaces the advertised root without leaking host path.
+    let (status, _, catalog) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
+    assert_eq!(status, 200, "{catalog}");
+    let offered = &catalog["data"]["resource_center"]["discovered"]["workspaces"][0];
+    assert_eq!(offered["node_id"], "fixture-native");
+    assert_eq!(offered["directory_id"], "fixture-native.destination");
+    assert!(!offered.to_string().contains(target.to_str().unwrap()));
+
+    // 2. Registering an unadvertised path fails closed with 400.
+    let bad_adopt = json!({
+        "operation": "register_workspace",
+        "name": "Wrong destination",
+        "workspace_root": scratch.path().join("other-share"),
+        "workspace_write": true,
+        "native": {
+            "node_id": "fixture-native",
+            "root_id": "fixture-native.destination",
+            "filesystem_id": "native-volume",
+        }
+    });
+    let (status, _, draft) = send_raw(
+        address,
+        "POST",
+        collection,
+        &admin,
+        bad_adopt.to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 201, "{draft}");
+    let bad_confirm = format!(
+        "{collection}/{}/confirm",
+        draft["data"]["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        send_raw(address, "POST", &bad_confirm, &admin, b"{}")
+            .await
+            .0,
+        400
+    );
+
+    // 3. Register the advertised native workspace root cleanly.
+    let adopt = json!({
+        "operation": "register_workspace",
+        "paired_workspace": {
+            "node": "Native fixture",
+            "directory_id": "fixture-native.destination",
+            "name": "Project destination",
+            "workspace_write": true,
+        }
+    });
+    let (status, _, draft) = send_raw(
+        address,
+        "POST",
+        collection,
+        &admin,
+        adopt.to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 201, "{draft}");
+    let confirm = format!(
+        "{collection}/{}/confirm",
+        draft["data"]["id"].as_str().unwrap()
+    );
+    let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["data"]["state"], "applied");
+
+    // 4. Unauthorized stream endpoint probes fail closed (401 without secret, 404 with wrong bridge).
+    let fake_stream = format!("{STREAM_PREFIX}00000000000000000000000000000000");
+    assert_eq!(
+        send_raw(address, "GET", &fake_stream, &[], b"").await.0,
+        401
+    );
+    assert_eq!(
+        send_raw(
+            address,
+            "GET",
+            &fake_stream,
+            &[("X-Bridge-Secret", "other-bridge-token")],
+            b"",
+        )
+        .await
+        .0,
+        404
+    );
+
+    // 5. Start in-process mock paired node worker handling VERSION, IMPORT, LIST, READ, EXPORT.
+    let stop_node = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop_node);
+    let worker_target = target.clone();
+    let seen_commands = Arc::new(Mutex::new(Vec::<String>::new()));
+    let worker_seen = Arc::clone(&seen_commands);
+    let mock_node = tokio::spawn(async move {
+        let mut steady_agent = initial_agent;
+        steady_agent.as_object_mut().unwrap().remove("manifest");
+        let mut pending_results: Vec<Value> = Vec::new();
+        while !worker_stop.load(Ordering::Acquire) {
+            let results = std::mem::take(&mut pending_results);
+            let body = json!({"agent": steady_agent, "results": results, "streams": []});
+            let (status, _, reply) = send_raw(
+                address,
+                "POST",
+                "/api/desktop/poll",
+                &[
+                    ("X-Bridge-Secret", "fixture-bridge-token"),
+                    ("Content-Type", "application/json"),
+                ],
+                body.to_string().as_bytes(),
+            )
+            .await;
+            assert_eq!(status, 200, "{reply}");
+            let commands = reply["commands"].as_array().cloned().unwrap_or_default();
+            if commands.is_empty() {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            for cmd in commands {
+                let id = cmd["id"].as_str().unwrap().to_owned();
+                let kind = cmd["type"].as_str().unwrap().to_owned();
+                worker_seen.lock().unwrap().push(kind.clone());
+                let params = cmd["params"].clone();
+                let result = match kind.as_str() {
+                    VERSION => {
+                        let _parsed: NativeWorkspaceCommand =
+                            serde_json::from_value(params).unwrap();
+                        if !worker_target.exists() {
+                            json!({"missing": true})
+                        } else {
+                            let ver = tree_version(&worker_target).unwrap();
+                            json!({"version": ver})
+                        }
+                    }
+                    IMPORT => {
+                        let parsed: NativeWorkspaceCommand =
+                            serde_json::from_value(params).unwrap();
+                        let expected = parsed.expected.expect("import expected version");
+                        let stream = TcpStream::connect(address).await.unwrap();
+                        let (mut sender, conn) =
+                            hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                                .await
+                                .unwrap();
+                        tokio::spawn(async move {
+                            let _ = conn.await;
+                        });
+                        let req = http::Request::builder()
+                            .method(Method::GET)
+                            .uri(format!("{STREAM_PREFIX}{id}"))
+                            .header("Host", "localhost")
+                            .header("X-Bridge-Secret", "fixture-bridge-token")
+                            .body(Empty::<Bytes>::new())
+                            .unwrap();
+                        let resp = sender.send_request(req).await.unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        let raw = resp.into_body().collect().await.unwrap().to_bytes();
+                        let target_for_import = worker_target.clone();
+                        let ver = tokio::task::spawn_blocking(move || {
+                            import_tree(&target_for_import, &expected, std::io::Cursor::new(raw))
+                        })
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        json!({"version": ver})
+                    }
+                    EXPORT => {
+                        let parsed: NativeWorkspaceCommand =
+                            serde_json::from_value(params).unwrap();
+                        let expected = parsed.expected.expect("export expected version");
+                        let target_for_export = worker_target.clone();
+                        let expected_clone = expected.clone();
+                        let raw = tokio::task::spawn_blocking(move || {
+                            let mut buf = Vec::new();
+                            export_tree(&target_for_export, &expected_clone, &mut buf)?;
+                            Ok::<_, std::io::Error>(buf)
+                        })
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        let stream = TcpStream::connect(address).await.unwrap();
+                        let (mut sender, conn) =
+                            hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                                .await
+                                .unwrap();
+                        tokio::spawn(async move {
+                            let _ = conn.await;
+                        });
+                        let req = http::Request::builder()
+                            .method(Method::PUT)
+                            .uri(format!("{STREAM_PREFIX}{id}"))
+                            .header("Host", "localhost")
+                            .header("X-Bridge-Secret", "fixture-bridge-token")
+                            .body(Full::new(Bytes::from(raw)))
+                            .unwrap();
+                        let resp = sender.send_request(req).await.unwrap();
+                        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+                        json!({"version": expected})
+                    }
+                    LIST => {
+                        let parsed: NativeWorkspaceList = serde_json::from_value(params).unwrap();
+                        let target_for_list = worker_target.clone();
+                        let prefix = tokio::task::spawn_blocking(move || {
+                            list_directory(&target_for_list, &parsed.directory)
+                        })
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        let mut encoded = prefix.header().to_vec();
+                        encoded.extend_from_slice(&prefix.bytes);
+                        let stream = TcpStream::connect(address).await.unwrap();
+                        let (mut sender, conn) =
+                            hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                                .await
+                                .unwrap();
+                        tokio::spawn(async move {
+                            let _ = conn.await;
+                        });
+                        let req = http::Request::builder()
+                            .method(Method::PUT)
+                            .uri(format!("{STREAM_PREFIX}{id}"))
+                            .header("Host", "localhost")
+                            .header("X-Bridge-Secret", "fixture-bridge-token")
+                            .body(Full::new(Bytes::from(encoded)))
+                            .unwrap();
+                        let resp = sender.send_request(req).await.unwrap();
+                        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+                        json!({"read": true})
+                    }
+                    READ => {
+                        let parsed: NativeWorkspaceRead = serde_json::from_value(params).unwrap();
+                        let target_for_read = worker_target.clone();
+                        let prefix = tokio::task::spawn_blocking(move || {
+                            read_file_prefix(&target_for_read, &parsed.file)
+                        })
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        let mut encoded = prefix.header().to_vec();
+                        encoded.extend_from_slice(&prefix.bytes);
+                        let stream = TcpStream::connect(address).await.unwrap();
+                        let (mut sender, conn) =
+                            hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                                .await
+                                .unwrap();
+                        tokio::spawn(async move {
+                            let _ = conn.await;
+                        });
+                        let req = http::Request::builder()
+                            .method(Method::PUT)
+                            .uri(format!("{STREAM_PREFIX}{id}"))
+                            .header("Host", "localhost")
+                            .header("X-Bridge-Secret", "fixture-bridge-token")
+                            .body(Full::new(Bytes::from(encoded)))
+                            .unwrap();
+                        let resp = sender.send_request(req).await.unwrap();
+                        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+                        json!({"read": true})
+                    }
+                    other => panic!("unexpected mock node command {other}"),
+                };
+                pending_results.push(json!({"id": id, "error": null, "result": result}));
+            }
+        }
+    });
+
+    // 6. Migrate workspace Home -> Mock Paired Node (exercises VERSION + IMPORT stream GET).
+    let move_to_node = json!({
+        "operation": "move_workspace",
+        "workspace_id": "fixture-project",
+        "target_resource_id": "fixture-native.destination",
+    });
+    let (status, _, draft) = send_raw(
+        address,
+        "POST",
+        collection,
+        &admin,
+        move_to_node.to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 201, "{draft}");
+    let confirm = format!(
+        "{collection}/{}/confirm",
+        draft["data"]["id"].as_str().unwrap()
+    );
+    let (status, _, receipt) = tokio::time::timeout(
+        Duration::from_secs(10),
+        send_raw(address, "POST", &confirm, &admin, b"{}"),
+    )
+    .await
+    .expect("mock node import timed out");
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["data"]["state"], "applied", "{receipt}");
+    assert_eq!(
+        receipt["data"]["workspace_migration"]["version"]["bytes"],
+        payload.len()
+    );
+    assert_eq!(std::fs::read(target.join("payload.bin")).unwrap(), payload);
+
+    // 7. Remove Home copy and verify LIST + READ route over the paired stream & reject foreign owner.
+    std::fs::remove_file(source.join("payload.bin")).unwrap();
+    assert_eq!(
+        list_workspace_paths(&data, 1, "tofu://workspace/fixture-project/files/")
+            .await
+            .unwrap(),
+        ["payload.bin"]
+    );
+    let prefix = read_fixture_workspace(&data, 1).await.unwrap();
+    assert_eq!(prefix.total_bytes, payload.len() as u64);
+    assert_eq!(prefix.bytes, payload);
+    assert!(read_fixture_workspace(&data, 2).await.is_err());
+
+    // 8. Migrate workspace Mock Paired Node -> Returned Home root (exercises EXPORT stream PUT).
+    let move_back = json!({
+        "operation": "move_workspace",
+        "workspace_id": "fixture-project",
+        "target_resource_id": "returned-volume",
+    });
+    let (status, _, draft) = send_raw(
+        address,
+        "POST",
+        collection,
+        &admin,
+        move_back.to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 201, "{draft}");
+    let confirm = format!(
+        "{collection}/{}/confirm",
+        draft["data"]["id"].as_str().unwrap()
+    );
+    let (status, _, receipt) = tokio::time::timeout(
+        Duration::from_secs(10),
+        send_raw(address, "POST", &confirm, &admin, b"{}"),
+    )
+    .await
+    .expect("mock node export timed out");
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["data"]["state"], "applied", "{receipt}");
+    assert_eq!(
+        std::fs::read(returned.join("payload.bin")).unwrap(),
+        payload
+    );
+
+    let cmds = seen_commands.lock().unwrap().clone();
+    assert!(cmds.iter().any(|c| c == VERSION), "cmds={cmds:?}");
+    assert!(cmds.iter().any(|c| c == IMPORT), "cmds={cmds:?}");
+    assert!(cmds.iter().any(|c| c == LIST), "cmds={cmds:?}");
+    assert!(cmds.iter().any(|c| c == READ), "cmds={cmds:?}");
+    assert!(cmds.iter().any(|c| c == EXPORT), "cmds={cmds:?}");
+
+    stop_node.store(true, Ordering::Release);
+    let _ = mock_node.await;
     let _ = shutdown.send(());
     let _ = server.await;
 }

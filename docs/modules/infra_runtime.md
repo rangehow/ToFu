@@ -923,6 +923,14 @@ still comes from `manager_reload_candidates()`) applies two rules:
    refused, so a freshly published candidate reporting the same generation is
    still adopted.
 
+Residual limit, stated so it is not mistaken for coverage: selection judges a
+candidate by its PATH, because the only verb a candidate manager answers is
+`source-fingerprint`. A debug build copied into
+`data/releases/manager-current/tofu-manager` is therefore selectable — it is
+published by path. That image is caught only after it serves, by
+`/health.executable.profile` and the `debug-build` `ServingRelation` above.
+Closing it would take a profile-reporting verb on the candidate.
+
 The refusal is surfaced, not just returned: `POST /reload` answers `409` with
 `message` = the full sentence and a `refusal` object, and the same refusal stays
 readable on `/health` (`reload.lastRefusal`, plus `reload.devHost`,

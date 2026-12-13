@@ -10,201 +10,161 @@ pub mod schemas;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::engine::general_purpose::STANDARD as B64;
-    use base64::Engine;
     use serde_json::json;
 
     #[test]
-    fn schemas_validate_all_four_contracts() {
-        assert!(schemas::is_valid_system_facts(&json!({
-            "os": "linux",
-            "release": "6.8",
-            "arch": "x86_64",
-            "shells": {"available": ["sh"], "default": "sh"}
-        })));
-        assert!(!schemas::is_valid_system_facts(&json!({
-            "os": "freebsd",
-            "shells": {"available": ["sh"], "default": "sh"}
-        })));
-
-        let err = schemas::validate_device_policy(
-            &json!({"expected_revision": 0, "tiers": {"read": false}}),
-            "CeilingRequest",
+    fn pairing_record_passes_node_registry_schema_through_redeem_and_sweep() {
+        let pairing_id = "pr-abcdef0123456789abcdef0123456789";
+        let record = pairing::dispatch(
+            "desktop_pairing_build_record",
+            &json!({
+                "owner": 7,
+                "account_user_id": "user-7",
+                "tenant_id": "tenant-1",
+                "pairing_id": pairing_id,
+                "expires_at": 1_700_001_000.0,
+                "code": "PAIR-9999",
+                "link_secret": "secret-link",
+            }),
         )
-        .unwrap_err();
-        assert!(err
-            .message
-            .starts_with("Invalid device policy CeilingRequest (tiers.read):"));
+        .expect("build pairing record");
+        schemas::validate_node_registry(&record, "pairingRecord")
+            .expect("built pairing record must conform to node_registry schema");
 
-        let err = schemas::validate_device_wait(
-            &json!({"device": "", "reason": "hi"}),
-            "awaitDeviceArguments",
+        let digest = pairing::dispatch(
+            "desktop_pairing_digest",
+            &json!({"kind": "code", "secret": "PAIR-9999"}),
         )
-        .unwrap_err();
-        assert!(err
-            .message
-            .starts_with("Invalid device wait awaitDeviceArguments (device):"));
-
-        let err =
-            schemas::validate_node_registry(&json!({"name": ""}), "renameRequest").unwrap_err();
-        assert!(err
-            .message
-            .starts_with("Invalid node registry renameRequest (name):"));
+        .unwrap();
+        let redeemed = pairing::dispatch(
+            "desktop_pairing_consume_transition",
+            &json!({
+                "kind": "code",
+                "digest": digest,
+                "now": 1_700_000_500.0,
+                "node_id": "node-laptop",
+                "value": record,
+            }),
+        )
+        .expect("consume pairing");
+        assert_eq!(redeemed["matched"], json!(true));
+        schemas::validate_node_registry(&redeemed["value"], "pairingRecord")
+            .expect("redeemed record must remain schema-valid");
     }
 
     #[test]
-    fn bridge_format_and_take_pending() {
-        let out = bridge::dispatch(
-            "desktop_bridge_format_result",
-            &json!({
-                "cmd_type": "desktop_list_files",
-                "result": {
-                    "file_receipts_version": 1,
-                    "output": {
-                        "path": "/tmp",
-                        "entries": [
-                            {"name": "dir1", "type": "dir"},
-                            {"name": "a.txt", "type": "file", "size": 123456}
-                        ],
-                        "total": 2
-                    }
-                }
-            }),
+    fn wait_record_lifecycle_validates_against_device_waits_contract_schema() {
+        let device_key = device_waits::dispatch(
+            "desktop_waits_device_key",
+            &json!({"kind": "id", "value": "agent-1"}),
         )
         .unwrap();
-        assert_eq!(
-            out,
-            json!("Directory: /tmp (2 entries)\n  dir1/\n  a.txt (123,456 bytes)")
-        );
+        let wait = device_waits::dispatch(
+            "desktop_waits_build_records",
+            &json!({
+                "kind": "wait",
+                "owner": 7,
+                "wait_id": "dw-1",
+                "conversation_id": "conv-1",
+                "device": {"selector": "Laptop", "agentId": "agent-1", "name": "Laptop", "key": device_key},
+                "reason": "run integration suite",
+                "wake": {"toolsConfig": {}, "overrides": {}},
+                "source": {"taskId": "task-1", "turnId": "turn-1"},
+                "created_at": 1_700_000_000_000i64,
+            }),
+        )
+        .expect("build wait");
+        schemas::validate_device_wait(&wait, "wait").expect("wait conforms to schema");
 
-        let plan = bridge::dispatch(
-            "desktop_bridge_take_pending_plan",
+        let plan = device_waits::dispatch(
+            "desktop_waits_deliver_plan",
+            &json!({
+                "disposition": "started",
+                "wait_id": "dw-1",
+                "command_id": "device-wait:abc",
+                "now_ms": 1_700_000_060_000i64,
+                "connection": {"agent_id": "agent-1", "connection_epoch": 1, "connected_at": 1_700_000_050.0},
+            }),
+        )
+        .expect("deliver plan");
+        let closed = device_waits::dispatch(
+            "desktop_waits_close_transition",
+            &json!({
+                "current": wait,
+                "state": plan["state"],
+                "closed_at": 1_700_000_060_000i64,
+                "close_reason": plan["close_reason"],
+                "delivery": plan["delivery"],
+            }),
+        )
+        .expect("close wait");
+        assert_eq!(closed["changed"], json!(true));
+        schemas::validate_device_wait(&closed["record"], "wait")
+            .expect("delivered wait conforms to schema");
+    }
+
+    #[test]
+    fn bridge_registered_agent_projects_valid_system_facts_and_gating() {
+        let reg = bridge::dispatch(
+            "desktop_bridge_register_agent_merge",
             &json!({
                 "agent_id": "a1",
                 "user_id": "7",
-                "home_tiers": {"read": true, "write": false, "exec": false, "gui": false, "egress": false, "codex_login": false},
+                "key_id": "k1",
                 "now": 100.0,
                 "connected_window_s": 15.0,
-                "command_ttl_s": 90.0,
-                "command_batch_limit": 256,
-                "protocol_version": 3,
-                "agents": {"a1": {"user_id": "7", "last_seen": 99.0, "protocol_version": 3, "active_command_ids": []}},
-                "commands": [
-                    {"id": "c1", "type": "desktop_list_files", "params": {}, "user_id": "7", "target_agent_id": "a1", "created_at": 98.0, "event_set": false},
-                    {"id": "c2", "type": "egress_cancel", "params": {}, "user_id": "7", "target_agent_id": "a1", "created_at": 99.0, "event_set": false},
-                    {"id": "c3", "type": "desktop_write_file", "params": {}, "user_id": "7", "target_agent_id": "a1", "created_at": 99.0, "event_set": false}
-                ]
+                "meta": {
+                    "name": "DevBox",
+                    "protocol_version": 3,
+                    "capabilities": {"write": true},
+                    "system": {"os": "linux", "release": "6.8", "arch": "x86_64", "shells": {"available": ["sh"], "default": "sh"}},
+                },
+            }),
+        )
+        .expect("register agent");
+        assert!(schemas::is_valid_system_facts(&reg["record"]["system"]));
+        let refusal = bridge::dispatch(
+            "desktop_bridge_permission_refusal",
+            &json!({
+                "cmd_type": "desktop_write_file",
+                "agent": reg["record"],
+                "home_tiers": {"read": true, "write": false},
             }),
         )
         .unwrap();
-        assert_eq!(plan["pending"][0]["id"], json!("c2"));
-        assert_eq!(plan["pending"][1]["id"], json!("c1"));
-        assert_eq!(plan["pending"][1]["deadline_enforced"], json!(false));
-        assert_eq!(plan["withdrawn"][0]["id"], json!("c3"));
+        assert!(refusal
+            .as_str()
+            .unwrap()
+            .contains("PUT /api/v4/devices/a1/ceiling"));
     }
 
     #[test]
-    fn adapter_bundle_and_status() {
-        let res = adapter::dispatch(
+    fn adapter_bundle_provisions_ready_provider_and_reconciles_model_drift() {
+        let built = adapter::dispatch(
             "desktop_adapter_provider_bundle",
             &json!({
                 "agent_id": "agent-123456",
                 "agent_name": "box",
                 "port": 8317,
                 "model_ids": ["gpt-5", "claude-opus"],
-                "unknown_context_budget": 128000
+                "unknown_context_budget": 128000,
             }),
         )
-        .unwrap();
-        let bundle = &res["bundle"];
-        assert_eq!(
-            bundle["providers"][0]["provider_id"],
-            json!("adapter_agent-12")
-        );
-        assert_eq!(
-            bundle["offerings"][0]["pending_model_id"],
-            json!("claude-opus")
-        );
+        .expect("build bundle");
         let status = adapter::dispatch(
             "desktop_adapter_provider_status",
-            &json!({"agent_id": "agent-123456", "document": bundle}),
+            &json!({"agent_id": "agent-123456", "document": built["bundle"]}),
         )
-        .unwrap();
+        .expect("eval status");
         assert_eq!(status["provider_ready"], json!(true));
         assert_eq!(status["model_count"], json!(2));
-    }
 
-    #[test]
-    fn pairing_and_waits_smoke() {
-        let reply = pairing::dispatch(
-            "desktop_pairing_lan_reply",
-            &json!({
-                "data_b64": B64.encode(b"TOFU-DESKTOP-DISC\x01"),
-                "magic_b64": B64.encode(b"TOFU-DESKTOP-DISC\x01"),
-                "secret": "sec",
-                "url": "http://192.168.1.50:15000"
-            }),
+        let diff = adapter::dispatch(
+            "desktop_adapter_quota_sync_diff",
+            &json!({"agent_id": "agent-123456", "document": built["bundle"], "models": ["gpt-5", "claude-opus", "gemini-2.5"]}),
         )
-        .unwrap();
-        let raw = B64.decode(reply.as_str().unwrap()).unwrap();
-        assert_eq!(&raw[16..], b"http://192.168.1.50:15000");
-
-        let wid = device_waits::dispatch(
-            "desktop_waits_wake_command_id",
-            &json!({"owner": 7, "wait_id": "dw-1"}),
-        )
-        .unwrap();
-        assert!(wid.as_str().unwrap().starts_with("device-wait:"));
-
-        let notice = device_waits::dispatch(
-            "desktop_waits_render_notice",
-            &json!({
-                "record": {
-                    "waitId": "dw-1",
-                    "device": {"selector": "laptop", "agentId": "a1", "name": "Laptop"},
-                    "createdAt": 1_700_000_000_000i64,
-                    "reason": "build project"
-                },
-                "connection": {"agent_id": "a1", "name": "Laptop", "connected_at": 1_700_000_060.0}
-            }),
-        )
-        .unwrap();
-        let text = notice.as_str().unwrap();
-        assert!(text.contains("Device: Laptop (agent a1) connected at 2023-11-14T22:14:20+00:00."));
-        assert!(text.contains("Wait dw-1"));
-        assert!(text.contains("build project"));
-    }
-
-    #[test]
-    fn bridge_stream_bounds() {
-        let plan = bridge::dispatch(
-            "desktop_bridge_resolve_streams_plan",
-            &json!({
-                "frames": [
-                    {"cmd_id": "s1", "seq": 1, "stream": "stdout", "data": "ok"},
-                    {"cmd_id": "s1", "seq": 2, "stream": "stdout", "data": "toolong"}
-                ],
-                "agent_id": "a1",
-                "user_id": "7",
-                "now": 100.0,
-                "connected_window_s": 15.0,
-                "command_ttl_s": 90.0,
-                "streams": {},
-                "commands": {
-                    "s1": {
-                        "id": "s1",
-                        "type": "desktop_run_command",
-                        "user_id": "7",
-                        "claimed_agent_id": "a1",
-                        "event_set": false,
-                        "stream_limits": {"bytes": 100, "frames": 10, "frame_bytes": 4}
-                    }
-                },
-                "agents": {}
-            }),
-        )
-        .unwrap();
-        assert_eq!(plan["count"], json!(1));
-        assert_eq!(plan["stream_errors"], json!(["s1"]));
+        .expect("diff models");
+        assert_eq!(diff["should_provision"], json!(true));
+        assert_eq!(diff["agent_name"], json!("box"));
     }
 }

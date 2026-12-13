@@ -332,3 +332,289 @@ pub fn dispatch(op: &str, payload: &Value) -> OpsResult<Value> {
         _ => Err(OpsError::value_error(format!("unknown pairing op: {op}"))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VALID_PAIRING_ID: &str = "pr-0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn lan_reply_authenticates_matching_magic_and_rejects_mismatch_or_bad_base64() {
+        let magic = b"TOFU-DESKTOP-DISC\x01";
+        let secret = "lan-shared-secret";
+        let url = "http://192.168.1.50:15000";
+
+        let reply = dispatch(
+            "desktop_pairing_lan_reply",
+            &json!({
+                "data_b64": B64.encode(magic),
+                "magic_b64": B64.encode(magic),
+                "secret": secret,
+                "url": url,
+            }),
+        )
+        .expect("matching magic produces reply");
+        let raw = B64
+            .decode(reply.as_str().expect("base64 reply string"))
+            .expect("valid base64");
+        let expected_mac = Sha256::digest(format!("{secret}{url}").as_bytes());
+        assert_eq!(raw.len(), 16 + url.len());
+        assert_eq!(&raw[..16], &expected_mac[..16]);
+        assert_eq!(&raw[16..], url.as_bytes());
+
+        // Different secret produces a distinct 16-byte MAC prefix (tamper sensitivity).
+        let other_reply = dispatch(
+            "desktop_pairing_lan_reply",
+            &json!({
+                "data_b64": B64.encode(magic),
+                "magic_b64": B64.encode(magic),
+                "secret": "wrong-secret",
+                "url": url,
+            }),
+        )
+        .expect("other secret reply");
+        let other_raw = B64.decode(other_reply.as_str().unwrap()).unwrap();
+        assert_ne!(&raw[..16], &other_raw[..16]);
+
+        // Invalid magic payload returns Null rather than a reply packet.
+        let wrong_magic = dispatch(
+            "desktop_pairing_lan_reply",
+            &json!({
+                "data_b64": B64.encode(b"TOFU-DESKTOP-DISC\x02"),
+                "magic_b64": B64.encode(magic),
+                "secret": secret,
+                "url": url,
+            }),
+        )
+        .expect("mismatch returns null");
+        assert_eq!(wrong_magic, Value::Null);
+
+        // Malformed base64 in data or magic returns typed ValueError.
+        let bad_data = dispatch(
+            "desktop_pairing_lan_reply",
+            &json!({"data_b64": "!!!not-b64!!!", "magic_b64": B64.encode(magic)}),
+        )
+        .expect_err("bad data_b64 must fail");
+        assert_eq!(bad_data.error_type, "ValueError");
+        assert!(bad_data.message.starts_with("invalid data_b64:"));
+
+        let bad_magic = dispatch(
+            "desktop_pairing_lan_reply",
+            &json!({"data_b64": B64.encode(magic), "magic_b64": "%%%"}),
+        )
+        .expect_err("bad magic_b64 must fail");
+        assert_eq!(bad_magic.error_type, "ValueError");
+        assert!(bad_magic.message.starts_with("invalid magic_b64:"));
+    }
+
+    #[test]
+    fn lan_refusal_enforces_disable_flag_and_loopback_bind_hosts() {
+        assert_eq!(
+            dispatch(
+                "desktop_pairing_lan_refusal",
+                &json!({"env_val": " 0 ", "bind_host": "0.0.0.0"})
+            )
+            .unwrap(),
+            json!("disabled")
+        );
+        for loopback in ["127.0.0.1", "LOCALHOST", " ::1 "] {
+            assert_eq!(
+                dispatch(
+                    "desktop_pairing_lan_refusal",
+                    &json!({"env_val": "1", "bind_host": loopback})
+                )
+                .unwrap(),
+                json!("loopback_bind"),
+                "loopback host {loopback}"
+            );
+        }
+        assert_eq!(
+            dispatch(
+                "desktop_pairing_lan_refusal",
+                &json!({"env_val": "1", "bind_host": "0.0.0.0"})
+            )
+            .unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn pairing_record_lifecycle_digest_claim_consume_pending_and_sweep() {
+        let code_digest = dispatch(
+            "desktop_pairing_digest",
+            &json!({"kind": "code", "secret": "ABCD-1234"}),
+        )
+        .unwrap();
+        let link_digest = dispatch(
+            "desktop_pairing_digest",
+            &json!({"kind": "link", "secret": "ABCD-1234"}),
+        )
+        .unwrap();
+        // Domain-separated by kind: same secret yields different digests.
+        assert_ne!(code_digest, link_digest);
+        assert_eq!(code_digest.as_str().unwrap().len(), 64);
+
+        // Missing owner is rejected.
+        let missing_owner = dispatch("desktop_pairing_build_record", &json!({}))
+            .expect_err("missing owner must fail");
+        assert_eq!(missing_owner.error_type, "ValueError");
+        assert_eq!(missing_owner.message, "owner required");
+
+        // Build valid pairing record.
+        let record = dispatch(
+            "desktop_pairing_build_record",
+            &json!({
+                "owner": 42,
+                "account_user_id": "u-42",
+                "tenant_id": "t-1",
+                "pairing_id": VALID_PAIRING_ID,
+                "expires_at": 1000.0,
+                "code": "ABCD-1234",
+                "link_secret": "lnk-secret",
+            }),
+        )
+        .expect("build record");
+        assert_eq!(record["state"], json!("open"));
+        assert_eq!(record["codeDigest"], code_digest);
+        assert_eq!(record["redeemedBy"], Value::Null);
+
+        // Claim index check: open & unexpired holder blocks re-claim; expired holder allows overwrite with current version.
+        let blocked = dispatch(
+            "desktop_pairing_claim_index_check",
+            &json!({
+                "kind": "code",
+                "secret": "ABCD-1234",
+                "pairing_key": format!("42:{VALID_PAIRING_ID}"),
+                "now": 900.0,
+                "current": {"version": 5},
+                "holder": {"value": record},
+            }),
+        )
+        .unwrap();
+        assert_eq!(blocked["can_claim"], json!(false));
+
+        let reclaimable = dispatch(
+            "desktop_pairing_claim_index_check",
+            &json!({
+                "kind": "code",
+                "secret": "ABCD-1234",
+                "pairing_key": format!("42:{VALID_PAIRING_ID}"),
+                "now": 1000.0,
+                "current": {"version": 5},
+                "holder": {"value": record},
+            }),
+        )
+        .unwrap();
+        assert_eq!(reclaimable["can_claim"], json!(true));
+        assert_eq!(reclaimable["version"], json!(5));
+        assert_eq!(
+            reclaimable["key"],
+            json!(format!("code:{}", code_digest.as_str().unwrap()))
+        );
+
+        // Consume transition rejects expired or wrong digest, succeeds for valid open record, then rejects replay.
+        let wrong_digest = dispatch(
+            "desktop_pairing_consume_transition",
+            &json!({"kind": "code", "digest": "0".repeat(64), "now": 500.0, "node_id": "n1", "value": record}),
+        )
+        .unwrap();
+        assert_eq!(wrong_digest, json!({"matched": false}));
+
+        let expired_consume = dispatch(
+            "desktop_pairing_consume_transition",
+            &json!({"kind": "code", "digest": code_digest, "now": 1000.0, "node_id": "n1", "value": record}),
+        )
+        .unwrap();
+        assert_eq!(expired_consume, json!({"matched": false}));
+
+        let consumed = dispatch(
+            "desktop_pairing_consume_transition",
+            &json!({"kind": "code", "digest": code_digest, "now": 500.0, "node_id": "node-1", "value": record}),
+        )
+        .unwrap();
+        assert_eq!(consumed["matched"], json!(true));
+        assert_eq!(consumed["value"]["state"], json!("redeemed"));
+        assert_eq!(consumed["value"]["redeemedBy"], json!("node-1"));
+        assert_eq!(consumed["owner"], json!(42));
+        assert_eq!(consumed["account_user_id"], json!("u-42"));
+        assert_eq!(consumed["tenant_id"], json!("t-1"));
+
+        let replay = dispatch(
+            "desktop_pairing_consume_transition",
+            &json!({"kind": "code", "digest": code_digest, "now": 500.0, "node_id": "node-2", "value": consumed["value"]}),
+        )
+        .unwrap();
+        assert_eq!(replay, json!({"matched": false}));
+
+        // Pending codes filters out redeemed and expired; sweep plan retires both redeemed and expired.
+        let rows = json!([
+            {"key": "k-open", "version": 1, "value": record},
+            {"key": "k-redeemed", "version": 2, "value": consumed["value"]},
+        ]);
+        let pending = dispatch(
+            "desktop_pairing_pending_codes",
+            &json!({"now": 950.0, "rows": rows}),
+        )
+        .unwrap();
+        assert_eq!(
+            pending,
+            json!([{"pairing_id": VALID_PAIRING_ID, "expires_at": 1000.0, "remaining": 50}])
+        );
+
+        let sweep_at_950 = dispatch(
+            "desktop_pairing_sweep_plan",
+            &json!({"now": 950.0, "rows": rows}),
+        )
+        .unwrap();
+        assert_eq!(sweep_at_950.as_array().unwrap().len(), 1);
+        assert_eq!(sweep_at_950[0]["key"], json!("k-redeemed"));
+        assert_eq!(sweep_at_950[0]["version"], json!(2));
+
+        let sweep_at_1000 = dispatch(
+            "desktop_pairing_sweep_plan",
+            &json!({"now": 1000.0, "rows": rows}),
+        )
+        .unwrap();
+        assert_eq!(sweep_at_1000.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn ip_rate_budget_prunes_stale_failures_trips_block_and_clears_after_expiry() {
+        // Active block refuses immediately.
+        let blocked = dispatch(
+            "desktop_pairing_ip_budget_check",
+            &json!({"now": 100.0, "window_s": 60.0, "budget": 3, "blocked_until": 150.0, "fails": []}),
+        )
+        .unwrap();
+        assert_eq!(
+            blocked,
+            json!({"exceeded": true, "clear_blocked": false, "fails": null})
+        );
+
+        // Expired block sets clear_blocked=true and prunes failures older than window_s.
+        let cleared = dispatch(
+            "desktop_pairing_ip_budget_check",
+            &json!({"now": 200.0, "window_s": 60.0, "budget": 3, "blocked_until": 150.0, "fails": [100.0, 140.0, 160.0, 190.0]}),
+        )
+        .unwrap();
+        assert_eq!(cleared["exceeded"], json!(false));
+        assert_eq!(cleared["clear_blocked"], json!(true));
+        assert_eq!(cleared["fails"], json!([160.0, 190.0]));
+
+        // Recording the 3rd failure within window trips the block for block_s.
+        let tripped = dispatch(
+            "desktop_pairing_ip_record_failure",
+            &json!({"now": 200.0, "window_s": 60.0, "budget": 3, "block_s": 300.0, "fails": [100.0, 160.0, 190.0]}),
+        )
+        .unwrap();
+        assert_eq!(tripped["tripped"], json!(true));
+        assert_eq!(tripped["blocked_until"], json!(500.0));
+        assert_eq!(tripped["fails"], json!([160.0, 190.0, 200.0]));
+
+        // Unknown op fails with typed ValueError.
+        let unknown = dispatch("desktop_pairing_nope", &json!({})).expect_err("unknown op");
+        assert_eq!(unknown.error_type, "ValueError");
+        assert_eq!(unknown.message, "unknown pairing op: desktop_pairing_nope");
+    }
+}

@@ -421,3 +421,72 @@ fn conflict(reason: &str) -> io::Error {
 fn bad_request() -> io::Error {
     conflict("The workspace transfer received an invalid request or version.")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_version_accepts_64_hex_and_rejects_malformed_digests() {
+        let valid = TreeVersion {
+            sha256: "0123456789abcdef".repeat(4),
+            files: 2,
+            directories: 1,
+            symlinks: 0,
+            bytes: 42,
+        };
+        let encoded = serde_json::to_vec(&valid).unwrap();
+        assert_eq!(parse_version(&encoded).unwrap(), valid);
+
+        let mut bad_len = valid.clone();
+        bad_len.sha256 = "abcd".into();
+        assert_eq!(
+            parse_version(&serde_json::to_vec(&bad_len).unwrap())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let mut bad_hex = valid;
+        bad_hex.sha256 = "z".repeat(64);
+        assert_eq!(
+            parse_version(&serde_json::to_vec(&bad_hex).unwrap())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            parse_version(b"not-json").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn run_helper_refuses_missing_args_invalid_base64_relative_paths_and_unknown_ops() {
+        assert_eq!(
+            run_helper(vec![]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            run_helper(vec!["!!!".into(), STANDARD.encode("/tmp")])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            run_helper(vec![
+                STANDARD.encode("version"),
+                STANDARD.encode("relative/path"),
+            ])
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            run_helper(vec![STANDARD.encode("unknown-op"), STANDARD.encode("/tmp"),])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}

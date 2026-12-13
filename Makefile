@@ -149,7 +149,7 @@ test-contract-wiring: ## Verify indexed routes resolve through authz, strict sto
 
 test-tool-presentation-contract: ## Verify real Rust engine events through LiveProjection into frontend tool-round presentation
 	$(RUST_TEST_PARALLEL) -p tofu-core-rs --test engine_loop -- execute_batch_children_reach_the_live_projection_as_real_rounds
-	$(RUST_TEST_PARALLEL) -p tofu-core-rs --lib -- execute_batch_publishes_child_live_events execute_program_publishes_synthetic_parent_and_children readonly_tool_start_and_complete_project_one_preserved_row mutating_settlement_preserves_announced_presentation_fields gateway_child_and_synthetic_program_rows_project_separately
+	$(RUST_TEST_PARALLEL) -p tofu-core-rs --lib -- execute_batch_publishes_child_live_events execute_program_publishes_synthetic_parent_and_children live_projection_folds_readonly_tool_lifecycle_into_one_rich_row live_projection_folds_mutating_effect_and_guidance_gates_without_duplication live_projection_preserves_narration_on_non_discard_reset_and_folds_programs
 	npx vitest run frontend/src/conversation/presentation/view-model/rust-projection.fixture.test.ts frontend/src/conversation/presentation/view-model/program-blocks.test.ts frontend/src/conversation/presentation/execution-gateway.test.ts
 
 test-mcp: ## Verify the native MCP client and recorded stdio sessions

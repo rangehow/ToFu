@@ -3,6 +3,8 @@ import { ApiError, request } from './transport';
 
 export interface CodexLoginStatus {
   authenticated?: boolean;
+  access_token_expired?: boolean;
+  refresh_invalidated?: boolean;
   status?: string;
   auth_issue?: string;
   credential_source?: string;

@@ -85,6 +85,7 @@ pub mod oauth_accounts;
 mod oauth_codex_store;
 mod oauth_device;
 pub mod oauth_ext;
+mod oauth_flow;
 pub mod oauth_local_tokens;
 pub mod oauth_reachability;
 pub mod orchestrations;
@@ -275,6 +276,8 @@ pub struct NativeRoutes {
     plan_quota_network: Option<Arc<dyn plan_quota_network::PlanQuotaNetwork>>,
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
     oauth_device: oauth_device::Flights,
+    oauth_flows: oauth_flow::OAuthFlows,
+    oauth_usage_cache: oauth_accounts::UsageCache,
     antigravity_installer: Option<Arc<oauth::AntigravityInstaller>>,
     opencode_installer: Option<Arc<oauth::OpencodeInstaller>>,
     ext_cli_probes: Arc<oauth::ExtCliProbeCache>,
@@ -349,6 +352,8 @@ impl NativeRoutes {
             plan_quota_network: None,
             resource_endpoint_probe: None,
             oauth_device: oauth_device::Flights::default(),
+            oauth_flows: oauth_flow::OAuthFlows::default(),
+            oauth_usage_cache: oauth_accounts::UsageCache::default(),
             antigravity_installer: None,
             opencode_installer: None,
             ext_cli_probes: Arc::new(oauth::ExtCliProbeCache::default()),

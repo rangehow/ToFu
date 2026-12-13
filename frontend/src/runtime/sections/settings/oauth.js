@@ -557,30 +557,33 @@ function _updateOAuthCard(provider, status) {
   _renderOAuthResetOffer(
     provider, status.reset_offer, Boolean(status.authenticated));
 
+  var sessionExpired = Boolean(status.access_token_expired || status.refresh_invalidated);
+  var activeAuth = Boolean(status.authenticated) && !sessionExpired;
+
   // Device-authorization flow (codex): show the code panel while a device
   // flow waits, hide it in every terminal state, and keep the entry button
   // in sync with the login button's visibility rules.
   if (provider === 'codex') {
     var deviceBtn = document.getElementById('oauthCodexDeviceBtn');
-    var devWaiting = !status.authenticated &&
+    var devWaiting = !activeAuth &&
       (status.status === 'started' || status.status === 'waiting_callback');
     if (devWaiting && status.device) {
       _showDevicePanel(status.device.user_code, status.device.verification_url);
       _startDeviceStatusPoll(provider);
-    } else if (status.authenticated || !devWaiting) {
+    } else if (activeAuth || !devWaiting) {
       _hideDevicePanel();
       _stopDeviceStatusPoll(provider);
     }
     if (deviceBtn) {
-      deviceBtn.style.display = status.authenticated ? 'none' : '';
-      if (!status.authenticated && !devWaiting) {
+      deviceBtn.style.display = activeAuth ? 'none' : '';
+      if (!activeAuth && !devWaiting) {
         deviceBtn.disabled = false;
         deviceBtn.textContent = t('settings.oauthDeviceLogin');
       }
     }
   }
 
-  if (status.authenticated) {
+  if (activeAuth) {
     var ready = status.provider_ready !== false;
     badge.textContent = ready
       ? t('settings.oauthModelsReady', { n: status.model_count || 0 })
@@ -592,6 +595,21 @@ function _updateOAuthCard(provider, status) {
         ' · ' + t('settings.oauthProviderRepairing'));
     }
     if (loginBtn) { loginBtn.style.display = 'none'; }
+    if (logoutBtn) { logoutBtn.style.display = ''; }
+  } else if (status.authenticated && sessionExpired) {
+    badge.textContent = status.error || t('settings.oauthNotLoggedIn');
+    badge.className = 'oauth-status-badge error';
+    if (info) { info.style.display = ''; }
+    if (email) {
+      email.textContent = (status.email || t('settings.oauthConnectedAccount')) +
+        ' · ' + (status.error || t('settings.oauthNotLoggedIn'));
+    }
+    if (loginBtn) {
+      loginBtn.style.display = '';
+      loginBtn.disabled = false;
+      loginBtn.textContent = provider === 'codex' ? t('settings.oauthLoginChatGPT') : t('settings.oauthLoginClaude');
+      loginBtn.onclick = function() { _oauthLogin(provider); };
+    }
     if (logoutBtn) { logoutBtn.style.display = ''; }
   } else if (status.status === 'started' || status.status === 'waiting_callback' || status.status === 'exchanging') {
     badge.textContent = status.status === 'exchanging' ? t('settings.oauthGettingToken') : t('settings.oauthWaitingAuth');

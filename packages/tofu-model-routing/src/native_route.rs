@@ -23,9 +23,11 @@ use crate::traversal::{compile_candidates, CompileOptions};
 
 const NATIVE_PROTOCOLS: &[&str] = &[
     "openai",
+    "openai_chat",
     "local",
     "local_serve",
     "anthropic",
+    "anthropic_messages",
     "openai_responses",
 ];
 const NATIVE_HEADER_NAME_MAX_BYTES: usize = (1 << 16) - 1;
@@ -34,12 +36,14 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Wire protocols that materialize a Chat completion (see `ProviderDialect`).
 const CHAT_PROTOCOLS: &[&str] = &[
     "openai",
+    "openai_chat",
     "openai_responses",
     "anthropic",
+    "anthropic_messages",
     "local",
     "local_serve",
 ];
-const OPENAI_OP_PROTOCOLS: &[&str] = &["openai", "local"];
+const OPENAI_OP_PROTOCOLS: &[&str] = &["openai", "openai_chat", "local"];
 
 fn native_err(kind: &str) -> RoutingError {
     RoutingError::native_route(kind)
@@ -405,7 +409,7 @@ pub fn native_route_finalize(
     let proto = py_text_or_empty(conn.get("protocol"));
     let mut private = Map::new();
     match proto.as_str() {
-        "anthropic" => {
+        "anthropic" | "anthropic_messages" => {
             let anth = anthropic_base_headers(&api_key);
             private.insert(
                 "endpoint".into(),
@@ -537,7 +541,7 @@ pub fn native_route_finalize(
         "max_output_tokens".into(),
         json!(py_int_or(dep.get("max_output_tokens"), 0)),
     );
-    if proto == "openai" {
+    if matches!(proto.as_str(), "openai" | "openai_chat") {
         if let Some(preserve) = chat_preserve_text_parts {
             private.insert("chat_preserve_text_parts".into(), Value::Bool(preserve));
         }

@@ -1154,8 +1154,10 @@ pub fn normalize_document(
                 let host = parsed
                     .host_str()
                     .map(|h| h.trim_start_matches('[').trim_end_matches(']'));
-                let protocol_ok =
-                    connection.get("protocol").and_then(Value::as_str) == Some("openai");
+                let protocol_ok = matches!(
+                    connection.get("protocol").and_then(Value::as_str),
+                    Some("openai" | "openai_chat")
+                );
                 if parsed.scheme() != "http"
                     || !matches!(host, Some("127.0.0.1" | "localhost" | "::1"))
                     || base_port != Some(port)

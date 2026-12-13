@@ -31,7 +31,11 @@
 //!    budget and calling it `deadline-unobserved` — or worse, claiming `quiet`,
 //!    which the engine never said, and
 //! 8. neither of those shortcuts may ever shorten a hold over work some source
-//!    can see: a front-door count above zero outranks a pre-serving record.
+//!    can see: a front-door count above zero outranks a pre-serving record, and
+//! 9. an **unmeasurable** front door is never a quiet one: `counted(0)` and
+//!    `refused` carry a release, `unknown` (non-`2xx`, timeout, or a `2xx` body
+//!    with no integer `in_flight`) holds the budget and is recorded as
+//!    `frontDoorProof=unknown` — never as a zero the boot hold could release on.
 //!
 //! ### Replaced contract (named, not silently re-widened)
 //!
@@ -53,31 +57,36 @@ use std::net::TcpListener;
 use std::time::{Duration, Instant};
 use tofu_manager::engine_control::{EngineRecordState, CONTROL_FORMAT, EXECUTION_SERVICE_FORMAT};
 use tofu_manager::http::{
-    await_restart_quiescence, restart_quiesce_budget, restart_quiesce_max_wait_s, RestartProbe,
-    RestartQuiesceBudget, RestartTriggerObservation, Server, RESTART_QUIESCE_BOOTING_GRACE_S,
-    RESTART_QUIESCE_CALLER_PATIENCE_S, RESTART_QUIESCE_CEILING_MAX_WAIT_S,
-    RESTART_QUIESCE_MAX_WAIT_ENV,
+    await_restart_quiescence, restart_quiesce_budget, restart_quiesce_max_wait_s, FrontDoorProof,
+    RestartProbe, RestartQuiesceBudget, RestartTriggerObservation, Server,
+    RESTART_QUIESCE_BOOTING_GRACE_S, RESTART_QUIESCE_CALLER_PATIENCE_S,
+    RESTART_QUIESCE_CEILING_MAX_WAIT_S, RESTART_QUIESCE_MAX_WAIT_ENV,
 };
 use tofu_manager::json::Object;
 use tofu_manager::procfs;
 
-/// The engine's own count, with no front door answer at all (the engine is the
+/// The engine's own count, with no front door count at all (the engine is the
 /// only source that may hold or release the restart).
 fn engine_count(in_flight: usize) -> RestartTriggerObservation {
-    RestartTriggerObservation::combine(None, Some(in_flight))
+    RestartTriggerObservation::combine(FrontDoorProof::Unknown, Some(in_flight))
 }
 
-/// The front door's answer and the engine's own count side by side: what
+/// The front door's count and the engine's own count side by side: what
 /// `Server::observe_sources` combines into one observation.
 fn sources(
-    front_door_quiet: bool,
     front_door_in_flight: usize,
     engine_in_flight: Option<usize>,
 ) -> RestartTriggerObservation {
     RestartTriggerObservation::combine(
-        Some((front_door_quiet, Some(front_door_in_flight))),
+        FrontDoorProof::Counted(front_door_in_flight),
         engine_in_flight,
     )
+}
+
+/// An observation whose front door could not be measured: `unknown`, which is
+/// not zero.
+fn unmeasured_front_door(engine_in_flight: Option<usize>) -> RestartTriggerObservation {
+    RestartTriggerObservation::combine(FrontDoorProof::Unknown, engine_in_flight)
 }
 
 /// The exact answer the front host gives `GET /health/quiescence`
@@ -86,8 +95,15 @@ fn sources(
 const FRONT_DOOR_CONSTANT: &str = r#"{"quiet":true,"quiescent":true,"in_flight":0}"#;
 
 /// A loopback HTTP server answering one JSON body to every request, so the gate's
-/// real probe (`probe::get_json`) — not a stub — is what reads it.
+/// real probe (`probe::get_json_proof`) — not a stub — is what reads it.
 fn front_door(body: &'static str) -> u16 {
+    front_door_answering(200, body)
+}
+
+/// The same loopback server, answering a status of the test's choosing: the
+/// audit's shape (ii), where the front door is up and *failing* — a `500` whose
+/// body claims `in_flight:3` — and its real count may be anything.
+fn front_door_answering(status: u16, body: &'static str) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = listener.local_addr().expect("addr").port();
     std::thread::spawn(move || {
@@ -103,13 +119,46 @@ fn front_door(body: &'static str) -> u16 {
                     Err(_) => return,
                 }
             }
+            let reason = match status {
+                200 => "OK",
+                500 => "Internal Server Error",
+                _ => "Status",
+            };
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
             let _ = stream.write_all(response.as_bytes());
             let _ = stream.flush();
+        }
+    });
+    port
+}
+
+/// A port nothing listens on: the listener is dropped before it is returned, so a
+/// connect to it is refused — the audit's shape (i), and the signature of a
+/// worker that has written its lock but has not bound yet.
+fn unbound_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("addr").port();
+    drop(listener);
+    port
+}
+
+/// The audit's shape (iii): a front door that accepts the connection and never
+/// answers. The probe's 2 s read times out, which is *unknown* — the front door
+/// is up and its real count may be above zero.
+fn front_door_that_never_answers() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        // Hold every accepted connection open, unanswered, for the life of the
+        // test process: silence is the fixture.
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            held.push(stream);
         }
     });
     port
@@ -271,7 +320,7 @@ fn an_unobservable_engine_holds_the_restart_and_the_record_admits_it() {
         Duration::from_millis(20),
         || {
             *calls.borrow_mut() += 1;
-            RestartProbe::Observed(sources(true, 0, None))
+            RestartProbe::Observed(sources(0, None))
         },
     );
     let elapsed = started.elapsed();
@@ -289,10 +338,15 @@ fn an_unobservable_engine_holds_the_restart_and_the_record_admits_it() {
     assert_eq!(decision.in_flight_at_start, None, "{decision:?}");
     assert_eq!(decision.engine_at_start, None, "{decision:?}");
     assert_eq!(decision.in_flight_at_release, None, "{decision:?}");
-    assert_eq!(decision.front_door_at_start, Some(0), "{decision:?}");
+    assert_eq!(
+        decision.front_door_at_start,
+        FrontDoorProof::Counted(0),
+        "{decision:?}"
+    );
 
     let record = decision.to_json();
     assert_eq!(record["engineAtStart"], serde_json::Value::Null);
+    assert_eq!(record["frontDoorProof"], "counted");
     assert_eq!(record["settlement"], "planned_restart_engine_unobserved");
     let line = decision.log_line();
     assert!(line.contains("engine=unknown"), "{line}");
@@ -368,7 +422,7 @@ fn a_blind_front_door_cannot_release_a_restart_the_engine_is_still_working() {
             // The front door lies for the whole hold; the engine settles on the
             // fourth observation.
             let engine = if *calls < 4 { Some(8) } else { Some(0) };
-            RestartProbe::Observed(sources(true, 0, engine))
+            RestartProbe::Observed(sources(0, engine))
         },
     );
     let elapsed = started.elapsed();
@@ -383,7 +437,11 @@ fn a_blind_front_door_cannot_release_a_restart_the_engine_is_still_working() {
         Some(8),
         "the engine's count, not the front door's zero: {decision:?}"
     );
-    assert_eq!(decision.front_door_at_start, Some(0), "{decision:?}");
+    assert_eq!(
+        decision.front_door_at_start,
+        FrontDoorProof::Counted(0),
+        "{decision:?}"
+    );
     assert_eq!(decision.engine_at_start, Some(8), "{decision:?}");
     assert_eq!(decision.engine_at_release, Some(0), "{decision:?}");
     assert_eq!(decision.probes, 4, "{decision:?}");
@@ -394,9 +452,11 @@ fn a_blind_front_door_cannot_release_a_restart_the_engine_is_still_working() {
     // infer it from a journal line.
     let record = decision.to_json();
     assert_eq!(record["frontDoorAtStart"], 0);
+    assert_eq!(record["frontDoorProof"], "counted");
     assert_eq!(record["engineAtStart"], 8);
     let line = decision.log_line();
     assert!(line.contains("frontDoor=0"), "{line}");
+    assert!(line.contains("frontDoorProof=counted"), "{line}");
     assert!(line.contains("engine=8"), "{line}");
     assert!(line.contains("inFlightAtStart=8"), "{line}");
     assert!(line.contains("settlement=planned_restart"), "{line}");
@@ -412,12 +472,16 @@ fn a_deadline_release_reports_the_engine_count_not_the_front_door_zero() {
         "release-server",
         0.15,
         Duration::from_millis(20),
-        || RestartProbe::Observed(sources(true, 0, Some(3))),
+        || RestartProbe::Observed(sources(0, Some(3))),
     );
 
     assert_eq!(decision.outcome, "deadline", "{decision:?}");
     assert_eq!(decision.in_flight_at_release, Some(3), "{decision:?}");
-    assert_eq!(decision.front_door_at_release, Some(0), "{decision:?}");
+    assert_eq!(
+        decision.front_door_at_release,
+        FrontDoorProof::Counted(0),
+        "{decision:?}"
+    );
     assert_eq!(decision.engine_at_release, Some(3), "{decision:?}");
     assert!(decision.proceeds(), "{decision:?}");
     let line = decision.log_line();
@@ -427,16 +491,21 @@ fn a_deadline_release_reports_the_engine_count_not_the_front_door_zero() {
 
 /// (6) The asymmetry in the other direction: an idle engine is a measurement, so
 /// a front door that answers `quiet:false` must not veto the restart for the
-/// whole budget. Its `false` is about a registry it cannot see.
+/// whole budget. Its `false` is about a registry it cannot see, and the gate does
+/// not read that boolean at all — only the integer, and only as forensics. Driven
+/// through the real probe, because the boolean is what the front host actually
+/// serves.
 #[test]
 fn a_front_door_that_never_reports_quiet_cannot_veto_an_idle_engine() {
+    let front = front_door(r#"{"quiet": false, "quiescent": false, "in_flight": 0}"#);
+    let record = engine_record(engine_control(0));
     let started = Instant::now();
     let decision = await_restart_quiescence(
         "release-server",
         "release-server",
         10.0,
         Duration::from_millis(10),
-        || RestartProbe::Observed(sources(false, 0, Some(0))),
+        || Server::observe_sources(true, front, &record),
     );
 
     assert_eq!(decision.outcome, "quiet-now", "{decision:?}");
@@ -445,6 +514,7 @@ fn a_front_door_that_never_reports_quiet_cannot_veto_an_idle_engine() {
     assert_eq!(decision.engine_at_start, Some(0), "{decision:?}");
     assert_eq!(decision.in_flight_at_start, Some(0), "{decision:?}");
     assert_eq!(decision.to_json()["frontDoorAtStart"], 0);
+    assert_eq!(decision.to_json()["frontDoorProof"], "counted");
 }
 
 /// (7) The wiring that the audit could delete without any test noticing: the gate
@@ -466,8 +536,8 @@ fn the_gate_reads_the_engines_own_count_through_the_real_probes() {
         panic!("a serving worker is observed, never skipped");
     };
     assert_eq!(
-        observation.front_door_in_flight,
-        Some(0),
+        observation.front_door,
+        FrontDoorProof::Counted(0),
         "the front door's constant, read over the real probe"
     );
     assert_eq!(
@@ -517,7 +587,7 @@ fn a_serving_worker_with_a_silent_engine_is_never_released_as_quiet() {
     let RestartProbe::Observed(observation) = Server::observe_sources(true, front, &record) else {
         panic!("the worker is serving, so this is an observation");
     };
-    assert_eq!(observation.front_door_in_flight, Some(0));
+    assert_eq!(observation.front_door, FrontDoorProof::Counted(0));
     assert_eq!(
         observation.engine_in_flight, None,
         "a refused probe is not a count"
@@ -557,7 +627,7 @@ fn a_serving_worker_with_a_silent_engine_is_never_released_as_quiet() {
         RestartProbe::Observed(RestartTriggerObservation {
             quiet: false,
             in_flight: Some(2),
-            front_door_in_flight: Some(0),
+            front_door: FrontDoorProof::Counted(0),
             engine_in_flight: Some(2),
             engine_record: Some(EngineRecordState::Serving),
         })
@@ -755,7 +825,11 @@ fn a_booting_engine_is_released_under_a_name_that_says_nothing_could_be_settled(
         observation.engine_in_flight, None,
         "a pre-serving record answers no count, and None is not zero"
     );
-    assert_eq!(observation.front_door_in_flight, None);
+    assert_eq!(
+        observation.front_door,
+        FrontDoorProof::Refused,
+        "the record names no port: refused, which is proof, not a zero"
+    );
     assert!(
         !observation.quiet,
         "a booting engine said nothing: not quiet"
@@ -815,8 +889,8 @@ fn a_booting_engine_is_released_under_a_name_that_says_nothing_could_be_settled(
 }
 
 /// (11a) A pre-serving record never shortens a hold over attempts another source
-/// can see. Drop the `front_door_in_flight` guard in
-/// `RestartTriggerObservation::engine_booting_with_nothing_to_settle` and this
+/// can see. Drop the `front_door` proof guard in
+/// `RestartTriggerObservation::is_booting_with_nothing_to_settle` and this
 /// release lands on three front-door attempts' worth of nothing.
 #[test]
 fn a_booting_record_never_shortens_a_hold_over_attempts_a_source_can_see() {
@@ -827,7 +901,7 @@ fn a_booting_record_never_shortens_a_hold_over_attempts_a_source_can_see() {
         panic!("a running worker is observed");
     };
     assert_eq!(observation.engine_record, Some(EngineRecordState::Starting));
-    assert_eq!(observation.front_door_in_flight, Some(3));
+    assert_eq!(observation.front_door, FrontDoorProof::Counted(3));
 
     let decision = await_restart_quiescence(
         "release-server",
@@ -845,4 +919,251 @@ fn a_booting_record_never_shortens_a_hold_over_attempts_a_source_can_see() {
         decision.to_json()["settlement"],
         "planned_restart_engine_unobserved"
     );
+}
+
+// ---------------------------------------------------------------------------
+// An unmeasurable front door is not a quiet one.
+// ---------------------------------------------------------------------------
+//
+// The boot-release guard (`is_booting_with_nothing_to_settle`) used to read
+// `front_door_in_flight.unwrap_or(0) == 0`, so *no count* became *zero* and the
+// hold released on "could not measure". The engine already follows "unknown is
+// never quiet"; these tests hold the front door to the same doctrine, in the
+// three shapes the audit measured:
+//
+//   (i)   the port is unbound          -> `refused`: proof, releases the hold;
+//   (ii)  it answers `500` with a body claiming `in_flight:3`
+//                                      -> `unknown`: the front door is up and its
+//                                         real count may be above zero;
+//   (iii) it accepts and never answers -> `unknown`: no proof either way.
+//
+// The positive control (`a_counted_zero_front_door_releases_the_boot_hold`) keeps
+// the fix from degenerating into "never release": a measured zero still releases.
+
+/// (12) The audit's shape (ii). A front door answering `500` is up and failing;
+/// its body's `in_flight:3` is not a measurement, and its real count may be above
+/// zero. Restore `front_door.proves_nothing_in_flight()`'s `unwrap_or(0)` (treat
+/// `unknown` as zero) and the boot hold releases at probe 2 as `engine-not-ready`.
+#[test]
+fn a_front_door_answering_500_never_releases_a_boot_hold() {
+    let front = front_door_answering(500, r#"{"quiet": false, "in_flight": 3}"#);
+    let record = booting_engine_record();
+
+    let RestartProbe::Observed(observation) = Server::observe_sources(true, front, &record) else {
+        panic!("a running worker is observed");
+    };
+    assert_eq!(
+        observation.front_door,
+        FrontDoorProof::Unknown,
+        "a 500 is not a count, whatever its body claims"
+    );
+
+    let started = Instant::now();
+    let decision = await_restart_quiescence(
+        "release-server",
+        "release-server",
+        0.2,
+        Duration::from_millis(20),
+        || Server::observe_sources(true, front, &record),
+    );
+    let elapsed = started.elapsed();
+
+    assert_ne!(
+        decision.outcome, "engine-not-ready",
+        "an unmeasurable front door may hide attempts: {decision:?}"
+    );
+    assert_eq!(decision.outcome, "deadline-unobserved", "{decision:?}");
+    assert!(
+        elapsed >= Duration::from_millis(180),
+        "unknown holds the budget: {elapsed:?}"
+    );
+    assert_eq!(
+        decision.front_door_at_start,
+        FrontDoorProof::Unknown,
+        "{decision:?}"
+    );
+    assert_eq!(
+        decision.to_json()["settlement"],
+        "planned_restart_engine_unobserved"
+    );
+
+    // The record separates "I looked and it was zero" from "I could not look".
+    let record_json = decision.to_json();
+    assert_eq!(record_json["frontDoorProof"], "unknown");
+    assert_eq!(record_json["frontDoorAtStart"], serde_json::Value::Null);
+    let line = decision.log_line();
+    assert!(line.contains("frontDoorProof=unknown"), "{line}");
+    assert!(!line.contains("frontDoor=0"), "{line}");
+}
+
+/// (13) The audit's shape (iii). The front door accepts the connection and never
+/// answers, so the 2 s probe times out: `unknown`, never zero. Driven through the
+/// real probe, and then through the real boot hold with that same observation.
+#[test]
+fn a_front_door_that_accepts_and_never_answers_is_unknown_and_never_releases() {
+    let front = front_door_that_never_answers();
+    let record = booting_engine_record();
+
+    let RestartProbe::Observed(observation) = Server::observe_sources(true, front, &record) else {
+        panic!("a running worker is observed");
+    };
+    assert_eq!(
+        observation.front_door,
+        FrontDoorProof::Unknown,
+        "silence after an accepted connect is not a count of zero"
+    );
+
+    // The same `unknown` proof through the hold: it must spend the whole budget
+    // rather than take the booting grace.
+    let started = Instant::now();
+    let decision = await_restart_quiescence(
+        "release-server",
+        "release-server",
+        0.2,
+        Duration::from_millis(20),
+        || {
+            RestartProbe::Observed(RestartTriggerObservation::combine_with_record(
+                FrontDoorProof::Unknown,
+                None,
+                Some(EngineRecordState::Starting),
+            ))
+        },
+    );
+    assert_eq!(decision.outcome, "deadline-unobserved", "{decision:?}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(180),
+        "unknown holds the budget: {decision:?}"
+    );
+    assert_eq!(decision.to_json()["frontDoorProof"], "unknown");
+}
+
+/// (14) The audit's shape (ii) in its other form: a `2xx` body with no integer
+/// `in_flight` (`{}`) is not a count of zero. Delete the integer check in
+/// `Server::observe_front_door` (fold the missing key into `Counted(0)`) and the
+/// boot hold releases at probe 2 as `engine-not-ready`.
+#[test]
+fn a_2xx_body_without_an_in_flight_integer_is_unknown_not_zero() {
+    let front = front_door("{}");
+    let record = booting_engine_record();
+
+    let RestartProbe::Observed(observation) = Server::observe_sources(true, front, &record) else {
+        panic!("a running worker is observed");
+    };
+    assert_eq!(
+        observation.front_door,
+        FrontDoorProof::Unknown,
+        "a body with no `in_flight` measured nothing"
+    );
+
+    let decision = await_restart_quiescence(
+        "release-server",
+        "release-server",
+        0.2,
+        Duration::from_millis(20),
+        || Server::observe_sources(true, front, &record),
+    );
+    assert_eq!(decision.outcome, "deadline-unobserved", "{decision:?}");
+    assert_eq!(
+        decision.to_json()["frontDoorProof"],
+        "unknown",
+        "the record says it could not look"
+    );
+
+    // The hand-fed equivalent, so the claim is about the guard and not only about
+    // the probe: `unknown` beside a pre-serving record still holds.
+    let decision = await_restart_quiescence(
+        "release-server",
+        "release-server",
+        0.2,
+        Duration::from_millis(20),
+        || RestartProbe::Observed(unmeasured_front_door(None)),
+    );
+    assert_eq!(decision.outcome, "deadline-unobserved", "{decision:?}");
+}
+
+/// (15) The positive control: a front door that *measured* zero still releases the
+/// boot hold, under a name that says which proof carried it. Without this test the
+/// fix could satisfy everything above by never releasing at all.
+#[test]
+fn a_counted_zero_front_door_releases_the_boot_hold() {
+    let front = front_door(FRONT_DOOR_CONSTANT);
+    let record = booting_engine_record();
+
+    let RestartProbe::Observed(observation) = Server::observe_sources(true, front, &record) else {
+        panic!("a running worker is observed");
+    };
+    assert_eq!(observation.front_door, FrontDoorProof::Counted(0));
+
+    let started = Instant::now();
+    let decision = await_restart_quiescence(
+        "release-server",
+        "release-server",
+        0.4,
+        Duration::from_millis(20),
+        || Server::observe_sources(true, front, &record),
+    );
+    let elapsed = started.elapsed();
+
+    assert_eq!(decision.outcome, "engine-not-ready", "{decision:?}");
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "a measured zero costs the grace, not the budget: {elapsed:?}"
+    );
+    let record_json = decision.to_json();
+    assert_eq!(record_json["frontDoorProof"], "counted");
+    assert_eq!(record_json["frontDoorAtStart"], 0);
+    assert_eq!(
+        record_json["settlement"],
+        "engine_booting_nothing_to_settle"
+    );
+}
+
+/// (16) The audit's shape (i), with a real refusal rather than a `0` port: nothing
+/// listens on the port the record names, so no attempt can be accepted there and
+/// the boot hold releases immediately — and says `refused`. Make `refused` hold the
+/// full budget (drop it from `proves_nothing_in_flight`) and this test wedges for
+/// the whole 0.4 s and reports `deadline-unobserved`: the opposite failure, a gate
+/// that waits forever on a port that cannot exist yet.
+#[test]
+fn an_unbound_front_door_is_refused_and_releases_the_boot_hold() {
+    let front = unbound_port();
+    let record = booting_engine_record();
+
+    let RestartProbe::Observed(observation) = Server::observe_sources(true, front, &record) else {
+        panic!("a running worker is observed");
+    };
+    assert_eq!(
+        observation.front_door,
+        FrontDoorProof::Refused,
+        "nothing listens: positive proof, not a guessed zero"
+    );
+
+    let started = Instant::now();
+    let decision = await_restart_quiescence(
+        "release-server",
+        "release-server",
+        0.4,
+        Duration::from_millis(20),
+        || Server::observe_sources(true, front, &record),
+    );
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        decision.outcome, "engine-not-ready",
+        "a port that cannot accept an attempt cannot hold the restart: {decision:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "refused releases without paying the budget: {elapsed:?}"
+    );
+    let record_json = decision.to_json();
+    assert_eq!(record_json["frontDoorProof"], "refused");
+    assert_eq!(
+        record_json["frontDoorAtStart"],
+        serde_json::Value::Null,
+        "no count is invented for a refusal"
+    );
+    let line = decision.log_line();
+    assert!(line.contains("frontDoor=refused"), "{line}");
+    assert!(line.contains("frontDoorProof=refused"), "{line}");
 }

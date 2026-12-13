@@ -933,6 +933,17 @@ impl ToolPort for ProductionToolPort {
         self.attended_tool_limit
     }
 
+    fn has_working_facts(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.working_files.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     #[cfg(unix)]
     fn select_working_fact_input(
         &self,
@@ -1011,9 +1022,31 @@ impl ToolPort for ProductionToolPort {
         publish: super::ports::ToolEventPublisher,
         cancel: &CancelToken,
     ) -> ToolRun {
+        self.run_with_live_events_in_llm_round_parsed(
+            call,
+            None,
+            round,
+            llm_round,
+            operation_id,
+            publish,
+            cancel,
+        )
+    }
+
+    fn run_with_live_events_in_llm_round_parsed(
+        &self,
+        call: &ToolCall,
+        parsed_args: Option<&Value>,
+        round: u32,
+        llm_round: u32,
+        operation_id: &str,
+        publish: super::ports::ToolEventPublisher,
+        cancel: &CancelToken,
+    ) -> ToolRun {
         if crate::tools_catalog::gateway_schema::is_execution_gateway_name(&call.name) {
             let run = self.run_execute_gateway_live(
                 call,
+                parsed_args,
                 round,
                 llm_round,
                 operation_id,
@@ -1046,15 +1079,33 @@ impl ToolPort for ProductionToolPort {
                 })
                 .flatten()
         });
-        self.run_in_round(call, round, cancel)
+        self.run_in_round_parsed(call, parsed_args, round, cancel)
     }
 
     fn run_in_round(&self, call: &ToolCall, round: u32, cancel: &CancelToken) -> ToolRun {
+        self.run_in_round_parsed(call, None, round, cancel)
+    }
+
+    fn run_in_round_parsed(
+        &self,
+        call: &ToolCall,
+        parsed_args: Option<&Value>,
+        round: u32,
+        cancel: &CancelToken,
+    ) -> ToolRun {
         #[cfg(unix)]
         if call.name == "read_files" {
-            if let Ok(args) = serde_json::from_str::<Value>(&call.arguments) {
+            let owned;
+            let args = match parsed_args {
+                Some(v) => Some(v),
+                None => {
+                    owned = serde_json::from_str::<Value>(&call.arguments).ok();
+                    owned.as_ref()
+                }
+            };
+            if let Some(args) = args {
                 if args["bind_sources"] == true {
-                    let run = self.run_bound_file_read(round, call, &args, cancel);
+                    let run = self.run_bound_file_read(round, call, args, cancel);
                     if let Some(scope) = &self.working_files {
                         scope.tools.stage(round, call, &run);
                     }
@@ -1067,7 +1118,7 @@ impl ToolPort for ProductionToolPort {
                 .then(|| registry.bind_command_round(&self.task_id, &call.id, round))
                 .flatten()
         });
-        let run = self.run(call, cancel);
+        let run = self.run_parsed(call, parsed_args, cancel);
         #[cfg(unix)]
         if let Some(scope) = &self.working_files {
             scope.tools.stage(round, call, &run);
@@ -1089,12 +1140,21 @@ impl ToolPort for ProductionToolPort {
     }
 
     fn permits_speculation(&self, call: &ToolCall) -> bool {
+        self.permits_speculation_parsed(call, None)
+    }
+
+    fn permits_speculation_parsed(&self, call: &ToolCall, parsed_args: Option<&Value>) -> bool {
         if crate::tools_catalog::gateway_schema::is_execution_gateway_name(&call.name) {
             return false;
         }
-        call.name != "read_files"
-            || serde_json::from_str::<Value>(&call.arguments)
-                .is_ok_and(|args| args["bind_sources"] != true)
+        if call.name != "read_files" {
+            return true;
+        }
+        match parsed_args {
+            Some(args) => args["bind_sources"] != true,
+            None => serde_json::from_str::<Value>(&call.arguments)
+                .is_ok_and(|args| args["bind_sources"] != true),
+        }
     }
 
     fn stage_offloaded_result(
@@ -1146,7 +1206,16 @@ impl ToolPort for ProductionToolPort {
     }
 
     fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun {
-        let run = self.run_inner(call, cancel);
+        self.run_parsed(call, None, cancel)
+    }
+
+    fn run_parsed(
+        &self,
+        call: &ToolCall,
+        parsed_args: Option<&Value>,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        let run = self.run_inner(call, parsed_args, cancel);
         self.pulse_tool_completion(call, &run);
         run
     }
@@ -1322,22 +1391,38 @@ impl ProductionToolPort {
         None
     }
 
-    fn run_inner(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun {
+    fn run_inner(
+        &self,
+        call: &ToolCall,
+        parsed_args: Option<&Value>,
+        cancel: &CancelToken,
+    ) -> ToolRun {
         if let Some(refused) = self.check_tool_admission(call, cancel) {
             return refused;
         }
-        let schema = self.tool_schemas.get(&call.name);
-        let args: Value = match serde_json::from_str::<Value>(&call.arguments) {
-            Ok(v) if v.is_object() => v,
-            _ => match parse_and_repair_tool_arguments(&call.name, &call.arguments, schema) {
-                Ok(repaired) => repaired.args,
-                Err(failure) => {
-                    return ToolRun::Finished {
-                        output: format!("Error: invalid tool arguments JSON: {}", failure.message),
-                        is_error: true,
-                    };
-                }
-            },
+        let owned_args: Value;
+        let args: &Value = match parsed_args.filter(|v| v.is_object()) {
+            Some(v) => v,
+            None => {
+                let schema = self.tool_schemas.get(&call.name);
+                owned_args = match serde_json::from_str::<Value>(&call.arguments) {
+                    Ok(v) if v.is_object() => v,
+                    _ => match parse_and_repair_tool_arguments(&call.name, &call.arguments, schema)
+                    {
+                        Ok(repaired) => repaired.args,
+                        Err(failure) => {
+                            return ToolRun::Finished {
+                                output: format!(
+                                    "Error: invalid tool arguments JSON: {}",
+                                    failure.message
+                                ),
+                                is_error: true,
+                            };
+                        }
+                    },
+                };
+                &owned_args
+            }
         };
 
         // `router_project`: unify snake_case/camelCase (`project_path` <-> `projectPath`),
@@ -1844,7 +1929,7 @@ impl ProductionToolPort {
                 }
                 "search_tools" => self.run_search_tools(&args),
                 "execute" | "execute_tools" | "execute_program" => {
-                    self.run_execute_gateway_live(call, 1, 0, "", None, cancel)
+                    self.run_execute_gateway_live(call, Some(args), 1, 0, "", None, cancel)
                 }
                 "run_command" if args.get("workspace").is_some() || args.get("workspace_candidates").is_some() || args.get("runtimes").is_some() || args["cwd"].as_str().is_some_and(|path| {
                     path.starts_with(tofu_resource_fabric::workspace::WORKSPACE_URI_PREFIX)
@@ -3076,9 +3161,11 @@ impl ProductionToolPort {
         self.run_in_round(child_call, child_round_num as u32, cancel)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_execute_gateway_live(
         &self,
         call: &ToolCall,
+        parsed_args: Option<&Value>,
         _round: u32,
         llm_round: u32,
         operation_id: &str,
@@ -3091,19 +3178,30 @@ impl ProductionToolPort {
             drop(publish);
             return refused;
         }
-        let schema = self.tool_schemas.get(&call.name);
-        let args: Value = match serde_json::from_str::<Value>(&call.arguments) {
-            Ok(v) if v.is_object() => v,
-            _ => match parse_and_repair_tool_arguments(&call.name, &call.arguments, schema) {
-                Ok(repaired) => repaired.args,
-                Err(failure) => {
-                    drop(publish);
-                    return ToolRun::Finished {
-                        output: format!("Error: invalid tool arguments JSON: {}", failure.message),
-                        is_error: true,
-                    };
-                }
-            },
+        let owned_args: Value;
+        let args: &Value = match parsed_args.filter(|v| v.is_object()) {
+            Some(v) => v,
+            None => {
+                let schema = self.tool_schemas.get(&call.name);
+                owned_args = match serde_json::from_str::<Value>(&call.arguments) {
+                    Ok(v) if v.is_object() => v,
+                    _ => match parse_and_repair_tool_arguments(&call.name, &call.arguments, schema)
+                    {
+                        Ok(repaired) => repaired.args,
+                        Err(failure) => {
+                            drop(publish);
+                            return ToolRun::Finished {
+                                output: format!(
+                                    "Error: invalid tool arguments JSON: {}",
+                                    failure.message
+                                ),
+                                is_error: true,
+                            };
+                        }
+                    },
+                };
+                &owned_args
+            }
         };
 
         let normalized = match call.name.as_str() {

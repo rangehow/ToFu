@@ -1226,16 +1226,9 @@ fn resident_serve_end_to_end_turn_live_controls_steer_abort_and_sigterm_drain() 
     assert!(event_types.contains(&"round_usage"));
     assert_eq!(event_types.last().copied(), Some("done"));
 
-    wait_until("terminal conversation wake", || {
-        let record = client
-            .query(
-                "record.get",
-                json!({"namespace": "conversation_wake_v1", "key": "conv-e2e-1"}).as_object(),
-                None,
-                None,
-            )
-            .ok()?;
-        (record["value"]["event_type"] == "done").then_some(())
+    wait_until("terminal turn settlement visible in storage", || {
+        let turn = read_turn_record(&client, OWNER_ID, "conv-e2e-1", &turn1_id).ok()?;
+        (turn["status"] == "completed").then_some(())
     });
 
     // 3. Enqueue Turn 2, stall mid-stream, and abort via live `command_control_v1` `abort` RPC.

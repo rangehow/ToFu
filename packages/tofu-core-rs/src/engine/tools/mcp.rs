@@ -784,10 +784,40 @@ impl McpHostClient {
         )
     }
 
+    /// Returns true when no `tofu-mcp-host` child is running yet and the
+    /// owner's saved MCP configuration definitively declares zero enabled
+    /// servers, letting Turn bootstrap avoid spawning a cold idle child.
+    fn has_no_enabled_saved_servers_and_unspawned(&self, owner_user_id: u64) -> bool {
+        let Some(launch) = &self.native_network else {
+            return false;
+        };
+        if launch.owner != owner_user_id {
+            return false;
+        }
+        let running = self
+            .process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|proc| !proc.closed.load(Ordering::SeqCst));
+        if running {
+            return false;
+        }
+        let Some(rows) = read_saved_server_rows(launch) else {
+            return false;
+        };
+        !rows
+            .values()
+            .any(|row| saved_server_enabled(row) != Some(false))
+    }
+
     /// Fetch OpenAI function tool schemas for all currently connected MCP
     /// servers owned by `owner_user_id`. Returns an empty list on error or when
     /// no MCP servers are connected so Turn bootstrap never blocks.
     pub fn openai_tool_defs(&self, owner_user_id: u64) -> Vec<Value> {
+        if self.has_no_enabled_saved_servers_and_unspawned(owner_user_id) {
+            return Vec::new();
+        }
         match self.request(
             "openai_tool_defs",
             json!({"owner_user_id": owner_user_id}),
@@ -800,6 +830,10 @@ impl McpHostClient {
 
     /// Refresh read-only tool safety classifications from `tofu-mcp-host`.
     pub fn refresh_tool_safety(&self, owner_user_id: u64) -> Result<(), McpCallError> {
+        if self.has_no_enabled_saved_servers_and_unspawned(owner_user_id) {
+            self.set_verified_read_only_tools(owner_user_id, HashSet::new());
+            return Ok(());
+        }
         let safety = self.request("tool_safety", json!({"owner_user_id": owner_user_id}), None)?;
         let mut ro = HashSet::new();
         if let Some(map) = safety.as_object() {

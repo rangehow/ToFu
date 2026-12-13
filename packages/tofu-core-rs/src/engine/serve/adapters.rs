@@ -1,6 +1,40 @@
-//! Live Turn projection, wake sink, artifact offloader, approval gate, durable store, and heartbeat guard.
+//! Live Turn projection, artifact offloader, approval gate, durable store, and heartbeat guard.
 
 use super::*;
+
+/// Canonical tool-round presentation fields preserved across the live
+/// projection lifecycle (`docs/RUST_REWRITE_EVIDENCE.md`).
+pub(super) const TOOL_PRESENTATION_FIELDS: &[&str] = &[
+    "roundNum",
+    "llmRound",
+    "toolCallId",
+    "toolName",
+    "query",
+    "toolArgs",
+    "tStart",
+    "attentionKind",
+    "source",
+    "parentToolCallId",
+    "programCallId",
+    "_programCallId",
+    "_toolRoot",
+    "_hiddenToolAdapter",
+    "_repaired",
+    "_batchQueries",
+    "_batchUrls",
+    "_mcpLinks",
+    "_serverDownload",
+    "_swarm",
+    "assistantContent",
+    "thinking",
+    "rejection",
+    "_rejected",
+];
+
+/// Maximum number of individual segment operations emitted before collapsing
+/// to a single `set ["segments"]` replacement (well below
+/// `MAX_TURN_PROJECTION_PATCH_OPERATIONS`).
+const MAX_INCREMENTAL_SEGMENT_OPS: usize = 32;
 
 /// The live Turn projection owner used by the resident engine. Exposed so a
 /// composed host can bind the same projection to `StorageV2DurableStore`
@@ -16,6 +50,13 @@ pub(super) struct ProjectionAccumulator {
     content: String,
     thinking: String,
     tool_rounds: Vec<Value>,
+    by_call_id: HashMap<String, Vec<usize>>,
+    by_operation_id: HashMap<String, usize>,
+    by_program_call_id: HashMap<String, Vec<usize>>,
+    tool_segments: Vec<Value>,
+    round_seg_spans: Vec<(usize, usize)>,
+    committed_segments: Vec<Value>,
+    delta_touched_text: bool,
     file_changes: BTreeMap<String, Value>,
     file_task: Option<String>,
     file_undo_operation: Option<String>,
@@ -24,6 +65,177 @@ pub(super) struct ProjectionAccumulator {
     evidence_ledger: Option<Value>,
     usage: TurnUsageTotals,
     projection_initialized: bool,
+}
+
+impl ProjectionAccumulator {
+    fn rebuild_indices(&mut self) {
+        self.by_call_id.clear();
+        self.by_operation_id.clear();
+        self.by_program_call_id.clear();
+        for idx in 0..self.tool_rounds.len() {
+            let row = self.tool_rounds[idx].clone();
+            self.index_row(idx, &row);
+        }
+    }
+
+    fn index_row(&mut self, idx: usize, row: &Value) {
+        if row.get("_programSynthetic") == Some(&Value::Bool(true)) {
+            if let Some(pid) = row
+                .get("_programCallId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let slots = self.by_program_call_id.entry(pid.to_owned()).or_default();
+                if !slots.contains(&idx) {
+                    slots.push(idx);
+                }
+            }
+            return;
+        }
+        if let Some(cid) = row
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let slots = self.by_call_id.entry(cid.to_owned()).or_default();
+            if !slots.contains(&idx) {
+                slots.push(idx);
+            }
+        }
+        if let Some(op) = row
+            .get("executionEffect")
+            .and_then(|e| e.get("operationId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.by_operation_id.insert(op.to_owned(), idx);
+        }
+    }
+
+    fn find_tool_round_idx(
+        &self,
+        tool_call_id: Option<&str>,
+        round_num: Option<i64>,
+        operation_id: Option<&str>,
+    ) -> Option<usize> {
+        if let Some(op) = operation_id.filter(|s| !s.is_empty()) {
+            if let Some(&idx) = self.by_operation_id.get(op) {
+                if let Some(row) = self.tool_rounds.get(idx) {
+                    if row.get("_programSynthetic") != Some(&Value::Bool(true))
+                        && row
+                            .get("executionEffect")
+                            .and_then(|e| e.get("operationId"))
+                            .and_then(Value::as_str)
+                            == Some(op)
+                    {
+                        return Some(idx);
+                    }
+                }
+            }
+        }
+        if let Some(cid) = tool_call_id.filter(|s| !s.is_empty()) {
+            if let Some(indices) = self.by_call_id.get(cid) {
+                if let Some(&idx) = indices.iter().rev().find(|&&idx| {
+                    self.tool_rounds.get(idx).is_some_and(|row| {
+                        row.get("_programSynthetic") != Some(&Value::Bool(true))
+                            && (round_num.is_none()
+                                || row.get("roundNum").and_then(Value::as_i64).is_none()
+                                || row.get("roundNum").and_then(Value::as_i64) == round_num)
+                    })
+                }) {
+                    return Some(idx);
+                }
+                if let Some(&idx) = indices.iter().rev().find(|&&idx| {
+                    self.tool_rounds
+                        .get(idx)
+                        .is_some_and(|row| row.get("_programSynthetic") != Some(&Value::Bool(true)))
+                }) {
+                    return Some(idx);
+                }
+            }
+        } else if let Some(rn) = round_num {
+            if let Some((idx, _)) = self.tool_rounds.iter().enumerate().rev().find(|(_, row)| {
+                row.get("_programSynthetic") != Some(&Value::Bool(true))
+                    && row.get("roundNum").and_then(Value::as_i64) == Some(rn)
+                    && non_empty_str(row, "toolCallId").is_none()
+            }) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn find_or_insert_tool_round_idx(
+        &mut self,
+        tool_call_id: Option<&str>,
+        round_num: Option<i64>,
+        operation_id: Option<&str>,
+    ) -> (usize, bool) {
+        if let Some(existing) = self.find_tool_round_idx(tool_call_id, round_num, operation_id) {
+            (existing, false)
+        } else {
+            self.tool_rounds.push(Value::Object(Map::new()));
+            (self.tool_rounds.len() - 1, true)
+        }
+    }
+
+    fn find_or_insert_program_round_idx(
+        &mut self,
+        program_call_id: &str,
+        round_num: Option<i64>,
+    ) -> (usize, bool) {
+        let existing = self
+            .by_program_call_id
+            .get(program_call_id)
+            .and_then(|indices| {
+                indices
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&idx| {
+                        self.tool_rounds.get(idx).is_some_and(|row| {
+                            row.get("_programSynthetic") == Some(&Value::Bool(true))
+                                && (round_num.is_none()
+                                    || row.get("roundNum").and_then(Value::as_i64).is_none()
+                                    || row.get("roundNum").and_then(Value::as_i64) == round_num)
+                        })
+                    })
+                    .or_else(|| {
+                        indices.iter().rev().copied().find(|&idx| {
+                            self.tool_rounds.get(idx).is_some_and(|row| {
+                                row.get("_programSynthetic") == Some(&Value::Bool(true))
+                            })
+                        })
+                    })
+            });
+        if let Some(idx) = existing {
+            (idx, false)
+        } else {
+            let mut obj = Map::new();
+            obj.insert("_programSynthetic".into(), Value::Bool(true));
+            obj.insert("_programCallId".into(), json!(program_call_id));
+            self.tool_rounds.push(Value::Object(obj));
+            let idx = self.tool_rounds.len() - 1;
+            self.index_row(idx, &self.tool_rounds[idx].clone());
+            (idx, true)
+        }
+    }
+
+    fn file_changes_json(&self) -> Option<Value> {
+        let task = self.file_task.as_ref()?;
+        // The Conversation Sync contract bounds projected file rows to 512.
+        const MAX_PROJECTED_FILE_CHANGES: usize = 512;
+        let count = self.file_changes.len();
+        Some(json!({
+            "blockId": "file-changes",
+            "taskId": task,
+            "count": count,
+            "state": "applied",
+            "undoAvailable": false,
+            "truncated": count > MAX_PROJECTED_FILE_CHANGES,
+            "files": self.file_changes.values().take(MAX_PROJECTED_FILE_CHANGES).collect::<Vec<_>>(),
+        }))
+    }
 }
 
 impl LiveProjection {
@@ -35,23 +247,32 @@ impl LiveProjection {
         initial_tool_rounds: Vec<Value>,
     ) -> Self {
         let file_undo_exclusive = initial_tool_rounds.is_empty();
+        let mut acc = ProjectionAccumulator {
+            content: initial_content,
+            thinking: initial_thinking,
+            tool_rounds: initial_tool_rounds,
+            by_call_id: HashMap::new(),
+            by_operation_id: HashMap::new(),
+            by_program_call_id: HashMap::new(),
+            tool_segments: Vec::new(),
+            round_seg_spans: Vec::new(),
+            committed_segments: Vec::new(),
+            delta_touched_text: false,
+            file_changes: BTreeMap::new(),
+            file_task: None,
+            file_undo_operation: None,
+            file_undo_exclusive,
+            rolled_back: Vec::new(),
+            evidence_ledger: None,
+            usage: TurnUsageTotals::default(),
+            projection_initialized: false,
+        };
+        acc.rebuild_indices();
         Self {
             planner: false,
             next_sequence: AtomicU64::new(next_sequence.max(1)),
             next_revision: AtomicU64::new(base_revision),
-            state: Mutex::new(ProjectionAccumulator {
-                content: initial_content,
-                thinking: initial_thinking,
-                tool_rounds: initial_tool_rounds,
-                file_changes: BTreeMap::new(),
-                file_task: None,
-                file_undo_operation: None,
-                file_undo_exclusive,
-                rolled_back: Vec::new(),
-                evidence_ledger: None,
-                usage: TurnUsageTotals::default(),
-                projection_initialized: false,
-            }),
+            state: Mutex::new(acc),
         }
     }
 }
@@ -95,6 +316,10 @@ impl LiveProjection {
 impl StorageProjection for LiveProjection {
     fn sync_revision(&self, revision: u64) {
         self.next_revision.store(revision, Ordering::SeqCst);
+        let mut guard_lock = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = &mut *guard_lock;
+        guard.projection_initialized = false;
+        guard.delta_touched_text = false;
     }
 
     fn prepare(
@@ -103,59 +328,174 @@ impl StorageProjection for LiveProjection {
         event: &Value,
         terminal: Option<&Value>,
     ) -> Result<PreparedTurnEvent, StoreError> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard_lock = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = &mut *guard_lock;
         let event_type_str = event.get("type").and_then(Value::as_str);
-        if terminal.is_none() && event_type_str == Some("delta") && guard.projection_initialized {
-            let content_chunk = event.get("content").and_then(Value::as_str).unwrap_or("");
-            let thinking_chunk = event.get("thinking").and_then(Value::as_str).unwrap_or("");
-            let delta_bytes = content_chunk.len().saturating_add(thinking_chunk.len());
-            if delta_bytes
-                <= tofu_contracts::storage_protocol::MAX_TURN_PROJECTION_TEXT_APPEND_BYTES
-            {
-                if !content_chunk.is_empty() {
-                    guard.content.push_str(content_chunk);
+        if terminal.is_none() && guard.projection_initialized {
+            // Fast path 1: streaming text/thinking `delta` appends via `text_tail`.
+            if event_type_str == Some("delta") {
+                let content_chunk = event.get("content").and_then(Value::as_str).unwrap_or("");
+                let thinking_chunk = event.get("thinking").and_then(Value::as_str).unwrap_or("");
+                let delta_bytes = content_chunk.len().saturating_add(thinking_chunk.len());
+                if delta_bytes
+                    <= tofu_contracts::storage_protocol::MAX_TURN_PROJECTION_TEXT_APPEND_BYTES
+                {
+                    if !content_chunk.is_empty() {
+                        guard.content.push_str(content_chunk);
+                        guard.delta_touched_text = true;
+                    }
+                    if !thinking_chunk.is_empty() {
+                        guard.thinking.push_str(thinking_chunk);
+                        guard.delta_touched_text = true;
+                    }
+                    let mut ops = Vec::with_capacity(2);
+                    if !content_chunk.is_empty() {
+                        ops.push(json!({
+                            "op": "append_text",
+                            "path": ["content"],
+                            "value": content_chunk,
+                        }));
+                    }
+                    if !thinking_chunk.is_empty() {
+                        ops.push(json!({
+                            "op": "append_text",
+                            "path": ["thinking"],
+                            "value": thinking_chunk,
+                        }));
+                    }
+                    let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
+                    let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
+                    return Ok(PreparedTurnEvent {
+                        projection: Map::new(),
+                        patch_operations: Some(ops),
+                        segments_stable: false,
+                        base_revision,
+                        status: "running".to_owned(),
+                        settlement: Map::new(),
+                        error: Value::Null,
+                        event_type: "projection_updated".to_owned(),
+                        event_payload: json!({
+                            "updateKind": event["type"],
+                            "phase": Value::Null,
+                        })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                        sequence: seq,
+                        now_ms: now_unix_ms(),
+                    });
                 }
-                if !thinking_chunk.is_empty() {
-                    guard.thinking.push_str(thinking_chunk);
-                }
-                let mut ops = Vec::with_capacity(2);
-                if !content_chunk.is_empty() {
-                    ops.push(json!({
-                        "op": "append_text",
-                        "path": ["content"],
-                        "value": content_chunk,
-                    }));
-                }
-                if !thinking_chunk.is_empty() {
-                    ops.push(json!({
-                        "op": "append_text",
-                        "path": ["thinking"],
-                        "value": thinking_chunk,
-                    }));
-                }
+            }
+            // Fast path 2: projection-no-op lifecycle events (`round_start`,
+            // `round_end`, `approval_required`, `model_fallback`, `compaction`,
+            // `compaction_done`, etc.) emit an empty patch so TofuDB hits its
+            // witness / text_tail fast path without decoding the checkpoint.
+            if !matches!(
+                event_type_str,
+                Some(
+                    "delta"
+                        | "delta_reset"
+                        | "retry_reset"
+                        | "tool_start"
+                        | "tool_progress"
+                        | "tool_result"
+                        | "tool_complete"
+                        | "tool_compacted"
+                        | "stdin_request"
+                        | "stdin_resolved"
+                        | "human_guidance_request"
+                        | "tool_effect"
+                        | "program_start"
+                        | "program_progress"
+                        | "program_output"
+                        | "round_usage"
+                )
+            ) {
                 let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
                 let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
+                let mut event_payload = json!({"updateKind": event["type"]})
+                    .as_object()
+                    .unwrap()
+                    .clone();
+                if let Some(phase_value) =
+                    derive_live_phase_for_event(event_type_str, false, &guard.tool_rounds)
+                {
+                    event_payload.insert("phase".into(), phase_value);
+                }
                 return Ok(PreparedTurnEvent {
                     projection: Map::new(),
-                    patch_operations: Some(ops),
+                    patch_operations: Some(Vec::new()),
                     segments_stable: false,
                     base_revision,
                     status: "running".to_owned(),
                     settlement: Map::new(),
                     error: Value::Null,
                     event_type: "projection_updated".to_owned(),
-                    event_payload: json!({
-                        "updateKind": event["type"],
-                        "phase": Value::Null,
-                    })
+                    event_payload,
+                    sequence: seq,
+                    now_ms: now_unix_ms(),
+                });
+            }
+            // Fast path 3: `round_usage` only updates top-level `["usage"]`,
+            // keeping TofuDB's zero-decode witness fast path active.
+            if event_type_str == Some("round_usage") {
+                let round_num = event.get("roundNum").and_then(Value::as_u64).unwrap_or(1) as u32;
+                let model = event.get("model").and_then(Value::as_str).unwrap_or("");
+                let tag = event.get("tag").and_then(Value::as_str).unwrap_or("R1");
+                if let Some(raw_usage) = event.get("usage") {
+                    let _ = guard.usage.record_round(round_num, model, tag, raw_usage);
+                }
+                if guard.delta_touched_text {
+                    sync_committed_terminal_segments(
+                        &mut guard.committed_segments,
+                        &guard.content,
+                        &guard.thinking,
+                    );
+                    guard.delta_touched_text = false;
+                }
+                let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
+                let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
+                let event_payload = json!({"updateKind": event["type"]})
                     .as_object()
                     .unwrap()
-                    .clone(),
+                    .clone();
+                return Ok(PreparedTurnEvent {
+                    projection: Map::new(),
+                    patch_operations: Some(vec![json!({
+                        "op": "set",
+                        "path": ["usage"],
+                        "value": guard.usage.to_projection_json(),
+                    })]),
+                    segments_stable: true,
+                    base_revision,
+                    status: "running".to_owned(),
+                    settlement: Map::new(),
+                    error: Value::Null,
+                    event_type: "projection_updated".to_owned(),
+                    event_payload,
                     sequence: seq,
                     now_ms: now_unix_ms(),
                 });
             }
         }
+
+        // Track exact incremental mutation when emitting a non-terminal patch
+        // over an already-initialized projection.
+        let incremental = terminal.is_none() && guard.projection_initialized;
+        if incremental && guard.delta_touched_text {
+            sync_committed_terminal_segments(
+                &mut guard.committed_segments,
+                &guard.content,
+                &guard.thinking,
+            );
+            guard.delta_touched_text = false;
+        }
+        let mut ops: Vec<Value> = Vec::new();
+        let mut touched_round: Option<RoundTouch> = None;
+        let mut text_reset = false;
+        let mut evidence_changed = false;
+        let mut file_changes_changed = false;
+
         match event_type_str {
             Some("delta") => {
                 if let Some(chunk) = event.get("content").and_then(Value::as_str) {
@@ -164,6 +504,8 @@ impl StorageProjection for LiveProjection {
                 if let Some(chunk) = event.get("thinking").and_then(Value::as_str) {
                     guard.thinking.push_str(chunk);
                 }
+                // Oversized delta (> MAX_TURN_PROJECTION_TEXT_APPEND_BYTES) falls
+                // through to the full-projection path cleanly below.
             }
             Some("delta_reset") => {
                 let discard = event
@@ -197,6 +539,7 @@ impl StorageProjection for LiveProjection {
                     if let Some(idx) = target_idx {
                         let content_snapshot = guard.content.clone();
                         let thinking_snapshot = guard.thinking.clone();
+                        let mut changed_keys = Vec::new();
                         if let Some(obj) = guard.tool_rounds[idx].as_object_mut() {
                             if !content_snapshot.trim().is_empty()
                                 && obj
@@ -205,6 +548,7 @@ impl StorageProjection for LiveProjection {
                                     .is_none_or(|s| s.trim().is_empty())
                             {
                                 obj.insert("assistantContent".into(), json!(content_snapshot));
+                                changed_keys.push("assistantContent");
                             }
                             if !thinking_snapshot.trim().is_empty()
                                 && obj
@@ -213,72 +557,101 @@ impl StorageProjection for LiveProjection {
                                     .is_none_or(|s| s.trim().is_empty())
                             {
                                 obj.insert("thinking".into(), json!(thinking_snapshot));
+                                changed_keys.push("thinking");
                             }
                         }
+                        if !changed_keys.is_empty() {
+                            if incremental {
+                                push_round_field_ops(
+                                    &mut ops,
+                                    idx,
+                                    &guard.tool_rounds[idx],
+                                    &changed_keys,
+                                );
+                            }
+                            touched_round = Some(RoundTouch::Updated(idx));
+                        }
+                    }
+                }
+                if incremental {
+                    if !guard.content.is_empty() {
+                        ops.push(json!({"op": "set", "path": ["content"], "value": ""}));
+                    }
+                    if !guard.thinking.is_empty() {
+                        ops.push(json!({"op": "set", "path": ["thinking"], "value": ""}));
                     }
                 }
                 guard.content.clear();
                 guard.thinking.clear();
+                text_reset = true;
             }
             Some("retry_reset") => {
+                if incremental {
+                    if !guard.content.is_empty() {
+                        ops.push(json!({"op": "set", "path": ["content"], "value": ""}));
+                    }
+                    if !guard.thinking.is_empty() {
+                        ops.push(json!({"op": "set", "path": ["thinking"], "value": ""}));
+                    }
+                }
                 guard.content.clear();
                 guard.thinking.clear();
+                text_reset = true;
             }
             Some("tool_start") => {
                 let cid = non_empty_str(event, "toolCallId");
                 let rn = event.get("roundNum").and_then(Value::as_i64);
-                let row = find_or_insert_tool_round(&mut guard.tool_rounds, cid, rn, None);
-                copy_non_null_fields(
-                    row,
-                    event,
-                    &[
-                        "roundNum",
-                        "llmRound",
-                        "toolCallId",
-                        "toolName",
-                        "query",
-                        "toolArgs",
-                        "tStart",
-                        "attentionKind",
-                        "source",
-                        "parentToolCallId",
-                        "programCallId",
-                        "_programCallId",
-                        "_toolRoot",
-                        "_hiddenToolAdapter",
-                        "_repaired",
-                        "_batchQueries",
-                        "_batchUrls",
-                        "_mcpLinks",
-                        "_serverDownload",
-                        "_swarm",
-                        "assistantContent",
-                        "thinking",
-                        "rejection",
-                        "_rejected",
-                    ],
-                );
-                if let Some(pid) = non_empty_str(event, "programCallId") {
-                    row.entry("_programCallId".to_owned())
-                        .or_insert_with(|| json!(pid));
+                let (idx, inserted) = guard.find_or_insert_tool_round_idx(cid, rn, None);
+                let mut changed = Vec::new();
+                {
+                    let row = guard.tool_rounds[idx]
+                        .as_object_mut()
+                        .expect("tool_rounds entries are JSON objects");
+                    copy_non_null_fields_tracked(
+                        row,
+                        event,
+                        TOOL_PRESENTATION_FIELDS,
+                        &mut changed,
+                    );
+                    if let Some(pid) = non_empty_str(event, "programCallId") {
+                        if !row.contains_key("_programCallId") {
+                            row.insert("_programCallId".to_owned(), json!(pid));
+                            changed.push("_programCallId");
+                        }
+                    }
+                    if !identity.task_id.is_empty() && !row.contains_key("taskId") {
+                        row.insert("taskId".to_owned(), json!(identity.task_id));
+                        changed.push("taskId");
+                    }
+                    if !identity.attempt_id.is_empty() && !row.contains_key("attemptId") {
+                        row.insert("attemptId".to_owned(), json!(identity.attempt_id));
+                        changed.push("attemptId");
+                    }
+                    let status = non_empty_str(event, "status").unwrap_or("searching");
+                    set_field_tracked(row, "status", json!(status), &mut changed);
                 }
-                if !identity.task_id.is_empty() {
-                    row.entry("taskId".to_owned())
-                        .or_insert_with(|| json!(identity.task_id));
+                let row_snapshot = guard.tool_rounds[idx].clone();
+                guard.index_row(idx, &row_snapshot);
+                if incremental {
+                    if inserted {
+                        ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [row_snapshot]}));
+                    } else {
+                        push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
+                    }
                 }
-                if !identity.attempt_id.is_empty() {
-                    row.entry("attemptId".to_owned())
-                        .or_insert_with(|| json!(identity.attempt_id));
-                }
-                let status = non_empty_str(event, "status").unwrap_or("searching");
-                row.insert("status".into(), json!(status));
+                touched_round = Some(if inserted {
+                    RoundTouch::Appended(idx)
+                } else {
+                    RoundTouch::Updated(idx)
+                });
             }
             Some("tool_progress") => {
                 let cid = non_empty_str(event, "toolCallId");
                 let rn = event.get("roundNum").and_then(Value::as_i64);
-                if let Some(idx) = find_tool_round_idx(&guard.tool_rounds, cid, rn, None) {
+                if let Some(idx) = guard.find_tool_round_idx(cid, rn, None) {
+                    let mut changed = Vec::new();
                     if let Some(row) = guard.tool_rounds[idx].as_object_mut() {
-                        copy_non_null_fields(
+                        copy_non_null_fields_tracked(
                             row,
                             event,
                             &[
@@ -290,7 +663,14 @@ impl StorageProjection for LiveProjection {
                                 "execStartTs",
                                 "deadlineTs",
                             ],
+                            &mut changed,
                         );
+                    }
+                    if !changed.is_empty() {
+                        if incremental {
+                            push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
+                        }
+                        touched_round = Some(RoundTouch::Updated(idx));
                     }
                 }
             }
@@ -298,18 +678,93 @@ impl StorageProjection for LiveProjection {
                 let cid = non_empty_str(event, "toolCallId");
                 let rn = event.get("roundNum").and_then(Value::as_i64);
                 if event.get("_providerAttemptDiscarded") == Some(&Value::Bool(true)) {
-                    if let Some(idx) = find_tool_round_idx(&guard.tool_rounds, cid, rn, None) {
+                    if let Some(idx) = guard.find_tool_round_idx(cid, rn, None) {
                         let is_unexecuted = matches!(
                             guard.tool_rounds[idx].get("status").and_then(Value::as_str),
                             None | Some("searching" | "queued")
                         );
                         if is_unexecuted {
                             guard.tool_rounds.remove(idx);
+                            guard.rebuild_indices();
+                            if incremental {
+                                ops.push(json!({"op": "remove", "path": ["toolRounds", idx]}));
+                            }
+                            touched_round = Some(RoundTouch::Removed(idx));
                         }
                     }
                 } else {
-                    let row = find_or_insert_tool_round(&mut guard.tool_rounds, cid, rn, None);
-                    copy_non_null_fields(
+                    let (idx, inserted) = guard.find_or_insert_tool_round_idx(cid, rn, None);
+                    let mut changed = Vec::new();
+                    {
+                        let row = guard.tool_rounds[idx]
+                            .as_object_mut()
+                            .expect("tool_rounds entries are JSON objects");
+                        copy_non_null_fields_tracked(
+                            row,
+                            event,
+                            &[
+                                "roundNum",
+                                "llmRound",
+                                "toolCallId",
+                                "toolName",
+                                "results",
+                                "query",
+                                "status",
+                                "tStart",
+                                "tEnd",
+                                "toolSearchTotal",
+                                "toolSearchFailOpen",
+                                "engineBreakdown",
+                                "vertical",
+                                "verticals",
+                                "searchDiag",
+                                "searchDiags",
+                                "rejection",
+                                "_rejected",
+                                "_repaired",
+                                "_batchQueries",
+                            ],
+                            &mut changed,
+                        );
+                        if let Some(cursor) = event.get("toolSearchNextCursor") {
+                            set_field_tracked(
+                                row,
+                                "toolSearchNextCursor",
+                                cursor.clone(),
+                                &mut changed,
+                            );
+                        }
+                    }
+                    let row_snapshot = guard.tool_rounds[idx].clone();
+                    guard.index_row(idx, &row_snapshot);
+                    if incremental {
+                        if inserted {
+                            ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [row_snapshot]}));
+                        } else {
+                            push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
+                        }
+                    }
+                    touched_round = Some(if inserted {
+                        RoundTouch::Appended(idx)
+                    } else {
+                        RoundTouch::Updated(idx)
+                    });
+                    if let Some(ledger) = event.get("evidenceLedger").filter(|v| v.is_object()) {
+                        guard.evidence_ledger = Some(ledger.clone());
+                        evidence_changed = true;
+                    }
+                }
+            }
+            Some("tool_complete") => {
+                let cid = non_empty_str(event, "toolCallId");
+                let rn = event.get("roundNum").and_then(Value::as_i64);
+                let (idx, inserted) = guard.find_or_insert_tool_round_idx(cid, rn, None);
+                let mut changed = Vec::new();
+                {
+                    let row = guard.tool_rounds[idx]
+                        .as_object_mut()
+                        .expect("tool_rounds entries are JSON objects");
+                    copy_non_null_fields_tracked(
                         row,
                         event,
                         &[
@@ -317,95 +772,80 @@ impl StorageProjection for LiveProjection {
                             "llmRound",
                             "toolCallId",
                             "toolName",
-                            "results",
+                            "toolArgs",
                             "query",
-                            "status",
+                            "toolContent",
+                            "results",
                             "tStart",
                             "tEnd",
+                            "toolTokens",
+                            "rawToolTokens",
+                            "compactionLayer",
+                            "compactedFromChars",
+                            "compactedToChars",
                             "toolSearchTotal",
                             "toolSearchFailOpen",
-                            "engineBreakdown",
-                            "vertical",
-                            "verticals",
-                            "searchDiag",
-                            "searchDiags",
                             "rejection",
                             "_rejected",
-                            "_repaired",
-                            "_batchQueries",
+                            "isError",
                         ],
+                        &mut changed,
                     );
                     if let Some(cursor) = event.get("toolSearchNextCursor") {
-                        row.insert("toolSearchNextCursor".into(), cursor.clone());
+                        set_field_tracked(
+                            row,
+                            "toolSearchNextCursor",
+                            cursor.clone(),
+                            &mut changed,
+                        );
                     }
-                    if let Some(ledger) = event.get("evidenceLedger").filter(|v| v.is_object()) {
-                        guard.evidence_ledger = Some(ledger.clone());
+                    if !identity.task_id.is_empty() && !row.contains_key("taskId") {
+                        row.insert("taskId".to_owned(), json!(identity.task_id));
+                        changed.push("taskId");
+                    }
+                    if !identity.attempt_id.is_empty() && !row.contains_key("attemptId") {
+                        row.insert("attemptId".to_owned(), json!(identity.attempt_id));
+                        changed.push("attemptId");
+                    }
+                    let explicit_status = non_empty_str(event, "status");
+                    let existing_status = row.get("status").and_then(Value::as_str).unwrap_or("");
+                    let final_status = if let Some(st) = explicit_status {
+                        st.to_owned()
+                    } else if event.get("isError") == Some(&Value::Bool(true)) {
+                        "error".to_owned()
+                    } else if matches!(existing_status, "rejected" | "aborted" | "error") {
+                        existing_status.to_owned()
+                    } else {
+                        "done".to_owned()
+                    };
+                    set_field_tracked(row, "status", json!(final_status), &mut changed);
+                }
+                let row_snapshot = guard.tool_rounds[idx].clone();
+                guard.index_row(idx, &row_snapshot);
+                if incremental {
+                    if inserted {
+                        ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [row_snapshot]}));
+                    } else {
+                        push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
                     }
                 }
-            }
-            Some("tool_complete") => {
-                let cid = non_empty_str(event, "toolCallId");
-                let rn = event.get("roundNum").and_then(Value::as_i64);
-                let row = find_or_insert_tool_round(&mut guard.tool_rounds, cid, rn, None);
-                copy_non_null_fields(
-                    row,
-                    event,
-                    &[
-                        "roundNum",
-                        "llmRound",
-                        "toolCallId",
-                        "toolName",
-                        "toolArgs",
-                        "query",
-                        "toolContent",
-                        "results",
-                        "tStart",
-                        "tEnd",
-                        "toolTokens",
-                        "rawToolTokens",
-                        "compactionLayer",
-                        "compactedFromChars",
-                        "compactedToChars",
-                        "toolSearchTotal",
-                        "toolSearchFailOpen",
-                        "rejection",
-                        "_rejected",
-                        "isError",
-                    ],
-                );
-                if let Some(cursor) = event.get("toolSearchNextCursor") {
-                    row.insert("toolSearchNextCursor".into(), cursor.clone());
-                }
-                if !identity.task_id.is_empty() {
-                    row.entry("taskId".to_owned())
-                        .or_insert_with(|| json!(identity.task_id));
-                }
-                if !identity.attempt_id.is_empty() {
-                    row.entry("attemptId".to_owned())
-                        .or_insert_with(|| json!(identity.attempt_id));
-                }
-                let explicit_status = non_empty_str(event, "status");
-                let existing_status = row.get("status").and_then(Value::as_str).unwrap_or("");
-                let final_status = if let Some(st) = explicit_status {
-                    st.to_owned()
-                } else if event.get("isError") == Some(&Value::Bool(true)) {
-                    "error".to_owned()
-                } else if matches!(existing_status, "rejected" | "aborted" | "error") {
-                    existing_status.to_owned()
+                touched_round = Some(if inserted {
+                    RoundTouch::Appended(idx)
                 } else {
-                    "done".to_owned()
-                };
-                row.insert("status".into(), json!(final_status));
+                    RoundTouch::Updated(idx)
+                });
                 if let Some(ledger) = event.get("evidenceLedger").filter(|v| v.is_object()) {
                     guard.evidence_ledger = Some(ledger.clone());
+                    evidence_changed = true;
                 }
             }
             Some("tool_compacted") => {
                 let cid = non_empty_str(event, "toolCallId");
                 let rn = event.get("roundNum").and_then(Value::as_i64);
-                if let Some(idx) = find_tool_round_idx(&guard.tool_rounds, cid, rn, None) {
+                if let Some(idx) = guard.find_tool_round_idx(cid, rn, None) {
+                    let mut changed = Vec::new();
                     if let Some(row) = guard.tool_rounds[idx].as_object_mut() {
-                        copy_non_null_fields(
+                        copy_non_null_fields_tracked(
                             row,
                             event,
                             &[
@@ -414,56 +854,140 @@ impl StorageProjection for LiveProjection {
                                 "compactedToChars",
                                 "toolTokens",
                             ],
+                            &mut changed,
                         );
                         if let Some(compacted) =
                             event.get("compactedContent").filter(|v| !v.is_null())
                         {
-                            row.insert("toolContent".into(), compacted.clone());
+                            set_field_tracked(row, "toolContent", compacted.clone(), &mut changed);
                         }
+                    }
+                    if !changed.is_empty() {
+                        if incremental {
+                            push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
+                        }
+                        touched_round = Some(RoundTouch::Updated(idx));
                     }
                 }
             }
             Some("stdin_request") => {
                 let cid = non_empty_str(event, "toolCallId");
                 let rn = event.get("roundNum").and_then(Value::as_i64);
-                let row = find_or_insert_tool_round(&mut guard.tool_rounds, cid, rn, None);
-                copy_non_null_fields(row, event, &["roundNum", "toolCallId"]);
-                row.entry("toolName".to_owned())
-                    .or_insert_with(|| json!("run_command"));
-                row.insert("status".into(), json!("awaiting_stdin"));
-                row.insert("stdinId".into(), event["stdinId"].clone());
-                row.insert("stdinPrompt".into(), event["prompt"].clone());
+                let (idx, inserted) = guard.find_or_insert_tool_round_idx(cid, rn, None);
+                let mut changed = Vec::new();
+                {
+                    let row = guard.tool_rounds[idx]
+                        .as_object_mut()
+                        .expect("tool_rounds entries are JSON objects");
+                    copy_non_null_fields_tracked(
+                        row,
+                        event,
+                        &["roundNum", "toolCallId"],
+                        &mut changed,
+                    );
+                    if !row.contains_key("toolName") {
+                        row.insert("toolName".to_owned(), json!("run_command"));
+                        changed.push("toolName");
+                    }
+                    set_field_tracked(row, "status", json!("awaiting_stdin"), &mut changed);
+                    set_field_tracked(row, "stdinId", event["stdinId"].clone(), &mut changed);
+                    set_field_tracked(row, "stdinPrompt", event["prompt"].clone(), &mut changed);
+                }
+                let row_snapshot = guard.tool_rounds[idx].clone();
+                guard.index_row(idx, &row_snapshot);
+                if incremental {
+                    if inserted {
+                        ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [row_snapshot]}));
+                    } else {
+                        push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
+                    }
+                }
+                touched_round = Some(if inserted {
+                    RoundTouch::Appended(idx)
+                } else {
+                    RoundTouch::Updated(idx)
+                });
             }
             Some("stdin_resolved") => {
-                if let Some(waiting) = guard.tool_rounds.iter_mut().find(|round| {
-                    round["stdinId"] == event["stdinId"] && round["status"] == "awaiting_stdin"
-                }) {
+                if let Some((idx, waiting)) =
+                    guard.tool_rounds.iter_mut().enumerate().find(|(_, round)| {
+                        round["stdinId"] == event["stdinId"] && round["status"] == "awaiting_stdin"
+                    })
+                {
                     waiting["status"] = json!("running");
+                    if incremental {
+                        ops.push(json!({"op": "set", "path": ["toolRounds", idx, "status"], "value": "running"}));
+                    }
+                    touched_round = Some(RoundTouch::Updated(idx));
                 }
             }
             Some("human_guidance_request") => {
                 let gid = non_empty_str(event, "guidanceId").unwrap_or("");
                 let cid = non_empty_str(event, "toolCallId");
                 let rn = event.get("roundNum").and_then(Value::as_i64);
-                if gid.starts_with("hg_") {
-                    let row = find_or_insert_tool_round(&mut guard.tool_rounds, cid, rn, None);
-                    copy_non_null_fields(row, event, &["roundNum", "toolCallId"]);
-                    row.entry("toolName".to_owned())
-                        .or_insert_with(|| json!("ask_human"));
-                    row.insert("status".into(), json!("awaiting_human"));
-                    row.insert("guidanceId".into(), json!(gid));
-                    row.insert("guidanceType".into(), event["responseType"].clone());
-                    row.insert("guidanceQuestion".into(), event["question"].clone());
-                    row.insert("guidanceOptions".into(), event["options"].clone());
-                } else if gid.starts_with("approve:") {
-                    let row = find_or_insert_tool_round(&mut guard.tool_rounds, cid, rn, None);
-                    copy_non_null_fields(row, event, &["roundNum", "toolCallId"]);
-                    row.insert("status".into(), json!("pending_approval"));
-                    row.insert("approvalId".into(), json!(gid));
-                    row.insert("guidanceId".into(), json!(gid));
-                    row.insert("guidanceType".into(), event["responseType"].clone());
-                    row.insert("guidanceQuestion".into(), event["question"].clone());
-                    row.insert("guidanceOptions".into(), event["options"].clone());
+                if gid.starts_with("hg_") || gid.starts_with("approve:") {
+                    let is_hg = gid.starts_with("hg_");
+                    let (idx, inserted) = guard.find_or_insert_tool_round_idx(cid, rn, None);
+                    let mut changed = Vec::new();
+                    {
+                        let row = guard.tool_rounds[idx]
+                            .as_object_mut()
+                            .expect("tool_rounds entries are JSON objects");
+                        copy_non_null_fields_tracked(
+                            row,
+                            event,
+                            &["roundNum", "toolCallId"],
+                            &mut changed,
+                        );
+                        if is_hg {
+                            if !row.contains_key("toolName") {
+                                row.insert("toolName".to_owned(), json!("ask_human"));
+                                changed.push("toolName");
+                            }
+                            set_field_tracked(row, "status", json!("awaiting_human"), &mut changed);
+                        } else {
+                            set_field_tracked(
+                                row,
+                                "status",
+                                json!("pending_approval"),
+                                &mut changed,
+                            );
+                            set_field_tracked(row, "approvalId", json!(gid), &mut changed);
+                        }
+                        set_field_tracked(row, "guidanceId", json!(gid), &mut changed);
+                        set_field_tracked(
+                            row,
+                            "guidanceType",
+                            event["responseType"].clone(),
+                            &mut changed,
+                        );
+                        set_field_tracked(
+                            row,
+                            "guidanceQuestion",
+                            event["question"].clone(),
+                            &mut changed,
+                        );
+                        set_field_tracked(
+                            row,
+                            "guidanceOptions",
+                            event["options"].clone(),
+                            &mut changed,
+                        );
+                    }
+                    let row_snapshot = guard.tool_rounds[idx].clone();
+                    guard.index_row(idx, &row_snapshot);
+                    if incremental {
+                        if inserted {
+                            ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [row_snapshot]}));
+                        } else {
+                            push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
+                        }
+                    }
+                    touched_round = Some(if inserted {
+                        RoundTouch::Appended(idx)
+                    } else {
+                        RoundTouch::Updated(idx)
+                    });
                 }
             }
             Some("tool_effect") => {
@@ -496,32 +1020,73 @@ impl StorageProjection for LiveProjection {
                     }
                 }
                 if journaled && state == "entered" {
-                    let row = find_or_insert_tool_round(&mut guard.tool_rounds, cid, rn, op_id);
-                    copy_non_null_fields(
-                        row,
-                        event,
-                        &[
-                            "roundNum",
-                            "llmRound",
-                            "toolCallId",
-                            "toolName",
-                            "toolArgs",
-                            "query",
-                        ],
-                    );
-                    row.insert("taskId".into(), reference["taskId"].clone());
-                    row.insert("attemptId".into(), json!(identity.attempt_id));
-                    row.insert("executionEffect".into(), effect.clone());
-                    row.insert("status".into(), json!("running"));
+                    let (idx, inserted) = guard.find_or_insert_tool_round_idx(cid, rn, op_id);
+                    let mut changed = Vec::new();
+                    {
+                        let row = guard.tool_rounds[idx]
+                            .as_object_mut()
+                            .expect("tool_rounds entries are JSON objects");
+                        copy_non_null_fields_tracked(
+                            row,
+                            event,
+                            &[
+                                "roundNum",
+                                "llmRound",
+                                "toolCallId",
+                                "toolName",
+                                "toolArgs",
+                                "query",
+                            ],
+                            &mut changed,
+                        );
+                        set_field_tracked(row, "taskId", reference["taskId"].clone(), &mut changed);
+                        set_field_tracked(
+                            row,
+                            "attemptId",
+                            json!(identity.attempt_id),
+                            &mut changed,
+                        );
+                        set_field_tracked(row, "executionEffect", effect.clone(), &mut changed);
+                        set_field_tracked(row, "status", json!("running"), &mut changed);
+                    }
+                    let row_snapshot = guard.tool_rounds[idx].clone();
+                    guard.index_row(idx, &row_snapshot);
+                    if incremental {
+                        if inserted {
+                            ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [row_snapshot]}));
+                        } else {
+                            push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
+                        }
+                    }
+                    touched_round = Some(if inserted {
+                        RoundTouch::Appended(idx)
+                    } else {
+                        RoundTouch::Updated(idx)
+                    });
                 } else if state == "entered" {
-                    if let Some(idx) = find_tool_round_idx(&guard.tool_rounds, cid, rn, op_id) {
+                    if let Some(idx) = guard.find_tool_round_idx(cid, rn, op_id) {
+                        let mut changed = Vec::new();
                         if let Some(row) = guard.tool_rounds[idx].as_object_mut() {
-                            row.insert("executionEffect".into(), effect.clone());
-                            copy_missing_non_null_fields(
+                            set_field_tracked(row, "executionEffect", effect.clone(), &mut changed);
+                            copy_missing_non_null_fields_tracked(
                                 row,
                                 event,
                                 &["roundNum", "llmRound", "toolArgs", "query"],
+                                &mut changed,
                             );
+                        }
+                        let row_snapshot = guard.tool_rounds[idx].clone();
+                        guard.index_row(idx, &row_snapshot);
+                        if !changed.is_empty() {
+                            if incremental {
+                                push_round_field_ops(
+                                    &mut ops,
+                                    idx,
+                                    &guard.tool_rounds[idx],
+                                    &changed,
+                                );
+                            }
+                            touched_round = Some(RoundTouch::Updated(idx));
                         }
                     }
                 }
@@ -544,129 +1109,240 @@ impl StorageProjection for LiveProjection {
                                 guard.file_undo_exclusive = false;
                             }
                             if creation != Some(false) {
-                                guard.file_changes.insert(path.to_owned(), json!({
-                                    "changeId":reference["changeId"],"path":path,
-                                    "rootPath":reference["basePath"],
-                                    "action":if creation == Some(true) { "created" } else { "written" },
-                                }));
+                                guard.file_changes.insert(
+                                    path.to_owned(),
+                                    json!({
+                                        "changeId": reference["changeId"],
+                                        "path": path,
+                                        "rootPath": reference["basePath"],
+                                        "action": if creation == Some(true) { "created" } else { "written" },
+                                    }),
+                                );
                             }
+                            file_changes_changed = true;
                         }
                     }
                 }
                 if matches!(state, "returned" | "not_started" | "unknown") {
-                    let row = find_or_insert_tool_round(&mut guard.tool_rounds, cid, rn, op_id);
-                    copy_non_null_fields(
-                        row,
-                        event,
-                        &[
-                            "roundNum",
-                            "llmRound",
-                            "toolCallId",
-                            "toolName",
-                            "toolArgs",
-                            "query",
-                            "executionEffect",
-                            "toolContent",
-                        ],
-                    );
-                    row.insert(
-                        "status".into(),
-                        json!(if event["isError"] == true {
-                            "error"
+                    let (idx, inserted) = guard.find_or_insert_tool_round_idx(cid, rn, op_id);
+                    let mut changed = Vec::new();
+                    {
+                        let row = guard.tool_rounds[idx]
+                            .as_object_mut()
+                            .expect("tool_rounds entries are JSON objects");
+                        copy_non_null_fields_tracked(
+                            row,
+                            event,
+                            &[
+                                "roundNum",
+                                "llmRound",
+                                "toolCallId",
+                                "toolName",
+                                "toolArgs",
+                                "query",
+                                "executionEffect",
+                                "toolContent",
+                            ],
+                            &mut changed,
+                        );
+                        set_field_tracked(
+                            row,
+                            "status",
+                            json!(if event["isError"] == true {
+                                "error"
+                            } else {
+                                "done"
+                            }),
+                            &mut changed,
+                        );
+                    }
+                    let row_snapshot = guard.tool_rounds[idx].clone();
+                    guard.index_row(idx, &row_snapshot);
+                    if incremental {
+                        if inserted {
+                            ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [row_snapshot]}));
                         } else {
-                            "done"
-                        }),
-                    );
+                            push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
+                        }
+                    }
+                    touched_round = Some(if inserted {
+                        RoundTouch::Appended(idx)
+                    } else {
+                        RoundTouch::Updated(idx)
+                    });
                 }
             }
             Some("program_start") => {
                 let pid = non_empty_str(event, "programCallId").unwrap_or("");
                 let rn = event.get("roundNum").and_then(Value::as_i64);
-                let row = find_or_insert_program_round(&mut guard.tool_rounds, pid, rn);
-                copy_non_null_fields(row, event, &["roundNum", "llmRound", "tStart"]);
-                if !identity.task_id.is_empty() {
-                    row.entry("taskId".to_owned())
-                        .or_insert_with(|| json!(identity.task_id));
+                let (idx, inserted) = guard.find_or_insert_program_round_idx(pid, rn);
+                let mut changed = Vec::new();
+                {
+                    let row = guard.tool_rounds[idx]
+                        .as_object_mut()
+                        .expect("program round entries are JSON objects");
+                    copy_non_null_fields_tracked(
+                        row,
+                        event,
+                        &["roundNum", "llmRound", "tStart"],
+                        &mut changed,
+                    );
+                    if !identity.task_id.is_empty() && !row.contains_key("taskId") {
+                        row.insert("taskId".to_owned(), json!(identity.task_id));
+                        changed.push("taskId");
+                    }
+                    if !identity.attempt_id.is_empty() && !row.contains_key("attemptId") {
+                        row.insert("attemptId".to_owned(), json!(identity.attempt_id));
+                        changed.push("attemptId");
+                    }
+                    set_field_tracked(row, "status", json!("searching"), &mut changed);
+                    set_field_tracked(row, "attentionKind", json!("important"), &mut changed);
+                    set_field_tracked(row, "_programSynthetic", Value::Bool(true), &mut changed);
+                    set_field_tracked(row, "_programCallId", json!(pid), &mut changed);
+                    if let Some(code) = event.get("code").filter(|v| !v.is_null()) {
+                        set_field_tracked(row, "programCode", code.clone(), &mut changed);
+                    }
+                    let pstatus = non_empty_str(event, "status").unwrap_or("running");
+                    set_field_tracked(row, "programStatus", json!(pstatus), &mut changed);
+                    if let Some(src) = event.get("source").filter(|v| !v.is_null()) {
+                        set_field_tracked(row, "programSource", src.clone(), &mut changed);
+                    }
+                    if let Some(backend) = event.get("backend").filter(|v| !v.is_null()) {
+                        set_field_tracked(row, "programBackend", backend.clone(), &mut changed);
+                    }
+                    if let Some(limits) = event.get("limits").filter(|v| !v.is_null()) {
+                        set_field_tracked(row, "programLimits", limits.clone(), &mut changed);
+                    }
+                    if !row.contains_key("childCallIds") {
+                        row.insert("childCallIds".to_owned(), Value::Array(Vec::new()));
+                        changed.push("childCallIds");
+                    }
+                    if !row.contains_key("childToolNames") {
+                        row.insert("childToolNames".to_owned(), Value::Array(Vec::new()));
+                        changed.push("childToolNames");
+                    }
+                    if merge_dedup_string_list(row, "childCallIds", event.get("childCallIds")) {
+                        changed.push("childCallIds");
+                    }
+                    if merge_dedup_string_list(row, "childToolNames", event.get("childToolNames")) {
+                        changed.push("childToolNames");
+                    }
                 }
-                if !identity.attempt_id.is_empty() {
-                    row.entry("attemptId".to_owned())
-                        .or_insert_with(|| json!(identity.attempt_id));
+                if incremental {
+                    if inserted {
+                        ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [guard.tool_rounds[idx]]}));
+                        guard.round_seg_spans.push((guard.tool_segments.len(), 0));
+                    } else {
+                        push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
+                    }
                 }
-                row.insert("status".into(), json!("searching"));
-                row.insert("attentionKind".into(), json!("important"));
-                row.insert("_programSynthetic".into(), Value::Bool(true));
-                row.insert("_programCallId".into(), json!(pid));
-                if let Some(code) = event.get("code").filter(|v| !v.is_null()) {
-                    row.insert("programCode".into(), code.clone());
-                }
-                let pstatus = non_empty_str(event, "status").unwrap_or("running");
-                row.insert("programStatus".into(), json!(pstatus));
-                if let Some(src) = event.get("source").filter(|v| !v.is_null()) {
-                    row.insert("programSource".into(), src.clone());
-                }
-                if let Some(backend) = event.get("backend").filter(|v| !v.is_null()) {
-                    row.insert("programBackend".into(), backend.clone());
-                }
-                if let Some(limits) = event.get("limits").filter(|v| !v.is_null()) {
-                    row.insert("programLimits".into(), limits.clone());
-                }
-                row.entry("childCallIds".to_owned())
-                    .or_insert_with(|| Value::Array(Vec::new()));
-                row.entry("childToolNames".to_owned())
-                    .or_insert_with(|| Value::Array(Vec::new()));
-                merge_dedup_string_list(row, "childCallIds", event.get("childCallIds"));
-                merge_dedup_string_list(row, "childToolNames", event.get("childToolNames"));
             }
             Some("program_progress") => {
                 let pid = non_empty_str(event, "programCallId").unwrap_or("");
                 let rn = event.get("roundNum").and_then(Value::as_i64);
-                let row = find_or_insert_program_round(&mut guard.tool_rounds, pid, rn);
-                copy_missing_non_null_fields(row, event, &["roundNum", "llmRound"]);
-                if let Some(src) = event.get("source").filter(|v| !v.is_null()) {
-                    row.entry("programSource".to_owned())
-                        .or_insert_with(|| src.clone());
+                let (idx, inserted) = guard.find_or_insert_program_round_idx(pid, rn);
+                let mut changed = Vec::new();
+                {
+                    let row = guard.tool_rounds[idx]
+                        .as_object_mut()
+                        .expect("program round entries are JSON objects");
+                    copy_missing_non_null_fields_tracked(
+                        row,
+                        event,
+                        &["roundNum", "llmRound"],
+                        &mut changed,
+                    );
+                    if let Some(src) = event.get("source").filter(|v| !v.is_null()) {
+                        if !row.contains_key("programSource") {
+                            row.insert("programSource".to_owned(), src.clone());
+                            changed.push("programSource");
+                        }
+                    }
+                    if let Some(backend) = event.get("backend").filter(|v| !v.is_null()) {
+                        if !row.contains_key("programBackend") {
+                            row.insert("programBackend".to_owned(), backend.clone());
+                            changed.push("programBackend");
+                        }
+                    }
+                    if merge_dedup_string_list(row, "childCallIds", event.get("childCallIds")) {
+                        changed.push("childCallIds");
+                    }
+                    if merge_dedup_string_list(row, "childToolNames", event.get("childToolNames")) {
+                        changed.push("childToolNames");
+                    }
                 }
-                if let Some(backend) = event.get("backend").filter(|v| !v.is_null()) {
-                    row.entry("programBackend".to_owned())
-                        .or_insert_with(|| backend.clone());
+                if incremental {
+                    if inserted {
+                        ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [guard.tool_rounds[idx]]}));
+                        guard.round_seg_spans.push((guard.tool_segments.len(), 0));
+                    } else {
+                        push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
+                    }
                 }
-                merge_dedup_string_list(row, "childCallIds", event.get("childCallIds"));
-                merge_dedup_string_list(row, "childToolNames", event.get("childToolNames"));
             }
             Some("program_output") => {
                 let pid = non_empty_str(event, "programCallId").unwrap_or("");
                 let rn = event.get("roundNum").and_then(Value::as_i64);
-                let row = find_or_insert_program_round(&mut guard.tool_rounds, pid, rn);
-                copy_missing_non_null_fields(row, event, &["roundNum", "llmRound", "tStart"]);
-                if let Some(t_end) = event.get("tEnd").filter(|v| !v.is_null()) {
-                    row.insert("tEnd".into(), t_end.clone());
+                let (idx, inserted) = guard.find_or_insert_program_round_idx(pid, rn);
+                let mut changed = Vec::new();
+                {
+                    let row = guard.tool_rounds[idx]
+                        .as_object_mut()
+                        .expect("program round entries are JSON objects");
+                    copy_missing_non_null_fields_tracked(
+                        row,
+                        event,
+                        &["roundNum", "llmRound", "tStart"],
+                        &mut changed,
+                    );
+                    if let Some(t_end) = event.get("tEnd").filter(|v| !v.is_null()) {
+                        set_field_tracked(row, "tEnd", t_end.clone(), &mut changed);
+                    }
+                    let pstatus = non_empty_str(event, "status").unwrap_or("completed");
+                    set_field_tracked(row, "programStatus", json!(pstatus), &mut changed);
+                    if let Some(res) = event.get("result") {
+                        set_field_tracked(row, "programResult", res.clone(), &mut changed);
+                    }
+                    if let Some(stats) = event.get("stats").filter(|v| !v.is_null()) {
+                        set_field_tracked(row, "programStats", stats.clone(), &mut changed);
+                    }
+                    if let Some(src) = event.get("source").filter(|v| !v.is_null()) {
+                        if !row.contains_key("programSource") {
+                            row.insert("programSource".to_owned(), src.clone());
+                            changed.push("programSource");
+                        }
+                    }
+                    if let Some(backend) = event.get("backend").filter(|v| !v.is_null()) {
+                        if !row.contains_key("programBackend") {
+                            row.insert("programBackend".to_owned(), backend.clone());
+                            changed.push("programBackend");
+                        }
+                    }
+                    if merge_dedup_string_list(row, "childCallIds", event.get("childCallIds")) {
+                        changed.push("childCallIds");
+                    }
+                    if merge_dedup_string_list(row, "childToolNames", event.get("childToolNames")) {
+                        changed.push("childToolNames");
+                    }
+                    set_field_tracked(
+                        row,
+                        "status",
+                        json!(if pstatus == "completed" {
+                            "done"
+                        } else {
+                            "error"
+                        }),
+                        &mut changed,
+                    );
                 }
-                let pstatus = non_empty_str(event, "status").unwrap_or("completed");
-                row.insert("programStatus".into(), json!(pstatus));
-                if let Some(res) = event.get("result") {
-                    row.insert("programResult".into(), res.clone());
-                }
-                if let Some(stats) = event.get("stats").filter(|v| !v.is_null()) {
-                    row.insert("programStats".into(), stats.clone());
-                }
-                if let Some(src) = event.get("source").filter(|v| !v.is_null()) {
-                    row.entry("programSource".to_owned())
-                        .or_insert_with(|| src.clone());
-                }
-                if let Some(backend) = event.get("backend").filter(|v| !v.is_null()) {
-                    row.entry("programBackend".to_owned())
-                        .or_insert_with(|| backend.clone());
-                }
-                merge_dedup_string_list(row, "childCallIds", event.get("childCallIds"));
-                merge_dedup_string_list(row, "childToolNames", event.get("childToolNames"));
-                row.insert(
-                    "status".into(),
-                    json!(if pstatus == "completed" {
-                        "done"
+                if incremental {
+                    if inserted {
+                        ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [guard.tool_rounds[idx]]}));
+                        guard.round_seg_spans.push((guard.tool_segments.len(), 0));
                     } else {
-                        "error"
-                    }),
-                );
+                        push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
+                    }
+                }
             }
             Some("round_usage") => {
                 let round_num = event.get("roundNum").and_then(Value::as_u64).unwrap_or(1) as u32;
@@ -678,6 +1354,57 @@ impl StorageProjection for LiveProjection {
             }
             _ => {}
         }
+
+        // Incremental structural patch emission for initialized non-terminal events
+        // (excluding oversized `delta` fallback which replaces the document).
+        if incremental && event_type_str != Some("delta") {
+            if evidence_changed {
+                if let Some(ref ledger) = guard.evidence_ledger {
+                    ops.push(json!({
+                        "op": "set",
+                        "path": ["evidenceLedger"],
+                        "value": ledger,
+                    }));
+                }
+            }
+            if file_changes_changed {
+                if let Some(fc) = guard.file_changes_json() {
+                    ops.push(json!({
+                        "op": "set",
+                        "path": ["fileChanges"],
+                        "value": fc,
+                    }));
+                }
+            }
+            if touched_round.is_some() || text_reset {
+                apply_incremental_segment_ops(guard, touched_round, text_reset, &mut ops);
+            }
+            let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
+            let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
+            let mut event_payload = json!({"updateKind": event["type"]})
+                .as_object()
+                .unwrap()
+                .clone();
+            if let Some(phase_value) =
+                derive_live_phase_for_event(event_type_str, false, &guard.tool_rounds)
+            {
+                event_payload.insert("phase".into(), phase_value);
+            }
+            return Ok(PreparedTurnEvent {
+                projection: Map::new(),
+                patch_operations: Some(ops),
+                segments_stable: true,
+                base_revision,
+                status: "running".to_owned(),
+                settlement: Map::new(),
+                error: Value::Null,
+                event_type: "projection_updated".to_owned(),
+                event_payload,
+                sequence: seq,
+                now_ms: now_unix_ms(),
+            });
+        }
+
         let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
         let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
         let terminal_status =
@@ -690,12 +1417,16 @@ impl StorageProjection for LiveProjection {
             );
         let effective_status = terminal_status.unwrap_or("running");
         let usage_json = guard.usage.to_projection_json();
-        let segments = build_projection_segments(
+        let (tool_segs, round_spans, segments) = build_projection_segments_with_spans(
             &guard.tool_rounds,
             &guard.content,
             &guard.thinking,
             effective_status,
         );
+        guard.tool_segments = tool_segs;
+        guard.round_seg_spans = round_spans;
+        guard.committed_segments = segments.clone();
+        guard.delta_touched_text = false;
         let mut projection = json!({
             "content": guard.content,
             "thinking": guard.thinking,
@@ -706,15 +1437,8 @@ impl StorageProjection for LiveProjection {
         .as_object()
         .unwrap()
         .clone();
-        if let Some(task) = &guard.file_task {
-            // The Conversation Sync contract bounds projected file rows to 512.
-            const MAX_PROJECTED_FILE_CHANGES: usize = 512;
-            let count = guard.file_changes.len();
-            projection.insert("fileChanges".into(), json!({
-                "blockId":"file-changes","taskId":task,"count":count,"state":"applied","undoAvailable":false,
-                "truncated":count > MAX_PROJECTED_FILE_CHANGES,
-                "files":guard.file_changes.values().take(MAX_PROJECTED_FILE_CHANGES).collect::<Vec<_>>(),
-            }));
+        if let Some(fc) = guard.file_changes_json() {
+            projection.insert("fileChanges".into(), fc);
         }
         if !guard.rolled_back.is_empty() {
             projection.insert("rolledBack".into(), json!(guard.rolled_back));
@@ -934,141 +1658,98 @@ fn non_empty_str<'a>(event: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn copy_non_null_fields(dst: &mut Map<String, Value>, src: &Value, keys: &[&str]) {
-    for &key in keys {
-        if let Some(val) = src.get(key).filter(|v| !v.is_null()) {
-            dst.insert(key.to_owned(), val.clone());
-        }
+#[derive(Clone, Copy)]
+enum RoundTouch {
+    Appended(usize),
+    Updated(usize),
+    Removed(usize),
+}
+
+fn set_field_tracked(
+    dst: &mut Map<String, Value>,
+    key: &'static str,
+    val: Value,
+    changed: &mut Vec<&'static str>,
+) {
+    if dst.get(key) != Some(&val) {
+        dst.insert(key.to_owned(), val);
+        changed.push(key);
     }
 }
 
-fn copy_missing_non_null_fields(dst: &mut Map<String, Value>, src: &Value, keys: &[&str]) {
+fn copy_non_null_fields_tracked(
+    dst: &mut Map<String, Value>,
+    src: &Value,
+    keys: &[&'static str],
+    changed: &mut Vec<&'static str>,
+) {
     for &key in keys {
-        if !dst.contains_key(key) {
-            if let Some(val) = src.get(key).filter(|v| !v.is_null()) {
+        if let Some(val) = src.get(key).filter(|v| !v.is_null()) {
+            if dst.get(key) != Some(val) {
                 dst.insert(key.to_owned(), val.clone());
+                changed.push(key);
             }
         }
     }
 }
 
-fn find_tool_round_idx(
-    rounds: &[Value],
-    tool_call_id: Option<&str>,
-    round_num: Option<i64>,
-    operation_id: Option<&str>,
-) -> Option<usize> {
-    if let Some(op) = operation_id.filter(|s| !s.is_empty()) {
-        if let Some((idx, _)) = rounds.iter().enumerate().rev().find(|(_, row)| {
-            row.get("_programSynthetic") != Some(&Value::Bool(true))
-                && row
-                    .get("executionEffect")
-                    .and_then(|e| e.get("operationId"))
-                    .and_then(Value::as_str)
-                    == Some(op)
-        }) {
-            return Some(idx);
+fn copy_missing_non_null_fields_tracked(
+    dst: &mut Map<String, Value>,
+    src: &Value,
+    keys: &[&'static str],
+    changed: &mut Vec<&'static str>,
+) {
+    for &key in keys {
+        if !dst.contains_key(key) {
+            if let Some(val) = src.get(key).filter(|v| !v.is_null()) {
+                dst.insert(key.to_owned(), val.clone());
+                changed.push(key);
+            }
         }
     }
-    if let Some(cid) = tool_call_id.filter(|s| !s.is_empty()) {
-        if let Some((idx, _)) = rounds.iter().enumerate().rev().find(|(_, row)| {
-            row.get("_programSynthetic") != Some(&Value::Bool(true))
-                && row.get("toolCallId").and_then(Value::as_str) == Some(cid)
-                && (round_num.is_none()
-                    || row.get("roundNum").and_then(Value::as_i64).is_none()
-                    || row.get("roundNum").and_then(Value::as_i64) == round_num)
-        }) {
-            return Some(idx);
+}
+
+fn push_round_field_ops(ops: &mut Vec<Value>, idx: usize, row: &Value, changed: &[&'static str]) {
+    let mut emitted = Vec::<&'static str>::new();
+    for &key in changed {
+        if emitted.contains(&key) {
+            continue;
         }
-        if let Some((idx, _)) = rounds.iter().enumerate().rev().find(|(_, row)| {
-            row.get("_programSynthetic") != Some(&Value::Bool(true))
-                && row.get("toolCallId").and_then(Value::as_str) == Some(cid)
-        }) {
-            return Some(idx);
-        }
-    } else if let Some(rn) = round_num {
-        if let Some((idx, _)) = rounds.iter().enumerate().rev().find(|(_, row)| {
-            row.get("_programSynthetic") != Some(&Value::Bool(true))
-                && row.get("roundNum").and_then(Value::as_i64) == Some(rn)
-                && non_empty_str(row, "toolCallId").is_none()
-        }) {
-            return Some(idx);
+        emitted.push(key);
+        if let Some(val) = row.get(key) {
+            ops.push(json!({
+                "op": "set",
+                "path": ["toolRounds", idx, key],
+                "value": val,
+            }));
         }
     }
-    None
 }
 
-fn find_or_insert_tool_round<'a>(
-    rounds: &'a mut Vec<Value>,
-    tool_call_id: Option<&str>,
-    round_num: Option<i64>,
-    operation_id: Option<&str>,
-) -> &'a mut Map<String, Value> {
-    let idx = if let Some(existing) =
-        find_tool_round_idx(rounds, tool_call_id, round_num, operation_id)
-    {
-        existing
-    } else {
-        rounds.push(Value::Object(Map::new()));
-        rounds.len() - 1
-    };
-    rounds[idx]
-        .as_object_mut()
-        .expect("tool_rounds entries are JSON objects")
-}
-
-fn find_or_insert_program_round<'a>(
-    rounds: &'a mut Vec<Value>,
-    program_call_id: &str,
-    round_num: Option<i64>,
-) -> &'a mut Map<String, Value> {
-    let existing = rounds
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, row)| {
-            row.get("_programSynthetic") == Some(&Value::Bool(true))
-                && row.get("_programCallId").and_then(Value::as_str) == Some(program_call_id)
-                && (round_num.is_none()
-                    || row.get("roundNum").and_then(Value::as_i64).is_none()
-                    || row.get("roundNum").and_then(Value::as_i64) == round_num)
-        })
-        .or_else(|| {
-            rounds.iter().enumerate().rev().find(|(_, row)| {
-                row.get("_programSynthetic") == Some(&Value::Bool(true))
-                    && row.get("_programCallId").and_then(Value::as_str) == Some(program_call_id)
-            })
-        })
-        .map(|(idx, _)| idx);
-    let idx = if let Some(idx) = existing {
-        idx
-    } else {
-        let mut obj = Map::new();
-        obj.insert("_programSynthetic".into(), Value::Bool(true));
-        obj.insert("_programCallId".into(), json!(program_call_id));
-        rounds.push(Value::Object(obj));
-        rounds.len() - 1
-    };
-    rounds[idx]
-        .as_object_mut()
-        .expect("program round entries are JSON objects")
-}
-
-fn merge_dedup_string_list(dst: &mut Map<String, Value>, key: &str, incoming: Option<&Value>) {
+fn merge_dedup_string_list(
+    dst: &mut Map<String, Value>,
+    key: &str,
+    incoming: Option<&Value>,
+) -> bool {
     let Some(incoming_arr) = incoming.and_then(Value::as_array) else {
-        return;
+        return false;
     };
     let mut merged: Vec<Value> = dst
         .get(key)
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let mut changed = false;
     for item in incoming_arr {
         if !merged.contains(item) {
             merged.push(item.clone());
+            changed = true;
         }
     }
-    dst.insert(key.to_owned(), Value::Array(merged));
+    if changed {
+        dst.insert(key.to_owned(), Value::Array(merged));
+    }
+    changed
 }
 
 fn json_truthy(value: Option<&Value>) -> bool {
@@ -1123,140 +1804,159 @@ fn projection_round_identity(round: &Map<String, Value>) -> (String, String) {
     (attempt_id, task_id)
 }
 
-/// Build the canonical ordered `segments` array matching `tofu-db`'s
-/// `turn_projection_segments` & `visible_stable_segments` contract so live
-/// and terminal full-document projection updates always carry complete,
-/// valid `tool_use`, pre-tool narration, and terminal `thinking`/`text` blocks.
-fn build_projection_segments(
-    tool_rounds: &[Value],
+fn round_batch_key(round: &Map<String, Value>, position: usize) -> (String, String) {
+    let (attempt_id, task_id) = projection_round_identity(round);
+    let scope = if attempt_id.is_empty() {
+        task_id
+    } else {
+        attempt_id
+    };
+    let llm_round = projection_round_llm_round(round);
+    (
+        scope,
+        llm_round
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("position-{position}")),
+    )
+}
+
+fn build_segments_for_single_round(
+    round: &Map<String, Value>,
+    position: usize,
+    is_new_batch: bool,
+) -> Vec<Value> {
+    const MAX_PUBLIC_ROUND_NUMBER: u64 = 9_007_199_254_740_991;
+    let mut out = Vec::with_capacity(3);
+    let (attempt_id, task_id) = projection_round_identity(round);
+    let scope = if attempt_id.is_empty() {
+        task_id.clone()
+    } else {
+        attempt_id.clone()
+    };
+    let llm_round = projection_round_llm_round(round);
+    let suffix = if let Some(lr) = &llm_round {
+        if scope.is_empty() {
+            format!("llm-{lr}")
+        } else {
+            format!("attempt-{scope}:llm-{lr}")
+        }
+    } else if let Some(rn) = round.get("roundNum") {
+        if scope.is_empty() {
+            format!("round-{rn}")
+        } else {
+            format!("attempt-{scope}:round-{rn}")
+        }
+    } else {
+        format!("legacy-{position}")
+    };
+
+    if is_new_batch {
+        for (field, seg_type) in [("thinking", "thinking"), ("assistantContent", "text")] {
+            if let Some(text) = round
+                .get(field)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let mut seg = json!({
+                    "type": seg_type,
+                    "text": text,
+                    "blockId": format!("{seg_type}:{suffix}"),
+                    "deliverable": false,
+                    "llmRound": llm_round.clone().unwrap_or(Value::Null),
+                });
+                if !attempt_id.is_empty() {
+                    seg["attemptId"] = json!(attempt_id);
+                }
+                if !task_id.is_empty() {
+                    seg["taskId"] = json!(task_id);
+                }
+                out.push(seg);
+            }
+        }
+    }
+
+    let mut result = Map::from_iter([(
+        "content".to_owned(),
+        round.get("toolContent").cloned().unwrap_or(Value::Null),
+    )]);
+    if let Some(Value::String(st)) = round.get("status") {
+        if !st.is_empty() {
+            result.insert("status".to_owned(), json!(st));
+        }
+    }
+    if let Some(model_content) = round.get("toolModelContent").filter(|v| !v.is_null()) {
+        result.insert("modelContent".to_owned(), model_content.clone());
+    }
+    let call_id = round
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let mut tool_seg = Map::from_iter([
+        ("type".to_owned(), json!("tool_use")),
+        (
+            "blockId".to_owned(),
+            json!(if call_id.is_empty() {
+                format!("tool:{suffix}")
+            } else {
+                format!("tool:{call_id}")
+            }),
+        ),
+        ("id".to_owned(), json!(call_id)),
+        (
+            "name".to_owned(),
+            round.get("toolName").cloned().unwrap_or_else(|| json!("")),
+        ),
+        (
+            "input".to_owned(),
+            round.get("toolArgs").cloned().unwrap_or_else(|| json!("")),
+        ),
+        ("llmRound".to_owned(), llm_round.unwrap_or(Value::Null)),
+        ("result".to_owned(), Value::Object(result)),
+    ]);
+    if let Some(round_number) = round
+        .get("roundNum")
+        .and_then(Value::as_u64)
+        .filter(|number| *number <= MAX_PUBLIC_ROUND_NUMBER)
+    {
+        tool_seg.insert("roundNum".to_owned(), json!(round_number));
+    }
+    if !attempt_id.is_empty() {
+        tool_seg.insert("attemptId".to_owned(), json!(attempt_id));
+    }
+    if !task_id.is_empty() {
+        tool_seg.insert("taskId".to_owned(), json!(task_id));
+    }
+    out.push(Value::Object(tool_seg));
+    out
+}
+
+fn live_content_already_narrated(segments: &[Value], content: &str, status: &str) -> bool {
+    if status != "running" || content.trim().is_empty() {
+        return false;
+    }
+    for segment in segments.iter().rev() {
+        if segment.get("type").and_then(Value::as_str) == Some("text")
+            && !json_truthy(segment.get("terminal"))
+            && !json_truthy(segment.get("deliverable"))
+        {
+            return segment.get("text").and_then(Value::as_str).map(str::trim)
+                == Some(content.trim());
+        }
+    }
+    false
+}
+
+fn build_terminal_segments(
+    tool_segments: &[Value],
     content: &str,
     thinking: &str,
     status: &str,
 ) -> Vec<Value> {
-    const MAX_PUBLIC_ROUND_NUMBER: u64 = 9_007_199_254_740_991;
-    let mut segments = Vec::new();
-    let mut previous_batch: Option<(String, String)> = None;
-
-    for (position, value) in tool_rounds.iter().enumerate() {
-        let Some(round) = value.as_object() else {
-            continue;
-        };
-        if projection_round_is_synthetic(round) {
-            continue;
-        }
-        let (attempt_id, task_id) = projection_round_identity(round);
-        let scope = if attempt_id.is_empty() {
-            task_id.clone()
-        } else {
-            attempt_id.clone()
-        };
-        let llm_round = projection_round_llm_round(round);
-        let suffix = if let Some(lr) = &llm_round {
-            if scope.is_empty() {
-                format!("llm-{lr}")
-            } else {
-                format!("attempt-{scope}:llm-{lr}")
-            }
-        } else if let Some(rn) = round.get("roundNum") {
-            if scope.is_empty() {
-                format!("round-{rn}")
-            } else {
-                format!("attempt-{scope}:round-{rn}")
-            }
-        } else {
-            format!("legacy-{position}")
-        };
-
-        let batch = (
-            scope.clone(),
-            llm_round
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("position-{position}")),
-        );
-        if previous_batch.as_ref() != Some(&batch) {
-            previous_batch = Some(batch);
-            for (field, seg_type) in [("thinking", "thinking"), ("assistantContent", "text")] {
-                if let Some(text) = round
-                    .get(field)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    let mut seg = json!({
-                        "type": seg_type,
-                        "text": text,
-                        "blockId": format!("{seg_type}:{suffix}"),
-                        "deliverable": false,
-                        "llmRound": llm_round.clone().unwrap_or(Value::Null),
-                    });
-                    if !attempt_id.is_empty() {
-                        seg["attemptId"] = json!(attempt_id);
-                    }
-                    if !task_id.is_empty() {
-                        seg["taskId"] = json!(task_id);
-                    }
-                    segments.push(seg);
-                }
-            }
-        }
-
-        let mut result = Map::from_iter([(
-            "content".to_owned(),
-            round.get("toolContent").cloned().unwrap_or(Value::Null),
-        )]);
-        if let Some(Value::String(st)) = round.get("status") {
-            if !st.is_empty() {
-                result.insert("status".to_owned(), json!(st));
-            }
-        }
-        if let Some(model_content) = round.get("toolModelContent").filter(|v| !v.is_null()) {
-            result.insert("modelContent".to_owned(), model_content.clone());
-        }
-        let call_id = round
-            .get("toolCallId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let mut tool_seg = Map::from_iter([
-            ("type".to_owned(), json!("tool_use")),
-            (
-                "blockId".to_owned(),
-                json!(if call_id.is_empty() {
-                    format!("tool:{suffix}")
-                } else {
-                    format!("tool:{call_id}")
-                }),
-            ),
-            ("id".to_owned(), json!(call_id)),
-            (
-                "name".to_owned(),
-                round.get("toolName").cloned().unwrap_or_else(|| json!("")),
-            ),
-            (
-                "input".to_owned(),
-                round.get("toolArgs").cloned().unwrap_or_else(|| json!("")),
-            ),
-            ("llmRound".to_owned(), llm_round.unwrap_or(Value::Null)),
-            ("result".to_owned(), Value::Object(result)),
-        ]);
-        if let Some(round_number) = round
-            .get("roundNum")
-            .and_then(Value::as_u64)
-            .filter(|number| *number <= MAX_PUBLIC_ROUND_NUMBER)
-        {
-            tool_seg.insert("roundNum".to_owned(), json!(round_number));
-        }
-        if !attempt_id.is_empty() {
-            tool_seg.insert("attemptId".to_owned(), json!(attempt_id));
-        }
-        if !task_id.is_empty() {
-            tool_seg.insert("taskId".to_owned(), json!(task_id));
-        }
-        segments.push(Value::Object(tool_seg));
-    }
-
+    let mut out = Vec::with_capacity(2);
     if !thinking.is_empty() {
-        segments.push(json!({
+        out.push(json!({
             "type": "thinking",
             "blockId": "thinking:terminal",
             "text": thinking,
@@ -1264,18 +1964,398 @@ fn build_projection_segments(
             "terminal": true,
         }));
     }
-    let mut terminal_text = json!({
-        "type": "text",
-        "blockId": "text:terminal",
-        "text": content,
-        "deliverable": true,
-        "terminal": true,
-    });
-    if status == "interrupted" {
-        terminal_text["resumable"] = Value::Bool(true);
+    if !live_content_already_narrated(tool_segments, content, status) {
+        let mut terminal_text = json!({
+            "type": "text",
+            "blockId": "text:terminal",
+            "text": content,
+            "deliverable": true,
+            "terminal": true,
+        });
+        if status == "interrupted" {
+            terminal_text["resumable"] = Value::Bool(true);
+        }
+        out.push(terminal_text);
     }
-    segments.push(terminal_text);
-    segments
+    out
+}
+
+fn disambiguate_block_ids(segments: &mut [Value]) {
+    let mut claimed: HashMap<String, usize> = HashMap::with_capacity(segments.len());
+    for seg in segments.iter_mut() {
+        let Some(obj) = seg.as_object_mut() else {
+            continue;
+        };
+        let Some(preferred) = obj
+            .get("blockId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let occurrence = claimed.entry(preferred.clone()).or_default();
+        *occurrence += 1;
+        if *occurrence > 1 {
+            obj.insert("blockId".into(), json!(format!("{preferred}~{occurrence}")));
+        }
+    }
+}
+
+/// Mirror `tofu-db`'s `synchronize_terminal_blocks` + `drop_narrated_live_terminal_mirror`
+/// on `committed_segments` after a `delta` burst so our pre-patch baseline matches
+/// what both `tofu-db` and `tofu-sql-authority` materialize before applying a
+/// `projection_segments_stable: true` patch.
+fn sync_committed_terminal_segments(committed: &mut Vec<Value>, content: &str, thinking: &str) {
+    let mut terminal_text_index = (0..committed.len()).rev().find(|&index| {
+        committed[index].get("type").and_then(Value::as_str) == Some("text")
+            && (json_truthy(committed[index].get("terminal"))
+                || json_truthy(committed[index].get("deliverable")))
+    });
+    if terminal_text_index.is_none()
+        && !live_content_already_narrated(committed, content, "running")
+    {
+        committed.push(json!({
+            "type": "text",
+            "blockId": "text:terminal",
+            "text": content,
+            "deliverable": true,
+            "terminal": true,
+        }));
+        terminal_text_index = Some(committed.len() - 1);
+    }
+    if let Some(index) = terminal_text_index {
+        if let Some(obj) = committed[index].as_object_mut() {
+            obj.insert("text".into(), json!(content));
+            obj.insert("deliverable".into(), Value::Bool(true));
+            obj.insert("terminal".into(), Value::Bool(true));
+            obj.remove("resumable");
+        }
+    }
+    let terminal_thinking_index = (0..committed.len()).rev().find(|&index| {
+        committed[index].get("type").and_then(Value::as_str) == Some("thinking")
+            && json_truthy(committed[index].get("terminal"))
+    });
+    if let Some(index) = terminal_thinking_index {
+        if let Some(obj) = committed[index].as_object_mut() {
+            obj.insert("text".into(), json!(thinking));
+        }
+    } else if !thinking.is_empty() {
+        let thinking_seg = json!({
+            "type": "thinking",
+            "blockId": "thinking:terminal",
+            "text": thinking,
+            "deliverable": false,
+            "terminal": true,
+        });
+        match terminal_text_index {
+            None => committed.push(thinking_seg),
+            Some(index) => committed.insert(index, thinking_seg),
+        }
+    }
+    if live_content_already_narrated(committed, content, "running") {
+        committed.retain(|seg| {
+            !(seg.get("type").and_then(Value::as_str) == Some("text")
+                && (json_truthy(seg.get("terminal")) || json_truthy(seg.get("deliverable"))))
+        });
+    }
+}
+
+fn emit_segments_tail_diff(
+    ops: &mut Vec<Value>,
+    before: &[Value],
+    after: &[Value],
+    start_hint: usize,
+) {
+    let mut start = start_hint.min(before.len()).min(after.len());
+    while start < before.len() && start < after.len() && before[start] == after[start] {
+        start += 1;
+    }
+    let shared = before.len().min(after.len());
+    let mut changed_indices = Vec::new();
+    for idx in start..shared {
+        if before[idx] != after[idx] {
+            changed_indices.push(idx);
+        }
+    }
+    let tail_op = usize::from(after.len() != before.len());
+    if changed_indices.len() + tail_op > MAX_INCREMENTAL_SEGMENT_OPS {
+        ops.push(json!({
+            "op": "set",
+            "path": ["segments"],
+            "value": after,
+        }));
+        return;
+    }
+    for idx in changed_indices {
+        ops.push(json!({
+            "op": "set",
+            "path": ["segments", idx],
+            "value": after[idx],
+        }));
+    }
+    if after.len() > before.len() {
+        ops.push(json!({
+            "op": "append",
+            "path": ["segments"],
+            "value": &after[before.len()..],
+        }));
+    } else if after.len() < before.len() {
+        ops.push(json!({
+            "op": "truncate",
+            "path": ["segments"],
+            "length": after.len(),
+        }));
+    }
+}
+
+fn prev_non_synthetic_batch(rounds: &[Value], before_idx: usize) -> Option<(String, String)> {
+    for pos in (0..before_idx).rev() {
+        let Some(round) = rounds[pos].as_object() else {
+            continue;
+        };
+        if projection_round_is_synthetic(round) {
+            continue;
+        }
+        return Some(round_batch_key(round, pos));
+    }
+    None
+}
+
+fn apply_incremental_segment_ops(
+    guard: &mut ProjectionAccumulator,
+    touched: Option<RoundTouch>,
+    text_reset: bool,
+    ops: &mut Vec<Value>,
+) {
+    // Fast path A: pure text/thinking reset (`retry_reset` or discard `delta_reset`)
+    // with no round mutation — only the trailing terminal segments change in O(1).
+    if touched.is_none() && text_reset {
+        let k = guard.tool_segments.len();
+        let terminal_after = build_terminal_segments(
+            &guard.tool_segments,
+            &guard.content,
+            &guard.thinking,
+            "running",
+        );
+        let before_tail = &guard.committed_segments[k.min(guard.committed_segments.len())..];
+        if before_tail != terminal_after.as_slice() {
+            let mut next_committed = guard.committed_segments.clone();
+            next_committed.truncate(k.min(next_committed.len()));
+            next_committed.extend(terminal_after);
+            emit_segments_tail_diff(ops, &guard.committed_segments, &next_committed, k);
+            guard.committed_segments = next_committed;
+        }
+        return;
+    }
+
+    // Fast path B: in-place update of an existing round whose segment count and
+    // blockIds did not change (covers `tool_progress`, `tool_result`,
+    // `tool_complete`, `tool_compacted`, `tool_effect`, `stdin_*`,
+    // `human_guidance_request`) — O(1) with zero cloning of other rounds.
+    if let Some(RoundTouch::Updated(idx)) = touched {
+        if !text_reset && idx < guard.round_seg_spans.len() {
+            if let Some(round) = guard.tool_rounds[idx].as_object() {
+                if !projection_round_is_synthetic(round) {
+                    let prev_batch = prev_non_synthetic_batch(&guard.tool_rounds, idx);
+                    let cur_batch = round_batch_key(round, idx);
+                    let is_new_batch = prev_batch.as_ref() != Some(&cur_batch);
+                    let new_segs = build_segments_for_single_round(round, idx, is_new_batch);
+                    let (start, old_len) = guard.round_seg_spans[idx];
+                    if new_segs.len() == old_len
+                        && start + old_len <= guard.tool_segments.len()
+                        && start + old_len <= guard.committed_segments.len()
+                    {
+                        let same_block_ids = (0..old_len).all(|k| {
+                            let existing_id = guard.tool_segments[start + k]
+                                .get("blockId")
+                                .and_then(Value::as_str);
+                            let fresh_id = new_segs[k].get("blockId").and_then(Value::as_str);
+                            existing_id == fresh_id
+                                || existing_id.zip(fresh_id).is_some_and(|(e, f)| {
+                                    e.starts_with(f) && e[f.len()..].starts_with('~')
+                                })
+                        });
+                        if same_block_ids {
+                            let mut any_text_narration_changed = false;
+                            for k in 0..old_len {
+                                let mut replacement = new_segs[k].clone();
+                                if let Some(existing_id) =
+                                    guard.tool_segments[start + k].get("blockId").cloned()
+                                {
+                                    if let Some(obj) = replacement.as_object_mut() {
+                                        obj.insert("blockId".into(), existing_id);
+                                    }
+                                }
+                                if guard.tool_segments[start + k] != replacement {
+                                    if replacement.get("type").and_then(Value::as_str)
+                                        == Some("text")
+                                    {
+                                        any_text_narration_changed = true;
+                                    }
+                                    guard.tool_segments[start + k] = replacement.clone();
+                                    guard.committed_segments[start + k] = replacement.clone();
+                                    ops.push(json!({
+                                        "op": "set",
+                                        "path": ["segments", start + k],
+                                        "value": replacement,
+                                    }));
+                                }
+                            }
+                            if any_text_narration_changed {
+                                let k = guard.tool_segments.len();
+                                let terminal_after = build_terminal_segments(
+                                    &guard.tool_segments,
+                                    &guard.content,
+                                    &guard.thinking,
+                                    "running",
+                                );
+                                if &guard.committed_segments[k..] != terminal_after.as_slice() {
+                                    let mut next_committed = guard.committed_segments[..k].to_vec();
+                                    next_committed.extend(terminal_after);
+                                    emit_segments_tail_diff(
+                                        ops,
+                                        &guard.committed_segments,
+                                        &next_committed,
+                                        k,
+                                    );
+                                    guard.committed_segments = next_committed;
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fast path C: appending a brand-new non-synthetic round at the end
+    // (`tool_start`, first `tool_effect`, `stdin_request`, `human_guidance_request`) —
+    // O(1) patch touching ONLY the last 1..5 segment slots!
+    if let Some(RoundTouch::Appended(idx)) = touched {
+        if !text_reset
+            && idx == guard.tool_rounds.len().saturating_sub(1)
+            && idx == guard.round_seg_spans.len()
+        {
+            if let Some(round) = guard.tool_rounds[idx].as_object() {
+                if !projection_round_is_synthetic(round) {
+                    let prev_batch = prev_non_synthetic_batch(&guard.tool_rounds, idx);
+                    let cur_batch = round_batch_key(round, idx);
+                    let is_new_batch = prev_batch.as_ref() != Some(&cur_batch);
+                    let mut new_segs = build_segments_for_single_round(round, idx, is_new_batch);
+                    let has_duplicate_id = new_segs.iter().any(|seg| {
+                        let Some(id) = seg.get("blockId").and_then(Value::as_str) else {
+                            return false;
+                        };
+                        guard
+                            .tool_segments
+                            .iter()
+                            .any(|old| old.get("blockId").and_then(Value::as_str) == Some(id))
+                    });
+                    if !has_duplicate_id {
+                        let start = guard.tool_segments.len();
+                        let count = new_segs.len();
+                        guard.tool_segments.append(&mut new_segs);
+                        guard.round_seg_spans.push((start, count));
+                        let terminal_after = build_terminal_segments(
+                            &guard.tool_segments,
+                            &guard.content,
+                            &guard.thinking,
+                            "running",
+                        );
+                        let mut next_committed =
+                            Vec::with_capacity(guard.tool_segments.len() + terminal_after.len());
+                        next_committed.extend(guard.tool_segments.iter().cloned());
+                        next_committed.extend(terminal_after);
+                        emit_segments_tail_diff(
+                            ops,
+                            &guard.committed_segments,
+                            &next_committed,
+                            start,
+                        );
+                        guard.committed_segments = next_committed;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // General path (rare: non-discard `delta_reset` inserting narration on an
+    // earlier batch, discarded `tool_result` removal, or duplicate blockId):
+    // rebuild `tool_segments` cleanly and emit a minimal suffix diff.
+    let start_hint = match touched {
+        Some(RoundTouch::Updated(i) | RoundTouch::Removed(i)) => {
+            guard.round_seg_spans.get(i).map_or(0, |&(s, _)| s)
+        }
+        Some(RoundTouch::Appended(_)) => guard.tool_segments.len(),
+        None => guard.tool_segments.len(),
+    };
+    let (tool_segs, spans, next_committed) = build_projection_segments_with_spans(
+        &guard.tool_rounds,
+        &guard.content,
+        &guard.thinking,
+        "running",
+    );
+    emit_segments_tail_diff(ops, &guard.committed_segments, &next_committed, start_hint);
+    guard.tool_segments = tool_segs;
+    guard.round_seg_spans = spans;
+    guard.committed_segments = next_committed;
+}
+
+/// Build the canonical ordered `segments` array matching `tofu-db`'s
+/// `turn_projection_segments` & `visible_stable_segments` contract so live
+/// and terminal full-document projection updates always carry complete,
+/// valid `tool_use`, pre-tool narration, and terminal `thinking`/`text` blocks.
+fn build_projection_segments_with_spans(
+    tool_rounds: &[Value],
+    content: &str,
+    thinking: &str,
+    status: &str,
+) -> (Vec<Value>, Vec<(usize, usize)>, Vec<Value>) {
+    let mut tool_segments = Vec::new();
+    let mut spans = Vec::with_capacity(tool_rounds.len());
+    let mut previous_batch: Option<(String, String)> = None;
+
+    for (position, value) in tool_rounds.iter().enumerate() {
+        let Some(round) = value.as_object() else {
+            spans.push((tool_segments.len(), 0));
+            continue;
+        };
+        if projection_round_is_synthetic(round) {
+            spans.push((tool_segments.len(), 0));
+            continue;
+        }
+        let batch = round_batch_key(round, position);
+        let is_new_batch = previous_batch.as_ref() != Some(&batch);
+        if is_new_batch {
+            previous_batch = Some(batch);
+        }
+        let start = tool_segments.len();
+        let segs = build_segments_for_single_round(round, position, is_new_batch);
+        let count = segs.len();
+        tool_segments.extend(segs);
+        spans.push((start, count));
+    }
+
+    disambiguate_block_ids(&mut tool_segments);
+    let terminal_segments = build_terminal_segments(&tool_segments, content, thinking, status);
+    let mut all = Vec::with_capacity(tool_segments.len() + terminal_segments.len());
+    all.extend(tool_segments.iter().cloned());
+    all.extend(terminal_segments);
+    (tool_segments, spans, all)
+}
+
+#[cfg(test)]
+fn build_projection_segments(
+    tool_rounds: &[Value],
+    content: &str,
+    thinking: &str,
+    status: &str,
+) -> Vec<Value> {
+    build_projection_segments_with_spans(tool_rounds, content, thinking, status).2
 }
 
 /// Requeues undelivered committed steers into the durable conversation queue
@@ -1389,92 +2469,6 @@ impl SteerRequeue for StorageQueueSteerRequeue {
                 transient: err.retryable,
                 not_dispatched: err.request_not_dispatched,
             })
-    }
-}
-
-const CONVERSATION_WAKE_NAMESPACE: &str = "conversation_wake_v1";
-
-/// Publishes best-effort owner-scoped conversation wake notifications into
-/// `tofu-db` on milestone & terminal Turn events so SSE/push mirrors wake
-/// promptly without ever blocking or failing Turn settlement.
-pub(super) struct ConversationWakeSink {
-    pub(super) client: Arc<StorageV2Client>,
-    pub(super) owner_user_id: u64,
-    pub(super) conversation_id: String,
-    pub(super) task_id: String,
-    pub(super) attempt_id: String,
-    wake_seq: AtomicU64,
-}
-
-impl ConversationWakeSink {
-    pub(super) fn new(
-        client: Arc<StorageV2Client>,
-        owner_user_id: u64,
-        conversation_id: impl Into<String>,
-        task_id: impl Into<String>,
-        attempt_id: impl Into<String>,
-    ) -> Self {
-        Self {
-            client,
-            owner_user_id,
-            conversation_id: conversation_id.into(),
-            task_id: task_id.into(),
-            attempt_id: attempt_id.into(),
-            wake_seq: AtomicU64::new(1),
-        }
-    }
-}
-
-impl EventSink for ConversationWakeSink {
-    fn publish(&self, event: &Value) {
-        let Some(ev_type) = event.get("type").and_then(Value::as_str) else {
-            return;
-        };
-        if !matches!(
-            ev_type,
-            "done"
-                | "aborted"
-                | "error"
-                | "stdin_request"
-                | "stdin_resolved"
-                | "human_guidance_request"
-                | "approval_required"
-                | "compaction_done"
-                | "tool_start"
-                | "tool_result"
-                | "tool_complete"
-                | "program_start"
-                | "program_progress"
-                | "program_output"
-                | "round_usage"
-        ) {
-            return;
-        }
-        let seq = self.wake_seq.fetch_add(1, Ordering::Relaxed);
-        let now_ms = now_unix_ms();
-        let payload = json!({
-            "namespace": CONVERSATION_WAKE_NAMESPACE,
-            "key": self.conversation_id,
-            "value": {
-                "owner_user_id": self.owner_user_id,
-                "conversation_id": self.conversation_id,
-                "task_id": self.task_id,
-                "attempt_id": self.attempt_id,
-                "event_type": ev_type,
-                "seq": event.get("seq").cloned().unwrap_or(Value::Null),
-                "updated_at_ms": now_ms,
-            },
-        });
-        let cmd_id = format!("conv-wake:{}:{seq}", self.attempt_id);
-        if let Err(err) =
-            self.client
-                .command("record.put", payload.as_object(), Some(&cmd_id), None)
-        {
-            eprintln!(
-                "tofu-engine serve: failed publishing conversation wake ({ev_type}) for {}: {err}",
-                self.conversation_id
-            );
-        }
     }
 }
 
@@ -2126,6 +3120,127 @@ mod checkpoint_projection_tests {
         assert_eq!(budget_failed.error["detail"], attended_deadline::EXCEEDED);
     }
 
+    fn apply_patch_op(doc: &mut Value, op: &Value) {
+        let kind = op["op"].as_str().expect("patch op");
+        let path = op["path"].as_array().expect("patch path");
+        if kind == "set" && path.is_empty() {
+            *doc = op["value"].clone();
+            return;
+        }
+        let mut cursor = doc;
+        for part in &path[..path.len().saturating_sub(1)] {
+            if let Some(key) = part.as_str() {
+                cursor = cursor
+                    .as_object_mut()
+                    .expect("object along path")
+                    .get_mut(key)
+                    .expect("object key along path");
+            } else if let Some(idx) = part.as_u64() {
+                cursor = cursor
+                    .as_array_mut()
+                    .expect("array along path")
+                    .get_mut(idx as usize)
+                    .expect("array index along path");
+            } else {
+                panic!("unexpected path segment: {part}");
+            }
+        }
+        let last = path.last().expect("non-empty path");
+        match kind {
+            "set" => {
+                let val = op["value"].clone();
+                if let Some(key) = last.as_str() {
+                    cursor
+                        .as_object_mut()
+                        .expect("target object")
+                        .insert(key.to_owned(), val);
+                } else if let Some(idx) = last.as_u64() {
+                    cursor.as_array_mut().expect("target array")[idx as usize] = val;
+                }
+            }
+            "remove" => {
+                if let Some(key) = last.as_str() {
+                    cursor.as_object_mut().expect("target object").remove(key);
+                } else if let Some(idx) = last.as_u64() {
+                    cursor
+                        .as_array_mut()
+                        .expect("target array")
+                        .remove(idx as usize);
+                }
+            }
+            "append_text" => {
+                let suffix = op["value"].as_str().expect("string suffix");
+                let target = if let Some(key) = last.as_str() {
+                    cursor
+                        .as_object_mut()
+                        .expect("target object")
+                        .get_mut(key)
+                        .expect("existing string key")
+                } else {
+                    let idx = last.as_u64().expect("array idx") as usize;
+                    &mut cursor.as_array_mut().expect("target array")[idx]
+                };
+                target.as_str().expect("string target");
+                if let Value::String(s) = target {
+                    s.push_str(suffix);
+                }
+            }
+            "append" => {
+                let extra = op["value"].as_array().expect("append array");
+                let target = if let Some(key) = last.as_str() {
+                    cursor
+                        .as_object_mut()
+                        .expect("target object")
+                        .get_mut(key)
+                        .expect("existing array key")
+                } else {
+                    let idx = last.as_u64().expect("array idx") as usize;
+                    &mut cursor.as_array_mut().expect("target array")[idx]
+                };
+                target
+                    .as_array_mut()
+                    .expect("target array")
+                    .extend(extra.iter().cloned());
+            }
+            "truncate" => {
+                let length = op["length"].as_u64().expect("truncate length") as usize;
+                let target = if let Some(key) = last.as_str() {
+                    cursor
+                        .as_object_mut()
+                        .expect("target object")
+                        .get_mut(key)
+                        .expect("existing array key")
+                } else {
+                    let idx = last.as_u64().expect("array idx") as usize;
+                    &mut cursor.as_array_mut().expect("target array")[idx]
+                };
+                let arr = target.as_array_mut().expect("target array");
+                assert!(length <= arr.len(), "truncate length exceeds array len");
+                arr.truncate(length);
+            }
+            other => panic!("unsupported patch op: {other}"),
+        }
+    }
+
+    fn apply_prepared_to_doc(doc: &mut Value, prepared: &PreparedTurnEvent) {
+        if let Some(ops) = &prepared.patch_operations {
+            if prepared.segments_stable {
+                // Mirror authority pre-patch normalization (`normalization_for_patch`
+                // / `projection_with_stable_segments`) after a text delta burst.
+                let content = doc["content"].as_str().unwrap_or("").to_owned();
+                let thinking = doc["thinking"].as_str().unwrap_or("").to_owned();
+                if let Some(segs) = doc.get_mut("segments").and_then(Value::as_array_mut) {
+                    sync_committed_terminal_segments(segs, &content, &thinking);
+                }
+            }
+            for op in ops {
+                apply_patch_op(doc, op);
+            }
+        } else {
+            *doc = Value::Object(prepared.projection.clone());
+        }
+    }
+
     #[test]
     fn live_projection_folds_readonly_tool_lifecycle_into_one_rich_row() {
         let projection = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new());
@@ -2136,6 +3251,7 @@ mod checkpoint_projection_tests {
             turn_id: "turn".into(),
             attempt_id: "att-ro".into(),
         };
+        let mut doc = json!({});
 
         let started = projection
             .prepare(
@@ -2156,7 +3272,8 @@ mod checkpoint_projection_tests {
                 None,
             )
             .unwrap();
-        let rounds = started.projection["toolRounds"].as_array().unwrap();
+        apply_prepared_to_doc(&mut doc, &started);
+        let rounds = doc["toolRounds"].as_array().unwrap();
         assert_eq!(rounds.len(), 1);
         assert_eq!(rounds[0]["status"], "searching");
         assert_eq!(rounds[0]["query"], "Search tools: \"git\"");
@@ -2178,16 +3295,16 @@ mod checkpoint_projection_tests {
                 None,
             )
             .unwrap();
+        assert!(patched.patch_operations.is_some());
+        assert!(patched.segments_stable);
+        apply_prepared_to_doc(&mut doc, &patched);
+        assert_eq!(doc["toolRounds"].as_array().unwrap().len(), 1);
         assert_eq!(
-            patched.projection["toolRounds"].as_array().unwrap().len(),
-            1
-        );
-        assert_eq!(
-            patched.projection["toolRounds"][0]["query"],
+            doc["toolRounds"][0]["query"],
             "Search tools: \"git status\""
         );
         assert_eq!(
-            patched.projection["toolRounds"][0]["_repaired"]["label"],
+            doc["toolRounds"][0]["_repaired"]["label"],
             "Auto-repaired arguments"
         );
 
@@ -2212,15 +3329,12 @@ mod checkpoint_projection_tests {
                 None,
             )
             .unwrap();
-        assert_eq!(
-            result_ev.projection["toolRounds"].as_array().unwrap().len(),
-            1
-        );
-        assert_eq!(result_ev.projection["toolRounds"][0]["toolSearchTotal"], 3);
-        assert_eq!(
-            result_ev.projection["toolRounds"][0]["toolSearchNextCursor"],
-            Value::Null
-        );
+        assert!(result_ev.patch_operations.is_some());
+        assert!(result_ev.segments_stable);
+        apply_prepared_to_doc(&mut doc, &result_ev);
+        assert_eq!(doc["toolRounds"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["toolRounds"][0]["toolSearchTotal"], 3);
+        assert_eq!(doc["toolRounds"][0]["toolSearchNextCursor"], Value::Null);
 
         let completed = projection
             .prepare(
@@ -2240,16 +3354,23 @@ mod checkpoint_projection_tests {
                 None,
             )
             .unwrap();
-        let final_rounds = completed.projection["toolRounds"].as_array().unwrap();
+        assert!(completed.patch_operations.is_some());
+        assert!(completed.segments_stable);
+        apply_prepared_to_doc(&mut doc, &completed);
+        let final_rounds = doc["toolRounds"].as_array().unwrap();
         assert_eq!(final_rounds.len(), 1, "must never create duplicate rows");
         assert_eq!(final_rounds[0]["status"], "done");
         assert_eq!(final_rounds[0]["toolArgs"], "{\"query\":\"git\"}");
         assert_eq!(final_rounds[0]["toolSearchTotal"], 3);
         assert_eq!(final_rounds[0]["results"][0]["toolName"], "git_status");
-        let segs = completed.projection["segments"].as_array().unwrap();
+        let segs = doc["segments"].as_array().unwrap();
         assert!(segs
             .iter()
             .any(|s| s["type"] == "tool_use" && s["id"] == "call-search-1"));
+        assert_eq!(
+            segs,
+            &build_projection_segments(final_rounds, "", "", "running")
+        );
     }
 
     #[test]
@@ -2262,8 +3383,9 @@ mod checkpoint_projection_tests {
             turn_id: "turn".into(),
             attempt_id: "att-mut".into(),
         };
+        let mut doc = json!({});
 
-        projection
+        let started = projection
             .prepare(
                 &identity,
                 &json!({
@@ -2279,6 +3401,7 @@ mod checkpoint_projection_tests {
                 None,
             )
             .unwrap();
+        apply_prepared_to_doc(&mut doc, &started);
 
         let pending = projection
             .prepare(
@@ -2295,18 +3418,11 @@ mod checkpoint_projection_tests {
                 None,
             )
             .unwrap();
-        assert_eq!(
-            pending.projection["toolRounds"].as_array().unwrap().len(),
-            1
-        );
-        assert_eq!(
-            pending.projection["toolRounds"][0]["status"],
-            "pending_approval"
-        );
-        assert_eq!(
-            pending.projection["toolRounds"][0]["approvalId"],
-            "approve:att-mut:1:0"
-        );
+        assert!(pending.patch_operations.is_some());
+        apply_prepared_to_doc(&mut doc, &pending);
+        assert_eq!(doc["toolRounds"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["toolRounds"][0]["status"], "pending_approval");
+        assert_eq!(doc["toolRounds"][0]["approvalId"], "approve:att-mut:1:0");
 
         let settled = projection
             .prepare(
@@ -2323,17 +3439,16 @@ mod checkpoint_projection_tests {
                 None,
             )
             .unwrap();
+        assert!(settled.patch_operations.is_some());
+        apply_prepared_to_doc(&mut doc, &settled);
+        assert_eq!(doc["toolRounds"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["toolRounds"][0]["query"], "$ echo hi");
         assert_eq!(
-            settled.projection["toolRounds"].as_array().unwrap().len(),
-            1
-        );
-        assert_eq!(settled.projection["toolRounds"][0]["query"], "$ echo hi");
-        assert_eq!(
-            settled.projection["toolRounds"][0]["toolArgs"],
+            doc["toolRounds"][0]["toolArgs"],
             "{\"command\":\"echo hi\"}"
         );
-        assert_eq!(settled.projection["toolRounds"][0]["status"], "done");
-        assert_eq!(settled.projection["toolRounds"][0]["toolContent"], "hi\n");
+        assert_eq!(doc["toolRounds"][0]["status"], "done");
+        assert_eq!(doc["toolRounds"][0]["toolContent"], "hi\n");
 
         let ask = projection
             .prepare(
@@ -2350,9 +3465,15 @@ mod checkpoint_projection_tests {
                 None,
             )
             .unwrap();
-        assert_eq!(ask.projection["toolRounds"].as_array().unwrap().len(), 2);
-        assert_eq!(ask.projection["toolRounds"][1]["status"], "awaiting_human");
-        assert_eq!(ask.projection["toolRounds"][1]["toolName"], "ask_human");
+        assert!(ask.patch_operations.is_some());
+        apply_prepared_to_doc(&mut doc, &ask);
+        assert_eq!(doc["toolRounds"].as_array().unwrap().len(), 2);
+        assert_eq!(doc["toolRounds"][1]["status"], "awaiting_human");
+        assert_eq!(doc["toolRounds"][1]["toolName"], "ask_human");
+        assert_eq!(
+            doc["segments"].as_array().unwrap(),
+            &build_projection_segments(doc["toolRounds"].as_array().unwrap(), "", "", "running")
+        );
     }
 
     #[test]
@@ -2365,17 +3486,19 @@ mod checkpoint_projection_tests {
             turn_id: "turn".into(),
             attempt_id: "att-prog".into(),
         };
+        let mut doc = json!({});
 
-        projection
+        let d1 = projection
             .prepare(
                 &identity,
                 &json!({"type": "delta", "content": "Let me inspect the files.", "thinking": "Checking README first."}),
                 None,
             )
             .unwrap();
+        apply_prepared_to_doc(&mut doc, &d1);
         assert_eq!(projection.current_content(), "Let me inspect the files.");
 
-        projection
+        let t1 = projection
             .prepare(
                 &identity,
                 &json!({
@@ -2391,6 +3514,8 @@ mod checkpoint_projection_tests {
                 None,
             )
             .unwrap();
+        assert!(t1.patch_operations.is_some());
+        apply_prepared_to_doc(&mut doc, &t1);
 
         let after_reset = projection
             .prepare(
@@ -2399,19 +3524,18 @@ mod checkpoint_projection_tests {
                 None,
             )
             .unwrap();
+        assert!(after_reset.patch_operations.is_some());
+        apply_prepared_to_doc(&mut doc, &after_reset);
         assert_eq!(projection.current_content(), "");
-        assert_eq!(after_reset.projection["content"], "");
-        assert_eq!(after_reset.projection["thinking"], "");
+        assert_eq!(doc["content"], "");
+        assert_eq!(doc["thinking"], "");
         assert_eq!(
-            after_reset.projection["toolRounds"][0]["assistantContent"],
+            doc["toolRounds"][0]["assistantContent"],
             "Let me inspect the files."
         );
-        assert_eq!(
-            after_reset.projection["toolRounds"][0]["thinking"],
-            "Checking README first."
-        );
+        assert_eq!(doc["toolRounds"][0]["thinking"], "Checking README first.");
 
-        projection
+        let p1 = projection
             .prepare(
                 &identity,
                 &json!({
@@ -2431,7 +3555,9 @@ mod checkpoint_projection_tests {
                 None,
             )
             .unwrap();
-        projection
+        assert!(p1.patch_operations.is_some());
+        apply_prepared_to_doc(&mut doc, &p1);
+        let p2 = projection
             .prepare(
                 &identity,
                 &json!({
@@ -2448,6 +3574,8 @@ mod checkpoint_projection_tests {
                 None,
             )
             .unwrap();
+        assert!(p2.patch_operations.is_some());
+        apply_prepared_to_doc(&mut doc, &p2);
         let finished_prog = projection
             .prepare(
                 &identity,
@@ -2469,7 +3597,9 @@ mod checkpoint_projection_tests {
                 None,
             )
             .unwrap();
-        let rounds = finished_prog.projection["toolRounds"].as_array().unwrap();
+        assert!(finished_prog.patch_operations.is_some());
+        apply_prepared_to_doc(&mut doc, &finished_prog);
+        let rounds = doc["toolRounds"].as_array().unwrap();
         assert_eq!(
             rounds.len(),
             2,
@@ -2487,7 +3617,7 @@ mod checkpoint_projection_tests {
         assert_eq!(rounds[1]["programResult"]["kind"], "observation");
 
         // Orphaned early-announced row is removed cleanly when marked discarded.
-        projection
+        let orphan = projection
             .prepare(
                 &identity,
                 &json!({
@@ -2502,6 +3632,7 @@ mod checkpoint_projection_tests {
                 None,
             )
             .unwrap();
+        apply_prepared_to_doc(&mut doc, &orphan);
         let cleaned = projection
             .prepare(
                 &identity,
@@ -2519,10 +3650,211 @@ mod checkpoint_projection_tests {
                 None,
             )
             .unwrap();
+        assert!(cleaned.patch_operations.is_some());
+        apply_prepared_to_doc(&mut doc, &cleaned);
         assert_eq!(
-            cleaned.projection["toolRounds"].as_array().unwrap().len(),
+            doc["toolRounds"].as_array().unwrap().len(),
             2,
             "discarded early-announced tool_start must be dropped"
+        );
+        assert_eq!(
+            doc["segments"].as_array().unwrap(),
+            &build_projection_segments(doc["toolRounds"].as_array().unwrap(), "", "", "running")
+        );
+    }
+
+    #[test]
+    fn live_projection_incremental_patches_stay_o1_and_match_full_assembly() {
+        let projection = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new());
+        let identity = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "conv-inc".into(),
+            task_id: "task-inc".into(),
+            turn_id: "turn-inc".into(),
+            attempt_id: "att-inc".into(),
+        };
+        let mut doc = json!({});
+        let mut content = String::new();
+        let mut thinking = String::new();
+
+        // Event 0 initializes the full projection.
+        let init = projection
+            .prepare(
+                &identity,
+                &json!({"type": "round_start", "roundNum": 1}),
+                None,
+            )
+            .unwrap();
+        assert!(init.patch_operations.is_none());
+        apply_prepared_to_doc(&mut doc, &init);
+
+        // No-op lifecycle events emit empty patch_operations (O(1) witness fast path).
+        for ev in [
+            json!({"type": "round_end", "roundNum": 1}),
+            json!({"type": "round_start", "roundNum": 2}),
+            json!({"type": "compaction", "roundNum": 2}),
+            json!({"type": "compaction_done", "roundNum": 2}),
+        ] {
+            let prep = projection.prepare(&identity, &ev, None).unwrap();
+            assert_eq!(prep.patch_operations, Some(Vec::new()));
+            assert!(!prep.segments_stable);
+            apply_prepared_to_doc(&mut doc, &prep);
+        }
+
+        // Streaming delta -> narrated tool_start -> delta_reset -> 20 tool rounds.
+        let d = projection
+            .prepare(
+                &identity,
+                &json!({"type": "delta", "content": "Inspecting workspace.", "thinking": "Plan."}),
+                None,
+            )
+            .unwrap();
+        assert!(d.patch_operations.is_some());
+        assert!(!d.segments_stable);
+        content.push_str("Inspecting workspace.");
+        thinking.push_str("Plan.");
+        apply_prepared_to_doc(&mut doc, &d);
+
+        for i in 0..20usize {
+            let cid = format!("call-{i}");
+            let mut start_ev = json!({
+                "type": "tool_start",
+                "roundNum": (i + 1) as i64,
+                "llmRound": (i / 2) as i64,
+                "toolCallId": cid,
+                "toolName": "read_file",
+                "query": format!("Read file {i}"),
+                "toolArgs": format!("{{\"path\":\"f{i}.rs\"}}"),
+                "status": "searching"
+            });
+            if i == 0 {
+                start_ev["assistantContent"] = json!("Inspecting workspace.");
+                start_ev["thinking"] = json!("Plan.");
+            }
+            let p_start = projection.prepare(&identity, &start_ev, None).unwrap();
+            let ops = p_start
+                .patch_operations
+                .as_ref()
+                .expect("incremental patch");
+            assert!(p_start.segments_stable);
+            assert!(
+                ops.len() <= 5,
+                "tool_start patch must stay O(1) at round {i}, got {} ops: {ops:?}",
+                ops.len()
+            );
+            apply_prepared_to_doc(&mut doc, &p_start);
+            assert_eq!(
+                doc["segments"].as_array().unwrap(),
+                &build_projection_segments(
+                    doc["toolRounds"].as_array().unwrap(),
+                    &content,
+                    &thinking,
+                    "running"
+                ),
+                "segments mismatch after tool_start {i}"
+            );
+
+            if i == 0 {
+                let p_reset = projection
+                    .prepare(
+                        &identity,
+                        &json!({"type": "delta_reset", "roundNum": 1, "discard": false}),
+                        None,
+                    )
+                    .unwrap();
+                assert!(p_reset.patch_operations.is_some());
+                assert!(p_reset.segments_stable);
+                content.clear();
+                thinking.clear();
+                apply_prepared_to_doc(&mut doc, &p_reset);
+                assert_eq!(
+                    doc["segments"].as_array().unwrap(),
+                    &build_projection_segments(
+                        doc["toolRounds"].as_array().unwrap(),
+                        &content,
+                        &thinking,
+                        "running"
+                    ),
+                    "segments mismatch after delta_reset"
+                );
+            }
+
+            let p_done = projection
+                .prepare(
+                    &identity,
+                    &json!({
+                        "type": "tool_complete",
+                        "roundNum": (i + 1) as i64,
+                        "llmRound": (i / 2) as i64,
+                        "toolCallId": format!("call-{i}"),
+                        "toolName": "read_file",
+                        "toolContent": format!("body-{i}"),
+                        "isError": false,
+                        "status": "done"
+                    }),
+                    None,
+                )
+                .unwrap();
+            let done_ops = p_done.patch_operations.as_ref().expect("incremental patch");
+            assert!(p_done.segments_stable);
+            assert!(
+                done_ops.len() <= 6,
+                "tool_complete patch must stay O(1) at round {i}, got {} ops: {done_ops:?}",
+                done_ops.len()
+            );
+            apply_prepared_to_doc(&mut doc, &p_done);
+            assert_eq!(
+                doc["segments"].as_array().unwrap(),
+                &build_projection_segments(
+                    doc["toolRounds"].as_array().unwrap(),
+                    &content,
+                    &thinking,
+                    "running"
+                ),
+                "segments mismatch after tool_complete {i}"
+            );
+        }
+
+        // `round_usage` updates only `["usage"]` in 1 op.
+        let p_usage = projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "round_usage",
+                    "roundNum": 1,
+                    "model": "gpt-4.1",
+                    "tag": "R1",
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 25}
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(p_usage.patch_operations.as_ref().map(Vec::len), Some(1));
+        assert!(p_usage.segments_stable);
+        apply_prepared_to_doc(&mut doc, &p_usage);
+        assert_eq!(doc["usage"]["inputTokens"], 100);
+        assert_eq!(doc["usage"]["outputTokens"], 25);
+
+        // `retry_reset` after a delta clears content/thinking & updates terminal segments in O(1).
+        let d2 = projection
+            .prepare(
+                &identity,
+                &json!({"type": "delta", "content": "partial", "thinking": "scratch"}),
+                None,
+            )
+            .unwrap();
+        apply_prepared_to_doc(&mut doc, &d2);
+        let rr = projection
+            .prepare(&identity, &json!({"type": "retry_reset"}), None)
+            .unwrap();
+        assert!(rr.patch_operations.is_some());
+        assert!(rr.segments_stable);
+        apply_prepared_to_doc(&mut doc, &rr);
+        assert_eq!(doc["content"], "");
+        assert_eq!(doc["thinking"], "");
+        assert_eq!(
+            doc["segments"].as_array().unwrap(),
+            &build_projection_segments(doc["toolRounds"].as_array().unwrap(), "", "", "running")
         );
     }
 

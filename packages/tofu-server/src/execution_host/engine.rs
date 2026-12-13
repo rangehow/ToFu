@@ -199,6 +199,7 @@ impl SessionLauncher for CoreSessionLauncher {
             approval_gate: None,
             ledger,
             require_action_on_open_work,
+            omit_trace_history: true,
         };
         let mut messages = task.messages.clone();
         self.factory.enrich_messages(task, &mut messages);
@@ -258,7 +259,7 @@ fn report_from_outcome(
         content: outcome.content.clone(),
         error_kind: outcome.error_kind.clone(),
         error_detail,
-        requests: outcome.requests.len() as u32,
+        requests: outcome.request_count,
         tools: outcome
             .tools
             .iter()

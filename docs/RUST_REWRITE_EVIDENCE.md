@@ -68,7 +68,20 @@ projection — process recovery reuses it, never a stripped sibling):
   without publishing is invisible downstream by construction.
 - Projection (`serve/adapters.rs`): rows are built and merged by the
   `TOOL_PRESENTATION_FIELDS` whitelist — never a per-branch hand-picked
-  subset — and synthetic parents only merge with synthetic rows.
+  subset — and synthetic parents only merge with synthetic rows. After
+  initialization, non-terminal lifecycle events emit O(1) incremental
+  `projection_patch` operations (empty patches for no-op lifecycle events,
+  single-field `["usage"]` sets for `round_usage`, `append_text` for `delta`
+  via `text_tail`, and field-level `toolRounds` + affected `segments` patches
+  with `projection_segments_stable: true` for tool/program/reset transitions)
+  instead of whole-document replacements. Storage authorities wake
+  `conversation_watch` atomically inside `turn.event.record`, so the resident
+  engine binds `NullEventSink` rather than writing duplicate wake records.
+- Resident control channel (`engine/resident/control_{server,client}.rs`):
+  loopback `command_control_v1` connections reuse persistent keep-alive TCP
+  sockets across sequential RPCs (keeping `paper_build` half-close cancellation
+  isolated on dedicated sockets and waking idle readers immediately on
+  `close()`).
 - Frontend: batch shells hide only when classified from preserved
   `toolArgs` (`execution-gateway.ts`, shared by the retained runtime
   sections); unknown/unclassifiable rows stay visible.

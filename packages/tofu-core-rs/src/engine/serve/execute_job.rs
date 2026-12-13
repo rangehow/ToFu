@@ -2347,13 +2347,7 @@ fn execute_conversation_attempt(
         attempt_id: attempt_id.to_owned(),
         seq: AtomicU64::new(1),
     };
-    let wake_sink = ConversationWakeSink::new(
-        Arc::clone(&ctx.client),
-        ctx.owner_user_id,
-        conversation_id,
-        task_id,
-        attempt_id,
-    );
+    let wake_sink = super::super::ports::NullEventSink;
 
     let max_output_tokens = provider
         .routes
@@ -2516,6 +2510,7 @@ fn execute_conversation_attempt(
         approval_gate: approval_gate.as_ref().map(|g| g as &dyn ApprovalGatePort),
         ledger: None,
         require_action_on_open_work,
+        omit_trace_history: true,
     };
 
     let pause_cancel = cancel.clone();

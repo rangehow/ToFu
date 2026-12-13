@@ -1005,6 +1005,19 @@ pub fn evaluate_root_with(root: &Path, serving: Option<&SelfImage>) -> ReleaseTr
     if field("schema") != SCHEMA && field("schema") != SCHEMA_V1 {
         return unverified(REASON_UNKNOWN_SCHEMA.to_owned(), trust);
     }
+    // The FIRST question about a receipt is whether the process that would
+    // carry out its claim is even a released artefact. A development build
+    // serving this tree is a dev-host whatever the rest of the document says,
+    // so this outranks every per-deploy detail below.
+    if trust
+        .serving
+        .as_ref()
+        .is_some_and(crate::self_image::SelfImage::is_debug)
+    {
+        trust.trust = Trust::DevHost;
+        trust.reason = REASON_SERVING_DEBUG_BINARY.to_owned();
+        return trust;
+    }
     let legacy_schema = field("schema") == SCHEMA_V1;
     let state = field("state");
     if state != STATE_VERIFIED {
@@ -1074,6 +1087,8 @@ pub fn evaluate_root_with(root: &Path, serving: Option<&SelfImage>) -> ReleaseTr
         ServingRelation::Unmeasured if trust.publishes_manager() => {
             return unverified(REASON_SERVING_UNMEASURED.to_owned(), trust);
         }
+        // Already decided above, before any per-deploy detail: kept here so
+        // the relation and the verdict cannot drift apart.
         ServingRelation::DebugBuild => {
             let reason = REASON_SERVING_DEBUG_BINARY.to_owned();
             trust.trust = Trust::DevHost;

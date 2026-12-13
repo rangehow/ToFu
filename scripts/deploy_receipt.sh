@@ -233,6 +233,8 @@ PUBLISHED_LIVE=""
 SMOKE_OK=""
 SMOKE_EXIT=""
 ALREADY_SERVING=0
+SUPERVISOR_EXPLICIT=0
+SERVING_MODE=""
 JSON=0
 
 while [ "$#" -gt 0 ]; do
@@ -258,7 +260,8 @@ while [ "$#" -gt 0 ]; do
         --build) BUILD_JSON="${2:-}"; shift 2 ;;
         --project) PROJECT_ARG="${2:?--project needs a directory}"; shift 2 ;;
         --server) SERVER_URL="${2:?--server needs a URL}"; shift 2 ;;
-        --supervisor) SUPERVISOR_URL="${2:?--supervisor needs a URL}"; shift 2 ;;
+        --supervisor) SUPERVISOR_URL="${2:?--supervisor needs a URL}"; SUPERVISOR_EXPLICIT=1; shift 2 ;;
+        --serving) SERVING_MODE="${2:?--serving needs live|off|auto}"; shift 2 ;;
         --smoke-script) SMOKE_SCRIPT="${2:?--smoke-script needs a path}"; shift 2 ;;
         --prover) PROVER="${2:?--prover needs a path}"; shift 2 ;;
         --execution-service) EXECUTION_SERVICE="${2:?--execution-service needs a path}"; shift 2 ;;
@@ -317,9 +320,60 @@ DEPLOY_RECEIPT_BUILD="${BUILD_JSON:-${DEPLOY_RECEIPT_BUILD:-}}"
 # What the LIVE server was measured serving (`/static/vite/manifest.json`), so a
 # receipt cannot end `verified` while the browser would fetch another bundle.
 DEPLOY_RECEIPT_LIVE_FRONTEND="$LIVE_FRONTEND_MANIFEST_SHA"
+
+# ── the serving image ───────────────────────────────────────────────────────
+# A receipt is a statement about PUBLISHED bytes; `managerActive` was measured
+# once, at deploy time, and the supervisor can be re-exec'd afterwards. On
+# 2026-12-13 that made every reader repeat "manager 16c76f0170c3 executing as
+# pid 3683" while pid 3683 ran `target/debug/tofu-manager`, and no external
+# prover could correct it: the manager is non-dumpable, so `/proc/<pid>/exe` is
+# EACCES even for the same uid. Only the manager can answer this, from its own
+# `/proc/self/exe`, which `/health` now carries as `executable`.
+#
+# So `show` re-measures instead of remembering, but only where a live tree is
+# actually being asked about: the project's own release tree, or a supervisor
+# the caller named. A fixture (`--release-root` somewhere else, every test) is
+# read from its receipt alone, so both readers stay comparable and a test never
+# measures the developer's machine. `--serving live|off` overrides, and
+# `TOFU_RECEIPT_SERVING=off` turns the probe off for a whole run.
+DEPLOY_RECEIPT_SERVING_SCOPE=off
+if [ "$COMMAND" = show ]; then
+    if [ -n "$SERVING_MODE" ]; then
+        case "$SERVING_MODE" in
+            live) DEPLOY_RECEIPT_SERVING_SCOPE=live ;;
+            off) DEPLOY_RECEIPT_SERVING_SCOPE=off ;;
+            auto) DEPLOY_RECEIPT_SERVING_SCOPE="" ;;
+            *) echo "deploy_receipt: --serving takes live|off|auto" >&2; exit 2 ;;
+        esac
+    fi
+    if [ -z "$DEPLOY_RECEIPT_SERVING_SCOPE" ]; then
+        DEPLOY_RECEIPT_SERVING_SCOPE=off
+        if [ "$SUPERVISOR_EXPLICIT" = 1 ]; then
+            DEPLOY_RECEIPT_SERVING_SCOPE=live
+        else
+            # Resolve the slot the way `show` will, then ask whether it lives in
+            # THIS project's release tree.
+            LIVE_SLOT="$(cd "${RELEASE_DIR:-$RELEASE_ROOT/current}" 2>/dev/null && pwd -P || true)"
+            if [ -n "$LIVE_SLOT" ] && [ "${LIVE_SLOT#"$PROJECT/data/releases"/}" != "$LIVE_SLOT" ]; then
+                DEPLOY_RECEIPT_SERVING_SCOPE=live
+            fi
+        fi
+    fi
+    if [ "${TOFU_RECEIPT_SERVING:-}" = off ]; then
+        DEPLOY_RECEIPT_SERVING_SCOPE=off
+    fi
+fi
+
+DEPLOY_RECEIPT_SERVING=""
+if [ "$DEPLOY_RECEIPT_SERVING_SCOPE" = live ]; then
+    # Read-only: a GET, three seconds, no retry, and a failure is evidence too
+    # (an unreachable manager measured nothing, and says so).
+    DEPLOY_RECEIPT_SERVING="$(curl -fsS --max-time 3 "${SUPERVISOR_URL%/}/health" 2>/dev/null || true)"
+fi
 export DEPLOY_RECEIPT_PROJECT DEPLOY_RECEIPT_SERVER DEPLOY_RECEIPT_SUPERVISOR \
     DEPLOY_RECEIPT_SMOKE DEPLOY_RECEIPT_PROVER DEPLOY_RECEIPT_EXECUTION_SERVICE \
-    DEPLOY_RECEIPT_BUILD DEPLOY_RECEIPT_LIVE_FRONTEND
+    DEPLOY_RECEIPT_BUILD DEPLOY_RECEIPT_LIVE_FRONTEND \
+    DEPLOY_RECEIPT_SERVING_SCOPE DEPLOY_RECEIPT_SERVING
 
 exec node - "$COMMAND" "$JSON" "$RELEASE_DIR" "$RELEASE_ROOT" "$STATE" "$DETAIL" \
     "$HTTP_STATUS" "$LIVE_DIGEST" "$REVISION" "$SERVER_SHA" "$MANAGER_SHA" \
@@ -558,6 +612,10 @@ function retrySentence(rule) {
 // A receipt that published a manager is only verified when the deploy proved
 // that image is the one executing. `managerActive` alone is not enough: the
 // running digest it recorded must still name the published manager.
+//
+// This reads the DOCUMENT, so it can only answer "was the published manager
+// executing when the deploy measured it?". Whether it is executing NOW is the
+// serving gate below, which needs a fresh answer from the manager itself.
 function managerExecuting(document) {
   const published = str(document.managerSha256);
   if (!published) return true;
@@ -566,18 +624,123 @@ function managerExecuting(document) {
   return !running || running === published;
 }
 
-// Kept in the same order and vocabulary as `ReleaseTrust::evaluate` in
+// ── what serves, measured now ───────────────────────────────────────────────
+// `SERVING` is `null` when this reader did not measure anything (a fixture
+// tree, `--serving off`), and an object — possibly one that measured no digest,
+// because no supervisor answered — when it did. The two are different answers:
+// "I did not look" never demotes a receipt, "I looked and could not measure"
+// does.
+const SERVING =
+  str(process.env.DEPLOY_RECEIPT_SERVING_SCOPE) === "live"
+    ? readServingImage(str(process.env.DEPLOY_RECEIPT_SERVING))
+    : null;
+
+function readServingImage(raw) {
+  let reply = null;
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) reply = parsed;
+    } catch {
+      reply = null;
+    }
+  }
+  const executable =
+    reply && reply.executable && typeof reply.executable === "object" ? reply.executable : null;
+  return {
+    reachable: reply !== null,
+    // The manager's own `/proc/self/exe` measurement. A manager from before
+    // this field existed answers only `binarySha256`: bytes but no path or
+    // build, and that is all this reader may claim either.
+    path: executable ? str(executable.path) : "",
+    sha256: executable ? str(executable.sha256) : reply ? str(reply.binarySha256) : "",
+    profile: executable ? str(executable.profile) : "",
+    flavour: executable ? str(executable.flavour) : "",
+    pathClass: executable ? str(executable.pathClass) : "",
+    mtime: executable ? str(executable.mtime) : "",
+    mtimeMs: executable ? Number(executable.mtimeMs) || 0 : 0,
+    size: executable ? Number(executable.size) || 0 : 0,
+    pid: (executable ? Number(executable.pid) || 0 : 0) || (reply ? Number(reply.managerPid) || 0 : 0),
+  };
+}
+
+// Kept in the same vocabulary as `ServingRelation` in
 // packages/tofu-manager/src/deploy_receipt.rs.
+const SERVING_UNMEASURED = "unmeasured";
+const SERVING_ALIGNED = "aligned";
+const SERVING_SAME_BYTES = "same-bytes-other-path";
+const SERVING_DEBUG = "debug-build";
+const SERVING_NOT_PUBLISHED = "not-published";
+const SERVING_NO_MANAGER = "no-manager-published";
+
+function realPath(candidate) {
+  try {
+    return fs.realpathSync(candidate);
+  } catch {
+    return candidate;
+  }
+}
+
+// Where publishing puts the manager this receipt names: the per-digest slot and
+// the `manager-current` symlink that points at it.
+function publishedManagerPaths(dir, document) {
+  const root = path.dirname(dir);
+  const published = str(document.managerSha256);
+  const paths = [];
+  if (published) paths.push(path.join(root, "manager", published, "tofu-manager"));
+  paths.push(path.join(root, "manager-current", "tofu-manager"));
+  return paths;
+}
+
+function isPublishedManagerPath(dir, document, candidate) {
+  if (!candidate) return false;
+  const resolved = realPath(candidate);
+  return publishedManagerPaths(dir, document).some((published) => realPath(published) === resolved);
+}
+
+function servingRelationFor(dir, document, image) {
+  if (!image) return null;
+  // An image that names no digest cannot be compared with anything: not
+  // evidence, and not a pass.
+  if (!image.sha256) return SERVING_UNMEASURED;
+  // A development build is never a verified release, whatever its path or
+  // digest says (and a debug binary copied into the published slot is still a
+  // debug binary: the build profile is a compile-time fact).
+  if (image.profile === "debug") return SERVING_DEBUG;
+  const published = str(document.managerSha256);
+  if (!published) return SERVING_NO_MANAGER;
+  if (image.sha256 !== published) return SERVING_NOT_PUBLISHED;
+  return isPublishedManagerPath(dir, document, image.path) ? SERVING_ALIGNED : SERVING_SAME_BYTES;
+}
+
 function classify(dir) {
   const slot = path.basename(dir);
   const manifest = readManifest(dir);
   const receipt = readReceipt(dir);
-  const verdict = (trust, reason) => ({ trust, reason, slot, dir, manifest, receipt: receipt.document || {} });
+  const document = receipt.document || {};
+  const relation = servingRelationFor(dir, document, SERVING);
+  const verdict = (trust, reason) => ({
+    trust,
+    reason,
+    slot,
+    dir,
+    manifest,
+    receipt: document,
+    serving: SERVING,
+    servingRelation: relation,
+    servingPathSwap: relation === SERVING_SAME_BYTES,
+  });
   if (receipt.missing) return verdict("unverified", "no-receipt");
   if (!receipt.document) return verdict("unverified", `unreadable-receipt: ${receipt.error}`);
-  const document = receipt.document;
   const schema = str(document.schema);
   if (schema !== SCHEMA && schema !== SCHEMA_V1) return verdict("unverified", "unknown-schema");
+  // The first question: is the process that would carry out this claim a
+  // released artefact at all? A development build makes this host a dev-host
+  // whatever the rest of the receipt says, so it outranks every per-deploy
+  // detail below (and is why the live defect is labelled instead of lied about).
+  if (relation === SERVING_DEBUG) {
+    return verdict("dev-host", "serving-debug-binary");
+  }
   if (str(document.state) !== VERIFIED) {
     const state = str(document.state);
     return verdict("unverified", state ? `state-${state}` : "state-missing");
@@ -598,6 +761,16 @@ function classify(dir) {
   }
   if (!managerExecuting(document)) {
     return verdict("unverified", "manager-not-active");
+  }
+  // The live half of the same question, in the same place `evaluate` puts it:
+  // measured bytes that are not the published manager's mean this receipt
+  // describes an artefact nobody is serving, and a development build means this
+  // host is a dev-host — labelled as such, never as verified.
+  if (relation === SERVING_UNMEASURED && str(document.managerSha256)) {
+    return verdict("unverified", "serving-artefact-unmeasured");
+  }
+  if (relation === SERVING_NOT_PUBLISHED) {
+    return verdict("unverified", "serving-artefact-not-published");
   }
   // The trail must still be the trail the document's own links describe: a
   // rewritten `failed` entry must not survive as a `verified` receipt. Checked
@@ -625,11 +798,71 @@ function managerLine(document) {
   const activation = str(document.managerActivation) || "unrecorded";
   const running = str(document.managerRunningSha256);
   const pid = Number(document.managerRunningPid) || 0;
+  if (SERVING) {
+    // Something was measured: the published digest is still worth naming, but
+    // the record of what was executing at deploy time is not — `servingLine`
+    // says what serves now, and a receipt may not imply present tense.
+    return `, manager ${shortSlot(published)} published`
+      + `${activation === MANAGER_ACTIVE ? "" : ` (activation '${activation}')`}`;
+  }
   if (activation === MANAGER_ACTIVE && running === published) {
-    return `, manager ${shortSlot(published)} executing${pid ? ` as pid ${pid}` : ""}`;
+    const evidence = document.managerEvidence && typeof document.managerEvidence === "object"
+      ? document.managerEvidence
+      : {};
+    const measuredAt = str(evidence.measuredAt);
+    return `, manager ${shortSlot(published)} recorded executing${pid ? ` as pid ${pid}` : ""}`
+      + `${measuredAt ? ` at ${measuredAt}` : ""} (recorded at deploy time, not re-measured since)`;
   }
   return `, manager ${shortSlot(published)} activation '${activation}'`
     + `${running ? ` (running ${shortSlot(running)}${pid ? ` pid ${pid}` : ""})` : ""}`;
+}
+
+// The retry rule reads the RECORD, so a receipt whose state says `verified`
+// would answer "nothing to retry" even while a debug build serves it and no
+// gate can confirm anything. The serving finding outranks that answer.
+function servingRetryOverride(verdict, rule) {
+  const how = `scripts/deploy_receipt.sh show --release-dir ${verdict.dir} --serving live`;
+  const image = verdict.serving || {};
+  let why = "";
+  if (verdict.servingRelation === SERVING_DEBUG) {
+    why = `${image.path || "an unnamed path"} is a development build: the published manager is not what serves this release, and re-deploying the release bytes cannot change that`;
+  } else if (verdict.servingRelation === SERVING_NOT_PUBLISHED) {
+    why = "the manager that would carry out this deploy is not the one the receipt published, so its gates cannot confirm this release until the published manager runs";
+  } else if (verdict.servingRelation === SERVING_UNMEASURED) {
+    why = "nothing measured the image that serves this release, so no gate can confirm it until the manager answers";
+  }
+  if (!why) return rule;
+  return { policy: RETRY_NONE, publishedLive: rule.publishedLive, why, how };
+}
+
+// What actually serves, said by the image that is doing it. Only ever printed
+// from a measurement: the record above is labelled as a record.
+function servingLine(verdict) {
+  const image = verdict.serving;
+  if (!image) return "";
+  const named = image.path || "an unnamed path";
+  const digest = image.sha256 ? `sha256 ${shortSlot(image.sha256)}` : "no digest reported";
+  const build = image.profile ? `${image.profile} build` : "build unrecorded";
+  const mtime = image.mtime ? `, mtime ${image.mtime}` : "";
+  const pid = image.pid ? `, pid ${image.pid}` : "";
+  const clause = `${named} (${build}, ${digest}${mtime}${pid})`;
+  switch (verdict.servingRelation) {
+    case SERVING_ALIGNED:
+      return `, served by ${clause} — the published manager, in place`;
+    case SERVING_SAME_BYTES:
+      return `, served by ${clause} — the published bytes, not from the published path`;
+    case SERVING_DEBUG:
+      return `, served by ${clause} — a DEVELOPMENT build, so this host is a dev-host:`
+        + " no receipt can describe what it serves as a verified release";
+    case SERVING_NOT_PUBLISHED:
+      return `, served by ${clause} — NOT the published manager`;
+    case SERVING_NO_MANAGER:
+      return `, served by ${clause} (this deploy published no manager)`;
+    default:
+      return image.reachable
+        ? `, and the serving image could not be measured (${named} reported no digest)`
+        : ", and nothing answered the supervisor, so the serving image could not be measured";
+  }
 }
 
 // Which build produced the bytes this slot serves: an audited build whose receipt
@@ -683,10 +916,22 @@ function describe(verdict) {
           ? ` (the original receipt had ended '${str(verdict.receipt.previousFailure.state)}')`
           : ""}`
       : "";
-    return `release ${shortSlot(verdict.slot)} is VERIFIED (deploy ${str(verdict.receipt.deployId)} finished ${finished}, smoke ok: ${smoke || "ok"}${managerLine(verdict.receipt)}${buildLine(verdict.receipt)}${reverified})`;
+    return `release ${shortSlot(verdict.slot)} is VERIFIED (deploy ${str(verdict.receipt.deployId)} finished ${finished}, smoke ok: ${smoke || "ok"}${managerLine(verdict.receipt)}${servingLine(verdict)}${buildLine(verdict.receipt)}${reverified})`;
+  }
+  if (verdict.trust === "dev-host") {
+    // The honest label for the live defect: the receipt is untouched and still
+    // says `verified`, and the release may well be serving traffic — but a
+    // development build is what serves it, so nothing here may read as a
+    // verified release.
+    return `release ${shortSlot(verdict.slot)} is LIVE ON A DEV HOST, NOT VERIFIED`
+      + ` (${verdict.reason}): deploy ${str(verdict.receipt.deployId) || "?"} recorded`
+      + ` '${str(verdict.receipt.state) || "none"}' at ${str(verdict.receipt.updatedAt) || "unknown"}`
+      + `${managerLine(verdict.receipt)}${servingLine(verdict)}`
+      + " — a published release is not what serves this, so no receipt about it can read verified";
   }
   if (verdict.trust === "absent") {
-    return "no published release: data/releases/current does not resolve";
+    const tail = servingLine(verdict);
+    return `no published release: data/releases/current does not resolve${tail}`;
   }
   const document = verdict.receipt;
   // `ran=false` and `ran=true ok=false` are different failures and must not
@@ -700,13 +945,13 @@ function describe(verdict) {
   const stopped = str(document.stoppedAt)
     ? `, stoppedAt='${str(document.stoppedAt)}'${str(document.reason) ? `, reason: ${str(document.reason)}` : ""}`
     : "";
-  const rule = retryRuleFor({ ...document, releaseDir: verdict.dir });
+  const rule = verdict.retry || retryRuleFor({ ...document, releaseDir: verdict.dir });
   const tail = rule.policy === RETRY_DEPLOY
     ? `— nothing this deploy published is serving. ${retrySentence(rule)}`
     : `— treat it as an unconfirmed publish, not a verified deploy. ${retrySentence(rule)}`;
   return `release ${shortSlot(verdict.slot)} is LIVE BUT UNVERIFIED (${verdict.reason}): deploy ${str(document.deployId) || "?"} `
     + `last recorded state '${str(document.state) || "none"}' at ${str(document.updatedAt) || "unknown"}, `
-    + `finishedAt=${str(document.finishedAt) || "none"}, smoke=${smoke}${stopped}${managerLine(document)}${buildLine(document)} ${tail}`;
+    + `finishedAt=${str(document.finishedAt) || "none"}, smoke=${smoke}${stopped}${managerLine(document)}${servingLine(verdict)}${buildLine(document)} ${tail}`;
 }
 
 function historyOf(document) {
@@ -883,8 +1128,25 @@ const dir = resolveDir(releaseDirArg, releaseRootArg);
 if (command === "show") {
   const missing = !fs.existsSync(dir);
   const verdict = missing
-    ? { trust: "absent", reason: "no-current-release", slot: "", dir, manifest: {}, receipt: {} }
+    ? {
+      trust: "absent",
+      reason: "no-current-release",
+      slot: "",
+      dir,
+      manifest: {},
+      receipt: {},
+      serving: SERVING,
+      servingRelation: servingRelationFor(dir, {}, SERVING),
+      servingPathSwap: false,
+    }
     : classify(dir);
+  // Derived once, from the record AND from what was measured: `show` and
+  // `retry` then agree, and a dev-host never reads "nothing to retry — the
+  // release is verified".
+  verdict.retry = servingRetryOverride(
+    verdict,
+    retryRuleFor({ ...verdict.receipt, releaseDir: verdict.dir }),
+  );
   const human = describe(verdict);
   if (jsonFlag === "1") {
     process.stdout.write(
@@ -901,6 +1163,13 @@ if (command === "show") {
         managerRunningPid: Number(verdict.receipt.managerRunningPid) || 0,
         managerActive: verdict.receipt.managerActive === true,
         managerActivation: str(verdict.receipt.managerActivation),
+        // What SERVES this release, as this reader measured it: null when it
+        // measured nothing, so a consumer can tell "not measured" from
+        // "measured, and it is not the published manager".
+        serving: verdict.serving || null,
+        servingRelation: verdict.servingRelation || SERVING_UNMEASURED,
+        servingPathSwap: verdict.servingPathSwap === true,
+        publishedManagerPath: publishedManagerPaths(verdict.dir, verdict.receipt)[0] || "",
         reverified: verdict.receipt.reverified === true,
         reverifiedAt: str(verdict.receipt.reverifiedAt),
         // What stopped the last run, and what a driver must do next: the retry
@@ -909,7 +1178,7 @@ if (command === "show") {
         stoppedAt: str(verdict.receipt.stoppedAt),
         stoppedReason: str(verdict.receipt.reason),
         publishedLive: parseLiveFlag(verdict.receipt.publishedLive),
-        retry: retryRuleFor({ ...verdict.receipt, releaseDir: verdict.dir }),
+        retry: verdict.retry,
         // Whether the trail is provably the trail: ok | unanchored-prefix | broken.
         historyChain: verifyChain(verdict.receipt),
         // Which build produced these bytes, and whether that build was audited.

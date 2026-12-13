@@ -90,8 +90,6 @@ _resolve_manager() {
         manager_bin="$BASE_DIR/data/releases/manager-current/tofu-manager"
     elif [[ -f "$BASE_DIR/target/release/tofu-manager" && -x "$BASE_DIR/target/release/tofu-manager" ]]; then
         manager_bin="$BASE_DIR/target/release/tofu-manager"
-    elif [[ -f "$BASE_DIR/packages/tofu-manager/target/release/tofu-manager" && -x "$BASE_DIR/packages/tofu-manager/target/release/tofu-manager" ]]; then
-        manager_bin="$BASE_DIR/packages/tofu-manager/target/release/tofu-manager"
     elif _from_path="$(command -v tofu-manager 2>/dev/null)" && [[ -f "$_from_path" && -x "$_from_path" ]]; then
         manager_bin="$_from_path"
     else

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "First-party orchestration engine and JSON-lines RPC daemon."
+description = "First-party in-process orchestration engine (DAG validation, graph compilation, runtime, journal)."
 publish = false
 
 [lib]

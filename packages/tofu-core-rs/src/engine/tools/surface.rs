@@ -282,10 +282,23 @@ pub fn compose_system_prompt(
     }
 }
 
+/// Borrow the memoized static table of token-lean, provider-universal OpenAI
+/// function-tool specifications for every built-in, coordination, router,
+/// watchdog, channel, DAG, memory, artifact, and scheduler tool implemented
+/// in `tofu-core-rs` (built once per process via `OnceLock`).
+pub fn all_tool_specifications_ref() -> &'static HashMap<String, Value> {
+    static SPECS: std::sync::OnceLock<HashMap<String, Value>> = std::sync::OnceLock::new();
+    SPECS.get_or_init(build_all_tool_specifications)
+}
+
 /// Token-lean, provider-universal OpenAI function-tool specifications for every
 /// built-in, coordination, router, watchdog, channel, DAG, memory, artifact,
 /// and scheduler tool implemented in `tofu-core-rs`.
 pub fn all_tool_specifications() -> HashMap<String, Value> {
+    all_tool_specifications_ref().clone()
+}
+
+fn build_all_tool_specifications() -> HashMap<String, Value> {
     let mut specs: HashMap<String, Value> = HashMap::new();
     let mut add = |name: &str, description: &str, parameters: Value| {
         specs.insert(name.to_owned(), fn_spec(name, description, parameters));
@@ -1887,7 +1900,7 @@ pub fn deferred_deliverable_tool_specs(role: SessionRole) -> Vec<Value> {
     if role != SessionRole::Unspecified {
         return Vec::new();
     }
-    let catalog = all_tool_specifications();
+    let catalog = all_tool_specifications_ref();
     DELIVERABLE_TOOL_NAMES
         .iter()
         .filter_map(|name| catalog.get(*name).cloned())
@@ -1925,7 +1938,7 @@ fn push_unique(specs: &mut Vec<Value>, catalog: &HashMap<String, Value>, names: 
 /// Populate `specs` with all role-appropriate, capability-gated OpenAI function
 /// tool definitions, then apply `disabledTools` and role human-gate pruning.
 pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_>) {
-    let catalog = all_tool_specifications();
+    let catalog = all_tool_specifications_ref();
     let disabled = disabled_tool_set(opts.config);
     let code_exec = bool_toggle(opts.config, "codeExecEnabled", "code_exec_enabled", true);
     let memory_on = bool_toggle(opts.config, "memoryEnabled", "memory_enabled", true);
@@ -1941,7 +1954,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
         SessionRole::GlobalRouterL0 => {
             push_unique(
                 specs,
-                &catalog,
+                catalog,
                 &[
                     "get_router_projects",
                     "router_project",
@@ -2000,16 +2013,16 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                 ],
             );
             if memory_on {
-                push_unique(specs, &catalog, &["search_memories", "project_memory"]);
+                push_unique(specs, catalog, &["search_memories", "project_memory"]);
             }
             if opts.conversation_input_allowed && human_on {
-                push_unique(specs, &catalog, &["ask_human"]);
+                push_unique(specs, catalog, &["ask_human"]);
             }
         }
         SessionRole::AttendedCoordinator | SessionRole::ProjectCoordinatorL1 => {
             push_unique(
                 specs,
-                &catalog,
+                catalog,
                 &[
                     "delegate_project_work",
                     "get_project_workers",
@@ -2053,19 +2066,19 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                 ],
             );
             if memory_on {
-                push_unique(specs, &catalog, &["search_memories", "project_memory"]);
+                push_unique(specs, catalog, &["search_memories", "project_memory"]);
             }
             if opts.role == SessionRole::AttendedCoordinator
                 && opts.conversation_input_allowed
                 && human_on
             {
-                push_unique(specs, &catalog, &["ask_human"]);
+                push_unique(specs, catalog, &["ask_human"]);
             }
         }
         SessionRole::Watchdog => {
             push_unique(
                 specs,
-                &catalog,
+                catalog,
                 &[
                     "watchdog_snapshot",
                     "watchdog_resolve_signals",
@@ -2087,7 +2100,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
         SessionRole::TaskWorkerL2 => {
             push_unique(
                 specs,
-                &catalog,
+                catalog,
                 &[
                     "read_file",
                     "list_files",
@@ -2116,7 +2129,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
             if opts.can_write_worker {
                 push_unique(
                     specs,
-                    &catalog,
+                    catalog,
                     &[
                         "write_file",
                         "edit_file",
@@ -2147,7 +2160,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     ],
                 );
                 if opts.has_git_workspace {
-                    push_unique(specs, &catalog, &["integration_checkpoint"]);
+                    push_unique(specs, catalog, &["integration_checkpoint"]);
                 }
             }
         }
@@ -2159,7 +2172,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
             if opts.has_project_workspace {
                 push_unique(
                     specs,
-                    &catalog,
+                    catalog,
                     &[
                         "read_file",
                         "write_file",
@@ -2208,13 +2221,13 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     ],
                 );
                 if code_exec {
-                    push_unique(specs, &catalog, &["run_command"]);
+                    push_unique(specs, catalog, &["run_command"]);
                 }
             }
             if memory_on {
                 push_unique(
                     specs,
-                    &catalog,
+                    catalog,
                     &[
                         "search_memories",
                         "create_memory",
@@ -2224,25 +2237,25 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     ],
                 );
                 if opts.has_project_workspace {
-                    push_unique(specs, &catalog, &["project_memory"]);
+                    push_unique(specs, catalog, &["project_memory"]);
                 }
                 if opts.has_project_workspace
                     || bool_toggle(opts.config, "knowledgeEnabled", "knowledge_enabled", false)
                 {
                     push_unique(
                         specs,
-                        &catalog,
+                        catalog,
                         &["knowledge_search", "knowledge_get", "knowledge_list"],
                     );
                 }
             }
             if opts.conversation_input_allowed && human_on {
-                push_unique(specs, &catalog, &["ask_human"]);
+                push_unique(specs, catalog, &["ask_human"]);
             }
             if scheduler_on {
                 push_unique(
                     specs,
-                    &catalog,
+                    catalog,
                     &["schedule_create", "schedule_list", "schedule_manage"],
                 );
             }
@@ -2264,7 +2277,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
     }
 
     if opts.ledger_active {
-        push_unique(specs, &catalog, &["recall_span", "rule_board"]);
+        push_unique(specs, catalog, &["recall_span", "rule_board"]);
     }
 
     apply_final_tool_filters(specs, opts.role, opts.config, &disabled);

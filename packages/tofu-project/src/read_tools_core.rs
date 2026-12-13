@@ -811,7 +811,7 @@ pub fn fallback_grep(
     binary_exts: &[String],
     ignore_rule_files: &[String],
 ) -> ProjectResult<String> {
-    let capability_note = "[limited Python fallback: rg is unavailable and GNU grep is missing or cannot apply this include glob; supports case-insensitive Python regex, one include glob, and text files only]\n";
+    let capability_note = "[limited built-in fallback: rg is unavailable and GNU grep is missing or cannot apply this include glob; supports case-insensitive regex, one include glob, and text files only]\n";
     let regex = match RegexBuilder::new(pattern).case_insensitive(true).build() {
         Ok(r) => r,
         Err(e) => return Ok(format!("{capability_note}Invalid pattern: {e}")),

@@ -695,11 +695,15 @@ fn dispatch_knowledge_studio(op: &str, payload: &Value) -> Result<Value, DomainC
             .map_err(|e| ks_err(e.to_string()))?;
             Ok(json!({"ok": true, "skill_root": skill_root, "content_sha256": sha}))
         }
-        "knowledge_upsert" | "translate" => {
+        "knowledge_upsert" => {
             let tokens = tofu_knowledge_studio::knowledge::tokenize::op_search_tokens(payload)
                 .map_err(|e| ks_err(e.to_string()))?;
             Ok(json!({"ok": true, "tokens": tokens}))
         }
+        "translate" => Err(DomainCliError::Remote {
+            error_type: "UnsupportedOperation".to_owned(),
+            message: "Direct translation requires an active translation route or model turn; local tokenization cannot translate text.".to_owned(),
+        }),
         _ => Err(DomainCliError::UnknownOp {
             domain: DomainKind::KnowledgeStudio,
             op: op.to_owned(),

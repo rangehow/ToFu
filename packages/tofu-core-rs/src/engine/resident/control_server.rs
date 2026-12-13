@@ -14,11 +14,66 @@ struct HistogramSeries {
     count: u64,
 }
 
+/// Borrowable owned key so hot-path storage RPC metric updates avoid
+/// allocating three `String`s when the `(kind, operation, outcome)` series
+/// already exists.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct RpcSeriesKey {
+    kind: String,
+    operation: String,
+    outcome: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct RpcSeriesKeyRef<'a>(&'a str, &'a str, &'a str);
+
+trait RpcSeriesLookup {
+    fn as_parts(&self) -> (&str, &str, &str);
+}
+
+impl RpcSeriesLookup for RpcSeriesKey {
+    fn as_parts(&self) -> (&str, &str, &str) {
+        (&self.kind, &self.operation, &self.outcome)
+    }
+}
+
+impl RpcSeriesLookup for RpcSeriesKeyRef<'_> {
+    fn as_parts(&self) -> (&str, &str, &str) {
+        (self.0, self.1, self.2)
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn RpcSeriesLookup + 'a> for RpcSeriesKey {
+    fn borrow(&self) -> &(dyn RpcSeriesLookup + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn RpcSeriesLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_parts() == other.as_parts()
+    }
+}
+
+impl Eq for dyn RpcSeriesLookup + '_ {}
+
+impl PartialOrd for dyn RpcSeriesLookup + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn RpcSeriesLookup + '_ {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_parts().cmp(&other.as_parts())
+    }
+}
+
 /// Implements `tofu_storage_client::StorageObserver` and exports exact
 /// `command_control_v1` `storage_rpc_metrics` cumulative histogram rows.
 #[derive(Default)]
 pub struct StorageRpcMetricsObserver {
-    series: Mutex<BTreeMap<(String, String, String), HistogramSeries>>,
+    series: Mutex<BTreeMap<RpcSeriesKey, HistogramSeries>>,
 }
 
 impl StorageRpcMetricsObserver {
@@ -29,7 +84,7 @@ impl StorageRpcMetricsObserver {
     pub fn snapshot(&self) -> Vec<Value> {
         let map = self.series.lock().unwrap_or_else(|e| e.into_inner());
         map.iter()
-            .map(|((kind, operation, outcome), stats)| {
+            .map(|(key, stats)| {
                 let mut cumulative = Vec::with_capacity(STORAGE_RPC_BUCKETS.len());
                 let mut acc = 0u64;
                 for c in stats.bucket_counts {
@@ -37,10 +92,10 @@ impl StorageRpcMetricsObserver {
                     cumulative.push(acc);
                 }
                 let mut labels = Map::new();
-                labels.insert("kind".into(), json!(kind));
-                labels.insert("operation".into(), json!(operation));
-                labels.insert("outcome".into(), json!(outcome));
-                if outcome == "error" {
+                labels.insert("kind".into(), json!(key.kind));
+                labels.insert("operation".into(), json!(key.operation));
+                labels.insert("outcome".into(), json!(key.outcome));
+                if key.outcome == "error" {
                     labels.insert("code".into(), json!("database_internal"));
                 }
                 json!({
@@ -71,13 +126,18 @@ impl StorageObserver for StorageRpcMetricsObserver {
             "success" | "error" | "cancelled" => outcome,
             _ => "error",
         };
-        let key = (
-            kind.to_owned(),
-            operation.to_owned(),
-            norm_outcome.to_owned(),
-        );
+        let lookup = RpcSeriesKeyRef(kind, operation, norm_outcome);
         let mut map = self.series.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(key).or_default();
+        let entry = if let Some(existing) = map.get_mut(&lookup as &dyn RpcSeriesLookup) {
+            existing
+        } else {
+            map.entry(RpcSeriesKey {
+                kind: kind.to_owned(),
+                operation: operation.to_owned(),
+                outcome: norm_outcome.to_owned(),
+            })
+            .or_default()
+        };
         entry.sum += seconds;
         entry.count += 1;
         for (idx, &bound) in STORAGE_RPC_BUCKETS.iter().enumerate() {

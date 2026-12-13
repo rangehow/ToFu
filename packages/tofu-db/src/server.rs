@@ -7,6 +7,7 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,7 +37,7 @@ use response::DispatchedResponse;
 
 #[derive(Clone, Debug)]
 pub struct FrameAdmissionBudget {
-    shared: Arc<Mutex<FrameAdmissionState>>,
+    shared: Arc<FrameAdmissionAtomics>,
     memory_hint_bytes: usize,
 }
 
@@ -52,13 +53,33 @@ pub struct FrameAdmissionMetrics {
 }
 
 #[derive(Debug, Default)]
-struct FrameAdmissionState {
-    metrics: FrameAdmissionMetrics,
+struct FrameAdmissionAtomics {
+    in_flight_frames: AtomicUsize,
+    in_flight_bytes: AtomicUsize,
+    peak_in_flight_frames: AtomicUsize,
+    peak_in_flight_bytes: AtomicUsize,
+    memory_buffer_bytes: AtomicUsize,
+    file_buffer_bytes: AtomicUsize,
+    owned_payload_bytes: AtomicUsize,
+}
+
+impl FrameAdmissionAtomics {
+    fn checked_fetch_add(counter: &AtomicUsize, delta: usize) -> Option<usize> {
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            let next = current.checked_add(delta)?;
+            match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Some(next),
+                Err(observed) => current = observed,
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct FrameAdmissionGuard {
-    shared: Arc<Mutex<FrameAdmissionState>>,
+    shared: Arc<FrameAdmissionAtomics>,
     bytes: usize,
     storage: FrameStorage,
 }
@@ -99,22 +120,49 @@ impl FrameAdmissionBudget {
                 "invalid storage.v2 frame size",
             ));
         }
-        let mut state = self
-            .shared
-            .lock()
-            .map_err(|_| io::Error::other("storage.v2 frame budget is poisoned"))?;
-        let spilled = state
-            .metrics
-            .memory_buffer_bytes
-            .checked_add(bytes)
-            .is_none_or(|next| next > self.memory_hint_bytes);
+        let spilled = loop {
+            let current = self.shared.memory_buffer_bytes.load(Ordering::Acquire);
+            match current.checked_add(bytes) {
+                Some(next) if next <= self.memory_hint_bytes => {
+                    if self
+                        .shared
+                        .memory_buffer_bytes
+                        .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        break false;
+                    }
+                }
+                _ => break true,
+            }
+        };
         let storage = if spilled {
+            self.shared
+                .file_buffer_bytes
+                .fetch_add(bytes, Ordering::AcqRel);
             FrameStorage::File
         } else {
             FrameStorage::Memory
         };
-        let guard = self.admit_locked(&mut state, bytes, storage)?;
-        Ok(FrameBufferPlan { guard, spilled })
+        match self.admit_totals(bytes, storage) {
+            Ok(guard) => Ok(FrameBufferPlan { guard, spilled }),
+            Err(error) => {
+                match storage {
+                    FrameStorage::Memory => {
+                        self.shared
+                            .memory_buffer_bytes
+                            .fetch_sub(bytes, Ordering::AcqRel);
+                    }
+                    FrameStorage::File => {
+                        self.shared
+                            .file_buffer_bytes
+                            .fetch_sub(bytes, Ordering::AcqRel);
+                    }
+                    FrameStorage::Payload => {}
+                }
+                Err(error)
+            }
+        }
     }
 
     fn admit_streamed_payload(&self, bytes: usize) -> io::Result<FrameAdmissionGuard> {
@@ -132,42 +180,49 @@ impl FrameAdmissionBudget {
         bytes: usize,
         storage: FrameStorage,
     ) -> io::Result<FrameAdmissionGuard> {
-        let mut state = self
-            .shared
-            .lock()
-            .map_err(|_| io::Error::other("storage.v2 frame budget is poisoned"))?;
-        self.admit_locked(&mut state, bytes, storage)
+        let guard = self.admit_totals(bytes, storage)?;
+        match storage {
+            FrameStorage::Memory => {
+                self.shared
+                    .memory_buffer_bytes
+                    .fetch_add(bytes, Ordering::AcqRel);
+            }
+            FrameStorage::File => {
+                self.shared
+                    .file_buffer_bytes
+                    .fetch_add(bytes, Ordering::AcqRel);
+            }
+            FrameStorage::Payload => {
+                self.shared
+                    .owned_payload_bytes
+                    .fetch_add(bytes, Ordering::AcqRel);
+            }
+        }
+        Ok(guard)
     }
 
-    fn admit_locked(
-        &self,
-        state: &mut FrameAdmissionState,
-        bytes: usize,
-        storage: FrameStorage,
-    ) -> io::Result<FrameAdmissionGuard> {
-        let next_frames = state
-            .metrics
-            .in_flight_frames
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("storage.v2 frame count accounting overflow"))?;
-        let next_bytes = state.metrics.in_flight_bytes.checked_add(bytes);
-        if next_bytes.is_none() {
+    fn admit_totals(&self, bytes: usize, storage: FrameStorage) -> io::Result<FrameAdmissionGuard> {
+        let Some(next_frames) =
+            FrameAdmissionAtomics::checked_fetch_add(&self.shared.in_flight_frames, 1)
+        else {
+            return Err(io::Error::other(
+                "storage.v2 frame count accounting overflow",
+            ));
+        };
+        let Some(next_bytes) =
+            FrameAdmissionAtomics::checked_fetch_add(&self.shared.in_flight_bytes, bytes)
+        else {
+            self.shared.in_flight_frames.fetch_sub(1, Ordering::AcqRel);
             return Err(crate::resource_exhaustion::accounting_overflow(
                 "storage.v2 frame byte accounting overflow",
             ));
-        }
-        state.metrics.in_flight_frames = next_frames;
-        state.metrics.in_flight_bytes = next_bytes.unwrap();
-        state.metrics.peak_in_flight_frames = state.metrics.peak_in_flight_frames.max(next_frames);
-        state.metrics.peak_in_flight_bytes = state
-            .metrics
+        };
+        self.shared
+            .peak_in_flight_frames
+            .fetch_max(next_frames, Ordering::AcqRel);
+        self.shared
             .peak_in_flight_bytes
-            .max(state.metrics.in_flight_bytes);
-        match storage {
-            FrameStorage::Memory => state.metrics.memory_buffer_bytes += bytes,
-            FrameStorage::File => state.metrics.file_buffer_bytes += bytes,
-            FrameStorage::Payload => state.metrics.owned_payload_bytes += bytes,
-        }
+            .fetch_max(next_bytes, Ordering::AcqRel);
         Ok(FrameAdmissionGuard {
             shared: Arc::clone(&self.shared),
             bytes,
@@ -176,24 +231,40 @@ impl FrameAdmissionBudget {
     }
 
     pub fn metrics(&self) -> io::Result<FrameAdmissionMetrics> {
-        self.shared
-            .lock()
-            .map(|state| state.metrics)
-            .map_err(|_| io::Error::other("storage.v2 frame budget is poisoned"))
+        Ok(FrameAdmissionMetrics {
+            in_flight_frames: self.shared.in_flight_frames.load(Ordering::Acquire),
+            in_flight_bytes: self.shared.in_flight_bytes.load(Ordering::Acquire),
+            peak_in_flight_frames: self.shared.peak_in_flight_frames.load(Ordering::Acquire),
+            peak_in_flight_bytes: self.shared.peak_in_flight_bytes.load(Ordering::Acquire),
+            memory_buffer_bytes: self.shared.memory_buffer_bytes.load(Ordering::Acquire),
+            file_buffer_bytes: self.shared.file_buffer_bytes.load(Ordering::Acquire),
+            owned_payload_bytes: self.shared.owned_payload_bytes.load(Ordering::Acquire),
+        })
     }
 }
 
 impl Drop for FrameAdmissionGuard {
     fn drop(&mut self) {
-        let Ok(mut state) = self.shared.lock() else {
-            return;
-        };
-        state.metrics.in_flight_frames = state.metrics.in_flight_frames.saturating_sub(1);
-        state.metrics.in_flight_bytes = state.metrics.in_flight_bytes.saturating_sub(self.bytes);
+        self.shared.in_flight_frames.fetch_sub(1, Ordering::AcqRel);
+        self.shared
+            .in_flight_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
         match self.storage {
-            FrameStorage::Memory => state.metrics.memory_buffer_bytes -= self.bytes,
-            FrameStorage::File => state.metrics.file_buffer_bytes -= self.bytes,
-            FrameStorage::Payload => state.metrics.owned_payload_bytes -= self.bytes,
+            FrameStorage::Memory => {
+                self.shared
+                    .memory_buffer_bytes
+                    .fetch_sub(self.bytes, Ordering::AcqRel);
+            }
+            FrameStorage::File => {
+                self.shared
+                    .file_buffer_bytes
+                    .fetch_sub(self.bytes, Ordering::AcqRel);
+            }
+            FrameStorage::Payload => {
+                self.shared
+                    .owned_payload_bytes
+                    .fetch_sub(self.bytes, Ordering::AcqRel);
+            }
         }
     }
 }
@@ -554,18 +625,54 @@ impl StorageV2Session {
         notices: Vec<crate::authority::ConversationCommitNotice>,
     ) -> DispatchedResponse {
         let request = admitted.request;
-        let result = result.and_then(|payload| {
-            if notices.is_empty() { return Ok(payload); }
-            let value: serde_json::Value = serde_json::from_slice(&payload).map_err(|_| crate::semantic_executor::integrity_failure("commit notice payload is not valid JSON"))?;
-            let events: Vec<_> = notices.into_iter().map(|notice| serde_json::json!({
-                "contract": crate::generated_storage_v2::COMMIT_NOTICE_CONTRACT, "topic": "conversation",
-                "userId": notice.user_id, "key": notice.key, "sequence": notice.sequence,
-            })).collect();
-            serde_json::to_vec(&serde_json::json!({"_storageCommitContract": crate::generated_storage_v2::COMMITTED_EVENTS_CONTRACT, "value": value, "events": events}))
-                .map(crate::transaction_ir::IrResponse::unverified)
-                .map_err(|_| crate::semantic_executor::integrity_failure("failed to serialize the commit-event envelope"))
-        })
-        .map_err(SessionDispatchError::Execution);
+        let result = result
+            .and_then(|payload| {
+                if notices.is_empty() {
+                    return Ok(payload);
+                }
+                if !payload.json_proven() {
+                    serde_json::from_slice::<serde::de::IgnoredAny>(&payload).map_err(|_| {
+                        crate::semantic_executor::integrity_failure(
+                            "commit notice payload is not valid JSON",
+                        )
+                    })?;
+                }
+                let mut out = Vec::with_capacity(payload.len() + 128 + notices.len() * 112);
+                let encode_err = || {
+                    crate::semantic_executor::integrity_failure(
+                        "failed to serialize the commit-event envelope",
+                    )
+                };
+                out.extend_from_slice(b"{\"_storageCommitContract\":");
+                serde_json::to_writer(
+                    &mut out,
+                    crate::generated_storage_v2::COMMITTED_EVENTS_CONTRACT,
+                )
+                .map_err(|_| encode_err())?;
+                out.extend_from_slice(b",\"value\":");
+                out.extend_from_slice(&payload);
+                out.extend_from_slice(b",\"events\":[");
+                for (idx, notice) in notices.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(b"{\"contract\":");
+                    serde_json::to_writer(
+                        &mut out,
+                        crate::generated_storage_v2::COMMIT_NOTICE_CONTRACT,
+                    )
+                    .map_err(|_| encode_err())?;
+                    out.extend_from_slice(b",\"topic\":\"conversation\",\"userId\":");
+                    let _ = write!(out, "{}", notice.user_id);
+                    out.extend_from_slice(b",\"key\":");
+                    serde_json::to_writer(&mut out, &notice.key).map_err(|_| encode_err())?;
+                    out.extend_from_slice(b",\"sequence\":");
+                    let _ = write!(out, "{}}}", notice.sequence);
+                }
+                out.extend_from_slice(b"]}");
+                Ok(crate::transaction_ir::IrResponse::unverified(out))
+            })
+            .map_err(SessionDispatchError::Execution);
         match result {
             Ok(payload) => DispatchedResponse::successful(request, payload),
             Err(error) => error_response(request, self.negotiated.schema_id, error).into(),

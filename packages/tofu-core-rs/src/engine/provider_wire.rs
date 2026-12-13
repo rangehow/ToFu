@@ -408,26 +408,30 @@ pub fn prepare_with_extras(
         // automatic mid-anchor layout must not move or multiply them.
         body.insert("_tofuCompilerBreakpoints".to_owned(), json!(true));
     }
-    let mut sealed = if has_media {
-        wire::prepare_with_owned_media(body, options.protocol, &options.route)?
-    } else {
-        wire::prepare(body, options.protocol, &options.route)?
-    };
+    let include_stream_usage = body
+        .shift_remove("_tofuMeteredStreamUsage")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let sealed = wire::prepare_with_payload_hook(
+        body,
+        options.protocol,
+        &options.route,
+        has_media,
+        |wire_root| {
+            if options.protocol == Protocol::Anthropic {
+                cap_anthropic_cache_controls(wire_root, 4);
+            }
+            if include_stream_usage && options.protocol == Protocol::OpenAi {
+                if let Some(obj) = wire_root.as_object_mut() {
+                    obj.insert("stream_options".to_owned(), json!({"include_usage": true}));
+                }
+            }
+        },
+    )?;
     if has_videos && sealed.payload.len() as u64 > GEMINI_INLINE_VIDEO_REQUEST_BYTES {
         return Err(canonical::Error::Unsupported(
             "The full Gemini inline video request exceeds the provider limit".into(),
         ));
-    }
-    if options.protocol == Protocol::Anthropic {
-        if let Ok(mut body) = serde_json::from_slice::<Value>(&sealed.payload) {
-            if cap_anthropic_cache_controls(&mut body, 4) {
-                sealed.payload = serde_json::to_vec(&body).map_err(|error| {
-                    canonical::Error::Unsupported(format!(
-                        "anthropic payload cannot be re-encoded: {error}"
-                    ))
-                })?;
-            }
-        }
     }
     Ok(PreparedRequest {
         sealed,
@@ -3888,6 +3892,12 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 )),
             );
         }
+        if metered_protocol.is_some_and(|protocol| protocol != target.protocol) {
+            return Err("The metered request protocol does not match the admitted route".into());
+        }
+        if metered_protocol == Some(Protocol::OpenAi) {
+            merged_extras.insert("_tofuMeteredStreamUsage".into(), json!(true));
+        }
         let extras_ref = (!merged_extras.is_empty()).then_some(&merged_extras);
         let mut prepared = prepare_with_extras(&wire_request, &options, extras_ref)
             .map_err(|err| err.to_string())?;
@@ -3907,16 +3917,6 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 .any(|(k, _)| k.eq_ignore_ascii_case("x-claude-code-session-id"))
         {
             prepared.sealed.url = tofu_oauth::cloaking::claude_oauth_url(&prepared.sealed.url);
-        }
-        if metered_protocol.is_some_and(|protocol| protocol != target.protocol) {
-            return Err("The metered request protocol does not match the admitted route".into());
-        }
-        if metered_protocol == Some(Protocol::OpenAi) {
-            let mut body: Value = serde_json::from_slice(&prepared.sealed.payload)
-                .map_err(|error| error.to_string())?;
-            body["stream_options"] = json!({"include_usage":true});
-            prepared.sealed.payload =
-                serde_json::to_vec(&body).map_err(|error| error.to_string())?;
         }
         Ok(prepared)
     }

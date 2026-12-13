@@ -184,11 +184,17 @@ impl NativeEnginePortsFactory {
                     WireEndpointTarget::from_resolved(route, cap)
                 })
                 .collect();
-            let transport = Arc::new(HttpStreamingTransport::new().map_err(|error| {
-                HostError::LaunchFailed {
-                    detail: format!("compaction transport: {error:?}"),
-                }
-            })?);
+            static SHARED_COMPACTION_TRANSPORT: std::sync::OnceLock<
+                Result<Arc<HttpStreamingTransport>, String>,
+            > = std::sync::OnceLock::new();
+            let transport = SHARED_COMPACTION_TRANSPORT
+                .get_or_init(|| {
+                    HttpStreamingTransport::new()
+                        .map(Arc::new)
+                        .map_err(|error| format!("compaction transport: {error:?}"))
+                })
+                .clone()
+                .map_err(|detail| HostError::LaunchFailed { detail })?;
             (
                 cheap_model.clone(),
                 Arc::new(ResilientStreamingProvider {
@@ -630,20 +636,21 @@ impl NativeEnginePortsFactory {
             let can_write = task.context["writeScopes"]
                 .as_array()
                 .is_some_and(|scopes| !scopes.is_empty());
-            let catalog = tofu_core_rs::engine::tools::surface::all_tool_specifications();
+            let catalog = tofu_core_rs::engine::tools::surface::all_tool_specifications_ref();
             let mut specs: Vec<Value> = catalog
-                .into_iter()
+                .iter()
                 .filter(|(name, _)| {
                     if matches!(name.as_str(), "recall_span" | "rule_board") && !ledger_active {
                         return false;
                     }
                     tofu_core_rs::engine::tools::tool_role_policy::dag_worker_tool(name, can_write)
                 })
-                .map(|(_, spec)| spec)
+                .map(|(_, spec)| spec.clone())
                 .collect();
             if can_write {
-                specs.push(tofu_core_rs::engine::tools::surface::all_tool_specifications()
-                    .remove("integration_checkpoint")
+                specs.push(catalog
+                    .get("integration_checkpoint")
+                    .cloned()
                     .unwrap_or_else(|| json!({"type":"function","function":{"name":"integration_checkpoint","description":"Commit a verified worktree checkpoint.","parameters":{"type":"object","properties":{"note":{"type":"string"}},"additionalProperties":false}}})));
             }
             specs.sort_by(|a, b| {

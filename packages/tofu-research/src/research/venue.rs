@@ -744,7 +744,7 @@ pub fn verify_pinned_archive(ed: &Value, data: &[u8], final_url: &str) -> Resear
             .filter(|s| !s.is_empty());
         if !(upstream.is_some() && upstream == Some(commit.as_str())) {
             return Err(ResearchError::template_refused(format!(
-                "{conf}: the official archive changed since it was pinned on {pin_ret} ({pin_url} is sha256 {digest}, pinned {pin_sha}). Run `scripts/document_pipeline.py venue-freshness {eid}` and re-pin before building."
+                "{conf}: the official archive changed since it was pinned on {pin_ret} ({pin_url} is sha256 {digest}, pinned {pin_sha}). Re-verify venue freshness for {eid} and update the venue pin before building."
             )));
         }
         note = format!(
@@ -789,7 +789,7 @@ pub fn verify_pinned_archive(ed: &Value, data: &[u8], final_url: &str) -> Resear
     wrong.sort();
     if !wrong.is_empty() {
         return Err(ResearchError::template_refused(format!(
-            "{conf}: official kit files {} are missing or differ from the pinned sha256; the venue changed its kit. Run `scripts/document_pipeline.py venue-freshness {eid}`.",
+            "{conf}: official kit files {} are missing or differ from the pinned sha256; the venue changed its kit. Re-verify venue freshness for {eid} and update the venue pin.",
             py_repr_str_list(&wrong)
         )));
     }

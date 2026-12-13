@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "First-party scheduler engine and daemon."
+description = "First-party in-process scheduler engine (cron, calendar, proactive, authority)."
 publish = false
 
 [lib]

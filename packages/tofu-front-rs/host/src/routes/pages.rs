@@ -519,21 +519,55 @@ fn clear_vite_fallback_warning(vite_dir: &Path, entry_key: &str) {
     }
 }
 
+type ParsedManifestCache = HashMap<PathBuf, (FileStamp, Arc<serde_json::Map<String, Value>>)>;
+
+fn parsed_manifest_cache() -> &'static Mutex<ParsedManifestCache> {
+    static CACHE: OnceLock<Mutex<ParsedManifestCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_parsed_manifest(
+    manifest_path: &Path,
+) -> Result<Arc<serde_json::Map<String, Value>>, String> {
+    let stamp = file_stamp(manifest_path);
+    if stamp.is_some() {
+        if let Ok(guard) = parsed_manifest_cache().lock() {
+            if let Some((cached_stamp, parsed)) = guard.get(manifest_path) {
+                if *cached_stamp == stamp {
+                    return Ok(Arc::clone(parsed));
+                }
+            }
+        }
+    }
+    let text = std::fs::read_to_string(manifest_path)
+        .map_err(|e| format!("Vite manifest missing: {e}"))?;
+    let manifest: serde_json::Map<String, Value> =
+        serde_json::from_str(&text).map_err(|e| format!("Vite manifest invalid JSON: {e}"))?;
+    let parsed = Arc::new(manifest);
+    if stamp.is_some() {
+        if let Ok(mut guard) = parsed_manifest_cache().lock() {
+            guard.insert(manifest_path.to_path_buf(), (stamp, Arc::clone(&parsed)));
+        }
+    }
+    Ok(parsed)
+}
+
 /// Validate one candidate manifest and render the shell's asset tags from it.
 ///
 /// The single validator of "can this graph be served": the shell renderer calls
 /// it for the published manifest and then for the fallback, and
 /// [`crate::frontend_bundle`] calls it to name which of the two the process is
 /// actually serving, so health and the rendered page cannot disagree.
+///
+/// Only the parsed manifest JSON is cached by `(mtime, len)`; live asset
+/// existence on disk is verified on every call so a repaired or missing asset
+/// graph is reflected immediately.
 pub(crate) fn build_vite_asset_tags_from_manifest(
     vite_dir: &Path,
     manifest_path: &Path,
     entry_key: &str,
 ) -> Result<String, String> {
-    let text = std::fs::read_to_string(manifest_path)
-        .map_err(|e| format!("Vite manifest missing: {e}"))?;
-    let manifest: serde_json::Map<String, Value> =
-        serde_json::from_str(&text).map_err(|e| format!("Vite manifest invalid JSON: {e}"))?;
+    let manifest = load_parsed_manifest(manifest_path)?;
     let entry = manifest
         .get(entry_key)
         .and_then(Value::as_object)
@@ -653,6 +687,30 @@ pub(crate) fn build_vite_asset_tags_from_manifest(
             "<link rel=\"modulepreload\" href=\"static/vite/{}\">",
             html_escape_attr(imp)
         ));
+    }
+    // Preload the main application shell dynamic chunk when present on disk so
+    // the browser fetches it in parallel with `main-*.js` instead of waiting
+    // for module evaluation to discover the dynamic import.
+    if let Some(dyn_imports) = entry.get("dynamicImports").and_then(Value::as_array) {
+        for dyn_key in dyn_imports.iter().filter_map(Value::as_str) {
+            let Some(file) = manifest
+                .get(dyn_key)
+                .and_then(Value::as_object)
+                .and_then(|row| row.get("file"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if file.contains("_application-")
+                && !imports.iter().any(|x| x == file)
+                && vite_dir.join(file).is_file()
+            {
+                tags.push(format!(
+                    "<link rel=\"modulepreload\" href=\"static/vite/{}\">",
+                    html_escape_attr(file)
+                ));
+            }
+        }
     }
     tags.push(format!(
         "<script type=\"module\" src=\"static/vite/{}\"></script>",
@@ -952,7 +1010,18 @@ fn render_index_html_sync(
     let vite_tag = build_vite_asset_tags(project_root, "main")?;
     let template = load_assembled_index_template(project_root)?;
     let boot_tag = boot_config_tag("main", push_proof, ui_lang);
-    let assets = format!("{boot_tag}\n{vite_tag}\n");
+    let i18n_preload = {
+        let rel = format!("frontend/src/i18n/generated/{ui_lang}.generated.json");
+        if project_root.join(&rel).is_file() {
+            format!(
+                "<link rel=\"preload\" as=\"fetch\" crossorigin href=\"/{}\">\n",
+                html_escape_attr(&rel)
+            )
+        } else {
+            String::new()
+        }
+    };
+    let assets = format!("{boot_tag}\n{i18n_preload}{vite_tag}\n");
     let html = template.replacen(APP_ASSET_MARKER, &assets, 1);
 
     let styles_tag = css_link_tag(project_root, "styles");

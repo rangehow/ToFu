@@ -9,9 +9,9 @@ import hljs from 'highlight.js/lib/core';
 import hljsJavascript from 'highlight.js/lib/languages/javascript';
 import hljsJson from 'highlight.js/lib/languages/json';
 import hljsPlaintext from 'highlight.js/lib/languages/plaintext';
-// The code-highlight theme rides the main chunk alongside hljs itself; this
-// replaces the legacy static/vendor/github-dark.min.css stylesheet link.
-import 'highlight.js/styles/github-dark.css';
+// Syntax-highlight styles are owned by 00-design-tokens.css (--syntax-*) and
+// 39-shell-polish.css (.hljs*) across Dark, Light, and Tofu themes, keeping
+// highlight.js/styles/github-dark.css out of the main bundle.
 
 hljs.registerLanguage('javascript', hljsJavascript);
 hljs.registerLanguage('json', hljsJson);

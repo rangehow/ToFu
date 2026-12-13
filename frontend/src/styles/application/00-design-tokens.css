@@ -159,11 +159,13 @@
 
   /* ── Unified UI font: dark/light body face; tofu overrides below ── */
   --font-ui:var(--md-sans);
+  --font-serif:'Newsreader',Georgia,var(--cjk-fallback),serif;
   --font-mono:'JetBrains Mono',ui-monospace,monospace;
 
   /* ── Text painted directly on --accent fills ──
      Matches every existing ghost fallback (#fff) → zero visual change. */
   --text-on-accent:#fff;
+  --accent-border:color-mix(in srgb, var(--accent) 32%, transparent);
 
   /* Composer toolbar submenus: count badge follows theme accent contrast. */
   --submenu-count-ink:var(--text-on-accent);
@@ -181,8 +183,9 @@
   --submenu-shadow-default:0 12px 40px rgba(0,0,0,0.36),0 2px 10px rgba(0,0,0,0.18);
   --submenu-shadow-light:0 10px 30px rgba(50,42,26,0.14),0 2px 8px rgba(50,42,26,0.08);
 
-  /* Scannable QR quiet zones stay white in every theme. */
+  /* Scannable QR quiet zones and sandboxed artifact previews stay white in every theme. */
   --qr-plate-background:#fff;
+  --artifact-canvas-bg:#fff;
 
   /* ── Feedback colors (dark) ────────────────────────────────────────────
      Text values target ≥4.5:1 on --bg-primary; verified in the ui-gallery
@@ -415,15 +418,109 @@
   --s-radius-lg:16px;
   --s-toggle-track:#34302a;
   --s-toggle-thumb:#d8cebe;
+
+  /* ── Code block surface & WCAG AA (≥4.5:1) syntax palette (Dark on #1c1b18) ── */
+  --bg-code:#1c1b18;
+  --syntax-ink:#ebe4d6;
+  --syntax-keyword:#f28b82;
+  --syntax-entity:#d6b4fc;
+  --syntax-constant:#88c0f8;
+  --syntax-string:#98d8a4;
+  --syntax-builtin:#f0b266;
+  --syntax-comment:#9d9485;
+  --syntax-tag:#7bd4c2;
+  --syntax-meta:#c7b5e8;
+  --syntax-add-ink:#a8ebae;
+  --syntax-add-bg:#17331e;
+  --syntax-del-ink:#ffbcb5;
+  --syntax-del-bg:#451c1a;
 }
 
 :root[data-theme="light"]{
-  /* Deepened indigo accent clears WCAG AA (6.29:1 with white label);
+  /* Light palette promoted into the single token authority so 10-light-foundation.css
+     consumes tokens only. Deepened indigo accent clears WCAG AA (6.29:1 with white label);
      tertiary ink deepened to clear AA on panel and control surfaces. */
+  --bg-primary:#f4f2ed;
+  --bg-secondary:#eceae4;
+  --bg-tertiary:#e3e1da;
+  --bg-hover:#d9d7cf;
+  --bg-active:#d0cdc4;
+  --border:#c2beb3;
+  --border-light:#ada89c;
+  --text-primary:#272732;
+  --text-secondary:#504f5b;
+  --text-tertiary:#5E5D6A;
   --accent:#4F46E5;
   --accent-hover:#4338CA;
   --accent-subtle:rgba(79,70,229,0.09);
-  --text-tertiary:#5E5D6A;
+  --thinking-bg:rgba(174,118,0,0.06);
+  --thinking-border:rgba(174,118,0,0.22);
+  --thinking-text:#96620e;
+  --error-bg:rgba(200,50,50,0.06);
+  --error-border:rgba(200,50,50,0.18);
+  --error-text:#b82020;
+  --chip-ok-color:#1F7A5C;
+  --chip-ok-bg:rgba(31,122,92,0.10);
+  --chip-ok-border:rgba(31,122,92,0.26);
+  --chip-warn-color:#a06e00;
+  --chip-warn-bg:rgba(180,120,0,0.10);
+  --chip-warn-border:rgba(180,120,0,0.25);
+  --chip-err-color:var(--error-text);
+  --chip-err-bg:var(--error-bg);
+  --chip-err-border:var(--error-border);
+  --chip-info-color:#475569;
+  --chip-info-bg:rgba(100,116,139,0.08);
+  --chip-info-border:rgba(100,116,139,0.18);
+  --chip-neutral-color:var(--text-tertiary);
+  --chip-neutral-bg:var(--bg-tertiary);
+  --chip-neutral-border:var(--border);
+  --user-bubble:#e2def0;
+  --shadow:0 1px 4px rgba(0,0,0,0.06),0 1px 2px rgba(0,0,0,0.03);
+  --search-blue:#4068b8;
+  --search-cyan:#1990a8;
+  --search-purple:#7a5cbd;
+  --fetch-green:#1f7a5c;
+  --fetch-teal:#28857a;
+  --brand-light-t:linear-gradient(135deg,#A06C1C,#85560F);
+  --brand-light-o:linear-gradient(135deg,#B07C24,#96661A);
+  --brand-light-f:linear-gradient(135deg,#85560F,#6B430A);
+  --brand-light-u:linear-gradient(135deg,#A06C1C,#784C0D);
+  --avatar-assistant-light-bg:linear-gradient(135deg,var(--accent),#818cf8);
+  --light-modal-scrim:rgba(30,28,20,0.18);
+  --light-preview-scrim:rgba(0,0,0,0.55);
+  --light-preview-close-bg:rgba(255,255,255,0.25);
+  --light-preview-close-hover:rgba(255,255,255,0.4);
+  --light-drop-bg:rgba(244,242,237,0.92);
+  --light-debug-bg:rgba(244,242,237,0.97);
+  --light-debug-ink:#505060;
+  --light-debug-border:rgba(0,0,0,0.12);
+  --light-debug-pre-ink:#333;
+  --light-debug-key:#0b4f9e;
+  --light-debug-str:#1b5e20;
+  --light-debug-num:#9c3200;
+  --light-debug-null:#00606b;
+  --light-debug-role-system:#9a5b00;
+  --light-debug-role-user:#0b5c8a;
+  --light-debug-role-assistant:#1f6b3a;
+  --light-debug-role-tool:#6b3fa0;
+  --light-debug-role-tools:#8a4b00;
+  --light-quote-bg:rgba(0,0,0,0.025);
+  --light-inline-code-bg:rgba(0,0,0,0.045);
+  --light-inline-code-border:rgba(0,0,0,0.07);
+  --bg-code:#eceae4;
+  --syntax-ink:#272732;
+  --syntax-keyword:#b42333;
+  --syntax-entity:#5b32b8;
+  --syntax-constant:#0b519c;
+  --syntax-string:#1a6334;
+  --syntax-builtin:#9a4406;
+  --syntax-comment:#595e66;
+  --syntax-tag:#15665a;
+  --syntax-meta:#614099;
+  --syntax-add-ink:#165e2d;
+  --syntax-add-bg:#dcefe1;
+  --syntax-del-ink:#9e1c24;
+  --syntax-del-bg:#f9e1e3;
   --surface-elevated:#ffffff;
   --surface-panel:#f5f4f0;
   --surface-sunken:#eceae3;
@@ -481,6 +578,24 @@
 
 :root[data-theme="tofu"]{
   --font-ui:var(--sans-body);
+  /* Promoted AA-verified tertiary & success inks (4.91:1 on --bg-secondary;
+     5.40:1 on #F3EDE0 paper surfaces). */
+  --text-tertiary:#6B6452;
+  --chip-ok-color:#3B6B32;
+  --bg-code:#EAE1CE;
+  --syntax-ink:#2C261D;
+  --syntax-keyword:#8E2C4D;
+  --syntax-entity:#34528A;
+  --syntax-constant:#245C73;
+  --syntax-string:#316136;
+  --syntax-builtin:#7D4613;
+  --syntax-comment:#5F5644;
+  --syntax-tag:#246159;
+  --syntax-meta:#5F4285;
+  --syntax-add-ink:#28592E;
+  --syntax-add-bg:#DCE6D2;
+  --syntax-del-ink:#8E2E24;
+  --syntax-del-bg:#F0DBD3;
   --surface-elevated:#FFFEFA;
   --surface-panel:#F3EDE0;
   --surface-sunken:#EAE1CE;
@@ -500,7 +615,7 @@
   --s-gold-glow:rgba(143,81,38,0.14);
   --s-ink:#2C261D;
   --s-ink-soft:#635847;
-  --s-done:#4E7A42;
+  --s-done:#3B6B32;
   --s-blocked:#9E4838;
   --s-accent:#8F5126;
   --s-danger:#9E4838;

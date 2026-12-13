@@ -335,6 +335,46 @@ is `contracts/hope_queue_policy_v1.schema.json`.
     (rejected: hides genuine producer bugs and risks dropping owner messages); mirroring
     `report_to_user` directly into IM from every Project Coordinator (rejected: violates
     `PROJECT_COORDINATION.md`'s single Global Router notification boundary).
+- **Watchdog event-driven signal convergence, change-driven wake gating, accurate stall detection, and cancelled-job completion** (2026-12-13):
+  - *Problem*: Three operational loops still degraded the Coordinator/Watchdog fleet in live runs:
+    (1) **Watchdog stale-signal accumulation and empty wake loop**: `emit_watchdog_fault_signal`
+    recorded turn failures in `watchdog.signals.v1`, but nothing resolved them when the same
+    conversation subsequently succeeded a Turn, while `sweep_due_router_scheduler_tasks_at` woke
+    Watchdog on every periodic tick whenever `open_signals > 0` even if zero new signals had
+    appeared since Watchdog's last completed review; `watchdog_snapshot` dumped all historical
+    signals without a compact summary, and `watchdog_resolve_signals` accepted only explicit
+    `signal_ids`.
+    (2) **False-positive `stalled: true` on healthy leads**: `watchdog_snapshot` counted every
+    historical `completed | failed` Worker with `review_status == null` (including read-only
+    diagnostic Workers never reviewed via `review_project_work`) and flagged leads `stalled: true`
+    even when `running_workers > 0` or the lead had already settled a newer Turn after the Worker
+    finished.
+    (3) **Unacknowledged `worker_job.complete` zombie loop**: Storage enforces
+    `cancel_requested_at_ms > 0 => terminal_status == "cancelled"`, so when a Stop/cancel raced
+    with a Turn settling `failed` or `succeeded` (or was already recorded before reclaim),
+    `finish_worker_job` and `handle_non_pending_attempt` kept submitting `"failed"`/`"succeeded"`
+    under a single status-less idempotency key and looped on `stale_fence_or_cancelled` across
+    every lease expiry.
+    (4) **English/raw-JSON channel failure alerts**: `classify_terminal_channel_delivery` emitted
+    hardcoded English alerts with raw provider JSON payloads and internal tool-call IDs even when
+    the owner/conversation `uiLang` was Chinese.
+  - *Decision*: Added exact event-driven `auto_resolve_conversation_fault_signals` on succeeded
+    non-Watchdog Turns (both resident `execute_job.rs` and embedded `tofu-server/src/composition.rs`,
+    preserving channel/outbox/storage faults); recorded a Watchdog review watermark in dedicated
+    `watchdog.meta.v1` (`{owner}:last_review`) and gated periodic `router_watchdog_review` wakes
+    when `newest_seen_ms <= reviewed_at_ms` (without affecting explicit `watchdog_schedule_recheck`
+    tasks); added `open_signals_summary` and newest-first compact projections in `watchdog_snapshot`
+    plus validated batch filters (`conversation_id`, `code`, `kind`, `before_iso`) in
+    `watchdog_resolve_signals`; refined `stalled` detection to compare Worker `completed_at` against
+    the lead's `updated_at` and respect `running_workers > 0` (reporting actionable
+    `unreviewed_worker_results` alongside `historical_unreviewed_worker_results`); taught
+    `finish_worker_job` and `handle_non_pending_attempt` to verify live claim cancellation and
+    acknowledge `"cancelled"` under a distinct idempotency key; and localized
+    `classify_terminal_channel_delivery` to `uiLang` (with JSON error unwrapping).
+  - *Alternatives considered*: Adding wall-clock signal TTLs or fixed Watchdog wake cooldowns
+    (rejected: violates Standing Principle 5 and masks genuine long-lived or recurring faults);
+    relaxing storage's `cancel_requested_at_ms` completion invariant (rejected: weakens Stop/cancel
+    fencing guarantees).
 
 ## Verification
 

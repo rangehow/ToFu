@@ -242,11 +242,23 @@ pub const SLIDES_WORKFLOW_GUIDE: &str = "\
 4. One-click narrated video: call `slides_to_video` on the `.pptx` to render a synchronized narrated MP4 with per-page audio caching, BGM ducking, and CJK+Latin subtitles.
 5. Mandatory visual QA: inspect the auto-attached slide contact sheet (`slides_qa`) and `pptx_qa` before delivering. Keep outputs under `slides/`.";
 
+/// Concise, model-agnostic CCF-A Academic Paper Studio workflow guide returned automatically
+/// when `search_tools` discloses paper tools (and referenced by delegated Workers).
+pub const PAPER_WORKFLOW_GUIDE: &str = "\
+# CCF-A Academic Paper Studio Workflow (Modeless Pure-Rust LaTeX & Vector Figure Pipeline)
+1. Scaffold first (NEVER hand-write a LaTeX preamble from scratch): call `paper_frame` with `project_dir` (e.g. `paper`), `venue` (e.g. `ICML 2026`, `NeurIPS 2026`, `ICLR 2026`, `ACL 2026`, `CVPR 2026`), `title`, and `bib_path` (if a `.bib` file exists in the workspace). It generates publication-grade `main.tex`, `refs.bib`, `sections/`, `figures/`, `tables/`, and per-section CCF-A word/structure blueprints.
+2. Build pure-vector figures FIRST via `paper_figure` (NEVER hand-code raw TikZ or matplotlib PNGs): generate at least 3–5 figures covering (a) Figure 1 paradigm/teaser (`paradigm_contrast` or `composite`), (b) Method architecture (`architecture_flow` or `staged_pipeline`), and (c) empirical charts (`line`, `bar`, `stacked_bar`, `pareto`, `multipanel`, `heatmap`, `radar`, `qualitative_case`, or `csv_text`). Each call compiles standalone `pdflatex` and auto-attaches a 200-DPI PNG preview — visually inspect it for label clarity before moving on!
+3. Build ranked `booktabs` tables via `paper_table` (`column_groups`, `columns`, `rows` with `is_ours`, `is_oracle`, `std`, `delta`, `citation` — auto bold-best/underline-second, zero-overhang tint, shrink-only `adjustbox`) and pseudocode / key-insight boxes via `paper_algorithm`.
+4. Draft sections via `write_file` into `paper/sections/<id>.tex` in SCIENTIST ORDER: `method.tex` (with numbered `\\begin{equation}` — in two-column venues split long equations across 2 lines via `\\begin{aligned}...\\end{aligned}` so zero overfull boxes occur — and Theorem/Proposition) -> `experiments.tex` (paste figure/table `include_snippet`s at top-level paragraph scope, lead with analytical takeaways + causal explanations, NEVER passive cell recitations) -> `introduction.tex` -> `related_work.tex` -> `limitations.tex` -> `conclusion.tex` -> `abstract.tex` (LAST, 150–210 words, opening directly with the technical problem — NEVER 'In recent years').
+5. Every empirical number MUST trace verbatim to workspace result files; NEVER overwrite `refs.bib` with invented references — cite ONLY keys listed in `bib_keys`; reference EVERY generated figure/table/algorithm via `Figure~\\ref{...}` / `Table~\\ref{...}` / `Algorithm~\\ref{...}`.
+6. Compile & visually inspect via `paper_compile` (`project_dir: \"paper\"`): it auto-sanitizes stray `%`/`_`/`&`/Unicode/markdown mistakes, runs multi-pass `pdflatex` + `bibtex`, checks 0 overfull boxes / embedded fonts / true `body_pages`, and auto-attaches a labeled multi-page contact sheet (`previews/pages_sheet.jpg`) to your vision context. Inspect it (and use `inspect_image` on any page PNG for close-ups)!
+7. Run `paper_audit` (`project_dir: \"paper\"`, `source_files: [...]`) and resolve EVERY error and warning before delivering the compiled PDF (`paper/main.pdf`).";
+
 const COORDINATOR_DELIVERABLES_NOTE: &str = "\
 # Deliverable Orchestration (Lead vs Worker Division of Labor)
-- **Lead (Coordinator) owns**: (1) Global outline/storyboard & theme selection (`slides_plan`); (2) Budget tiering — zero-cost local PPTX/editing/local-TTS work delegates immediately with NO approval wait, whereas paid media APIs (`generate_image`/`generate_video`/`generate_audio_stem`/`generate_speech`/`slides_to_video(provider)`) go through ONE `cinema_cost_quote` (`project_dir: \".tofu_cinema\"`) approved by the owner once and shared (`quote_hash` + `approval_token` + `project_dir`) across all parallel Workers; (3) Parallel chapter/scene Worker fan-out via `delegate_project_work`; (4) **Mandatory final visual acceptance gate** via read-only `slides_qa` (visual deck contact sheet + `pptx_qa`) and `inspect_video` (video keyframe contact sheet + `av_qa`) before `finish_project_request`. Never run mutating PPTX/video production directly as Lead.
-- **Writable Project Workers (`TaskWorkerL2`) own**: producing & editing native PPTX (`produce_slides`, `patch_slides`, `restyle_slides`, `revert_slides`, `slides_import`), one-step narrated deck video (`slides_to_video`), voiceover & subtitles (`generate_speech`), approved paid assets (`generate_image`, `generate_video`, `generate_audio_stem` inheriting canonical `.tofu_cinema/approvals.json`), mixing & compositing (`cinema_score_render`, `cinema_render_cutlist`, `cinema_mux_av`), self-checking with `slides_qa`/`inspect_image`/`av_qa`, and returning concise artifact paths + QA summaries (full manifests stay on disk to save context tokens).
-- **Recommended parallel fan-out**: (1) Lead plans outline/storyboard & quotes paid APIs ONCE if needed; (2) Parallel Workers produce chapters/plates/narration segments (inheriting the single approved `quote_hash`); (3) Assembly Worker runs `produce_slides` / `slides_to_video` / `cinema_render_cutlist` and self-verifies; (4) Lead inspects the unified visual contact sheet (`slides_qa` / `inspect_video`) + `pptx_qa`/`av_qa` before delivering.";
+- **Lead (Coordinator) owns**: (1) Global outline/storyboard & theme selection (`slides_plan`); (2) Budget tiering — zero-cost local PPTX/editing/Paper Studio/local-TTS work delegates immediately with NO approval wait, whereas paid media APIs (`generate_image`/`generate_video`/`generate_audio_stem`/`generate_speech`/`slides_to_video(provider)`) go through ONE `cinema_cost_quote` (`project_dir: \".tofu_cinema\"`) approved by the owner once and shared (`quote_hash` + `approval_token` + `project_dir`) across all parallel Workers; (3) Parallel chapter/scene Worker fan-out via `delegate_project_work`; (4) **Mandatory final visual acceptance gate** via read-only `slides_qa` (visual deck contact sheet + `pptx_qa`), `inspect_video` (video keyframe contact sheet + `av_qa`), and `paper_audit` before `finish_project_request`. Never run mutating PPTX/video/paper production directly as Lead.
+- **Writable Project Workers (`TaskWorkerL2`) own**: authoring CCF-A academic papers (`paper_frame`, `paper_figure`, `paper_table`, `paper_algorithm`, `paper_compile`, `paper_audit`), producing & editing native PPTX (`produce_slides`, `patch_slides`, `restyle_slides`, `revert_slides`, `slides_import`), one-step narrated deck video (`slides_to_video`), voiceover & subtitles (`generate_speech`), approved paid assets (`generate_image`, `generate_video`, `generate_audio_stem` inheriting canonical `.tofu_cinema/approvals.json`), mixing & compositing (`cinema_score_render`, `cinema_render_cutlist`, `cinema_mux_av`), self-checking outputs, and returning concise artifact paths + QA summaries (full manifests stay on disk to save context tokens).
+- **Recommended parallel fan-out**: for academic papers, instruct Workers to use Paper Studio (`paper_frame` -> `paper_figure`/`paper_table`/`paper_algorithm` -> `paper_compile` visual inspection -> `paper_audit`); for slides/videos, (1) Lead plans outline/storyboard & quotes paid APIs ONCE if needed; (2) Parallel Workers produce chapters/plates/narration segments (inheriting the single approved `quote_hash`); (3) Assembly Worker runs `produce_slides` / `slides_to_video` / `cinema_render_cutlist` and self-verifies; (4) Lead inspects the unified visual contact sheet (`slides_qa` / `inspect_video`) + `pptx_qa`/`av_qa` before delivering.";
 
 const COORDINATOR_RESOURCE_DOCTRINE: &str = "\
 # Resource Leverage & Supply Routing (Leads)
@@ -254,11 +266,11 @@ Maximize every owner-connected resource instead of bottlenecks: call `resource_b
 When delegating via `delegate_project_work`, classify intent with `work_class` (`bulk_free` for routine coding/tests/docs/exploration to consume free pools first, `standard_coding`, `deep_reasoning` for complex architecture/proofs, `independent_review` for cross-family audits, `local_private` for zero-egress local models) and pass `resource_hints` (e.g. `colab_gpu`, `gdrive`, `cloud_drive`, `paired_node`) so Workers proactively leverage GPU, cloud drives, and network relays. Free-resource failures rotate and fail over automatically to owner subscriptions/credits/BYO without dropping worktree progress.";
 
 const WORKER_DELIVERABLES_NOTE: &str = "\
-# Native Deliverable Tools (Editable PPTX / Narrated Slide Video / Audio-Enabled Video / Reports)
-You have native access to Editable Slides/PPTX (`slides_plan`, `produce_slides`, `patch_slides`, `restyle_slides`, `revert_slides`, `slides_qa`, `slides_import`), One-Step Narrated Deck Video (`slides_to_video`), Audio-Enabled Cinema/Video (`generate_speech`, `generate_image`, `generate_video`, `generate_audio_stem`, `cinema_*`, `cinema_mux_av`, `inspect_image`, `inspect_video`), and Report (`produce_report`) tools inside your workspace.
-- **Zero-cost local paths (run immediately, NO budget approval needed)**: `slides_plan`, `produce_slides`, `patch_slides`, `restyle_slides`, `revert_slides`, `slides_to_video` (`tts_backend=\"local\"` or cached), `cinema_render_cutlist`, `cinema_mux_av`, `cinema_score_render`.
+# Native Deliverable Tools (Academic Papers / Editable PPTX / Narrated Slide Video / Audio-Enabled Video / Reports)
+You have native access to CCF-A Academic Paper Studio (`paper_frame`, `paper_figure`, `paper_table`, `paper_algorithm`, `paper_compile`, `paper_audit`), Editable Slides/PPTX (`slides_plan`, `produce_slides`, `patch_slides`, `restyle_slides`, `revert_slides`, `slides_qa`, `slides_import`), One-Step Narrated Deck Video (`slides_to_video`), Audio-Enabled Cinema/Video (`generate_speech`, `generate_image`, `generate_video`, `generate_audio_stem`, `cinema_*`, `cinema_mux_av`, `inspect_image`, `inspect_video`), and Report (`produce_report`) tools inside your workspace.
+- **Zero-cost local paths (run immediately, NO budget approval needed)**: Paper Studio (`paper_*`), `slides_plan`, `produce_slides`, `patch_slides`, `restyle_slides`, `revert_slides`, `slides_to_video` (`tts_backend=\"local\"` or cached), `cinema_render_cutlist`, `cinema_mux_av`, `cinema_score_render`.
 - **Paid API paths (`TaskWorkerL2`)**: For `generate_image`, `generate_video`, `generate_audio_stem`, `generate_speech`, or `slides_to_video(tts_backend=\"provider\")`, pass the Coordinator-approved `quote_hash` + `estimated_cost_usd` (worktrees inherit canonical `.tofu_cinema/approvals.json` automatically). If unapproved, call `cinema_cost_quote` and escalate to your Coordinator — NEVER ask the human directly.
-- **Self-QA & lean handoff**: Inspect the auto-attached slide/video contact sheet, `pptx_qa`, and `av_qa` before completing, and report concise artifact paths + QA verdicts back to your Coordinator.";
+- **Self-QA & lean handoff**: Inspect the auto-attached slide/video/paper contact sheet, `pptx_qa`, `av_qa`, or `paper_audit` before completing, and report concise artifact paths + QA verdicts back to your Coordinator.";
 
 const WORKER_RESOURCE_DOCTRINE: &str = "\
 # Resource Utilization (Workers)
@@ -947,12 +959,47 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
                 "work_class": {"type": "string", "enum": ["bulk_free", "standard_coding", "deep_reasoning", "independent_review", "local_private"]},
                 "resource_hints": {"type": "array", "items": {"type": "string"}},
                 "model": {"type": "string"},
-                "runtime": {"type": "string", "enum": ["opencode_acp"]},
+                "runtime": {"type": "string", "enum": ["opencode_acp", "codex_app_server", "claude_code"]},
                 "use_worktree": {"type": "boolean"},
                 "read_only": {"type": "boolean"},
                 "dependencies": {"type": "array", "items": {"type": "string"}},
                 "board_task_keys": {"type": "array", "items": {"type": "string"}},
-                "idempotency_key": {"type": "string"}
+                "idempotency_key": {"type": "string"},
+                "review": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["reviewers"],
+                    "description": "Independent review loop for this Worker's result (docs/PROJECT_COORDINATION.md, \"Review loops\"). When the Worker finishes, each reviewer is started as its own Worker with no author context; findings of a failed audit go back to this Worker as a follow_up and fresh reviewers re-audit, until every reviewer passes or an impasse is reported. Poll the returned review_loop_id.",
+                    "properties": {
+                        "reviewers": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["role"],
+                                "properties": {
+                                    "role": {
+                                        "type": "string",
+                                        "enum": ["correctness", "overclaim", "references", "custom"],
+                                        "description": "correctness: recompute numbers, tables and figures from sources (data audit); overclaim: claims versus evidence; references: citations and cross-references; custom: the audit named in focus."
+                                    },
+                                    "focus": {
+                                        "type": "string",
+                                        "maxLength": 2048,
+                                        "description": "Extra audit instructions for this reviewer; required for custom."
+                                    }
+                                }
+                            }
+                        },
+                        "subject": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 65536,
+                            "description": "What the reviewers audit: the artifact paths, the claims and their sources. Defaults to objective. Reviewers see this, the author's checkpoint and earlier findings, never the author's transcript."
+                        }
+                    }
+                }
             },
             "required": ["objective"]
         }),
@@ -2193,6 +2240,120 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
             }
         }),
     );
+    add(
+        "paper_frame",
+        "Scaffold a publication-grade CCF-A LaTeX paper project (main.tex with venue layout, pure-vector TikZ/pgfplots/booktabs palette preamble, refs.bib, sections/*.tex, figures/, tables/) and return per-section CCF-A writing blueprints. Always call this first instead of hand-writing a LaTeX preamble.",
+        json!({
+            "type": "object",
+            "required": ["title"],
+            "properties": {
+                "project_dir": {"type": "string", "description": "Workspace-relative directory (default 'paper')."},
+                "venue": {"type": "string", "description": "Target venue label (e.g. 'ICML 2026', 'NeurIPS 2026', 'ICLR 2026', 'ACL 2026', 'CVPR 2026', 'AAAI 2026')."},
+                "title": {"type": "string"},
+                "authors": {"type": "string"},
+                "abstract": {"type": "string"},
+                "bib_path": {"type": "string", "description": "Optional workspace-relative .bib file to copy into <project_dir>/refs.bib."},
+                "sections": {"type": "array", "description": "Optional list of section titles or {id, title} objects."},
+                "palette": {"type": "string", "enum": ["editorial", "okabe_ito"]},
+                "two_column": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "paper_figure",
+        "Render a pure-vector TikZ/pgfplots CCF-A figure from typed JSON `spec` (or `csv_text`), compile standalone `pdflatex`, auto-attach a 200-DPI PNG preview to vision, and return `include_snippet`. Math `$...$` works in all labels. Key spec templates: \
+         `paradigm_contrast`: {kind,prior_title,prior_steps:[{title,subtitle?,role?}],failure_callout?,ours_title,ours_steps:[{title,subtitle?,role?}],invariant_callout?}; \
+         `staged_pipeline`: {kind,stages:[{stage_name,blocks:[{title,subtitle?,role?}],edge_label?}],residual_skip?,show_legend?}; \
+         `architecture_flow`: {kind,input:{title,subtitle?,role?},branches:[{name,blocks:[...],edge_label?}],fusion_op?,output:{title,subtitle?,role?},show_legend?}; \
+         `line`: {kind,xlabel,ylabel,log_x?,reference_line?:[label,y],series:[{name,is_ours?,points:[{x,y,err?}]}]}; \
+         `bar`: {kind,categories:[str],ylabel,ymin?,show_values?,reference_line?:[label,y],series:[{name,is_ours?,values:[{y,err?}|num]}]}; \
+         also `stacked_bar`, `pareto`, `multipanel`, `heatmap`, `radar`, `qualitative_case`, `composite`.",
+        json!({
+            "type": "object",
+            "required": ["out_path"],
+            "properties": {
+                "out_path": {"type": "string", "description": "Workspace-relative .tex output path (e.g. 'paper/figures/fig_overview.tex')."},
+                "spec": {"type": "object", "description": "Typed figure spec object with required 'kind' field."},
+                "csv_text": {"type": "string", "description": "Alternative to spec: CSV text (`series,x,y[,err]` or `method,score[,err]`)."},
+                "xlabel": {"type": "string"},
+                "ylabel": {"type": "string"},
+                "caption": {"type": "string", "description": "Self-contained 25-45 word analytical caption stating key takeaway and numbers."},
+                "label": {"type": "string", "description": "LaTeX label (e.g. 'fig:overview')."},
+                "wide": {"type": "boolean", "description": "Use full-width figure* (defaults automatically by archetype)."},
+                "palette": {"type": "string", "enum": ["editorial", "okabe_ito"]},
+                "compile_preview": {"type": "boolean"},
+                "attach_preview": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "paper_table",
+        "Render a CCF-A `booktabs` + `adjustbox` ranked table (bold-best/underline-second, oracle exclusion, +/- std, colored deltas, continuous row tint) with auto-attached 200-DPI PNG preview. Exact `spec` shape: {caption,label,wide?,column_groups?:[{title,span}],columns:[{name,higher_is_better?:bool,decimals?:int}|str],rows:[{method,citation?:str,is_ours?:bool,is_oracle?:bool,rule_before?:bool,group_header?:str,cells:[num|{value,std?,delta?}|str]}]}.",
+        json!({
+            "type": "object",
+            "required": ["out_path", "spec"],
+            "properties": {
+                "out_path": {"type": "string", "description": "Workspace-relative .tex output path (e.g. 'paper/tables/tab_main.tex')."},
+                "spec": {
+                    "type": "object",
+                    "required": ["caption", "label", "columns", "rows"],
+                    "properties": {
+                        "caption": {"type": "string"},
+                        "label": {"type": "string"},
+                        "wide": {"type": "boolean"},
+                        "column_groups": {"type": "array", "items": {"type": "object"}},
+                        "columns": {"type": "array", "items": {"type": "object"}},
+                        "rows": {"type": "array", "items": {"type": "object"}}
+                    }
+                },
+                "palette": {"type": "string", "enum": ["editorial", "okabe_ito"]},
+                "compile_preview": {"type": "boolean"},
+                "attach_preview": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "paper_algorithm",
+        "Render balanced `algorithm`/`algorithmic` pseudocode (`kind:'algorithm'`, spec:{title,label,inputs:[str],outputs:[str],steps:[{kind:'stmt|for|endfor|if|else|endif|while|endwhile|return',text,comment?}|str],complexity?}) or a pure-TikZ Key Insight callout box (`kind:'takeaway_box'`, spec:{title,body,tone?:'insight|finding|warning'}).",
+        json!({
+            "type": "object",
+            "required": ["out_path", "spec"],
+            "properties": {
+                "out_path": {"type": "string", "description": "Workspace-relative .tex path (e.g. 'paper/sections/alg_method.tex')."},
+                "kind": {"type": "string", "enum": ["algorithm", "takeaway_box"]},
+                "spec": {"type": "object"}
+            }
+        }),
+    );
+    add(
+        "paper_compile",
+        "Auto-sanitize section LaTeX (bare %/_/&/Unicode/markdown), compile the local LaTeX paper project with multi-pass pdflatex/xelatex/lualatex + bibtex, report overfull boxes, undefined refs/cites, embedded fonts, and true body_pages, and auto-attach a labeled multi-page PDF contact sheet (`previews/pages_sheet.jpg`) to vision.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string", "description": "Workspace-relative paper directory (default 'paper')."},
+                "main_file": {"type": "string", "description": "Main .tex file (default 'main.tex')."},
+                "engine": {"type": "string", "enum": ["pdflatex", "xelatex", "lualatex"]},
+                "auto_sanitize_sections": {"type": "boolean"},
+                "attach_sheet": {"type": "boolean"},
+                "preview_dpi": {"type": "integer"}
+            }
+        }),
+    );
+    add(
+        "paper_audit",
+        "Run the full CCF-A readiness audit across the paper project: LaTeX syntax, tabular column counts, smart numeric provenance against workspace source_files, citation key integrity vs refs.bib, required ablation arms, vector figure QA, anti-AI-slop & transition-stuffing lint, and empirical Best-Paper depth/equation/orphan-float checks.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string", "description": "Workspace-relative paper directory (default 'paper')."},
+                "source_files": {"type": "array", "items": {"type": "string"}, "description": "Workspace-relative results/data files for strict numeric provenance checking."},
+                "bib_path": {"type": "string"},
+                "page_limit": {"type": "integer"},
+                "required_arms": {"type": "array", "items": {"type": "string"}}
+            }
+        }),
+    );
 
     drop(add);
     specs.insert(
@@ -2203,8 +2364,14 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
     specs
 }
 
-/// Modeless deliverable tool names available across Cinema/Video, Slides/PPTX, and Reports.
+/// Modeless deliverable tool names available across Academic Papers, Cinema/Video, Slides/PPTX, and Reports.
 const DELIVERABLE_TOOL_NAMES: &[&str] = &[
+    "paper_frame",
+    "paper_figure",
+    "paper_table",
+    "paper_algorithm",
+    "paper_compile",
+    "paper_audit",
     "inspect_image",
     "inspect_video",
     "cinema_analyze_reference",
@@ -2241,6 +2408,7 @@ const DELIVERABLE_TOOL_NAMES: &[&str] = &[
 /// searchable on demand by Lead / Coordinator roles (`GlobalRouterL0`,
 /// `AttendedCoordinator`, `ProjectCoordinatorL1`) with zero eager wire token bloat.
 const LEAD_DELIVERABLE_READ_TOOLS: &[&str] = &[
+    "paper_audit",
     "inspect_image",
     "inspect_video",
     "slides_plan",
@@ -2550,6 +2718,12 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                         "revert_slides",
                         "slides_to_video",
                         "produce_report",
+                        "paper_frame",
+                        "paper_figure",
+                        "paper_table",
+                        "paper_algorithm",
+                        "paper_compile",
+                        "paper_audit",
                     ],
                 );
                 if opts.has_git_workspace {
@@ -2618,6 +2792,12 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                         "slides_import",
                         "slides_qa",
                         "produce_report",
+                        "paper_frame",
+                        "paper_figure",
+                        "paper_table",
+                        "paper_algorithm",
+                        "paper_compile",
+                        "paper_audit",
                     ],
                 );
                 if code_exec {
@@ -2788,6 +2968,9 @@ pub fn tool_namespace_for_name(name: &str) -> String {
         )
     {
         return "slides".into();
+    }
+    if name.starts_with("paper_") || name == "produce_paper" {
+        return "paper".into();
     }
     if matches!(
         name,
@@ -3555,6 +3738,18 @@ mod tests {
         assert!(deferred
             .iter()
             .any(|s| s["function"]["name"] == "produce_report"));
+        assert!(deferred
+            .iter()
+            .any(|s| s["function"]["name"] == "paper_frame"));
+        assert!(deferred
+            .iter()
+            .any(|s| s["function"]["name"] == "paper_figure"));
+        assert!(deferred
+            .iter()
+            .any(|s| s["function"]["name"] == "paper_compile"));
+        assert!(deferred
+            .iter()
+            .any(|s| s["function"]["name"] == "paper_audit"));
         let proj = reconcile_turn_tool_surface_with_deferred(
             plain_specs,
             &deferred,
@@ -3582,6 +3777,12 @@ mod tests {
         assert!(w_names.contains("slides_plan"));
         assert!(w_names.contains("cinema_cost_quote"));
         assert!(w_names.contains("produce_report"));
+        assert!(w_names.contains("paper_frame"));
+        assert!(w_names.contains("paper_figure"));
+        assert!(w_names.contains("paper_table"));
+        assert!(w_names.contains("paper_algorithm"));
+        assert!(w_names.contains("paper_compile"));
+        assert!(w_names.contains("paper_audit"));
     }
 
     #[test]

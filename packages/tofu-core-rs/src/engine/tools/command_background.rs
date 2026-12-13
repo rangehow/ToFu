@@ -59,7 +59,7 @@ pub(in crate::engine) const BACKGROUND_POLL_WAIT_CAP_S: u64 = 1500;
 pub(in crate::engine) fn poll_specification() -> Value {
     json!({"type":"function","function":{
         "name":"poll",
-        "description":"Read or wait on delegated Workers, project DAG nodes, background commands, and Swarm members in this conversation.",
+        "description":"Read or wait on delegated Workers, independent review loops (review-loop-*), project DAG nodes, background commands, and Swarm members in this conversation.",
         "parameters":{"type":"object","properties":{
             "id":{"type":"string"},
             "ids":{"type":"array","items":{"type":"string"}},
@@ -112,7 +112,23 @@ pub(super) fn poll(
         }
         out
     };
+    let review_loop_ids: Vec<String> = requested_ids
+        .iter()
+        .filter(|id| tofu_turn_lifecycle::review_loops::is_loop_id(&json!(id)))
+        .cloned()
+        .collect();
+    if !review_loop_ids.is_empty() && review_loop_ids.len() != requested_ids.len() {
+        return ToolRun::Finished {
+            output: json!({
+                "error": "mixed_poll_ids",
+                "message": "Do not mix review-loop-* IDs with Worker assignment IDs in one poll call; poll review loops on their own.",
+            })
+            .to_string(),
+            is_error: true,
+        };
+    }
     let looks_like_worker_poll = port.session_role.is_coordination_role()
+        || !review_loop_ids.is_empty()
         || requested_ids
             .iter()
             .any(|id| id.starts_with("asgn-") || id.starts_with("worker-"));
@@ -153,41 +169,68 @@ pub(super) fn poll(
                 if cancel.is_cancelled() {
                     return ToolRun::Cancelled { entered: true };
                 }
-                let mut snapshot = super::coordination_runtime::poll_delegated_workers(
-                    client,
-                    port.owner_user_id,
-                    &port.conversation_id,
-                    &requested_ids,
-                );
-                let workers = snapshot["workers"]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let dag_nodes = snapshot["dag_nodes"]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let dag_node_active = |entry: &Value| {
-                    matches!(
-                        entry
-                            .pointer("/node/state/status")
-                            .and_then(Value::as_str)
-                            .unwrap_or(""),
-                        "pending" | "admitting" | "running" | "verifying" | "parked_redline"
-                    )
-                };
-                let done = if workers.is_empty() && dag_nodes.is_empty() {
-                    true
-                } else if mode == "all" {
-                    workers
-                        .iter()
-                        .all(|w| !matches!(w["status"].as_str(), Some("running" | "pending")))
-                        && dag_nodes.iter().all(|n| !dag_node_active(n))
+                let (mut snapshot, done, is_error) = if !review_loop_ids.is_empty() {
+                    let snap = super::coordination_runtime::poll_review_loops(
+                        client,
+                        port.owner_user_id,
+                        &port.conversation_id,
+                        port.data_root.as_deref(),
+                        &review_loop_ids,
+                    );
+                    let loops = snap["review_loops"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let has_errors = snap
+                        .get("errors")
+                        .and_then(Value::as_array)
+                        .is_some_and(|errs| !errs.is_empty());
+                    let loops_empty = loops.is_empty();
+                    let is_terminal = |item: &Value| {
+                        matches!(item["status"].as_str(), Some("passed" | "impasse"))
+                    };
+                    let finished = if has_errors || loops_empty {
+                        true
+                    } else if mode == "all" {
+                        loops.iter().all(is_terminal)
+                    } else {
+                        loops.iter().any(is_terminal)
+                    };
+                    (snap, finished, has_errors && loops_empty)
                 } else {
-                    workers
-                        .iter()
-                        .any(|w| !matches!(w["status"].as_str(), Some("running" | "pending")))
-                        || dag_nodes.iter().any(|n| !dag_node_active(n))
+                    let snap = super::coordination_runtime::poll_delegated_workers(
+                        client,
+                        port.owner_user_id,
+                        &port.conversation_id,
+                        &requested_ids,
+                    );
+                    let workers = snap["workers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                    let dag_nodes = snap["dag_nodes"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let dag_node_active = |entry: &Value| {
+                        matches!(
+                            entry
+                                .pointer("/node/state/status")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                            "pending" | "admitting" | "running" | "verifying" | "parked_redline"
+                        )
+                    };
+                    let finished =
+                        if workers.is_empty() && dag_nodes.is_empty() {
+                            true
+                        } else if mode == "all" {
+                            workers.iter().all(|w| {
+                                !matches!(w["status"].as_str(), Some("running" | "pending"))
+                            }) && dag_nodes.iter().all(|n| !dag_node_active(n))
+                        } else {
+                            workers.iter().any(|w| {
+                                !matches!(w["status"].as_str(), Some("running" | "pending"))
+                            }) || dag_nodes.iter().any(|n| !dag_node_active(n))
+                        };
+                    (snap, finished, false)
                 };
                 let steer_waiting = port.registry.as_ref().is_some_and(|registry| {
                     registry.has_pending_steer(
@@ -207,7 +250,7 @@ pub(super) fn poll(
                     }
                     return ToolRun::Finished {
                         output: snapshot.to_string(),
-                        is_error: false,
+                        is_error,
                     };
                 }
                 let remaining = deadline

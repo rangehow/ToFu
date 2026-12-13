@@ -2346,36 +2346,94 @@ async fn folders_read_enforces_owner_isolation_and_normalizes_view() {
 
     // Folder mutations with a non-empty projectPath are native; the router is
     // provisioned separately by the project lifecycle.
-    for (method, path, payload) in [
-        (
-            "POST",
-            "/api/v4/folders",
-            br#"{"name":"Proj","projectPath":"/tmp/proj-a"}"#.as_slice(),
-        ),
-        (
-            "PUT",
-            "/api/v4/folders/f_owner1",
-            br#"{"projectPath":"/tmp/proj-b"}"#.as_slice(),
-        ),
-    ] {
-        let resp = send_body(
-            server.addr,
-            method,
-            path,
-            &[
-                ("Authorization", "Bearer tofu_live_owner1"),
-                ("Content-Type", "application/json"),
-            ],
-            payload,
-        )
-        .await;
-        assert!(
-            matches!(resp.status, 200 | 201),
-            "{method} {path} -> {}",
-            resp.status
-        );
-        assert_eq!(resp.headers.get("x-proxied-by"), None);
-    }
+    let created = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/folders",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"name":"Proj","projectPath":"/tmp/proj-a"}"#,
+    )
+    .await;
+    assert_eq!(
+        created.status,
+        201,
+        "POST /api/v4/folders: {}",
+        String::from_utf8_lossy(&created.body)
+    );
+    assert_eq!(created.headers.get("x-proxied-by"), None);
+    let created_data = created.json()["data"].clone();
+    let created_id = created_data["id"]
+        .as_str()
+        .expect("created folder id")
+        .to_owned();
+    assert!(created_id.starts_with("f_"), "id={created_id}");
+    assert_eq!(created_data["name"], "Proj");
+    assert_eq!(created_data["projectPath"], "/tmp/proj-a");
+    assert_eq!(created_data["projectPaths"], json!(["/tmp/proj-a"]));
+    assert_eq!(created_data["revision"], 1);
+
+    let updated = send_body(
+        server.addr,
+        "PUT",
+        "/api/v4/folders/f_owner1",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"projectPath":"/tmp/proj-b"}"#,
+    )
+    .await;
+    assert_eq!(
+        updated.status,
+        200,
+        "PUT /api/v4/folders/f_owner1: {}",
+        String::from_utf8_lossy(&updated.body)
+    );
+    assert_eq!(updated.headers.get("x-proxied-by"), None);
+    let updated_data = updated.json()["data"].clone();
+    assert_eq!(updated_data["id"], "f_owner1");
+    assert_eq!(updated_data["projectPath"], "/tmp/proj-b");
+    assert_eq!(updated_data["projectPaths"], json!(["/tmp/proj-b"]));
+
+    // Subsequent GET read-back verifies both mutations persisted and Owner 2 stays isolated.
+    let after1 = send(
+        server.addr,
+        "GET",
+        "/api/v4/folders",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(after1.status, 200);
+    let after_items1 = after1.json()["data"]["items"].as_array().unwrap().clone();
+    assert_eq!(after_items1.len(), 3);
+    let persisted_new = after_items1
+        .iter()
+        .find(|f| f["id"] == created_id)
+        .expect("created folder must persist in GET /api/v4/folders");
+    assert_eq!(persisted_new["name"], "Proj");
+    assert_eq!(persisted_new["projectPath"], "/tmp/proj-a");
+    assert_eq!(persisted_new["projectPaths"], json!(["/tmp/proj-a"]));
+    let persisted_updated = after_items1
+        .iter()
+        .find(|f| f["id"] == "f_owner1")
+        .expect("updated folder must persist in GET /api/v4/folders");
+    assert_eq!(persisted_updated["projectPath"], "/tmp/proj-b");
+    assert_eq!(persisted_updated["projectPaths"], json!(["/tmp/proj-b"]));
+
+    let after2 = send(
+        server.addr,
+        "GET",
+        "/api/v4/folders",
+        &[("Authorization", "Bearer tofu_live_owner2")],
+    )
+    .await;
+    assert_eq!(after2.status, 200);
+    let after_items2 = after2.json()["data"]["items"].as_array().unwrap().clone();
+    assert_eq!(after_items2.len(), 1);
+    assert_eq!(after_items2[0]["id"], "f_owner2");
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
@@ -2548,16 +2606,52 @@ async fn memory_reads_and_working_facts_enforce_parity_and_isolation() {
     assert_eq!(wf2["status"], "needs_review");
     assert_eq!(wf2["sourceStates"], json!(["owner_asserted"]));
 
-    // 4. Turn-provenance owner-memory lookup is served from the stored item.
-    let post_mem = send(
+    // 4. Turn-provenance owner-memory lookup: missing item -> RFC 7807 404; present item -> 200.
+    let missing_mem = send(
         server.addr,
         "GET",
         "/api/v4/owner-memory/any_item?conversation_id=conv-1",
         &[("Authorization", "Bearer tofu_live_owner1")],
     )
     .await;
-    assert!(matches!(post_mem.status, 200 | 404));
-    assert_eq!(post_mem.headers.get("x-proxied-by"), None);
+    assert_eq!(
+        missing_mem.status,
+        404,
+        "body={}",
+        String::from_utf8_lossy(&missing_mem.body)
+    );
+    assert_eq!(missing_mem.headers.get("x-proxied-by"), None);
+    assert_eq!(
+        missing_mem.headers.get("content-type").map(String::as_str),
+        Some("application/problem+json")
+    );
+    let missing_body = missing_mem.json();
+    assert_eq!(missing_body["status"], 404);
+    assert_eq!(missing_body["code"], "not_found");
+    assert_eq!(missing_body["detail"], "Owner-memory item not found");
+    assert!(missing_body["requestId"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+
+    let present_mem = send(
+        server.addr,
+        "GET",
+        "/api/v4/owner-memory/global_note?conversation_id=conv-1",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(
+        present_mem.status,
+        200,
+        "body={}",
+        String::from_utf8_lossy(&present_mem.body)
+    );
+    assert_eq!(present_mem.headers.get("x-proxied-by"), None);
+    let present_data = present_mem.json()["data"].clone();
+    assert_eq!(present_data["item"]["id"], "global_note");
+    assert_eq!(present_data["item"]["kind"], "lesson");
+    assert_eq!(present_data["chain"], json!([]));
+    assert_eq!(present_data["supersedes"], json!([]));
 
     let _ = std::fs::remove_dir_all(&data_dir);
     let _ = std::fs::remove_dir_all(&project_root);

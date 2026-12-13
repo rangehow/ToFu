@@ -3180,6 +3180,44 @@ impl AuthorityDatabase {
         self.entities.finish_overlay_merge(prepared)
     }
 
+    pub(crate) fn entity_root_matches(
+        &self,
+        database_instance_id: uuid::Uuid,
+        root: Option<BlockId>,
+    ) -> bool {
+        self.entities.root_matches(database_instance_id, root)
+    }
+
+    pub(crate) fn can_adopt_external_segments(&self) -> bool {
+        self.entities
+            .writer_engine()
+            .is_ok_and(|engine| engine.can_adopt_external_segments())
+    }
+
+    pub(crate) fn try_prepare_external_segment_adoption(
+        &mut self,
+        batch: crate::block::PackedSegmentBatch,
+    ) -> io::Result<
+        Result<
+            Box<crate::engine::PreparedExternalSegmentAdoption>,
+            crate::block::PackedSegmentBatch,
+        >,
+    > {
+        self.entities
+            .writer_engine_mut()?
+            .try_prepare_external_segment_adoption(batch)
+    }
+
+    pub(crate) fn finish_external_segment_adoption(
+        &mut self,
+        prepared: Box<crate::engine::PreparedExternalSegmentAdoption>,
+        outcome: io::Result<()>,
+    ) -> io::Result<()> {
+        self.entities
+            .writer_engine_mut()?
+            .finish_external_segment_adoption(prepared, outcome)
+    }
+
     /// Whether tombstone reclamation is enabled for this authority
     /// (global flag or per-database override); the maintenance round
     /// short-circuits compaction when off.

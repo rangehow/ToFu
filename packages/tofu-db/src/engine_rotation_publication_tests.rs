@@ -1220,3 +1220,57 @@ fn only_the_first_commit_in_a_spill_deferral_scope_may_defer() {
         );
     }
 }
+
+/// DB-4: rotation publication skips rewriting already-durable history manifest
+/// pages and publishes only newly created pages, preserving full reopen recovery.
+#[test]
+fn rotation_publication_skips_unchanged_history_manifest_pages() {
+    let (vfs, mut engine) = initialized_simulated_engine();
+    engine.attach_rotation_driver();
+    // Seed an existing history manifest first so `present_manifest_pages` is populated.
+    engine
+        .commit_transaction(b"rot-1", &[b"payload-1"])
+        .unwrap();
+    let prepared1 = prepared_rotation_publication(&mut engine);
+    assert!(prepared1.present_manifest_pages.is_empty());
+    let outcome1 = publish_rotation_publication(&prepared1);
+    engine
+        .finish_rotation_publication(prepared1, outcome1)
+        .unwrap();
+    let first_manifest_id = engine
+        .state
+        .history_manifest_block_id
+        .expect("first rotation published manifest");
+    // Second rotation inherits `first_manifest_id` (and any paged leaves) in `present_manifest_pages`.
+    engine
+        .commit_transaction(b"rot-2", &[b"payload-2"])
+        .unwrap();
+    let prepared2 = prepared_rotation_publication(&mut engine);
+    assert!(
+        prepared2
+            .present_manifest_pages
+            .contains(&first_manifest_id),
+        "rotation publication must track previously durable manifest pages"
+    );
+    let outcome2 = publish_rotation_publication(&prepared2);
+    engine
+        .finish_rotation_publication(prepared2, outcome2)
+        .unwrap();
+    engine.wal.sync_pending().unwrap();
+    std::mem::forget(engine);
+    vfs.crash().unwrap();
+    let reopened = Engine::open_with_vfs(Path::new("/data"), vfs).unwrap();
+    assert_eq!(reopened.state.durable_sequence, 2);
+    assert_eq!(
+        reopened
+            .read_block(BlockId::for_payload(b"payload-1"))
+            .unwrap(),
+        b"payload-1"
+    );
+    assert_eq!(
+        reopened
+            .read_block(BlockId::for_payload(b"payload-2"))
+            .unwrap(),
+        b"payload-2"
+    );
+}

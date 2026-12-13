@@ -118,6 +118,17 @@ pub(crate) fn evaluate_static_command_guards(
         }
     }
 
+    if let Some(intent) =
+        tofu_project::download_intent::parse_authenticated_download_command(command)
+    {
+        if !intent.block_reason.is_empty() {
+            return Some(format!(
+                "[download-guard] REFUSED cookie-authenticated {} download to `{}`: {}.",
+                intent.downloader, intent.requested_output, intent.block_reason
+            ));
+        }
+    }
+
     None
 }
 
@@ -329,7 +340,246 @@ fn prepare_rewritten_shell_command(
         );
     }
 
+    // Harden recognized HTTP probes (`curl -q`) and curl/wget file transfers
+    // (`env -u SSLKEYLOGFILE -u QLOGDIR -u CURL_MEMDEBUG ... -q/--no-config`).
+    if let Some(hardened_probe) = tofu_project::network_probe::prepare_network_probe(&effective) {
+        effective = hardened_probe;
+    } else {
+        effective = tofu_project::network_probe::prepare_file_transfers(&effective);
+    }
+
     Ok((effective, grep_circuit_target))
+}
+
+const DEFAULT_TOOLCHAIN_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+fn default_toolchain_tmp_roots(extra_env: &BTreeMap<String, String>) -> Vec<String> {
+    let mut roots = vec![
+        "/tmp".to_owned(),
+        "/var/tmp".to_owned(),
+        "/dev/shm".to_owned(),
+    ];
+    let proc_tmp = std::env::temp_dir().to_string_lossy().into_owned();
+    if !proc_tmp.is_empty() && !roots.iter().any(|r| r == &proc_tmp) {
+        roots.push(proc_tmp);
+    }
+    if let Some(cmd_tmp) = extra_env.get("TMPDIR").filter(|s| !s.is_empty()) {
+        if !roots.iter().any(|r| r == cmd_tmp) {
+            roots.push(cmd_tmp.clone());
+        }
+    }
+    roots
+}
+
+/// Load and apply `tofu.toolchains.json` from `project_root` into `extra_env`,
+/// returning any comma-separated missing toolchain names for exit-127 notices.
+pub(crate) fn apply_project_toolchains_with_tmp_roots(
+    project_root: &Path,
+    extra_env: &mut BTreeMap<String, String>,
+    tmp_roots: &[String],
+) -> Result<Option<String>, String> {
+    let root_str = project_root.to_string_lossy();
+    let registry = tofu_project::toolchains_core::load_registry(Some(root_str.as_ref()), tmp_roots)
+        .map_err(|err| format!("Error starting command: {err}"))?;
+    if registry.is_none() {
+        return Ok(None);
+    }
+    let inherited_path = extra_env
+        .get("PATH")
+        .cloned()
+        .or_else(|| std::env::var("PATH").ok());
+    let applied = tofu_project::toolchains_core::apply_project_toolchains(
+        inherited_path.as_deref(),
+        DEFAULT_TOOLCHAIN_PATH,
+        Some(root_str.as_ref()),
+        tmp_roots,
+    )
+    .map_err(|err| format!("Error starting command: {err}"))?;
+    let Some(applied) = applied else {
+        return Ok(None);
+    };
+    let mut missing_names: Option<String> = None;
+    if let Some(updates) = applied.get("env_updates").and_then(Value::as_object) {
+        for (k, v) in updates {
+            if let Some(s) = v.as_str() {
+                if k == "TOFU_TOOLCHAINS_MISSING" && !s.is_empty() {
+                    missing_names = Some(s.to_owned());
+                }
+                extra_env.insert(k.clone(), s.to_owned());
+            }
+        }
+    }
+    if applied.get("remove_missing").and_then(Value::as_bool) == Some(true) {
+        extra_env.remove("TOFU_TOOLCHAINS_MISSING");
+    }
+    Ok(missing_names)
+}
+
+/// Apply Python bytecode cache isolation (`PYTHONPYCACHEPREFIX`) via
+/// `tofu_project::pycache_policy` so Python workloads do not litter project
+/// workspaces with `__pycache__` trees. Returns the created cache directory
+/// when one should be added to writable sandbox roots.
+fn apply_pycache_policy(
+    command: &str,
+    workspace_root: &Path,
+    owner_user_id: u64,
+    extra_env: &mut BTreeMap<String, String>,
+    data_root: Option<&Path>,
+) -> Option<PathBuf> {
+    let argv = tofu_project::pycache_policy::parse_python_workload(command)?;
+    if extra_env.contains_key("PYTHONPYCACHEPREFIX")
+        || extra_env.contains_key("PYTHONDONTWRITEBYTECODE")
+        || std::env::var_os("PYTHONPYCACHEPREFIX").is_some()
+        || std::env::var_os("PYTHONDONTWRITEBYTECODE").is_some()
+    {
+        return None;
+    }
+    let raw_mode = extra_env
+        .get("TOFU_PYCACHE_MODE")
+        .cloned()
+        .or_else(|| std::env::var("TOFU_PYCACHE_MODE").ok())
+        .unwrap_or_else(|| "auto".to_owned());
+    let mode = tofu_project::pycache_policy::parse_cache_mode(&raw_mode);
+    if mode == "off" {
+        return None;
+    }
+    let _auto_seed = tofu_project::pycache_policy::auto_seed_workload(&argv);
+    let cache_base = extra_env
+        .get("TMPDIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| data_root.map(|root| root.join("cache")))?;
+
+    #[cfg(unix)]
+    let (ws_dev, ws_ino) = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(workspace_root)
+            .map(|m| (m.dev(), m.ino()))
+            .unwrap_or((0, 0))
+    };
+    #[cfg(not(unix))]
+    let (ws_dev, ws_ino) = (0u64, 0u64);
+
+    let interpreter = argv.first().map(String::as_str).unwrap_or("python3");
+    let virtual_env = extra_env
+        .get("VIRTUAL_ENV")
+        .cloned()
+        .or_else(|| std::env::var("VIRTUAL_ENV").ok())
+        .unwrap_or_default();
+    let ns = tofu_project::pycache_policy::namespace_name_from_stats(
+        owner_user_id as i64,
+        &workspace_root.to_string_lossy(),
+        ws_dev,
+        ws_ino,
+        interpreter,
+        0,
+        0,
+        0,
+        0,
+        &virtual_env,
+    );
+    let pycache_dir = cache_base.join("tofu-pycache").join(ns);
+    if std::fs::create_dir_all(&pycache_dir).is_err() {
+        return None;
+    }
+    extra_env.insert(
+        "PYTHONPYCACHEPREFIX".to_owned(),
+        pycache_dir.to_string_lossy().into_owned(),
+    );
+    Some(pycache_dir)
+}
+
+/// Classify a shell command as a config-proven `uv` / `pip` package registry
+/// install using `tofu_project::package_network` against the effective child
+/// environment.
+pub(crate) fn classify_package_registry_command(
+    command: &str,
+    extra_env: &BTreeMap<String, String>,
+    cwd: &Path,
+) -> Option<tofu_project::package_network::PackageRegistryResult> {
+    let mut child_env: std::collections::HashMap<String, String> =
+        scrubbed_child_environment().into_iter().collect();
+    for (k, v) in extra_env {
+        child_env.insert(k.clone(), v.clone());
+    }
+    classify_package_registry_command_with_env(command, &child_env, cwd)
+}
+
+pub(crate) fn classify_package_registry_command_with_env(
+    command: &str,
+    child_env: &std::collections::HashMap<String, String>,
+    cwd: &Path,
+) -> Option<tofu_project::package_network::PackageRegistryResult> {
+    if !command.contains("pip") && !command.contains("uv") {
+        return None;
+    }
+    let raw_groups = tofu_project::command_setup::scan(command, false).ok()?;
+    let assign_re = tofu_project::shell_lex::env_assignment_guard_re();
+    let mut groups: Vec<(Vec<String>, std::collections::HashMap<String, String>)> =
+        Vec::with_capacity(raw_groups.len());
+    for (seg, _) in raw_groups {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tokens = tofu_project::shlex_compat::shlex_split(trimmed).ok()?;
+        let mut assignments = std::collections::HashMap::new();
+        let mut idx = 0usize;
+        while idx < tokens.len() && assign_re.is_match(&tokens[idx]) {
+            if let Some((k, v)) = tokens[idx].split_once('=') {
+                assignments.insert(k.to_owned(), v.to_owned());
+            }
+            idx += 1;
+        }
+        groups.push((tokens[idx..].to_vec(), assignments));
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    let res = tofu_project::package_network::prepare_package_registry(
+        command,
+        &groups,
+        child_env,
+        cwd.to_str(),
+        std::env::consts::OS,
+        false,
+    );
+    res.handled.then_some(res)
+}
+
+fn has_carriage_return_overwrite(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\r' && bytes.get(idx + 1) != Some(&b'\n') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Normalize terminal ANSI escapes / carriage-return overwrites / backspaces
+/// with `tofu_project::ansi_normalize::AnsiState` only when control bytes are
+/// present (preserving raw structured outputs such as JSON and TSV verbatim),
+/// then apply structural log/progress folding via `output_clean`.
+fn normalize_command_stream(raw: &str) -> String {
+    let normalized =
+        if raw.contains('\x1b') || raw.contains('\x08') || has_carriage_return_overwrite(raw) {
+            let trailing_newline = raw.ends_with('\n');
+            let mut state = tofu_project::ansi_normalize::AnsiState::new();
+            let (mut out, _) = state.feed(raw);
+            let tail = state.flush();
+            if !tail.is_empty() {
+                if !trailing_newline && tail.ends_with('\n') {
+                    out.push_str(&tail[..tail.len() - 1]);
+                } else {
+                    out.push_str(&tail);
+                }
+            }
+            out
+        } else {
+            raw.to_owned()
+        };
+    tofu_project::output_clean::clean_command_output(&normalized)
 }
 
 /// Bounded capture per stream (stdout/stderr) while continuing to drain pipes
@@ -460,8 +710,8 @@ impl CommandOutcome {
             return format!("$ {command}\n[backgrounded: command_id={bg_id} pid={pid}]");
         }
         let mut out = format!("$ {command}\n");
-        let clean_stdout = tofu_project::output_clean::clean_command_output(&self.stdout);
-        let clean_stderr = tofu_project::output_clean::clean_command_output(&self.stderr);
+        let clean_stdout = normalize_command_stream(&self.stdout);
+        let clean_stderr = normalize_command_stream(&self.stderr);
         out.push_str(&clean_stdout);
         out.push_str(&clean_stderr);
         if !out.ends_with('\n') {
@@ -1258,6 +1508,11 @@ fn execute_prepared_command_with_background(
     if clean_git_environment {
         env.retain(|key, _| !key.to_ascii_uppercase().starts_with("GIT_"));
     }
+    if spec.extra_env.contains_key("TOFU_TOOLCHAINS")
+        && !spec.extra_env.contains_key("TOFU_TOOLCHAINS_MISSING")
+    {
+        env.remove("TOFU_TOOLCHAINS_MISSING");
+    }
     for (k, v) in &spec.extra_env {
         env.insert(k.clone(), v.clone());
     }
@@ -1838,6 +2093,22 @@ pub(super) fn tool_run_command_with_background(
         }
     }
 
+    // Project-declared persistent toolchains (`tofu.toolchains.json`) load
+    // automatically for every project command before entry; malformed registries
+    // refuse to start, while missing toolchain locations record
+    // `TOFU_TOOLCHAINS_MISSING` and emit exit-127 notices.
+    let missing_toolchains = match &directory {
+        CommandDirectory::Project(workspace) => {
+            let tmp_roots = default_toolchain_tmp_roots(&extra_env);
+            match apply_project_toolchains_with_tmp_roots(workspace, &mut extra_env, &tmp_roots) {
+                Ok(missing) => missing,
+                Err(reason) => return ToolRun::RefusedBeforeEntry { reason },
+            }
+        }
+        #[cfg(target_os = "linux")]
+        CommandDirectory::Approved { .. } => None,
+    };
+
     #[cfg(target_os = "linux")]
     let check_toolchains = |directory: &CommandDirectory<'_>,
                             environment: &BTreeMap<String, String>| {
@@ -1944,10 +2215,23 @@ pub(super) fn tool_run_command_with_background(
             Err(reason) => return ToolRun::RefusedBeforeEntry { reason },
         };
 
+    // 3b. Isolate Python bytecode cache writes and classify proven uv/pip installs.
+    let pycache_writable = apply_pycache_policy(
+        &rewritten_command,
+        &workspace_root,
+        owner_user_id,
+        &mut extra_env,
+        data_root,
+    );
+    let package_registry = classify_package_registry_command(&rewritten_command, &extra_env, &cwd);
+
     // 4. Lightweight OS-level kernel sandbox (Linux Landlock / macOS Seatbelt).
     let mut sandbox_writable: Vec<PathBuf> = extra_writable_roots.to_vec();
     if let Some(tmpdir) = extra_env.get("TMPDIR").filter(|s| !s.is_empty()) {
         sandbox_writable.push(PathBuf::from(tmpdir));
+    }
+    if let Some(pycache_dir) = pycache_writable {
+        sandbox_writable.push(pycache_dir);
     }
     if cwd != workspace_root {
         sandbox_writable.push(cwd.clone());
@@ -2002,6 +2286,22 @@ pub(super) fn tool_run_command_with_background(
         return ToolRun::Cancelled { entered: true };
     }
     let mut output = outcome.format_tool_output(command);
+    if let Some(code) = outcome.exit_code {
+        for notice in tofu_project::toolchains_core::missing_toolchain_notices(
+            missing_toolchains.as_deref(),
+            i64::from(code),
+        ) {
+            output.push_str(&format!("\n[toolchain notice] {notice}"));
+        }
+    }
+    if outcome.is_error() {
+        if let Some(pkg) = package_registry.filter(|p| !p.kind.is_empty()) {
+            output.push_str(&format!(
+                "\n[package registry: {} index={}]",
+                pkg.kind, pkg.index_url
+            ));
+        }
+    }
     if directly_backgrounded && outcome.backgrounded {
         let pending = json!({"exitCode":"background","commandId":outcome.background_command_id});
         output.push_str(&format!("\n[outcome: {pending}]"));
@@ -2175,6 +2475,350 @@ mod tests {
         let rendered = ansi.format_tool_output("echo PASS");
         assert!(rendered.contains("step 00 completed"));
         assert!(!rendered.contains("\x1b[32m"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_toolchains_autoload_env_missing_notice_and_malformed_refusal() {
+        let base = std::env::temp_dir().join(format!(
+            "tofu-tc-autoload-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Valid persistent toolchain (`/usr`) automatically loads PATH, env, and TOFU_TOOLCHAINS.
+        let proj_valid = base.join("valid");
+        std::fs::create_dir_all(&proj_valid).unwrap();
+        std::fs::write(
+            proj_valid.join("tofu.toolchains.json"),
+            serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "toolchains": {
+                    "sys-usr": {
+                        "location": "/usr",
+                        "path": ["bin"],
+                        "env": {"TOFU_TC_MARKER": "{location}/share"},
+                        "provides": ["env"],
+                        "install": "true"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let run = tool_run_command(
+            &proj_valid,
+            7,
+            "t-tc-1",
+            "c-tc-1",
+            None,
+            Some(Duration::from_secs(5)),
+            None,
+            None,
+            Duration::from_secs(1),
+            &json!({"command": "printf '%s|%s|%s\n' \"$TOFU_TOOLCHAINS\" \"$TOFU_TC_MARKER\" \"$PATH\""}),
+            &CancelToken::new(),
+        );
+        let ToolRun::Finished { output, is_error } = run else {
+            panic!("expected valid toolchain command to finish, got {run:?}");
+        };
+        assert!(!is_error, "command failed: {output}");
+        assert!(
+            output.contains("sys-usr|/usr/share|/usr/bin:"),
+            "expected toolchain PATH and env in child output, got: {output}"
+        );
+
+        // 2. Custom executable in a project toolchain bin directory resolves on PATH.
+        let proj_custom = base.join("custom");
+        let custom_tc = proj_custom.join("persistent-tc");
+        let custom_bin = custom_tc.join("bin");
+        std::fs::create_dir_all(&custom_bin).unwrap();
+        let script_path = custom_bin.join("tofu-custom-tc-probe");
+        std::fs::write(
+            &script_path,
+            "#!/bin/sh\nprintf 'CUSTOM_OK:%s\n' \"$CUSTOM_TC_VAR\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script_path, perms).unwrap();
+        }
+        std::fs::write(
+            proj_custom.join("tofu.toolchains.json"),
+            serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "toolchains": {
+                    "custom-tc": {
+                        "location": custom_tc.to_string_lossy(),
+                        "path": ["bin"],
+                        "env": {"CUSTOM_TC_VAR": "{location}/data"},
+                        "provides": ["tofu-custom-tc-probe"],
+                        "install": "echo install custom"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut custom_env = BTreeMap::new();
+        let missing = apply_project_toolchains_with_tmp_roots(
+            &proj_custom,
+            &mut custom_env,
+            &["/tmp".into(), "/var/tmp".into(), "/dev/shm".into()],
+        )
+        .expect("custom persistent toolchain should load");
+        assert_eq!(missing, None);
+        assert_eq!(
+            custom_env.get("TOFU_TOOLCHAINS").map(String::as_str),
+            Some("custom-tc")
+        );
+        let spec = CommandSpec {
+            command: "tofu-custom-tc-probe".into(),
+            cwd: proj_custom.clone(),
+            timeout: Some(Duration::from_secs(5)),
+            extra_env: custom_env,
+            owner_user_id: 7,
+            task_id: "t-tc-custom".into(),
+            tool_call_id: "c-tc-custom".into(),
+            registry: None,
+        };
+        let custom_outcome = execute_command(&spec, &CancelToken::new());
+        assert_eq!(custom_outcome.exit_code, Some(0));
+        assert!(
+            custom_outcome
+                .stdout
+                .contains(&format!("CUSTOM_OK:{}/data", custom_tc.display())),
+            "unexpected custom toolchain stdout: {}",
+            custom_outcome.stdout
+        );
+
+        // 3. Missing toolchain skips cleanly, sets TOFU_TOOLCHAINS_MISSING, and emits exit-127 notice.
+        let proj_missing = base.join("missing");
+        std::fs::create_dir_all(&proj_missing).unwrap();
+        std::fs::write(
+            proj_missing.join("tofu.toolchains.json"),
+            serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "toolchains": {
+                    "missing-tex": {
+                        "location": "/nonexistent/tofu-persistent-tex-9999",
+                        "path": ["bin"],
+                        "provides": ["pdflatex"],
+                        "install": "echo install-tex"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let run_missing = tool_run_command(
+            &proj_missing,
+            7,
+            "t-tc-2",
+            "c-tc-2",
+            None,
+            Some(Duration::from_secs(5)),
+            None,
+            None,
+            Duration::from_secs(1),
+            &json!({"command": "tofu_nonexistent_binary_127_probe"}),
+            &CancelToken::new(),
+        );
+        let ToolRun::Finished { output, is_error } = run_missing else {
+            panic!("expected exit-127 run to finish, got {run_missing:?}");
+        };
+        assert!(is_error);
+        assert!(
+            output.contains("[exit code: 127]"),
+            "expected exit code 127: {output}"
+        );
+        assert!(
+            output.contains("[toolchain notice]")
+                && output.contains("toolchain missing-tex declared in tofu.toolchains.json")
+                && output.contains("toolchains.missing-tex.install"),
+            "expected missing toolchain notice on exit 127, got: {output}"
+        );
+
+        // 4. Temporary location (`/tmp/...`) refuses before entry.
+        let proj_tmp = base.join("tmp-loc");
+        std::fs::create_dir_all(&proj_tmp).unwrap();
+        std::fs::write(
+            proj_tmp.join("tofu.toolchains.json"),
+            serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "toolchains": {
+                    "ephemeral": {
+                        "location": "/tmp/ephemeral-tc",
+                        "install": "true"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let run_tmp = tool_run_command(
+            &proj_tmp,
+            7,
+            "t-tc-3",
+            "c-tc-3",
+            None,
+            Some(Duration::from_secs(5)),
+            None,
+            None,
+            Duration::from_secs(1),
+            &json!({"command": "echo should-not-run"}),
+            &CancelToken::new(),
+        );
+        assert!(
+            matches!(run_tmp, ToolRun::RefusedBeforeEntry { ref reason } if reason.contains("Fix tofu.toolchains.json")),
+            "expected temp-root toolchain refusal, got {run_tmp:?}"
+        );
+
+        // 5. Malformed JSON refuses before entry even for fast-path commands.
+        let proj_bad = base.join("malformed");
+        std::fs::create_dir_all(&proj_bad).unwrap();
+        std::fs::write(proj_bad.join("tofu.toolchains.json"), "{not valid json").unwrap();
+        let run_bad = tool_run_command(
+            &proj_bad,
+            7,
+            "t-tc-4",
+            "c-tc-4",
+            None,
+            Some(Duration::from_secs(5)),
+            None,
+            None,
+            Duration::from_secs(1),
+            &json!({"command": "ls"}),
+            &CancelToken::new(),
+        );
+        assert!(
+            matches!(run_bad, ToolRun::RefusedBeforeEntry { ref reason } if reason.contains("Error starting command:") && reason.contains("Fix tofu.toolchains.json")),
+            "expected malformed registry refusal before entry, got {run_bad:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ansi_cr_normalization_preserves_structured_output_and_hardens_network_and_pycache() {
+        // 1. Short ANSI + CR overwrite (<200 chars) is normalized cleanly without raw escapes.
+        let short_ansi = CommandOutcome {
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+            cancelled: false,
+            backgrounded: false,
+            background_command_id: None,
+            error_kind: None,
+            stdout: "Epoch 12%\rEpoch 100%\x1b[32m OK\x1b[0m\n".into(),
+            stderr: String::new(),
+            pid: Some(1),
+        };
+        let rendered = short_ansi.format_tool_output("train");
+        assert!(rendered.contains("Epoch 100% OK"), "got: {rendered}");
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains("12%"));
+
+        // 2. Plain structured TSV/JSON without terminal controls preserves tabs verbatim.
+        let structured = CommandOutcome {
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+            cancelled: false,
+            backgrounded: false,
+            background_command_id: None,
+            error_kind: None,
+            stdout: "col1\tcol2\n{\"ok\":true}\n".into(),
+            stderr: String::new(),
+            pid: Some(1),
+        };
+        let rendered_structured = structured.format_tool_output("query");
+        assert!(
+            rendered_structured.contains("col1\tcol2\n{\"ok\":true}\n"),
+            "tabs/JSON must not be altered: {rendered_structured:?}"
+        );
+
+        // 3. download_intent refuses ambiguous cookie-authenticated pipeline downloads.
+        let dir = std::env::temp_dir().join(format!("tofu-hardening-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let refusal = evaluate_static_command_guards(
+            "curl -b cookies.txt -o report.pdf https://example.invalid/a.pdf | cat",
+            &dir,
+            &dir,
+        );
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|msg| msg.contains("[download-guard]")),
+            "expected download-guard refusal, got {refusal:?}"
+        );
+
+        // 4. network_probe hardens HTTP probes and curl/wget file transfers.
+        let (probe_rw, _) =
+            prepare_rewritten_shell_command("curl -sS https://example.com/health", &dir, &dir, 7)
+                .unwrap();
+        assert_eq!(probe_rw, "curl -q -sS https://example.com/health");
+        let (xfer_rw, _) = prepare_rewritten_shell_command(
+            "curl -sSL https://example.com/a.tar.gz -o a.tar.gz",
+            &dir,
+            &dir,
+            7,
+        )
+        .unwrap();
+        assert!(
+            xfer_rw.starts_with(tofu_project::network_probe::CURL_FILE_ENV_PREFIX)
+                && xfer_rw.contains("curl -q -sSL"),
+            "expected hardened transfer rewrite, got: {xfer_rw}"
+        );
+
+        // 5. pycache_policy isolates PYTHONPYCACHEPREFIX under TMPDIR for Python scripts.
+        let tmp_scratch = dir.join("scratch");
+        std::fs::create_dir_all(&tmp_scratch).unwrap();
+        let mut py_env = BTreeMap::from([(
+            "TMPDIR".to_owned(),
+            tmp_scratch.to_string_lossy().into_owned(),
+        )]);
+        let pycache = apply_pycache_policy("python3 train.py", &dir, 7, &mut py_env, None);
+        assert!(pycache.is_some(), "expected pycache dir to be provisioned");
+        assert!(
+            py_env
+                .get("PYTHONPYCACHEPREFIX")
+                .is_some_and(|p| p.contains("tofu-pycache/ns-")),
+            "unexpected PYTHONPYCACHEPREFIX: {:?}",
+            py_env.get("PYTHONPYCACHEPREFIX")
+        );
+
+        // 6. package_network classifies config-neutral uv/pip installs against clean env
+        //    and treats proxied environments as opaque.
+        let pkg = classify_package_registry_command_with_env(
+            "uv pip install --no-config 'requests>=2.31'",
+            &std::collections::HashMap::new(),
+            &dir,
+        )
+        .expect("expected package registry classification");
+        assert_eq!(pkg.kind, "package:uv:pip");
+        assert_eq!(pkg.index_url, "https://pypi.org/simple");
+
+        let proxied_env = std::collections::HashMap::from([(
+            "HTTPS_PROXY".to_owned(),
+            "http://proxy.internal:8080".to_owned(),
+        )]);
+        let opaque_pkg = classify_package_registry_command_with_env(
+            "uv pip install --no-config 'requests>=2.31'",
+            &proxied_env,
+            &dir,
+        )
+        .expect("expected handled opaque classification");
+        assert!(opaque_pkg.handled);
+        assert!(opaque_pkg.kind.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

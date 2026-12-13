@@ -13,6 +13,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const fs = require('node:fs');
+const os = require('node:os');
 const crypto = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
 
@@ -53,6 +55,7 @@ function frontend(url) {
   if (url === '/static/vite/assets/main-new.js' || url === '/static/vite/assets/main-OLD.js') {
     if (mode === 'thin-entry') return { body: 'const x = 1;\n' };
     if (mode === 'html-entry') return { body: '<!doctype html><h1>' + 'nope'.repeat(400) + '</h1>' };
+    if (mode === 'chunk-404') return { status: 404, body: '{"code":"not_found"}' };
     return { body: chunk };
   }
   return null;
@@ -116,6 +119,37 @@ async function runCase(mode, env = {}) {
   }
 }
 
+// A throwaway `project_root` in the server's own resolution order
+// (`packages/tofu-server/src/config.rs`: TOFU_FRONT_STATIC -> `static` ->
+// `current/static` -> `static`), used to prove the gate asks the SERVER instead
+// of reading whichever copy of the bundle happens to sit on disk.
+function projectRootOnDisk({ slotOnly }) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tofu-smoke-root-'));
+  const vite = slotOnly
+    ? path.join(root, 'current', 'static', 'vite')
+    : path.join(root, 'static', 'vite');
+  fs.mkdirSync(path.join(vite, 'assets'), { recursive: true });
+  fs.writeFileSync(
+    path.join(vite, 'manifest.json'),
+    JSON.stringify({ 'frontend/src/main.ts': { file: 'assets/main-new.js', isEntry: true } }),
+  );
+  fs.writeFileSync(path.join(vite, 'assets', 'main-new.js'), 'y'.repeat(8192));
+  return root;
+}
+
+async function runCaseIn(root, mode, env = {}) {
+  const { child, port } = await startStub(mode);
+  try {
+    return spawnSync(script, [`http://127.0.0.1:${port}`], {
+      encoding: 'utf8',
+      cwd: root,
+      env: { ...process.env, ...env },
+    });
+  } finally {
+    child.kill();
+  }
+}
+
 test('passes a complete application surface', async () => {
   const result = await runCase('good');
   assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -167,6 +201,38 @@ test('rejects a sign-in shell', async () => {
   const result = await runCase('sign-in');
   assert.equal(result.status, 1);
   assert.match(result.stdout, /login or unavailable shell/);
+});
+
+// The gate must resolve the bundle the way a browser does — through the server
+// — because the server's static root is a config decision
+// (`packages/tofu-server/src/config.rs`: `TOFU_FRONT_STATIC`, else
+// `<project_root>/static`, else `<project_root>/current/static`). A release slot
+// has no `static/` today, so `current/static` is exactly the directory a
+// filesystem-reading gate would mistake for the served bundle.
+test('passes on a served bundle even when a stale slot graph sits on disk', async () => {
+  const root = projectRootOnDisk({ slotOnly: true });
+  try {
+    const result = await runCaseIn(root, 'good');
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /frontend-bundle/);
+    assert.doesNotMatch(result.stdout, /main-OLD/, 'the stale slot graph is not what the gate measured');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// The other direction: a chunk that exists on disk but is not served must FAIL.
+// Otherwise "the bundle is on disk" would keep passing a server that cannot hand
+// those bytes to a browser.
+test('rejects a chunk the server does not serve even though the file exists on disk', async () => {
+  const root = projectRootOnDisk({ slotOnly: false });
+  try {
+    const result = await runCaseIn(root, 'chunk-404');
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stdout, /main-new\.js -> HTTP 404/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('rejects a missing Settings route', async () => {

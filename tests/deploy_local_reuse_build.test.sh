@@ -96,6 +96,14 @@ assert_file_absent() { # path label
     fi
 }
 
+assert_file_exists() { # path label
+    if [ -e "$1" ]; then
+        ok "$2"
+    else
+        bad "$2 — '$1' does not exist"
+    fi
+}
+
 # ── reading the receipt the deploy wrote ────────────────────────────────────
 receipt_field() { # slot dotted.path
     node -e '
@@ -158,6 +166,18 @@ for name in tofu-server tofu-engine tofu-sql-authority tofu-manager; do
         chmod +x "target/release/$name"
     fi
 done
+STUB
+
+    # npm: a fixture deploy must NEVER build the frontend. The fixture project has
+    # no package.json, and npm walks up to the nearest one — which, because the
+    # scratch root lives under the checkout, is the REAL repository root. A stub
+    # on PATH turns "this deploy tried to rebuild the frontend" into a recorded
+    # exit 97 instead of a build of the operator's tree.
+    cat > "$dir/bin/npm" <<'STUB'
+#!/usr/bin/env bash
+printf 'npm %s\n' "$*" >> "${STUB_NPM_LOG:-/dev/null}"
+echo "stub npm: a fixture deploy must never build the real frontend" >&2
+exit 97
 STUB
 
     # curl: `/api/health` reports the digest of the published server, so the
@@ -262,7 +282,7 @@ fi
 echo "smoke gate passed (stub)"
 STUB
 
-    chmod +x "$dir/bin/cargo" "$dir/bin/curl" \
+    chmod +x "$dir/bin/cargo" "$dir/bin/curl" "$dir/bin/npm" \
         "$dir/project/scripts/release_server.sh" \
         "$dir/project/scripts/manager_activation.sh" \
         "$dir/project/scripts/supervisor_restart.sh" \
@@ -331,7 +351,7 @@ build_receipt() { # fixture-dir name -> receipt path (copied into $RECEIPTS)
         cd "$dir" || exit 1
         PATH="$dir/bin:$PATH" TMPDIR="$dir/tmp" STUB_CARGO_LOG="$dir/build-cargo.log" \
             bash "$dir/project/scripts/build_release_binaries.sh" --project "$dir/project" 2>"$dir/build.log" \
-            | tail -1
+            | tee "$dir/build.out" | tail -1
     )" || { bad "could not build a build receipt for $dir (see $dir/build.log)"; return 1; }
     cp "$dir/deploy_local.under-test.sh" "$dir/project/scripts/deploy_local.sh"
     if [ ! -f "$built" ]; then
@@ -361,6 +381,28 @@ clone_fixture() { # source-fixture name -> new fixture directory, published slot
     printf '%s\n' "$dir"
 }
 
+# The builder hands the operator a command ("Publish it with: ..."). That line is a
+# contract: it must run. It used to be a dead end — the deploy demanded
+# `--skip-frontend` for `--reuse-build`, so the documented path failed `exit 2` two
+# seconds after the build said to run it. `--reuse-build` now implies
+# `--skip-frontend`, and this splits the printed line into the exact argv the
+# operator would type (only the script path is root-relative and gets resolved by
+# `run_deploy`, which runs the fixture's copy).
+printed_publish_args() { # fixture-dir -> sets PRINTED_LINE and PUBLISH_ARGS
+    local dir="$1" rest
+    PRINTED_LINE="$(grep -hm1 'Publish it with: ' "$dir/build.out" "$dir/build.log" 2>/dev/null | sed 's/^.*Publish it with: //')"
+    [ -n "$PRINTED_LINE" ] || return 1
+    case "$PRINTED_LINE" in
+        './scripts/deploy_local.sh'|'./scripts/deploy_local.sh '*)
+            rest="${PRINTED_LINE#./scripts/deploy_local.sh}"
+            rest="${rest# }" ;;
+        *) return 1 ;;
+    esac
+    PUBLISH_ARGS=()
+    [ -z "$rest" ] || read -r -a PUBLISH_ARGS <<< "$rest"
+    printf '%s\n' "$PRINTED_LINE"
+}
+
 run_deploy() { # fixture-dir [deploy args...]
     local dir="$1"; shift
     DEPLOY_RC=0
@@ -369,6 +411,7 @@ run_deploy() { # fixture-dir [deploy args...]
         PATH="$dir/bin:$PATH" TMPDIR="$dir/tmp" PORT=1 TOFU_SUPERVISOR_PORT=2 \
             STUB_PROJECT="$dir/project" STUB_REVISION="$(git -C "$dir/project" rev-parse HEAD)" \
             STUB_SMOKE_RC="${STUB_SMOKE_RC:-0}" STUB_CARGO_LOG="$dir/cargo.log" \
+            STUB_NPM_LOG="$dir/npm.log" \
             bash "$dir/project/scripts/deploy_local.sh" "$@" 2>&1
     )" || DEPLOY_RC=$?
 }
@@ -450,6 +493,49 @@ assert_contains "$SHOW1" "bytes from the audited build $(basename "$RECEIPT1")" 
     "case 1: 'show' says which audited build the bytes came from"
 assert_equals "$(bash "$CASE1/project/scripts/deploy_receipt.sh" verify-chain --release-dir "$SLOT1" --json \
     | json_status)" "ok" "case 1: the receipt history chain still verifies"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 1b: THE COMMAND THE BUILDER PRINTS ACTUALLY RUNS
+#
+# This is the defect the audit found, so it gets its own case: the builder told
+# the operator `deploy_local.sh --reuse-build <receipt>`, the deploy demanded an
+# extra `--skip-frontend` the printed line did not have, and the documented path
+# died with `exit 2` two seconds after the build. The line is now run verbatim
+# (only its root-relative script path is resolved by the harness), so a flag the
+# deploy requires but never prints fails HERE instead of in an operator's shell.
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 1b: the publish command the build printed runs as printed ==\n'
+CASE1B="$(new_fixture case1b)"
+RECEIPT1B="$(build_receipt "$CASE1B" case1b)" || true
+# Called in THIS shell, not in `$(...)`: the argv it splits out is the thing under
+# test, and a subshell would drop it (an empty argv runs a full deploy, which is a
+# different command entirely).
+printed_publish_args "$CASE1B" >/dev/null || PRINTED_LINE=""
+PRINTED="$PRINTED_LINE"
+assert_contains "$PRINTED" "--reuse-build " "case 1b: the builder prints a publish command"
+assert_absent "$PRINTED" "skip-frontend" "case 1b: the printed command carries no extra flag"
+run_deploy "$CASE1B" "${PUBLISH_ARGS[@]}"
+assert_equals "$DEPLOY_RC" "0" "case 1b: the printed command succeeds as printed"
+assert_absent "$DEPLOY_OUT" "Unknown option" "case 1b: the printed command is not a usage error"
+assert_absent "$DEPLOY_OUT" "REFUSED (" "case 1b: the printed command hits no named refusal"
+assert_contains "$DEPLOY_OUT" "REUSED (published the audited bytes, build skipped)" \
+    "case 1b: it publishes the audited bytes"
+assert_contains "$DEPLOY_OUT" "implied --skip-frontend" \
+    "case 1b: it says the frontend is asserted rather than rebuilt"
+assert_file_absent "$CASE1B/cargo.log" "case 1b: cargo was never invoked"
+assert_file_absent "$CASE1B/npm.log" "case 1b: it did not rebuild the frontend"
+assert_file_exists "$(current_slot "$CASE1B")/tofu-server" "case 1b: the printed command published a slot"
+assert_equals "$(receipt_field "$(current_slot "$CASE1B")" build.reused)" "true" \
+    "case 1b: the receipt still records an audited reuse"
+
+# The implication must not swallow an explicit rebuild request: the printed
+# command plus `--rebuild` is still the contradiction it always was.
+printf '\n== case 1c: the printed command plus an explicit rebuild still refuses ==\n'
+CASE1C="$(clone_fixture "$CASE1B" case1c)"
+run_deploy "$CASE1C" "${PUBLISH_ARGS[@]}" --rebuild
+assert_equals "$DEPLOY_RC" "2" "case 1c: an explicit rebuild next to --reuse-build is a usage error"
+assert_contains "$DEPLOY_OUT" "contradict each other" "case 1c: it explains the contradiction"
+assert_file_absent "$CASE1C/cargo.log" "case 1c: nothing was built"
 
 # ════════════════════════════════════════════════════════════════════════════
 # case 2: the checkout is no longer the revision the receipt names

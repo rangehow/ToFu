@@ -24,6 +24,19 @@
 # which is how "the live server serves the published bundle" is proven instead of
 # assumed.
 #
+# Every bundle fact above comes from the URL, never from the filesystem. The
+# server's static root is a configuration decision
+# (`packages/tofu-server/src/config.rs`: `TOFU_FRONT_STATIC`, else
+# `<project_root>/static`, else `<project_root>/current/static`), so reading a
+# directory here would test a different directory than the one being served —
+# `current/static` is exactly the stale copy a release slot could leave behind.
+# Asking the server is also the only way to catch "the file is on disk but the
+# route does not answer".
+#
+# Deliberately ignored: `TOFU_FRONT_STATIC` and `TOFU_PROJECT_PATH`. A shell copy
+# of that resolution would be a second definition to drift from `config.rs`, and
+# it would still be a guess about the live process — BASE asks the process itself.
+#
 # Usage: scripts/smoke_server.sh [BASE_URL]
 #   BASE_URL defaults to http://127.0.0.1:${PORT:-15000}
 set -euo pipefail

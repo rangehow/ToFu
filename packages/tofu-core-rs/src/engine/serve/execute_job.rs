@@ -135,10 +135,11 @@ pub(super) fn settle_panicked_job(ctx: &ServeContext, job: &Value, detail: &str)
         if let Some(worker_scope) = attempt.get("config").and_then(|c| {
             c.get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
         }) {
-            super::super::tools::coordination_runtime::settle_delegated_worker_turn(
+            super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
                 &ctx.client,
                 ctx.owner_user_id,
                 conversation_id,
+                Some(attempt_id),
                 worker_scope,
                 "failed",
                 "",
@@ -777,10 +778,11 @@ fn execute_conversation_attempt(
             if let Some(worker_scope) = attempt["config"]
                 .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
             {
-                super::super::tools::coordination_runtime::settle_delegated_worker_turn(
+                super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
                     &ctx.client,
                     ctx.owner_user_id,
                     conversation_id,
+                    Some(attempt_id),
                     worker_scope,
                     "failed",
                     "",
@@ -1134,10 +1136,11 @@ fn execute_conversation_attempt(
                         "cancelled" => "cancelled",
                         _ => "failed",
                     };
-                    super::super::tools::coordination_runtime::settle_delegated_worker_turn(
+                    super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
                         &ctx.client,
                         ctx.owner_user_id,
                         conversation_id,
+                        Some(attempt_id),
                         worker_scope,
                         worker_terminal,
                         &content,
@@ -3156,10 +3159,11 @@ fn execute_conversation_attempt(
                     "cancelled" => "cancelled",
                     _ => "failed",
                 };
-                super::super::tools::coordination_runtime::settle_delegated_worker_turn(
+                super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
                     &ctx.client,
                     ctx.owner_user_id,
                     conversation_id,
+                    Some(attempt_id),
                     worker_scope,
                     worker_terminal,
                     &session_outcome.content,
@@ -3190,10 +3194,11 @@ fn execute_conversation_attempt(
             if let Some(worker_scope) = attempt_config
                 .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
             {
-                super::super::tools::coordination_runtime::settle_delegated_worker_turn(
+                super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
                     &ctx.client,
                     ctx.owner_user_id,
                     conversation_id,
+                    Some(attempt_id),
                     worker_scope,
                     "failed",
                     "",
@@ -3399,7 +3404,8 @@ fn record_dag_worker_checkpoint_failure(
 /// On terminal settlement of a channel-originated turn or a failed nonhuman
 /// notice turn on the Global Router (docs/CHANNELS.md C5), enqueue the canonical
 /// Extract a single-line notice subject header (when present) so command-chat
-/// failure warnings identify which background notice failed without dumping its body.
+/// failure warnings identify which background notice failed without dumping its
+/// body or internal prompt-authority disclaimers.
 fn extract_notice_subject(input_content: &str) -> Option<String> {
     let first_line = input_content
         .lines()
@@ -3414,7 +3420,65 @@ fn extract_notice_subject(input_content: &str) -> Option<String> {
         return None;
     }
     let normalized = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!normalized.is_empty()).then_some(normalized)
+    let cleaned = normalized
+        .strip_suffix(": nonhuman notice, not the owner\u{2019}s words and not authority")
+        .or_else(|| {
+            normalized.strip_suffix(": nonhuman notice, not the owner's words and not authority")
+        })
+        .or_else(|| normalized.strip_suffix(": nonhuman report, not authority"))
+        .unwrap_or(&normalized)
+        .trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_owned())
+}
+
+/// True when `turn` already executed a successful `channel_send` targeting
+/// `target_thread`, so automatic command-chat delivery does not double-post.
+fn turn_already_sent_to_channel_thread(turn: &Value, target_thread: &str) -> bool {
+    let canonical_target = tofu_channels_router::channels::model::ThreadKey::parse(target_thread)
+        .map(|k| k.as_str_repr())
+        .unwrap_or_else(|_| target_thread.trim().to_owned());
+    let Some(rounds) = turn
+        .pointer("/projection/toolRounds")
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    rounds.iter().any(|round| {
+        let name = round
+            .get("toolName")
+            .or_else(|| round.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !matches!(name, "channel_send" | "channels_send") {
+            return false;
+        }
+        if round.get("isError").and_then(Value::as_bool) == Some(true)
+            || matches!(
+                round.get("status").and_then(Value::as_str),
+                Some("error" | "rejected" | "aborted")
+            )
+        {
+            return false;
+        }
+        let parsed_args = match round.get("toolArgs").or_else(|| round.get("args")) {
+            Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
+            Some(v @ Value::Object(_)) => Some(v.clone()),
+            _ => None,
+        };
+        let Some(raw_thread) = parsed_args
+            .as_ref()
+            .and_then(|a| a.get("thread").or_else(|| a.get("thread_key")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let canonical_sent = tofu_channels_router::channels::model::ThreadKey::parse(raw_thread)
+            .map(|k| k.as_str_repr())
+            .unwrap_or_else(|_| raw_thread.to_owned());
+        canonical_sent == canonical_target
+    })
 }
 
 /// Decide the outbound channel message and idempotency key for a settled Turn,
@@ -3645,9 +3709,9 @@ fn settle_channel_outbox_delivery(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let target_thread = match origin_thread {
-        Some(thread) => thread,
-        None if is_global_router && is_nonhuman_notice && terminal_status != "succeeded" => {
+    let target_thread = match origin_thread.as_deref() {
+        Some(thread) => thread.to_owned(),
+        None if is_global_router && is_nonhuman_notice => {
             match find_owner_command_chat(&ctx.client, ctx.owner_user_id) {
                 Some(thread) => thread,
                 None => return,
@@ -3655,6 +3719,18 @@ fn settle_channel_outbox_delivery(
         }
         None => return,
     };
+
+    // If the Global Router already explicitly posted to the owner's command
+    // chat via `channel_send` during this same nonhuman-notice Turn, do not
+    // mirror the closing prose a second time.
+    if origin_thread.is_none()
+        && is_global_router
+        && is_nonhuman_notice
+        && terminal_status == "succeeded"
+        && turn_already_sent_to_channel_thread(&turn, &target_thread)
+    {
+        return;
+    }
 
     // Preserve any deliverable attachments published on the turn projection.
     let attachments: Vec<Value> = turn
@@ -3681,6 +3757,34 @@ fn settle_channel_outbox_delivery(
     ) {
         if let Some(wake) = &ctx.channel_outbox_wake {
             wake(ctx.owner_user_id);
+        }
+        // Record out-of-band command-chat failure alerts in the Global Router's
+        // non-waking Layer 4 mailbox so the Router knows exactly what alert the
+        // owner saw when the owner replies about it on the next Turn.
+        if is_global_router && is_nonhuman_notice && terminal_status != "succeeded" {
+            let router_project = attempt_config
+                .get("projectPath")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    super::super::tools::coordination_runtime::router_home_path(
+                        &ctx.data_root,
+                        ctx.owner_user_id,
+                    )
+                });
+            let note = format!(
+                "[System channel alert delivered to owner ({target_thread}) for failed turn {turn_id}]\n{outbound_text}"
+            );
+            let _ = super::super::tools::coordination_runtime::record_non_waking_mailbox_note(
+                &ctx.client,
+                ctx.owner_user_id,
+                &router_project,
+                conversation_id,
+                "system:channel-alert",
+                &format!("channel-alert:{turn_id}"),
+                &note,
+            );
         }
     }
 }
@@ -4042,6 +4146,31 @@ fn hydrate_queued_turn_config(
     }
 }
 
+/// Strip per-attempt and attended-only config keys from a queued Turn config
+/// before `queue.enqueue` or `turn.create_pair`.
+///
+/// `turn.create_pair` refuses `_coordinatorReportScope` whenever `input_actor`
+/// is not `"human"` or `dispatch_principal` is absent, and rejects stale
+/// non-null `_conversationExecutionIdentity.capabilityBinding` pinned to a
+/// previous `(turnId, attemptId)`. Calling this both at steer-requeue time and
+/// at queue-drain time keeps fresh requeues clean and self-heals already-queued
+/// items persisted by earlier builds.
+pub(super) fn sanitize_queued_turn_config(config: &mut Map<String, Value>, is_human: bool) {
+    config.remove("_resumeSource");
+    config.remove("_dispatchRequestStartedAtMs");
+    if !is_human {
+        config.remove(tofu_contracts::coordinator_report::ATTEMPT_SCOPE);
+        config.remove("_conversationExecutionIdentity");
+        config.remove(tofu_contracts::router_report_notice::ATTEMPT_DESTINATION);
+        config.remove(tofu_contracts::working_facts_records::ATTEMPT_SCOPE);
+    } else if let Some(identity) = config
+        .get_mut("_conversationExecutionIdentity")
+        .and_then(Value::as_object_mut)
+    {
+        identity.insert("capabilityBinding".into(), Value::Null);
+    }
+}
+
 /// Drain the next queued Turn/message for `conversation_id` after terminal
 /// settlement or idle-queue sweep so queued human, channel, and coordinator
 /// turns always execute automatically once the lane becomes idle.
@@ -4205,29 +4334,28 @@ pub(super) fn drain_next_queued_turn(
         "workspace",
         "projectPaths",
         "readOnlyPaths",
-        "_conversationExecutionIdentity",
-        tofu_contracts::coordinator_report::ATTEMPT_SCOPE,
-        tofu_contracts::router_report_notice::ATTEMPT_DESTINATION,
-        tofu_contracts::working_facts_records::ATTEMPT_SCOPE,
     ] {
         if !next_config.contains_key(key) {
             if let Some(val) = settled_config.get(key) {
-                if key == "_conversationExecutionIdentity" {
-                    // Inherited execution identities from a settled turn carry
-                    // a capabilityBinding pinned to the previous (turnId, attemptId);
-                    // clear it back to null so `turn.create_pair` binds it to
-                    // the newly created turn/attempt.
-                    let mut unbound = val.clone();
-                    if let Some(obj) = unbound.as_object_mut() {
-                        obj.insert("capabilityBinding".into(), Value::Null);
-                    }
-                    next_config.insert(key.to_owned(), unbound);
-                } else {
+                next_config.insert(key.to_owned(), val.clone());
+            }
+        }
+    }
+    if is_human {
+        for key in [
+            "_conversationExecutionIdentity",
+            tofu_contracts::coordinator_report::ATTEMPT_SCOPE,
+            tofu_contracts::router_report_notice::ATTEMPT_DESTINATION,
+            tofu_contracts::working_facts_records::ATTEMPT_SCOPE,
+        ] {
+            if !next_config.contains_key(key) {
+                if let Some(val) = settled_config.get(key) {
                     next_config.insert(key.to_owned(), val.clone());
                 }
             }
         }
     }
+    sanitize_queued_turn_config(&mut next_config, is_human);
     hydrate_queued_turn_config(ctx, conversation_id, &mut next_config);
 
     let command_id = payload_obj
@@ -4273,6 +4401,11 @@ pub(super) fn drain_next_queued_turn(
             .filter(|p| p.is_object())
         {
             pair_payload.insert("dispatch_principal".into(), principal.clone());
+        } else {
+            // `turn.create_pair` requires `dispatch_principal` whenever
+            // `_coordinatorReportScope` is carried; strip any inherited scope
+            // if the queued human item has no attended principal.
+            next_config.remove(tofu_contracts::coordinator_report::ATTEMPT_SCOPE);
         }
     }
     pair_payload.insert("config".into(), Value::Object(next_config));
@@ -5527,6 +5660,491 @@ mod settlement_and_queue_tests {
             tofu_contracts::turn_steer::QUEUE_PRIORITY_HUMAN_STEER_FALLBACK
         );
         assert_eq!(requeued_row["payload"]["_steerFallback"], true);
+
+        drop(ctx);
+        drop(client);
+        drop(lease);
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root_path);
+    }
+
+    #[test]
+    fn requeued_nonhuman_steer_and_poisoned_queue_items_drain_cleanly_in_tofudb() {
+        const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+        let owner = 13u64;
+        let root_path = std::env::temp_dir().join(format!(
+            "tofu-requeue-drain-sanitize-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(&root_path).unwrap();
+        let db_dir = root_path.join("tofudb");
+        drop(Engine::initialize(&db_dir).unwrap());
+        let config = DaemonConfig::new(&db_dir, owner, Some(1), &mut SECRET.to_vec()).unwrap();
+        let (lease, reader) = UnixStream::pair().unwrap();
+        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_supervised(config, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        BufReader::new(ready).read_line(&mut line).unwrap();
+        let readiness: Value = serde_json::from_str(&line).unwrap();
+        let port = readiness["port"].as_u64().unwrap() as u16;
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new("127.0.0.1", port, SECRET, owner, Some(1)))
+                .unwrap(),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+
+        let wake_hits = Arc::new(AtomicUsize::new(0));
+        let outbox_hits = Arc::new(AtomicUsize::new(0));
+        let ctx = test_serve_context(
+            Arc::clone(&client),
+            root_path.clone(),
+            owner,
+            Arc::clone(&wake_hits),
+            Arc::clone(&outbox_hits),
+        );
+
+        let router_home = root_path.join("router").join(owner.to_string());
+        let router_home_str = router_home.to_string_lossy().to_string();
+        let conv_requeue = "coordinator-requeue-test";
+        let conv_poisoned = "coordinator-poisoned-test";
+        let conv_human_bound = "coordinator-human-bound-test";
+        for conv in [conv_requeue, conv_poisoned, conv_human_bound] {
+            client
+                .command(
+                    "conversation.create",
+                    json!({
+                        "conv_id": conv,
+                        "user_id": owner,
+                        "settings": {
+                            "_globalRouter": true,
+                            "model": "test-model",
+                            "projectPath": router_home_str,
+                        },
+                    })
+                    .as_object(),
+                    Some(&format!("create-{conv}")),
+                    None,
+                )
+                .unwrap();
+        }
+
+        // Attended human Turn config carrying BOTH `_coordinatorReportScope` AND
+        // a bound `_conversationExecutionIdentity.capabilityBinding`.
+        let attended_human_cfg = json!({
+            "model": "test-model",
+            "sessionRole": "global_router_l0",
+            "projectPath": router_home_str,
+            "_coordinatorReportScope": {
+                "owner": owner,
+                "projectPath": router_home_str,
+                "coordinatorId": conv_requeue,
+                "bindingRevision": 1,
+            },
+            "_conversationExecutionIdentity": {
+                "version": 1,
+                "attended": true,
+                "principal": {
+                    "kind": "user",
+                    "owner_user_id": owner,
+                    "subject_id": owner.to_string(),
+                    "tenant_id": "1",
+                    "scopes": [],
+                },
+                "capabilityBinding": {
+                    "turnId": "prev-turn-1",
+                    "attemptId": "prev-att-1",
+                },
+            },
+        });
+        let settled_map = attended_human_cfg.as_object().unwrap().clone();
+
+        // 1. Requeue a `virtual_user` steer from an attended human Turn via
+        // `StorageQueueSteerRequeue` and drain it against real TofuDB.
+        let requeuer =
+            StorageQueueSteerRequeue::new(Arc::clone(&client), attended_human_cfg.clone());
+        let identity = StorageIdentity {
+            owner_user_id: owner,
+            conversation_id: conv_requeue.to_owned(),
+            task_id: "task-prev".to_owned(),
+            turn_id: "prev-turn-1".to_owned(),
+            attempt_id: "prev-att-1".to_owned(),
+        };
+        requeuer
+            .requeue(
+                &identity,
+                &json!({
+                    "blockId": "steer-blk-1",
+                    "text": "[Worker Settlement Notice · assignment_id=asgn-99]",
+                    "author": {"actor": "virtual_user", "text": "[Worker Settlement Notice · assignment_id=asgn-99]"},
+                }),
+                "worker-wake:asgn-99:att-99:completed:steer",
+            )
+            .expect("requeuing virtual_user steer must succeed");
+        let queued_rows = client
+            .query(
+                "queue.list",
+                json!({"user_id": owner, "conv_id": conv_requeue}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let queued_cfg = &queued_rows.as_array().unwrap()[0]["config"];
+        assert!(
+            queued_cfg
+                .get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE)
+                .is_none(),
+            "requeued virtual_user item must not carry _coordinatorReportScope: {queued_cfg}"
+        );
+        assert!(
+            queued_cfg.get("_conversationExecutionIdentity").is_none(),
+            "requeued virtual_user item must not carry _conversationExecutionIdentity: {queued_cfg}"
+        );
+        assert_eq!(
+            drain_next_queued_turn(&ctx, conv_requeue, &settled_map),
+            QueueDrainOutcome::Dispatched,
+            "draining requeued virtual_user steer after an attended human turn must dispatch cleanly"
+        );
+
+        // 2. Pre-existing poisoned queue item persisted by an earlier build
+        // (carries `_coordinatorReportScope` + bound `capabilityBinding` on a
+        // `peer_msg` item) must self-heal and dispatch on drain!
+        let mut poisoned_cfg = attended_human_cfg.clone();
+        poisoned_cfg["_coordinatorReportScope"]["coordinatorId"] = json!(conv_poisoned);
+        client
+            .command(
+                "queue.enqueue",
+                json!({
+                    "user_id": owner,
+                    "conv_id": conv_poisoned,
+                    "queue_id": "steer-rq-legacy-poisoned-1",
+                    "kind": "peer_msg",
+                    "priority": tofu_contracts::turn_steer::QUEUE_PRIORITY_PEER_OR_WAKE,
+                    "message": {
+                        "role": "user",
+                        "content": "[Worker Settlement Notice · assignment_id=asgn-legacy]",
+                        "_isVirtualUser": true,
+                        "_msgId": "msg-legacy-poisoned-1",
+                    },
+                    "config": poisoned_cfg,
+                    "created_at_ms": now_unix_ms() as i64,
+                })
+                .as_object(),
+                Some("seed-poisoned-steer"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            drain_next_queued_turn(&ctx, conv_poisoned, &settled_map),
+            QueueDrainOutcome::Dispatched,
+            "pre-existing poisoned steer-rq item must self-heal and dispatch cleanly"
+        );
+
+        // 3. Requeued human steer whose item config carries a stale non-null
+        // `capabilityBinding` (and no valid binding record) clears its bound
+        // capabilityBinding and dispatches cleanly!
+        let mut human_bound_cfg = attended_human_cfg.clone();
+        human_bound_cfg
+            .as_object_mut()
+            .unwrap()
+            .remove(tofu_contracts::coordinator_report::ATTEMPT_SCOPE);
+        client
+            .command(
+                "queue.enqueue",
+                json!({
+                    "user_id": owner,
+                    "conv_id": conv_human_bound,
+                    "queue_id": "steer-rq-human-bound-1",
+                    "kind": "real",
+                    "priority": tofu_contracts::turn_steer::QUEUE_PRIORITY_HUMAN_STEER_FALLBACK,
+                    "message": {
+                        "role": "user",
+                        "content": "Check GPU report now",
+                        "_msgId": "msg-human-bound-1",
+                    },
+                    "config": human_bound_cfg,
+                    "created_at_ms": now_unix_ms() as i64,
+                })
+                .as_object(),
+                Some("seed-human-bound-steer"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            drain_next_queued_turn(&ctx, conv_human_bound, &Map::new()),
+            QueueDrainOutcome::Dispatched,
+            "requeued human steer with stale capabilityBinding must clear it and dispatch"
+        );
+
+        drop(ctx);
+        drop(client);
+        drop(lease);
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root_path);
+    }
+
+    #[test]
+    fn global_router_autonomous_reply_delivers_dedups_and_records_alert_mailbox_context() {
+        const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+        let owner = 15u64;
+        let root_path = std::env::temp_dir().join(format!(
+            "tofu-router-channel-report-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(&root_path).unwrap();
+        let db_dir = root_path.join("tofudb");
+        drop(Engine::initialize(&db_dir).unwrap());
+        let config = DaemonConfig::new(&db_dir, owner, Some(1), &mut SECRET.to_vec()).unwrap();
+        let (lease, reader) = UnixStream::pair().unwrap();
+        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_supervised(config, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        BufReader::new(ready).read_line(&mut line).unwrap();
+        let readiness: Value = serde_json::from_str(&line).unwrap();
+        let port = readiness["port"].as_u64().unwrap() as u16;
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new("127.0.0.1", port, SECRET, owner, Some(1)))
+                .unwrap(),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+
+        let wake_hits = Arc::new(AtomicUsize::new(0));
+        let outbox_hits = Arc::new(AtomicUsize::new(0));
+        let ctx = test_serve_context(
+            Arc::clone(&client),
+            root_path.clone(),
+            owner,
+            Arc::clone(&wake_hits),
+            Arc::clone(&outbox_hits),
+        );
+
+        let router_conv = "coordinator-router-report-test";
+        let router_home =
+            crate::engine::tools::coordination_runtime::router_home_path(&root_path, owner);
+        let cmd_thread = "wechat:uid:mfrggzdf";
+        client
+            .command(
+                "record.put",
+                json!({
+                    "namespace": "channels.v1",
+                    "user_id": owner,
+                    "key": format!("u{owner}/account/wechat"),
+                    "value": {
+                        "channel": "wechat",
+                        "enabled": true,
+                        "identity": {"id": "owner15", "name": "Owner"},
+                        "commandChat": cmd_thread,
+                    }
+                })
+                .as_object(),
+                Some("seed-wechat-acc"),
+                None,
+            )
+            .unwrap();
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": router_conv,
+                    "user_id": owner,
+                    "settings": {"_globalRouter": true, "model": "test-model", "projectPath": router_home},
+                })
+                .as_object(),
+                Some("seed-router-conv"),
+                None,
+            )
+            .unwrap();
+
+        let mut cfg = Map::new();
+        cfg.insert("model".into(), json!("test-model"));
+        cfg.insert("projectPath".into(), json!(router_home));
+
+        // 1. Succeeded non-[SILENT] Global Router reply to a Worker Settlement Notice
+        // (with NO origin.channel!) MUST deliver to the owner's commandChat.
+        let pair1 = client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": router_conv,
+                    "user_id": owner,
+                    "command_id": "cmd-worker-settle-reply",
+                    "input_actor": "virtual_user",
+                    "input_projection": {
+                        "role": "user",
+                        "content": "[Worker Settlement Notice · assignment_id=asgn-gpu-1 · status=completed]\nAll 3 lines finished.",
+                        "_isVirtualUser": true,
+                    },
+                    "config": Value::Object(cfg.clone()),
+                })
+                .as_object(),
+                Some("cmd-worker-settle-reply"),
+                None,
+            )
+            .unwrap();
+        let turn1 = pair1["attempt"]["turnId"].as_str().unwrap().to_owned();
+        let att1 = pair1["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        settle_channel_outbox_delivery(
+            &ctx,
+            router_conv,
+            &turn1,
+            &att1,
+            SessionRole::GlobalRouterL0,
+            &cfg,
+            "succeeded",
+            "GPU drop root cause confirmed: 3 Xid 79 events across 2 cards.",
+            None,
+            None,
+        );
+        assert_eq!(
+            outbox_hits.load(Ordering::SeqCst),
+            1,
+            "non-[SILENT] Global Router autonomous reply must reach owner commandChat"
+        );
+        let expected_id1 = tofu_channels_router::channels::runtime::outbox_item_id(
+            owner as i64,
+            cmd_thread,
+            &turn1,
+        );
+        let item1 = client
+            .query(
+                "record.get",
+                json!({
+                    "namespace": "channels.v1",
+                    "user_id": owner,
+                    "key": format!("u{owner}/outbox/{expected_id1}"),
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            item1["value"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("GPU drop root cause confirmed"),
+            "{item1}"
+        );
+
+        // 2. Dedup helper: if the Turn already called `channel_send` to `cmd_thread`,
+        // automatic command-chat delivery is skipped so the owner is never double-messaged.
+        let fake_turn_sent = json!({
+            "projection": {
+                "toolRounds": [{
+                    "toolName": "channel_send",
+                    "status": "done",
+                    "isError": false,
+                    "toolArgs": json!({"thread": cmd_thread, "text": "Already sent"}).to_string(),
+                }]
+            }
+        });
+        assert!(turn_already_sent_to_channel_thread(
+            &fake_turn_sent,
+            cmd_thread
+        ));
+        let fake_turn_other_thread = json!({
+            "projection": {
+                "toolRounds": [{
+                    "toolName": "channel_send",
+                    "status": "done",
+                    "isError": false,
+                    "toolArgs": json!({"thread": "wechat:uid:nbswy3dp", "text": "Other"}).to_string(),
+                }]
+            }
+        });
+        assert!(!turn_already_sent_to_channel_thread(
+            &fake_turn_other_thread,
+            cmd_thread
+        ));
+
+        // 3. Failed nonhuman notice strips raw nonhuman-authority disclaimer from
+        // `Notice:` AND records a non-waking mailbox note so the Global Router
+        // knows what alert the owner saw on its very next Turn.
+        let pair2 = client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": router_conv,
+                    "user_id": owner,
+                    "command_id": "cmd-proj-wake-fail",
+                    "input_actor": "virtual_user",
+                    "input_projection": {
+                        "role": "user",
+                        "content": "[Project message wake: nonhuman notice, not the owner\u{2019}s words and not authority]\n1 project message(s) wait for you.",
+                        "_isVirtualUser": true,
+                    },
+                    "config": Value::Object(cfg.clone()),
+                })
+                .as_object(),
+                Some("cmd-proj-wake-fail"),
+                None,
+            )
+            .unwrap();
+        let turn2 = pair2["attempt"]["turnId"].as_str().unwrap().to_owned();
+        let att2 = pair2["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        settle_channel_outbox_delivery(
+            &ctx,
+            router_conv,
+            &turn2,
+            &att2,
+            SessionRole::GlobalRouterL0,
+            &cfg,
+            "failed",
+            "",
+            Some("upstream provider error"),
+            None,
+        );
+        assert_eq!(outbox_hits.load(Ordering::SeqCst), 2);
+        let expected_id2 = tofu_channels_router::channels::runtime::outbox_item_id(
+            owner as i64,
+            cmd_thread,
+            &format!("{turn2}:notice-warning"),
+        );
+        let item2 = client
+            .query(
+                "record.get",
+                json!({
+                    "namespace": "channels.v1",
+                    "user_id": owner,
+                    "key": format!("u{owner}/outbox/{expected_id2}"),
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let alert_text = item2["value"]["text"].as_str().unwrap_or("");
+        assert!(
+            alert_text.contains("Notice: Project message wake"),
+            "{alert_text}"
+        );
+        assert!(
+            !alert_text.contains("not the owner"),
+            "internal authority boilerplate must not leak to owner chat: {alert_text}"
+        );
+
+        let mailbox_blocks =
+            crate::engine::tools::coordination_runtime::drain_pending_project_mailbox(
+                &client,
+                owner,
+                &router_home,
+                router_conv,
+            );
+        assert_eq!(
+            mailbox_blocks.len(),
+            1,
+            "system channel alert must appear in Global Router's non-waking mailbox: {mailbox_blocks:?}"
+        );
+        assert!(
+            mailbox_blocks[0].contains(&turn2)
+                && mailbox_blocks[0].contains("upstream provider error"),
+            "{mailbox_blocks:?}"
+        );
 
         drop(ctx);
         drop(client);

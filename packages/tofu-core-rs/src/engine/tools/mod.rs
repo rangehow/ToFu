@@ -2584,6 +2584,10 @@ impl ProductionToolPort {
                 obj.insert("llmRound".into(), json!(llm_round_i64));
                 obj.insert("toolArgs".into(), json!(args_str));
                 obj.insert("query".into(), json!(start_disp.query));
+                obj.insert("parentToolCallId".into(), json!(outer_call_id));
+                if let Some(pid) = parent_program_call_id {
+                    obj.insert("programCallId".into(), json!(pid));
+                }
             }
             if !Self::emit_live(publish, "tool_effect", intent) {
                 effect.state = super::tool_effect::EffectState::NotStarted;
@@ -2648,19 +2652,22 @@ impl ProductionToolPort {
         let effective_query = res_disp.query_override.unwrap_or(start_disp.query);
 
         if !read_only {
-            let settlement = json!({
-                "type": "tool_effect",
-                "roundNum": child_round_num as i64,
-                "llmRound": llm_round_i64,
-                "toolName": child_name,
-                "toolCallId": child_call_id,
-                "toolArgs": args_str,
-                "query": effective_query,
-                "executionEffect": settled_effect.to_json(),
-                "toolContent": output,
-                "isError": is_error,
-            });
-            let _ = Self::emit_live(publish, "tool_effect", settlement);
+            let mut settlement_obj = Map::new();
+            settlement_obj.insert("type".into(), json!("tool_effect"));
+            settlement_obj.insert("roundNum".into(), json!(child_round_num as i64));
+            settlement_obj.insert("llmRound".into(), json!(llm_round_i64));
+            settlement_obj.insert("toolName".into(), json!(child_name));
+            settlement_obj.insert("toolCallId".into(), json!(child_call_id));
+            settlement_obj.insert("toolArgs".into(), json!(args_str));
+            settlement_obj.insert("query".into(), json!(effective_query));
+            settlement_obj.insert("executionEffect".into(), settled_effect.to_json());
+            settlement_obj.insert("toolContent".into(), json!(output));
+            settlement_obj.insert("isError".into(), json!(is_error));
+            settlement_obj.insert("parentToolCallId".into(), json!(outer_call_id));
+            if let Some(pid) = parent_program_call_id {
+                settlement_obj.insert("programCallId".into(), json!(pid));
+            }
+            let _ = Self::emit_live(publish, "tool_effect", Value::Object(settlement_obj));
         }
 
         let t_end = super::serve::now_unix_ms() as f64;

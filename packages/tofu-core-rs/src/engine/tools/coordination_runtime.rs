@@ -79,7 +79,7 @@ pub(super) fn binding_key(owner: u64, project_path: &str) -> String {
     format!("{owner}:{}", sha256_hex(norm.as_bytes()))
 }
 
-pub(super) fn router_home_path(data_root: &Path, owner: u64) -> String {
+pub(crate) fn router_home_path(data_root: &Path, owner: u64) -> String {
     normalize_project_path(
         &data_root
             .join("router")
@@ -1805,14 +1805,39 @@ pub(super) fn tool_delegate_project_work(
     }
 }
 
-/// Called by `execute_job.rs` after a delegated Worker (`_delegatedWorkerScope`)
-/// commits its terminal Turn state. Updates the durable assignment record and
-/// automatically enqueues (or steers/queues when busy) a completion wake Turn
-/// on the parent Coordinator.
+/// Called by `execute_job.rs` / `composition.rs` after a delegated Worker
+/// (`_delegatedWorkerScope`) commits its terminal Turn state. Updates the
+/// durable assignment record and automatically enqueues (or steers/queues when
+/// busy) an idempotent completion wake Turn on the parent Coordinator.
 pub fn settle_delegated_worker_turn(
     client: &StorageV2Client,
     owner: u64,
     worker_conv_id: &str,
+    scope: &Value,
+    terminal_status: &str,
+    final_content: &str,
+    error_detail: Option<&str>,
+    data_root: &Path,
+) {
+    settle_delegated_worker_attempt(
+        client,
+        owner,
+        worker_conv_id,
+        None,
+        scope,
+        terminal_status,
+        final_content,
+        error_detail,
+        data_root,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn settle_delegated_worker_attempt(
+    client: &StorageV2Client,
+    owner: u64,
+    worker_conv_id: &str,
+    worker_attempt_id: Option<&str>,
     scope: &Value,
     terminal_status: &str,
     final_content: &str,
@@ -1848,13 +1873,28 @@ pub fn settle_delegated_worker_turn(
     };
 
     let mut cancellation: Option<String> = None;
+    let mut resolved_attempt_key = worker_attempt_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     if let Ok(Some((stored_key, mut doc, version))) = find_assignment(client, owner, assignment_id)
     {
         cancellation = cancellation_attribution(&doc);
+        if resolved_attempt_key.is_none() {
+            resolved_attempt_key = doc
+                .get("attempt_id")
+                .or_else(|| doc.get("turn_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        let attempt_token = resolved_attempt_key.as_deref().unwrap_or("initial");
         if let Some(obj) = doc.as_object_mut() {
             obj.entry("owner".to_owned())
                 .or_insert_with(|| json!(owner));
             obj.insert("status".into(), json!(mapped_status));
+            obj.insert("settled_attempt_id".into(), json!(attempt_token));
             obj.insert("updated_at".into(), json!(now_iso()));
             obj.insert("completed_at".into(), json!(now_iso()));
             obj.insert("head_commit".into(), json!(head_sha));
@@ -1865,7 +1905,7 @@ pub fn settle_delegated_worker_turn(
                 obj.insert("error_detail".into(), json!(err));
             }
         }
-        let cmd = format!("worker-settle:{assignment_id}:{}", now_unix_ms());
+        let cmd = format!("worker-settle:{assignment_id}:{attempt_token}:{mapped_status}");
         let _ = record_put(
             client,
             owner,
@@ -1945,12 +1985,14 @@ pub fn settle_delegated_worker_turn(
     if !excerpt.is_empty() {
         notice.push_str(&format!("\n\nWorker final output:\n{excerpt}"));
     }
-    notice.push_str("\n\nReview the Worker's evidence (`review_project_work` / `get_project_assignment`), dispatch any ready follow-up work, or report verified delivery to the owner (`report_to_user`).");
+    if role == "global_router_l0" {
+        notice.push_str("\n\nReview the Worker's evidence (`review_project_work` / `get_project_assignment`), dispatch any ready follow-up work, or reply concisely to tell the owner (non-`[SILENT]` replies on the Global Router are delivered to the owner's connected command chat; output `[SILENT]` alone when nothing needs to disturb the owner, and use `report_to_user` with kind `progress|decision|blocked|delivery` for durable Tofu deliverable cards).");
+    } else {
+        notice.push_str("\n\nReview the Worker's evidence (`review_project_work` / `get_project_assignment`), dispatch any ready follow-up work, or report verified delivery to the owner (`report_to_user` with kind `progress|decision|blocked|delivery`).");
+    }
 
-    let wake_cmd = format!(
-        "worker-wake:{assignment_id}:{mapped_status}:{}",
-        now_unix_ms()
-    );
+    let attempt_token = resolved_attempt_key.as_deref().unwrap_or("initial");
+    let wake_cmd = format!("worker-wake:{assignment_id}:{attempt_token}:{mapped_status}");
     let _ = enqueue_or_steer_live_turn(
         client,
         owner,
@@ -4333,6 +4375,52 @@ fn load_all_mailbox_messages(
         all.extend(open.iter().cloned());
     }
     all
+}
+
+/// Append a non-waking canonical `project.conversation_messages.v1` reference
+/// note to `recipient_conv_id`'s mailbox (Layer 4 context on its next Turn).
+/// Idempotent on `idempotency_key`; best-effort and never starts a Turn.
+pub(crate) fn record_non_waking_mailbox_note(
+    client: &StorageV2Client,
+    owner: u64,
+    project_path: &str,
+    recipient_conv_id: &str,
+    sender_id: &str,
+    idempotency_key: &str,
+    content: &str,
+) -> Result<(), String> {
+    let norm_project = normalize_project_path(project_path);
+    if norm_project.is_empty() || recipient_conv_id.trim().is_empty() || content.trim().is_empty() {
+        return Ok(());
+    }
+    let mailbox = tofu_turn_lifecycle::project_domain::mailbox_binding_key(
+        owner as i64,
+        &norm_project,
+        recipient_conv_id,
+    );
+    let binding = mailbox_binding_value(owner, &norm_project, recipient_conv_id);
+    let max_chars = tofu_turn_lifecycle::project_mailbox_write::limit("messageChars");
+    let max_bytes = tofu_turn_lifecycle::project_mailbox_write::limit("messageBytes");
+    let submit_args = json!({
+        "content": content,
+        "idempotency_key": idempotency_key,
+        "kind": "reference",
+    });
+    let prepared = tofu_turn_lifecycle::project_domain::prepare_submit_message(
+        &mailbox,
+        sender_id,
+        &submit_args,
+        idempotency_key,
+        "",
+        now_unix_ms() as i64,
+        max_chars,
+        max_bytes,
+    )
+    .map_err(|err| err.message)?;
+    let store = StorageV2MailboxStore { client, owner };
+    tofu_turn_lifecycle::project_mailbox_write::append(&store, &mailbox, &binding, &prepared)
+        .map(|_| ())
+        .map_err(|err| err.diagnostic())
 }
 
 /// Drain unread (`state == "submitted"`) project mailbox messages for a

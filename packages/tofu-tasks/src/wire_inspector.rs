@@ -428,4 +428,125 @@ mod tests {
         assert_eq!(folded["messages"].as_array().unwrap().len(), 3);
         assert_eq!(folded["turns"][1]["preview"], "follow up");
     }
+
+    #[test]
+    fn groups_task_only_rows_breaks_ties_and_folds_errors_rebuilds_children_and_feed_cap() {
+        // Grouping without turnId falls back to taskId key and emits empty turnId; tie-breaks by taskId.
+        let groups = group_wire_turns(&[
+            json!({"taskId": "t-b", "createdAt": 200}),
+            json!({"taskId": "t-a", "createdAt": 100}),
+            json!({"turnId": "turn-1", "taskId": "a1", "createdAt": 150, "hasEvents": false}),
+            json!({"turnId": "turn-1", "taskId": "a2", "createdAt": 150, "live": true}),
+        ]);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0]["turnId"], "");
+        assert_eq!(groups[0]["auth"]["taskId"], "t-a");
+        assert_eq!(groups[1]["turnId"], "turn-1");
+        assert_eq!(groups[1]["auth"]["taskId"], "a2");
+        assert_eq!(groups[2]["auth"]["taskId"], "t-b");
+
+        // Folding: page flags, expired turn, rebuild divergence, array text preview, children + child errors.
+        let folded = fold_conv_wire_assemble(
+            "conv-2",
+            true,
+            true,
+            &[
+                json!({
+                    "turnId": "t0",
+                    "taskId": "a0",
+                    "createdAt": 10,
+                    "status": "completed",
+                    "messages": []
+                }),
+                json!({
+                    "turnId": "t1",
+                    "taskId": "a1",
+                    "createdAt": 20,
+                    "status": "completed",
+                    "readBound": {"reason": "byte-limit"},
+                    "childDiscoveryFailed": true,
+                    "childLimit": true,
+                    "messages": [
+                        {"role": "user", "content": [{"type": "text", "text": "block preview"}]},
+                        {"role": "assistant", "content": "r1"}
+                    ],
+                    "children": [
+                        {"taskId": "a1#agent:worker-1", "readFailed": true, "readBound": {"reason": "child-bound"}},
+                        {
+                            "taskId": "a1#agent:worker-2",
+                            "messages": [
+                                {"role": "user", "content": [{"type": "text", "text": "block preview"}]},
+                                {"role": "assistant", "content": "child answer"}
+                            ]
+                        }
+                    ]
+                }),
+                json!({
+                    "turnId": "t2",
+                    "taskId": "a2",
+                    "createdAt": 30,
+                    "status": "failed",
+                    "snapshotReadFailed": true,
+                    "messages": [
+                        {"role": "user", "content": "compacted replacement"}
+                    ]
+                }),
+            ],
+        );
+        assert_eq!(folded["readError"], true);
+        assert_eq!(folded["coverage"], "partial");
+        assert_eq!(folded["eventReadBounds"].as_array().unwrap().len(), 2);
+        // t0 expired.
+        assert_eq!(folded["turns"][0]["expired"], true);
+        // t1 preview extracted from content text block + child agent section emitted with keptPrefix=1.
+        assert_eq!(folded["turns"][1]["preview"], "block preview");
+        let sections = folded["sections"].as_array().unwrap();
+        let agent_sec = sections.iter().find(|s| s["type"] == "agent").unwrap();
+        assert_eq!(agent_sec["agentId"], "worker-2");
+        assert_eq!(agent_sec["keptPrefix"], 1);
+        // t2 diverged from t1 (kept=0, dropped=2) -> rebuild section emitted and readError propagated.
+        let rebuild_sec = sections.iter().find(|s| s["type"] == "rebuild").unwrap();
+        assert_eq!(rebuild_sec["kept"], 0);
+        assert_eq!(rebuild_sec["dropped"], 2);
+        assert_eq!(folded["turns"][2]["readError"], true);
+
+        // WIRE_FEED_MESSAGE_CAP (2000): drops oldest whole turns only while >= 2000 messages
+        // remain; when dropping turn 0 would leave < 2000, all turns are retained.
+        let big_msgs = |tag: &str, count: usize| -> Vec<Value> {
+            (0..count)
+                .map(|i| json!({"role": "user", "content": format!("{tag}-{i}")}))
+                .collect()
+        };
+        let keep_all = fold_conv_wire_assemble(
+            "conv-keep",
+            false,
+            false,
+            &[
+                json!({"turnId": "t1", "taskId": "a1", "createdAt": 1, "messages": big_msgs("t1", 1200)}),
+                json!({"turnId": "t2", "taskId": "a2", "createdAt": 2, "messages": big_msgs("t2", 1200)}),
+            ],
+        );
+        assert_eq!(keep_all["coverage"], "full");
+        assert_eq!(keep_all["messages"].as_array().unwrap().len(), 2400);
+
+        let capped = fold_conv_wire_assemble(
+            "conv-cap",
+            false,
+            false,
+            &[
+                json!({"turnId": "t1", "taskId": "a1", "createdAt": 1, "messages": big_msgs("t1", 300)}),
+                json!({"turnId": "t2", "taskId": "a2", "createdAt": 2, "messages": big_msgs("t2", 1000)}),
+                json!({"turnId": "t3", "taskId": "a3", "createdAt": 3, "messages": big_msgs("t3", 1000)}),
+            ],
+        );
+        assert_eq!(capped["coverage"], "partial");
+        assert_eq!(capped["coverageReason"], "feed-cap");
+        assert_eq!(capped["olderTurnsDropped"], 1);
+        assert_eq!(capped["messages"].as_array().unwrap().len(), 2000);
+        assert_eq!(capped["turns"].as_array().unwrap().len(), 2);
+        assert_eq!(capped["turns"][0]["turnId"], "t2");
+        assert_eq!(capped["turns"][0]["msgIndex"], 0);
+        assert_eq!(capped["turns"][1]["turnId"], "t3");
+        assert_eq!(capped["turns"][1]["msgIndex"], 1000);
+    }
 }

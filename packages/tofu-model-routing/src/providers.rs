@@ -1306,4 +1306,214 @@ mod tests {
             "local_provider_invalid"
         );
     }
+
+    #[test]
+    fn infer_non_chat_capability_and_discovered_provider_id_are_deterministic() {
+        assert_eq!(
+            infer_non_chat_capability("text-embedding-3-large"),
+            Some("embedding")
+        );
+        assert_eq!(
+            infer_non_chat_capability("whisper-large-v3"),
+            Some("transcription")
+        );
+        assert_eq!(infer_non_chat_capability("gpt-4o-mini-tts"), Some("tts"));
+        assert_eq!(infer_non_chat_capability("flux-pro-1.1"), Some("image_gen"));
+        assert_eq!(infer_non_chat_capability("sora-2"), Some("video_gen"));
+        assert_eq!(infer_non_chat_capability("gpt-5.4"), None);
+
+        // Trailing slash normalization yields identical provider IDs; empty brand falls back to "generic".
+        let id1 = discovered_provider_id("OpenRouter Pro!", "https://openrouter.ai/api/v1/");
+        let id2 = discovered_provider_id("OpenRouter Pro!", "https://openrouter.ai/api/v1");
+        assert_eq!(id1, id2);
+        assert!(id1.starts_with("byo-openrouter-pro-"));
+        assert!(discovered_provider_id("   ", "https://x.example/v1").starts_with("byo-generic-"));
+    }
+
+    #[test]
+    fn retain_discovered_models_enforces_512_cap_while_preserving_keep_ids_and_registered_priority()
+    {
+        let mut raw = Vec::new();
+        for i in 0..530 {
+            raw.push(json!({"model_id": format!("text-embedding-extra-{i}")}));
+        }
+        raw.push(json!({"model_id": "keep-me-embedding"}));
+        raw.push(json!({"model_id": "gpt-5.4"}));
+        let official = vec![json!({"creator_id": "openai", "model_id": "gpt-5.4"})];
+
+        let retained = retain_discovered_models(&raw, &official, &["keep-me-embedding".into()]);
+        assert_eq!(retained.len(), 512);
+        let ids: BTreeSet<&str> = retained
+            .iter()
+            .filter_map(|r| r["model_id"].as_str())
+            .collect();
+        assert!(ids.contains("keep-me-embedding"));
+        assert!(ids.contains("gpt-5.4"));
+    }
+
+    #[test]
+    fn build_discovered_and_local_provider_bundles_validate_and_reconcile_identities() {
+        let official = vec![json!({
+            "creator_id": "openai",
+            "model_id": "gpt-5.4",
+            "display_name": "GPT 5.4",
+            "capabilities": ["chat", "vision"],
+            "context_window": 128_000,
+            "quality_rank": 95
+        })];
+
+        // Empty models list rejected with discovered_provider_models_empty.
+        let empty_err = build_discovered_provider_bundle(
+            &json!("byo-acme"),
+            &json!("Acme"),
+            &json!("acme"),
+            &json!("https://api.acme.example/v1"),
+            &json!([]),
+            &json!("openai"),
+            &official,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(empty_err.kind, "discovered_provider_models_empty");
+
+        let bundle = build_discovered_provider_bundle(
+            &json!("byo-acme"),
+            &json!("Acme"),
+            &json!("acme"),
+            &json!("https://api.acme.example/v1/"),
+            &json!([
+                {"model_id": "gpt-5.4"},
+                {"model_id": "custom-unlisted"},
+            ]),
+            &json!("openai"),
+            &official,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(bundle["provider"]["provider_id"], "byo-acme");
+        assert_eq!(
+            bundle["connections"][0]["base_url"],
+            "https://api.acme.example/v1"
+        );
+        let offerings = bundle["offerings"].as_array().unwrap();
+        assert_eq!(offerings.len(), 2);
+        assert!(offerings.iter().any(|o| {
+            o["identity_state"] == "confirmed" && o["model"]["model_id"] == "gpt-5.4"
+        }));
+        assert!(offerings.iter().any(|o| {
+            o["identity_state"] == "pending_identity" && o["pending_model_id"] == "custom-unlisted"
+        }));
+
+        // Local provider bundle rejects blank base_url and succeeds with local_identity credential.
+        let bad_local = build_local_provider_bundle(
+            &json!("local-ollama"),
+            &json!("Ollama"),
+            &json!("   "),
+            &json!([{"model_id": "llama3"}]),
+        )
+        .unwrap_err();
+        assert_eq!(bad_local.kind, "local_provider_invalid");
+        assert_eq!(bad_local.field, "base_url");
+
+        let local_bundle = build_local_provider_bundle(
+            &json!("local-ollama"),
+            &json!("Ollama"),
+            &json!("http://127.0.0.1:11434/v1/"),
+            &json!([{"model_id": "llama3", "context_window": 32768}]),
+        )
+        .unwrap();
+        assert_eq!(local_bundle["credentials"][0]["kind"], "local_identity");
+        assert_eq!(
+            local_bundle["connections"][0]["base_url"],
+            "http://127.0.0.1:11434/v1"
+        );
+    }
+
+    #[test]
+    fn remove_provider_resources_and_managed_lifecycle_cascade_cleanly_and_preserve_siblings() {
+        let doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 2,
+            "creators": [{"creator_id": "openai", "name": "OpenAI"}],
+            "models": [{
+                "creator_id": "openai",
+                "model_id": "gpt-5.4",
+                "display_name": "GPT 5.4",
+                "capabilities": ["chat"],
+                "context_window": 128_000,
+                "quality_rank": 90
+            }],
+            "providers": [
+                {"provider_id": "prov-a", "name": "Prov A", "scope": "owner"},
+                {"provider_id": "prov-b", "name": "Prov B", "scope": "owner"},
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-a", "provider_id": "prov-a", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa-b", "provider_id": "prov-b", "enabled": true, "quota_policy": {}},
+            ],
+            "connections": [
+                {"connection_id": "c-a", "provider_access_id": "pa-a", "base_url": "https://a.example/v1", "protocol": "openai", "enabled": true, "extra_headers": {}},
+                {"connection_id": "c-b", "provider_access_id": "pa-b", "base_url": "https://b.example/v1", "protocol": "openai", "enabled": true, "extra_headers": {}},
+            ],
+            "credentials": [
+                {
+                    "credential_id": "k-a",
+                    "provider_access_id": "pa-a",
+                    "kind": "api_key",
+                    "secret_reference": "mrs_a",
+                    "enabled": true,
+                    "quota_policy": {},
+                    "authorization": {"connection_ids": ["c-a"], "models": [{"creator_id": "openai", "model_id": "gpt-5.4"}]}
+                },
+                {
+                    "credential_id": "k-b",
+                    "provider_access_id": "pa-b",
+                    "kind": "api_key",
+                    "secret_reference": "mrs_b",
+                    "enabled": true,
+                    "quota_policy": {},
+                    "authorization": {"connection_ids": ["c-b"], "models": [{"creator_id": "openai", "model_id": "gpt-5.4"}]}
+                },
+            ],
+            "offerings": [
+                {"offering_id": "o-a", "provider_access_id": "pa-a", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-5.4"}, "capabilities": ["chat"], "context_window": 128_000, "enabled": true},
+                {"offering_id": "o-b", "provider_access_id": "pa-b", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-5.4"}, "capabilities": ["chat"], "context_window": 128_000, "enabled": true},
+            ],
+            "deployments": [
+                {"deployment_id": "d-a", "offering_id": "o-a", "connection_id": "c-a", "wire_model_id": "gpt-5.4", "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-b", "offering_id": "o-b", "connection_id": "c-b", "wire_model_id": "gpt-5.4", "identity_confidence": "high", "probe_status": "passed"},
+            ]
+        });
+
+        let (pruned, removed_refs) = remove_provider_resources(&doc, "prov-a");
+        assert_eq!(removed_refs, vec!["mrs_a".to_owned()]);
+        assert_eq!(pruned["providers"].as_array().unwrap().len(), 1);
+        assert_eq!(pruned["providers"][0]["provider_id"], "prov-b");
+        assert_eq!(pruned["connections"].as_array().unwrap().len(), 1);
+        assert_eq!(pruned["credentials"].as_array().unwrap().len(), 1);
+        assert_eq!(pruned["offerings"].as_array().unwrap().len(), 1);
+        assert_eq!(pruned["deployments"].as_array().unwrap().len(), 1);
+
+        assert_eq!(
+            unreferenced_secret_references(&pruned, &["mrs_a".into(), "mrs_b".into()]),
+            vec!["mrs_a".to_owned()]
+        );
+
+        // prepare_managed_provider_deletion normalizes cleanly and bumps revision.
+        let deletion = prepare_managed_provider_deletion(
+            &doc,
+            "prov-a",
+            3,
+            &crate::model_defaults::ModelDefaultsTable::default(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(deletion["changed"], true);
+        assert_eq!(deletion["removed_secret_references"], json!(["mrs_a"]));
+        assert_eq!(deletion["candidate"]["revision"], 3);
+        assert_eq!(
+            deletion["candidate"]["providers"].as_array().unwrap().len(),
+            1
+        );
+    }
 }

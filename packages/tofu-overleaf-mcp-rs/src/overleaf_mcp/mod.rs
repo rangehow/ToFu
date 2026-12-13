@@ -102,3 +102,88 @@ pub fn dispatch(op: &str, payload: &Value) -> RpcResult<Value> {
         ))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dispatch_routes_every_domain_family_and_refuses_unknown_ops() {
+        // Every registered op uses the overleaf_mcp. prefix, is unique, and is routed by dispatch().
+        // Pass NUL-byte root/path sentinels so filesystem ops fail fast without creating files.
+        let probe_payload = json!({"root": "\0", "path": "\0"});
+        let mut seen = std::collections::BTreeSet::new();
+        for full_name in OPS {
+            let short = full_name
+                .strip_prefix("overleaf_mcp.")
+                .expect("OPS entries must start with overleaf_mcp.");
+            assert!(
+                seen.insert(short),
+                "duplicate op name registered in OPS: {short}"
+            );
+            if let Err(err) = dispatch(short, &probe_payload) {
+                assert_ne!(
+                    err.message,
+                    format!("unknown overleaf_mcp op: {short}"),
+                    "OPS entry {full_name} is missing from dispatch()"
+                );
+            }
+        }
+        assert!(
+            seen.contains("contract_definition")
+                && seen.contains("transport_validate_origins")
+                && seen.contains("export_validate_config")
+                && seen.contains("git_ops_tools")
+                && seen.contains("git_workspace_plan_sweep")
+                && seen.contains("writes_validate_path")
+                && seen.contains("server_parse_origins"),
+            "OPS must cover every domain family"
+        );
+
+        // Contract family routing
+        let main = dispatch("compiled_main_file", &json!({"line": "**paper.tex"})).unwrap();
+        assert_eq!(main, json!("paper.tex"));
+
+        // Transport family routing
+        let origins = dispatch(
+            "transport_validate_origins",
+            &json!({"base_url": "https://overleaf.example"}),
+        )
+        .unwrap();
+        assert_eq!(origins["origin"], json!(["https", "overleaf.example", 443]));
+
+        // Export family routing
+        let cfg = dispatch("export_validate_config", &json!({"cache_bytes": 1024})).unwrap();
+        assert_eq!(cfg, json!({"ok": true}));
+
+        // Git ops & workspace routing
+        let argv = dispatch(
+            "git_push_argv",
+            &json!({"working_tree_dir": "/tmp/w", "commit": "a", "target": "refs/heads/main"}),
+        )
+        .unwrap();
+        assert_eq!(argv[0], json!("git"));
+        let err_class = dispatch(
+            "git_worker_classify_error",
+            &json!({"is_memory_error": true, "message": "oom"}),
+        )
+        .unwrap();
+        assert_eq!(err_class, json!("git_memory_limit"));
+
+        // Writes & server routing
+        let path = dispatch("writes_validate_path", &json!({"value": "sec/a.tex"})).unwrap();
+        assert_eq!(path, json!("sec/a.tex"));
+        let parsed = dispatch(
+            "server_parse_origins",
+            &json!({"raw": "https://a.test, https://b.test"}),
+        )
+        .unwrap();
+        assert_eq!(parsed, json!(["https://a.test", "https://b.test"]));
+
+        // Unknown op is refused with typed ValueError.
+        let err = dispatch("no_such_op", &json!({})).unwrap_err();
+        assert_eq!(err.error_type, "ValueError");
+        assert_eq!(err.message, "unknown overleaf_mcp op: no_such_op");
+    }
+}

@@ -45,7 +45,10 @@ impl Run {
             .expect("on_exit within the deadline");
         // Exactly once, after the last chunk.
         assert!(
-            self.exit.recv_timeout(Duration::from_millis(300)).is_err(),
+            matches!(
+                self.exit.recv_timeout(Duration::from_millis(300)),
+                Err(mpsc::RecvTimeoutError::Disconnected | mpsc::RecvTimeoutError::Timeout)
+            ),
             "on_exit called twice"
         );
         assert_eq!(
@@ -254,13 +257,37 @@ fn cancel_terminates_the_tree_and_settles() {
     let tag = unique_tag("cancel");
     let cancel = Stop::new();
     let trigger = cancel.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(700));
-        trigger.set();
+    let (base_chunk, on_exit, run) = sinks();
+    let seen_stdout = Arc::new(Mutex::new(String::new()));
+    let on_chunk: ChunkSink = Arc::new(move |stream: &str, data: String| {
+        base_chunk(stream, data.clone());
+        if stream == "stdout" {
+            let mut acc = seen_stdout.lock().unwrap();
+            acc.push_str(&data);
+            if acc.contains("READY") {
+                trigger.set();
+            }
+        }
     });
-    let (outcome, _) = execute(
-        json!({"command": format!("export {tag}; setsid sleep 600 & sleep 600")}),
-        cancel,
+    let started = Instant::now();
+    // The detached setsid child emits READY before blocking on sleep, so cancel
+    // fires deterministically once both processes in the tree are live.
+    let params = json!({
+        "command": format!(
+            "export {tag}; setsid sh -c 'echo READY; exec sleep 600' & exec sleep 600"
+        )
+    });
+    start_local_run("cmd-cancel", &params, on_chunk, on_exit, cancel).expect("accepted");
+    let outcome = run.outcome();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "cancellation took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        run.joined("stdout").contains("READY"),
+        "expected READY sentinel before cancel, got stdout={:?}",
+        run.joined("stdout")
     );
     assert_eq!(outcome["cancelled"], true, "{outcome}");
     assert_eq!(outcome["timed_out"], false);
@@ -296,16 +323,20 @@ fn zero_timeout_and_relative_cwd() {
     let outcome = run.outcome();
     assert_eq!(outcome["timed_out"], true);
     let (on_chunk, on_exit, _) = sinks();
-    assert!(start_streamed_command(
+    let err = start_streamed_command(
         "ls",
         Path::new("."),
         Some(-1.0),
         None,
         on_chunk,
         on_exit,
-        Stop::new()
+        Stop::new(),
     )
-    .is_err());
+    .expect_err("negative timeout must be refused");
+    assert_eq!(
+        err,
+        "Command timeout must be nonnegative and finite or None"
+    );
 }
 
 #[test]

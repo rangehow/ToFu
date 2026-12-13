@@ -86,6 +86,7 @@ mod oauth_codex_store;
 mod oauth_device;
 pub mod oauth_ext;
 mod oauth_flow;
+pub(crate) mod oauth_live_quota;
 pub mod oauth_local_tokens;
 pub mod oauth_reachability;
 pub mod orchestrations;
@@ -271,6 +272,7 @@ pub struct NativeRoutes {
     knowledge_enrichment_wake: Option<(i64, Arc<tokio::sync::Notify>)>,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
     gdrive_transport: Option<Arc<dyn gdrive::GdriveTransport>>,
+    cloud_drive_transport: Option<Arc<dyn resources_hub::CloudDriveTransport>>,
     remote_access_supervisor: Option<Arc<remote_access::RemoteAccessSupervisor>>,
     cloudflared_installer: Option<Arc<remote_access::CloudflaredInstaller>>,
     oauth_reachability: Option<Arc<dyn oauth_reachability::OAuthReachability>>,
@@ -278,6 +280,7 @@ pub struct NativeRoutes {
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
     oauth_device: oauth_device::Flights,
     oauth_flows: oauth_flow::OAuthFlows,
+    pub(crate) oauth_live_quota: oauth_live_quota::OAuthLiveQuotaCache,
     oauth_usage_cache: oauth_accounts::UsageCache,
     antigravity_installer: Option<Arc<oauth::AntigravityInstaller>>,
     opencode_installer: Option<Arc<oauth::OpencodeInstaller>>,
@@ -287,6 +290,7 @@ pub struct NativeRoutes {
     push_hub: Option<Arc<PushHub>>,
     wake_broker: Option<Arc<ConversationWakeBroker>>,
     office_reports: router::OfficeReports,
+    office_payroll_cache: router::OfficePayrollCache,
     pub(crate) browser_bridge: Option<Arc<dyn tofu_browser::bridge::BridgePort>>,
     motion_subtitle_tasks: Option<Arc<dyn motion::SubtitleTaskPort>>,
     presentation_page_html: Option<Arc<artifacts::PresentationPageHtml>>,
@@ -351,6 +355,7 @@ impl NativeRoutes {
             knowledge_enrichment_wake: None,
             colab_transport: None,
             gdrive_transport: None,
+            cloud_drive_transport: None,
             remote_access_supervisor: None,
             cloudflared_installer: None,
             oauth_reachability: None,
@@ -358,6 +363,7 @@ impl NativeRoutes {
             resource_endpoint_probe: None,
             oauth_device: oauth_device::Flights::default(),
             oauth_flows: oauth_flow::OAuthFlows::default(),
+            oauth_live_quota: oauth_live_quota::OAuthLiveQuotaCache::default(),
             oauth_usage_cache: oauth_accounts::UsageCache::default(),
             antigravity_installer: None,
             opencode_installer: None,
@@ -367,6 +373,7 @@ impl NativeRoutes {
             push_hub: None,
             wake_broker: None,
             office_reports: router::OfficeReports::default(),
+            office_payroll_cache: router::OfficePayrollCache::default(),
             browser_bridge: None,
             motion_subtitle_tasks: None,
             presentation_page_html: None,
@@ -440,8 +447,12 @@ impl NativeRoutes {
     }
 
     /// Attach the native conversation SSE wake broker so native conversation
-    /// mutations immediately wake active `/api/v4/conversation-events` streams.
+    /// mutations immediately wake active `/api/v4/conversation-events` streams
+    /// and durable commits wake active `/api/v4/tasks/{id}/stream` listeners.
     pub fn with_wake_broker(mut self: Arc<Self>, broker: Arc<ConversationWakeBroker>) -> Arc<Self> {
+        broker.add_scope_listener(Arc::new(|_scopes| {
+            tasks::wake_all_task_streams();
+        }));
         Arc::get_mut(&mut self)
             .expect("wake broker attaches before NativeRoutes is shared")
             .wake_broker = Some(broker);
@@ -565,6 +576,20 @@ impl NativeRoutes {
 
     pub fn gdrive_transport(&self) -> Option<Arc<dyn gdrive::GdriveTransport>> {
         self.gdrive_transport.clone()
+    }
+
+    pub fn with_cloud_drive_transport(
+        mut self: Arc<Self>,
+        transport: Arc<dyn resources_hub::CloudDriveTransport>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("Cloud drive transport attaches before routes are shared")
+            .cloud_drive_transport = Some(transport);
+        self
+    }
+
+    pub fn cloud_drive_transport(&self) -> Option<Arc<dyn resources_hub::CloudDriveTransport>> {
+        self.cloud_drive_transport.clone()
     }
 
     pub fn with_remote_access_supervisor(

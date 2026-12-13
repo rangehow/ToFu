@@ -1,0 +1,14 @@
+{
+  "agents_run": 1,
+  "elapsed": 1,
+  "finish_reason": "s",
+  "lifecycle_status": "s",
+  "ok": true,
+  "outcome": {},
+  "outcome_category": "s",
+  "requestId": "s",
+  "seq": 1,
+  "status": "s",
+  "stop_reason": "s",
+  "type": "flow_complete"
+}

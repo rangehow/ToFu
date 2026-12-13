@@ -551,7 +551,9 @@ mod tests {
             Err(ManuscriptResumeError::Unsupported)
         ));
         with_other_tools["capability_bindings"][0]["enabled"] = json!(false);
-        assert!(verify(11, &with_other_tools, &response_parts).is_ok());
+        let disabled_recovered = verify(11, &with_other_tools, &response_parts)
+            .expect("disabled literature binding does not block manuscript recovery");
+        assert_eq!(disabled_recovered["workspace"]["revision"], 8);
 
         assert!(matches!(
             verify(12, &workspace, &response_parts),

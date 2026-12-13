@@ -1218,21 +1218,18 @@ mod tests {
             ]}
         });
         let set = CompiledSchemaSet::compile(schemas.as_object().unwrap());
-        assert!(set
-            .decode(
-                "Node",
-                &json!({"value": "😀x", "next": {"value": "ab", "next": null}})
-            )
-            .is_ok());
-        assert!(set
-            .decode("Node", &json!({"value": "😀", "next": null}))
-            .is_err());
-        assert!(set
-            .decode("Union", &json!({"type": "text", "payload": "hi"}))
-            .is_ok());
-        assert!(set
-            .decode("Union", &json!({"type": "text", "payload": 42}))
-            .is_err());
+        let node_ok = json!({"value": "😀x", "next": {"value": "ab", "next": null}});
+        assert_eq!(set.decode("Node", &node_ok), Ok(()));
+        assert_eq!(
+            set.decode("Node", &json!({"value": "😀", "next": null})),
+            Err(vec!["$.value: string is too short".to_owned()])
+        );
+        let union_ok = json!({"type": "text", "payload": "hi"});
+        assert_eq!(set.decode("Union", &union_ok), Ok(()));
+        assert_eq!(
+            set.decode("Union", &json!({"type": "text", "payload": 42})),
+            Err(vec!["$: expected exactly one variant".to_owned()])
+        );
     }
 
     #[test]

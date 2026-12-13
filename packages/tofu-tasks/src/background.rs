@@ -617,4 +617,190 @@ mod tests {
             true
         );
     }
+
+    #[test]
+    fn wrap_for_record_and_completion_envelope_handle_empty_and_truncation() {
+        let wrapped = wrap_for_record("echo hi", "/tmp/a b/out.log", "/tmp/err's.log", "/tmp/exit");
+        assert_eq!(
+            wrapped,
+            "( echo hi\n) > '/tmp/a b/out.log' 2> '/tmp/err'\"'\"'s.log'; printf %s \"$?\" > /tmp/exit"
+        );
+
+        let empty_env =
+            build_background_completion_envelope("bg_0123456789ab", "ls -la", "", &Value::Null);
+        assert_eq!(
+            background_completion_body("bg_0123456789ab", empty_env["payload"].as_str().unwrap()),
+            Some("$ ls -la\n\n[no result returned]")
+        );
+        assert_eq!(empty_env["record"]["resultTruncated"], false);
+
+        let huge = "x".repeat(2500);
+        let trunc_env = build_background_completion_envelope(
+            "bg_0123456789ab",
+            "cat big",
+            &huge,
+            &json!({"exitCode": 0}),
+        );
+        assert_eq!(trunc_env["record"]["resultTruncated"], true);
+        assert_eq!(
+            trunc_env["record"]["resultPreview"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            2000
+        );
+        assert_eq!(trunc_env["record"]["exitCode"], 0);
+        assert_eq!(trunc_env["item"]["mode"], "background-command");
+        assert!(!is_background_command_id(&json!(123)));
+    }
+
+    #[test]
+    fn check_background_kill_outcomes_poll_sections_and_dashboard_cover_all_branches() {
+        // Not found with empty vs populated live commands.
+        let nf_empty =
+            format_check_background_result("bg_missing0000", &Value::Null, &[], 0.0, 60.0, "");
+        assert_eq!(nf_empty["found"], false);
+        assert_eq!(nf_empty["badge"], "error");
+        assert!(nf_empty["tool_content"]
+            .as_str()
+            .unwrap()
+            .contains("No background commands exist"));
+
+        let live: Vec<Value> = (0..10)
+            .map(|i| json!({"command_id": format!("bg_{i:012x}"), "status": "running"}))
+            .collect();
+        let nf_list =
+            format_check_background_result("bg_missing0000", &Value::Null, &live, 0.0, 60.0, "");
+        assert!(nf_list["tool_content"]
+            .as_str()
+            .unwrap()
+            .contains("bg_000000000000 (running)"));
+        assert!(!nf_list["tool_content"]
+            .as_str()
+            .unwrap()
+            .contains("bg_000000000009"));
+
+        // Running with clamped wait_s vs completed without output.
+        let running = format_check_background_result(
+            "bg_000000000001",
+            &json!({"status": "running", "elapsed_s": 12, "command": "cargo build"}),
+            &[],
+            120.0,
+            60.0,
+            "Poll again later.",
+        );
+        assert_eq!(running["completed"], false);
+        assert_eq!(running["badge"], "running");
+        assert!(running["tool_content"]
+            .as_str()
+            .unwrap()
+            .contains("Waited 60s (wait_s clamped to 60s). Poll again later."));
+
+        let done_empty = format_check_background_result(
+            "bg_000000000001",
+            &json!({"status": "completed", "elapsed_s": null, "command": "true", "result": ""}),
+            &[],
+            0.0,
+            60.0,
+            "",
+        );
+        assert_eq!(done_empty["completed"], true);
+        assert_eq!(done_empty["badge"], "done");
+        assert_eq!(done_empty["snippet"], "completed");
+        assert!(done_empty["tool_content"]
+            .as_str()
+            .unwrap()
+            .contains("(no output)"));
+
+        // Every kill handle branch across command / swarm / task / unknown.
+        assert_eq!(
+            format_kill_handle_outcome("bg_1", "command", "completed", true, false),
+            json!({"line": "bg_1: already finished.", "killed": false})
+        );
+        assert_eq!(
+            format_kill_handle_outcome("bg_1", "command", "running", false, false),
+            json!({"line": "bg_1: could not be killed.", "killed": false})
+        );
+        assert_eq!(
+            format_kill_handle_outcome("a1", "swarm", "failed", true, false),
+            json!({"line": "a1: already finished (failed).", "killed": false})
+        );
+        assert_eq!(
+            format_kill_handle_outcome("a1", "swarm", "pending", false, true),
+            json!({"line": "a1: cancelled before it started (swarm agent).", "killed": true})
+        );
+        assert_eq!(
+            format_kill_handle_outcome("a1", "swarm", "", false, false)["killed"],
+            false
+        );
+        assert_eq!(
+            format_kill_handle_outcome("a1", "swarm", "retrying", true, false)["killed"],
+            true
+        );
+        assert_eq!(
+            format_kill_handle_outcome("a1", "swarm", "running", false, false)["killed"],
+            false
+        );
+        assert_eq!(
+            format_kill_handle_outcome("t1", "task", "running", true, false)["killed"],
+            false
+        );
+        assert_eq!(
+            format_kill_handle_outcome("u1", "unknown", "", false, false)["killed"],
+            false
+        );
+
+        // coerce_wait_s & normalize_poll_ids edge cases.
+        assert_eq!(normalize_poll_ids(&Value::Null), Vec::<String>::new());
+        assert_eq!(
+            normalize_poll_ids(&json!({"agent_id": "a1", "assignment_ids": [null, 7, "a1"]})),
+            vec!["a1".to_string(), "7".to_string()]
+        );
+        assert_eq!(
+            coerce_wait_s(&json!({"timeout_seconds": "12.5"}), 60.0),
+            12.5
+        );
+        assert_eq!(coerce_wait_s(&json!({"wait_s": true}), 60.0), 1.0);
+        assert_eq!(coerce_wait_s(&json!({"wait_s": false}), 60.0), 0.0);
+        assert_eq!(coerce_wait_s(&json!({"wait_s": "NaN"}), 60.0), 0.0);
+
+        // format_poll_command_section running with admission, wait_ended_text, and wait cap advice.
+        assert_eq!(
+            format_poll_command_section(&Value::Null, false, None, None),
+            ""
+        );
+        let sec_adm = format_poll_command_section(
+            &json!({"command_id": "bg_2", "status": "pending", "elapsed_s": 3, "admission": "waiting slot", "command": "make"}),
+            true,
+            None,
+            Some("Keep polling."),
+        );
+        assert!(sec_adm.contains("not started (elapsed 3s): waiting slot."));
+        assert!(sec_adm.contains("Wait cap reached. Keep polling."));
+
+        let sec_ended = format_poll_command_section(
+            &json!({"command_id": "bg_2", "status": "running", "elapsed_s": 5, "command": "make"}),
+            true,
+            Some("Stopped waiting due to steer."),
+            None,
+        );
+        assert!(sec_ended.contains("Stopped waiting due to steer."));
+
+        // Dashboard includes active commands, running swarm agents (skips terminal), and tasks.
+        let dash = format_poll_dashboard(
+            &[
+                json!({"command_id": "bg_1", "status": "running", "elapsed_s": 4, "conv_id": "conv12345678", "command": "cargo check"}),
+            ],
+            &[
+                json!({"agent_id": "ag_done", "status": "completed", "role": "reviewer"}),
+                json!({"agent_id": "ag_live", "status": "running", "role": "tester", "objective": "run tests"}),
+            ],
+            &[json!({"id": "task_1", "elapsed": 9, "conv_id": ""})],
+        );
+        assert!(dash.contains("- bg_1 [command, running, 4s, conv conv1234] cargo check"));
+        assert!(!dash.contains("ag_done"));
+        assert!(dash.contains("- ag_live [swarm agent, running, role=tester] run tests"));
+        assert!(dash.contains("- task_1 [task, running 9s] conversation ?"));
+    }
 }

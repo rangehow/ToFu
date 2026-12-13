@@ -40,8 +40,7 @@ These are schema files, not HTTP majors, and each pins its own version:
 `log_incident_v1`, `model_routing_v2`, `paper_build_v1`, `project_brain_v1`,
 `project_file_receipts_v1`, `provider_offering_recipe_v1`,
 `research_program_v1`, `research_progress_v1`, `research_record_v1`,
-`storage_operations_v1`, `tofudb_ir_v1`, `tofusql_catalog_v1`,
-`tool_result_query_v1`.
+`storage_operations_v1`, `tofudb_ir_v1`, `tool_result_query_v1`.
 
 A `_v2` here (e.g. `conversation_search_v2`, `model_routing_v2`) means *that
 domain's* schema is on its second revision — it does **not** mean there is a

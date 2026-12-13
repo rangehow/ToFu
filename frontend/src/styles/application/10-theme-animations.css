@@ -24,8 +24,8 @@
   75% { transform: rotate(2deg); }
 }
 @keyframes tofuPulseGlow {
-  0%, 100% { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent); }
-  50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent); }
+  0%, 100% { opacity: 0.75; transform: scale(1); }
+  50% { opacity: 1; transform: scale(1.03); }
 }
 @keyframes tofuDotBounce {
   0%, 80%, 100% { transform: translateY(0); }
@@ -36,16 +36,16 @@
   50% { opacity: 0; }
 }
 @keyframes tofuBreathing {
-  0%, 100% { opacity: 0.35; transform: scale(0.82); box-shadow: 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent); }
-  25% { opacity: 0.7; transform: scale(0.93); box-shadow: 0 0 5px color-mix(in srgb, var(--accent) 32%, transparent); }
-  50% { opacity: 1; transform: scale(1); box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 45%, transparent); }
-  75% { opacity: 0.7; transform: scale(0.93); box-shadow: 0 0 5px color-mix(in srgb, var(--accent) 32%, transparent); }
+  0%, 100% { opacity: 0.35; transform: scale(0.82); }
+  25% { opacity: 0.7; transform: scale(0.93); }
+  50% { opacity: 1; transform: scale(1); }
+  75% { opacity: 0.7; transform: scale(0.93); }
 }
 @keyframes tofuBreathingAmber {
-  0%, 100% { opacity: 0.3; transform: scale(0.82); box-shadow: 0 0 2px color-mix(in srgb, var(--warning-text) 18%, transparent); }
-  25% { opacity: 0.65; transform: scale(0.94); box-shadow: 0 0 5px color-mix(in srgb, var(--warning-text) 32%, transparent); }
-  50% { opacity: 1; transform: scale(1.05); box-shadow: 0 0 10px color-mix(in srgb, var(--warning-text) 45%, transparent); }
-  75% { opacity: 0.65; transform: scale(0.94); box-shadow: 0 0 5px color-mix(in srgb, var(--warning-text) 32%, transparent); }
+  0%, 100% { opacity: 0.3; transform: scale(0.82); }
+  25% { opacity: 0.65; transform: scale(0.94); }
+  50% { opacity: 1; transform: scale(1.05); }
+  75% { opacity: 0.65; transform: scale(0.94); }
 }
 @keyframes tofuSparkle {
   0%, 100% { opacity: 0.4; transform: translateY(-50%) scale(1); }

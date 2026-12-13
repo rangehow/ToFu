@@ -442,3 +442,208 @@ pub fn opt_f64(payload: &Value, key: &str) -> Option<f64> {
         .get(key)
         .and_then(|v| if v.is_boolean() { None } else { v.as_f64() })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct ScopedDir(PathBuf);
+
+    impl ScopedDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tofu-rvm-common-{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir).expect("create tempdir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScopedDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    #[test]
+    fn shlex_quote_join_and_py_repr_handle_metacharacters_and_controls() {
+        assert_eq!(shlex_quote(""), "''");
+        assert_eq!(
+            shlex_quote("plain_path-1.0/a:b=c@d+e%f,g"),
+            "plain_path-1.0/a:b=c@d+e%f,g"
+        );
+        assert_eq!(shlex_quote("hello world"), "'hello world'");
+        assert_eq!(shlex_quote("it's"), "'it'\"'\"'s'");
+        assert_eq!(shlex_quote("$(rm -rf /)"), "'$(rm -rf /)'");
+        assert_eq!(
+            shlex_join(&["qemu-system-x86_64", "-name", "a b", "o'clock"]),
+            "qemu-system-x86_64 -name 'a b' 'o'\"'\"'clock'"
+        );
+
+        assert_eq!(py_repr_str("hello"), "'hello'");
+        assert_eq!(py_repr_str("it's"), "\"it's\"");
+        assert_eq!(py_repr_str("a'b\"c"), "'a\\'b\"c'");
+        assert_eq!(
+            py_repr_str("a\\b\n\r\t\x01\x7f"),
+            "'a\\\\b\\n\\r\\t\\x01\\x7f'"
+        );
+    }
+
+    #[test]
+    fn canonical_json_and_sha256_digests_are_key_order_invariant_and_verified() {
+        let a = json!({"b": 1, "a": [{"y": 2, "x": 3}]});
+        let b = json!({"a": [{"x": 3, "y": 2}], "b": 1});
+        assert_eq!(
+            canonical_json_string(&a).unwrap(),
+            r#"{"a":[{"x":3,"y":2}],"b":1}"#
+        );
+        assert_eq!(canonical_sha256(&a).unwrap(), canonical_sha256(&b).unwrap());
+
+        let abc_sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(sha256_bytes(b"abc"), abc_sha256);
+        assert_eq!(
+            verify_hex_sha256(&format!("sha256:{}", abc_sha256.to_uppercase()), "image").unwrap(),
+            abc_sha256
+        );
+        let bad_hex = verify_hex_sha256("sha256:short", "image").expect_err("short sha256");
+        assert_eq!(bad_hex.error_type, "ValueError");
+        assert_eq!(
+            bad_hex.message,
+            "image SHA-256 must contain exactly 64 hexadecimal digits"
+        );
+
+        let dir = ScopedDir::new("digest");
+        let file = dir.0.join("sample.bin");
+        atomic_write_private_bytes(&file, b"abc", false, Some("tok")).expect("atomic write");
+        assert_eq!(sha256_file(&file).unwrap(), abc_sha256);
+        assert_eq!(sha512_file(&file).unwrap().len(), 128);
+        assert_eq!(
+            verify_file_sha256(&file, abc_sha256, "artifact").unwrap(),
+            abc_sha256
+        );
+        let mismatch =
+            verify_file_sha256(&file, &"0".repeat(64), "artifact").expect_err("digest mismatch");
+        assert_eq!(mismatch.error_type, "ValueError");
+        assert_eq!(mismatch.message, "artifact SHA-256 mismatch");
+
+        let json_path = dir.0.join("nested").join("receipt.json");
+        atomic_write_private_json(&json_path, &a, true, false).expect("atomic json write");
+        let content = fs::read_to_string(&json_path).unwrap();
+        assert!(content.ends_with('\n'));
+        assert!(content.find("\"a\"").unwrap() < content.find("\"b\"").unwrap());
+        let mode = fs::metadata(&json_path).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn posix_normalization_private_dir_and_regular_file_checks_enforce_security_bounds() {
+        assert_eq!(normalize_posix_lexical(""), ".");
+        assert_eq!(normalize_posix_lexical("///a/./b//"), "/a/b");
+        assert_eq!(normalize_posix_lexical("//server/share"), "//server/share");
+        assert_eq!(normalize_posix_lexical("a/../b"), "a/../b");
+        assert!(has_parent_dir(Path::new("/a/../b")));
+        assert!(!has_parent_dir(Path::new("/a/b")));
+
+        assert_eq!(expand_user("~", Some("/h")), PathBuf::from("/h"));
+        assert_eq!(expand_user("~/x", Some("/h")), PathBuf::from("/h/x"));
+        assert_eq!(
+            make_absolute(Path::new("rel"), Some("/base")),
+            PathBuf::from("/base/rel")
+        );
+
+        let dir = ScopedDir::new("sec");
+        let priv_dir = dir.0.join("priv");
+        mkdir_p_mode(&priv_dir, 0o700).expect("mkdir 0700");
+        let uid = fs::metadata(&priv_dir).unwrap().uid();
+
+        let checked = check_existing_private_dir(
+            &priv_dir.to_string_lossy(),
+            None,
+            Some(uid),
+            "root",
+            None,
+            None,
+        )
+        .expect("private dir valid");
+        assert_eq!(checked, fs::canonicalize(&priv_dir).unwrap());
+
+        // Symlink rejected.
+        let link = dir.0.join("link");
+        symlink(&priv_dir, &link).unwrap();
+        let sym_err = check_existing_private_dir(
+            &link.to_string_lossy(),
+            None,
+            Some(uid),
+            "root",
+            None,
+            None,
+        )
+        .expect_err("symlink refused");
+        assert_eq!(sym_err.error_type, "ValueError");
+        assert!(sym_err.message.contains("must not be a symbolic link"));
+
+        // Wrong owner or group-accessible permissions rejected.
+        let uid_err = check_existing_private_dir(
+            &priv_dir.to_string_lossy(),
+            None,
+            Some(uid.wrapping_add(1)),
+            "root",
+            None,
+            None,
+        )
+        .expect_err("wrong uid refused");
+        assert_eq!(uid_err.error_type, "PermissionError");
+
+        fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let mode_err = check_existing_private_dir(
+            &priv_dir.to_string_lossy(),
+            None,
+            Some(uid),
+            "root",
+            None,
+            None,
+        )
+        .expect_err("0755 dir refused");
+        assert_eq!(mode_err.error_type, "PermissionError");
+
+        // Regular file vs directory check.
+        let reg = dir.0.join("regular.txt");
+        fs::write(&reg, b"ok").unwrap();
+        assert_eq!(
+            checked_regular_file(&reg.to_string_lossy(), None, "cfg").unwrap(),
+            fs::canonicalize(&reg).unwrap()
+        );
+        let not_file = checked_regular_file(&dir.0.to_string_lossy(), None, "cfg")
+            .expect_err("dir is not regular file");
+        assert_eq!(not_file.error_type, "ValueError");
+        assert!(not_file.message.contains("must be a regular file"));
+
+        // Payload extractors reject booleans for numeric fields.
+        let payload = json!({"s": "ok", "b": true, "i": 5, "f": 2.5});
+        assert_eq!(req_str(&payload, "s").unwrap(), "ok");
+        assert_eq!(
+            req_str(&payload, "missing").unwrap_err().message,
+            "missing string field 'missing'"
+        );
+        assert_eq!(opt_i64(&payload, "b"), None);
+        assert_eq!(opt_i64(&payload, "i"), Some(5));
+        assert_eq!(opt_u32(&payload, "i"), Some(5));
+        assert_eq!(opt_f64(&payload, "b"), None);
+        assert_eq!(opt_f64(&payload, "f"), Some(2.5));
+        assert!(opt_bool(&payload, "b", false));
+        assert!(!opt_bool(&payload, "missing", false));
+        assert_eq!(
+            resolve_non_strict(&dir.0.join("missing/nested/leaf")),
+            fs::canonicalize(&dir.0)
+                .unwrap()
+                .join("missing/nested/leaf")
+        );
+    }
+}

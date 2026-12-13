@@ -8,7 +8,7 @@
 .rich-data-chart-label { fill: var(--text-primary); font-size: var(--font-size-sm); }
 .rich-data-chart-slice-label { fill: var(--bg-primary); stroke: var(--text-primary); stroke-width: var(--control-edge-inset); paint-order: stroke; font-weight: var(--weight-semibold); }
 .rich-data-chart-mark { fill: currentColor; stroke: var(--bg-primary); stroke-width: var(--control-edge-inset); vector-effect: non-scaling-stroke; }
-.rich-data-chart-line { fill: none; stroke: currentColor; stroke-width: var(--space-0-5); vector-effect: non-scaling-stroke; }
+.rich-data-chart-line { fill: none; stroke: currentColor; stroke-width: calc(2 * var(--control-edge-inset)); vector-effect: non-scaling-stroke; }
 .rich-data-chart-paint-0 { color: var(--accent); }
 .rich-data-chart-paint-1 { color: var(--success-text); }
 .rich-data-chart-paint-2 { color: var(--warning-text); }

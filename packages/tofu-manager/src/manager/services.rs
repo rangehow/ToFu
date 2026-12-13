@@ -266,3 +266,263 @@ impl LifecycleManager {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_binaries::{PreparedBinary, PreparedRuntime};
+    use crate::server_binary::PreparedServer;
+    use std::fs::OpenOptions;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    struct ScratchManager {
+        dir: PathBuf,
+        mgr: Arc<LifecycleManager>,
+    }
+
+    impl ScratchManager {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tofu-services-{label}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).expect("clean prior scratch");
+            }
+            std::fs::create_dir_all(dir.join("data")).expect("create data dir");
+            std::fs::write(dir.join("data/.keep"), "")
+                .expect("populate data dir for intree layout");
+            std::fs::write(dir.join(".env"), "TOFU_DATA_LAYOUT=intree\n").expect("write .env");
+            let mgr = LifecycleManager::new(&dir, dir.clone()).expect("construct manager");
+            Self { dir, mgr }
+        }
+    }
+
+    impl Drop for ScratchManager {
+        fn drop(&mut self) {
+            if self.dir.exists() {
+                std::fs::remove_dir_all(&self.dir).expect("cleanup scratch");
+            }
+        }
+    }
+
+    fn dummy_runtime(dir: &std::path::Path) -> PreparedRuntime {
+        PreparedRuntime {
+            server: PreparedServer {
+                binary: dir.join("tofu-server"),
+                sha256: "a".repeat(64),
+                source_revision: None,
+                fingerprints_path: dir.join("data/fingerprints.json"),
+            },
+            engine: PreparedBinary {
+                name: "tofu-engine",
+                binary: dir.join("tofu-engine"),
+                sha256: "b".repeat(64),
+            },
+            sql_authority: None,
+            source_revision: None,
+            source_root: None,
+            generation: "gen-test".into(),
+        }
+    }
+
+    #[test]
+    fn storage_retention_active_clears_stale_state_when_no_ready_host_exists() {
+        let fx = ScratchManager::new("retention");
+        let mut s = fx.mgr.lock();
+
+        // Empty retention is inactive.
+        assert!(!fx.mgr.storage_retention_active(&mut s));
+
+        // Stale retention with no live storage host clears itself and returns false.
+        s.state.insert(
+            "storageRetention".into(),
+            json!({"reason": "previous prep failed", "engineSha256": "deadbeef"}),
+        );
+        assert!(!fx.mgr.storage_retention_active(&mut s));
+        assert!(s.state.obj_of("storageRetention").is_empty());
+    }
+
+    #[test]
+    fn prepare_resident_services_refuses_missing_retained_host_and_unshared_execution() {
+        let fx = ScratchManager::new("prepare-refuse");
+        let runtime = dummy_runtime(&fx.dir);
+        let env = Env::new();
+
+        // Retaining storage without a ready host fails closed.
+        let retain_err = fx
+            .mgr
+            .prepare_resident_services(&env, false, true, Some(&runtime))
+            .unwrap_err();
+        assert_eq!(
+            retain_err,
+            "no ready storage host of this manager can be retained"
+        );
+
+        // Enabling execution when storage is external/disabled and no connection file exists fails closed.
+        let mut no_storage_env = Env::new();
+        no_storage_env.insert("TOFU_STORAGE_BACKEND".into(), "postgres".into());
+        no_storage_env.insert("DATABASE_URL".into(), "postgres://localhost/test".into());
+        let exec_err = fx
+            .mgr
+            .prepare_resident_services(&no_storage_env, true, false, Some(&runtime))
+            .unwrap_err();
+        assert_eq!(
+            exec_err,
+            "Independent execution requires a shared storage endpoint"
+        );
+    }
+
+    #[test]
+    fn ensure_resident_services_defers_on_foreign_storage_lease_and_stop_clears_retention() {
+        let fx = ScratchManager::new("lease-and-stop");
+        let mut s = fx.mgr.lock();
+
+        // Seed a storage record whose plan differs from prepared so storage_changes == true,
+        // and hold the OS flock on .storage-sidecar.lock with an offline_maintenance stamp.
+        let storage_dir = fx.mgr.storage_data_dir(&s);
+        std::fs::create_dir_all(&storage_dir).expect("create storage dir");
+        crate::json::write_private_atomic(
+            &fx.mgr.storage.state_path,
+            &json!({
+                "format": fx.mgr.storage.record_format(),
+                "projectPath": fx.mgr.project.to_string_lossy(),
+                "connectionFile": fx.mgr.storage.connection_path().to_string_lossy(),
+                "state": "stopped",
+                "plan": {"engine": "old"},
+            }),
+        )
+        .expect("write old storage record");
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(storage_dir.join(".storage-sidecar.lock"))
+            .expect("open storage lock");
+        lock_file.lock().expect("acquire exclusive flock");
+        std::fs::write(
+            storage_dir.join(".storage-sidecar-lease.json"),
+            json!({
+                "owner_kind": "offline_maintenance",
+                "owner_label": "SQLite deep clean",
+                "host": crate::procfs::hostname(),
+            })
+            .to_string(),
+        )
+        .expect("write lease stamp");
+
+        let prepared = Prepared {
+            environment: Env::new(),
+            storage_plan: Some(json!({"engine": "new"})),
+            execution_plan: None,
+            server: None,
+            runtime: None,
+        };
+        let err = fx
+            .mgr
+            .ensure_resident_services(&mut s, &prepared, false)
+            .unwrap_err();
+        match err {
+            SpawnError::StorageLeaseStillHeld(lease) => {
+                assert!(lease.truthy("held"));
+                assert_eq!(lease.str_of("kind"), "offline_maintenance");
+                assert_eq!(lease.str_of("label"), "SQLite deep clean");
+            }
+            SpawnError::Failed(other) => {
+                panic!("expected StorageLeaseStillHeld, got Failed({other})")
+            }
+        }
+        lock_file.unlock().expect("unlock flock explicitly");
+        drop(lock_file);
+
+        // stop_resident_services succeeds when idle and clears storageRetention.
+        s.state
+            .insert("storageRetention".into(), json!({"reason": "retained"}));
+        assert_eq!(fx.mgr.stop_resident_services(&mut s), Ok(()));
+        assert!(s.state.obj_of("storageRetention").is_empty());
+    }
+
+    #[test]
+    fn note_unclean_close_attributes_only_in_progress_restarts_and_front_door_env_composes() {
+        let fx = ScratchManager::new("unclean-and-front-door");
+        let mut s = fx.mgr.lock();
+
+        // In-progress restart records unclean closes.
+        s.state.insert(
+            "lastRestart".into(),
+            json!({"source": "deploy", "outcome": "started"}),
+        );
+        LifecycleManager::note_unclean_close(&mut s, "execution", "sigkill fallback");
+        LifecycleManager::note_unclean_close(&mut s, "native storage", "pipe eof");
+        let closes = s.state["lastRestart"]["uncleanCloses"]
+            .as_array()
+            .expect("uncleanCloses array");
+        assert_eq!(closes.len(), 2);
+        assert_eq!(closes[0]["service"], "execution");
+        assert_eq!(closes[0]["detail"], "sigkill fallback");
+        assert_eq!(closes[1]["service"], "native storage");
+
+        // Settled restart ignores subsequent unclean-close notes.
+        s.state["lastRestart"]["outcome"] = json!("completed");
+        LifecycleManager::note_unclean_close(&mut s, "execution", "ignored");
+        assert_eq!(
+            s.state["lastRestart"]["uncleanCloses"]
+                .as_array()
+                .expect("still 2")
+                .len(),
+            2
+        );
+
+        // Front-door env inherits connectionFile from storage record only when unset.
+        crate::json::write_private_atomic(
+            &fx.mgr.storage.state_path,
+            &json!({
+                "format": fx.mgr.storage.record_format(),
+                "projectPath": fx.mgr.project.to_string_lossy(),
+                "connectionFile": fx.mgr.storage.connection_path().to_string_lossy(),
+                "state": "ready",
+            }),
+        )
+        .expect("write storage record");
+        assert!(!fx.mgr.front_door_configured(&s));
+        let env_inherited = fx.mgr.current_front_door_env(&s);
+        assert_eq!(
+            env_inherited
+                .get("TOFU_STORAGE_CONNECTION_FILE")
+                .map(String::as_str),
+            Some(fx.mgr.storage.connection_path().to_string_lossy().as_ref())
+        );
+
+        // Malformed TOFU_FRONT_LISTEN surfaces explicit error from reconcile_front_door.
+        s.state.insert(
+            "serverEnv".into(),
+            json!({
+                "TOFU_FRONT_LISTEN": "bad-addr",
+                "TOFU_STORAGE_CONNECTION_FILE": "/explicit/conn.json",
+            }),
+        );
+        assert!(fx.mgr.front_door_configured(&s));
+        let env_explicit = fx.mgr.current_front_door_env(&s);
+        assert_eq!(
+            env_explicit
+                .get("TOFU_STORAGE_CONNECTION_FILE")
+                .map(String::as_str),
+            Some("/explicit/conn.json")
+        );
+        let fd_err = fx.mgr.reconcile_front_door(&mut s);
+        assert!(
+            fd_err.contains("TOFU_FRONT_LISTEN"),
+            "expected TOFU_FRONT_LISTEN error, got: {fd_err}"
+        );
+
+        // Clearing TOFU_FRONT_LISTEN clears remembered frontDoor record.
+        s.state.insert("serverEnv".into(), json!({}));
+        s.state
+            .insert("frontDoor".into(), json!({"pid": 999_999_999}));
+        assert_eq!(fx.mgr.reconcile_front_door(&mut s), "");
+        assert!(s.state.get("frontDoor").is_none());
+    }
+}

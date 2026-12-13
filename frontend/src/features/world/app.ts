@@ -1,33 +1,34 @@
-/** Tofu office: the game-led landing workspace inside the application shell. Composes the live read-only
- * sources, the office projection and its report events, the open-plan scene, the HUD, the person panel and
- * each opened person's journal (their deliverables projection), with one requestAnimationFrame-coalesced
- * render per change. A person or a document opens that person's brief: status, open owner questions,
- * progress and files, never the transcript (owner request 2026-11-18). A lead's open question is answered
- * in its card through the shared answer control; "answer in the conversation", a merged result's Turn and
- * "full conversation" leave the office for the classic view at that place. Esc closes the panel; arrows
- * and Enter work in the office.
- * Entry point: mountWorld (returns teardown and the route hook). */
+/** Tofu office: the game-led primary workspace inside the application shell. Composes the live read-only
+ * sources (teams, office facts, daily payroll, background swarms/commands, conversation catalog), the
+ * office projection and its report events, the open-plan canvas scene with interactive facilities, the
+ * HUD with live payroll ticker and quick launchers, the right-side dock (Brief, live docked Session chat,
+ * Company Payroll Ledger, Owner's Command Desk), and per-person deliverables journals, coalesced to one
+ * requestAnimationFrame per state change.
+ * Entry point: mountWorld (returns teardown, route hook, and docked-chat launcher). */
 import { t } from '../../i18n';
+import { iconHtml } from '../../icons';
 import { createButton } from '../../ui';
 import type { ChoicePorts } from '../../rich-response/choices';
 import { projectBrief, type TurnRef } from './brief';
+import { createOfficeDrawer, type DeskTab, type SessionsFilter } from './drawers';
 import { reportEvents } from './events';
-import { createHud, type PushState } from './hud';
+import { createHud, type HudChipKind, type PushState } from './hud';
 import { createWorldLive, type LiveTeam, type PushPort, type WorldLive } from './live';
 import { createJournals } from './journal';
 import { busyConversations, factQuestions, type FactsView } from './facts';
 import {
   busyOf, memberPerson, newestAssignments, projectOffice, type DeskDocument, type Office, type Person, type PersonLabels, type TeamInput,
 } from './model';
+import { indexPayroll, localIsoDate, payrollIncreases, type PayrollIndex } from './payroll';
 import { assignmentStatus } from '../project-coordination-graph';
 import { createOffice } from './office';
 import { createPanel, type PanelIdentity } from './panel';
-import type { OpenTarget } from './scene';
+import type { OfficeFacility, OpenTarget } from './scene';
 import { createDeliverableOpener, runtimeOpenPorts, type DeliverableOpener } from '../lead-deliverables/open';
 import { mergeDeliverable, reportDeliverable, type LeadDeliverable } from '../lead-deliverables/model';
 import { mountWorldEmptySurface } from '../../surfaces/world-empty';
 
-export type ConversationDock = 'closed' | 'brief';
+export type ConversationDock = 'closed' | 'brief' | 'chat' | 'payroll' | 'desk';
 /** What the world asks of the application shell; it never reaches into chat chrome itself. */
 export interface WorldShell {
   /** Leave the office for this person's whole conversation in the classic view, optionally at one Turn. */
@@ -35,6 +36,16 @@ export interface WorldShell {
   /** Leave the office for this person's conversation at one ask_human question, highlighted, with the
    * composer replying to it. */
   openQuestion(conversationId: string, question: { turnId: string; ordinal?: number; guidanceId: string }): void;
+  /** Suspend or resume the shared ConversationTurnStore transport while staying in #/world. */
+  setChatSuspended?(suspended: boolean): void;
+  /** Open a conversation inside the docked office chat column without leaving #/world. */
+  openDockedConversation?(conversationId: string, turn: TurnRef | null): void;
+  /** Open an ask_human question inside the docked office chat column without leaving #/world. */
+  openDockedQuestion?(conversationId: string, question: { turnId: string; ordinal?: number; guidanceId: string }): void;
+  /** Start a fresh conversation inside the docked office chat column. */
+  startNewChat?(): void;
+  /** Widen or restore the right dock column (`data-dock-wide`). */
+  setDockWide?(wide: boolean): void;
   /** The download address of a published file (artifact). */
   downloadUrl(artifactId: string): string;
   /** Ports of the shared answer control for one question's Turn (undefined: not answerable here). */
@@ -43,9 +54,16 @@ export interface WorldShell {
   confirmDefault(conversationId: string, guidanceId: string): Promise<void>;
   dock(mode: ConversationDock): void;
   classic(): void;
-  /** Optional first-run Studio Launchpad actions rendered on a clean empty office floor. */
+  /** Optional first-run Studio Launchpad & in-office shell launchers. */
   activateOffice?(): Promise<void> | void;
   openPaper?(): void;
+  openResources?(): void;
+  openSettings?(): void;
+  openCommandPalette?(): void;
+  openMyDay?(): void;
+  openProjectBrain?(projectPath?: string): void;
+  toggleDebug?(): void;
+  createProject?(): void;
   openSubscriptions?(): void;
   openEdition?(): void;
   readEditionTier?(): Promise<'self_hosted' | 'community' | 'pro' | 'lab' | 'enterprise' | null>;
@@ -96,22 +114,87 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   const labels: PersonLabels = {
     router: t('world.role.router'), watchdog: t('world.role.watchdog'), lead: team => t('world.role.lead', { team }),
   };
+
+  let dockMode: ConversationDock = 'closed';
+  let dockWide = false;
+  let activeConvId = '';
+  let activeConvTitle = '';
+  let activeConvProjectPath = '';
+  let deskTab: DeskTab = 'sessions';
+  let deskFilter: SessionsFilter = 'all';
+  let lastPayrollIndex: PayrollIndex | null = null;
+  const chipCycle = new Map<HudChipKind, number>();
+  const canDockChat = typeof shell.openDockedConversation === 'function';
+
   const scene = createOffice({ open: target => open(target) });
-  const hud = createHud({ classic: () => shell.classic(), openEdition: shell.openEdition });
+  const hud = createHud({
+    classic: () => shell.classic(),
+    openEdition: shell.openEdition,
+    openPayroll: () => openPayrollDrawer(),
+    openDesk: tab => openDeskDrawer(tab || 'sessions', 'all'),
+    newChat: shell.startNewChat ? () => startNewChatInOffice() : undefined,
+    focusChip: kind => handleChipClick(kind),
+    openCommandPalette: shell.openCommandPalette,
+    openPaper: shell.openPaper,
+    openMyDay: shell.openMyDay,
+    openResources: shell.openResources,
+    openSettings: shell.openSettings,
+  });
   if (shell.readEditionTier) {
     void shell.readEditionTier().then(tier => {
       if (tier) hud.setEditionBadge(tier);
     }).catch(() => {});
   }
   const journals = createJournals(live.deliverables, schedule);
+  const drawer = createOfficeDrawer({
+    openConversation: (conversationId, title, projectPath) => {
+      openDockedChat(conversationId, null, { title, projectPath });
+    },
+    openPersonBrief: personId => open({ kind: 'person', id: personId }),
+    openDocument: documentId => open({ kind: 'document', id: documentId }),
+    newChat: () => startNewChatInOffice(),
+    createProject: shell.createProject,
+    openResources: shell.openResources,
+    selectPayrollDate: date => {
+      live.readPayroll?.(date);
+      schedule();
+    },
+    refreshPayroll: () => {
+      live.readPayroll?.(live.state.payrollDate || localIsoDate(now()));
+      schedule();
+    },
+    refreshDesk: () => {
+      live.readConversations?.();
+      live.readActivity?.();
+      live.readPayroll?.();
+      schedule();
+    },
+    onDeskTabChange: tab => {
+      deskTab = tab;
+      if (tab === 'sessions') live.readConversations?.();
+      if (tab === 'harness') live.readActivity?.();
+      schedule();
+    },
+    onFilterChange: filter => {
+      deskFilter = filter;
+      schedule();
+    },
+  });
+
   const panel = createPanel({
     close: () => closePanel(),
     conversation: turn => {
-      const id = panel.person();
+      const id = panel.person() || activeConvId;
       if (id) shell.openConversation(id, turn);
     },
     answerPorts: decision => shell.answerPorts(decision.conversationId, decision.turn.turnId),
-    answerInChat: decision => shell.openQuestion(decision.conversationId, { ...decision.turn, guidanceId: decision.guidanceId }),
+    answerInChat: decision => {
+      if (shell.openDockedQuestion && canDockChat) {
+        openDockedQuestion(decision.conversationId, { ...decision.turn, guidanceId: decision.guidanceId });
+      } else {
+        shell.openQuestion(decision.conversationId, { ...decision.turn, guidanceId: decision.guidanceId });
+      }
+    },
     answered: decision => { answered.add(answerKey(decision.conversationId, decision.guidanceId)); schedule(); },
     open: item => { deliverables.open(item); },
     downloadUrl: artifactId => shell.downloadUrl(artifactId),
@@ -119,7 +202,56 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     retry: () => { if (activeJournal) journals.retry(activeJournal.id, activeJournal.path); },
     cancel: () => { if (activeJournal) journals.cancel(activeJournal.id, activeJournal.path); },
     confirmDefault: decision => shell.confirmDefault(decision.conversationId, decision.guidanceId),
+    setViewMode: canDockChat
+      ? mode => {
+          const id = panel.person();
+          if (!id) return;
+          if (mode === 'chat') openDockedChat(id, null);
+          else switchPersonToBrief(id);
+        }
+      : undefined,
+    openPayroll: () => openPayrollDrawer(),
+    openDesk: tab => openDeskDrawer(tab || 'sessions', 'all'),
+    openProjectBrain: shell.openProjectBrain
+      ? () => shell.openProjectBrain?.(activeConvProjectPath || undefined)
+      : undefined,
+    toggleDebug: shell.toggleDebug,
+    toggleWide: shell.setDockWide ? () => toggleWide() : undefined,
   });
+
+  // Subtle bottom-left floating camera & motion controls over the floor
+  const controls = document.createElement('div');
+  controls.className = 'w-stage-controls';
+  controls.setAttribute('role', 'toolbar');
+  controls.setAttribute('aria-label', t('world.stage.controls'));
+  const makeCtrl = (label: string, title: string, attr: string, onClick: () => void) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'w-stage-ctrl';
+    btn.textContent = label;
+    btn.title = title;
+    btn.setAttribute('aria-label', title);
+    btn.dataset[attr] = '';
+    btn.addEventListener('click', onClick);
+    controls.append(btn);
+    return btn;
+  };
+  let motionPaused = false;
+  makeCtrl('−', t('world.stage.zoomOut'), 'worldZoomOut', () => scene.zoomOut?.());
+  makeCtrl('1:1', t('world.stage.resetView'), 'worldResetView', () => scene.resetView?.());
+  makeCtrl('+', t('world.stage.zoomIn'), 'worldZoomIn', () => scene.zoomIn?.());
+  const motionBtn = makeCtrl('', t('world.stage.pauseMotion'), 'worldMotionToggle', () => {
+    motionPaused = !motionPaused;
+    scene.setMotionPaused?.(motionPaused);
+    motionBtn.innerHTML = iconHtml(motionPaused ? 'play' : 'clock');
+    const nextTitle = t(motionPaused ? 'world.stage.resumeMotion' : 'world.stage.pauseMotion');
+    motionBtn.title = nextTitle;
+    motionBtn.setAttribute('aria-label', nextTitle);
+    motionBtn.setAttribute('aria-pressed', String(motionPaused));
+  });
+  motionBtn.innerHTML = iconHtml('clock');
+  motionBtn.setAttribute('aria-pressed', 'false');
+
   const empty = document.createElement('div');
   empty.className = 'w-empty';
   let activatingOffice = false;
@@ -173,8 +305,8 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   factsAction.classList.add('w-loader-action');
   factsAction.dataset.officeFactsAction = '';
   loader.append(loaderTitle, loaderBar, loaderCount);
-  stage.append(scene.element, empty, loader);
-  root.append(hud.element, stage, panel.head, panel.body);
+  stage.append(scene.element, controls, empty, loader);
+  root.append(hud.element, stage, panel.head, panel.body, drawer.element);
 
   function schedule() { if (!frame) frame = requestAnimationFrame(render); }
 
@@ -190,7 +322,17 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     scene.setInsets({ top: 0, right: edge > box.left ? Math.max(0, box.right - edge) : 0, bottom: 0, left: 0 });
   }
   function dock(mode: ConversationDock) {
+    const prev = dockMode;
+    dockMode = mode;
+    if (prev !== 'chat' && mode === 'chat') shell.setChatSuspended?.(false);
+    else if (prev === 'chat' && mode !== 'chat') shell.setChatSuspended?.(true);
     shell.dock(mode);
+    syncInsets();
+  }
+  function toggleWide() {
+    dockWide = !dockWide;
+    shell.setDockWide?.(dockWide);
+    panel.setWide(dockWide);
     syncInsets();
   }
 
@@ -209,53 +351,282 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     const tone = person.emphasis || person.state;
     const state = t(tone === 'decision' ? 'world.state.asking' : tone === 'exception' ? 'world.state.exception'
       : tone === 'working' ? 'world.state.working' : tone === 'waiting' ? 'world.state.waiting' : 'world.state.idle');
-    return { team: person.role === 'worker' ? team?.name || '' : '', color: team?.color || '#d9b25f', state, tone };
+    return {
+      team: person.role === 'worker' ? team?.name || '' : '',
+      color: team?.color || '#d9b25f',
+      state,
+      tone,
+      wageCny: person.wageCny,
+      cacheSavingsCny: person.cacheSavingsCny,
+      primaryModel: person.primaryModel,
+      harness: person.harness,
+      isProject: team?.kind === 'project',
+    };
   }
 
   let panelFocus: DeskDocument['ref'] | undefined;
   let activeJournal: { id: string; path: string } | undefined;
   let briefSignature = '';
   /** Repaints the brief only when what it shows changed, so reading, focus and selection survive live updates. */
-  function showBrief(personId: string, force = false): boolean {
+  function showBrief(personId: string, force = false, viewMode: 'brief' | 'chat' = 'brief'): boolean {
     const person = personOf(personId);
     if (!person) return false;
-    const input = inputs.get(person.team);
-    const path = input?.reports?.projectPath || person.team;
-    if (activeJournal && (activeJournal.id !== personId || activeJournal.path !== path)) {
-      journals.close(activeJournal.id, activeJournal.path);
+    const teamInput = inputs.get(person.team);
+    const path = teamInput?.reports?.projectPath || person.team;
+    if (viewMode === 'brief') {
+      if (activeJournal && (activeJournal.id !== personId || activeJournal.path !== path)) {
+        journals.close(activeJournal.id, activeJournal.path);
+      }
+      activeJournal = { id: personId, path };
     }
-    activeJournal = { id: personId, path };
     const journal = journals.get(personId, path);
     // A report denial removes the report projection itself; the separate
     // deliverables read may still hold its old report row until a fresh read.
-    const visibleJournal = input?.reportsDenied && journal.items.some(item => item.kind === 'report')
+    const visibleJournal = teamInput?.reportsDenied && journal.items.some(item => item.kind === 'report')
       ? { ...journal, items: journal.items.filter(item => item.kind !== 'report') }
       : journal;
-    const brief = projectBrief(person, input, now(), panelFocus, visibleJournal);
+    const brief = projectBrief(person, teamInput, now(), panelFocus, visibleJournal);
     const who = identity(person);
-    const signature = JSON.stringify([brief, who, Math.floor(now() / 60_000)]);
+    const signature = JSON.stringify([viewMode, brief, who, Math.floor(now() / 60_000)]);
     if (!force && signature === briefSignature) return true;
     briefSignature = signature;
-    panel.render(brief, who, now());
+    panel.render(brief, who, now(), viewMode);
     return true;
   }
 
-  /** A deliverable that is a Turn (a merged result, a report's message) is read in the classic view. */
+  function switchPersonToBrief(personId: string) {
+    drawer.hide();
+    activeConvId = personId;
+    if (!showBrief(personId, true, 'brief')) return;
+    dock('brief');
+    scene.select(personId);
+    panel.focus();
+    schedule();
+  }
+
+  function openDockedChat(
+    conversationId: string,
+    turn: TurnRef | null,
+    meta?: { title?: string; projectPath?: string },
+  ) {
+    if (!canDockChat) {
+      shell.openConversation(conversationId, turn);
+      return;
+    }
+    drawer.hide();
+    activeConvId = conversationId;
+    const person = personOf(conversationId);
+    const team = person ? office?.teams.find(each => each.key === person.team) : undefined;
+    activeConvProjectPath = meta?.projectPath ?? (team?.kind === 'project' ? team.key : '');
+    activeConvTitle = meta?.title || person?.name || conversationId;
+    if (person) {
+      panelTeam = person.team;
+      showBrief(conversationId, true, 'chat');
+      scene.select(conversationId);
+    } else {
+      const staffPay = lastPayrollIndex?.byPerson.get(conversationId);
+      panel.renderCustomHeader({
+        id: conversationId,
+        title: activeConvTitle,
+        subtitle: activeConvProjectPath ? activeConvProjectPath.split(/[\\/]/).pop() || activeConvProjectPath : t('world.payroll.personalDept'),
+        icon: 'messageSquare',
+        wageCny: staffPay?.costCny,
+        kind: 'chat',
+        showProjectBrain: Boolean(activeConvProjectPath),
+      });
+      scene.select(null);
+    }
+    panel.setWide(dockWide);
+    dock('chat');
+    shell.openDockedConversation?.(conversationId, turn);
+    schedule();
+  }
+
+  function openDockedQuestion(
+    conversationId: string,
+    question: { turnId: string; ordinal?: number; guidanceId: string },
+  ) {
+    if (!canDockChat || !shell.openDockedQuestion) {
+      shell.openQuestion(conversationId, question);
+      return;
+    }
+    drawer.hide();
+    activeConvId = conversationId;
+    const person = personOf(conversationId);
+    const team = person ? office?.teams.find(each => each.key === person.team) : undefined;
+    activeConvProjectPath = team?.kind === 'project' ? team.key : '';
+    if (person) {
+      panelTeam = person.team;
+      showBrief(conversationId, true, 'chat');
+      scene.select(conversationId);
+    } else {
+      panel.renderCustomHeader({
+        id: conversationId,
+        title: conversationId,
+        subtitle: t('world.brief.decisions'),
+        icon: 'messageCircle',
+        kind: 'chat',
+      });
+      scene.select(null);
+    }
+    panel.setWide(dockWide);
+    dock('chat');
+    shell.openDockedQuestion(conversationId, question);
+    schedule();
+  }
+
+  function startNewChatInOffice() {
+    if (!shell.startNewChat) {
+      shell.classic();
+      return;
+    }
+    drawer.hide();
+    activeConvId = '';
+    activeConvTitle = t('world.chat.newTitle');
+    activeConvProjectPath = '';
+    panel.renderCustomHeader({
+      id: 'new-chat',
+      title: t('world.chat.newTitle'),
+      subtitle: t('world.chat.newSubtitle'),
+      icon: 'messagePlus',
+      kind: 'chat',
+    });
+    panel.setWide(dockWide);
+    scene.select(null);
+    dock('chat');
+    shell.startNewChat();
+    schedule();
+  }
+
+  function openPayrollDrawer() {
+    if (activeJournal) { journals.close(activeJournal.id, activeJournal.path); activeJournal = undefined; }
+    scene.select(null);
+    panel.renderCustomHeader({
+      id: 'facility:payroll',
+      title: t('world.payroll.title'),
+      subtitle: t('world.payroll.subtitle'),
+      icon: 'chart',
+      color: '#d9b25f',
+      wageCny: live.state.payroll?.company.costCny,
+      kind: 'payroll',
+    });
+    panel.setWide(dockWide);
+    dock('payroll');
+    live.readPayroll?.(live.state.payrollDate || localIsoDate(now()));
+    renderActiveDrawer(now());
+    drawer.focus();
+    schedule();
+  }
+
+  function openDeskDrawer(tab: DeskTab = 'sessions', filter: SessionsFilter = 'all') {
+    if (activeJournal) { journals.close(activeJournal.id, activeJournal.path); activeJournal = undefined; }
+    scene.select(null);
+    deskTab = tab;
+    deskFilter = filter;
+    panel.renderCustomHeader({
+      id: 'facility:owner-desk',
+      title: t('world.desk.title'),
+      subtitle: t('world.desk.subtitle'),
+      icon: 'inbox',
+      color: '#c9a24a',
+      kind: 'desk',
+    });
+    panel.setWide(dockWide);
+    dock('desk');
+    if (tab === 'sessions') live.readConversations?.();
+    if (tab === 'harness') live.readActivity?.();
+    live.readPayroll?.();
+    renderActiveDrawer(now());
+    drawer.focus();
+    schedule();
+  }
+
+  function renderActiveDrawer(time: number) {
+    if (dockMode === 'payroll') {
+      const teamColors = new Map<string, string>();
+      const teamNames = new Map<string, string>();
+      for (const team of office?.teams ?? []) {
+        const key = team.key.replace(/[\\/]+$/, '');
+        teamColors.set(key, team.color);
+        teamNames.set(key, team.name);
+      }
+      drawer.renderPayroll({
+        payroll: live.state.payroll ?? null,
+        status: live.state.payrollStatus ?? 'idle',
+        date: live.state.payrollDate || localIsoDate(time),
+        now: time,
+        teamColors,
+        teamNames,
+      });
+    } else if (dockMode === 'desk') {
+      drawer.renderDesk({
+        tab: deskTab,
+        filter: deskFilter,
+        office,
+        conversations: live.state.conversations ?? [],
+        conversationsStatus: live.state.conversationsStatus ?? 'idle',
+        payroll: lastPayrollIndex,
+        activity: live.state.activity ?? null,
+        now: time,
+      });
+    }
+  }
+
+  function openFacility(facility: OfficeFacility) {
+    if (facility === 'payroll') openPayrollDrawer();
+    else if (facility === 'owner-desk') openDeskDrawer('sessions', 'all');
+    else if (facility === 'coffee-bar') openDeskDrawer('sessions', 'idle');
+    else if (facility === 'printer') openDeskDrawer('files');
+    else if (facility === 'lounge') openDeskDrawer('harness');
+  }
+
+  function handleChipClick(kind: HudChipKind) {
+    if (!office) return;
+    if (kind === 'deliverables' || kind === 'reports') {
+      openDeskDrawer('files');
+      return;
+    }
+    if (kind === 'routine') {
+      openDeskDrawer('sessions', 'idle');
+      return;
+    }
+    let candidates: string[] = [];
+    if (kind === 'decisions') {
+      candidates = [...new Set(
+        office.attention.decisions.map(d => d.source.conversationId).filter((id): id is string => Boolean(id)),
+      )];
+    } else if (kind === 'exceptions') {
+      candidates = [...office.people.values()].filter(p => p.emphasis === 'exception').map(p => p.id);
+    } else if (kind === 'working') {
+      candidates = [...office.people.values()].filter(p => p.state === 'working').map(p => p.id);
+    }
+    if (!candidates.length) return;
+    const cursor = chipCycle.get(kind) ?? 0;
+    const pick = candidates[cursor % candidates.length];
+    chipCycle.set(kind, cursor + 1);
+    open({ kind: 'person', id: pick });
+  }
+
+  /** A deliverable that is a Turn opens inside the docked office chat when available, else classic view. */
   const deliverables = (options.deliverables || (openTurn => createDeliverableOpener(runtimeOpenPorts({ openTurn }))))(
-    (conversationId, turn) => shell.openConversation(conversationId, turn));
+    (conversationId, turn) => {
+      if (canDockChat) openDockedChat(conversationId, turn);
+      else shell.openConversation(conversationId, turn);
+    },
+  );
 
   /** The deliverable a desk document or trophy shows: the same item the classic sidebar lists. */
   function deliverableOf(document: DeskDocument | Office['trophies'][number]): LeadDeliverable | null {
     if ('kind' in document) {
       if (document.kind !== 'deliverable' || document.ref.source !== 'lead-report') return null;
-      const input = inputs.get(document.team);
-      const latest = input?.reports?.latest;
+      const teamInput = inputs.get(document.team);
+      const latest = teamInput?.reports?.latest;
       const ref = document.ref;
       return reportDeliverable({
         conversationId: ref.conversationId, turnId: ref.turnId, title: document.title, createdAt: document.at,
         content: latest?.turnId === ref.turnId ? latest.content : document.title,
         ordinal: latest?.turnId === ref.turnId ? latest.ordinal : undefined,
-        projectPath: input?.reports?.projectPath || document.team,
+        projectPath: teamInput?.reports?.projectPath || document.team,
       });
     }
     return mergeDeliverable({ assignmentId: document.ref.assignmentId, title: document.title, conversationId: document.ref.conversationId,
@@ -263,6 +634,10 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   }
 
   function open(target: OpenTarget) {
+    if (target.kind === 'facility') {
+      openFacility(target.facility);
+      return;
+    }
     if (!office) return;
     let personId = target.id;
     panelFocus = undefined;
@@ -284,7 +659,13 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       panelTeam = source.team;
       if (desk) opened.add(desk.id);
     }
-    if (!showBrief(personId, true)) return;
+    if (target.kind === 'person' && target.mode === 'chat' && canDockChat) {
+      openDockedChat(personId, null);
+      return;
+    }
+    drawer.hide();
+    activeConvId = personId;
+    if (!showBrief(personId, true, 'brief')) return;
     if (target.kind === 'document') panel.body.dataset.document = target.id;
     else delete panel.body.dataset.document;
     dock('brief');
@@ -296,6 +677,8 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   function closePanel() {
     if (activeJournal) journals.close(activeJournal.id, activeJournal.path);
     activeJournal = undefined;
+    activeConvId = '';
+    drawer.hide();
     panel.hide();
     dock('closed');
     scene.select(null);
@@ -361,7 +744,17 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     }
     inputs = next;
     for (const key of answered) if (!listed.has(key)) answered.delete(key);
-    office = projectOffice(time, [...next.values()], labels);
+
+    const payrollIndex = indexPayroll(live.state.payroll ?? null);
+    const wageDeltas = payrollIncreases(lastPayrollIndex, payrollIndex);
+    lastPayrollIndex = payrollIndex;
+    const activity = live.state.activity ?? null;
+
+    office = projectOffice(time, [...next.values()], labels, {
+      payroll: payrollIndex,
+      activity,
+      alarmCount: (activity?.backgroundCommands?.length ?? 0) + (activity?.swarms?.length ?? 0),
+    });
     const deniedTeams = new Set(live.state.teams.filter(team => team.reports.denied).map(team => team.key));
     const leadDocuments = new Set(office.documents.map(document => document.id));
     office.documents = [...office.documents, ...arrived.filter(document => !leadDocuments.has(document.id))]
@@ -372,6 +765,8 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       || live.state.teams.some(team => sourcesOf(team).some(source => source.status === 'loading')));
     for (const plan of plans) scene.walk(plan, schedule, schedule);
     scene.update(office, loading);
+    for (const delta of wageDeltas) scene.popWage?.(delta.conversationId, delta.deltaCny);
+
     const onDesk = scene.documentCounts();
     const push: PushState = !shell.push ? 'offline' : shell.push.connected() ? 'live' : 'connecting';
     let working = 0, exceptions = 0;
@@ -382,13 +777,23 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     hud.update({
       push, now: time, working, routine: office.teams.reduce((sum, team) => sum + team.routine, 0),
       reports: onDesk.reports, decisions: office.attention.decisions.length, exceptions, deliverables: onDesk.deliverables, loading,
+      companyWageCny: office.companyWageCny,
+      companyCacheSavingsCny: office.companyCacheSavingsCny,
+      payrollReady: live.state.payrollStatus === 'ready',
+      swarms: office.totalSwarms,
+      commands: office.totalCommands,
     });
-    if (panel.isOpen()) {
+    if (dockMode === 'brief' && panel.person()) {
       const body = panel.body;
       const scroll = body.scrollTop;
-      showBrief(panel.person());
+      showBrief(panel.person(), false, 'brief');
       body.scrollTop = scroll;
+    } else if (dockMode === 'chat' && panel.person()) {
+      showBrief(panel.person(), false, 'chat');
+    } else if (dockMode === 'payroll' || dockMode === 'desk') {
+      renderActiveDrawer(time);
     }
+
     stage.dataset.ready = live.state.started ? 'true' : 'false';
     stage.setAttribute('aria-busy', String(loading));
     const factsStatus = live.state.factsStatus;
@@ -473,10 +878,13 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       document.removeEventListener('keydown', onKey);
       window.clearInterval(minute);
       if (frame) cancelAnimationFrame(frame);
+      if (dockMode === 'chat') shell.setChatSuspended?.(true);
+      shell.setDockWide?.(false);
       shell.dock('closed');
-      hud.element.remove(); stage.remove(); panel.head.remove(); panel.body.remove();
+      hud.element.remove(); stage.remove(); panel.head.remove(); panel.body.remove(); drawer.element.remove();
     },
     route(_path: string) { schedule(); },
+    openDockedChat(conversationId: string, turn: TurnRef | null = null) { openDockedChat(conversationId, turn); },
     office: () => office,
     /** The scene's read-only state (who rests where, who walks, the floor plan) for specifications and audits. */
     inspect: () => scene.inspect(),

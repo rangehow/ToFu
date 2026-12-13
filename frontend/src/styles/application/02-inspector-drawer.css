@@ -46,7 +46,7 @@ span.ri-turn-chip{flex:0 0 auto;padding:0 calc(var(--space-1) * 1.25);border:1px
 span.ri-turn-chip:hover{background:color-mix(in srgb, var(--info-text) 14%, transparent)}
 .ri-retry{margin-left:calc(var(--space-1) * 1.5)}
 .ri-task-status{display:inline-flex;align-items:center;gap:calc(var(--space-1) * 1.25);color:var(--text-secondary);font-weight:var(--weight-semibold)}
-.ri-task-status-dot{width:7px;height:7px;flex:0 0 auto;border-radius:50%;background:var(--text-muted)}
+.ri-task-status-dot{width:7px;height:7px;flex:0 0 auto;border-radius:50%;background:var(--text-tertiary)}
 .ri-tone-running .ri-task-status-dot{background:var(--warning-text);box-shadow:var(--shadow)}
 .ri-tone-done .ri-task-status-dot{background:var(--success-text);box-shadow:var(--shadow)}
 .ri-tone-error .ri-task-status-dot{background:var(--error-text);box-shadow:var(--shadow)}

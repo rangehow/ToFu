@@ -1072,16 +1072,26 @@ mod checked_cost_tests {
         let too_large_total =
             json!({"cc":{"inputCostUsd":6_000_000_000_000.0,"outputCostUsd":6_000_000_000_000.0}});
         let too_large_margin = json!({"cc":{"inputCostUsd":6_000_000_000_000.0},"margin":1.0});
-        let invalid = json!({"cc":{"inputCostUsd":"unknown"}});
-        for payload in [
-            too_large_component,
-            too_large_total,
-            too_large_margin,
-            invalid,
-        ] {
-            assert!(cost_breakdown_op(&payload).is_err(), "{payload}");
+        for payload in [too_large_component, too_large_total, too_large_margin] {
+            let err = cost_breakdown_op(&payload).unwrap_err();
+            assert_eq!(err.error_type, "ValueError", "{payload}");
+            assert_eq!(
+                err.message, "Wallet cost exceeds the signed microcredit range",
+                "{payload}"
+            );
         }
-        assert!(cost_estimate_op(&json!({"micro":i64::MAX, "headroom":1.5})).is_err());
+
+        let invalid = cost_breakdown_op(&json!({"cc":{"inputCostUsd":"unknown"}})).unwrap_err();
+        assert_eq!(invalid.error_type, "ValueError");
+        assert_eq!(invalid.message, "Invalid wallet cost or multiplier");
+
+        let overflow_estimate =
+            cost_estimate_op(&json!({"micro":i64::MAX, "headroom":1.5})).unwrap_err();
+        assert_eq!(overflow_estimate.error_type, "ValueError");
+        assert_eq!(
+            overflow_estimate.message,
+            "Wallet cost exceeds the signed microcredit range"
+        );
     }
 
     #[test]

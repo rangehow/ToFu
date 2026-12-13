@@ -11,19 +11,33 @@ import {
 import {mountSubscriptionApiCredit, unmountSubscriptionApiCredit} from './subscription-api-credit';
 import {subscriptionUsage} from './subscription-usage';
 import {currentSettingsReadSession} from './panel-read-session';
+import {
+  renderSubscriptionGuide, subscriptionDisplayName, subscriptionPriceHint, subscriptionTileCaption,
+} from './subscription-guides';
 
 const byId = (id: string) => document.getElementById(id);
 let unmount: (() => void) | undefined;
 let openByProvider: ((provider: string) => void) | undefined;
 let pendingJumpProvider: string | null = null;
 
+type DirectoryFilter = 'all' | 'connected' | 'signin' | 'plan';
+
 function providerIdForCard(card: HTMLElement): string {
   if (card.id === 'oauthDetailClaude') return 'claude';
   if (card.id === 'oauthDetailCodex') return 'codex';
   if (card.id === 'oauthDetailKimi') return 'kimi';
   if (card.id === 'oauthDetailAntigravity') return 'antigravity';
+  if (card.id === 'oauthDetailCatpaw') return 'catpaw';
   if (card.dataset.planKey) return card.dataset.planKey;
   return '';
+}
+
+function guideHostForStaticCard(card: HTMLElement): HTMLElement | null {
+  if (card.id === 'oauthDetailClaude') return byId('oauthClaudeGuide');
+  if (card.id === 'oauthDetailCodex') return byId('oauthCodexGuide');
+  if (card.id === 'oauthDetailKimi') return byId('oauthKimiGuide');
+  if (card.id === 'oauthDetailCatpaw') return byId('oauthCatpawGuide');
+  return null;
 }
 
 export function openSubscriptionDetail(provider: string): void {
@@ -75,10 +89,25 @@ function methodLabel(method: string | undefined): string {
   return t('settings.subscriptionAccountMethodOauth');
 }
 
-function tile(card: HTMLElement, open: OpenDetail, observer: ReturnType<typeof createMirrors>): HTMLButtonElement {
-  // Cards normally mount (and publish name/status) before tiles are built.
-  // Fall back to detached holders so an unmounted local_cli card still gets
-  // a usable tile instead of crashing the whole directory.
+function hasActiveLocalCli(pid: string): boolean {
+  if (pid !== 'opencode_go') return false;
+  const routing = (featureRegistry as unknown as {
+    _stgModelRouting?: { providers?: Array<{ provider_id?: string }> };
+  })._stgModelRouting;
+  return Boolean(routing?.providers?.some(p => p.provider_id === 'local_cli:opencode'));
+}
+
+function isTileConnected(tileButton: HTMLButtonElement): boolean {
+  return tileButton.classList.contains('is-connected');
+}
+
+function tile(
+  card: HTMLElement,
+  open: OpenDetail,
+  observer: ReturnType<typeof createMirrors>,
+  onStateChange: () => void,
+): HTMLButtonElement {
+  const pid = providerIdForCard(card);
   const name = card.querySelector<HTMLElement>('.oauth-provider-name') ?? (() => {
     const el = document.createElement('span');
     el.textContent = card.dataset.subscriptionBrand ?? '';
@@ -89,17 +118,39 @@ function tile(card: HTMLElement, open: OpenDetail, observer: ReturnType<typeof c
     el.className = 'oauth-status-badge';
     return el;
   })();
-  const button = createButton({label: name.textContent?.trim() ?? '', variant: 'ghost', wrap: true,
-    onClick: () => open(card, button)});
+  const button = createButton({
+    label: subscriptionDisplayName(pid, name.textContent?.trim() ?? ''),
+    variant: 'ghost',
+    wrap: true,
+    onClick: () => open(card, button),
+  });
   button.classList.add('oauth-subscription-tile');
   button.setAttribute('aria-controls', card.id);
+  button.dataset.subscriptionProvider = pid;
+
   const icon = document.createElement('span');
   icon.className = 'oauth-subscription-icon';
   icon.setAttribute('aria-hidden', 'true');
   icon.innerHTML = brandIconHtml(card.dataset.subscriptionBrand, 24);
+
+  const head = document.createElement('span');
+  head.className = 'oauth-subscription-head';
   const title = document.createElement('span');
   title.className = 'oauth-subscription-name';
   title.id = `${card.id}-tile-name`;
+  const priceChip = document.createElement('span');
+  priceChip.className = 'oauth-subscription-price';
+  const hint = subscriptionPriceHint(pid);
+  priceChip.textContent = hint;
+  priceChip.hidden = !hint;
+  head.append(title, priceChip);
+
+  const caption = document.createElement('span');
+  caption.className = 'oauth-subscription-caption';
+  const captionText = subscriptionTileCaption(pid);
+  caption.textContent = captionText;
+  caption.hidden = !captionText;
+
   const meta = document.createElement('span');
   meta.className = 'oauth-subscription-meta';
   const method = document.createElement('span');
@@ -114,44 +165,51 @@ function tile(card: HTMLElement, open: OpenDetail, observer: ReturnType<typeof c
   const cliChip = document.createElement('span');
   cliChip.className = 'oauth-tile-cli-badge';
   cliChip.hidden = true;
-  meta.append(method, badge, creditChip, cliChip);
-  button.dataset.subscriptionProvider = providerIdForCard(card);
+  meta.append(badge, method, creditChip, cliChip);
+
   button.setAttribute('aria-labelledby', title.id);
   button.setAttribute('aria-describedby', badge.id);
   const arrow = document.createElement('span');
   arrow.className = 'oauth-subscription-arrow';
   arrow.setAttribute('aria-hidden', 'true');
-  button.replaceChildren(icon, title, meta, arrow);
-  const hasActiveLocalCli = (pid: string): boolean => {
-    if (pid !== 'opencode_go') return false;
-    const routing = (featureRegistry as unknown as {
-      _stgModelRouting?: { providers?: Array<{ provider_id?: string }> };
-    })._stgModelRouting;
-    return Boolean(routing?.providers?.some(p => p.provider_id === 'local_cli:opencode'));
-  };
-  const syncCreditChip = () => {
-    const pid = providerIdForCard(card);
+  button.replaceChildren(icon, head, caption, meta, arrow);
+
+  const sync = () => {
+    const fallback = name.textContent?.trim() ?? '';
+    title.textContent = subscriptionDisplayName(pid, fallback);
+    badge.className = status.className;
+    badge.textContent = status.textContent;
     const credit = pid ? getSubscriptionDirectoryEntry(pid)?.api_credit : undefined;
-    if (credit?.connected) {
+    const hasCredit = Boolean(credit?.connected);
+    if (hasCredit) {
       creditChip.textContent = t('settings.subscriptionApiCreditTileChip');
       creditChip.hidden = false;
     } else {
       creditChip.textContent = '';
       creditChip.hidden = true;
     }
-    if (pid && hasActiveLocalCli(pid)) {
+    const hasCli = Boolean(pid && hasActiveLocalCli(pid));
+    if (hasCli) {
       cliChip.textContent = t('settings.subscriptionCliTileChip');
       cliChip.hidden = false;
     } else {
       cliChip.textContent = '';
       cliChip.hidden = true;
     }
-  };
-  const sync = () => {
-    title.textContent = name.textContent;
-    badge.className = status.className;
-    badge.textContent = status.textContent;
-    syncCreditChip();
+    const connected = status.classList.contains('authenticated') || hasCredit || hasCli;
+    button.classList.toggle('is-connected', connected);
+
+    const staticGuide = guideHostForStaticCard(card);
+    if (staticGuide && pid) {
+      const entry = getSubscriptionDirectoryEntry(pid);
+      renderSubscriptionGuide(staticGuide, {
+        provider: pid,
+        connected: status.classList.contains('authenticated'),
+        consoleUrl: entry?.key_console_url,
+        docsUrl: entry?.terms_url,
+      });
+    }
+    onStateChange();
   };
   sync();
   observer.watch(status, sync);
@@ -175,16 +233,16 @@ function createMirrors() {
   return {
     watch(node: HTMLElement, sync: () => void) {
       copies.set(node, sync);
-      observer.observe(node, {attributes: true, attributeFilter: ['class'], childList: true,
-        characterData: true, subtree: true});
+      observer.observe(node, {
+        attributes: true, attributeFilter: ['class'], childList: true,
+        characterData: true, subtree: true,
+      });
     },
     disconnect: () => observer.disconnect(),
   };
 }
 
 function hydrateProviderActions(detail: HTMLElement): void {
-  // Keep the retained nodes, IDs and bound OAuth handlers. Only migrate the
-  // hero buttons to the shared control styles; inline auth flows stay intact.
   for (const button of detail.querySelectorAll<HTMLButtonElement>('.oauth-provider-actions button.btn-small')) {
     const variant = button.classList.contains('btn-danger') ? 'danger'
       : button.classList.contains('btn-primary') ? 'primary' : 'secondary';
@@ -196,10 +254,89 @@ function mount(surface: Surface, signal: AbortSignal): void {
   const {overview, detail, signInTiles, planTiles, planCards, backSlot, staticCards} = surface;
   let selected: HTMLElement | null = null;
   let returnTo: HTMLButtonElement | null = null;
+  let activeFilter: DirectoryFilter = 'all';
   const staticBadges = createMirrors();
   const planBadges = createMirrors();
   const scroller = overview.closest<HTMLElement>('.settings-content');
   let overviewScroll = 0;
+
+  const filterBar = byId('oauthDirectoryFilters');
+  const signInSection = byId('oauthSignInSection');
+  const planSection = byId('oauthPlanSection');
+  const signInCount = byId('oauthSignInCount');
+  const planCount = byId('oauthPlanCount');
+  const filterEmpty = byId('oauthFilterEmpty');
+
+  function applyFilterAndCounts() {
+    const signInButtons = [...signInTiles.querySelectorAll<HTMLButtonElement>('.oauth-subscription-tile')];
+    const planButtons = [...planTiles.querySelectorAll<HTMLButtonElement>('.oauth-subscription-tile')];
+
+    let visibleSignIn = 0;
+    let connectedSignIn = 0;
+    for (const btn of signInButtons) {
+      const conn = isTileConnected(btn);
+      if (conn) connectedSignIn++;
+      const show = activeFilter === 'all' || activeFilter === 'signin' || (activeFilter === 'connected' && conn);
+      btn.hidden = !show;
+      if (show) visibleSignIn++;
+    }
+
+    let visiblePlan = 0;
+    let connectedPlan = 0;
+    for (const btn of planButtons) {
+      const conn = isTileConnected(btn);
+      if (conn) connectedPlan++;
+      const show = activeFilter === 'all' || activeFilter === 'plan' || (activeFilter === 'connected' && conn);
+      btn.hidden = !show;
+      if (show) visiblePlan++;
+    }
+
+    if (signInSection) signInSection.hidden = visibleSignIn === 0;
+    if (planSection) planSection.hidden = visiblePlan === 0;
+    if (filterEmpty) filterEmpty.hidden = visibleSignIn + visiblePlan > 0;
+
+    if (signInCount) {
+      signInCount.textContent = connectedSignIn > 0
+        ? t('settings.subscriptionGroupCountConnected', {connected: connectedSignIn, total: signInButtons.length})
+        : t('settings.subscriptionGroupCountTotal', {total: signInButtons.length});
+    }
+    if (planCount) {
+      planCount.textContent = connectedPlan > 0
+        ? t('settings.subscriptionGroupCountConnected', {connected: connectedPlan, total: planButtons.length})
+        : t('settings.subscriptionGroupCountTotal', {total: planButtons.length});
+    }
+
+    if (filterBar) {
+      const total = signInButtons.length + planButtons.length;
+      const connected = connectedSignIn + connectedPlan;
+      for (const pill of filterBar.querySelectorAll<HTMLButtonElement>('[data-sub-filter]')) {
+        const mode = pill.dataset.subFilter as DirectoryFilter;
+        const isActive = mode === activeFilter;
+        pill.classList.toggle('is-active', isActive);
+        pill.setAttribute('aria-selected', String(isActive));
+        const baseKey = mode === 'connected' ? 'settings.subscriptionFilterConnected'
+          : mode === 'signin' ? 'settings.subscriptionFilterSignIn'
+          : mode === 'plan' ? 'settings.subscriptionFilterPlan'
+          : 'settings.subscriptionFilterAll';
+        const n = mode === 'connected' ? connected
+          : mode === 'signin' ? signInButtons.length
+          : mode === 'plan' ? planButtons.length
+          : total;
+        pill.textContent = `${t(baseKey)} (${n})`;
+      }
+    }
+  }
+
+  const onFilterClick = (event: Event) => {
+    const target = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-sub-filter]');
+    if (!target) return;
+    const mode = target.dataset.subFilter as DirectoryFilter;
+    if (mode === 'all' || mode === 'connected' || mode === 'signin' || mode === 'plan') {
+      activeFilter = mode;
+      applyFilterAndCounts();
+    }
+  };
+  filterBar?.addEventListener('click', onFilterClick);
 
   function unmountStandaloneCredits() {
     const claudeCredit = byId('oauthClaudeCredit');
@@ -233,6 +370,18 @@ function mount(surface: Surface, signal: AbortSignal): void {
     overview.hidden = true;
     detail.hidden = false;
     card.hidden = false;
+    const pid = providerIdForCard(card);
+    const staticGuide = guideHostForStaticCard(card);
+    if (staticGuide && pid) {
+      const badgeEl = card.querySelector<HTMLElement>('.oauth-status-badge');
+      const entry = getSubscriptionDirectoryEntry(pid);
+      renderSubscriptionGuide(staticGuide, {
+        provider: pid,
+        connected: Boolean(badgeEl?.classList.contains('authenticated')),
+        consoleUrl: entry?.key_console_url,
+        docsUrl: entry?.terms_url,
+      });
+    }
     subscriptionUsage.showDetail(card);
     if (card.id === 'oauthDetailCodex') setCodexAccountDetailActive(true);
     if (card.id === 'oauthDetailKimi') setKimiAccountDetailActive(true);
@@ -255,16 +404,27 @@ function mount(surface: Surface, signal: AbortSignal): void {
       ...planTiles.querySelectorAll<HTMLButtonElement>('.oauth-subscription-tile')]) {
       const pid = tileButton.dataset.subscriptionProvider;
       const chip = tileButton.querySelector<HTMLElement>('.oauth-tile-credit-badge');
+      const cliChip = tileButton.querySelector<HTMLElement>('.oauth-tile-cli-badge');
       if (!pid || !chip) continue;
       const credit = getSubscriptionDirectoryEntry(pid)?.api_credit;
-      if (credit?.connected) {
+      const hasCredit = Boolean(credit?.connected);
+      if (hasCredit) {
         chip.textContent = t('settings.subscriptionApiCreditTileChip');
         chip.hidden = false;
       } else {
         chip.textContent = '';
         chip.hidden = true;
       }
+      const hasCli = hasActiveLocalCli(pid);
+      if (cliChip) {
+        cliChip.textContent = hasCli ? t('settings.subscriptionCliTileChip') : '';
+        cliChip.hidden = !hasCli;
+      }
+      const badge = tileButton.querySelector<HTMLElement>('.oauth-status-badge');
+      const connected = Boolean(badge?.classList.contains('authenticated')) || hasCredit || hasCli;
+      tileButton.classList.toggle('is-connected', connected);
     }
+    applyFilterAndCounts();
   }
 
   function tryOpenProvider(provider: string) {
@@ -308,7 +468,7 @@ function mount(surface: Surface, signal: AbortSignal): void {
   }
   const staticPlanCards = staticCards.filter(card => card.dataset.subscriptionMethod === 'plan_key');
   const signInCards = staticCards.filter(card => card.dataset.subscriptionMethod !== 'plan_key');
-  signInTiles.replaceChildren(...signInCards.map(card => tile(card, open, staticBadges)));
+  signInTiles.replaceChildren(...signInCards.map(card => tile(card, open, staticBadges, applyFilterAndCounts)));
 
   function syncPlans() {
     const cards = [
@@ -318,8 +478,11 @@ function mount(surface: Surface, signal: AbortSignal): void {
     const oldTile = document.activeElement;
     const focusedPlan = oldTile && planTiles.contains(oldTile) ? oldTile.getAttribute('aria-controls') : null;
     planBadges.disconnect();
-    const buttons = cards.map(card => tile(card, open, planBadges));
+    const buttons = cards.map(card => tile(card, open, planBadges, applyFilterAndCounts));
+    // Float connected plans to the front so active subscriptions stay scannable.
+    buttons.sort((a, b) => Number(isTileConnected(b)) - Number(isTileConnected(a)));
     planTiles.replaceChildren(...buttons);
+    applyFilterAndCounts();
     const replacement = buttons.find(button => button.getAttribute('aria-controls') === (selected?.id ?? focusedPlan));
     if (selected && replacement) returnTo = replacement;
     if (selected && !selected.isConnected) {
@@ -344,6 +507,7 @@ function mount(surface: Surface, signal: AbortSignal): void {
   unmount = () => {
     showOverview(false);
     openByProvider = undefined;
+    filterBar?.removeEventListener('click', onFilterClick);
     unsubDir();
     staticBadges.disconnect();
     planBadges.disconnect();

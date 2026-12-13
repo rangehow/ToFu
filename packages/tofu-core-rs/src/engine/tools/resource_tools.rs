@@ -23,7 +23,7 @@ use tofu_resource_fabric::{
 };
 
 const DESCRIPTION: &str =
-    "Find registered resources by name, ID, category, or address—including paired nodes, GPUs, Google Colab status/allocations, mounted cloud drives (Google Drive, OneDrive, Rclone, WebDAV, S3, NAS) from the Resource Hub, workspaces, and network endpoints. Use resource_storage with a cloud drive's resource_id to list, read, or write files inside mounted storage. Use resource_execute directly to run Python/GPU cells on connected Google Colab (allocation_id is optional). Use review_id alone to read a saved approval receipt. Use observations for compute, storage, toolchain, and network evidence from Home or a paired node. Set discoveries to find advertised directories and named services. To run in a registered workspace, pass its name directly to run_command. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch.";
+    "Find registered resources by name, ID, category, or address—including paired nodes, GPUs, Google Colab status/allocations, native cloud drives (Baidu Netdisk 百度网盘, Quark Drive 夸克网盘, Aliyun Drive 阿里云盘, 123Pan, Nutstore 坚果云, AList/OpenList, Google Drive, OneDrive, Dropbox, WebDAV, S3/OSS/COS/R2, Rclone, NAS), knowledge/note/code/database resources from the Resource Hub, workspaces, and network endpoints. Use resource_storage with a cloud drive's resource_id to list, search, read, write, or mkdir files directly. Use resource_execute directly to run Python/GPU cells on connected Google Colab (allocation_id is optional). Use review_id alone to read a saved approval receipt. Use observations for compute, storage, toolchain, and network evidence from Home or a paired node. Set discoveries to find advertised directories and named services. To run in a registered workspace, pass its name directly to run_command. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch.";
 
 fn execution_schema() -> Value {
     json!({
@@ -1060,9 +1060,9 @@ pub(super) fn query(
                         .iter()
                         .any(|tag| tag.to_lowercase().contains(&needle));
                 if matches_needle {
-                    let usage_hint = if item.mount_path.is_some() {
+                    let usage_hint = if item.supports_file_browser() {
                         format!(
-                            "Use resource_storage with resource_id='{}' to list, read, or write files.",
+                            "Use resource_storage with resource_id='{}' to list, search, read, write, or mkdir files directly.",
                             item.id
                         )
                     } else if let Some(ep) = item.endpoint.as_deref() {

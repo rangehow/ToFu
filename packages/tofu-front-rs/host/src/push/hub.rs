@@ -16,7 +16,8 @@
 
 use crate::push::client::{PushClient, Stream};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub type SocketId = u64;
 
@@ -43,24 +44,46 @@ pub enum RegisterRefusal {
 }
 
 #[derive(Default)]
-struct HubState {
+struct OwnerPushState {
     sockets: HashMap<SocketId, Arc<PushClient>>,
+    // Nested channel -> task_id -> socket_ids strictly scoped to this owner,
+    // so `deliver` and `has_subscriber` use borrowed lookups and never scan
+    // foreign owners' wildcard subscriptions. Bucket non-emptiness also gives
+    // exact mirror first/last subscriber transitions with no separate mirror map.
     subscriptions: HashMap<String, HashMap<String, HashSet<SocketId>>>,
     // Reverse index socket -> (channel -> tasks), kept in lockstep with
-    // `subscriptions` so `unregister` touches only the disconnecting
-    // socket's own subscriptions instead of retaining over every bucket.
+    // `subscriptions` so `unregister` touches only the disconnecting socket's
+    // own subscriptions.
     socket_subs: HashMap<SocketId, HashMap<String, HashSet<String>>>,
-    // Nested (channel -> task -> owner -> count) so `has_subscriber` can
-    // look up with borrowed keys instead of allocating a tuple key.
-    mirror: HashMap<String, HashMap<String, HashMap<String, usize>>>,
-    draining: bool,
-    generation: u64,
-    next_socket: SocketId,
 }
 
 #[derive(Default)]
+struct HubMeta {
+    draining: bool,
+    generation: u64,
+    next_socket: SocketId,
+    // SocketId -> owner_user_id for O(1) shard routing on socket operations.
+    socket_owners: HashMap<SocketId, String>,
+}
+
+/// Owner-partitioned subscription router.
+///
+/// Lock order is strictly `meta -> owners -> owner_shard` (never reversed),
+/// and the hot `deliver` / `has_subscriber` paths never touch `meta` and hold
+/// only a shared read guard on `owners` long enough to clone the single target
+/// owner's shard `Arc`.
+#[derive(Default)]
 pub struct PushHub {
-    state: Mutex<HubState>,
+    draining: AtomicBool,
+    generation: AtomicU64,
+    meta: Mutex<HubMeta>,
+    owners: RwLock<HashMap<String, Arc<Mutex<OwnerPushState>>>>,
+}
+
+enum DeliveryTargets {
+    None,
+    One(Arc<PushClient>),
+    Many(Vec<Arc<PushClient>>),
 }
 
 impl PushHub {
@@ -68,18 +91,41 @@ impl PushHub {
         Self::default()
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, HubState> {
-        self.state
+    fn meta(&self) -> std::sync::MutexGuard<'_, HubMeta> {
+        self.meta
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
+    fn owner_shard(&self, owner: &str) -> Option<Arc<Mutex<OwnerPushState>>> {
+        self.owners
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(owner)
+            .cloned()
+    }
+
+    fn get_or_create_owner_shard(&self, owner: &str) -> Arc<Mutex<OwnerPushState>> {
+        if let Some(shard) = self.owner_shard(owner) {
+            return shard;
+        }
+        let mut owners = self
+            .owners
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        Arc::clone(
+            owners
+                .entry(owner.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(OwnerPushState::default()))),
+        )
+    }
+
     pub fn generation(&self) -> u64 {
-        self.state().generation
+        self.generation.load(Ordering::Acquire)
     }
 
     pub fn is_draining(&self) -> bool {
-        self.state().draining
+        self.draining.load(Ordering::Acquire)
     }
 
     pub fn register(
@@ -87,72 +133,79 @@ impl PushHub {
         client: Arc<PushClient>,
         generation: u64,
     ) -> Result<SocketId, RegisterRefusal> {
-        let mut state = self.state();
-        if state.draining {
+        let mut meta = self.meta();
+        if meta.draining {
             return Err(RegisterRefusal::Draining);
         }
-        if state.generation != generation {
+        if meta.generation != generation {
             return Err(RegisterRefusal::StaleGeneration);
         }
-        state.next_socket += 1;
-        let id = state.next_socket;
+        meta.next_socket += 1;
+        let id = meta.next_socket;
+        let owner = client.user_id.clone();
+        meta.socket_owners.insert(id, owner.clone());
+        let shard = self.get_or_create_owner_shard(&owner);
+        let mut state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
         state.sockets.insert(id, client);
         Ok(id)
     }
 
     pub fn client(&self, id: SocketId) -> Option<Arc<PushClient>> {
-        self.state().sockets.get(&id).cloned()
+        let owner = self.meta().socket_owners.get(&id).cloned()?;
+        let shard = self.owner_shard(&owner)?;
+        let state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
+        state.sockets.get(&id).cloned()
     }
 
     pub fn client_count(&self) -> usize {
-        self.state().sockets.len()
+        self.meta().socket_owners.len()
     }
 
     pub fn subscribe(&self, id: SocketId, channel: &str, task_id: &str) -> Option<MirrorChange> {
-        let mut state = self.state();
-        let user_id = state.sockets.get(&id)?.user_id.clone();
-        let inserted = state
-            .subscriptions
-            .entry(channel.to_string())
-            .or_default()
-            .entry(task_id.to_string())
-            .or_default()
-            .insert(id);
-        if !inserted {
+        let owner = self.meta().socket_owners.get(&id).cloned()?;
+        let shard = self.owner_shard(&owner)?;
+        let mut state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
+        if !state.sockets.contains_key(&id) {
             return None;
         }
+        let bucket = state
+            .subscriptions
+            .entry(channel.to_owned())
+            .or_default()
+            .entry(task_id.to_owned())
+            .or_default();
+        if !bucket.insert(id) {
+            return None;
+        }
+        let became_first = bucket.len() == 1;
         state
             .socket_subs
             .entry(id)
             .or_default()
-            .entry(channel.to_string())
+            .entry(channel.to_owned())
             .or_default()
-            .insert(task_id.to_string());
-        let count = state
-            .mirror
-            .entry(channel.to_string())
-            .or_default()
-            .entry(task_id.to_string())
-            .or_default()
-            .entry(user_id.clone())
-            .or_default();
-        *count += 1;
-        (*count == 1).then(|| MirrorChange::Subscribed {
-            channel: channel.to_string(),
-            task_id: task_id.to_string(),
-            user_id,
+            .insert(task_id.to_owned());
+        became_first.then(|| MirrorChange::Subscribed {
+            channel: channel.to_owned(),
+            task_id: task_id.to_owned(),
+            user_id: owner,
         })
     }
 
     pub fn unsubscribe(&self, id: SocketId, channel: &str, task_id: &str) -> Option<MirrorChange> {
-        let mut state = self.state();
-        let user_id = state.sockets.get(&id)?.user_id.clone();
+        let owner = self.meta().socket_owners.get(&id).cloned()?;
+        let shard = self.owner_shard(&owner)?;
+        let mut state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
+        if !state.sockets.contains_key(&id) {
+            return None;
+        }
         let channel_subs = state.subscriptions.get_mut(channel)?;
         let task_clients = channel_subs.get_mut(task_id)?;
         if !task_clients.remove(&id) {
             return None;
         }
-        if task_clients.is_empty() {
+        let became_empty = task_clients.is_empty();
+        if became_empty {
             channel_subs.remove(task_id);
             if channel_subs.is_empty() {
                 state.subscriptions.remove(channel);
@@ -169,70 +222,75 @@ impl PushHub {
                 state.socket_subs.remove(&id);
             }
         }
-        Self::release_mirror(&mut state, channel, task_id, &user_id)
-    }
-
-    fn release_mirror(
-        state: &mut HubState,
-        channel: &str,
-        task_id: &str,
-        user_id: &str,
-    ) -> Option<MirrorChange> {
-        let owners = state.mirror.get_mut(channel)?.get_mut(task_id)?;
-        let count = owners.get_mut(user_id)?;
-        *count -= 1;
-        if *count > 0 {
-            return None;
-        }
-        owners.remove(user_id);
-        if owners.is_empty() {
-            let tasks = state.mirror.get_mut(channel).expect("mirror channel");
-            tasks.remove(task_id);
-            if tasks.is_empty() {
-                state.mirror.remove(channel);
-            }
-        }
-        Some(MirrorChange::Unsubscribed {
-            channel: channel.to_string(),
-            task_id: task_id.to_string(),
-            user_id: user_id.to_string(),
+        became_empty.then(|| MirrorChange::Unsubscribed {
+            channel: channel.to_owned(),
+            task_id: task_id.to_owned(),
+            user_id: owner,
         })
     }
 
     /// Remove a socket and every subscription it held.
     pub fn unregister(&self, id: SocketId) -> Vec<MirrorChange> {
-        let mut state = self.state();
-        let Some(client) = state.sockets.remove(&id) else {
+        let mut meta = self.meta();
+        let Some(owner) = meta.socket_owners.remove(&id) else {
             return Vec::new();
         };
-        // Walk only this socket's reverse-index entry, pruning the forward
-        // buckets it actually held (the previous implementation retained
-        // over every channel/task bucket on each disconnect).
-        let held = state.socket_subs.remove(&id).unwrap_or_default();
-        let mut changes = Vec::new();
-        for (channel, tasks) in held {
-            for task_id in tasks {
-                let prune_channel = {
-                    let Some(channel_subs) = state.subscriptions.get_mut(&channel) else {
-                        continue;
+        let Some(shard) = self.owner_shard(&owner) else {
+            return Vec::new();
+        };
+        let (changes, owner_empty) = {
+            let mut state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
+            if state.sockets.remove(&id).is_none() {
+                return Vec::new();
+            }
+            let held = state.socket_subs.remove(&id).unwrap_or_default();
+            let mut changes = Vec::new();
+            for (channel, tasks) in held {
+                for task_id in tasks {
+                    let (became_empty, prune_channel) = {
+                        let Some(channel_subs) = state.subscriptions.get_mut(&channel) else {
+                            continue;
+                        };
+                        let Some(task_clients) = channel_subs.get_mut(&task_id) else {
+                            continue;
+                        };
+                        if !task_clients.remove(&id) {
+                            continue;
+                        }
+                        let empty = task_clients.is_empty();
+                        if empty {
+                            channel_subs.remove(&task_id);
+                        }
+                        (empty, channel_subs.is_empty())
                     };
-                    let Some(task_clients) = channel_subs.get_mut(&task_id) else {
-                        continue;
-                    };
-                    task_clients.remove(&id);
-                    if task_clients.is_empty() {
-                        channel_subs.remove(&task_id);
+                    if prune_channel {
+                        state.subscriptions.remove(&channel);
                     }
-                    channel_subs.is_empty()
-                };
-                if prune_channel {
-                    state.subscriptions.remove(&channel);
+                    if became_empty {
+                        changes.push(MirrorChange::Unsubscribed {
+                            channel: channel.clone(),
+                            task_id,
+                            user_id: owner.clone(),
+                        });
+                    }
                 }
-                if let Some(change) =
-                    Self::release_mirror(&mut state, &channel, &task_id, &client.user_id)
-                {
-                    changes.push(change);
-                }
+            }
+            (changes, state.sockets.is_empty())
+        };
+        if owner_empty {
+            let mut owners = self
+                .owners
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if owners.get(&owner).is_some_and(|current| {
+                Arc::ptr_eq(current, &shard)
+                    && current
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .sockets
+                        .is_empty()
+            }) {
+                owners.remove(&owner);
             }
         }
         changes
@@ -254,64 +312,163 @@ impl PushHub {
             eprintln!("[Push] rejected ownerless frame channel={channel} task={task_id}");
             return 0;
         }
-        let targets: Vec<Arc<PushClient>> = {
-            let state = self.state();
-            if state.draining {
-                return 0;
-            }
+        if self.draining.load(Ordering::Acquire) {
+            return 0;
+        }
+        let Some(shard) = self.owner_shard(owner) else {
+            return 0;
+        };
+        let targets = {
+            let state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
             let Some(channel_subs) = state.subscriptions.get(channel) else {
                 return 0;
             };
-            let mut ids: HashSet<SocketId> = HashSet::new();
-            for key in [task_id, "*"] {
-                if let Some(task_clients) = channel_subs.get(key) {
-                    ids.extend(task_clients.iter().copied());
+            let exact = channel_subs.get(task_id).filter(|set| !set.is_empty());
+            let wild = if task_id == "*" {
+                None
+            } else {
+                channel_subs.get("*").filter(|set| !set.is_empty())
+            };
+            match (exact, wild) {
+                (None, None) => DeliveryTargets::None,
+                (Some(set), None) | (None, Some(set)) => {
+                    if set.len() == 1 {
+                        let id = *set.iter().next().expect("non-empty bucket");
+                        match state.sockets.get(&id) {
+                            Some(client) => DeliveryTargets::One(Arc::clone(client)),
+                            None => DeliveryTargets::None,
+                        }
+                    } else {
+                        let mut out = Vec::with_capacity(set.len());
+                        for id in set {
+                            if let Some(client) = state.sockets.get(id) {
+                                out.push(Arc::clone(client));
+                            }
+                        }
+                        if out.is_empty() {
+                            DeliveryTargets::None
+                        } else if out.len() == 1 {
+                            DeliveryTargets::One(out.pop().expect("single client"))
+                        } else {
+                            DeliveryTargets::Many(out)
+                        }
+                    }
+                }
+                (Some(exact_set), Some(wild_set)) => {
+                    if exact_set.len() == 1 && wild_set.len() == 1 {
+                        let a = *exact_set.iter().next().expect("non-empty exact");
+                        let b = *wild_set.iter().next().expect("non-empty wild");
+                        if a == b {
+                            match state.sockets.get(&a) {
+                                Some(client) => DeliveryTargets::One(Arc::clone(client)),
+                                None => DeliveryTargets::None,
+                            }
+                        } else {
+                            let mut out = Vec::with_capacity(2);
+                            if let Some(c) = state.sockets.get(&a) {
+                                out.push(Arc::clone(c));
+                            }
+                            if let Some(c) = state.sockets.get(&b) {
+                                out.push(Arc::clone(c));
+                            }
+                            match out.len() {
+                                0 => DeliveryTargets::None,
+                                1 => DeliveryTargets::One(out.pop().expect("single client")),
+                                _ => DeliveryTargets::Many(out),
+                            }
+                        }
+                    } else {
+                        let mut out = Vec::with_capacity(exact_set.len() + wild_set.len());
+                        for id in exact_set {
+                            if let Some(client) = state.sockets.get(id) {
+                                out.push(Arc::clone(client));
+                            }
+                        }
+                        for id in wild_set {
+                            if !exact_set.contains(id) {
+                                if let Some(client) = state.sockets.get(id) {
+                                    out.push(Arc::clone(client));
+                                }
+                            }
+                        }
+                        match out.len() {
+                            0 => DeliveryTargets::None,
+                            1 => DeliveryTargets::One(out.pop().expect("single client")),
+                            _ => DeliveryTargets::Many(out),
+                        }
+                    }
                 }
             }
-            ids.into_iter()
-                .filter_map(|id| state.sockets.get(&id))
-                .filter(|client| client.user_id == owner)
-                .cloned()
-                .collect()
         };
-        let stream: Stream = (channel.to_string(), task_id.to_string());
-        for client in &targets {
-            match latest_value_key {
-                Some(key) if !key.is_empty() => {
-                    client.enqueue_latest(&stream, key, Arc::clone(&text))
+        let deliver_one =
+            |client: &PushClient, stream: &Stream, frame: Arc<str>| match latest_value_key {
+                Some(key) if !key.is_empty() => client.enqueue_latest(stream, key, frame),
+                _ => client.enqueue_prepared(frame, Some(stream)),
+            };
+        match targets {
+            DeliveryTargets::None => 0,
+            DeliveryTargets::One(client) => {
+                let stream: Stream = (channel.to_owned(), task_id.to_owned());
+                deliver_one(&client, &stream, text);
+                1
+            }
+            DeliveryTargets::Many(clients) => {
+                let stream: Stream = (channel.to_owned(), task_id.to_owned());
+                for client in &clients {
+                    deliver_one(client, &stream, Arc::clone(&text));
                 }
-                _ => client.enqueue_prepared(Arc::clone(&text), Some(&stream)),
+                clients.len()
             }
         }
-        targets.len()
     }
 
     /// Shutdown fence (`close_clients_for_shutdown`): refuse new sockets and
     /// wake every live one so it closes with the server-release code.
     pub fn close_for_shutdown(&self) -> usize {
-        let clients: Vec<Arc<PushClient>> = {
-            let mut state = self.state();
-            state.draining = true;
-            state.sockets.values().cloned().collect()
+        let shards: Vec<Arc<Mutex<OwnerPushState>>> = {
+            let mut meta = self.meta();
+            meta.draining = true;
+            self.draining.store(true, Ordering::Release);
+            self.owners
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .values()
+                .cloned()
+                .collect()
         };
+        let mut clients = Vec::new();
+        for shard in shards {
+            let state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
+            clients.extend(state.sockets.values().cloned());
+        }
         for client in &clients {
             client.disconnect();
         }
         clients.len()
     }
 
-    /// The Python bridge ended: every socket admitted through it is released
-    /// (the browser reconnects and reconciles) and its registrations are
-    /// dropped without mirror traffic, since Python already discarded them.
+    /// The bridge ended: every socket admitted through it is released (the
+    /// browser reconnects and reconciles) and its registrations are dropped
+    /// without mirror traffic.
     pub fn reset(&self) -> usize {
-        let clients: Vec<Arc<PushClient>> = {
-            let mut state = self.state();
-            state.generation += 1;
+        let drained_shards: Vec<Arc<Mutex<OwnerPushState>>> = {
+            let mut meta = self.meta();
+            meta.generation += 1;
+            self.generation.store(meta.generation, Ordering::Release);
+            meta.socket_owners.clear();
+            let mut owners = self
+                .owners
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+            owners.drain().map(|(_, shard)| shard).collect()
+        };
+        let mut clients = Vec::new();
+        for shard in drained_shards {
+            let mut state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
             state.subscriptions.clear();
             state.socket_subs.clear();
-            state.mirror.clear();
-            state.sockets.drain().map(|(_, client)| client).collect()
-        };
+            clients.extend(state.sockets.drain().map(|(_, client)| client));
+        }
         for client in &clients {
             client.disconnect();
         }
@@ -319,19 +476,40 @@ impl PushHub {
     }
 
     pub fn has_subscriber(&self, channel: &str, task_id: &str, owner: &str) -> bool {
-        let state = self.state();
-        !state.draining
-            && [task_id, "*"].into_iter().any(|task| {
-                state
-                    .mirror
-                    .get(channel)
-                    .and_then(|tasks| tasks.get(task))
-                    .is_some_and(|owners| owners.contains_key(owner))
-            })
+        if self.draining.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(shard) = self.owner_shard(owner) else {
+            return false;
+        };
+        let state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(tasks) = state.subscriptions.get(channel) else {
+            return false;
+        };
+        tasks.get(task_id).is_some_and(|s| !s.is_empty())
+            || (task_id != "*" && tasks.get("*").is_some_and(|s| !s.is_empty()))
     }
 
     pub fn subscription_buckets(&self) -> usize {
-        self.state().subscriptions.values().map(HashMap::len).sum()
+        let shards: Vec<Arc<Mutex<OwnerPushState>>> = self
+            .owners
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        shards
+            .into_iter()
+            .map(|shard| {
+                shard
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .subscriptions
+                    .values()
+                    .map(HashMap::len)
+                    .sum::<usize>()
+            })
+            .sum()
     }
 }
 
@@ -484,5 +662,32 @@ mod tests {
             routed += 1;
         }
         assert_eq!(routed, PUSH_FRAMES.len());
+    }
+
+    #[test]
+    fn owner_shards_prune_on_disconnect_and_isolate_concurrent_owners() {
+        let hub = PushHub::new();
+        let (a, ca) = socket(&hub, "owner-a");
+        let (b, cb) = socket(&hub, "owner-b");
+        hub.subscribe(a, "chat", "*");
+        hub.subscribe(b, "chat", "*");
+        assert!(hub.has_subscriber("chat", "t1", "owner-a"));
+        assert!(hub.has_subscriber("chat", "t1", "owner-b"));
+        assert!(!hub.has_subscriber("chat", "t1", "owner-c"));
+
+        assert_eq!(
+            hub.deliver("chat", "t1", "owner-a", None, Arc::from("for-a")),
+            1
+        );
+        assert_eq!(drained(&ca), ["for-a"]);
+        assert!(drained(&cb).is_empty());
+
+        hub.unregister(a);
+        assert!(!hub.has_subscriber("chat", "t1", "owner-a"));
+        assert!(hub.has_subscriber("chat", "t1", "owner-b"));
+        assert_eq!(hub.owners.read().unwrap().len(), 1);
+        hub.unregister(b);
+        assert_eq!(hub.owners.read().unwrap().len(), 0);
+        assert_eq!(hub.subscription_buckets(), 0);
     }
 }

@@ -604,7 +604,7 @@ pub(crate) fn plan_behavior(
     plan
 }
 
-fn load_workspace_graph(root: &Path) -> Result<WorkspaceGraph, String> {
+pub(crate) fn load_workspace_graph(root: &Path) -> Result<WorkspaceGraph, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
         .current_dir(root)

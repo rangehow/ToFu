@@ -556,6 +556,21 @@ fn reload_fingerprint_for_manager<'a>(health: &'a Value, expected: &'a str) -> &
     expected
 }
 
+/// An id every lifecycle request carries, so the manager's `/health`, its
+/// journal and its audit line can name one specific request instead of "a
+/// reload happened".
+fn lifecycle_request_id(requester: tofu_manager::reload_request::ReloadRequester) -> String {
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default();
+    format!(
+        "{}-{}-{since_epoch}",
+        requester.as_str(),
+        std::process::id()
+    )
+}
+
 fn ensure_manager_ready(
     config: &CtlConfig,
     timeout_secs: f64,
@@ -593,10 +608,32 @@ fn ensure_manager_ready(
             return Ok(health);
         }
         // Manager is running an older generation: trigger in-place reload and poll.
+        //
+        // This promotion is IMPLICIT — nobody typed "reload"; an incidental
+        // `tofu` command noticed the checkout's generation was ahead. It is
+        // therefore named, not hidden: the request says `ctl_ensure` in the
+        // manager's closed requester set, carries a requestId, and the manager
+        // journals it before the exec so the image it creates can answer who
+        // asked. On 2026-12-13 22:16:03 the same promotion re-exec'd pid 3683
+        // onto a release build written 25.8s earlier and nothing, anywhere,
+        // named it.
+        let requester = tofu_manager::reload_request::ReloadRequester::CtlEnsure;
+        let request_id = lifecycle_request_id(requester);
+        // Say it on the operator's own terminal as well: a command that promotes
+        // a build it did not make is the one case where a reload must not be
+        // discovered afterwards by noticing the PID changed.
+        eprintln!(
+            "tofu: the serving manager is at generation {} and the checkout at {}; promoting the built image (requestedBy={} requestId={request_id})",
+            &reload_fingerprint_for_manager(&health, &expected_fp)[..reload_target_fp.len().min(12)],
+            &expected_fp[..expected_fp.len().min(12)],
+            requester.as_str(),
+        );
         let reload_body = json!({
             "projectPath": project_text,
             "expectedFingerprint": reload_target_fp,
             "source": config.source,
+            "requestedBy": requester.as_str(),
+            "requestId": request_id,
         });
         let reload_resp = http_client::post_json(
             &config.supervisor_host,
@@ -2612,6 +2649,8 @@ fn cmd_reload(config: &CtlConfig, args: &[String]) -> i32 {
         "projectPath": project.to_string_lossy(),
         "expectedFingerprint": expected,
         "source": config.source,
+        "requestedBy": tofu_manager::reload_request::ReloadRequester::Api.as_str(),
+        "requestId": lifecycle_request_id(tofu_manager::reload_request::ReloadRequester::Api),
     });
     let timeout = config
         .timeout_override

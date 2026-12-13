@@ -185,6 +185,12 @@ pub(super) fn build_system_context(
             has_mounted_storage = true;
             details.push(format!("mount={mount}"));
         }
+        if item.supports_file_browser() {
+            has_mounted_storage = true;
+            if let Some(driver) = item.cloud_driver() {
+                details.push(format!("native_api={}", driver.as_str()));
+            }
+        }
         if let Some(endpoint) = item.endpoint.as_deref().filter(|s| !s.is_empty()) {
             details.push(format!("endpoint={endpoint}"));
         }
@@ -257,7 +263,7 @@ pub(super) fn build_system_context(
     }
     if has_mounted_storage {
         out.push_str(
-            "Tip: Use `resource_storage` (action: list/read/write/stat, resource_id: item id or name) to directly access files inside mounted cloud drives/storage resources above.\n",
+            "Tip: Use `resource_storage` (action: list/search/read/write/stat/mkdir, resource_id: item id or name) to directly browse, search, read, and write files inside any connected cloud drive (Baidu Netdisk, Quark, Aliyun, 123Pan, Nutstore/WebDAV, AList, S3/OSS, Google Drive, OneDrive, Dropbox) or mounted storage/Obsidian folder above.\n",
         );
     }
     Some(out)

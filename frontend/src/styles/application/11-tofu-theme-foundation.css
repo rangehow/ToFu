@@ -32,10 +32,8 @@
   --border-light:#ECE3D0;
   --text-primary:#2C261D;
   --text-secondary:#6A5F4C;
-  /* 4.1:1 on --bg-primary / 3.9:1 on --bg-secondary. The previous #9A8F79 was
-     2.78:1 — timestamps, counts and meta labels dissolved into the cream and
-     forced the eye to work. Do not lighten this back toward the ground. */
-  --text-tertiary:#7F7360;
+  /* 5.23:1 on --bg-primary / 4.91:1 on --bg-secondary (WCAG AA). */
+  --text-tertiary:#6B6452;
   /* Accent reads as ink on paper at 5.5:1 and carries white labels at 6.2:1.
      The previous #A0602F measured 4.35:1 as text — under AA — despite the
      "4.6:1" it was documented as. Roasted tea, one step darker. */
@@ -52,7 +50,7 @@
   --error-text:#9E4838;
   /* Status chips (tofu) — same contract as the dark block in
      01-shell-navigation.css; values use the warm kinako/matcha/azuki casts. */
-  --chip-ok-color:#5E8A50;
+  --chip-ok-color:#3B6B32;
   --chip-ok-bg:rgba(106,138,94,0.1);
   --chip-ok-border:rgba(106,138,94,0.25);
   --chip-warn-color:#7A441F;
@@ -542,11 +540,6 @@
 
 /* ── Tofu theme: sidebar action row ── */
 [data-theme="tofu"] .sidebar-action-row{padding:10px 10px 6px}
-[data-theme="tofu"] .folder-dialog{background:#FDF8F3;border-color:#E3CFAD}
-[data-theme="tofu"] .folder-dialog-input{background:#FFF9F4;border-color:#D8B98A;color:#5C4A38}
-[data-theme="tofu"] .folder-dialog-input:focus{border-color:#8F5126}
-[data-theme="tofu"] .folder-dialog-cancel{background:#F0E3D5;border-color:#D8B98A;color:#8A7458}
-[data-theme="tofu"] .folder-dialog-ok{background:linear-gradient(180deg,#8F5126 0%,#7A441F 100%)}
 [data-theme="tofu"] .conv-rename-card{background:#FDF8F3;border-color:#E3CFAD}
 [data-theme="tofu"] .conv-rename-input{background:#FFF9F4;border-color:#D8B98A;color:#5C4A38}
 [data-theme="tofu"] .conv-rename-input:focus{border-color:#8F5126}
@@ -877,7 +870,7 @@
 /* Clear button — pixel X */
 [data-theme="tofu"] .sidebar-search-clear{
   border-radius:2px;
-  transition:all 0.08s ease
+  transition:background-color var(--motion-fast) var(--ease-standard),color var(--motion-fast) var(--ease-standard)
 }
 [data-theme="tofu"] .sidebar-search-clear:hover{
   background:rgba(143,81,38,0.15);
@@ -959,16 +952,27 @@
 [data-theme="tofu"] .search-result-title a{color:#5A8AA8}
 [data-theme="tofu"] .search-result-title a:hover{color:#4A7898}
 
-/* ── Code syntax — warm woodland palette ── */
-[data-theme="tofu"] .hljs{color:#4A4233;background:#E9E5DC}
-[data-theme="tofu"] .hljs-keyword,[data-theme="tofu"] .hljs-type,[data-theme="tofu"] .hljs-variable.language_{color:#A8607A}
-[data-theme="tofu"] .hljs-title,[data-theme="tofu"] .hljs-title.class_,[data-theme="tofu"] .hljs-title.function_{color:#6A7EAA}
-[data-theme="tofu"] .hljs-string,[data-theme="tofu"] .hljs-regexp{color:#6A8A5E}
-[data-theme="tofu"] .hljs-number,[data-theme="tofu"] .hljs-literal{color:#B8884A}
-[data-theme="tofu"] .hljs-attr,[data-theme="tofu"] .hljs-attribute{color:#5A8AA8}
-[data-theme="tofu"] .hljs-built_in,[data-theme="tofu"] .hljs-symbol{color:#AA8A50}
-[data-theme="tofu"] .hljs-comment{color:#9C9178}
-[data-theme="tofu"] .hljs-name,[data-theme="tofu"] .hljs-selector-tag{color:#A8607A}
-[data-theme="tofu"] .hljs-meta{color:#8A78B0}
-[data-theme="tofu"] .hljs-addition{color:#6A8A5E;background:rgba(106,138,94,0.08)}
-[data-theme="tofu"] .hljs-deletion{color:#B86A5A;background:rgba(184,106,90,0.08)}
+/* Syntax highlighting is owned by 00-design-tokens.css (--syntax-*) and 39-shell-polish.css (.hljs*). */
+
+/* ── WCAG AA contrast guards for Tofu paper surfaces (moved from 18-artifacts-knowledge-library.css) ── */
+[data-theme="tofu"] .message-time,
+[data-theme="tofu"] .conv-date-text,
+[data-theme="tofu"] .conv-date-time,
+[data-theme="tofu"] .conv-date-sep,
+[data-theme="tofu"] .conv-date-count{color:var(--text-tertiary);opacity:1}
+[data-theme="tofu"] .stream-elapsed,
+[data-theme="tofu"] .stream-elapsed-timer{color:var(--text-tertiary)}
+[data-theme="tofu"] .ptool-panel-label{color:#7A5E12}
+[data-theme="tofu"] .fc-summary-text{color:#1E7350}
+[data-theme="tofu"] .fc-dir{color:#7C7560}
+[data-theme="tofu"] .fc-fname{color:#574F3D}
+[data-theme="tofu"] .fc-action{color:var(--text-tertiary)}
+[data-theme="tofu"] .turn-nav-label{color:#4A4436}
+[data-theme="tofu"] .ctx-bar-cap{color:#6B5413}
+[data-theme="tofu"] .fc-undo-btn{color:#7A5226}
+[data-theme="tofu"] .fc-undo-all-btn{color:#9E3A2C}
+[data-theme="tofu"] .msg-branch-btn:hover{color:#6E5A3E}
+[data-theme="tofu"] .bilingual-type{color:#6E5A3E}
+[data-theme="tofu"] .bilingual-model{color:#7A5226}
+[data-theme="tofu"] .ptool-turn-label{color:#8A5A00}
+[data-theme="tofu"] .ctx-health-bar > .ctx-bar-cap{opacity:0.9}

@@ -203,3 +203,148 @@ impl ModelCutover {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_doc() -> Value {
+        json!({
+            "offerings": [{
+                "offering_id": "off-1",
+                "provider_access_id": "pa-1",
+                "model": {"creator_id": "acme", "model_id": "coder-70b"}
+            }],
+            "connections": [
+                {
+                    "connection_id": "conn-a",
+                    "provider_access_id": "pa-1",
+                    "base_url": "http://gpu-a.internal:8000/v1",
+                    "protocol": "openai",
+                    "enabled": true,
+                    "adapter": null,
+                    "location": {"transport": "direct"}
+                },
+                {
+                    "connection_id": "conn-b",
+                    "provider_access_id": "pa-1",
+                    "base_url": "http://gpu-b.internal:8000/v1",
+                    "protocol": "openai",
+                    "enabled": true,
+                    "adapter": null,
+                    "location": null
+                },
+                {
+                    "connection_id": "conn-disabled",
+                    "provider_access_id": "pa-1",
+                    "base_url": "http://gpu-c.internal:8000/v1",
+                    "protocol": "openai",
+                    "enabled": false,
+                    "adapter": null,
+                    "location": null
+                },
+                {
+                    "connection_id": "conn-other-proto",
+                    "provider_access_id": "pa-1",
+                    "base_url": "http://gpu-d.internal:8000/v1",
+                    "protocol": "anthropic",
+                    "enabled": true,
+                    "adapter": null,
+                    "location": null
+                },
+                {
+                    "connection_id": "conn-other-access",
+                    "provider_access_id": "pa-2",
+                    "base_url": "http://gpu-e.internal:8000/v1",
+                    "protocol": "openai",
+                    "enabled": true,
+                    "adapter": null,
+                    "location": null
+                }
+            ],
+            "deployments": [{
+                "deployment_id": "dep-1",
+                "offering_id": "off-1",
+                "connection_id": "conn-a",
+                "wire_model_id": "acme-coder",
+                "probe_status": "verified"
+            }]
+        })
+    }
+
+    #[test]
+    fn model_cutover_resolves_by_model_alias_applies_resets_probe_and_reverses() {
+        let mut doc = sample_doc();
+
+        // Resolves deployment by creator/model_id alias and computes default /models readiness URL.
+        let cutover = ModelCutover::plan(&doc, "acme/coder-70b", "conn-b", None).unwrap();
+        assert_eq!(cutover.deployment, "dep-1");
+        assert_eq!(cutover.before.id, "conn-a");
+        assert_eq!(cutover.after.id, "conn-b");
+        assert_eq!(
+            cutover.after.target.readiness,
+            "http://gpu-b.internal:8000/v1/models"
+        );
+
+        // Apply moves connection_id and resets probe_status to unprobed.
+        cutover.apply(&mut doc).unwrap();
+        assert_eq!(doc["deployments"][0]["connection_id"], json!("conn-b"));
+        assert_eq!(doc["deployments"][0]["probe_status"], json!("unprobed"));
+
+        // Re-applying fails CAS check because connection_id already moved.
+        assert!(cutover
+            .apply(&mut doc)
+            .unwrap_err()
+            .contains("model deployment changed"));
+
+        // Reverse restores conn-a cleanly.
+        cutover.reverse().apply(&mut doc).unwrap();
+        assert_eq!(doc["deployments"][0]["connection_id"], json!("conn-a"));
+    }
+
+    #[test]
+    fn model_cutover_refuses_same_disabled_mismatched_protocol_cross_access_and_duplicate_target() {
+        let mut doc = sample_doc();
+
+        assert_eq!(
+            ModelCutover::plan(&doc, "dep-1", "conn-a", None).unwrap_err(),
+            "The deployment already uses that connection."
+        );
+        assert_eq!(
+            ModelCutover::plan(&doc, "dep-1", "conn-disabled", None).unwrap_err(),
+            "The target model connection is disabled."
+        );
+        assert!(ModelCutover::plan(&doc, "dep-1", "conn-other-proto", None)
+            .unwrap_err()
+            .contains("same OpenAI-compatible protocol"));
+        assert!(ModelCutover::plan(&doc, "dep-1", "conn-other-access", None)
+            .unwrap_err()
+            .contains("existing provider access"));
+
+        // Drift in destination base_url after planning is caught during apply.
+        let cutover = ModelCutover::plan(&doc, "dep-1", "conn-b", None).unwrap();
+        doc["connections"][1]["base_url"] = json!("http://gpu-b-changed.internal:8000/v1");
+        assert!(cutover
+            .apply(&mut doc)
+            .unwrap_err()
+            .contains("registered model endpoint has changed"));
+
+        // Ambiguous model name across two deployments requires explicit deployment_id.
+        doc["connections"][1]["base_url"] = json!("http://gpu-b.internal:8000/v1");
+        doc["deployments"].as_array_mut().unwrap().push(json!({
+            "deployment_id": "dep-2",
+            "offering_id": "off-1",
+            "connection_id": "conn-b",
+            "wire_model_id": "acme-coder",
+            "probe_status": "verified"
+        }));
+        assert!(ModelCutover::plan(&doc, "acme-coder", "conn-b", None)
+            .unwrap_err()
+            .contains("several deployments"));
+        assert!(cutover
+            .apply(&mut doc)
+            .unwrap_err()
+            .contains("already contains a deployment with the same model request name"));
+    }
+}

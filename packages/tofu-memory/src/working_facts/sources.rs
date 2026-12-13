@@ -147,3 +147,191 @@ pub(super) fn valid_quoted_source(source: &Value) -> bool {
 pub fn acquisition_duration() -> Duration {
     policy().acquisition
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn version_digest_requires_exact_64_lowercase_hex_chars() {
+        let valid = "0123456789abcdef".repeat(4);
+        assert_eq!(version_digest(&json!(valid)), Some(valid.as_str()));
+
+        // Uppercase hex, wrong lengths, non-hex characters, and non-strings are refused.
+        assert_eq!(version_digest(&json!("A".repeat(64))), None);
+        assert_eq!(version_digest(&json!("a".repeat(63))), None);
+        assert_eq!(version_digest(&json!("a".repeat(65))), None);
+        assert_eq!(version_digest(&json!(format!("{}g", "a".repeat(63)))), None);
+        assert_eq!(version_digest(&json!(12345)), None);
+        assert_eq!(version_digest(&json!(null)), None);
+    }
+
+    #[test]
+    fn source_key_validates_artifact_and_criterion_shapes_and_target_kinds() {
+        let digest = "b".repeat(64);
+
+        let artifact = json!({
+            "kind": "artifact",
+            "id": "art-1",
+            "version": digest,
+            "quote": "verified output",
+        });
+        assert!(source_key(&artifact) == Some((Target::Artifact, "art-1")));
+
+        // Extra property breaks exact field-count contract.
+        let artifact_extra = json!({
+            "kind": "artifact",
+            "id": "art-1",
+            "version": digest,
+            "quote": "verified output",
+            "unexpected": true,
+        });
+        assert!(source_key(&artifact_extra).is_none());
+
+        // Criterion targetKind omitted -> ArtifactCriterion; explicit artifact -> ArtifactCriterion; turn -> TurnCriterion.
+        let crit_default = json!({
+            "kind": "criterion",
+            "id": "art-2",
+            "criterionId": "c-1",
+            "version": digest,
+            "quote": "must pass",
+        });
+        assert!(source_key(&crit_default) == Some((Target::ArtifactCriterion, "art-2")));
+
+        let crit_artifact = json!({
+            "kind": "criterion",
+            "id": "art-2",
+            "criterionId": "c-1",
+            "targetKind": "artifact",
+            "version": digest,
+            "quote": "must pass",
+        });
+        assert!(source_key(&crit_artifact) == Some((Target::ArtifactCriterion, "art-2")));
+
+        let crit_turn = json!({
+            "kind": "criterion",
+            "id": "turn-9",
+            "criterionId": "c-2",
+            "targetKind": "turn",
+            "version": digest,
+            "quote": "must pass",
+        });
+        assert!(source_key(&crit_turn) == Some((Target::TurnCriterion, "turn-9")));
+
+        // Unknown targetKind, empty criterionId, or sealed source kind refused by source_key.
+        let crit_bad_target = json!({
+            "kind": "criterion",
+            "id": "turn-9",
+            "criterionId": "c-2",
+            "targetKind": "workspace",
+            "version": digest,
+            "quote": "must pass",
+        });
+        assert!(source_key(&crit_bad_target).is_none());
+
+        let crit_empty_id = json!({
+            "kind": "criterion",
+            "id": "art-2",
+            "criterionId": "",
+            "version": digest,
+            "quote": "must pass",
+        });
+        assert!(source_key(&crit_empty_id).is_none());
+    }
+
+    #[test]
+    fn valid_sealed_source_enforces_file_and_tool_result_contracts() {
+        let digest = "c".repeat(64);
+
+        let file = json!({
+            "kind": "file",
+            "id": "f-1",
+            "path": "packages/tofu-memory/src/lib.rs",
+            "version": digest,
+            "quote": "pub mod working_facts;",
+        });
+        assert!(valid_sealed_source(&file));
+        assert!(valid_quoted_source(&file));
+
+        // File source missing path or with extra field fails closed.
+        assert!(!valid_sealed_source(&json!({
+            "kind": "file",
+            "id": "f-1",
+            "path": "",
+            "version": digest,
+            "quote": "q",
+        })));
+        assert!(!valid_sealed_source(&json!({
+            "kind": "file",
+            "id": "f-1",
+            "path": "a.rs",
+            "version": digest,
+            "quote": "q",
+            "extra": 1,
+        })));
+
+        for coverage in ["complete", "partial", "unknown", "unavailable"] {
+            let tool = json!({
+                "kind": "tool_result",
+                "id": "tr-1",
+                "toolName": "read_file",
+                "toolCallId": "call-1",
+                "observedAt": 1_700_000_000u64,
+                "temporality": "historical_execution",
+                "sourceCoverage": coverage,
+                "version": digest,
+                "quote": "ok",
+            });
+            assert!(
+                valid_sealed_source(&tool),
+                "coverage={coverage} must be accepted"
+            );
+        }
+
+        // Wrong temporality, negative observedAt, or unknown sourceCoverage refused.
+        assert!(!valid_sealed_source(&json!({
+            "kind": "tool_result",
+            "id": "tr-1",
+            "toolName": "read_file",
+            "toolCallId": "call-1",
+            "observedAt": 1_700_000_000u64,
+            "temporality": "live",
+            "sourceCoverage": "complete",
+            "version": digest,
+            "quote": "ok",
+        })));
+        assert!(!valid_sealed_source(&json!({
+            "kind": "tool_result",
+            "id": "tr-1",
+            "toolName": "read_file",
+            "toolCallId": "call-1",
+            "observedAt": -1,
+            "temporality": "historical_execution",
+            "sourceCoverage": "complete",
+            "version": digest,
+            "quote": "ok",
+        })));
+        assert!(!valid_sealed_source(&json!({
+            "kind": "tool_result",
+            "id": "tr-1",
+            "toolName": "read_file",
+            "toolCallId": "call-1",
+            "observedAt": 1_700_000_000u64,
+            "temporality": "historical_execution",
+            "sourceCoverage": "truncated",
+            "version": digest,
+            "quote": "ok",
+        })));
+        assert!(!valid_sealed_source(&json!("not-an-object")));
+    }
+
+    #[test]
+    fn acquisition_duration_reads_positive_bounded_deadline_from_schema() {
+        let d1 = acquisition_duration();
+        let d2 = acquisition_duration();
+        assert_eq!(d1, d2);
+        assert!(d1 > Duration::ZERO);
+        assert!(d1 <= Duration::from_secs(300));
+    }
+}

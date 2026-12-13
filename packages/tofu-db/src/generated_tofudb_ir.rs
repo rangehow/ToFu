@@ -1052,7 +1052,6 @@ pub static EXECUTABLE_STORAGE_OPERATIONS: &[&str] = &[
     "timer.poll.log",
     "timer.progress",
     "timer.update",
-    "tofusql.query",
     "tool_result_artifact.prune",
     "tool_result_artifact.put",
     "tool_result_artifact.read",

@@ -687,9 +687,33 @@ mod tests {
 
     #[test]
     fn test_strict_closed_json_parser() {
-        assert!(parse_closed_json_object(r#"{"id":"one","id":"two"}"#).is_err());
-        assert!(parse_closed_json_object(r#"{"x":NaN}"#).is_err());
-        assert!(parse_closed_json_object(r#"[1, 2]"#).is_err());
+        assert_eq!(
+            StrictJsonParser::new(r#"{"id":"one","id":"two"}"#)
+                .parse_value()
+                .unwrap_err(),
+            "Duplicate provider JSON key"
+        );
+        assert_eq!(
+            parse_closed_json_object(r#"{"id":"one","id":"two"}"#).unwrap_err(),
+            (
+                "skills_provider_response",
+                "Skill source metadata is invalid JSON"
+            )
+        );
+        assert_eq!(
+            parse_closed_json_object(r#"{"x":NaN}"#).unwrap_err(),
+            (
+                "skills_provider_response",
+                "Skill source metadata is invalid JSON"
+            )
+        );
+        assert_eq!(
+            parse_closed_json_object(r#"[1, 2]"#).unwrap_err(),
+            (
+                "skills_provider_response",
+                "Skill source metadata must be an object"
+            )
+        );
         let decoded = parse_closed_json_object(r#"{"value":"\u0066\u0069\u0078"}"#).unwrap();
         assert_eq!(decoded["value"], "fix");
     }

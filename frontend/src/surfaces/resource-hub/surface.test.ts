@@ -40,8 +40,9 @@ function sampleHub(): HubSnapshot {
       by_category: {
         nodes: { total: 1, online: 1, attention: 0 },
         compute: { total: 1, online: 1, attention: 0 },
-        network: { total: 1, online: 0, attention: 1 },
         storage: { total: 1, online: 1, attention: 0 },
+        knowledge: { total: 0, online: 0, attention: 0 },
+        network: { total: 1, online: 0, attention: 1 },
         subscriptions: { total: 0, online: 0, attention: 0 },
       },
       highlights: {
@@ -192,6 +193,52 @@ function fakeStore(hub: HubSnapshot) {
       inherited_from_global: false,
     })),
     resetSupplyHealth: vi.fn(async () => ({ cleared: 1, entries: [] })),
+    probeAllHubItems: vi.fn(async () => ({
+      probed: 1,
+      online: 1,
+      attention: 0,
+      offline: 0,
+      results: [],
+    })),
+    discoverHubResources: vi.fn(async () => ({
+      candidates: [
+        {
+          id: 'discover:ollama',
+          category: 'compute' as const,
+          subtype: 'ollama',
+          name: 'Ollama Local Runtime',
+          provider: 'Ollama',
+          detail: 'Local inference server detected on 127.0.0.1:11434',
+          endpoint: 'http://127.0.0.1:11434/v1',
+          already_registered: false,
+          tags: ['local', 'ollama'],
+        },
+      ],
+    })),
+    listHubItemFiles: vi.fn(async () => ({
+      item_id: 'baidu-main',
+      name: '百度网盘 · 论文',
+      driver: 'baidu_pan',
+      path: '/',
+      query: '',
+      writable: true,
+      files: [
+        { id: '101', name: 'Papers', path: '/Papers', is_folder: true },
+        { id: '102', name: 'notes.md', path: '/notes.md', is_folder: false, size_bytes: 42 },
+      ],
+    })),
+    readHubItemFile: vi.fn(async () => ({
+      file: { id: '102', name: 'notes.md', path: '/notes.md', is_folder: false, size_bytes: 42 },
+      binary: false,
+      size_bytes: 42,
+      content: '# 百度网盘研究笔记\n原生直连读取成功',
+    })),
+    writeHubItemFile: vi.fn(async () => ({
+      path: '/summary.md',
+      bytes_written: 12,
+      is_folder: false,
+      ok: true,
+    })),
   };
   const store = {
     client,
@@ -207,7 +254,7 @@ function fakeStore(hub: HubSnapshot) {
 }
 
 describe('resource-hub surface', () => {
-  it('renders 5 pillars, filters by category/search, opens Colab, and probes custom cloud drives', async () => {
+  it('renders 6 pillars, filters by category/search, opens Colab, and probes custom cloud drives', async () => {
     const host = document.createElement('div');
     document.body.append(host);
     const { store, client } = fakeStore(sampleHub());
@@ -228,7 +275,7 @@ describe('resource-hub surface', () => {
 
     try {
       expect(host.getAttribute('data-surface')).toBe('resource-hub');
-      expect(host.querySelectorAll('[data-hub-pillar]')).toHaveLength(5);
+      expect(host.querySelectorAll('[data-hub-pillar]')).toHaveLength(6);
       expect(host.querySelectorAll('article.rh-card')).toHaveLength(4);
 
       // Click Compute pillar -> filters down to Google Colab card
@@ -745,6 +792,128 @@ describe('resource-hub surface', () => {
       // Click opportunity to open API settings tab
       host.querySelector<HTMLButtonElement>('[data-opportunity-id="opp:free_api_hub"] button')!.click();
       expect(openSettingsTab).toHaveBeenCalledWith('api');
+    } finally {
+      ctrl.dispose();
+    }
+  });
+
+  it('browses domestic Baidu Netdisk natively, previews files, runs Probe All, and discovers local resources', async () => {
+    const hub = sampleHub();
+    hub.summary.total = 5;
+    hub.summary.online = 4;
+    hub.summary.by_category.storage.total = 2;
+    hub.summary.by_category.storage.online = 2;
+    hub.summary.highlights.domestic_drives = 1;
+    hub.items.push({
+      id: 'custom:baidu-main',
+      category: 'storage',
+      subtype: 'baidu_pan',
+      name: '百度网盘 · 论文',
+      provider: 'Baidu Pan Open API',
+      status: 'online',
+      summary: 'tofu_user (SVIP) · 200 GiB / 5.00 TiB',
+      endpoint: 'https://pan.baidu.com',
+      access_mode: 'read_write',
+      source: 'cloud_registry',
+      managed: true,
+      enabled: true,
+      has_secret: true,
+      version: 1,
+      last_probe: {
+        status: 'online',
+        probed_at_ms: Date.now(),
+        latency_ms: 48,
+        account_label: 'tofu_user (SVIP)',
+        storage_used_bytes: 200 * 1024 ** 3,
+        storage_total_bytes: 5 * 1024 ** 4,
+      },
+      action: { kind: 'browse_drive', target: 'baidu-main' },
+      meta: { custom_id: 'baidu-main', cloud_driver: 'baidu_pan' },
+    });
+    hub.presets.push({
+      id: 'baidu_pan',
+      category: 'storage',
+      subtype: 'baidu_pan',
+      name: '百度网盘 (Baidu Netdisk)',
+      provider: 'Baidu Pan Open API',
+      action_kind: 'custom_form',
+      supports_endpoint: true,
+      supports_mount: true,
+      supports_secret: true,
+      region_group: 'cn',
+      protocol: 'Baidu Open API / BDUSS',
+      setup_guide: '填入开放平台 access_token 或网页版 BDUSS Cookie。',
+      console_url: 'https://pan.baidu.com/union/console/applist',
+      native_browse: true,
+    });
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const { store, client } = fakeStore(hub);
+    const askResources = vi.fn();
+
+    const ctrl = mountResourceHubSurface(host, {
+      store,
+      backToChat: vi.fn(),
+      openDevice: vi.fn(),
+      openWizard: vi.fn(),
+      askResources,
+    });
+
+    try {
+      // Domestic badge & Browse Files button render on Baidu card
+      const baiduCard = host.querySelector('article[data-resource-id="custom:baidu-main"]')!;
+      expect(baiduCard).not.toBeNull();
+      expect(baiduCard.querySelector('.rh-badge-cn')).not.toBeNull();
+
+      // Open unified Cloud Drive Browser modal -> list & preview notes.md
+      const browseBtn = baiduCard.querySelector<HTMLButtonElement>('.ui-btn--primary')!;
+      browseBtn.click();
+      await vi.waitFor(() => {
+        expect(client.listHubItemFiles).toHaveBeenCalledWith('baidu-main', { path: '/', limit: 100 }, expect.anything());
+        expect(document.querySelectorAll('.rh-gdrive__row')).toHaveLength(2);
+      });
+
+      const fileRow = [...document.querySelectorAll<HTMLElement>('.rh-gdrive__row')]
+        .find(r => r.textContent?.includes('notes.md'))!;
+      fileRow.querySelector<HTMLButtonElement>('button.ui-btn--secondary')!.click();
+      await vi.waitFor(() => {
+        expect(client.readHubItemFile).toHaveBeenCalled();
+        expect(document.querySelector('.rh-gdrive__preview-code')?.textContent).toContain('原生直连读取成功');
+      });
+
+      // Handoff file to chat carries customPrompt
+      fileRow.querySelector<HTMLButtonElement>('button.ui-btn--ghost')!.click();
+      expect(askResources).toHaveBeenCalledWith(expect.objectContaining({
+        id: 'custom:baidu-main',
+        name: '百度网盘 · 论文',
+        customPrompt: expect.any(String),
+      }));
+      expect(askResources.mock.calls[0][0].customPrompt.length).toBeGreaterThan(0);
+
+      // Probe All topbar button triggers concurrent batch probe
+      host.querySelector<HTMLButtonElement>('[data-focus-key="probe-all"]')!.click();
+      await vi.waitFor(() => expect(client.probeAllHubItems).toHaveBeenCalledOnce());
+
+      // Auto-Discover modal scans & adds discovered Ollama in 1 click
+      host.querySelector<HTMLButtonElement>('[data-focus-key="discover"]')!.click();
+      await vi.waitFor(() => {
+        expect(client.discoverHubResources).toHaveBeenCalledOnce();
+        expect(document.querySelector('.rh-discover-row')?.textContent).toContain('Ollama Local Runtime');
+      });
+      document.querySelector<HTMLButtonElement>('.rh-discover-row__act button')!.click();
+      await vi.waitFor(() => expect(client.createHubItem).toHaveBeenCalledWith(expect.objectContaining({
+        subtype: 'ollama',
+        endpoint: 'http://127.0.0.1:11434/v1',
+      })));
+
+      // Resource Store CN tab filters to domestic templates & displays setup guide
+      ctrl.openConnectModal(undefined, 'cn');
+      const modal = document.querySelector<HTMLDialogElement>('dialog.rh-modal-shell[open]')!;
+      expect(modal.querySelector('[data-blueprint-id="baidu_pan"]')).not.toBeNull();
+      expect(modal.querySelector('[data-blueprint-id="webdav"]')).toBeNull();
+      modal.querySelector<HTMLButtonElement>('[data-blueprint-id="baidu_pan"]')!.click();
+      expect(modal.querySelector('.rh-setup-guide')?.textContent).toContain('BDUSS');
     } finally {
       ctrl.dispose();
     }

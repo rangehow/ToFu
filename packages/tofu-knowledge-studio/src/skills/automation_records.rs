@@ -661,11 +661,55 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
-        assert!(validate_owned_source_record(&record, owner, tenant, &storage_schema).is_ok());
-        assert!(validate_owned_source_record(&record, owner + 1, tenant, &storage_schema).is_err());
-        assert!(validate_owned_source_record(&record, owner, "other", &storage_schema).is_err());
+        validate_owned_source_record(&record, owner, tenant, &storage_schema)
+            .expect("valid owned source record must pass");
+
+        let wrong_owner =
+            validate_owned_source_record(&record, owner + 1, tenant, &storage_schema).unwrap_err();
+        assert_eq!(wrong_owner.error_type, "ValueError");
+        assert_eq!(wrong_owner.message, "Stored source ownership differs");
+
+        let wrong_tenant =
+            validate_owned_source_record(&record, owner, "other", &storage_schema).unwrap_err();
+        assert_eq!(wrong_tenant.error_type, "ValueError");
+        assert_eq!(wrong_tenant.message, "Stored source ownership differs");
+
         record["credentialRef"] = format!("{}_{}", "f".repeat(24), "c".repeat(32)).into();
-        assert!(validate_owned_source_record(&record, owner, tenant, &storage_schema).is_err());
+        let wrong_scope =
+            validate_owned_source_record(&record, owner, tenant, &storage_schema).unwrap_err();
+        assert_eq!(wrong_scope.error_type, "ValueError");
+        assert_eq!(
+            wrong_scope.message,
+            "Stored source credential ownership differs"
+        );
+    }
+
+    #[test]
+    fn test_classify_storage_error_and_source_digest_determinism() {
+        assert_eq!(
+            op_classify_storage_error(&json!({"code": "database_conflict"})).unwrap(),
+            "reclaim_conflict"
+        );
+        assert_eq!(
+            op_classify_storage_error(&json!({"code": "database_invalid_payload"})).unwrap(),
+            "reclaim_reraise"
+        );
+        assert_eq!(
+            op_classify_storage_error(&json!({"code": "database_forbidden"})).unwrap(),
+            "reclaim_reraise"
+        );
+        assert_eq!(
+            op_classify_storage_error(&json!({"code": "database_unavailable"})).unwrap(),
+            "readback"
+        );
+        assert_eq!(
+            op_classify_storage_error(&json!({"code": "database_timeout"})).unwrap(),
+            "readback"
+        );
+        assert_eq!(
+            op_classify_storage_error(&json!({"code": "unknown_code"})).unwrap(),
+            "reraise"
+        );
     }
 
     #[test]

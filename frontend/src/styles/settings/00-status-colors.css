@@ -1,9 +1,10 @@
-/* Settings keeps its paper surface across chat themes. Resolve shared status
-   roles at that surface boundary so feedback never inherits dark-page ink. */
+/* Resolve shared status roles against the Settings panel surface (paper in
+   Light/Tofu, charcoal in Dark) using AA-verified --s-* tokens so feedback
+   keeps ≥4.5:1 contrast in every theme. */
 .settings-panel {
-  --success-text: var(--s-ink-soft);
-  --success-bg: transparent;
-  --success-border: var(--s-line-strong);
+  --success-text: var(--s-done);
+  --success-bg: color-mix(in srgb, var(--s-done) 12%, transparent);
+  --success-border: color-mix(in srgb, var(--s-done) 32%, transparent);
   --warning-text: color-mix(in srgb, var(--s-gold) 50%, var(--s-ink));
   --warning-bg: var(--s-gold-glow);
   --warning-border: var(--s-gold);

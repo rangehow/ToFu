@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::engine::cancel::CancelToken;
-use crate::engine::types::ToolRun;
+use crate::engine::types::{MessageImage, ToolRun};
 
 use super::command::scrubbed_child_environment;
 
@@ -915,10 +915,25 @@ pub fn tool_mcp_call(
     args: &Value,
     cancel: &CancelToken,
 ) -> ToolRun {
+    tool_mcp_call_with_images(client, owner_user_id, tool_name, args, cancel).0
+}
+
+/// Dispatch an MCP tool call and return both the projected [`ToolRun`] and any
+/// decoded vision images extracted from `/tool_result/image_contents`.
+pub(in crate::engine) fn tool_mcp_call_with_images(
+    client: Option<&Arc<McpHostClient>>,
+    owner_user_id: u64,
+    tool_name: &str,
+    args: &Value,
+    cancel: &CancelToken,
+) -> (ToolRun, Vec<(String, MessageImage)>) {
     let Some(client) = client else {
-        return ToolRun::RefusedBeforeEntry {
-            reason: "MCP host binary is not configured".to_owned(),
-        };
+        return (
+            ToolRun::RefusedBeforeEntry {
+                reason: "MCP host binary is not configured".to_owned(),
+            },
+            Vec::new(),
+        );
     };
     let (mcp_name, mcp_args) = if tool_name == "mcp_call" {
         let Some(name) = args
@@ -927,10 +942,13 @@ pub fn tool_mcp_call(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         else {
-            return ToolRun::Finished {
-                output: "Error: mcp_call requires name".into(),
-                is_error: true,
-            };
+            return (
+                ToolRun::Finished {
+                    output: "Error: mcp_call requires name".into(),
+                    is_error: true,
+                },
+                Vec::new(),
+            );
         };
         let call_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
         (name, call_args)
@@ -938,7 +956,7 @@ pub fn tool_mcp_call(
         (tool_name, args.clone())
     };
 
-    project_mcp_run(
+    project_mcp_run_with_images(
         mcp_name,
         client.call_tool(owner_user_id, mcp_name, mcp_args, cancel),
         cancel,
@@ -950,14 +968,58 @@ pub(in crate::engine) fn project_mcp_run(
     result: Result<Value, McpCallError>,
     cancel: &CancelToken,
 ) -> ToolRun {
+    project_mcp_run_with_images(mcp_name, result, cancel).0
+}
+
+pub(in crate::engine) fn project_mcp_run_with_images(
+    mcp_name: &str,
+    result: Result<Value, McpCallError>,
+    cancel: &CancelToken,
+) -> (ToolRun, Vec<(String, MessageImage)>) {
     match result {
         Ok(result) => {
-            if let Some(text) = result.get("text").and_then(Value::as_str) {
-                let is_err = result
-                    .get("is_error")
-                    .or_else(|| result.get("isError"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+            let is_err = result
+                .pointer("/tool_result/is_error")
+                .or_else(|| result.pointer("/tool_result/isError"))
+                .or_else(|| result.get("is_error"))
+                .or_else(|| result.get("isError"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut staged_images = Vec::new();
+            if let Some(items) = result
+                .pointer("/tool_result/image_contents")
+                .or_else(|| result.get("image_contents"))
+                .and_then(Value::as_array)
+            {
+                for (idx, item) in items.iter().enumerate() {
+                    if item.get("status").and_then(Value::as_str) == Some("unavailable") {
+                        continue;
+                    }
+                    let Some(data) = item.get("data").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(mime) = item
+                        .get("mime_type")
+                        .or_else(|| item.get("mimeType"))
+                        .and_then(Value::as_str)
+                    else {
+                        continue;
+                    };
+                    if let Some((img, _byte_len)) =
+                        super::media_inspect::decode_staged_image(mime, data)
+                    {
+                        let caption = item
+                            .get("caption")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("mcp:{mcp_name} image #{idx}"));
+                        staged_images.push((caption, img));
+                    }
+                }
+            }
+            let run = if let Some(text) = result.get("text").and_then(Value::as_str) {
                 ToolRun::Finished {
                     output: text.to_owned(),
                     is_error: is_err,
@@ -965,22 +1027,26 @@ pub(in crate::engine) fn project_mcp_run(
             } else if let Some(s) = result.as_str() {
                 ToolRun::Finished {
                     output: s.to_owned(),
-                    is_error: false,
+                    is_error: is_err,
                 }
             } else {
                 ToolRun::Finished {
                     output: result.to_string(),
-                    is_error: false,
+                    is_error: is_err,
                 }
-            }
+            };
+            (run, staged_images)
         }
         Err(err) if err.kind == "cancelled" || cancel.is_cancelled() => {
-            ToolRun::Cancelled { entered: true }
+            (ToolRun::Cancelled { entered: true }, Vec::new())
         }
-        Err(err) => ToolRun::Finished {
-            output: format!("Error calling MCP tool {mcp_name}: {err}"),
-            is_error: true,
-        },
+        Err(err) => (
+            ToolRun::Finished {
+                output: format!("Error calling MCP tool {mcp_name}: {err}"),
+                is_error: true,
+            },
+            Vec::new(),
+        ),
     }
 }
 
@@ -1024,5 +1090,119 @@ printf '{"id":1,"result":%s}\n' "$reply"
         assert_eq!(result["error"]["kind"], "error");
         client.close();
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn project_mcp_run_preserves_nested_is_error_and_stages_png_images() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        // Matches `tofu_mcp::result::CallOutput::Result(ToolResult { is_error: true, .. }).relay_encode()`.
+        let err_payload = json!({
+            "text": "Error: permission denied on remote MCP server",
+            "tool_result": {
+                "image_contents": [],
+                "structured_json": null,
+                "document_text": null,
+                "document_error": null,
+                "is_error": true,
+                "content_blocks": [],
+                "retention_error": null
+            }
+        });
+        let run = project_mcp_run("mcp__demo__fail", Ok(err_payload), &CancelToken::new());
+        assert_eq!(
+            run,
+            ToolRun::Finished {
+                output: "Error: permission denied on remote MCP server".into(),
+                is_error: true,
+            }
+        );
+
+        // Matches `relay_encode` carrying valid PNG image_contents + one unavailable entry.
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&32u32.to_be_bytes());
+        png.extend_from_slice(&32u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let b64 = STANDARD.encode(&png);
+
+        let img_payload = json!({
+            "text": "Captured chart",
+            "tool_result": {
+                "is_error": false,
+                "image_contents": [
+                    {"mimeType": "image/png", "sourceOrdinal": 0, "data": b64, "caption": "Revenue chart"},
+                    {"mimeType": "image/bmp", "sourceOrdinal": 1, "status": "unavailable", "reason": "unsupported_mime"}
+                ]
+            }
+        });
+        let (img_run, staged) =
+            project_mcp_run_with_images("mcp__viz__plot", Ok(img_payload), &CancelToken::new());
+        assert_eq!(
+            img_run,
+            ToolRun::Finished {
+                output: "Captured chart".into(),
+                is_error: false,
+            }
+        );
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].0, "Revenue chart");
+        assert_eq!(staged[0].1.bytes(), Some(png.as_slice()));
+
+        // End-to-end through `ProductionToolPort` -> `drain_pending_tool_images()`.
+        static NEXT_IMG: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-mcp-img-stage-{}-{}",
+            std::process::id(),
+            NEXT_IMG.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = dir.join("fake_mcp_host.sh");
+        let resp_json = json!({
+            "text": "Diagram rendered",
+            "tool_result": {
+                "is_error": false,
+                "image_contents": [
+                    {"mimeType": "image/png", "sourceOrdinal": 0, "data": b64}
+                ]
+            }
+        });
+        std::fs::write(
+            &child,
+            format!(
+                "#!/bin/sh\nIFS= read -r _req || exit 1\nprintf '{{\"id\":1,\"result\":{resp}}}\\n'\n",
+                resp = resp_json
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let client = McpHostClient::new(child);
+        let port = crate::engine::tools::ProductionToolPort::new(
+            dir.clone(),
+            7,
+            "mcp-img-task",
+            None,
+            Some(Arc::clone(&client)),
+        );
+        let call = crate::engine::types::ToolCall {
+            id: "mcp-img-1".into(),
+            name: "mcp__viz__render".into(),
+            arguments: "{}".into(),
+        };
+        use crate::engine::ports::ToolPort;
+        let finished = port.run(&call, &CancelToken::new());
+        assert!(
+            matches!(finished, ToolRun::Finished { ref output, is_error: false } if output.contains("Diagram rendered")),
+            "{finished:?}"
+        );
+        let drained = port.drain_pending_tool_images();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].1.bytes(), Some(png.as_slice()));
+
+        client.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -120,11 +120,21 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
             Component::Prefix(p) => out.push(p.as_os_str()),
             Component::RootDir => out.push(comp.as_os_str()),
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {
+                    // Cannot traverse above root/prefix; clamp at root.
+                }
+                None | Some(Component::ParentDir) => {
                     out.push(comp.as_os_str());
                 }
-            }
+                Some(Component::CurDir) => {
+                    out.pop();
+                    out.push(comp.as_os_str());
+                }
+            },
             Component::Normal(c) => out.push(c),
         }
     }
@@ -162,4 +172,168 @@ pub fn canonical_realpath(raw: &str) -> String {
         cur = parent;
     }
     abs.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("tofu-fs-util-{label}-{}", Uuid::new_v4().simple()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if self.0.exists() {
+                fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn atomic_write_creates_parents_applies_mode_and_leaves_no_temp_files() {
+        let tmp = TempDirGuard::new("atomic");
+        let target = tmp.0.join("nested/sub/record.json");
+        atomic_write_json_pretty(&target, &json!({"k": "中"}), Some(0o600), true).unwrap();
+
+        let loaded = read_json_file(&target, true).unwrap().unwrap();
+        assert_eq!(loaded, json!({"k": "中"}));
+
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Overwrite atomically and confirm no sibling `.tofu-tmp-*` files remain.
+        atomic_write_text(&target, "{\"k\": 2}", Some(0o640), false).unwrap();
+        assert_eq!(
+            read_json_file(&target, true).unwrap(),
+            Some(json!({"k": 2}))
+        );
+        let parent_entries: Vec<String> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(parent_entries, vec!["record.json".to_owned()]);
+    }
+
+    #[test]
+    fn atomic_write_cleans_up_temp_file_when_rename_fails() {
+        let tmp = TempDirGuard::new("rename-fail");
+        let dir_as_target = tmp.0.join("existing_dir");
+        fs::create_dir_all(&dir_as_target).unwrap();
+
+        let err = atomic_write_text(&dir_as_target, "data", Some(0o600), false).unwrap_err();
+        assert!(
+            err.to_lowercase().contains("directory") || err.to_lowercase().contains("exist"),
+            "expected directory/rename OS error, got: {err}"
+        );
+
+        // Sibling temp file must have been removed on failure.
+        let leftover_tmps: Vec<String> = fs::read_dir(&tmp.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".tofu-tmp-"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "leftover tmp files: {leftover_tmps:?}"
+        );
+    }
+
+    #[test]
+    fn read_json_file_distinguishes_missing_corrupt_and_strict_mode() {
+        let tmp = TempDirGuard::new("read-json");
+        let missing = tmp.0.join("missing.json");
+        assert_eq!(read_json_file(&missing, false), Ok(None));
+        assert_eq!(read_json_file(&missing, true), Ok(None));
+
+        let corrupt = tmp.0.join("corrupt.json");
+        fs::write(&corrupt, "{not-valid-json").unwrap();
+        assert_eq!(read_json_file(&corrupt, false), Ok(None));
+        let err = read_json_file(&corrupt, true).unwrap_err();
+        assert!(
+            err.contains("key must be a string"),
+            "unexpected parse err: {err}"
+        );
+
+        // Unreadable directory target returns None in non-strict mode, Err in strict mode.
+        assert_eq!(read_json_file(&tmp.0, false), Ok(None));
+        let dir_err = read_json_file(&tmp.0, true).unwrap_err();
+        assert!(
+            dir_err.to_lowercase().contains("directory"),
+            "expected IsADirectory error, got: {dir_err}"
+        );
+    }
+
+    #[test]
+    fn normalize_lexical_clamps_root_traversal_and_preserves_relative_parent_segments() {
+        assert_eq!(
+            normalize_lexical(Path::new("/a/b/../c")),
+            PathBuf::from("/a/c")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("/a/./b/./")),
+            PathBuf::from("/a/b")
+        );
+        assert_eq!(normalize_lexical(Path::new("/")), PathBuf::from("/"));
+
+        // Regression: absolute paths traversing above root must clamp at `/` (never `/../...`).
+        assert_eq!(
+            normalize_lexical(Path::new("/../etc/passwd")),
+            PathBuf::from("/etc/passwd")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("/a/../../b")),
+            PathBuf::from("/b")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("/../../..")),
+            PathBuf::from("/")
+        );
+
+        // Regression: consecutive relative `..` segments must NEVER cancel each other!
+        assert_eq!(
+            normalize_lexical(Path::new("../../secret")),
+            PathBuf::from("../../secret")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("a/../../../b")),
+            PathBuf::from("../../b")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("../a/../b")),
+            PathBuf::from("../b")
+        );
+    }
+
+    #[test]
+    fn canonical_realpath_resolves_symlinked_ancestor_even_for_nonexistent_leaf() {
+        let tmp = TempDirGuard::new("realpath");
+        let real_dir = tmp.0.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_dir = tmp.0.join("link");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            let raw = link_dir.join("sub/../future_leaf.md");
+            let resolved = canonical_realpath(&raw.to_string_lossy());
+            let expected = fs::canonicalize(&real_dir)
+                .unwrap()
+                .join("future_leaf.md")
+                .to_string_lossy()
+                .into_owned();
+            assert_eq!(resolved, expected);
+        }
+    }
 }

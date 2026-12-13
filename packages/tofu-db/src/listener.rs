@@ -4,7 +4,7 @@
 //! socket and connection lifetimes, then delegates each admitted stream to the
 //! storage.v2 connection loop while locking the authority for one request only.
 
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, IoSlice, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -22,8 +22,8 @@ use crate::generated_storage_v2::{
     MAX_IO_TIMEOUT_MILLISECONDS, MAX_SESSION_IDLE_TIMEOUT_MILLISECONDS, MIN_CONNECTION_STACK_BYTES,
 };
 use crate::server::{
-    serve_connection_until, ConnectionMetrics, FrameAdmissionBudget, StorageV2Authenticator,
-    StorageV2Stores, DEFAULT_SESSION_IDLE_TIMEOUT,
+    serve_connection_multiplexed, ConnectionMetrics, DispatchWorkerPool, FrameAdmissionBudget,
+    OwnedStorageV2Stores, StorageV2Authenticator, StorageV2Stores, DEFAULT_SESSION_IDLE_TIMEOUT,
 };
 use crate::turn_search_projection::TurnSearchProjection;
 
@@ -353,6 +353,31 @@ impl LoopbackServer {
                 Ok::<_, io::Error>(view)
             })
             .transpose()?;
+        let owned_stores = {
+            let mut stores = StorageV2Stores::new(&database, search_projection.as_deref())
+                .with_authority_gc_budget(authority_gc_budget)
+                .with_authority_admission(authority_admission)
+                .with_control_observers(control_observers)
+                .with_checkpoint_control(checkpoint_control)
+                .with_worker_control(Arc::clone(&worker_control), authenticator.scope())
+                .with_rotation_barrier(rotation_barrier);
+            if let Some(view) = published_queries {
+                stores = stores.with_published_queries(view);
+            }
+            if let Some(view) = published_search {
+                stores = stores.with_published_search(view);
+            }
+            if let Some(barrier) = wal_barrier {
+                stores = stores.with_wal_barrier(barrier);
+            }
+            Arc::new(OwnedStorageV2Stores::new(
+                Arc::clone(&database),
+                search_projection.clone(),
+                stores.into_bindings(),
+            ))
+        };
+        let dispatch_pool =
+            DispatchWorkerPool::new(self.config.connection_stack_bytes, self.config.idle_timeout);
         loop {
             match parent_lease_alive() {
                 Ok(true) => {}
@@ -400,20 +425,11 @@ impl LoopbackServer {
                         socket,
                         ownership,
                         &self.config,
-                        &database,
-                        &authority_admission,
-                        &published_queries,
-                        &published_search,
-                        &search_projection,
+                        &owned_stores,
                         &authenticator,
                         &frame_budget,
-                        authority_gc_budget,
-                        &wal_barrier,
-                        &control_observers,
-                        &rotation_barrier,
+                        &dispatch_pool,
                         &stopping,
-                        &checkpoint_control,
-                        &worker_control,
                     ) {
                         Ok(worker) => workers.push(worker),
                         Err(error) => {
@@ -456,20 +472,11 @@ impl LoopbackServer {
                             socket,
                             ownership,
                             &self.config,
-                            &database,
-                            &authority_admission,
-                            &published_queries,
-                            &published_search,
-                            &search_projection,
+                            &owned_stores,
                             &authenticator,
                             &frame_budget,
-                            authority_gc_budget,
-                            &wal_barrier,
-                            &control_observers,
-                            &rotation_barrier,
+                            &dispatch_pool,
                             &stopping,
-                            &checkpoint_control,
-                            &worker_control,
                         ) {
                             Ok(worker) => workers.push(worker),
                             Err(error) => {
@@ -524,6 +531,7 @@ impl LoopbackServer {
                 terminal_error = Some(io::Error::other("storage.v2 connection worker panicked"));
             }
         }
+        dispatch_pool.close_and_join();
         if let Some(error) = terminal_error {
             return Err(error);
         }
@@ -633,94 +641,100 @@ fn verify_unix_peer_same_uid(stream: &UnixStream) -> bool {
     }
 }
 
+struct ArcTcpWriter(Arc<TcpStream>);
+
+impl Write for ArcTcpWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        (&*self.0).write_vectored(bufs)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+#[cfg(unix)]
+struct ArcUnixWriter(Arc<UnixStream>);
+
+#[cfg(unix)]
+impl Write for ArcUnixWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        (&*self.0).write_vectored(bufs)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_connection_worker(
     socket: ConnectionSocket,
     ownership: ConnectionOwnership,
     config: &LoopbackListenerConfig,
-    database: &Arc<Mutex<AuthorityDatabase>>,
-    authority_admission: &Arc<crate::authority_admission::AuthorityAdmission>,
-    published_queries: &Option<crate::authority::PublishedQueryView>,
-    published_search: &Option<Arc<crate::turn_search_projection::PublishedSearchView>>,
-    search_projection: &Option<Arc<Mutex<TurnSearchProjection>>>,
+    owned_stores: &Arc<OwnedStorageV2Stores>,
     authenticator: &Arc<StorageV2Authenticator>,
     frame_budget: &FrameAdmissionBudget,
-    authority_gc_budget: AuthorityGarbageCollectionBudget,
-    wal_barrier: &Option<crate::wal::WalBarrier>,
-    control_observers: &crate::control_ops::ControlObservers,
-    rotation_barrier: &Arc<crate::rotation_barrier::RotationBarrier>,
+    dispatch_pool: &Arc<DispatchWorkerPool>,
     stopping: &Arc<AtomicBool>,
-    checkpoint_control: &Arc<crate::daemon_checkpoint::DaemonCheckpointControl>,
-    worker_control: &Arc<crate::worker_control::WorkerControl>,
 ) -> io::Result<ConnectionWorker> {
     let worker_socket = socket.clone();
     let idle_timeout = config.idle_timeout;
-    let database = Arc::clone(database);
-    let authority_admission = Arc::clone(authority_admission);
-    let published_queries = published_queries.clone();
-    let published_search = published_search.clone();
-    let search_projection = search_projection.clone();
+    let owned_stores = Arc::clone(owned_stores);
     let authenticator = Arc::clone(authenticator);
     let frame_budget = frame_budget.clone();
-    let wal_barrier = wal_barrier.clone();
-    let control_observers = control_observers.clone();
-    let rotation_barrier = Arc::clone(rotation_barrier);
+    let dispatch_pool = Arc::clone(dispatch_pool);
     let connection_stopping = Arc::clone(stopping);
-    let checkpoint_control = Arc::clone(checkpoint_control);
-    let worker_control = Arc::clone(worker_control);
     let worker = thread::Builder::new()
         .name("tofu-db-v2-connection".to_owned())
         .stack_size(config.connection_stack_bytes)
         .spawn(move || {
-            let build_stores = || {
-                let stores = StorageV2Stores::new(&database, search_projection.as_deref())
-                    .with_authority_gc_budget(authority_gc_budget)
-                    .with_authority_admission(authority_admission)
-                    .with_control_observers(control_observers)
-                    .with_checkpoint_control(checkpoint_control)
-                    .with_worker_control(worker_control, authenticator.scope())
-                    .with_rotation_barrier(rotation_barrier);
-                let stores = match published_queries {
-                    Some(view) => stores.with_published_queries(view),
-                    None => stores,
-                };
-                let stores = match published_search {
-                    Some(view) => stores.with_published_search(view),
-                    None => stores,
-                };
-                match &wal_barrier {
-                    Some(barrier) => stores.with_wal_barrier(barrier.clone()),
-                    None => stores,
-                }
-            };
             let result = match worker_socket {
                 ConnectionSocket::Tcp(ref tcp) => {
                     let mut reader = BufReader::new(tcp.as_ref());
-                    let mut writer = tcp.as_ref();
-                    serve_connection_until(
+                    let writer = ArcTcpWriter(Arc::clone(tcp));
+                    let wake_socket = Arc::clone(tcp);
+                    serve_connection_multiplexed(
                         &mut reader,
-                        &mut writer,
-                        build_stores(),
+                        writer,
+                        owned_stores,
                         &authenticator,
                         &frame_budget,
+                        &dispatch_pool,
                         idle_timeout,
                         current_unix_milliseconds,
-                        || !connection_stopping.load(Ordering::Acquire),
+                        &connection_stopping,
+                        move || {
+                            let _ = wake_socket.shutdown(Shutdown::Read);
+                        },
                     )
                 }
                 #[cfg(unix)]
                 ConnectionSocket::Unix(ref unix) => {
                     let mut reader = BufReader::new(unix.as_ref());
-                    let mut writer = unix.as_ref();
-                    serve_connection_until(
+                    let writer = ArcUnixWriter(Arc::clone(unix));
+                    let wake_socket = Arc::clone(unix);
+                    serve_connection_multiplexed(
                         &mut reader,
-                        &mut writer,
-                        build_stores(),
+                        writer,
+                        owned_stores,
                         &authenticator,
                         &frame_budget,
+                        &dispatch_pool,
                         idle_timeout,
                         current_unix_milliseconds,
-                        || !connection_stopping.load(Ordering::Acquire),
+                        &connection_stopping,
+                        move || {
+                            let _ = wake_socket.shutdown(Shutdown::Read);
+                        },
                     )
                 }
             };
@@ -1828,5 +1842,100 @@ mod tests {
         assert_eq!(metrics.active_connections, 0);
         assert_eq!(metrics.request_frames, 3);
         assert_eq!(metrics.response_frames, 4);
+    }
+
+    #[test]
+    fn multiplexed_single_connection_runs_reads_while_commit_watch_is_parked_and_cancels_on_close()
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let (address, parent_alive, worker) = start_server(config(), &directory);
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        hello_acknowledged(&mut client);
+
+        let now = current_unix_milliseconds();
+        // 1. Prime conversation_watch cursor (returns immediately with cursor).
+        let init_watch = Message::Request(Request {
+            correlation_id: [1; 16],
+            deadline_unix_ms: now + 5_000,
+            owner_id: 11,
+            tenant_id: Some(7),
+            command_id: None,
+            schema_id: STORAGE_SCHEMA_VERSION,
+            operation: crate::worker_control::CONVERSATION_WATCH_OPERATION.to_owned(),
+            payload: br#"{"cursor":null}"#.to_vec(),
+        });
+        write_frame(&mut client, &init_watch).unwrap();
+        let Message::Response(init_reply) = read_frame(&mut client).unwrap() else {
+            panic!("expected watch cursor response");
+        };
+        assert_eq!(init_reply.status, 0);
+        let cursor_val: serde_json::Value = serde_json::from_slice(&init_reply.payload).unwrap();
+        let parked_payload = serde_json::to_vec(&serde_json::json!({
+            "cursor": cursor_val["cursor"],
+        }))
+        .unwrap();
+
+        // 2. Park a 10s long-poll watch on this exact socket.
+        let parked_watch = Message::Request(Request {
+            correlation_id: [2; 16],
+            deadline_unix_ms: current_unix_milliseconds() + 10_000,
+            owner_id: 11,
+            tenant_id: Some(7),
+            command_id: None,
+            schema_id: STORAGE_SCHEMA_VERSION,
+            operation: crate::worker_control::CONVERSATION_WATCH_OPERATION.to_owned(),
+            payload: parked_payload,
+        });
+        write_frame(&mut client, &parked_watch).unwrap();
+
+        // 3. While the 10s watch is parked, pipeline 8 reads on the SAME socket.
+        let started = std::time::Instant::now();
+        let mut expected_ids = std::collections::BTreeSet::new();
+        for idx in 10_u8..18_u8 {
+            let cid = [idx; 16];
+            expected_ids.insert(cid);
+            let req = Message::Request(Request {
+                correlation_id: cid,
+                deadline_unix_ms: current_unix_milliseconds() + 5_000,
+                owner_id: 11,
+                tenant_id: Some(7),
+                command_id: None,
+                schema_id: STORAGE_SCHEMA_VERSION,
+                operation: "conversation.count".to_owned(),
+                payload: br#"{"user_id":11}"#.to_vec(),
+            });
+            write_frame(&mut client, &req).unwrap();
+        }
+        while !expected_ids.is_empty() {
+            let Message::Response(reply) = read_frame(&mut client).unwrap() else {
+                panic!("expected read response while watch parked");
+            };
+            assert_eq!(reply.status, 0);
+            assert!(
+                expected_ids.remove(&reply.correlation_id),
+                "unexpected correlation_id {:?}",
+                reply.correlation_id
+            );
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "8 reads on the same socket must bypass parked 10s commit watch; took {:?}",
+            started.elapsed()
+        );
+
+        // 4. Closing the socket cancels the parked 10s watch promptly on server shutdown.
+        let shutdown_started = std::time::Instant::now();
+        drop(client);
+        parent_alive.store(false, Ordering::Release);
+        let metrics = worker.join().unwrap().unwrap();
+        assert!(
+            shutdown_started.elapsed() < Duration::from_secs(2),
+            "closing socket must wake parked 10s watch immediately; took {:?}",
+            shutdown_started.elapsed()
+        );
+        assert_eq!(metrics.accepted_connections, 1);
     }
 }

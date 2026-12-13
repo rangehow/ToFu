@@ -635,7 +635,9 @@ mod tests {
         assert_eq!(req["key"].as_str().unwrap().len(), 64);
         let again = request(&identity, "map", &json!({"x": 1}), 4096).unwrap();
         assert_eq!(req["key"], again["key"]);
-        assert!(request(&identity, "map", &json!({"x": "x".repeat(4096)}), 100).is_err());
+        let bound_err =
+            request(&identity, "map", &json!({"x": "x".repeat(4096)}), 100).unwrap_err();
+        assert_eq!(bound_err.message, "survey prompt exceeds context bound");
     }
 
     #[test]
@@ -649,7 +651,8 @@ mod tests {
             json!({"reserved_tokens": 1, "dispatches": 0, "usage_records": [{}]}),
             json!({"reserved_tokens": 1, "dispatches": 1, "usage_records": [1]}),
         ] {
-            assert!(restore_usage(&bad).is_err(), "accepted {bad}");
+            let err = restore_usage(&bad).unwrap_err();
+            assert_eq!(err.message, "invalid survey usage ledger", "bad={bad}");
         }
     }
 }

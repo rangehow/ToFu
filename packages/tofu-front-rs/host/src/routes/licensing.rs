@@ -98,102 +98,101 @@ pub(crate) async fn handle(
             if !matches!(*method, Method::GET | Method::HEAD) {
                 return None;
             }
-            Some(handle_status(
-                routes, method, path, headers, principal, request_id,
-            ))
+            Some(handle_status(routes, method, path, headers, principal, request_id).await)
         }
         LicensingRoute::Check => {
             if !matches!(*method, Method::GET | Method::HEAD) {
                 return None;
             }
-            Some(handle_check(
-                routes, method, path, query, headers, principal, request_id,
-            ))
+            Some(handle_check(routes, method, path, query, headers, principal, request_id).await)
         }
         LicensingRoute::Activate => match *method {
-            Method::POST => Some(handle_activate(
-                routes, method, path, headers, body, principal, request_id,
-            )),
-            Method::DELETE => Some(handle_deactivate(
-                routes, method, path, principal, request_id,
-            )),
+            Method::POST => Some(
+                handle_activate(routes, method, path, headers, body, principal, request_id).await,
+            ),
+            Method::DELETE => {
+                Some(handle_deactivate(routes, method, path, principal, request_id).await)
+            }
             _ => None,
         },
         LicensingRoute::Devices => match *method {
-            Method::GET | Method::HEAD => Some(handle_list_devices(
-                routes, method, path, headers, principal, request_id,
-            )),
-            Method::POST => Some(handle_register_device(
-                routes, method, path, headers, body, principal, request_id,
-            )),
-            Method::DELETE => Some(handle_revoke_device(
-                routes, method, path, query, principal, request_id,
-            )),
+            Method::GET | Method::HEAD => Some(
+                handle_list_devices(routes, method, path, headers, principal, request_id).await,
+            ),
+            Method::POST => Some(
+                handle_register_device(routes, method, path, headers, body, principal, request_id)
+                    .await,
+            ),
+            Method::DELETE => {
+                Some(handle_revoke_device(routes, method, path, query, principal, request_id).await)
+            }
             _ => None,
         },
         LicensingRoute::ExportGate => {
             if *method != Method::POST {
                 return None;
             }
-            Some(handle_export_gate(
-                routes, method, path, headers, body, principal, request_id,
-            ))
+            Some(
+                handle_export_gate(routes, method, path, headers, body, principal, request_id)
+                    .await,
+            )
         }
         LicensingRoute::Ledger => {
             if !matches!(*method, Method::GET | Method::HEAD) {
                 return None;
             }
-            Some(handle_ledger(
-                routes, method, path, headers, principal, request_id,
-            ))
+            Some(handle_ledger(routes, method, path, headers, principal, request_id).await)
         }
         LicensingRoute::Certificate => {
             if !matches!(*method, Method::GET | Method::HEAD) {
                 return None;
             }
-            Some(handle_certificate(
-                routes, method, path, headers, principal, request_id,
-            ))
+            Some(handle_certificate(routes, method, path, headers, principal, request_id).await)
         }
         LicensingRoute::AdminOverview => {
             if !matches!(*method, Method::GET | Method::HEAD) {
                 return None;
             }
-            Some(handle_admin_overview(
-                routes, method, path, headers, principal, request_id,
-            ))
+            Some(handle_admin_overview(routes, method, path, headers, principal, request_id).await)
         }
         LicensingRoute::AdminInitKey => {
             if *method != Method::POST {
                 return None;
             }
-            Some(handle_admin_init_key(
-                routes, method, path, headers, body, principal, request_id,
-            ))
+            Some(
+                handle_admin_init_key(routes, method, path, headers, body, principal, request_id)
+                    .await,
+            )
         }
         LicensingRoute::AdminMint => {
             if *method != Method::POST {
                 return None;
             }
-            Some(handle_admin_mint(
-                routes, method, path, headers, body, principal, request_id,
-            ))
+            Some(
+                handle_admin_mint(routes, method, path, headers, body, principal, request_id).await,
+            )
         }
         LicensingRoute::AdminRevoke => {
             if *method != Method::POST {
                 return None;
             }
-            Some(handle_admin_set_revoked(
-                routes, method, path, headers, body, principal, request_id, true,
-            ))
+            Some(
+                handle_admin_set_revoked(
+                    routes, method, path, headers, body, principal, request_id, true,
+                )
+                .await,
+            )
         }
         LicensingRoute::AdminUnrevoke => {
             if *method != Method::POST {
                 return None;
             }
-            Some(handle_admin_set_revoked(
-                routes, method, path, headers, body, principal, request_id, false,
-            ))
+            Some(
+                handle_admin_set_revoked(
+                    routes, method, path, headers, body, principal, request_id, false,
+                )
+                .await,
+            )
         }
     }
 }
@@ -323,7 +322,7 @@ fn map_device_error(
     }
 }
 
-fn handle_status(
+async fn handle_status(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -336,19 +335,30 @@ fn handle_status(
     };
     let owner = owner_id.to_string();
     let tenant = tenant_id_str(principal);
-    let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
     let now = now_seconds().max(0.0) as u64;
+    let store = std::sync::Arc::clone(routes.license_store());
 
-    match routes.license_store().status(&owner, tenant_opt, now) {
-        Ok(snapshot) => {
+    let res = tokio::task::spawn_blocking(move || {
+        let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
+        store.status(&owner, tenant_opt, now)
+    })
+    .await;
+    match res {
+        Ok(Ok(snapshot)) => {
             let payload = status_payload(&snapshot);
             v4_conditional_read_response(method, headers, &payload, request_id)
         }
-        Err(err) => map_store_error(method, path, request_id, err),
+        Ok(Err(err)) => map_store_error(method, path, request_id, err),
+        Err(_) => v4_internal_error(
+            method,
+            "Failed to read commercial license state",
+            path,
+            request_id,
+        ),
     }
 }
 
-fn handle_check(
+async fn handle_check(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -379,14 +389,16 @@ fn handle_check(
 
     let owner = owner_id.to_string();
     let tenant = tenant_id_str(principal);
-    let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
     let now = now_seconds().max(0.0) as u64;
+    let store = std::sync::Arc::clone(routes.license_store());
 
-    match routes
-        .license_store()
-        .check_feature(&owner, tenant_opt, feature, now)
-    {
-        Ok((snapshot, decision)) => {
+    let res = tokio::task::spawn_blocking(move || {
+        let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
+        store.check_feature(&owner, tenant_opt, feature, now)
+    })
+    .await;
+    match res {
+        Ok(Ok((snapshot, decision))) => {
             let payload = json!({
                 "feature": feature.as_str(),
                 "tier": snapshot.report.tier,
@@ -396,11 +408,17 @@ fn handle_check(
             });
             v4_conditional_read_response(method, headers, &payload, request_id)
         }
-        Err(err) => map_store_error(method, path, request_id, err),
+        Ok(Err(err)) => map_store_error(method, path, request_id, err),
+        Err(_) => v4_internal_error(
+            method,
+            "Failed to check commercial feature",
+            path,
+            request_id,
+        ),
     }
 }
 
-fn handle_activate(
+async fn handle_activate(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -423,22 +441,30 @@ fn handle_activate(
 
     let owner = owner_id.to_string();
     let tenant = tenant_id_str(principal);
-    let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
     let now = now_seconds().max(0.0) as u64;
+    let store = std::sync::Arc::clone(routes.license_store());
 
-    match routes
-        .license_store()
-        .activate(&owner, tenant_opt, &token, now)
-    {
-        Ok(snapshot) => {
+    let res = tokio::task::spawn_blocking(move || {
+        let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
+        store.activate(&owner, tenant_opt, &token, now)
+    })
+    .await;
+    match res {
+        Ok(Ok(snapshot)) => {
             let payload = status_payload(&snapshot);
             v4_json_response(method, StatusCode::OK, &payload, request_id)
         }
-        Err(err) => map_store_error(method, path, request_id, err),
+        Ok(Err(err)) => map_store_error(method, path, request_id, err),
+        Err(_) => v4_internal_error(
+            method,
+            "Failed to activate commercial license",
+            path,
+            request_id,
+        ),
     }
 }
 
-fn handle_deactivate(
+async fn handle_deactivate(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -450,18 +476,29 @@ fn handle_deactivate(
     };
     let owner = owner_id.to_string();
     let tenant = tenant_id_str(principal);
-    let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
+    let store = std::sync::Arc::clone(routes.license_store());
 
-    match routes.license_store().deactivate(&owner, tenant_opt) {
-        Ok(snapshot) => {
+    let res = tokio::task::spawn_blocking(move || {
+        let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
+        store.deactivate(&owner, tenant_opt)
+    })
+    .await;
+    match res {
+        Ok(Ok(snapshot)) => {
             let payload = status_payload(&snapshot);
             v4_json_response(method, StatusCode::OK, &payload, request_id)
         }
-        Err(err) => map_store_error(method, path, request_id, err),
+        Ok(Err(err)) => map_store_error(method, path, request_id, err),
+        Err(_) => v4_internal_error(
+            method,
+            "Failed to deactivate commercial license",
+            path,
+            request_id,
+        ),
     }
 }
 
-fn handle_list_devices(
+async fn handle_list_devices(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -474,19 +511,25 @@ fn handle_list_devices(
     };
     let owner = owner_id.to_string();
     let tenant = tenant_id_str(principal);
-    let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
     let now = now_seconds().max(0.0) as u64;
+    let store = std::sync::Arc::clone(routes.license_store());
 
-    match routes.license_store().list_devices(&owner, tenant_opt, now) {
-        Ok(summary) => {
+    let res = tokio::task::spawn_blocking(move || {
+        let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
+        store.list_devices(&owner, tenant_opt, now)
+    })
+    .await;
+    match res {
+        Ok(Ok(summary)) => {
             let payload = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
             v4_conditional_read_response(method, headers, &payload, request_id)
         }
-        Err(err) => map_store_error(method, path, request_id, err),
+        Ok(Err(err)) => map_store_error(method, path, request_id, err),
+        Err(_) => v4_internal_error(method, "Failed to list licensed devices", path, request_id),
     }
 }
 
-fn handle_register_device(
+async fn handle_register_device(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -515,30 +558,40 @@ fn handle_register_device(
     let label = parsed
         .get("label")
         .and_then(Value::as_str)
-        .unwrap_or("ToFu Workstation");
+        .unwrap_or("ToFu Workstation")
+        .to_owned();
     let platform = parsed
         .get("platform")
         .and_then(Value::as_str)
-        .unwrap_or("desktop");
+        .unwrap_or("desktop")
+        .to_owned();
 
     let owner = owner_id.to_string();
     let tenant = tenant_id_str(principal);
-    let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
     let now = now_seconds().max(0.0) as u64;
+    let store = std::sync::Arc::clone(routes.license_store());
 
-    match routes
-        .license_store()
-        .register_device(&owner, tenant_opt, &device_id, label, platform, now)
-    {
-        Ok(summary) => {
+    let res = tokio::task::spawn_blocking(move || {
+        let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
+        store.register_device(&owner, tenant_opt, &device_id, &label, &platform, now)
+    })
+    .await;
+    match res {
+        Ok(Ok(summary)) => {
             let payload = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
             v4_json_response(method, StatusCode::OK, &payload, request_id)
         }
-        Err(err) => map_device_error(method, path, request_id, err),
+        Ok(Err(err)) => map_device_error(method, path, request_id, err),
+        Err(_) => v4_internal_error(
+            method,
+            "Failed to register licensed device",
+            path,
+            request_id,
+        ),
     }
 }
 
-fn handle_revoke_device(
+async fn handle_revoke_device(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -560,22 +613,25 @@ fn handle_revoke_device(
 
     let owner = owner_id.to_string();
     let tenant = tenant_id_str(principal);
-    let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
     let now = now_seconds().max(0.0) as u64;
+    let store = std::sync::Arc::clone(routes.license_store());
 
-    match routes
-        .license_store()
-        .revoke_device(&owner, tenant_opt, &device_id, now)
-    {
-        Ok(summary) => {
+    let res = tokio::task::spawn_blocking(move || {
+        let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
+        store.revoke_device(&owner, tenant_opt, &device_id, now)
+    })
+    .await;
+    match res {
+        Ok(Ok(summary)) => {
             let payload = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
             v4_json_response(method, StatusCode::OK, &payload, request_id)
         }
-        Err(err) => map_device_error(method, path, request_id, err),
+        Ok(Err(err)) => map_device_error(method, path, request_id, err),
+        Err(_) => v4_internal_error(method, "Failed to revoke licensed device", path, request_id),
     }
 }
 
-fn handle_export_gate(
+async fn handle_export_gate(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -626,7 +682,8 @@ fn handle_export_gate(
     let title = parsed
         .get("title")
         .and_then(Value::as_str)
-        .unwrap_or("Studio Deliverable");
+        .unwrap_or("Studio Deliverable")
+        .to_owned();
     let pages = parsed
         .get("pages")
         .and_then(Value::as_u64)
@@ -634,22 +691,25 @@ fn handle_export_gate(
 
     let owner = owner_id.to_string();
     let tenant = tenant_id_str(principal);
-    let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
     let now = now_seconds().max(0.0) as u64;
+    let store = std::sync::Arc::clone(routes.license_store());
 
-    match routes
-        .license_store()
-        .evaluate_export_gate(&owner, tenant_opt, feature, kind, title, pages, now)
-    {
-        Ok(eval) => {
+    let res = tokio::task::spawn_blocking(move || {
+        let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
+        store.evaluate_export_gate(&owner, tenant_opt, feature, kind, &title, pages, now)
+    })
+    .await;
+    match res {
+        Ok(Ok(eval)) => {
             let payload = serde_json::to_value(&eval).unwrap_or_else(|_| json!({}));
             v4_json_response(method, StatusCode::OK, &payload, request_id)
         }
-        Err(err) => map_store_error(method, path, request_id, err),
+        Ok(Err(err)) => map_store_error(method, path, request_id, err),
+        Err(_) => v4_internal_error(method, "Failed to evaluate export gate", path, request_id),
     }
 }
 
-fn handle_ledger(
+async fn handle_ledger(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -661,16 +721,19 @@ fn handle_ledger(
         return v4_unauthorized(method, path, request_id);
     };
     let owner = owner_id.to_string();
-    match routes.license_store().ledger_summary(&owner) {
-        Ok(summary) => {
+    let store = std::sync::Arc::clone(routes.license_store());
+    let res = tokio::task::spawn_blocking(move || store.ledger_summary(&owner)).await;
+    match res {
+        Ok(Ok(summary)) => {
             let payload = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
             v4_conditional_read_response(method, headers, &payload, request_id)
         }
-        Err(err) => map_store_error(method, path, request_id, err),
+        Ok(Err(err)) => map_store_error(method, path, request_id, err),
+        Err(_) => v4_internal_error(method, "Failed to read license ledger", path, request_id),
     }
 }
 
-fn handle_certificate(
+async fn handle_certificate(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -683,18 +746,26 @@ fn handle_certificate(
     };
     let owner = owner_id.to_string();
     let tenant = tenant_id_str(principal);
-    let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
     let now = now_seconds().max(0.0) as u64;
+    let store = std::sync::Arc::clone(routes.license_store());
 
-    match routes
-        .license_store()
-        .studio_certificate(&owner, tenant_opt, now)
-    {
-        Ok(cert) => {
+    let res = tokio::task::spawn_blocking(move || {
+        let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
+        store.studio_certificate(&owner, tenant_opt, now)
+    })
+    .await;
+    match res {
+        Ok(Ok(cert)) => {
             let payload = serde_json::to_value(&cert).unwrap_or_else(|_| json!({}));
             v4_conditional_read_response(method, headers, &payload, request_id)
         }
-        Err(err) => map_store_error(method, path, request_id, err),
+        Ok(Err(err)) => map_store_error(method, path, request_id, err),
+        Err(_) => v4_internal_error(
+            method,
+            "Failed to read studio certificate",
+            path,
+            request_id,
+        ),
     }
 }
 
@@ -741,7 +812,7 @@ fn map_admin_error(
     }
 }
 
-fn handle_admin_overview(
+async fn handle_admin_overview(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -753,16 +824,19 @@ fn handle_admin_overview(
         return denied;
     }
     let now = now_seconds().max(0.0) as u64;
-    match routes.license_store().admin_overview(now) {
-        Ok(overview) => {
+    let store = std::sync::Arc::clone(routes.license_store());
+    let res = tokio::task::spawn_blocking(move || store.admin_overview(now)).await;
+    match res {
+        Ok(Ok(overview)) => {
             let payload = serde_json::to_value(&overview).unwrap_or_else(|_| json!({}));
             v4_conditional_read_response(method, headers, &payload, request_id)
         }
-        Err(err) => map_store_error(method, path, request_id, err),
+        Ok(Err(err)) => map_store_error(method, path, request_id, err),
+        Err(_) => v4_internal_error(method, "Failed to read admin overview", path, request_id),
     }
 }
 
-fn handle_admin_init_key(
+async fn handle_admin_init_key(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -783,16 +857,19 @@ fn handle_admin_init_key(
         }
     };
     let now = now_seconds().max(0.0) as u64;
-    match routes.license_store().init_issuer_key(rotate, now) {
-        Ok(summary) => {
+    let store = std::sync::Arc::clone(routes.license_store());
+    let res = tokio::task::spawn_blocking(move || store.init_issuer_key(rotate, now)).await;
+    match res {
+        Ok(Ok(summary)) => {
             let payload = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
             v4_json_response(method, StatusCode::OK, &payload, request_id)
         }
-        Err(err) => map_admin_error(method, path, request_id, err),
+        Ok(Err(err)) => map_admin_error(method, path, request_id, err),
+        Err(_) => v4_internal_error(method, "Failed to initialize issuer key", path, request_id),
     }
 }
 
-fn handle_admin_mint(
+async fn handle_admin_mint(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -868,17 +945,25 @@ fn handle_admin_mint(
         count: opt_u64("count").map(|n| n as usize),
     };
     let now = now_seconds().max(0.0) as u64;
-    match routes.license_store().admin_mint(req, now) {
-        Ok(res) => {
+    let store = std::sync::Arc::clone(routes.license_store());
+    let res = tokio::task::spawn_blocking(move || store.admin_mint(req, now)).await;
+    match res {
+        Ok(Ok(res)) => {
             let payload = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
             v4_json_response(method, StatusCode::OK, &payload, request_id)
         }
-        Err(err) => map_admin_error(method, path, request_id, err),
+        Ok(Err(err)) => map_admin_error(method, path, request_id, err),
+        Err(_) => v4_internal_error(
+            method,
+            "Failed to mint commercial license",
+            path,
+            request_id,
+        ),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_admin_set_revoked(
+async fn handle_admin_set_revoked(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -900,15 +985,22 @@ fn handle_admin_set_revoked(
         Err(detail) => return v4_bad_request(method, &detail, path, request_id),
     };
     let now = now_seconds().max(0.0) as u64;
-    match routes
-        .license_store()
-        .admin_set_revoked(&license_id, revoked, now)
-    {
-        Ok(overview) => {
+    let store = std::sync::Arc::clone(routes.license_store());
+    let res =
+        tokio::task::spawn_blocking(move || store.admin_set_revoked(&license_id, revoked, now))
+            .await;
+    match res {
+        Ok(Ok(overview)) => {
             let payload = serde_json::to_value(&overview).unwrap_or_else(|_| json!({}));
             v4_json_response(method, StatusCode::OK, &payload, request_id)
         }
-        Err(err) => map_admin_error(method, path, request_id, err),
+        Ok(Err(err)) => map_admin_error(method, path, request_id, err),
+        Err(_) => v4_internal_error(
+            method,
+            "Failed to update license revocation",
+            path,
+            request_id,
+        ),
     }
 }
 

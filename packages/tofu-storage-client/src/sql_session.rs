@@ -432,12 +432,166 @@ fn conversation_lifecycle_write(operation: &str) -> bool {
     )
 }
 
+fn requires_specialized_or_unscoped_transport(operation: &str) -> bool {
+    operation.starts_with("automation.")
+        || matches!(
+            operation,
+            // Capability-gated operations handled above; must not bypass version gates.
+            "tenant.user.get"
+                | "billing.wallet.get"
+                | "billing.ledger.find"
+                | "billing.wallet.apply"
+                | "billing.wallet.settle"
+                | "turn.compact"
+                | "turn.event.record"
+                | "turn.event.record_batch"
+                | "model_continuation.get"
+                | "turn.context.read"
+                | "worker_job.active.list"
+                | "worker_job.claim_horizon"
+                | "worker_job.claim_state"
+                | "worker_job.enqueue"
+                | "worker_job.claim_next"
+                | "worker_job.defer"
+                | "worker_job.heartbeat"
+                | "worker_job.request_cancel"
+                | "worker_job.complete"
+                | "turn.attempt.start"
+                // Shared KV / plugin tables require namespace/manifest proofs above.
+                | "record.list"
+                | "record.put"
+                | "record.delete"
+                | "record.device_policy_commit"
+                | "plugin.register"
+                | "plugin.manifest.get"
+                // Account, credential, and billing operations require explicit scopes/proofs.
+                | "credential.update"
+                | "credential.authenticate"
+                | "credential.identify"
+                | "credential.create_if_owner_empty"
+                | "tenant.user.create"
+                | "tenant.user.list"
+                | "tenant.user.patch"
+                | "tenant.user.authentication"
+                | "tenant.user.record_login"
+                | "tenant.user.set_role"
+                | "tenant.user.set_status"
+                | "billing.ledger.append"
+                | "billing.ledger.list"
+                | "billing.ledger.recompute"
+                | "billing.payment.bind"
+                | "billing.payment.find"
+                | "billing.payment.list"
+                | "billing.payment.record"
+                | "billing.payment.settle"
+                | "billing.redeem_code.apply"
+                | "billing.redeem_codes.list"
+                | "billing.redeem_codes.mint"
+                | "billing.reserve.stale"
+                // Operations with explicit field/CAS/owner-control gates above.
+                | "scheduler.task.delete"
+                | "scheduler.task.update"
+                | "timer.create"
+                | "timer.poll.commit"
+                | "timer.update"
+                | "turn.attempt.create"
+                | "turn.projection.update"
+                | "turn.resume.plan.read"
+                | "turn.timing_trace.list"
+                | "event.append"
+                | "event.append_batch"
+                | "event.bounds"
+                | "event.inspector_summary"
+                | "event.list"
+                | "event.latest"
+                | "event.prune"
+                | "task_results.checkpoint"
+                | "task_results.abort"
+                | "task_results.abort_requested"
+                | "task_results.replay_get"
+                | "task_results.summary_list"
+                | "task_results.headless_replay_page"
+                | "task_results.recover_running"
+                | "task_results.recovery_pending"
+                | "orchestration.run.create"
+                | "orchestration.run.get"
+                | "orchestration.run.list"
+                | "orchestration.run.update_status"
+                | "orchestration.event.page"
+                | "orchestration.event.project"
+                | "swarm.session.save"
+                | "swarm.session.get"
+                | "swarm.agents.page"
+                | "integration.workspace.submit"
+                | "integration.workspace.retry"
+                | "integration.workspace.claim_next"
+                | "knowledge.settings.patch"
+                | "knowledge.asset.claim"
+                | "knowledge.asset.update"
+                | "knowledge.document.replace"
+                | "knowledge.document.patch"
+                | "queue.list"
+                | "queue.enqueue"
+                | "daily_cost.latest"
+                | "conversation.diagnostic"
+                // Global or cross-owner SQL handlers without a per-owner predicate in SQL.
+                | "artifact.delete"
+                | "artifact.pin"
+                | "artifact.versions"
+                | "command.receipt.prune"
+                | "conversation.trash.prune"
+                | "integration.workspace.delivery_action_page"
+                | "integration.workspace.delivery_page"
+                | "integration.workspace.get_integrating"
+                | "integration.workspace.peek_ready"
+                | "integration.workspace.mark_failed"
+                | "integration.workspace.mark_merged"
+                | "integration.workspace.quarantine"
+                | "integration.workspace.requeue"
+                | "knowledge.enrichment.owners"
+                | "log_aggregate.flush"
+                | "log_aggregate.query"
+                | "orchestration.run.retire_interrupted_all"
+                | "paper.podcast.mark_interrupted"
+                | "project_brain.cutover"
+                | "project_brain.cutover.status"
+                | "project_brain.recovery.snapshot"
+                | "queue.autopilot.list_all"
+                | "queue.conversations.list_all"
+                | "queue.reap"
+                | "rate_limit.record_and_check"
+                | "scheduler.task.list_all"
+                | "swarm.agent.append"
+                | "swarm.agent.checkpoint.mark"
+                | "swarm.agent.save"
+                | "swarm.agent.state.get"
+                | "swarm.agents.acknowledge_results"
+                | "swarm.agents.mark_delivered"
+                | "swarm.resumable.list"
+                | "swarm.session.delete"
+                | "swarm.session.delete_exact"
+                | "swarm.session.lifecycle.get"
+                | "swarm.session.quarantine_ownerless"
+                | "swarm.session.terminate"
+                | "timer.active.list_all"
+                | "tool_result_artifact.prune"
+                | "turn.attempt.dispatchable.list"
+                | "turn.cleanup"
+                | "turn.events.prune"
+                | "turn.recover"
+                | "turn.search.backfill"
+                | "turn.sync.prune"
+        )
+}
+
 fn supported_kind(
     operation: &str,
     worker_owner_scope: bool,
     turn_event_owner_scope: bool,
     manual_compaction: bool,
 ) -> Option<&'static str> {
+    use tofu_contracts::generated_storage_operations::{storage_operation, StorageOperationKind};
+
     match operation {
         "tenant.user.get" | "billing.wallet.get" | "billing.ledger.find" if manual_compaction => {
             Some("query")
@@ -469,75 +623,21 @@ fn supported_kind(
         }
         "system.health" => Some("health"),
         "system.metrics" => Some("metrics"),
-        operation if paper_library_read(operation) || paper_cache_read(operation) => Some("query"),
-        operation
-            if paper_library_or_document_write(operation) || paper_podcast_write(operation) =>
-        {
-            Some("command")
+        "system.backup" => Some("command"),
+        "system.integrity_check" | "system.preflight" | "system.baseline" => Some("maintenance"),
+        "record.get" => Some("query"),
+        _ => {
+            if tofu_contracts::storage_protocol::native_only_storage_operation(operation).is_some()
+                || requires_specialized_or_unscoped_transport(operation)
+            {
+                return None;
+            }
+            storage_operation(operation).map(|meta| match meta.kind {
+                StorageOperationKind::Query => "query",
+                StorageOperationKind::Command => "command",
+                StorageOperationKind::Maintenance => "maintenance",
+            })
         }
-        operation if conversation_lifecycle_write(operation) => Some("command"),
-        "system.schema_version"
-        | "credential.exists"
-        | "credential.validate"
-        | "knowledge.document.find_digest"
-        | "knowledge.document.metadata"
-        | "knowledge.document.content"
-        | "knowledge.asset.get"
-        | "knowledge.enrichment.activity"
-        | "knowledge.search.candidates"
-        | "knowledge.catalog"
-        | "artifact.get"
-        | "artifact.library"
-        | "artifact.list"
-        | "conversation.activity_dates"
-        | "conversation.count"
-        | "conversation.get"
-        | "conversation.list"
-        | "conversation.search"
-        | "conversation.turn_usage"
-        | "compaction_archive.get"
-        | "compaction_archive.list"
-        | "model_routing.get"
-        | "model_routing.secret.get"
-        | "turn.get"
-        | "turn.sync.changes"
-        | "turn.sync.page"
-        | "turn.sync.round_directory"
-        | "turn.sync.snapshot"
-        | "turn.image.get"
-        | "turn.attempt.get"
-        | "worker_job.get"
-        | "research.artifacts.get"
-        | "research.directions.list"
-        | "research.workspace.get"
-        | "integration.status"
-        | "integration.workspace.get"
-        | "project_brain.get"
-        | "project.dispatch.get"
-        | "project.dispatch.list"
-        | "project.dispatch.projects"
-        | "record.get" => Some("query"),
-        "conversation.create"
-        | "artifact.create"
-        | "knowledge.document.create"
-        | "knowledge.document.delete"
-        | "credential.touch"
-        | "compaction_archive.create"
-        | "compaction_archive.update_summary"
-        | "model_routing.commit"
-        | "model_routing.secret.put"
-        | "model_routing.secret.delete"
-        | "turn.append_settled"
-        | "turn.create_pair"
-        | "research.workspace.put"
-        | "integration.workspace.register"
-        | "integration.workspace.discard"
-        | "integration.workspace.save_checkpoint"
-        | "project_brain.checker.register"
-        | "project_brain.checker.result"
-        | "project.dispatch.commit"
-        | "turn.attempt.dispatch_worker" => Some("command"),
-        _ => None,
     }
 }
 
@@ -3241,6 +3341,12 @@ impl SessionTransport for SqlSession {
         } else {
             kind
         };
+        if tofu_contracts::storage_protocol::native_only_storage_operation(operation).is_some() {
+            return Ok(refusal(
+                "database_unsupported",
+                "Unified context ledger operations require the native TofuDB authority",
+            ));
+        }
         let Some(kind) = kind else {
             return Ok(refusal(
                 "database_unsupported",
@@ -3249,8 +3355,9 @@ impl SessionTransport for SqlSession {
         };
         let role_progress = role_operation.is_some() && operation == "orchestration.event.project";
         if !role_progress
-            && matches!(kind, "query" | "command")
-            && (kind == "command") != command_id.is_some()
+            && ((matches!(kind, "query" | "command")
+                && (kind == "command") != command_id.is_some())
+                || (kind == "maintenance" && command_id.is_none()))
         {
             return Ok(refusal(
                 "database_protocol_error",
@@ -3417,11 +3524,28 @@ impl SessionTransport for SqlSession {
             operation,
             "model_routing.get"
                 | "model_routing.commit"
+                | "model_routing.migration_receipt"
+                | "model_routing.migration_receipt.put"
                 | "model_routing.secret.get"
+                | "model_routing.secret.list"
                 | "model_routing.secret.put"
                 | "model_routing.secret.delete"
+                | "model_routing.secret.prune"
         );
-        if (model_routing || role_admission || role_operation.is_some() || discovery_review)
+        let owner_user_id_operation = model_routing
+            || operation.starts_with("provider.")
+            || operation.starts_with("desktop.egress_agent.")
+            || operation.starts_with("browser.site_observation.");
+        let tenant_escaped = automation_kind.is_none()
+            && !account_command
+            && !scoped_read
+            && payload.get("tenant_id").is_some_and(|tenant| tenant != "");
+        if (model_routing
+            || owner_user_id_operation
+            || role_admission
+            || role_operation.is_some()
+            || discovery_review
+            || tenant_escaped)
             && payload.get("tenant_id").is_some_and(|tenant| tenant != "")
         {
             return Ok(refusal(
@@ -3430,8 +3554,10 @@ impl SessionTransport for SqlSession {
                     "SQL Sidecar model routing escaped the owner-only session"
                 } else if discovery_review {
                     "SQL Sidecar Research review escaped the owner-only session"
-                } else {
+                } else if role_admission || role_operation.is_some() {
                     "SQL Sidecar orchestration request escaped the owner-only session"
+                } else {
+                    "SQL Sidecar request escaped the owner-only session"
                 },
             ));
         }
@@ -3537,7 +3663,8 @@ impl SessionTransport for SqlSession {
             // A lost response must replay this claim, never consume another job.
             body.insert("retain_claim".into(), Value::Bool(true));
         }
-        if model_routing || matches!(operation, "credential.exists" | "credential.touch") {
+        if owner_user_id_operation || matches!(operation, "credential.exists" | "credential.touch")
+        {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
         if password_authentication {
@@ -3555,7 +3682,14 @@ impl SessionTransport for SqlSession {
             && !coordinator_report_publication
             && !matches!(
                 operation,
-                "system.health" | "system.metrics" | "system.schema_version"
+                "system.health"
+                    | "system.metrics"
+                    | "system.schema_version"
+                    | "system.backup"
+                    | "system.integrity_check"
+                    | "system.preflight"
+                    | "system.baseline"
+                    | "system.reclaim"
             )
         {
             body.insert("user_id".into(), json!(self.owner));

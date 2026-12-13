@@ -270,3 +270,312 @@ pub fn place_joint(
         service,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::{AccessKind, Health};
+    use crate::discovery::{
+        AcceleratorFact, ComputeFacts, DiscoverySource, DiscoveryState, DynamicState,
+        InventoryMeta, ManifestNodeKind, NodeIdentityFacts, NodeManifest, RuntimeFacts,
+        ToolchainFact,
+    };
+    use crate::fixtures::{fixture_inventory, now};
+    use crate::network::reachability::{EvidenceSource, NetworkObservation, ReachabilityState};
+    use crate::policy::{OperationKind, PlacementMode, PlacementPolicy};
+    use crate::service::{Environment, ServiceEntry};
+    use std::collections::BTreeMap;
+
+    fn backend_manifest(collected_at: f64, free_gib: Option<f64>) -> NodeManifest {
+        NodeManifest {
+            schema: "tofu.node-manifest/v1".into(),
+            protocol: None,
+            node: NodeIdentityFacts {
+                id: NodeId::parse("backend-server").unwrap(),
+                name: "Backend".into(),
+                kind: ManifestNodeKind::Server,
+                platform: "linux".into(),
+                architecture: "x86_64".into(),
+                boot_id: None,
+                home_id: Some(NodeId::parse("home").unwrap()),
+            },
+            inventory: InventoryMeta {
+                generation: 1,
+                discovery_state: DiscoveryState::Complete,
+                discovery_source: DiscoverySource::Native,
+                collected_at,
+                ttl_seconds: 120.0,
+            },
+            compute: Some(ComputeFacts {
+                cpu_cores: Some(8),
+                memory_gib: Some(32.0),
+                accelerators: vec![AcceleratorFact {
+                    kind: "cuda".into(),
+                    model: Some("L4".into()),
+                    count: 1,
+                    memory_gib_per_device: Some(24.0),
+                }],
+            }),
+            storage: None,
+            runtime: Some(RuntimeFacts {
+                toolchains: BTreeMap::from([(
+                    "python".into(),
+                    ToolchainFact {
+                        available: true,
+                        version: Some("3.12".into()),
+                    },
+                )]),
+                shells: vec!["sh".into()],
+            }),
+            network: None,
+            models: Vec::new(),
+            services: Vec::new(),
+            interaction: None,
+            dynamic_state: free_gib.map(|v| DynamicState {
+                cpu_load_1m: None,
+                memory_available_gib: None,
+                accelerator_free_gib: Some(v),
+                active_tasks: None,
+                observed_at: collected_at,
+            }),
+            capabilities: BTreeSet::new(),
+            policy: None,
+        }
+    }
+
+    #[test]
+    fn runtime_and_accelerator_vram_checks_respect_dynamic_state_static_fallback_and_expiry() {
+        let mut inv = fixture_inventory();
+        let backend = NodeId::parse("backend-server").unwrap();
+        let req_py = BTreeSet::from(["python".to_string()]);
+
+        // Without manifest -> refused.
+        assert!(check_runtime_requirements(&inv, &backend, &req_py, now())
+            .unwrap_err()
+            .contains("lacks required runtime evidence: python"));
+        assert!(check_accelerator_vram(&inv, &backend, Some(16.0), now())
+            .unwrap_err()
+            .contains("no accelerator VRAM telemetry"));
+
+        // Fresh manifest with dynamic_state.accelerator_free_gib = 12.0 passes 12.0, fails 16.0.
+        inv.manifests.push(backend_manifest(now(), Some(12.0)));
+        assert_eq!(
+            check_runtime_requirements(&inv, &backend, &req_py, now()),
+            Ok(())
+        );
+        assert_eq!(
+            check_accelerator_vram(&inv, &backend, Some(12.0), now()),
+            Ok(())
+        );
+        assert!(check_accelerator_vram(&inv, &backend, Some(16.0), now())
+            .unwrap_err()
+            .contains("12.0 GiB free accelerator VRAM"));
+
+        // Static compute fallback when dynamic_state is absent uses 24.0 GiB total.
+        inv.manifests[0] = backend_manifest(now(), None);
+        assert_eq!(
+            check_accelerator_vram(&inv, &backend, Some(24.0), now()),
+            Ok(())
+        );
+
+        // Expired manifest (now + 200 > ttl 120) no longer satisfies requirements.
+        assert!(
+            check_runtime_requirements(&inv, &backend, &req_py, now() + 200.0)
+                .unwrap_err()
+                .contains("lacks required runtime evidence")
+        );
+    }
+
+    #[test]
+    fn place_joint_enforces_model_data_residency_and_service_health_boundaries() {
+        let mut inv = fixture_inventory();
+        inv.manifests.push(backend_manifest(now(), Some(18.0)));
+        inv.network_observations.push(NetworkObservation {
+            source_node_id: NodeId::parse("home").unwrap(),
+            target: "https://pypi.org".into(),
+            access_kind: AccessKind::Local,
+            protocol: "https".into(),
+            state: ReachabilityState::Reachable,
+            evidence_source: EvidenceSource::RealRequest,
+            observed_at: now(),
+            ttl_seconds: 300.0,
+            revision: 1,
+            http_status: Some(200),
+            latency_ms: Some(5.0),
+            detail: None,
+        });
+        inv.services.push(ServiceEntry {
+            id: ServiceId::parse("postgres").unwrap(),
+            node_id: NodeId::parse("backend-server").unwrap(),
+            workspace_id: None,
+            revision: None,
+            endpoint_ref: Some("tcp://db.internal:5432".into()),
+            protocol: "tcp".into(),
+            environment: Environment::Test,
+            health: Health::Healthy,
+            dependencies: Vec::new(),
+        });
+
+        let model_req = PlacementRequest {
+            policy: PlacementPolicy {
+                mode: PlacementMode::AnyEligible,
+                node_id: None,
+                capability: None,
+            },
+            operation: OperationKind::Infer,
+            required_capabilities: BTreeSet::new(),
+            workspace_id: None,
+            path: None,
+            resource_id: None,
+            preferred_nodes: Vec::new(),
+            required_labels: BTreeSet::new(),
+            signals: BTreeMap::new(),
+        };
+
+        // Full 5D joint placement succeeds when residency allows "gpu".
+        let decision = place_joint(
+            &inv,
+            &JointPlacementRequest {
+                storage: None,
+                execution: Some(PlacementRequest {
+                    policy: PlacementPolicy {
+                        mode: PlacementMode::Pinned,
+                        node_id: Some(NodeId::parse("backend-server").unwrap()),
+                        capability: None,
+                    },
+                    operation: OperationKind::Execute,
+                    required_capabilities: BTreeSet::new(),
+                    workspace_id: Some(inv.workspaces[0].id.clone()),
+                    path: Some("backend/".into()),
+                    resource_id: None,
+                    preferred_nodes: Vec::new(),
+                    required_labels: BTreeSet::new(),
+                    signals: BTreeMap::new(),
+                }),
+                required_runtimes: BTreeSet::from(["python".to_string()]),
+                min_accelerator_free_gib: Some(16.0),
+                model: Some(model_req.clone()),
+                model_residency: Some(ModelResidencyConstraint {
+                    data_classification: DataClassification::Internal,
+                    allowed_node_labels: BTreeSet::from(["gpu".to_string()]),
+                    forbidden_node_labels: BTreeSet::from(["external".to_string()]),
+                }),
+                network: Some(NetworkPlacementRequest {
+                    task_id: None,
+                    task_scope: None,
+                    consumer_node_id: NodeId::parse("home").unwrap(),
+                    home_id: None,
+                    target: "https://pypi.org".into(),
+                    protocol: "https".into(),
+                    configured_proxy_available: false,
+                    data_classification: DataClassification::Public,
+                    requires_source_egress: false,
+                    preferred_provider_nodes: Vec::new(),
+                    excluded_provider_nodes: BTreeSet::new(),
+                }),
+                service_id: Some(ServiceId::parse("postgres").unwrap()),
+            },
+            now(),
+        )
+        .unwrap();
+        assert_eq!(
+            decision.execution.unwrap().node_id.as_str(),
+            "backend-server"
+        );
+        assert_eq!(decision.model.unwrap().node_id.as_str(), "model-server");
+        assert_eq!(decision.service.unwrap().service_id.as_str(), "postgres");
+
+        // Forbidding the "gpu" label excludes model-server and returns DATA_RESIDENCY_DENIED.
+        let residency_err = place_joint(
+            &inv,
+            &JointPlacementRequest {
+                storage: None,
+                execution: None,
+                required_runtimes: BTreeSet::new(),
+                min_accelerator_free_gib: None,
+                model: Some(model_req),
+                model_residency: Some(ModelResidencyConstraint {
+                    data_classification: DataClassification::Restricted,
+                    allowed_node_labels: BTreeSet::new(),
+                    forbidden_node_labels: BTreeSet::from(["gpu".to_string()]),
+                }),
+                network: None,
+                service_id: None,
+            },
+            now(),
+        )
+        .unwrap_err();
+        assert_eq!(residency_err.code, codes::DATA_RESIDENCY_DENIED);
+
+        // Unknown service, unhealthy service, and offline hosting node return exact typed codes.
+        assert_eq!(
+            place_joint(
+                &inv,
+                &JointPlacementRequest {
+                    storage: None,
+                    execution: None,
+                    required_runtimes: BTreeSet::new(),
+                    min_accelerator_free_gib: None,
+                    model: None,
+                    model_residency: None,
+                    network: None,
+                    service_id: Some(ServiceId::parse("missing").unwrap()),
+                },
+                now(),
+            )
+            .unwrap_err()
+            .code,
+            codes::UNKNOWN_SERVICE
+        );
+
+        inv.services[0].health = Health::Offline;
+        assert_eq!(
+            place_joint(
+                &inv,
+                &JointPlacementRequest {
+                    storage: None,
+                    execution: None,
+                    required_runtimes: BTreeSet::new(),
+                    min_accelerator_free_gib: None,
+                    model: None,
+                    model_residency: None,
+                    network: None,
+                    service_id: Some(ServiceId::parse("postgres").unwrap()),
+                },
+                now(),
+            )
+            .unwrap_err()
+            .code,
+            codes::SERVICE_UNHEALTHY
+        );
+
+        inv.services[0].health = Health::Healthy;
+        let be_idx = inv
+            .nodes
+            .iter()
+            .position(|n| n.id.as_str() == "backend-server")
+            .unwrap();
+        for a in &mut inv.nodes[be_idx].access {
+            a.health = Health::Offline;
+        }
+        assert_eq!(
+            place_joint(
+                &inv,
+                &JointPlacementRequest {
+                    storage: None,
+                    execution: None,
+                    required_runtimes: BTreeSet::new(),
+                    min_accelerator_free_gib: None,
+                    model: None,
+                    model_residency: None,
+                    network: None,
+                    service_id: Some(ServiceId::parse("postgres").unwrap()),
+                },
+                now(),
+            )
+            .unwrap_err()
+            .code,
+            codes::NODE_OFFLINE
+        );
+    }
+}

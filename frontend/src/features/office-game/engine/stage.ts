@@ -71,6 +71,7 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
   let hover='',focus='',dragging=false,userCamera=false,signature='';
   // A scene that returns the same targets array under the same mapping skips the signature entirely.
   let lastTargets:StageTarget[]|undefined,lastOriginX=NaN,lastOriginY=NaN,lastScale=NaN;
+  let lastSnapshot:StageTarget[]|undefined;
   let insets:Insets={top:0,right:0,bottom:0,left:0},targetInsets:Insets={...insets};
   const held=new Map<string,Vec>();
   const buttons=new Map<string,HTMLButtonElement>();
@@ -154,15 +155,32 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
     vignette.addColorStop(0,'rgba(20,13,8,0.25)');vignette.addColorStop(1,'rgba(20,13,8,0.8)');
     ctx!.fillStyle=vignette;ctx!.fillRect(0,0,w,h);
   }
+  function sameData(a?:Record<string,string>,b?:Record<string,string>):boolean {
+    if(a===b)return true;
+    if(!a||!b)return false;
+    const ak=Object.keys(a),bk=Object.keys(b);
+    if(ak.length!==bk.length)return false;
+    for(const k of ak)if(a[k]!==b[k])return false;
+    return true;
+  }
+  function sameTargets(a:StageTarget[]|undefined,b:StageTarget[]):boolean {
+    if(!a||a.length!==b.length)return false;
+    for(let i=0;i<a.length;i++){
+      const x=a[i],y=b[i];
+      if(x===y)continue;
+      if(x.id!==y.id||x.label!==y.label||x.x!==y.x||x.y!==y.y||x.width!==y.width||x.height!==y.height
+        ||x.pressed!==y.pressed||x.current!==y.current||!sameData(x.data,y.data))return false;
+    }
+    return true;
+  }
   function syncTargets(){
     if(!scene)return;
     const targets=scene.targets(),scale=cameraScale(camera),origin=worldToScreen(camera,{x:0,y:0});
-    if(signature&&targets===lastTargets&&origin.x===lastOriginX&&origin.y===lastOriginY&&scale===lastScale)return;
+    const sameView=origin.x===lastOriginX&&origin.y===lastOriginY&&scale===lastScale;
+    if(signature&&sameView&&(targets===lastTargets||sameTargets(lastSnapshot,targets)))return;
     lastTargets=targets;lastOriginX=origin.x;lastOriginY=origin.y;lastScale=scale;
-    // Button geometry is origin + world × scale, so this signature covers every
-    // camera, HUD-inset and viewport change that moves a target.
-    const next=JSON.stringify([targets,origin.x,origin.y,scale]);
-    if(next===signature)return;signature=next;
+    lastSnapshot=targets.map(t=>({...t,data:t.data?{...t.data}:undefined}));
+    signature='synced';
     const keep=new Set<string>();
     targets.forEach((target,index)=>{
       keep.add(target.id);

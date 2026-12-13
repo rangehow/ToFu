@@ -419,8 +419,14 @@ mod tests {
             parse_field("8,12,18", 0, 23).unwrap(),
             BTreeSet::from([8, 12, 18])
         );
-        assert!(parse_field("*/0", 0, 59).is_err());
-        assert!(parse_field("x", 0, 59).is_err());
+        assert_eq!(
+            parse_field("*/0", 0, 59).unwrap_err(),
+            "range() arg 3 must not be zero"
+        );
+        assert_eq!(
+            parse_field("x", 0, 59).unwrap_err(),
+            "Cron field must stay within 0..59"
+        );
     }
 
     #[test]
@@ -428,12 +434,30 @@ mod tests {
         let fields = validate_cron_expression("*/15 9-17 1,15 * 1-5").unwrap();
         assert_eq!(fields[0], BTreeSet::from([0, 15, 30, 45]));
         assert_eq!(fields[4], BTreeSet::from([1, 2, 3, 4, 5]));
-        assert!(validate_cron_expression("60 * * * *").is_err());
-        assert!(validate_cron_expression("* 24 * * *").is_err());
-        assert!(validate_cron_expression("*/0 * * * *").is_err());
-        assert!(validate_cron_expression("5-1 * * * *").is_err());
-        assert!(validate_cron_expression("* * * *").is_err());
-        assert!(validate_cron_expression(&"a".repeat(161)).is_err());
+        assert_eq!(
+            validate_cron_expression("60 * * * *").unwrap_err(),
+            "Cron field must stay within 0..59"
+        );
+        assert_eq!(
+            validate_cron_expression("* 24 * * *").unwrap_err(),
+            "Cron field must stay within 0..23"
+        );
+        assert_eq!(
+            validate_cron_expression("*/0 * * * *").unwrap_err(),
+            "Cron step must be a positive integer"
+        );
+        assert_eq!(
+            validate_cron_expression("5-1 * * * *").unwrap_err(),
+            "Cron field must stay within 0..59"
+        );
+        assert_eq!(
+            validate_cron_expression("* * * *").unwrap_err(),
+            "Cron expression requires five fields"
+        );
+        assert_eq!(
+            validate_cron_expression(&"a".repeat(161)).unwrap_err(),
+            "Cron expression must be a string of at most 160 characters"
+        );
     }
 
     #[test]

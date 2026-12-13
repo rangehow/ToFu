@@ -25,7 +25,7 @@ use std::sync::OnceLock;
 
 mod quota;
 mod usage;
-pub(crate) use usage::UsageCache;
+pub(crate) use usage::{UsageCache, TURN_USAGE_BATCH_SIZE};
 
 const OAUTH_SPECS_JSON: &str = include_str!("oauth_subscription_specs.json");
 const DEFAULT_USD_TO_CNY: f64 = 7.24;
@@ -133,11 +133,22 @@ pub async fn handle(
                     Ok(value) => value,
                     Err(response) => return Some(response),
                 };
+            let ctx = principal?;
             let mut oauth_tokens = Map::new();
             if let Some(status) =
-                super::oauth_ext::owned_host_codex_status(routes, owner, principal?).await
+                super::oauth_ext::owned_host_codex_status(routes, owner, ctx).await
             {
                 oauth_tokens.insert("codex".to_owned(), json!({"expire": status["expire"]}));
+            }
+            if super::oauth::can_use_host_oauth_files(routes, ctx) {
+                for p in ["claude", "kimi"] {
+                    if let Some(tok) = super::oauth_local_tokens::read_local_token(routes, p) {
+                        oauth_tokens.insert(
+                            p.to_owned(),
+                            json!({"expire": super::oauth_local_tokens::token_expiry(&tok)}),
+                        );
+                    }
+                }
             }
             let routing = json!({"document": doc});
             let personal_cli = principal
@@ -226,7 +237,7 @@ pub async fn handle(
                 .get("method")
                 .and_then(Value::as_str)
                 .unwrap_or("oauth");
-            if matches!(method_str, "oauth" | "local_cli") {
+            if matches!(method_str, "oauth" | "local_cli" | "plan_key") {
                 let loaded = if tenant_id_str(principal).is_empty() {
                     usage::load_conversation_usage(routes, owner).await
                 } else {
@@ -341,11 +352,22 @@ pub async fn handle(
             });
             let document = Value::Object(doc);
             let selections = tofu_oauth::subscriptions::tier_selections(&document);
+            let ctx = principal?;
             let mut local_tokens = Map::new();
             if let Some(status) =
-                super::oauth_ext::owned_host_codex_status(routes, owner, principal?).await
+                super::oauth_ext::owned_host_codex_status(routes, owner, ctx).await
             {
                 local_tokens.insert("codex".to_owned(), json!({"expire": status["expire"]}));
+            }
+            if super::oauth::can_use_host_oauth_files(routes, ctx) {
+                for p in ["claude", "kimi"] {
+                    if let Some(tok) = super::oauth_local_tokens::read_local_token(routes, p) {
+                        local_tokens.insert(
+                            p.to_owned(),
+                            json!({"expire": super::oauth_local_tokens::token_expiry(&tok)}),
+                        );
+                    }
+                }
             }
             let directory = tofu_oauth::accounts::project_directory(
                 &document,
@@ -360,11 +382,25 @@ pub async fn handle(
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default();
+            let detected_codex = routes
+                .oauth_live_quota
+                .get(owner, "codex", "")
+                .and_then(|entry| entry.plan_type)
+                .map(|plan_type| {
+                    tofu_oauth::subscriptions::detect_codex_tier(
+                        subscriptions,
+                        Some(&json!({"plan_type": plan_type})),
+                    )
+                });
+            let detected_map = detected_codex
+                .as_ref()
+                .and_then(Value::as_object)
+                .filter(|m| !m.is_empty());
             let mut pricing = tofu_oauth::subscriptions::build_subscription_pricing(
                 subscriptions,
                 &exchange,
                 Some(&selections),
-                None,
+                detected_map,
             );
             pricing["revision"] = json!(revision);
             usage["subscriptionPricing"] = pricing;
@@ -424,7 +460,7 @@ pub async fn handle(
                 .filter(|spec| spec["method"] == "plan_key")
                 .filter_map(|spec| spec["provider_id"].as_str().map(str::to_owned))
                 .collect();
-            let data = quota::project(routes, owner, &tenant, revision, &doc, &plan_ids).await;
+            let data = quota::project(routes, ctx, owner, &tenant, revision, &doc, &plan_ids).await;
             Some(v4_conditional_read_response(
                 method, headers, &data, request_id,
             ))

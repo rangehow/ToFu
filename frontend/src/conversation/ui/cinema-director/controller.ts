@@ -7,12 +7,16 @@
  *   or delegated Worker session) produces Cinema, Slides/PPTX, or Document deliverables.
  */
 import { escapeHtml } from "../../../html-safety";
+import { closeSlideStudio, openSlideStudio } from "./slide-studio";
 
 export interface CinemaApiFacade {
   cinemaFileUrl(convId: string, filePath: string): string;
   cinemaWorkspace(convId: string, projectDir?: string): Promise<unknown>;
   cinemaApproveQuote(body: Record<string, unknown>): Promise<unknown>;
   cinemaSubmitTaste(body: Record<string, unknown>): Promise<unknown>;
+  cinemaSlidesManifest?(convId: string, filePath: string): Promise<unknown>;
+  cinemaSlidesPageHtmlUrl?(convId: string, filePath: string, page: number, rev?: number): string;
+  cinemaSlidesPatch?(body: Record<string, unknown>): Promise<unknown>;
 }
 
 export interface CinemaDirectorPorts {
@@ -34,6 +38,10 @@ interface WorkspaceArtifact {
   path?: string;
   kind?: string;
   size_bytes?: number;
+  editable?: boolean;
+  slide_count?: number;
+  theme_preset?: string;
+  subtitle_vtt?: string;
 }
 
 interface WorkspaceSnapshot {
@@ -47,6 +55,7 @@ interface WorkspaceSnapshot {
   stages?: WorkspaceStage[];
   cut_versions?: number[];
   latest_video?: string | null;
+  latest_video_vtt?: string | null;
   latest_audio?: string | null;
   lock_sheet?: string | null;
   spend?: {
@@ -55,6 +64,7 @@ interface WorkspaceSnapshot {
     approved_quotes?: { quote_hash?: string; max_usd?: number }[];
   };
   slides?: WorkspaceArtifact[];
+  audio?: WorkspaceArtifact[];
   documents?: WorkspaceArtifact[];
   artifacts?: WorkspaceArtifact[];
 }
@@ -89,6 +99,7 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   let refreshSeq = 0;
   let drawerOpen = false;
+  let drawerFilter: "all" | "slides" | "video" | "audio" | "image" | "document" = "all";
   let lastConvId = "";
   let dismissedConvId = "";
   let lastSnapshot: WorkspaceSnapshot | null = null;
@@ -114,25 +125,48 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
     if (lb) lb.remove();
   }
 
-  function openLightbox(doc: Document, src: string, caption: string): void {
+  function openLightbox(
+    doc: Document,
+    src: string,
+    caption: string,
+    opts?: { kind?: "image" | "video"; vttUrl?: string },
+  ): void {
     if (!src) return;
     closeLightbox(doc);
+    const isVideo = opts?.kind === "video";
+    const vttUrl = opts?.vttUrl || "";
     const overlay = doc.createElement("div");
     overlay.id = "cinemaLightbox";
     overlay.className = "cinema-lightbox";
     overlay.setAttribute("role", "dialog");
     overlay.setAttribute("aria-modal", "true");
     overlay.setAttribute("aria-label", caption || "Media Preview");
+    const speedBar = isVideo
+      ? `<div class="cinema-speed-group" role="group" aria-label="Playback speed">`
+        + [0.75, 1, 1.25, 1.5].map((spd) =>
+          `<button type="button" class="cinema-tag-chip${spd === 1 ? " active" : ""}" data-cinema-action="video-speed" data-speed="${spd}">${spd}×</button>`,
+        ).join("")
+        + `</div>`
+      : "";
+    const bodyHtml = isVideo
+      ? `<video class="cinema-lightbox-video" src="${escapeHtml(src)}" controls autoplay playsinline crossorigin="use-credentials">`
+        + (vttUrl ? `<track kind="subtitles" srclang="zh" label="字幕" src="${escapeHtml(vttUrl)}" default />` : "")
+        + `</video>`
+      : `<img class="cinema-lightbox-img" src="${escapeHtml(src)}" alt="${escapeHtml(caption)}" />`;
     overlay.innerHTML =
       `<div class="cinema-lightbox-backdrop" data-cinema-action="close-lightbox"></div>`
       + `<div class="cinema-lightbox-sheet">`
       + `<div class="cinema-lightbox-header">`
       + `<span class="cinema-lightbox-caption">${escapeHtml(caption || "预览")}</span>`
       + `<div class="cinema-lightbox-tools">`
-      + `<a class="cinema-btn cinema-btn-secondary" href="${escapeHtml(src)}" download>下载原图</a>`
+      + speedBar
+      + (isVideo && vttUrl
+        ? `<a class="cinema-btn cinema-btn-secondary" href="${escapeHtml(vttUrl)}" download>字幕 VTT</a>`
+        : "")
+      + `<a class="cinema-btn cinema-btn-secondary" href="${escapeHtml(src)}" download>${isVideo ? "下载视频" : "下载原图"}</a>`
       + `<button type="button" class="cinema-btn cinema-btn-secondary" data-cinema-action="close-lightbox">关闭 (Esc)</button>`
       + `</div></div>`
-      + `<div class="cinema-lightbox-body"><img class="cinema-lightbox-img" src="${escapeHtml(src)}" alt="${escapeHtml(caption)}" /></div>`
+      + `<div class="cinema-lightbox-body">${bodyHtml}</div>`
       + `</div>`;
     doc.body.appendChild(overlay);
   }
@@ -199,18 +233,24 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
       const pills: string[] = [];
       if (slides.length > 0) {
         pills.push(
-          `<button type="button" class="deliverable-pill deliverable-pill-slides" data-cinema-action="toggle-drawer">📊 PPT (${slides.length})</button>`,
+          `<button type="button" class="deliverable-pill deliverable-pill-slides" data-cinema-action="open-drawer-filter" data-drawer-filter="slides">📊 PPT (${slides.length})</button>`,
+        );
+      }
+      const videoCount = artifacts.filter((a) => a.kind === "video").length;
+      if (videoCount > 0) {
+        pills.push(
+          `<button type="button" class="deliverable-pill deliverable-pill-media" data-cinema-action="open-drawer-filter" data-drawer-filter="video">🎬 视频 (${videoCount})</button>`,
+        );
+      }
+      const audioCount = artifacts.filter((a) => a.kind === "audio").length;
+      if (audioCount > 0) {
+        pills.push(
+          `<button type="button" class="deliverable-pill deliverable-pill-media" data-cinema-action="open-drawer-filter" data-drawer-filter="audio">🔊 音频 (${audioCount})</button>`,
         );
       }
       if (documents.length > 0) {
         pills.push(
-          `<button type="button" class="deliverable-pill deliverable-pill-doc" data-cinema-action="toggle-drawer">📄 报告 (${documents.length})</button>`,
-        );
-      }
-      const mediaCount = artifacts.filter((a) => a.kind === "video" || a.kind === "image" || a.kind === "audio").length;
-      if (!hasCinema && mediaCount > 0) {
-        pills.push(
-          `<button type="button" class="deliverable-pill deliverable-pill-media" data-cinema-action="toggle-drawer">🎬 媒体 (${mediaCount})</button>`,
+          `<button type="button" class="deliverable-pill deliverable-pill-doc" data-cinema-action="open-drawer-filter" data-drawer-filter="document">📄 报告 (${documents.length})</button>`,
         );
       }
       summaryPills.innerHTML = pills.join("");
@@ -244,11 +284,46 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
   function renderArtifactsDrawer(drawer: HTMLElement, snap: WorkspaceSnapshot | null): void {
     const api = ports.getApi();
     const convId = snap?.conv_id || ports.getConvId();
-    const artifacts = Array.isArray(snap?.artifacts) ? snap.artifacts : [];
-    if (!artifacts.length || !api || !convId) {
+    const allArtifacts = (Array.isArray(snap?.artifacts) ? snap.artifacts : [])
+      .filter((a) => a.kind !== "subtitle");
+    if (!allArtifacts.length || !api || !convId) {
       drawer.innerHTML = `<div class="cinema-drawer-empty">工作区暂无交付物。直接在对话中要求生成视频、PPT 或报告即可自动收纳到这里。</div>`;
       return;
     }
+    const counts = {
+      all: allArtifacts.length,
+      slides: allArtifacts.filter((a) => a.kind === "slides").length,
+      video: allArtifacts.filter((a) => a.kind === "video").length,
+      audio: allArtifacts.filter((a) => a.kind === "audio").length,
+      image: allArtifacts.filter((a) => a.kind === "image").length,
+      document: allArtifacts.filter((a) => a.kind === "document").length,
+    };
+    if (drawerFilter !== "all" && counts[drawerFilter] === 0) {
+      drawerFilter = "all";
+    }
+    const rawFilterDefs: { id: typeof drawerFilter; label: string; count: number }[] = [
+      { id: "all", label: "全部", count: counts.all },
+      { id: "slides", label: "📊 PPT", count: counts.slides },
+      { id: "video", label: "🎬 视频", count: counts.video },
+      { id: "audio", label: "🔊 音频", count: counts.audio },
+      { id: "image", label: "🖼️ 素材", count: counts.image },
+      { id: "document", label: "📄 文档", count: counts.document },
+    ];
+    const filterDefs = rawFilterDefs.filter((f) => f.id === "all" || f.count > 0);
+    const filterTabsHtml = filterDefs.length > 2
+      ? `<div class="cinema-drawer-tabs" role="tablist">`
+        + filterDefs.map((f) =>
+          `<button type="button" role="tab" aria-selected="${drawerFilter === f.id ? "true" : "false"}"`
+          + ` class="cinema-drawer-tab${drawerFilter === f.id ? " active" : ""}"`
+          + ` data-cinema-action="drawer-filter" data-drawer-filter="${f.id}">${escapeHtml(f.label)} (${f.count})</button>`,
+        ).join("")
+        + `</div>`
+      : "";
+
+    const artifacts = drawerFilter === "all"
+      ? allArtifacts
+      : allArtifacts.filter((a) => a.kind === drawerFilter);
+
     const itemsHtml = artifacts
       .map((art) => {
         const p = String(art.path || "");
@@ -256,17 +331,22 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
         const kind = String(art.kind || "");
         const url = api.cinemaFileUrl(convId, p);
         if (kind === "slides") {
-          const restylePrompt = `请对演示稿 ${p} 换一套更高级的视觉风格并保留原有核心内容。`;
+          const slideMeta = [
+            typeof art.slide_count === "number" ? `${art.slide_count} 页` : "",
+            art.theme_preset || "",
+          ].filter(Boolean).join(" · ");
           return `<div class="cinema-drawer-item cinema-drawer-doc-item">`
-            + `<div class="cinema-drawer-doc-badge">📊 PPTX</div>`
+            + `<div class="cinema-drawer-doc-badge">📊 PPTX${art.editable ? " · 可编辑" : ""}</div>`
             + `<span class="cinema-drawer-name" title="${escapeHtml(p)}">${escapeHtml(name)}</span>`
+            + (slideMeta ? `<span class="cinema-drawer-submeta">${escapeHtml(slideMeta)}</span>` : "")
             + `<div class="cinema-drawer-doc-actions">`
+            + `<button type="button" class="cinema-link-btn" data-cinema-action="open-slide-studio"`
+            + ` data-deck-path="${escapeHtml(p)}" data-slide-page="1" data-conv-id="${escapeHtml(convId)}">✨ 预览编辑</button>`
             + `<a class="cinema-media-dl" href="${escapeHtml(url)}" download="${escapeHtml(name)}">⬇ 下载</a>`
-            + `<button type="button" class="cinema-link-btn" data-cinema-action="quick-prompt" data-cinema-prompt="${escapeHtml(restylePrompt)}">换风格</button>`
             + `</div></div>`;
         }
         if (kind === "document") {
-          const toSlidesPrompt = `请将报告 ${p} 的核心结论提炼成一份 8 页以内的 PPT 演示稿（先 slides_plan 再 produce_slides）。`;
+          const toSlidesPrompt = `请将报告 ${p} 的核心结论提炼成一份 8 页以内的可编辑 PPTX 演示稿（先 slides_plan 再 produce_slides）。`;
           return `<div class="cinema-drawer-item cinema-drawer-doc-item">`
             + `<div class="cinema-drawer-doc-badge">📄 PDF</div>`
             + `<span class="cinema-drawer-name" title="${escapeHtml(p)}">${escapeHtml(name)}</span>`
@@ -283,18 +363,29 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
             + `</button>`;
         }
         if (kind === "video") {
+          const vttUrl = art.subtitle_vtt ? api.cinemaFileUrl(convId, art.subtitle_vtt) : "";
+          const track = vttUrl
+            ? `<track kind="subtitles" srclang="zh" label="字幕" src="${escapeHtml(vttUrl)}" default />`
+            : "";
           return `<div class="cinema-drawer-item cinema-drawer-media-item">`
-            + `<video src="${escapeHtml(url)}" controls playsinline preload="metadata"></video>`
-            + `<span class="cinema-drawer-name">${escapeHtml(name)}</span>`
-            + `</div>`;
+            + `<video src="${escapeHtml(url)}" controls playsinline preload="metadata" crossorigin="use-credentials">${track}</video>`
+            + `<span class="cinema-drawer-name" title="${escapeHtml(p)}">${escapeHtml(name)}${vttUrl ? " · 💬" : ""}</span>`
+            + `<div class="cinema-drawer-doc-actions">`
+            + `<button type="button" class="cinema-link-btn" data-cinema-action="zoom-video"`
+            + ` data-cinema-src="${escapeHtml(url)}"`
+            + (vttUrl ? ` data-cinema-vtt="${escapeHtml(vttUrl)}"` : "")
+            + ` data-cinema-caption="${escapeHtml(p)}">⛶ 放大</button>`
+            + `<a class="cinema-media-dl" href="${escapeHtml(url)}" download="${escapeHtml(name)}">⬇ 下载</a>`
+            + `</div></div>`;
         }
         return `<div class="cinema-drawer-item cinema-drawer-media-item">`
+          + `<div class="cinema-drawer-doc-badge">🔊 音频</div>`
           + `<audio src="${escapeHtml(url)}" controls preload="metadata"></audio>`
-          + `<span class="cinema-drawer-name">${escapeHtml(name)}</span>`
+          + `<span class="cinema-drawer-name" title="${escapeHtml(p)}">${escapeHtml(name)}</span>`
           + `</div>`;
       })
       .join("");
-    drawer.innerHTML = `<div class="cinema-drawer-strip">${itemsHtml}</div>`;
+    drawer.innerHTML = filterTabsHtml + `<div class="cinema-drawer-strip">${itemsHtml}</div>`;
   }
 
   async function refresh(explicitConvId?: string): Promise<void> {
@@ -457,7 +548,74 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
 
       if (action === "zoom") {
         ev.preventDefault();
-        openLightbox(doc, target.dataset.cinemaSrc || "", target.dataset.cinemaCaption || "");
+        openLightbox(doc, target.dataset.cinemaSrc || "", target.dataset.cinemaCaption || "", { kind: "image" });
+        return;
+      }
+      if (action === "zoom-video") {
+        ev.preventDefault();
+        openLightbox(doc, target.dataset.cinemaSrc || "", target.dataset.cinemaCaption || "", {
+          kind: "video",
+          vttUrl: target.dataset.cinemaVtt || "",
+        });
+        return;
+      }
+      if (action === "video-speed") {
+        ev.preventDefault();
+        const spd = Number(target.dataset.speed || "1");
+        const lb = doc.getElementById("cinemaLightbox");
+        const vid = lb?.querySelector<HTMLVideoElement>("video");
+        if (vid && Number.isFinite(spd) && spd > 0) {
+          vid.playbackRate = spd;
+          lb?.querySelectorAll<HTMLElement>('[data-cinema-action="video-speed"]').forEach((b) => {
+            b.classList.toggle("active", b === target);
+          });
+        }
+        return;
+      }
+      if (action === "open-slide-studio") {
+        ev.preventDefault();
+        const api = ports.getApi();
+        const deckPath = target.dataset.deckPath || "";
+        const convId = target.dataset.convId || ports.getConvId() || "";
+        const page = Number(target.dataset.slidePage || "1");
+        if (api && deckPath && convId) {
+          void openSlideStudio({
+            doc,
+            convId,
+            deckPath,
+            initialPage: Number.isFinite(page) && page >= 1 ? page : 1,
+            api,
+            sendPrompt: ports.sendPrompt,
+            showToast: ports.showToast,
+            onDeckMutated: () => { void refresh(convId); },
+          });
+        }
+        return;
+      }
+      if (action === "drawer-filter") {
+        ev.preventDefault();
+        const next = target.dataset.drawerFilter as typeof drawerFilter | undefined;
+        if (next && ["all", "slides", "video", "audio", "image", "document"].includes(next)) {
+          drawerFilter = next;
+          const drawer = doc.getElementById("cinemaArtifactsDrawer");
+          if (drawer) renderArtifactsDrawer(drawer, lastSnapshot);
+        }
+        return;
+      }
+      if (action === "open-drawer-filter") {
+        ev.preventDefault();
+        const next = target.dataset.drawerFilter as typeof drawerFilter | undefined;
+        if (next && ["all", "slides", "video", "audio", "image", "document"].includes(next)) {
+          drawerFilter = next;
+        }
+        drawerOpen = true;
+        doc.getElementById("cinemaDrawerToggleBtn")?.classList.add("active");
+        const drawer = doc.getElementById("cinemaArtifactsDrawer");
+        if (drawer) {
+          drawer.classList.add("open");
+          renderArtifactsDrawer(drawer, lastSnapshot);
+          void refresh();
+        }
         return;
       }
       if (action === "close-lightbox") {
@@ -541,6 +699,7 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
     doc.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
         closeLightbox(doc);
+        closeSlideStudio(doc);
       }
     });
   }

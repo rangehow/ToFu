@@ -375,3 +375,187 @@ pub(super) fn place_network_in_topology<'a>(
     )
     .with_reasons(reasons))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::AccessKind;
+    use crate::fixtures::{fixture_inventory, now};
+    use crate::network::reachability::{EvidenceSource, NetworkObservation};
+    use crate::network::service_exports::DataPolicy;
+
+    fn obs(node: &str, target: &str, state: ReachabilityState, latency: f64) -> NetworkObservation {
+        NetworkObservation {
+            source_node_id: NodeId::parse(node).unwrap(),
+            target: target.into(),
+            access_kind: AccessKind::Native,
+            protocol: "https".into(),
+            state,
+            evidence_source: EvidenceSource::RealRequest,
+            observed_at: now(),
+            ttl_seconds: 300.0,
+            revision: 1,
+            http_status: None,
+            latency_ms: Some(latency),
+            detail: None,
+        }
+    }
+
+    fn export(
+        id: &str,
+        provider: &str,
+        kind: BridgeKind,
+        target: &str,
+        allow_source: bool,
+        max_class: DataClassification,
+    ) -> NetworkServiceExport {
+        NetworkServiceExport {
+            id: id.into(),
+            provider_node_id: NodeId::parse(provider).unwrap(),
+            owner_home_id: Some(NodeId::parse("home").unwrap()),
+            bridge_kind: kind,
+            target: target.into(),
+            service_scope: "api".into(),
+            protocol: "https".into(),
+            home_allowed: true,
+            node_exported: true,
+            resource_allowed: true,
+            allowed_consumers: BTreeSet::new(),
+            allowed_task_scopes: BTreeSet::new(),
+            max_hops: 1,
+            data_policy: DataPolicy {
+                allow_source_egress: allow_source,
+                max_classification: max_class,
+                allowed_environments: BTreeSet::new(),
+            },
+            expires_at: None,
+            revoked: false,
+        }
+    }
+
+    fn req(consumer: &str, target: &str) -> NetworkPlacementRequest {
+        NetworkPlacementRequest {
+            task_id: None,
+            task_scope: None,
+            consumer_node_id: NodeId::parse(consumer).unwrap(),
+            home_id: None,
+            target: target.into(),
+            protocol: "https".into(),
+            configured_proxy_available: false,
+            data_classification: DataClassification::Public,
+            requires_source_egress: false,
+            preferred_provider_nodes: Vec::new(),
+            excluded_provider_nodes: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn placement_prioritizes_direct_then_proxy_then_service_relay_over_gateway() {
+        let mut inv = fixture_inventory();
+        let target = "https://registry.example.com";
+        inv.network_observations
+            .push(obs("home", target, ReachabilityState::Reachable, 5.0));
+        inv.network_observations.push(obs(
+            "backend-server",
+            target,
+            ReachabilityState::Reachable,
+            10.0,
+        ));
+        inv.network_observations.push(obs(
+            "frontend-server",
+            target,
+            ReachabilityState::Reachable,
+            2.0,
+        ));
+        inv.network_exports.push(export(
+            "exp-gw",
+            "frontend-server",
+            BridgeKind::NetworkGateway,
+            target,
+            false,
+            DataClassification::Public,
+        ));
+        inv.network_exports.push(export(
+            "exp-relay",
+            "backend-server",
+            BridgeKind::ServiceRelay,
+            target,
+            false,
+            DataClassification::Public,
+        ));
+
+        // 1. Direct path wins when usable.
+        let direct = place_network(&inv, &req("home", target), now()).unwrap();
+        assert_eq!(direct.mode, NetworkPlacementMode::Direct);
+        assert_eq!(direct.hops, 0);
+
+        // 2. When consumer is excluded from direct, configured_proxy is also excluded, so ServiceRelay beats lower-latency NetworkGateway!
+        let mut r = req("home", target);
+        r.excluded_provider_nodes
+            .insert(NodeId::parse("home").unwrap());
+        let relayed = place_network(&inv, &r, now()).unwrap();
+        assert_eq!(relayed.mode, NetworkPlacementMode::ServiceRelay);
+        assert_eq!(relayed.provider_node_id.as_str(), "backend-server");
+        assert_eq!(relayed.hops, 1);
+
+        // 3. When consumer has no direct reachability but has configured proxy, proxy wins over single-hop relay.
+        let mut proxy_req = req("mirror-server", target);
+        proxy_req.configured_proxy_available = true;
+        let proxied = place_network(&inv, &proxy_req, now()).unwrap();
+        assert_eq!(proxied.mode, NetworkPlacementMode::ConfiguredProxy);
+        assert_eq!(proxied.hops, 0);
+    }
+
+    #[test]
+    fn placement_never_bypasses_policy_auth_or_data_residency_denials() {
+        let mut inv = fixture_inventory();
+        let target = "https://internal.example.com";
+        inv.network_observations
+            .push(obs("home", target, ReachabilityState::PolicyDenied, 1.0));
+        inv.network_observations.push(obs(
+            "backend-server",
+            target,
+            ReachabilityState::Reachable,
+            1.0,
+        ));
+        inv.network_exports.push(export(
+            "exp-public",
+            "backend-server",
+            BridgeKind::ServiceRelay,
+            target,
+            false,
+            DataClassification::Public,
+        ));
+
+        // Direct PolicyDenied cannot be bypassed via backend-server relay.
+        let denied = place_network(&inv, &req("home", target), now()).unwrap_err();
+        assert_eq!(denied.code, codes::POLICY_DENIED);
+
+        // Direct AuthRequired cannot be bypassed either.
+        inv.network_observations[0].state = ReachabilityState::AuthRequired;
+        let auth = place_network(&inv, &req("home", target), now()).unwrap_err();
+        assert_eq!(auth.code, codes::AUTH_REQUIRED);
+
+        // Restricted source data refused by public-only export with DATA_RESIDENCY_DENIED.
+        inv.network_observations[0].state = ReachabilityState::Unavailable;
+        let mut restricted = req("home", target);
+        restricted.data_classification = DataClassification::Restricted;
+        restricted.requires_source_egress = true;
+        let res_err = place_network(&inv, &restricted, now()).unwrap_err();
+        assert_eq!(res_err.code, codes::DATA_RESIDENCY_DENIED);
+
+        // Empty target or unknown consumer node rejected with typed codes.
+        assert_eq!(
+            place_network(&inv, &req("home", ""), now())
+                .unwrap_err()
+                .code,
+            codes::INVALID
+        );
+        assert_eq!(
+            place_network(&inv, &req("unknown-node", target), now())
+                .unwrap_err()
+                .code,
+            codes::UNKNOWN_NODE
+        );
+    }
+}

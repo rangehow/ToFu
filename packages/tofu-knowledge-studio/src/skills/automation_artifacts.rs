@@ -368,3 +368,244 @@ pub fn op_stage_promotion(payload: &Value) -> StudioResult<Value> {
         "directories_to_sync": dirs_json,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("{prefix}-{}", Uuid::new_v4().simple()));
+            #[cfg(unix)]
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            #[cfg(not(unix))]
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn op_check_dir_enforces_private_ownership_permissions_and_symlink_denial() {
+        let tmp = TempDir::new("tofu-art-checkdir");
+        let created = tmp.0.join("private_dir");
+        let res = op_check_dir(&json!({"path": created, "create": true})).unwrap();
+        assert_eq!(res, json!({"ok": true}));
+        assert!(created.is_dir());
+
+        // Missing directory with create=false returns OsError
+        let missing = tmp.0.join("does_not_exist");
+        let err = op_check_dir(&json!({"path": missing, "create": false})).unwrap_err();
+        assert_eq!(err.error_type, "OSError");
+        assert!(err.message.contains("artifact directory check failed"));
+
+        // Regular file is rejected as non-private directory
+        let reg_file = tmp.0.join("file.txt");
+        fs::write(&reg_file, b"not a dir").unwrap();
+        let file_res = op_check_dir(&json!({"path": reg_file, "create": false})).unwrap();
+        assert_eq!(file_res["ok"], false);
+        assert_eq!(file_res["code"], "skills_artifact_storage");
+
+        #[cfg(unix)]
+        {
+            // Group/world-readable dir is rejected
+            let loose = tmp.0.join("loose_dir");
+            fs::create_dir(&loose).unwrap();
+            fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+            let loose_res = op_check_dir(&json!({"path": loose, "create": false})).unwrap();
+            assert_eq!(loose_res["ok"], false);
+            assert_eq!(loose_res["code"], "skills_artifact_storage");
+            assert_eq!(
+                loose_res["message"],
+                "Skill artifact directory is not private"
+            );
+
+            // Symlink to private dir is rejected
+            let link = tmp.0.join("link_dir");
+            std::os::unix::fs::symlink(&created, &link).unwrap();
+            let link_res = op_check_dir(&json!({"path": link, "create": false})).unwrap();
+            assert_eq!(link_res["ok"], false);
+            assert_eq!(link_res["code"], "skills_artifact_storage");
+
+            // Mismatched UID is rejected
+            let wrong_uid = op_check_dir(&json!({
+                "path": created,
+                "create": false,
+                "current_uid": u32::MAX - 1
+            }))
+            .unwrap();
+            assert_eq!(wrong_uid["ok"], false);
+            assert_eq!(wrong_uid["code"], "skills_artifact_storage");
+        }
+    }
+
+    #[test]
+    fn op_stage_promotion_and_op_read_verified_roundtrip_and_tamper_refusal() {
+        let tmp = TempDir::new("tofu-art-promo");
+        let source = tmp.0.join("source");
+        fs::create_dir_all(source.join("nested/deep")).unwrap();
+        fs::write(
+            source.join("SKILL.md"),
+            b"---\nname: stage-test\ndescription: Artifact staging test\n---\nBody.\n",
+        )
+        .unwrap();
+        fs::write(source.join("nested/deep/data.txt"), b"immutable-payload").unwrap();
+
+        let seal = skill_package_seal(&source, true, DEFAULT_MAX_BYTES).unwrap();
+        let digest = seal["content_sha256"].as_str().unwrap().to_owned();
+
+        let scope_dir = tmp.0.join("scope");
+        let stage_dir = scope_dir.join(&digest);
+        #[cfg(unix)]
+        {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&scope_dir)
+                .unwrap();
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&stage_dir)
+                .unwrap();
+        }
+        #[cfg(not(unix))]
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        let staged = op_stage_promotion(&json!({
+            "source_dir": source,
+            "stage_dir": stage_dir,
+            "seal": seal,
+            "owner_id": 7,
+            "tenant_id": "acme",
+        }))
+        .unwrap();
+        assert_eq!(staged["ok"], true);
+        assert_eq!(staged["descriptor"]["contract"], "tofu.skill-artifact/v1");
+        assert_eq!(staged["descriptor"]["ownerId"], 7);
+        assert_eq!(staged["descriptor"]["tenantId"], "acme");
+        let dirs = staged["directories_to_sync"].as_array().unwrap();
+        assert_eq!(dirs.len(), 3);
+        assert!(dirs[0].as_str().unwrap().ends_with("nested/deep"));
+        assert!(dirs[2].as_str().unwrap().ends_with("content"));
+
+        // Verified read succeeds
+        let verified = op_read_verified(&json!({
+            "scope_dir": scope_dir,
+            "digest": digest,
+            "owner_id": 7,
+            "tenant_id": "acme",
+        }))
+        .unwrap();
+        assert_eq!(verified["ok"], true);
+        assert_eq!(verified["descriptor"], staged["descriptor"]);
+
+        // Invalid digest format rejected
+        let bad_digest = op_read_verified(&json!({
+            "scope_dir": scope_dir,
+            "digest": "not-a-sha256",
+            "owner_id": 7,
+            "tenant_id": "acme",
+        }))
+        .unwrap();
+        assert_eq!(bad_digest["code"], "skills_artifact_integrity");
+        assert_eq!(bad_digest["message"], "Invalid frozen content identity");
+
+        // Wrong owner or tenant rejected
+        let wrong_owner = op_read_verified(&json!({
+            "scope_dir": scope_dir,
+            "digest": digest,
+            "owner_id": 8,
+            "tenant_id": "acme",
+        }))
+        .unwrap();
+        assert_eq!(wrong_owner["code"], "skills_artifact_integrity");
+        assert_eq!(wrong_owner["message"], "Frozen package bytes differ");
+
+        // World-readable seal.json rejected
+        #[cfg(unix)]
+        {
+            let seal_path = stage_dir.join("seal.json");
+            fs::set_permissions(&seal_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let loose_manifest = op_read_verified(&json!({
+                "scope_dir": scope_dir,
+                "digest": digest,
+                "owner_id": 7,
+                "tenant_id": "acme",
+            }))
+            .unwrap();
+            assert_eq!(loose_manifest["code"], "skills_artifact_integrity");
+            assert_eq!(loose_manifest["message"], "Frozen manifest is unavailable");
+            fs::set_permissions(&seal_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // Tampered frozen content rejected
+        fs::write(stage_dir.join("content/nested/deep/data.txt"), b"tampered").unwrap();
+        let tampered = op_read_verified(&json!({
+            "scope_dir": scope_dir,
+            "digest": digest,
+            "owner_id": 7,
+            "tenant_id": "acme",
+        }))
+        .unwrap();
+        assert_eq!(tampered["code"], "skills_artifact_integrity");
+        assert_eq!(tampered["message"], "Frozen package bytes differ");
+
+        // Corrupt seal.json rejected
+        fs::write(stage_dir.join("seal.json"), b"{not valid json").unwrap();
+        let corrupt = op_read_verified(&json!({
+            "scope_dir": scope_dir,
+            "digest": digest,
+            "owner_id": 7,
+            "tenant_id": "acme",
+        }))
+        .unwrap();
+        assert_eq!(corrupt["code"], "skills_artifact_integrity");
+        assert_eq!(corrupt["message"], "Frozen package verification failed");
+
+        // Stage promotion detects source tampered relative to seal
+        fs::write(source.join("nested/deep/data.txt"), b"changed-before-copy").unwrap();
+        let stage2 = tmp.0.join("stage_tamper");
+        #[cfg(unix)]
+        fs::DirBuilder::new().mode(0o700).create(&stage2).unwrap();
+        #[cfg(not(unix))]
+        fs::create_dir(&stage2).unwrap();
+        let promo_mismatch = op_stage_promotion(&json!({
+            "source_dir": source,
+            "stage_dir": stage2,
+            "seal": seal,
+            "owner_id": 7,
+            "tenant_id": "acme",
+        }))
+        .unwrap();
+        assert_eq!(promo_mismatch["code"], "skills_artifact_integrity");
+        assert_eq!(
+            promo_mismatch["message"],
+            "Staged content changed during promotion"
+        );
+
+        // Stage promotion rejects missing seal.files map
+        let stage3 = tmp.0.join("stage_no_files");
+        #[cfg(unix)]
+        fs::DirBuilder::new().mode(0o700).create(&stage3).unwrap();
+        #[cfg(not(unix))]
+        fs::create_dir(&stage3).unwrap();
+        let no_files = op_stage_promotion(&json!({
+            "source_dir": source,
+            "stage_dir": stage3,
+            "seal": {},
+            "owner_id": 7,
+            "tenant_id": "acme",
+        }))
+        .unwrap();
+        assert_eq!(no_files["code"], "skills_artifact_integrity");
+        assert_eq!(no_files["message"], "Staged package seal or bound differs");
+    }
+}

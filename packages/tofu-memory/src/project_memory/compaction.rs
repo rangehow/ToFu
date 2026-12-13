@@ -702,7 +702,7 @@ mod tests {
         assert_eq!(era_rep.created_ids.len(), 1);
         assert_eq!(store.list_items(false).unwrap().len(), 1);
 
-        let _ = fs::remove_dir_all(&ws);
+        fs::remove_dir_all(&ws).unwrap();
     }
 
     #[test]
@@ -755,7 +755,7 @@ mod tests {
         assert_eq!(wm.last_episode_id, 1);
         assert_eq!(wm.last_rule_board_revision, 3);
 
-        let _ = fs::remove_dir_all(&ws);
+        fs::remove_dir_all(&ws).unwrap();
     }
 
     #[test]

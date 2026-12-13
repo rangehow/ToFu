@@ -195,10 +195,8 @@ fn receipt_builder_gates_optional_sections_on_positive_evidence() {
     assert_eq!(full["evidence"]["retainedCount"], json!(4));
     assert_eq!(full["execution"]["reconcileAttempts"], json!(2));
     assert_eq!(full["recovery"]["strippedImages"], json!(1));
-    assert!(
-        full["economics"].is_object(),
-        "non-empty economics attaches"
-    );
+    assert_eq!(full["economics"]["droppedTokens"], json!(900));
+    assert_eq!(full["economics"]["pricingKnown"], json!(true));
     // Empty economics object still attaches normalized defaults.
     let no_econ = receipt::build_compaction_receipt(&json!({"economics": {}}));
     assert_eq!(no_econ["economics"]["droppedTokens"], json!(0));
@@ -278,19 +276,48 @@ fn with_log_wrappers_attach_level_only_when_they_act() {
     let oc = methods::plan_prune_opencode_with_log(&msgs, 0, false, "");
     assert_eq!(oc["logLevel"], json!("debug"));
     assert!(oc["logMessage"].as_str().unwrap().contains("conv=?"));
-    // Empty transcript: every wrapper still returns a shaped plan.
-    for plan in [
-        methods::plan_drop_turns_with_log(&[], &[], 0, false, "c"),
-        methods::plan_prune_with_hysteresis_with_log(&[], 0, 0, 0, 0, false, "c"),
-        methods::plan_latest_state_dedup_with_log(&[], 1, 0, false, "c"),
-        methods::plan_fold_observations_with_log(&[], 1, 0, 0, false, "c"),
-        methods::plan_adaptive_hot_tail_with_log(&[], 0, 0, 0, false, "c"),
-        methods::plan_prune_hermes_with_log(&[], 0, 0, false, "c"),
-        methods::plan_prune_opencode_with_log(&[], 0, false, "c"),
+    // Empty transcript: wrappers that only log on action emit null logLevel;
+    // opencode/hysteresis skip paths are verified explicitly.
+    for (name, plan, expected_level) in [
+        (
+            "drop_turns",
+            methods::plan_drop_turns_with_log(&[], &[], 0, false, "c"),
+            Value::Null,
+        ),
+        (
+            "hysteresis",
+            methods::plan_prune_with_hysteresis_with_log(&[], 0, 0, 0, 0, false, "c"),
+            json!("debug"),
+        ),
+        (
+            "dedup",
+            methods::plan_latest_state_dedup_with_log(&[], 1, 0, false, "c"),
+            Value::Null,
+        ),
+        (
+            "fold",
+            methods::plan_fold_observations_with_log(&[], 1, 0, 0, false, "c"),
+            Value::Null,
+        ),
+        (
+            "adaptive",
+            methods::plan_adaptive_hot_tail_with_log(&[], 0, 0, 0, false, "c"),
+            Value::Null,
+        ),
+        (
+            "hermes",
+            methods::plan_prune_hermes_with_log(&[], 0, 0, false, "c"),
+            Value::Null,
+        ),
+        (
+            "opencode",
+            methods::plan_prune_opencode_with_log(&[], 0, false, "c"),
+            json!("debug"),
+        ),
     ] {
-        assert!(
-            plan["logLevel"].is_string() || plan["logLevel"].is_null(),
-            "{plan}"
+        assert_eq!(
+            plan["logLevel"], expected_level,
+            "empty transcript {name} logLevel mismatch: {plan}"
         );
     }
 }
@@ -318,8 +345,17 @@ fn fold_fact_and_adaptive_tail_shapes() {
         "huge budget protects all"
     );
     let tight = methods::plan_adaptive_hot_tail(&msgs, 1, 0, 0, false);
-    assert!(!tight["mutations"].as_array().unwrap().is_empty());
-    for m in tight["mutations"].as_array().unwrap() {
+    let tight_muts = tight["mutations"].as_array().unwrap();
+    let tight_idxs: Vec<usize> = tight_muts
+        .iter()
+        .map(|m| m["idx"].as_u64().unwrap() as usize)
+        .collect();
+    assert_eq!(
+        tight_idxs,
+        vec![2],
+        "tight budget prunes cold tool result at idx 2 and preserves latest tool result at idx 4"
+    );
+    for m in tight_muts {
         assert!(
             m["newContent"].as_str().unwrap().contains("compacted"),
             "adaptive placeholders self-recognize"

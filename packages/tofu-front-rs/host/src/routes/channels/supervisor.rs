@@ -25,7 +25,8 @@ use super::inbound_delivery::{
     set_account_status_if_matches, update_thread_bot_reply, SendOutcome,
 };
 use super::{
-    qq_bridge, store_get_with, store_put_with, store_scan_with, wechat_bridge, wecom_bridge,
+    qq_bridge, store_get_with, store_put_with, store_scan_keys_with, store_scan_with,
+    wechat_bridge, wecom_bridge,
 };
 
 /// Existing channel supervision cadence (matches docs/CHANNELS.md C6/C12).
@@ -135,18 +136,18 @@ pub(crate) fn parse_account_key(key: &str) -> Option<(i64, String)> {
 }
 
 async fn discover_accounts(routes: &NativeRoutes) -> Vec<DiscoveredAccount> {
-    let Ok(rows) = store_scan_with(&routes.store, "u").await else {
+    // List keys with `include_value: false` first so channel events, threads,
+    // outbox records, and audit entries are never deserialized during account
+    // discovery; fetch full values ONLY for matching `u{owner}/account/{ch}` keys.
+    let Ok(keys) = store_scan_keys_with(&routes.store, "u").await else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for row in rows {
-        let Some(key) = row.get("key").and_then(Value::as_str) else {
+    for key in keys {
+        let Some((owner, channel)) = parse_account_key(&key) else {
             continue;
         };
-        let Some((owner, channel)) = parse_account_key(key) else {
-            continue;
-        };
-        let Some(record) = row.get("value").and_then(Value::as_object).cloned() else {
+        let Ok((Some(record), _)) = store_get_with(&routes.store, &key).await else {
             continue;
         };
         out.push(DiscoveredAccount {
@@ -184,7 +185,7 @@ async fn run_supervisor(
     outbox_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     // Immediate startup pass.
-    let accounts = discover_accounts(&routes).await;
+    let mut accounts = discover_accounts(&routes).await;
     reconcile_sessions(
         &routes,
         &overrides,
@@ -234,13 +235,13 @@ async fn run_supervisor(
             break;
         }
 
-        let current_accounts = discover_accounts(&routes).await;
         match trigger {
             Trigger::Reconcile => {
+                accounts = discover_accounts(&routes).await;
                 reconcile_sessions(
                     &routes,
                     &overrides,
-                    &current_accounts,
+                    &accounts,
                     &mut sessions,
                     &mut qq_token_caches,
                 )
@@ -248,21 +249,21 @@ async fn run_supervisor(
                 next_retry_at_ms = drain_all_owners(
                     &routes,
                     &overrides,
-                    &current_accounts,
+                    &accounts,
                     &mut sessions,
                     &mut qq_token_caches,
                 )
                 .await;
             }
             Trigger::Outbox => {
-                // Reap any crashed/ended sessions before draining so stale
-                // handles are never advertised, and restart non-terminal ones
-                // if needed.
+                // Reuse the cached `accounts` list on outbox ticks instead of
+                // rescanning every `channels.v1` key every second; account
+                // config changes wake `Trigger::Reconcile` via `config_wake`.
                 reap_finished_sessions(&mut sessions).await;
                 next_retry_at_ms = drain_all_owners(
                     &routes,
                     &overrides,
-                    &current_accounts,
+                    &accounts,
                     &mut sessions,
                     &mut qq_token_caches,
                 )

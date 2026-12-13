@@ -189,13 +189,31 @@ impl LifecycleManager {
         state
     }
 
+    pub(super) fn structural_state_fingerprint(state: &Object) -> String {
+        let ordered: std::collections::BTreeMap<&str, &Value> = state
+            .iter()
+            .filter(|(key, _)| key.as_str() != "updatedAt")
+            .map(|(key, value)| (key.as_str(), value))
+            .collect();
+        serde_json::to_string(&ordered).unwrap_or_default()
+    }
+
     pub(super) fn save(&self, s: &mut Inner) -> Result<(), String> {
+        let fingerprint = Self::structural_state_fingerprint(&s.state);
         s.state.insert("updatedAt".into(), json!(now()));
         json::write_atomic(&self.state_path, &Value::Object(s.state.clone()))
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        s.last_persisted_structural = Some(fingerprint);
+        Ok(())
     }
 
     pub(super) fn save_logged(&self, s: &mut Inner) {
+        let fingerprint = Self::structural_state_fingerprint(&s.state);
+        if s.last_persisted_structural.as_deref() == Some(fingerprint.as_str())
+            && self.state_path.is_file()
+        {
+            return;
+        }
         if let Err(error) = self.save(s) {
             mlog!(
                 Error,
@@ -564,10 +582,12 @@ mod restart_preparation_state_tests {
     use super::*;
 
     fn test_manager() -> (std::path::PathBuf, std::sync::Arc<LifecycleManager>) {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let dir = std::env::temp_dir().join(format!(
-            "tofu-manager-prep-state-{}-{}",
+            "tofu-manager-prep-state-{}-{}-{}",
             std::process::id(),
-            (now() * 1000.0) as u128
+            (now() * 1000.0) as u128,
+            NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = std::fs::create_dir_all(&dir);
         let mgr = LifecycleManager::new(&dir, dir.clone()).expect("manager");
@@ -608,6 +628,36 @@ mod restart_preparation_state_tests {
         assert_eq!(s.state["lastRestart"]["outcome"], "completed");
         assert!(s.state["lastRestart"].get("preparation").is_none());
         drop(s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_logged_skips_disk_rewrite_when_no_structural_field_changed() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (dir, mgr) = test_manager();
+        {
+            let mut s = mgr.lock();
+            mgr.save_logged(&mut s);
+            let meta_before = std::fs::metadata(&mgr.state_path).expect("initial state written");
+            let ino_before = meta_before.ino();
+            let updated_before = s.state.f64_of("updatedAt");
+
+            // Calling save_logged again with zero structural field changes must
+            // skip write_atomic + fsync entirely (same inode and updatedAt).
+            mgr.save_logged(&mut s);
+            let meta_after_noop = std::fs::metadata(&mgr.state_path).unwrap();
+            assert_eq!(meta_after_noop.ino(), ino_before);
+            assert_eq!(s.state.f64_of("updatedAt"), updated_before);
+
+            // Mutating any structural field triggers an immediate atomic write.
+            s.state
+                .insert("lastError".into(), json!("disk-dirty-check"));
+            mgr.save_logged(&mut s);
+            let persisted: Value =
+                serde_json::from_str(&std::fs::read_to_string(&mgr.state_path).unwrap()).unwrap();
+            assert_eq!(persisted["lastError"], json!("disk-dirty-check"));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -55,16 +55,22 @@ pub fn coalesce_stream_snapshots<T>(items: Vec<SnapshotItem<T>>) -> Vec<Coalesce
 
     let mut survivor: Vec<usize> = (0..len).collect();
     let mut next_of_key: HashMap<&str, usize> = HashMap::with_capacity(first_seen.len());
+    // Linear O(N) pass: any index `between` in `(idx + 1)..next` has
+    // `first_seen[key_between] > idx` iff there exists a first-appearance index
+    // `f` in `(idx + 1)..next`. Tracking the smallest first-appearance index
+    // strictly after `idx` makes the check O(1).
+    let mut next_first_appearance: usize = len;
     for idx in (0..len).rev() {
         let key = items[idx].entity_key.as_str();
         if let Some(&next) = next_of_key.get(key) {
-            let can_replace = ((idx + 1)..next)
-                .all(|between| first_seen[items[between].entity_key.as_str()] <= idx);
-            if can_replace {
+            if next_first_appearance >= next {
                 survivor[idx] = survivor[next];
             }
         }
         next_of_key.insert(key, idx);
+        if first_seen[key] == idx {
+            next_first_appearance = idx;
+        }
     }
 
     let mut superseded_counts = vec![0usize; len];
@@ -345,5 +351,64 @@ mod tests {
         let (third_id, _) = queue.pop_next_stream(is_viewed).unwrap();
         assert_eq!(third_id, "worker-1");
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn linear_coalescing_matches_quadratic_reference_on_exhaustive_patterns() {
+        fn quadratic_reference(items: &[SnapshotItem<usize>]) -> Vec<(String, usize, usize)> {
+            let len = items.len();
+            let mut first_seen: HashMap<&str, usize> = HashMap::with_capacity(len);
+            for (idx, item) in items.iter().enumerate() {
+                first_seen.entry(item.entity_key.as_str()).or_insert(idx);
+            }
+            let mut survivor: Vec<usize> = (0..len).collect();
+            let mut next_of_key: HashMap<&str, usize> = HashMap::new();
+            for idx in (0..len).rev() {
+                let key = items[idx].entity_key.as_str();
+                if let Some(&next) = next_of_key.get(key) {
+                    let can_replace = ((idx + 1)..next)
+                        .all(|between| first_seen[items[between].entity_key.as_str()] <= idx);
+                    if can_replace {
+                        survivor[idx] = survivor[next];
+                    }
+                }
+                next_of_key.insert(key, idx);
+            }
+            let mut superseded = vec![0usize; len];
+            for (idx, &kept) in survivor.iter().enumerate() {
+                if kept != idx {
+                    superseded[kept] += 1;
+                }
+            }
+            items
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| survivor[*idx] == *idx)
+                .map(|(idx, item)| (item.entity_key.clone(), item.payload, superseded[idx]))
+                .collect()
+        }
+
+        let keys = ["a", "b", "c", "d"];
+        // Exhaustively check all 4^6 = 4096 patterns of length 6 plus shorter lengths.
+        for length in 0..=6 {
+            let total = 4usize.pow(length as u32);
+            for mut code in 0..total {
+                let mut items = Vec::with_capacity(length);
+                for i in 0..length {
+                    let k = keys[code & 3];
+                    code >>= 2;
+                    items.push(SnapshotItem {
+                        entity_key: k.to_owned(),
+                        payload: i,
+                    });
+                }
+                let expected = quadratic_reference(&items);
+                let actual: Vec<(String, usize, usize)> = coalesce_stream_snapshots(items)
+                    .into_iter()
+                    .map(|u| (u.kept.entity_key, u.kept.payload, u.superseded_count))
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+        }
     }
 }

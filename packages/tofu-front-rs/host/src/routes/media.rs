@@ -634,6 +634,7 @@ pub(crate) async fn handle(
                 cache_control: "private, no-store",
                 is_font: false,
                 advertise_accept_ranges: true,
+                cache_representation: false,
             };
             Some(
                 match crate::static_http::serve_open_file_result(method, headers, file, options)

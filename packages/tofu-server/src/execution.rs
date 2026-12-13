@@ -159,6 +159,10 @@ pub trait ExecutionPort: Send + Sync {
     /// Hand a preflighted request to the native executor.
     fn submit(&self, request: ExecutionRequest) -> Result<ExecutionReceipt, ExecutionError>;
 
+    /// Cancel active work without blocking on thread joins (safe on async
+    /// executors before running [`Self::shutdown`] inside `spawn_blocking`).
+    fn begin_shutdown(&self) {}
+
     /// Cancel active work and stop accepting starts. The default is a no-op
     /// for a port that owns no live task.
     fn shutdown(&self) {}

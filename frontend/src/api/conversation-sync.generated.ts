@@ -3722,6 +3722,144 @@ export const CONVERSATION_SYNC_SCHEMAS = {
     },
     "type": "object"
   },
+  "TurnEvidenceLedger": {
+    "additionalProperties": false,
+    "properties": {
+      "media": {
+        "items": {
+          "$ref": "#/components/schemas/TurnEvidenceMedia"
+        },
+        "type": "array"
+      },
+      "sources": {
+        "items": {
+          "$ref": "#/components/schemas/TurnEvidenceSource"
+        },
+        "type": "array"
+      },
+      "version": {
+        "const": 1
+      }
+    },
+    "required": [
+      "version",
+      "sources",
+      "media"
+    ],
+    "type": "object"
+  },
+  "TurnEvidenceMedia": {
+    "additionalProperties": false,
+    "properties": {
+      "alt": {
+        "maxLength": 1000,
+        "minLength": 1,
+        "type": "string"
+      },
+      "assetId": {
+        "maxLength": 256,
+        "type": "string"
+      },
+      "caption": {
+        "maxLength": 1000,
+        "type": "string"
+      },
+      "height": {
+        "maximum": 65536,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "id": {
+        "pattern": "^M[1-9][0-9]{0,5}$",
+        "type": "string"
+      },
+      "kind": {
+        "enum": [
+          "image"
+        ],
+        "type": "string"
+      },
+      "mime": {
+        "maxLength": 64,
+        "type": "string"
+      },
+      "sourceId": {
+        "pattern": "^S[1-9][0-9]{0,5}$",
+        "type": "string"
+      },
+      "toolCallId": {
+        "maxLength": 256,
+        "type": "string"
+      },
+      "url": {
+        "maxLength": 2048,
+        "type": "string"
+      },
+      "width": {
+        "maximum": 65536,
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "id",
+      "kind",
+      "alt"
+    ],
+    "type": "object"
+  },
+  "TurnEvidenceSource": {
+    "additionalProperties": false,
+    "properties": {
+      "domain": {
+        "maxLength": 256,
+        "type": "string"
+      },
+      "excerpt": {
+        "maxLength": 4000,
+        "type": "string"
+      },
+      "fetched": {
+        "type": "boolean"
+      },
+      "id": {
+        "pattern": "^S[1-9][0-9]{0,5}$",
+        "type": "string"
+      },
+      "published": {
+        "maxLength": 128,
+        "type": "string"
+      },
+      "publisher": {
+        "maxLength": 256,
+        "type": "string"
+      },
+      "source": {
+        "maxLength": 128,
+        "type": "string"
+      },
+      "title": {
+        "maxLength": 1000,
+        "minLength": 1,
+        "type": "string"
+      },
+      "toolCallId": {
+        "maxLength": 256,
+        "type": "string"
+      },
+      "url": {
+        "maxLength": 2048,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "id",
+      "url",
+      "title"
+    ],
+    "type": "object"
+  },
   "TurnFileChange": {
     "additionalProperties": true,
     "properties": {
@@ -4662,6 +4800,9 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "$ref": "#/components/schemas/JsonObject"
       },
       "error": {},
+      "evidenceLedger": {
+        "$ref": "#/components/schemas/TurnEvidenceLedger"
+      },
       "fallbackFrom": {
         "type": "string"
       },
@@ -7437,12 +7578,46 @@ export type TurnTimingTrace = {
   "compacted"?: boolean;
 };
 
+export type TurnEvidenceSource = {
+  "id": string;
+  "url": string;
+  "domain"?: string;
+  "title": string;
+  "publisher"?: string;
+  "published"?: string;
+  "excerpt"?: string;
+  "source"?: string;
+  "fetched"?: boolean;
+  "toolCallId"?: string;
+};
+
+export type TurnEvidenceMedia = {
+  "id": string;
+  "kind": "image";
+  "assetId"?: string;
+  "url"?: string;
+  "alt": string;
+  "caption"?: string;
+  "mime"?: string;
+  "width"?: number;
+  "height"?: number;
+  "sourceId"?: string;
+  "toolCallId"?: string;
+};
+
+export type TurnEvidenceLedger = {
+  "version": 1;
+  "sources": ReadonlyArray<TurnEvidenceSource>;
+  "media": ReadonlyArray<TurnEvidenceMedia>;
+};
+
 export type TurnProjection = {
   "content"?: string;
   "thinking"?: string;
   "toolRounds"?: ReadonlyArray<TurnToolRound>;
   "activityTimeline"?: TurnActivityTimeline;
   "timingTrace"?: TurnTimingTrace;
+  "evidenceLedger"?: TurnEvidenceLedger;
   "segments"?: ReadonlyArray<TurnContentSegment>;
   "usage"?: JsonObject;
   "usageComplete"?: boolean;

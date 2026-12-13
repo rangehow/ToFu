@@ -117,6 +117,7 @@ pub use search::glob_matches;
 pub use storage_tools::{
     format_utc_iso8601, StorageToolContext, ARTIFACT_NAMESPACE, MEMORY_NAMESPACE,
 };
+pub use surface::SurfaceProfile;
 pub use tool_role_policy::{
     human_gate_refusal, prune_human_gate_schemas, DagPulseSink, SessionRole, ToolStepPulse,
 };
@@ -209,6 +210,9 @@ pub struct ProductionToolPort {
     gateway_child_round_seq: AtomicU64,
     program_round_seq: AtomicU64,
     used_program_call_ids: Mutex<std::collections::HashSet<String>>,
+    pub surface_profile: SurfaceProfile,
+    evidence_ledger: Mutex<super::evidence_ledger::TurnEvidenceLedger>,
+    pending_tool_evidence: Mutex<HashMap<String, super::evidence_ledger::ToolEvidenceDelta>>,
 }
 
 impl ProductionToolPort {
@@ -287,7 +291,49 @@ impl ProductionToolPort {
             gateway_child_round_seq: AtomicU64::new(8_700_000),
             program_round_seq: AtomicU64::new(8_800_000),
             used_program_call_ids: Mutex::new(std::collections::HashSet::new()),
+            surface_profile: SurfaceProfile::Headless,
+            evidence_ledger: Mutex::new(super::evidence_ledger::TurnEvidenceLedger::default()),
+            pending_tool_evidence: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Bind the Turn's delivery-surface policy (`Headless` / `InteractiveWeb` /
+    /// `ChannelText`) so tools emit Turn evidence handles and side-channel metadata
+    /// only when a presentation surface consumes them.
+    pub fn with_surface_profile(mut self, profile: SurfaceProfile) -> Self {
+        self.surface_profile = profile;
+        self
+    }
+
+    /// Seed the Turn evidence ledger from a previously persisted `TurnProjection.evidenceLedger`
+    /// when resuming or continuing a Turn so earlier `S#`/`M#` handles remain stable.
+    pub fn with_initial_evidence_ledger(self, ledger: Option<&Value>) -> Self {
+        self.seed_evidence_ledger(ledger);
+        self
+    }
+
+    pub fn seed_evidence_ledger(&self, ledger: Option<&Value>) {
+        if let Some(parsed) =
+            ledger.and_then(super::evidence_ledger::TurnEvidenceLedger::from_projection_value)
+        {
+            let mut guard = self
+                .evidence_ledger
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            *guard = parsed;
+        }
+    }
+
+    fn record_tool_evidence_delta(
+        &self,
+        tool_call_id: &str,
+        delta: super::evidence_ledger::ToolEvidenceDelta,
+    ) {
+        let mut guard = self
+            .pending_tool_evidence
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard.insert(tool_call_id.to_owned(), delta);
     }
 
     /// Bind the session's autonomy role. `TaskWorkerL2` also loses the
@@ -578,6 +624,14 @@ impl ProductionToolPort {
         self.tool_schemas.insert(
             response_documents::NAME.into(),
             response_documents::specification()["function"]["parameters"].clone(),
+        );
+        self.tool_schemas.insert(
+            response_documents::ASSET_NAME.into(),
+            response_documents::asset_specification()["function"]["parameters"].clone(),
+        );
+        self.tool_schemas.insert(
+            response_documents::RICH_RESPONSE_NAME.into(),
+            response_documents::rich_response_specification()["function"]["parameters"].clone(),
         );
         self.response_publication = Some(root);
         self
@@ -1112,6 +1166,17 @@ impl ToolPort for ProductionToolPort {
             .unwrap_or_else(|poison| poison.into_inner());
         std::mem::take(&mut *guard)
     }
+
+    fn take_tool_evidence_delta(
+        &self,
+        tool_call_id: &str,
+    ) -> Option<super::evidence_ledger::ToolEvidenceDelta> {
+        let mut guard = self
+            .pending_tool_evidence
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard.remove(tool_call_id)
+    }
 }
 
 impl ProductionToolPort {
@@ -1485,9 +1550,74 @@ impl ProductionToolPort {
                         &args,
                         self.media_provider.as_deref(),
                     ) {
-                        Ok((output, staged)) => {
+                        Ok((mut output, staged)) => {
                             if let Some((caption, img)) = staged {
                                 self.stage_tool_image(caption, img);
+                            }
+                            if call.name == "generate_image"
+                                && self.surface_profile.is_interactive_web()
+                            {
+                                if let (Some(root), Ok(mut receipt)) = (
+                                    self.response_publication.as_ref(),
+                                    serde_json::from_str::<Value>(&output),
+                                ) {
+                                    if let Some(rel_path) = receipt
+                                        .get("output_path")
+                                        .or_else(|| receipt.get("path"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                    {
+                                        let alt = args
+                                            .get("prompt")
+                                            .and_then(Value::as_str)
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or("Generated image");
+                                        let pub_args = json!({ "path": rel_path, "alt": alt });
+                                        let mut published_draft = None;
+                                        let _ = self.run_storage_tool(call, |ctx| {
+                                            let (run, draft) = response_documents::publish_asset(
+                                                root, ctx, &pub_args, cancel,
+                                            );
+                                            published_draft = draft;
+                                            run
+                                        });
+                                        if let Some(draft) = published_draft {
+                                            let asset_id = draft.asset_id.clone();
+                                            let url = draft.url.clone();
+                                            let (media_id, ledger_snapshot) = {
+                                                let mut ledger = self
+                                                    .evidence_ledger
+                                                    .lock()
+                                                    .unwrap_or_else(|p| p.into_inner());
+                                                let mid = ledger.upsert_media(&call.id, draft);
+                                                let snap = (!ledger.is_empty())
+                                                    .then(|| ledger.to_value());
+                                                (mid, snap)
+                                            };
+                                            if let (Some(mid), Some(obj)) =
+                                                (media_id, receipt.as_object_mut())
+                                            {
+                                                obj.insert("mediaId".into(), json!(mid));
+                                                if let Some(aid) = asset_id {
+                                                    obj.insert("assetId".into(), json!(aid));
+                                                }
+                                                if let Some(u) = url {
+                                                    obj.insert("assetUrl".into(), json!(u));
+                                                }
+                                                output = receipt.to_string();
+                                            }
+                                            if let Some(snap) = ledger_snapshot {
+                                                self.record_tool_evidence_delta(
+                                                    &call.id,
+                                                    super::evidence_ledger::ToolEvidenceDelta {
+                                                        results: None,
+                                                        ledger_snapshot: Some(snap),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             ToolRun::Finished {
                                 output,
@@ -1805,7 +1935,48 @@ impl ProductionToolPort {
                         reason: format!("unhandled web tool {other:?}"),
                     },
                 };
-                sanitize_external_tool_run(&call.name, run)
+                let sanitized = sanitize_external_tool_run(&call.name, run);
+                match sanitized {
+                    ToolRun::Finished {
+                        output,
+                        is_error: false,
+                    } if matches!(call.name.as_str(), "web_search" | "web_fetch" | "fetch_url") => {
+                        let annotate = self.surface_profile.emits_evidence_handles();
+                        let requested_url = args.get("url").and_then(Value::as_str);
+                        let (annotated, rows, ledger_snapshot) = {
+                            let mut ledger = self
+                                .evidence_ledger
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            let (out, rows) = if call.name == "web_search" {
+                                ledger.ingest_web_search_text(&call.id, &output, annotate)
+                            } else {
+                                ledger.ingest_web_fetch_text(
+                                    &call.id,
+                                    requested_url,
+                                    &output,
+                                    annotate,
+                                )
+                            };
+                            let snap = (annotate && !ledger.is_empty()).then(|| ledger.to_value());
+                            (out, rows, snap)
+                        };
+                        if !rows.is_empty() || ledger_snapshot.is_some() {
+                            self.record_tool_evidence_delta(
+                                &call.id,
+                                super::evidence_ledger::ToolEvidenceDelta {
+                                    results: (!rows.is_empty()).then_some(rows),
+                                    ledger_snapshot,
+                                },
+                            );
+                        }
+                        ToolRun::Finished {
+                            output: annotated,
+                            is_error: false,
+                        }
+                    }
+                    other => other,
+                }
             }
             ToolRoute::Storage => match call.name.as_str() {
                 #[cfg(unix)]
@@ -2020,6 +2191,79 @@ impl ProductionToolPort {
                         };
                     };
                     self.run_storage_tool(call, |ctx| response_documents::publish(root, ctx, &args, cancel))
+                }
+                response_documents::ASSET_NAME => {
+                    let Some(root) = &self.response_publication else {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "No verified workspace for response asset publication".into(),
+                        };
+                    };
+                    let mut published_draft = None;
+                    let run = self.run_storage_tool(call, |ctx| {
+                        let (run, draft) =
+                            response_documents::publish_asset(root, ctx, &args, cancel);
+                        published_draft = draft;
+                        run
+                    });
+                    match (run, published_draft) {
+                        (ToolRun::Finished { mut output, is_error: false }, Some(draft)) => {
+                            let (media_id, ledger_snapshot) = {
+                                let mut ledger = self
+                                    .evidence_ledger
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                let mid = ledger.upsert_media(&call.id, draft);
+                                let snap = (!ledger.is_empty()).then(|| ledger.to_value());
+                                (mid, snap)
+                            };
+                            if let (Some(mid), Ok(mut parsed)) =
+                                (media_id, serde_json::from_str::<Value>(&output))
+                            {
+                                if let Some(obj) = parsed.as_object_mut() {
+                                    obj.insert("mediaId".into(), json!(mid));
+                                    output = parsed.to_string();
+                                }
+                            }
+                            if let Some(snap) = ledger_snapshot {
+                                self.record_tool_evidence_delta(
+                                    &call.id,
+                                    super::evidence_ledger::ToolEvidenceDelta {
+                                        results: None,
+                                        ledger_snapshot: Some(snap),
+                                    },
+                                );
+                            }
+                            ToolRun::Finished {
+                                output,
+                                is_error: false,
+                            }
+                        }
+                        (other, _) => other,
+                    }
+                }
+                response_documents::RICH_RESPONSE_NAME => {
+                    let Some(root) = &self.response_publication else {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "Rich response publication requires an owned interactive conversation Turn".into(),
+                        };
+                    };
+                    let mut frontend_row = None;
+                    let run = self.run_storage_tool(call, |ctx| {
+                        let (run, row) =
+                            response_documents::publish_rich_response(root, ctx, &args, cancel);
+                        frontend_row = row;
+                        run
+                    });
+                    if let Some(row) = frontend_row {
+                        self.record_tool_evidence_delta(
+                            &call.id,
+                            super::evidence_ledger::ToolEvidenceDelta {
+                                results: Some(vec![row]),
+                                ledger_snapshot: None,
+                            },
+                        );
+                    }
+                    run
                 }
                 "store_artifact" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_store_artifact(ctx, &args, cancel)
@@ -2691,7 +2935,20 @@ impl ProductionToolPort {
             })
         });
 
-        if res_disp.results.is_some() || !res_disp.extra_fields.is_empty() || is_refused {
+        let child_evidence = self.take_tool_evidence_delta(&child_call_id);
+        let child_results = res_disp
+            .results
+            .filter(|rows| !rows.is_empty())
+            .or_else(|| {
+                child_evidence
+                    .as_ref()
+                    .and_then(|d| d.results.clone())
+                    .filter(|rows| !rows.is_empty())
+            });
+        let child_ledger = child_evidence.and_then(|d| d.ledger_snapshot);
+        let emitted_child_result =
+            child_results.is_some() || !res_disp.extra_fields.is_empty() || is_refused;
+        if emitted_child_result {
             let mut res_obj = Map::new();
             res_obj.insert("roundNum".into(), json!(child_round_num as i64));
             res_obj.insert("llmRound".into(), json!(llm_round_i64));
@@ -2700,7 +2957,7 @@ impl ProductionToolPort {
             res_obj.insert("query".into(), json!(effective_query));
             res_obj.insert(
                 "results".into(),
-                Value::Array(res_disp.results.unwrap_or_default()),
+                Value::Array(child_results.unwrap_or_default()),
             );
             res_obj.insert("status".into(), json!(status));
             res_obj.insert("parentToolCallId".into(), json!(outer_call_id));
@@ -2708,6 +2965,9 @@ impl ProductionToolPort {
             res_obj.insert("tEnd".into(), json!(t_end));
             for (k, v) in res_disp.extra_fields {
                 res_obj.entry(k).or_insert(v);
+            }
+            if let Some(ref ledger) = child_ledger {
+                res_obj.insert("evidenceLedger".into(), ledger.clone());
             }
             if let Some(ref rej) = rejection_val {
                 res_obj.insert("rejection".into(), rej.clone());
@@ -2730,6 +2990,11 @@ impl ProductionToolPort {
         }
         comp_obj.insert("tStart".into(), json!(t_start));
         comp_obj.insert("tEnd".into(), json!(t_end));
+        if !emitted_child_result {
+            if let Some(ledger) = child_ledger {
+                comp_obj.insert("evidenceLedger".into(), ledger);
+            }
+        }
         if let Some(ref rej) = rejection_val {
             comp_obj.insert("rejection".into(), rej.clone());
             comp_obj.insert("_rejected".into(), rej.clone());

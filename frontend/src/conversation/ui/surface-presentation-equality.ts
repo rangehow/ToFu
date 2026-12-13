@@ -2,6 +2,7 @@
  * Bounded, DOM-free presentation equality for keyed repaint decisions. Unknown
  * or oversized values force a safe render.
  */
+import { evidenceLedgerSignature } from '../../rich-response/evidence-signature';
 import type {
   ConversationBlockViewModel,
   ConversationLaneViewModel,
@@ -277,8 +278,10 @@ export function createBlockTurnContext(
     }
     swarmSiblingSignature = parts.join(',');
   }
+  const evidenceSignature = evidenceLedgerSignature(turn.source?.projection);
   return (block) => {
     if (block.kind === 'program') return status;
+    if (block.kind === 'text') return evidenceSignature;
     if (block.kind !== 'tool') return '';
     const roundRecord = block.round as Readonly<Record<string, unknown>> | undefined;
     const isGuidance = block.name === 'ask_human' || roundRecord?.toolName === 'ask_human';

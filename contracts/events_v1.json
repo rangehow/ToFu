@@ -3138,6 +3138,7 @@
         "toolCallId": "tool-call id",
         "toolName": "canonical tool name",
         "results": "list of {toolName,title,snippet,source}",
+        "evidenceLedger": "(optional) Turn-scoped grounded evidence snapshot {version:1, sources:[...], media:[...]} emitted by dual-channel tools",
         "query": "display string",
         "status": "terminal VERDICT, always present on frames emitted via _finalize_tool_round: 'done' on success, else the backend's failure verdict ('error' / 'rejected' / 'aborted' / 'unanswerable'). The client renders this field as the ONLY truth — it must never infer success from the frame's arrival (older backends omitted it except 'rejected'; a missing status on an in-flight round is the only case the client may settle as 'done')",
         "_rejected": "(optional) {attempted, suggestions} for a rejected hallucinated tool",
@@ -3201,6 +3202,11 @@
           "name": "results",
           "kind": "list",
           "required": true
+        },
+        {
+          "name": "evidenceLedger",
+          "kind": "dict",
+          "required": false
         },
         {
           "name": "query",
@@ -3410,6 +3416,7 @@
         "compactedToChars": "post-compaction model-visible chars",
         "rawToolTokens": "(optional) real tokens of the pre-compaction producer result (never entered context)",
         "toolResultEvidence": "(optional) bounded non-model tofu.tool-result-evidence/v1 sidecar for runtime/evaluation",
+        "evidenceLedger": "(optional) Turn-scoped grounded evidence snapshot {version:1, sources:[...], media:[...]} emitted by dual-channel tools",
         "llmRound": "(optional, swarm emissions) provider LLM round index when it differs from the task roundNum",
         "agentId": "(optional, swarm emissions) owning sub-agent id (see tool_start)",
         "rejection": "(optional) normalized tool-rejection descriptor (kind/tool/reason/suggestions); stamped together with the `_rejected` legacy alias by stamp_tool_rejection",
@@ -3491,6 +3498,11 @@
         },
         {
           "name": "toolResultEvidence",
+          "kind": "dict",
+          "required": false
+        },
+        {
+          "name": "evidenceLedger",
           "kind": "dict",
           "required": false
         },

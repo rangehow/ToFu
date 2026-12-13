@@ -15,10 +15,15 @@
 //!
 //! * the **cause** is one of [`STOP_CAUSES`] — the words the drain already
 //!   stamps, never a new synonym and never a generic "cancelled";
-//! * the **identity** of the restart is read out of the record its supervisor
-//!   published for this process ([`RestartIdentity::from_supervisor_record`]).
-//!   Nothing is derived or guessed: when the supervisor recorded no restart, the
-//!   record says `restart=not-passed` instead of borrowing an identity;
+//! * the **identity** of the restart is read out of the two records its
+//!   supervisor publishes — the process record the engine is given as
+//!   `--state-file` (whose `managerPid`/`managerStartTime` it verified at boot)
+//!   and the supervisor's own state record in the data root the engine is given
+//!   as `--data-root`, or beside the process record when the supervisor keeps
+//!   both together ([`RestartLookup::from_paths`]). Nothing is derived or
+//!   guessed: when no record names the restart, the line says why it does not
+//!   ([`RESTART_RECORD_MISSING`] / [`RESTART_UNVERIFIED`]) instead of borrowing an
+//!   identity;
 //! * **`forced`** distinguishes an attempt the drain force-settled at its
 //!   deadline from one the stop cancelled immediately.
 //!
@@ -31,6 +36,7 @@
 use crate::engine::abort::PLANNED_RESTART;
 use crate::engine::restart_drain::PLANNED_RESTART_STOP;
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 
 /// Every cause a stop of this process may stamp on an attempt it settles.
 ///
@@ -48,6 +54,33 @@ pub fn is_stop_cause(cause: &str) -> bool {
 /// How the identity of a restart reached this process. It is printed with the
 /// identity so a restart nobody named can never read as one that was named.
 pub const PASSED_BY_SUPERVISOR_RECORD: &str = "supervisor_record";
+
+/// The supervisor's own state record (`tofu-manager`'s `MANAGER_STATE_FILE`):
+/// published in the data root the engine is given as `--data-root`, which is the
+/// directory holding the process record too unless the runtime root is relocated
+/// (`TOFU_DATA_DIR` moves the supervisor's data root out of the checkout while
+/// `--state-file` stays beside it).
+///
+/// This is where a restart is minted: `LifecycleManager::restart` writes
+/// `lastRestart.restartId` here *before* it stops the engine it is replacing, so
+/// the engine being stopped is the one that reads it.
+pub const MANAGER_STATE_FILE: &str = "server-manager-state.json";
+
+/// The restart outcomes that mean *a restart is in progress right now*, copied
+/// from the supervisor's own closed set (`tofu-manager::manager::RESTART_IN_PROGRESS`).
+/// Any other outcome (`refused`, `spawned`, `completed`, `failed`) is a restart
+/// that is over: naming it on a stop would credit the wrong restart.
+pub const RESTART_IN_PROGRESS_OUTCOMES: [&str; 3] = ["started", "retrying", "deferred"];
+
+/// Printed where a restart identity would go when no record names the restart:
+/// the engine looked and found none. `not-passed` said "nothing was passed",
+/// which read as a conclusion instead of as "I did not look".
+pub const RESTART_RECORD_MISSING: &str = "record-missing";
+
+/// Printed where a restart identity would go when a record exists but is not
+/// this process's restart: another manager's record, another project's, or a
+/// restart that already ended.
+pub const RESTART_UNVERIFIED: &str = "unverified";
 
 /// The restart that stopped this process, exactly as its supervisor recorded it.
 ///
@@ -82,7 +115,12 @@ impl RestartIdentity {
         if record.get("managerPid").and_then(Value::as_u64) != Some(u64::from(manager_pid)) {
             return None;
         }
-        let restart = record.get("lastRestart")?;
+        Self::from_last_restart(record.get("lastRestart")?)
+    }
+
+    /// The `lastRestart` a supervisor minted, parsed without asking which record
+    /// it came from: the caller has already established whose record that is.
+    pub fn from_last_restart(restart: &Value) -> Option<Self> {
         let restart_id = restart.get("restartId").and_then(Value::as_str)?.trim();
         if restart_id.is_empty() {
             return None;
@@ -155,13 +193,201 @@ impl RestartIdentity {
     }
 }
 
+/// What the stop's restart identity is, and — when there is none — why not.
+///
+/// A settlement always prints one of these: a stop never leaves the restart
+/// unmentioned, and a stop that could not name one says whether no record
+/// existed at all ([`RestartLookup::RecordMissing`]), whether the records it
+/// found could not be trusted as this process's restart
+/// ([`RestartLookup::Unverified`]), or whether the stop simply was not a restart
+/// ([`RestartLookup::NoRestart`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestartLookup {
+    /// The supervisor recorded this restart for this process.
+    Named(RestartIdentity),
+    /// No record anywhere in the data root names a restart for this process.
+    RecordMissing,
+    /// A record exists, but it does not name *this* process's restart.
+    Unverified,
+    /// The stop is not a restart at all (a person stopped it, or the serving
+    /// loop ended): nothing may be attributed to a restart nobody asked for.
+    NoRestart,
+}
+
+impl RestartLookup {
+    /// The identity the records in one directory name for this process.
+    ///
+    /// `state_file` is the process record the engine publishes (`--state-file`):
+    /// the record whose `managerPid`/`managerStartTime` the engine verified
+    /// against `--manager-pid`/`--manager-start` at boot, so it is the trust
+    /// anchor for everything read here. `manager_pid` is that `--manager-pid`
+    /// (absent for a foreground engine, which no supervisor restarts).
+    ///
+    /// The restart itself is read from the supervisor's own state record in the
+    /// same directory ([`MANAGER_STATE_FILE`]) — the file
+    /// `LifecycleManager::restart` mints `lastRestart.restartId` into before it
+    /// stops the engine it replaces — and only when that record is this
+    /// process's: same `projectPath`, same manager, and a restart whose
+    /// `outcome` is still in progress. [`Self::from_paths`] is what the serving
+    /// loop calls, because a relocated runtime root separates the two records.
+    pub fn from_state_file(state_file: Option<&Path>, manager_pid: Option<u32>) -> Self {
+        Self::from_paths(state_file, None, manager_pid)
+    }
+
+    /// The identity the records in the engine's runtime data root name for this
+    /// process.
+    ///
+    /// `data_root` is the engine's own `--data-root`: the directory its
+    /// supervisor keeps *its* records in, and therefore where a restart is
+    /// minted. It is usually the directory of `--state-file` too, but a relocated
+    /// runtime root (`TOFU_DATA_DIR`) moves the supervisor's record while the
+    /// process record stays beside the checkout — so the supervisor's record is
+    /// looked up in `data_root` first and beside `state_file` second. Only the
+    /// first record that exists is read: a lookup never shops among records until
+    /// one of them names a restart.
+    pub fn from_paths(
+        state_file: Option<&Path>,
+        data_root: Option<&Path>,
+        manager_pid: Option<u32>,
+    ) -> Self {
+        let Some(state_file) = state_file else {
+            return Self::RecordMissing;
+        };
+        let Some(record) = read_record(state_file) else {
+            return Self::RecordMissing;
+        };
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(data_root) = data_root {
+            candidates.push(data_root.join(MANAGER_STATE_FILE));
+        }
+        if let Some(beside) = state_file
+            .parent()
+            .map(|dir| dir.join(MANAGER_STATE_FILE))
+            .filter(|beside| !candidates.contains(beside))
+        {
+            candidates.push(beside);
+        }
+        for manager_path in &candidates {
+            if !manager_path.exists() {
+                continue;
+            }
+            let Some(manager_state) = read_record(manager_path) else {
+                // Present but unreadable is not "missing": report a record that
+                // could not be trusted rather than one that is absent.
+                return Self::Unverified;
+            };
+            return Self::from_records(Some(&record), Some(&manager_state), manager_pid);
+        }
+        Self::RecordMissing
+    }
+
+    /// [`Self::from_paths`] with both records already parsed, for callers
+    /// that hold them and for tests that build them.
+    pub fn from_records(
+        record: Option<&Value>,
+        manager_state: Option<&Value>,
+        manager_pid: Option<u32>,
+    ) -> Self {
+        let (Some(record), Some(manager_state)) = (record, manager_state) else {
+            return Self::RecordMissing;
+        };
+        // The trust anchor: this process's own record names the manager that
+        // published it, the same manager the engine verified at boot.
+        let Some(manager_pid) = manager_pid else {
+            return Self::RecordMissing;
+        };
+        if record.get("managerPid").and_then(Value::as_u64) != Some(u64::from(manager_pid)) {
+            return Self::Unverified;
+        }
+        // The manager's own record must describe this project: a data root can
+        // hold another project's manager state, and a restart minted there is not
+        // this stop's restart.
+        let project = record.get("projectPath").and_then(Value::as_str);
+        let manager_project = manager_state.get("projectPath").and_then(Value::as_str);
+        if project.is_none() || project != manager_project {
+            return Self::Unverified;
+        }
+        let Some(last_restart) = manager_state.get("lastRestart") else {
+            return Self::RecordMissing;
+        };
+        // A restart that already ended (`spawned`, `completed`, `refused`) is a
+        // past restart, not the one stopping this process now.
+        let outcome = last_restart
+            .get("outcome")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !RESTART_IN_PROGRESS_OUTCOMES.contains(&outcome) {
+            return Self::Unverified;
+        }
+        match RestartIdentity::from_last_restart(last_restart) {
+            Some(identity) => Self::Named(identity),
+            None => Self::Unverified,
+        }
+    }
+
+    /// The identity, when one was named.
+    pub fn identity(&self) -> Option<&RestartIdentity> {
+        match self {
+            Self::Named(identity) => Some(identity),
+            Self::RecordMissing | Self::Unverified | Self::NoRestart => None,
+        }
+    }
+
+    /// `restart=<id> actor=… cause=… passed-by=…`, or the word that says why no
+    /// restart was named.
+    pub fn render(&self) -> String {
+        match self {
+            Self::Named(identity) => identity.render(),
+            Self::RecordMissing => format!("restart={RESTART_RECORD_MISSING}"),
+            Self::Unverified => format!("restart={RESTART_UNVERIFIED}"),
+            Self::NoRestart => "restart=none".to_owned(),
+        }
+    }
+
+    /// The durable form: the identity, or the word that says why there is none.
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Named(identity) => identity.to_json(),
+            Self::RecordMissing => json!({"missing": RESTART_RECORD_MISSING}),
+            Self::Unverified => json!({"missing": RESTART_UNVERIFIED}),
+            Self::NoRestart => json!({"missing": "none"}),
+        }
+    }
+
+    /// Read a lookup back out of its durable form; a row written before the
+    /// reasons existed (`null`) reads as "no record named a restart".
+    pub fn from_json(value: Option<&Value>) -> Self {
+        let Some(value) = value else {
+            return Self::RecordMissing;
+        };
+        if value.is_null() {
+            return Self::RecordMissing;
+        }
+        if let Some(identity) = RestartIdentity::from_json(value) {
+            return Self::Named(identity);
+        }
+        match value.get("missing").and_then(Value::as_str) {
+            Some(RESTART_UNVERIFIED) => Self::Unverified,
+            Some("none") => Self::NoRestart,
+            _ => Self::RecordMissing,
+        }
+    }
+}
+
+/// Parse the JSON record at `path`, or `None` when it is absent or unreadable.
+fn read_record(path: &Path) -> Option<Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
 /// What one stop did to the attempts it settled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StopAttribution {
     /// One of [`STOP_CAUSES`]: the word the drain stamped on the attempt.
     pub cause: &'static str,
-    /// The restart that asked for the stop, when its supervisor named one.
-    pub restart: Option<RestartIdentity>,
+    /// The restart that asked for the stop, or the word that says why none is
+    /// named ([`RestartLookup`]).
+    pub restart: RestartLookup,
     /// True when the drain held this attempt through its bounded wait and then
     /// force-settled it at the deadline; false when the stop cancelled it at once.
     pub forced: bool,
@@ -170,11 +396,7 @@ pub struct StopAttribution {
 impl StopAttribution {
     /// The attribution of one stop. The cause is checked against [`STOP_CAUSES`]
     /// so no caller can invent a word the abort table does not classify.
-    pub fn new(
-        cause: &'static str,
-        restart: Option<RestartIdentity>,
-        forced: bool,
-    ) -> Option<Self> {
+    pub fn new(cause: &'static str, restart: RestartLookup, forced: bool) -> Option<Self> {
         is_stop_cause(cause).then_some(Self {
             cause,
             restart,
@@ -194,7 +416,7 @@ impl StopAttribution {
         json!({
             "cause": self.cause,
             "forced": self.forced,
-            "restart": self.restart.as_ref().map(RestartIdentity::to_json),
+            "restart": self.restart.to_json(),
             "line": self.render(),
         })
     }
@@ -206,7 +428,7 @@ impl StopAttribution {
         let cause = STOP_CAUSES.iter().find(|known| **known == cause)?;
         Some(Self {
             cause,
-            restart: value.get("restart").and_then(RestartIdentity::from_json),
+            restart: RestartLookup::from_json(value.get("restart")),
             forced: value
                 .get("forced")
                 .and_then(Value::as_bool)
@@ -221,18 +443,22 @@ impl StopAttribution {
     /// cancelled (planned_restart) by restart=restart-7 actor=restart cause=restart forced=true passed-by=supervisor_record
     /// ```
     ///
-    /// With no restart identity passed down it still names the cause and says the
-    /// identity is missing — `restart=not-passed` — so an unnamed restart can
-    /// never read as a named one.
+    /// With no restart identity named it still says the cause and why no restart
+    /// is named — `restart=record-missing`, `restart=unverified` or
+    /// `restart=none` — so an unnamed restart can never read as a named one, and
+    /// "I did not look" can never read as "there was no restart".
     pub fn render(&self) -> String {
-        let restart = match self.restart.as_ref() {
-            Some(identity) => identity.render(),
-            None => "restart=not-passed".to_owned(),
-        };
         format!(
             "cancelled ({}) by {} forced={}",
-            self.cause, restart, self.forced
+            self.cause,
+            self.restart.render(),
+            self.forced
         )
+    }
+
+    /// The restart identity this stop named, when it named one.
+    pub fn restart_identity(&self) -> Option<&RestartIdentity> {
+        self.restart.identity()
     }
 }
 
@@ -276,7 +502,8 @@ mod tests {
                 "{generic:?} must not pass as a stop cause"
             );
             assert_eq!(
-                StopAttribution::new(PLANNED_RESTART, None, true).map(|a| a.cause),
+                StopAttribution::new(PLANNED_RESTART, RestartLookup::NoRestart, true)
+                    .map(|a| a.cause),
                 Some("planned_restart"),
                 "the cause is the drain's word, not {generic:?}"
             );
@@ -329,7 +556,12 @@ mod tests {
             &supervisor_record(4242, named_restart()),
             Some(4242),
         );
-        let stop = StopAttribution::new(PLANNED_RESTART, identity, true).unwrap();
+        let stop = StopAttribution::new(
+            PLANNED_RESTART,
+            RestartLookup::Named(identity.expect("named")),
+            true,
+        )
+        .unwrap();
         let line = stop.render();
         assert_eq!(
             line,
@@ -340,11 +572,25 @@ mod tests {
         assert!(line.contains("planned_restart"), "{line}");
         assert!(line.ends_with("forced=true"), "{line}");
 
-        // An attempt the stop cancelled at once is not a forced settlement.
-        let quiet = StopAttribution::new(PLANNED_RESTART_STOP, None, false).unwrap();
+        // An attempt the stop cancelled at once is not a forced settlement, and a
+        // stop nothing named says *that* instead of a conclusion.
+        let quiet = StopAttribution::new(PLANNED_RESTART_STOP, RestartLookup::RecordMissing, false)
+            .unwrap();
         assert_eq!(
             quiet.render(),
-            "cancelled (server_shutdown) by restart=not-passed forced=false"
+            "cancelled (server_shutdown) by restart=record-missing forced=false"
+        );
+        let unverified =
+            StopAttribution::new(PLANNED_RESTART_STOP, RestartLookup::Unverified, false).unwrap();
+        assert_eq!(
+            unverified.render(),
+            "cancelled (server_shutdown) by restart=unverified forced=false"
+        );
+        let not_a_restart =
+            StopAttribution::new(PLANNED_RESTART_STOP, RestartLookup::NoRestart, false).unwrap();
+        assert_eq!(
+            not_a_restart.render(),
+            "cancelled (server_shutdown) by restart=none forced=false"
         );
     }
 
@@ -354,7 +600,12 @@ mod tests {
             &supervisor_record(7, named_restart()),
             Some(7),
         );
-        let stop = StopAttribution::new(PLANNED_RESTART, identity, true).unwrap();
+        let stop = StopAttribution::new(
+            PLANNED_RESTART,
+            RestartLookup::Named(identity.expect("named")),
+            true,
+        )
+        .unwrap();
         let json = stop.to_json();
         assert_eq!(json["cause"], json!("planned_restart"));
         assert_eq!(json["forced"], json!(true));

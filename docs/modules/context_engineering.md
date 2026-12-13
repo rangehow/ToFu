@@ -68,6 +68,34 @@ changes the request prefix. Every connected tool stays in the task's executable
 catalog; `search_tools` returns its schema on demand and `execute_tools` runs
 it. Sub-agents inherit the parent executable catalog.
 
+## Surface policy & dual-channel replay isolation (2026-12-13)
+
+**Problem:** exposing rich-UI tool schemas (`publish_rich_response` expands over
+1,100 schema lines) or UI-specific prompt prose to headless API, benchmark, and
+delegated worker runs wastes prompt tokens, risks gateway tool-name cache
+splits, and degrades benchmark adherence. Replaying prior-turn `tofu-ui` JSON
+blocks verbatim into Turn N+1 also compounds input cost and distracts reasoning.
+
+**Decision:** `SurfaceProfile` (`packages/tofu-core-rs/src/engine/tools/surface.rs`:
+`Headless` | `InteractiveWeb` | `ChannelText`) is the single explicit policy
+port over the shared execution spine. `Headless` (API, benchmarks,
+`TaskWorkerL2`, `ProjectCoordinatorL1`, `Watchdog`) receives zero UI prompt
+instructions and zero rich-UI tools. `InteractiveWeb` appends one compact,
+byte-stable presentation guide and registers `publish_response_asset` and
+`publish_rich_response` strictly as search-only deferred tools (zero eager wire
+schema cost). `TurnEvidenceLedger` (`packages/tofu-core-rs/src/engine/evidence_ledger.rs`)
+keeps rich source/media metadata off the model channel while assigning compact
+`[S#]`/`[M#]` handles. At the universal wire boundary
+(`packages/tofu-core-rs/src/canonical.rs::fold_rich_ui_blocks_for_replay`) and
+context-ledger span write (`session.rs::ledger_span`), closed historical
+`tofu-ui` blocks fold deterministically into a one-line semantic stub without
+mutating durable Turn projections.
+
+**Alternatives rejected:** forking separate headless and web agent loops
+duplicates execution/compaction/recovery owners; keeping raw `tofu-ui` JSON in
+model replay wastes tokens across every subsequent turn; advertising
+`publish_rich_response` eagerly on the wire inflates every round's prefix.
+
 ## Automatic injection contract
 
 Every automatic source is registered before a provider or chronological writer

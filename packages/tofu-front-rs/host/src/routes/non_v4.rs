@@ -2254,7 +2254,20 @@ pub(crate) async fn handle(
                         "Response asset not found",
                     ));
                 }
-                let ct = guess_mime_type(&asset_id);
+                let mut ct = guess_mime_type(&asset_id);
+                if ct == "application/octet-stream" {
+                    if let Ok(mut f) = std::fs::File::open(&file) {
+                        use std::io::Read as _;
+                        let mut head = [0u8; 16];
+                        if let Ok(n) = f.read(&mut head) {
+                            if let Some(sniffed) =
+                                tofu_tasks::message_builder::sniff_image_mime_from_bytes(&head[..n])
+                            {
+                                ct = sniffed;
+                            }
+                        }
+                    }
+                }
                 return Some(
                     serve_conditional_file(
                         method,

@@ -1939,6 +1939,7 @@ pub(super) fn visible_shape(
         "usageRecovery",
         "activityTimeline",
         "timingTrace",
+        "evidenceLedger",
         "rolledBack",
     ];
     let mut projection = Map::new();

@@ -35,6 +35,7 @@ pub mod context;
 pub mod context_registry;
 pub mod cost;
 pub mod events;
+pub mod evidence_ledger;
 pub mod fallback;
 pub mod intent_stall;
 pub mod ledger_runtime;

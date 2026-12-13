@@ -228,6 +228,7 @@ pub const PUBLIC_PROJECTION_FIELDS: &[&str] = &[
     "usageRecovery",
     "activityTimeline",
     "timingTrace",
+    "evidenceLedger",
     "rolledBack",
 ];
 

@@ -132,7 +132,7 @@ pub fn run_cinema_tool(
         match tool_name {
             "cinema_cost_quote" => {
                 obj.entry("next_step_hint".to_string()).or_insert_with(|| {
-                    json!("Present this quote to the user and STOP until they click 'Approve Budget' on the card; then pass this quote_hash and estimated_cost_usd to generate_image / generate_video / generate_audio_stem.")
+                    json!("Present this quote for owner budget approval and STOP until approval is recorded; then pass this quote_hash and estimated_cost_usd to generate_image / generate_video / generate_audio_stem.")
                 });
             }
             "cinema_lock_anchor" => {

@@ -1383,6 +1383,8 @@ fn execute_conversation_attempt(
         builtins.insert(super::super::tools::device_wait::NAME.to_owned());
         builtins.insert(tofu_contracts::timer_management::CREATE_NAME.to_owned());
         builtins.insert(super::super::tools::response_documents::NAME.to_owned());
+        builtins.insert(super::super::tools::response_documents::ASSET_NAME.to_owned());
+        builtins.insert(super::super::tools::response_documents::RICH_RESPONSE_NAME.to_owned());
         builtins.insert(super::super::tools::file_effect_inspection::NAME.to_owned());
         builtins.extend(
             ProductionToolPort::resource_specs()
@@ -1930,13 +1932,22 @@ fn execute_conversation_attempt(
             .or_else(|| attempt_config.get("compactionEpoch"))
             .and_then(Value::as_i64)
             .unwrap_or(0);
-        let deferred_deliverables = if session_role == super::super::tools::SessionRole::Unspecified
+        let surface_profile =
+            super::super::tools::SurfaceProfile::resolve(session_role, &attempt_config);
+        let mut deferred_deliverables = if session_role
+            == super::super::tools::SessionRole::Unspecified
             && !has_project_workspace
         {
             super::super::tools::surface::deferred_deliverable_tool_specs(session_role)
         } else {
             Vec::new()
         };
+        deferred_deliverables.extend(
+            super::super::tools::surface::deferred_rich_response_tool_specs(
+                surface_profile,
+                response_publication.is_some(),
+            ),
+        );
         let projection = super::super::tools::surface::reconcile_turn_tool_surface_with_deferred(
             specs,
             &deferred_deliverables,
@@ -2264,6 +2275,9 @@ fn execute_conversation_attempt(
             tools = tools.with_resource_execution(colab_config, host, Some(&attempt_config));
         }
     }
+    let surface_profile =
+        super::super::tools::SurfaceProfile::resolve(session_role, &attempt_config);
+    tools = tools.with_surface_profile(surface_profile);
     if let Some(publication) = response_publication {
         #[cfg(unix)]
         if managed_file_history {
@@ -2926,6 +2940,12 @@ fn execute_conversation_attempt(
                                 messages.insert(insert_at, note_msg);
                             }
                         }
+                        let initial_evidence_ledger = turn
+                            .get("projection")
+                            .and_then(|proj| proj.get("evidenceLedger"))
+                            .filter(|v| v.is_object())
+                            .cloned();
+                        tools.seed_evidence_ledger(initial_evidence_ledger.as_ref());
                         let planner_turn =
                             planner && turn["actor"] == "planner" && turn["kind"] == "plan";
                         let projection = Arc::new(
@@ -2936,7 +2956,8 @@ fn execute_conversation_attempt(
                                 String::new(),
                                 Vec::new(),
                             )
-                            .with_planner(planner_turn),
+                            .with_planner(planner_turn)
+                            .with_initial_evidence_ledger(initial_evidence_ledger),
                         );
                         match StorageV2DurableStore::new(
                             Arc::clone(&ctx.client),

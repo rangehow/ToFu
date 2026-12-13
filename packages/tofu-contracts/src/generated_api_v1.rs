@@ -18807,6 +18807,84 @@ pub struct ConversationSyncV3TurnDocumentAttachment {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Turn-scoped grounded evidence handles (S1.., M1..) emitted by tool execution for streaming citations and side-by-side media presentation without inflating model prose.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationSyncV3TurnEvidenceLedger {
+    #[serde(rename = "media")]
+    pub media: Vec<ConversationSyncV3TurnEvidenceMedia>,
+    #[serde(rename = "sources")]
+    pub sources: Vec<ConversationSyncV3TurnEvidenceSource>,
+    #[serde(rename = "version", default)]
+    pub version: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationSyncV3TurnEvidenceMedia {
+    #[serde(rename = "alt")]
+    pub alt: String,
+    #[serde(rename = "assetId", default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+    #[serde(rename = "caption", default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(rename = "height", default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<i64>,
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "kind")]
+    pub kind: ConversationSyncV3TurnEvidenceMediaKind,
+    #[serde(rename = "mime", default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(rename = "sourceId", default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    #[serde(
+        rename = "toolCallId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tool_call_id: Option<String>,
+    #[serde(rename = "url", default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(rename = "width", default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ConversationSyncV3TurnEvidenceMediaKind {
+    #[serde(rename = "image")]
+    Image,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationSyncV3TurnEvidenceSource {
+    #[serde(rename = "domain", default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(rename = "excerpt", default, skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
+    #[serde(rename = "fetched", default, skip_serializing_if = "Option::is_none")]
+    pub fetched: Option<bool>,
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "published", default, skip_serializing_if = "Option::is_none")]
+    pub published: Option<String>,
+    #[serde(rename = "publisher", default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
+    #[serde(rename = "source", default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(rename = "title")]
+    pub title: String,
+    #[serde(
+        rename = "toolCallId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tool_call_id: Option<String>,
+    #[serde(rename = "url")]
+    pub url: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConversationSyncV3TurnFileChange {
     #[serde(rename = "action", default, skip_serializing_if = "Option::is_none")]
@@ -19794,6 +19872,12 @@ pub struct ConversationSyncV3TurnProjection {
         skip_serializing_if = "Option::is_none"
     )]
     pub error: Option<serde_json::Value>,
+    #[serde(
+        rename = "evidenceLedger",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub evidence_ledger: Option<ConversationSyncV3TurnEvidenceLedger>,
     #[serde(
         rename = "fallbackFrom",
         default,

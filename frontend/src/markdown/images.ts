@@ -60,8 +60,13 @@ export function projectMarkdownImages(html: string, environment: MarkdownRenderE
   }
   for (const paragraph of template.content.querySelectorAll('p')) {
     paragraph.classList.remove('md-image-only');
-    if (paragraph.querySelector('img') && Array.from(paragraph.childNodes).every(imageOnly)) {
+    delete paragraph.dataset.imageCount;
+    const images = paragraph.querySelectorAll('img');
+    if (images.length > 0 && Array.from(paragraph.childNodes).every(imageOnly)) {
       paragraph.classList.add('md-image-only');
+      if (images.length >= 2) {
+        paragraph.dataset.imageCount = images.length >= 4 ? 'many' : String(images.length);
+      }
     }
   }
   return template.innerHTML;

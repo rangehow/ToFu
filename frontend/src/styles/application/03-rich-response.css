@@ -10,9 +10,24 @@
 .rich-response table { border-collapse: collapse; width: 100%; min-width: 36rem; font-size: var(--font-size-sm); }
 .rich-response th, .rich-response td { text-align: start; vertical-align: top; padding: var(--space-2); border-bottom: var(--control-edge-inset) solid var(--border); overflow-wrap: anywhere; }
 .rich-response th { font-weight: var(--weight-semibold); }
-.rich-response figure { margin: 0; display: flex; flex-wrap: wrap; gap: var(--space-2); }
-.rich-response img { max-width: 100%; height: auto; object-fit: contain; }
-.rich-response figcaption { flex-basis: 100%; color: var(--text-secondary); overflow-wrap: anywhere; }
+.rich-response figure { margin: 0; display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.rich-response img { max-width: 100%; height: auto; object-fit: contain; border-radius: var(--radius-sm); }
+.rich-image-preview { cursor: zoom-in; }
+.rich-gallery-grid { display: grid; gap: var(--space-3); min-width: 0; }
+.rich-gallery-grid[data-media-count="1"] { grid-template-columns: minmax(0, 1fr); }
+.rich-gallery-grid[data-media-count="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.rich-gallery-grid[data-media-count="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.rich-gallery-grid[data-media-count="many"] { grid-auto-flow: column; grid-auto-columns: minmax(14rem, 42%); overflow-x: auto; scroll-snap-type: x proximity; padding-bottom: var(--space-2); }
+.rich-gallery-grid[data-media-count="2"] img,
+.rich-gallery-grid[data-media-count="3"] img,
+.rich-gallery-grid[data-media-count="many"] img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; }
+.rich-gallery-grid figure { border: var(--control-edge-inset) solid var(--border); border-radius: var(--radius-md); padding: var(--space-2); background: var(--bg-primary); scroll-snap-align: start; }
+.rich-response figcaption { color: var(--text-secondary); font-size: var(--font-size-xs); overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .rich-gallery-grid[data-media-count="2"],
+  .rich-gallery-grid[data-media-count="3"] { grid-template-columns: minmax(0, 1fr); }
+  .rich-gallery-grid[data-media-count="many"] { grid-auto-columns: minmax(12rem, 78%); }
+}
 .rich-response dd { margin: 0 0 var(--space-3); white-space: pre-wrap; overflow-wrap: anywhere; }
 .rich-response dt { font-weight: var(--weight-semibold); }
 .rich-warning { color: var(--warning-text); border-inline-start: var(--space-1) solid var(--warning-text); padding: var(--space-2); }

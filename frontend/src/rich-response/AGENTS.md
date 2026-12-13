@@ -26,5 +26,9 @@ Run this directory's Vitest tests (`npm run test:unit`) and
 Dynamic surfaces extend `contracts/rich_response_v1.schema.json`; regenerate via
 `npm run generate:rich-response`. `layout.ts` composes stable block nodes;
 `resource-client.ts` owns scoped, visible resource reads; `guidance-form.ts`
-uses the existing Turn guidance adapter. Run `surfaces.test.ts`
-(`npm run test:unit`) and `npm run check:frontend`.
+uses the existing Turn guidance adapter; `evidence-signature.ts` (eager) and
+`evidence-presenter.ts` (lazy-loaded on evidence-bearing turns) own streaming
+`[S#]` citation pills, inline `![[M1,M2]]` / automatic Turn media strips, and
+the right-docked Sources drawer backed by `TurnProjection.evidenceLedger`. Run
+`surfaces.test.ts` and `evidence-presenter.test.ts` (`npm run test:unit`) and
+`npm run check:frontend`.

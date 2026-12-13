@@ -1527,6 +1527,7 @@ mod normalize {
         "usageRecovery",
         "activityTimeline",
         "timingTrace",
+        "evidenceLedger",
         "rolledBack",
     ];
 

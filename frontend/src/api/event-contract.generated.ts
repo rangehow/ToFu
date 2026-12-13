@@ -1036,6 +1036,8 @@ export interface ToolResultEvent {
   toolName?: string;
   /** list of {toolName,title,snippet,source} */
   results: unknown[];
+  /** (optional) Turn-scoped grounded evidence snapshot {version:1, sources:[...], media:[...]} emitted by dual-channel tools */
+  evidenceLedger?: Record<string, unknown>;
   /** display string */
   query: string;
   /** terminal VERDICT, always present on frames emitted via _finalize_tool_round: 'done' on success, else the backend's failure verdict ('error' / 'rejected' / 'aborted' / 'unanswerable'). The client renders this field as the ONLY truth — it must never infer success from the frame's arrival (older backends omitted it except 'rejected'; a missing status on an in-flight round is the only case the client may settle as 'done') */
@@ -1139,6 +1141,8 @@ export interface ToolCompleteEvent {
   rawToolTokens?: number;
   /** (optional) bounded non-model tofu.tool-result-evidence/v1 sidecar for runtime/evaluation */
   toolResultEvidence?: Record<string, unknown>;
+  /** (optional) Turn-scoped grounded evidence snapshot {version:1, sources:[...], media:[...]} emitted by dual-channel tools */
+  evidenceLedger?: Record<string, unknown>;
   /** bool */
   isError?: boolean;
   /** (optional) terminal NON-SUCCESS verdict — 'rejected' / 'aborted' / 'error' (tool raised or pool-timeout-cancelled, 2026-08-06 silent-timeout incident). ABSENT on success; the client must never promote a verdict-bearing round to 'done' */

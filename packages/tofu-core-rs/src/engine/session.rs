@@ -899,9 +899,11 @@ impl Loop<'_> {
                         })
                     })
                     .collect();
+                let replay_text =
+                    crate::canonical::fold_rich_ui_blocks_for_replay(&message.content);
                 json!({
                     "role": "assistant",
-                    "content_text": message.content,
+                    "content_text": replay_text,
                     "reasoning_blocks": reasoning,
                     "tool_calls": calls,
                 })
@@ -2403,10 +2405,21 @@ impl Loop<'_> {
                 }
             }
         }
-        if result_display.results.is_some()
+        let evidence_delta = self.ports.tools.take_tool_evidence_delta(&call.id);
+        let merged_results = result_display
+            .results
+            .filter(|rows| !rows.is_empty())
+            .or_else(|| {
+                evidence_delta
+                    .as_ref()
+                    .and_then(|delta| delta.results.clone())
+                    .filter(|rows| !rows.is_empty())
+            });
+        let ledger_snapshot = evidence_delta.and_then(|delta| delta.ledger_snapshot);
+        let emitted_tool_result = merged_results.is_some()
             || !result_display.extra_fields.is_empty()
-            || effective_query != query
-        {
+            || effective_query != query;
+        if emitted_tool_result {
             let mut result_obj = Map::new();
             result_obj.insert("roundNum".into(), json!(i64::from(tool_round_num)));
             result_obj.insert("llmRound".into(), json!(llm_round));
@@ -2415,13 +2428,16 @@ impl Loop<'_> {
             result_obj.insert("query".into(), json!(effective_query));
             result_obj.insert(
                 "results".into(),
-                Value::Array(result_display.results.unwrap_or_default()),
+                Value::Array(merged_results.unwrap_or_default()),
             );
             result_obj.insert("status".into(), json!(status));
             result_obj.insert("tStart".into(), json!(t_start));
             result_obj.insert("tEnd".into(), json!(t_end));
             for (k, v) in result_display.extra_fields {
                 result_obj.entry(k).or_insert(v);
+            }
+            if let Some(ref ledger) = ledger_snapshot {
+                result_obj.insert("evidenceLedger".into(), ledger.clone());
             }
             if let Some(ref rej) = rejection_obj {
                 result_obj.insert("rejection".into(), Value::Object(rej.clone()));
@@ -2442,6 +2458,11 @@ impl Loop<'_> {
         complete_obj.insert("status".into(), json!(status));
         complete_obj.insert("tStart".into(), json!(t_start));
         complete_obj.insert("tEnd".into(), json!(t_end));
+        if !emitted_tool_result {
+            if let Some(ledger) = ledger_snapshot {
+                complete_obj.insert("evidenceLedger".into(), ledger);
+            }
+        }
         if let Some((from_chars, to_chars, comp_tokens, raw_tokens)) = compaction_meta {
             complete_obj.insert("compactionLayer".into(), json!("L1"));
             complete_obj.insert("compactedFromChars".into(), json!(from_chars));

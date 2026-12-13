@@ -2,6 +2,7 @@
 import { splitRichMarkdown, parseRichResponse } from './validation';
 import { renderRichResponse, disposeRichResponse } from './renderer';
 import { createCitationView, type CitationView, type CitationMount } from './citations';
+import { disposeTurnEvidenceIfLoaded } from './evidence-signature';
 import type { ClassicConversationRendererPorts } from '../conversation/ui/renderers/ports';
 
 import type { ChoicePorts } from './choices';
@@ -10,6 +11,7 @@ interface ProseMount { identity: string; mounts: CitationMount[] }
 interface State { nodes: Map<string, HTMLElement>; citations: CitationView; prose: Map<string, ProseMount>; choices?: ChoicePorts; scope: string }
 const states = new WeakMap<HTMLElement, State>();
 export function disposeRichMarkdown(host: HTMLElement): void {
+  disposeTurnEvidenceIfLoaded(host);
   const state = states.get(host);
   if (state) { state.nodes.forEach(disposeRichResponse); state.citations.dispose(); }
   states.delete(host);

@@ -9,6 +9,7 @@
   "conversationId": "s",
   "emits": "s",
   "emittedAt": 1.5,
+  "evidenceLedger": {},
   "executionAtMs": 1,
   "executionClockId": "s",
   "executionOriginAtMs": 1,

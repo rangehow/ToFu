@@ -57,6 +57,11 @@ fn usage() -> ! {
 }
 
 fn main() {
+    // Retain the descriptor on this process's own image before anything else
+    // runs, so every later answer to "what am I executing" — digest and
+    // `fstat` — is read from the inode `exec` mapped, never from whatever the
+    // path holds by the time somebody asks (`tofu_manager::self_image`).
+    tofu_manager::self_image::retain_running_handle();
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "source-fingerprint" {
         println!(

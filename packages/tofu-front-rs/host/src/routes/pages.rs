@@ -394,7 +394,9 @@ fn font_mime_type(asset: &str) -> Option<&'static str> {
     }
 }
 
-fn resolve_vite_entry_key(project_root: &Path, entry_name: &str) -> String {
+/// The manifest key the shell entry resolves to; shared with
+/// [`crate::frontend_bundle`] so health measures the graph the renderer uses.
+pub(crate) fn resolve_vite_entry_key(project_root: &Path, entry_name: &str) -> String {
     let authoring = project_root.join("frontend").join("authoring-inputs.json");
     if let Ok(text) = std::fs::read_to_string(&authoring) {
         if let Ok(val) = serde_json::from_str::<Value>(&text) {
@@ -448,7 +450,13 @@ fn clear_vite_fallback_warning(vite_dir: &Path, entry_key: &str) {
     }
 }
 
-fn build_vite_asset_tags_from_manifest(
+/// Validate one candidate manifest and render the shell's asset tags from it.
+///
+/// The single validator of "can this graph be served": the shell renderer calls
+/// it for the published manifest and then for the fallback, and
+/// [`crate::frontend_bundle`] calls it to name which of the two the process is
+/// actually serving, so health and the rendered page cannot disagree.
+pub(crate) fn build_vite_asset_tags_from_manifest(
     vite_dir: &Path,
     manifest_path: &Path,
     entry_key: &str,

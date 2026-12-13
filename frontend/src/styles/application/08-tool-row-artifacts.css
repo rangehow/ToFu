@@ -91,7 +91,7 @@
 .ptool-artifact-failure {
   display: block;
   margin-top: var(--space-1);
-  color: var(--error-color);
+  color: var(--error-text);
   overflow-wrap: anywhere;
 }
 .ptool-artifact-failure[data-tool-effect-outcome="not_started"] {

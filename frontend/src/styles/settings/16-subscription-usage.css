@@ -194,7 +194,7 @@
 .oauth-value-headline:focus-visible,
 .oauth-value-method > summary:focus-visible,
 .oauth-value-tier-select:focus-visible {
-  outline: 2px solid var(--s-gold-deep);
+  outline: 2px solid var(--s-gold-dim);
   outline-offset: -2px;
 }
 .oauth-value-main {

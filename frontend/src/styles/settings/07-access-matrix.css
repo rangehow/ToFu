@@ -309,7 +309,7 @@
   position: fixed; inset: 0; z-index: 12020;
   display: flex; align-items: center; justify-content: center;
   padding: var(--space-5);
-  background: rgba(10,12,14,.42); backdrop-filter: blur(2px);
+  background: var(--backdrop);
 }
 .stg-rnp-card {
   display: flex; flex-direction: column; gap: var(--space-3);
@@ -562,9 +562,9 @@
   box-sizing: border-box;
 }
 .stg-mx-zap svg { width: 10px; height: 10px; display: block; }
-.stg-mx-zap:hover { background: var(--s-gold); transform: scale(1.12); }
+.stg-mx-zap:hover { background: var(--s-gold); color: var(--text-on-accent); border-color: var(--s-gold); transform: scale(1.12); }
 .stg-mx-zap:disabled { opacity: 0.3; cursor: default; transform: none; background: var(--s-cream); }
-.stg-mx-zap.probing { pointer-events: none; opacity: 1; background: var(--s-gold); }
+.stg-mx-zap.probing { pointer-events: none; opacity: 1; background: var(--s-gold); color: var(--text-on-accent); border-color: var(--s-gold); }
 .stg-mx-zap.probing svg { animation: stg-mx-spin 0.7s linear infinite; }
 /* Column scope: vertically centered in the header's reserved right lane. */
 .stg-mx-zap.col { position: absolute; top: 50%; right: var(--space-1); margin-top: -9px; opacity: 0.4; }
@@ -597,7 +597,7 @@
   transition: background 0.12s, transform 0.1s, color 0.12s, border-color 0.12s;
 }
 .stg-mx-act svg { width: 10px; height: 10px; display: block; }
-.stg-mx-act:hover { background: var(--s-gold); transform: scale(1.12); }
+.stg-mx-act:hover { background: var(--s-gold); color: var(--text-on-accent); border-color: var(--s-gold); transform: scale(1.12); }
 .stg-mx-act.danger { color: #b42318; border-color: rgba(180,35,24,0.5); }
 .stg-mx-act.danger:hover { background: rgba(248,113,113,0.16); border-color: #b42318; }
 /* Reserved right lanes so id text never slides under the action lane:

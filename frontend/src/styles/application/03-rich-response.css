@@ -63,7 +63,7 @@
 .rich-timeline-other { fill: var(--bg-secondary); stroke: var(--border); }
 .rich-timeline-lane-label, .rich-timeline-interval-label { fill: var(--text-primary); }
 .rich-timeline-tick { fill: var(--text-secondary); font-size: var(--font-size-xs); }
-.rich-timeline-marker { stroke: var(--accent); stroke-width: var(--space-0-5); vector-effect: non-scaling-stroke; }
+.rich-timeline-marker { stroke: var(--accent); stroke-width: calc(2 * var(--control-edge-inset)); vector-effect: non-scaling-stroke; }
 .rich-timeline-marker-label { fill: var(--text-primary); font-weight: var(--weight-semibold); }
 .rich-timeline-data { margin-top: var(--space-3); }
 .rich-timeline-data > summary { cursor: pointer; font-size: var(--font-size-sm); }

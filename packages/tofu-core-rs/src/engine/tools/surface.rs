@@ -246,9 +246,18 @@ const COORDINATOR_DELIVERABLES_NOTE: &str = "\
 # Deliverable Delegation Capability
 Writable Project Workers (`TaskWorkerL2`) natively possess ToFu's pure-Rust Cinema/Video (`cinema_*`, `generate_image`/`generate_video`/`generate_audio_stem`, `inspect_image`/`inspect_video`), Slides/PPTX (`slides_plan`, `produce_slides`, `slides_qa`), and Report (`produce_report`) tools without any special mode toggle. When delegating media/deck/report work via `delegate_project_work`, remind the worker to write clean workspace-relative outputs (`plates/`, `renders/`, `slides/`, `reports/`) and call `cinema_cost_quote` before paid generation to record a pre-spend budget quote for owner approval.";
 
+const COORDINATOR_RESOURCE_DOCTRINE: &str = "\
+# Resource Leverage & Supply Routing (Leads)
+Maximize every owner-connected resource instead of bottlenecks: call `resource_brief` to inspect live intelligence supply (OpenCode free models, `:free` APIs, local GPU LLMs, expiring subscription windows, companion API credits, paid BYO, plus active cooldowns), compute/GPUs (Google Colab & paired nodes), mounted cloud storage (Google Drive, S3/R2/OSS, WebDAV, NAS), network exits, and paired desktops/browsers. \
+When delegating via `delegate_project_work`, classify intent with `work_class` (`bulk_free` for routine coding/tests/docs/exploration to consume free pools first, `standard_coding`, `deep_reasoning` for complex architecture/proofs, `independent_review` for cross-family audits, `local_private` for zero-egress local models) and pass `resource_hints` (e.g. `colab_gpu`, `gdrive`, `paired_node`) so Workers proactively leverage GPU, cloud drives, and network relays. Free-resource failures rotate and fail over automatically to owner subscriptions/credits/BYO without dropping worktree progress.";
+
 const WORKER_DELIVERABLES_NOTE: &str = "\
 # Native Deliverable Tools (Video / PPTX / Reports)
 You have native access to Cinema (`cinema_*`, `generate_*`, `inspect_image`/`inspect_video`), Slides/PPTX (`slides_plan`, `produce_slides`, `slides_qa`), and Report (`produce_report`) tools inside your workspace. For paid media generation, ALWAYS call `cinema_cost_quote` (`project_dir: \".tofu_cinema\"`) first and stop for owner budget approval unless already approved; visually inspect generated contact sheets/clips, run `cinema_check_clip` + `cinema_retime_clip` on video cadence defects, and check `pptx_qa` on PPTX exports.";
+
+const WORKER_RESOURCE_DOCTRINE: &str = "\
+# Resource Utilization (Workers)
+Call `resource_brief` when a task can benefit from external GPU compute (Google Colab via `resource_execute` or paired GPU nodes), mounted cloud drives (`resource_storage` for Google Drive/S3/R2/WebDAV/NAS), network exits (`web_fetch` / `tofu://service/...`), or paired workspaces instead of grinding slowly on local CPU or claiming a capability is missing. If an ungranted owner resource (such as a paired desktop GUI or an authenticated personal browser domain) would substantially improve quality, report a concise `resource_request` naming the exact resource and expected benefit to your Coordinator.";
 
 /// Assemble the authoritative system prompt for a Turn, combining role policy,
 /// custom `systemPrompt` / `systemPromptMode`, and optional owner memories.
@@ -276,6 +285,7 @@ pub fn compose_system_prompt(
             sections.push(COORDINATOR_ROLE_GUIDANCE.to_owned());
             sections.push(ROUTER_ROLE_ADDENDUM.to_owned());
             sections.push(COORDINATOR_DELIVERABLES_NOTE.to_owned());
+            sections.push(COORDINATOR_RESOURCE_DOCTRINE.to_owned());
             if let Some(turn_val) = turn {
                 let req = coordination_request_lines(turn_val, true);
                 if !req.trim().is_empty() {
@@ -287,6 +297,7 @@ pub fn compose_system_prompt(
             sections.push(COORDINATOR_ROLE_GUIDANCE.to_owned());
             sections.push(COORDINATOR_QUESTION_DISCIPLINE.to_owned());
             sections.push(COORDINATOR_DELIVERABLES_NOTE.to_owned());
+            sections.push(COORDINATOR_RESOURCE_DOCTRINE.to_owned());
             if let Some(turn_val) = turn {
                 let req = coordination_request_lines(turn_val, false);
                 if !req.trim().is_empty() {
@@ -318,6 +329,7 @@ pub fn compose_system_prompt(
                 }
             }
             sections.push(WORKER_DELIVERABLES_NOTE.to_owned());
+            sections.push(WORKER_RESOURCE_DOCTRINE.to_owned());
         }
         SessionRole::Unspecified => {}
     }
@@ -891,8 +903,19 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
 
     // ── Project Coordinator & Delegated Worker Orchestration ─────────────────
     add(
+        "resource_brief",
+        "Inspect live owner resources across intelligence supply (free models, subscriptions, credits, local GPU, cooldowns), compute/Colab, storage, network exits, desktops/browsers, and charter grants.",
+        json!({
+            "type": "object",
+            "properties": {
+                "domain": {"type": "string", "enum": ["all", "supply", "compute", "storage", "network", "interaction", "opportunities"]},
+                "work_class": {"type": "string", "enum": ["bulk_free", "standard_coding", "deep_reasoning", "independent_review", "local_private"]}
+            }
+        }),
+    );
+    add(
         "delegate_project_work",
-        "Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, and git tools.",
+        "Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.",
         json!({
             "type": "object",
             "properties": {
@@ -903,6 +926,8 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
                 "context": {"type": "string"},
                 "role": {"type": "string"},
                 "tier": {"type": "string", "enum": ["fast", "standard"]},
+                "work_class": {"type": "string", "enum": ["bulk_free", "standard_coding", "deep_reasoning", "independent_review", "local_private"]},
+                "resource_hints": {"type": "array", "items": {"type": "string"}},
                 "model": {"type": "string"},
                 "runtime": {"type": "string", "enum": ["opencode_acp"]},
                 "use_worktree": {"type": "boolean"},
@@ -2101,6 +2126,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     "todo_write",
                     "todo_list",
                     "poll",
+                    "resource_brief",
                 ],
             );
             if memory_on {
@@ -2153,6 +2179,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     "git_log",
                     "todo_write",
                     "todo_list",
+                    "resource_brief",
                 ],
             );
             if memory_on {
@@ -2213,6 +2240,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     "inspect_video",
                     "motion_video_env_check",
                     "motion_video_storyboard_check",
+                    "resource_brief",
                 ],
             );
             if opts.can_write_worker {

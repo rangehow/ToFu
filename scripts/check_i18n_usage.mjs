@@ -49,17 +49,26 @@ function relativeToRepository(value) {
   return path.relative(repositoryRoot, value).split(path.sep).join('/');
 }
 
+const translationPrefilter = /\b(?:_t|_tt|_tf|t|tr|translate|moduleTranslate)\b|data-i18n/;
+
 async function sourceFiles(directory) {
+  const entries = await fs.readdir(directory, { withFileTypes: true });
   const output = [];
-  for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+  const subdirs = [];
+  for (const entry of entries) {
     const absolute = path.join(directory, entry.name);
     if (entry.isDirectory()) {
-      output.push(...await sourceFiles(absolute));
+      subdirs.push(sourceFiles(absolute));
       continue;
     }
     if (!entry.isFile() || !sourceExtensions.has(path.extname(entry.name))) continue;
     if (entry.name === 'app-runtime.js' || entry.name.includes('.generated.')) continue;
     output.push(absolute);
+  }
+  if (subdirs.length) {
+    for (const nested of await Promise.all(subdirs)) {
+      output.push(...nested);
+    }
   }
   return output;
 }
@@ -235,30 +244,38 @@ export function inspectLiteralCopy(filePath, source, problems) {
 }
 
 export async function checkI18nUsage() {
-  const catalog = await readI18nCatalog();
+  const [catalog, scripts, htmlFiles] = await Promise.all([
+    readI18nCatalog(),
+    sourceFiles(frontendRoot),
+    frontendI18nHtmlFiles(repositoryRoot),
+  ]);
   const definedKeys = new Set(catalog.keys);
   const problems = [];
-  for (const filePath of await sourceFiles(frontendRoot)) {
-    inspectScript(
-      filePath,
-      await fs.readFile(filePath, 'utf8'),
-      definedKeys,
-      problems,
-      catalog.paramsByKey,
-    );
+  const [scriptBodies, literalBodies, htmlBodies] = await Promise.all([
+    Promise.all(scripts.map(async (filePath) => [filePath, await fs.readFile(filePath, 'utf8')])),
+    Promise.all(literalCopyFiles.map(async (relative) => {
+      const filePath = path.join(repositoryRoot, relative);
+      return [filePath, await fs.readFile(filePath, 'utf8')];
+    })),
+    Promise.all(htmlFiles.map(async (filePath) => {
+      try {
+        return [filePath, await fs.readFile(filePath, 'utf8')];
+      } catch (error) {
+        if (!error || error.code !== 'ENOENT') throw error;
+        return null;
+      }
+    })),
+  ]);
+  for (const [filePath, source] of scriptBodies) {
+    if (!translationPrefilter.test(source)) continue;
+    inspectScript(filePath, source, definedKeys, problems, catalog.paramsByKey);
   }
-  for (const relative of literalCopyFiles) {
-    const filePath = path.join(repositoryRoot, relative);
-    inspectLiteralCopy(filePath, await fs.readFile(filePath, 'utf8'), problems);
+  for (const [filePath, source] of literalBodies) {
+    inspectLiteralCopy(filePath, source, problems);
   }
-  for (const filePath of await frontendI18nHtmlFiles(repositoryRoot)) {
-    try {
-      inspectDataAttributes(
-        filePath, await fs.readFile(filePath, 'utf8'), definedKeys, problems,
-      );
-    } catch (error) {
-      if (!error || error.code !== 'ENOENT') throw error;
-    }
+  for (const entry of htmlBodies) {
+    if (!entry) continue;
+    inspectDataAttributes(entry[0], entry[1], definedKeys, problems);
   }
   return { catalog, problems };
 }

@@ -23,6 +23,7 @@ export interface ResourceModalPorts {
   onOpenRemoteAccess?(): void;
   onOpenPairWizard?(): void;
   onOpenNetworkSettings?(): void;
+  onOpenSettingsTab?(tab: string): void;
   onAskAgent?(): void;
   onClose?(): void;
 }
@@ -155,6 +156,16 @@ export function openResourceConnectModal(ports: ResourceModalPorts): () => void 
         if (bp.action_kind === 'open_wizard') {
           dialog.close();
           ports.onOpenPairWizard?.();
+          return;
+        }
+        if (bp.action_kind === 'open_settings_subscriptions') {
+          dialog.close();
+          ports.onOpenSettingsTab?.('subscriptions');
+          return;
+        }
+        if (bp.action_kind === 'open_settings_api') {
+          dialog.close();
+          ports.onOpenSettingsTab?.('api');
           return;
         }
         selectedBlueprint = bp;

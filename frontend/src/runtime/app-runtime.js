@@ -19406,6 +19406,7 @@ let backgroundConversationActivity = new Map();
           // The router home's control lives in the main coordinator's header instead;
           // the Watchdog never delegates, so it has no Worker model and no task board.
           workerModel: sidebarOnly || isRouterManaged(root) ? undefined : routerWorkerModelPorts,
+          resourceCharter: sidebarOnly || isRouterManaged(root) ? undefined : routerResourceCharterPorts,
           progress: isRouterWatchdog(root) ? undefined : {
             read: function (path, signal) { return sharedRead('coordinatorProgress', [path], signal); },
           },
@@ -19473,6 +19474,12 @@ let backgroundConversationActivity = new Map();
       label: function (id) { return typeof _modelShortName === 'function' ? _modelShortName(id) : id; },
     },
   };
+  var routerResourceCharterPorts = (typeof Api !== 'undefined' && typeof Api.project?.resourceCharter === 'function' && typeof Api.project?.saveResourceCharter === 'function')
+    ? {
+        read: function (path, signal) { return Api.project.resourceCharter(path, signal); },
+        write: function (payload) { return Api.project.saveResourceCharter(payload); },
+      }
+    : undefined;
   var host = document.getElementById('presenceStrip');
   var list = document.getElementById('convList');
   if (!host || !list) return;
@@ -19603,6 +19610,7 @@ let backgroundConversationActivity = new Map();
     // Ensuring the main coordinator also turns its health checks on (docs/ROUTER.md R7).
     ensured: function () { routerWatchdog.reload(); },
     workerModel: routerWorkerModelPorts,
+    resourceCharter: routerResourceCharterPorts,
     instructions: {
       list: function (cursor, signal) { return Api.project.routerInstructions(cursor, signal); },
       pause: function (id) { return Api.project.pauseRouterInstruction(id); },

@@ -511,7 +511,56 @@ impl ProductionToolPort {
             .insert("resource_change".into(), change_schema());
         self.tool_schemas
             .insert(storage::NAME.into(), storage::schema());
+        self.tool_schemas.insert(
+            super::resource_brief::NAME.into(),
+            super::resource_brief::specification()["function"]["parameters"].clone(),
+        );
         self
+    }
+
+    /// Grant read-only resource discovery (`resource_brief`, `resource_query`)
+    /// plus charter-approved storage access to Leads and delegated Workers
+    /// without exposing owner-only `resource_change` mutations.
+    pub fn with_delegated_resource_tools(mut self, allow_storage: bool) -> Self {
+        self.tool_schemas.insert(
+            super::resource_brief::NAME.into(),
+            super::resource_brief::specification()["function"]["parameters"].clone(),
+        );
+        self.tool_schemas
+            .insert("resource_query".into(), query_schema());
+        if allow_storage {
+            self.tool_schemas
+                .insert(storage::NAME.into(), storage::schema());
+        }
+        self
+    }
+
+    pub fn advertise_delegated_resources(
+        specs: &mut Vec<Value>,
+        allow_storage: bool,
+        allow_compute_exec: bool,
+    ) {
+        let mut to_add = vec![
+            super::resource_brief::specification(),
+            json!({"type": "function", "function": {
+                "name": "resource_query", "description": DESCRIPTION, "parameters": query_schema()
+            }}),
+        ];
+        if allow_storage {
+            to_add.push(storage::specification());
+        }
+        if allow_compute_exec {
+            to_add.push(Self::resource_execute_spec());
+        }
+        for spec in to_add {
+            let name = &spec["function"]["name"];
+            if !specs
+                .iter()
+                .any(|item| item["function"]["name"] == *name || item["name"] == *name)
+            {
+                specs.push(spec);
+            }
+        }
     }
 
     pub fn resource_specs() -> [Value; 4] {

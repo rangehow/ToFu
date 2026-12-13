@@ -54,6 +54,7 @@ pub mod resource_graph;
 pub mod service;
 pub mod service_cutover;
 pub mod summary;
+pub mod supply;
 pub mod toolchain_discovery;
 pub mod versioning;
 pub mod workspace;

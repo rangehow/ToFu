@@ -35939,6 +35939,98 @@ paths:
       security:
       - bearerAuth: []
       x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/charter:
+    get:
+      operationId: resources_charter_get
+      tags:
+      - capabilities
+      summary: Read the effective global or project-scoped Resource Charter governing Lead and Worker resource utilization and free-supply failover
+      parameters:
+      - name: path
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Effective Resource Charter
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+    put:
+      operationId: resources_charter_put
+      tags:
+      - capabilities
+      summary: Update the global or project-scoped Resource Charter for Lead and Worker resource grants and free-supply routing strategy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Saved Resource Charter
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/supply/reset-health:
+    post:
+      operationId: resources_supply_reset_health
+      tags:
+      - capabilities
+      summary: Clear tripped circuit-breaker cooldowns on free or external intelligence supply entries
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Cleared supply circuit-breaker entries
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
   /api/v4/resources/gdrive:
     get:
       operationId: resources_gdrive_status

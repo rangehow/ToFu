@@ -14,7 +14,14 @@ still govern the Rust and browser suites.
 
 ## Rust verification entry points
 
-- `make test` runs the root Cargo workspace offline.
+- `make test` runs the root Cargo workspace offline via `tofu-xtask test-parallel`
+  (LPT ordering, hardware-sized `--test-threads` budgeting, per-crate integration
+  streaming, and private `tmpfs` scratch).
+- `make test-behavior` (`tofu-xtask test-behavior`, pass `BEHAVIOR_ARGS="--plan"`
+  or `BEHAVIOR_ARGS="--base main"`) computes the exact behavioral verification
+  surface for changed files across Rust crates/integration targets, contracts,
+  docs, deploy scripts, frontend checks, `vitest --related`, Node tests, and
+  the TypeScript SDK, running all selected tracks concurrently.
 - `make test-full` adds the standalone runtime owners.
 - `make test-native` runs the focused standalone suites.
 - `make test-contract-wiring` runs the authz matcher, registration,
@@ -208,8 +215,11 @@ They may use a real browser or an isolated module harness, but they do not
 rebuild deleted classic file graphs, concatenate independently bundled
 registries or publish private owners onto `window`.
 
-- Run `npm run check:frontend` for the generated graph, i18n, styles, action
-  catalog, API inventory and production build.
+- Run `npm run check:frontend` (or `npm run check:frontend:fast` without the
+  production Vite build) — both execute all read-only static, i18n, style,
+  action, API-inventory, `typecheck`, `vitest`, and Node suites concurrently
+  through `scripts/check_frontend_parallel.mjs` before running the Vite
+  production build.
 - Co-located TypeScript specs run through `npm run test:unit` (Vitest).
 - Retained Node specs (`tests/*.test.cjs`, `frontend/unit/*.test.cjs`) run
   through `npm run check:node-tests`.

@@ -53,9 +53,11 @@ plaintext.
 
 The manager starts storage and the resident worker before HTTP readiness. An
 in-process `tofu manager` run and an external supervisor use the same library
-entrypoints; `TOFU_MANAGER_BINARY` is the explicit binary override. The server
-writes `<data root>/.server.lock`; a second live holder is refused unless
-`TOFU_SKIP_LOCK=1`.
+entrypoints; `TOFU_MANAGER_BINARY` is the explicit binary override and
+`TOFU_ALLOW_DEV_RELOAD=1` is the only way a dev host may re-exec a
+`target/debug` manager image on `/reload` (see "The serving image names
+itself"). The server writes `<data root>/.server.lock`; a second live holder is
+refused unless `TOFU_SKIP_LOCK=1`.
 
 ## Readiness liveness contract
 
@@ -131,6 +133,55 @@ its own certification gate but receives the same committed snapshot as its
 source-identity root. Every resident plan therefore carries an executable
 digest and, where the engine gate records one, the same source revision. A new
 API can never start against a resident left over from another revision.
+
+### Restart build speed and robustness (`runtime_binaries.rs`, `deploy_local.sh`, frontend build)
+
+- **Problem**: Restart preparation and local deploys rebuilt Rust runtime
+  binaries even after docs/frontend/unrelated-crate commits or right after
+  `scripts/build_release_binaries.sh` had already produced an audited release
+  receipt; concurrent manager/prewarm builds risked clobbering `source.index.lock`
+  or partially overwriting live generation binaries; corrupted incremental
+  caches required manual cleanup; `scripts/deploy_local.sh` serialized the
+  frontend Vite build and the Cargo release build; and `scripts/frontend_bundle_canary.mjs`
+  kept a dangling 20 s launch timer open and wrote Chromium's disposable profile
+  onto network/FUSE storage.
+- **Decision**:
+  1. `packages/tofu-manager/src/runtime_binaries.rs` acquires an exclusive
+     cross-process `flock` (`target/tofu-managed-server/.build.lock`, unlocked
+     explicitly on drop and cancellation-aware), removes stale
+     `source.index.lock` files once the build lock is held, computes exact
+     transitive Git tree fingerprints (`runtimeInputDigest` over root manifests,
+     contracts, embedded assets, and transitive non-dev path dependencies of
+     `tofu-server`, `tofu-core-rs`, and `tofu-sql-authority`; plus
+     `snapshotInputDigest` including `packages/tofu-db`) so non-runtime commits
+     reuse the existing generation without re-materializing or recompiling,
+     reuses clean audited build receipts under `data/releases/` when all three
+     binaries match their recorded SHA-256 digests in parallel, stages binaries
+     atomically into immutable generation slots under
+     `target/tofu-managed-server/generations/` (pruning all slots except the
+     active and immediate previous generation), and retries once cleanly after
+     removing `target/release/incremental` on incremental-cache corruption or
+     ICE errors.
+  2. `packages/tofu-cli/src/prepare.rs` removes the duplicate
+     `frontend_artifact::validate` pass and unlocks its frontend build flock
+     explicitly on drop.
+  3. `scripts/deploy_local.sh` overlaps `build_frontend_bundle` and
+     `build_rust_runtime` when both must run (while preserving named phases,
+     exit codes `20-31`, and `assert_frontend_bundle`).
+  4. `scripts/build_frontend.mjs`, `scripts/vite_asset_publication.mjs`,
+     `scripts/compose_frontend_runtime.mjs`, `scripts/runtime_action_analysis.mjs`,
+     `scripts/check_lazy_runtime_bindings.mjs`, `scripts/check_i18n_usage.mjs`,
+     and `scripts/check_i18n_dead_keys.mjs` parallelize independent DAG stages,
+     async gzip budgeting, and content-addressed asset copies while preserving
+     the `checkBudget -> checkBoot -> copy -> manifest` publication order;
+     `scripts/frontend_bundle_canary.mjs` clears its launch timer on exit,
+     replaces 1 s polling with event-driven wakeup, and places Chromium's
+     disposable `--user-data-dir` on read-write Linux `tmpfs` (`20.07s -> 0.93s`,
+     cutting full `node scripts/build_frontend.mjs` from `48.42s` to `24.54s`).
+- **Alternatives considered**: Moving Vite's `temporaryDir` to `tmpfs`
+  (rejected because cross-mount relative paths altered `.js.map` sourcemap
+  paths); skipping SHA-256 verification on reused build receipts (rejected
+  because audited bytes must be verified before serving).
 
 Source preparation, build and executable validation run before the shutdown
 commit point. A refusal stays visible in the restart record while the old
@@ -464,6 +515,64 @@ scripts/deploy_local.sh --reuse-build data/releases/build-<rev>-<sha>.json
 
 `tests/deploy_local_reuse_build.test.sh` drives both against stubbed publish and
 smoke steps, red against the pre-change deploy via `DEPLOY_LOCAL_OVERRIDE`.
+
+#### The receipt names the tree the bytes were compiled from
+
+**Problem (measured, 2026-12-13).** A release build started at 20:28:24 from
+`be80504f6`. At 20:31:23, while cargo was still running, `e1c01141f` landed on
+`main`. The builder wrote its receipt at 20:31 and stamped `sourceRevision` with
+`git rev-parse HEAD` **at write time**, so the receipt named `e1c01141f` while
+every byte in it came from `be80504f6`. Nothing refused it: the deploy gate
+compares the receipt's revision with HEAD, and both said `e1c01141f`. The only
+signal was a literal from the newer commit (`dev-host`) probing `0` in the "new"
+binaries.
+
+**Decision.** The source identity is measured **before the compiler runs**, both
+ends are recorded, and every consumer refuses a receipt that admits movement.
+`scripts/build_release_binaries.sh` now captures `sourceRevision` (the START
+revision) and the tracked-tree status before cargo, measures HEAD again after it,
+and writes `headAtStart`, `headAtFinish` and `sourceMovedDuringBuild` next to
+`sourceRevision`; the receipt file stays keyed by the revision the bytes came
+from (`build-<rev>-<sha>.json`), so a moved build cannot even collide with the
+landing's own build. The move is also said on stderr (`SOURCE MOVED DURING THIS
+BUILD`), because the operator is the one who has to decide.
+
+Consumers, each with the check that refuses it (audited 2026-12-13):
+
+| consumer | what it refuses | where |
+| --- | --- | --- |
+| `deploy_local.sh --reuse-build` | a receipt with no `sourceMovedDuringBuild` (cannot show the tree held still) — exit `22`, naming the rebuild command; `sourceMovedDuringBuild !== false` — exit `32` `build-source-moved`, quoting both revisions; `headAtStart != sourceRevision` — exit `22` as a self-contradiction | `scripts/deploy_local.sh:1006-1018` (completeness), `:1114-1120` (movement) |
+| `deploy_local.sh --reuse-build` | any revision that is not **exactly** this checkout's, including a non-ancestor and any ordinary stale checkout — exit `23` `build-stale-source` | `scripts/deploy_local.sh:1084` (`if (liveRevision !== recordedRevision)`); equality subsumes the ancestor test, so no receipt can name a tree this checkout does not literally hold |
+| `deploy_local.sh` (dirty tree) | a tracked modification outside the plan's generated paths, re-measured **now** — exit `23` | `scripts/deploy_local.sh:1090-1109` |
+| `deploy_local.sh` (publish) | states `--source-revision` from the receipt/an inline build instead of letting the publisher re-read HEAD at publish time | `scripts/deploy_local.sh:1630-1642`; publisher default at `scripts/release_server.sh:124` |
+| `release_server.sh` | writes the slot manifest from that stated revision, never from HEAD when it is given | `scripts/release_server.sh:82` (`--source-revision`), `:124` (default), `:212` (`sourceRevision: revision \|\| null`) |
+| `deploy_receipt.sh provenance` | `sourceMovedDuringBuild === true` — exit `7` `build-source-moved`, naming both revisions; records `headAtStart`/`headAtFinish`/`sourceMovedDuringBuild` in the block | `scripts/deploy_receipt.sh:1478-1486` (refusal), `:1524-1526` (recording) |
+| `deploy_receipt.sh confirm` | a slot manifest whose `sourceRevision` is not the receipt's — exit `7`, so smoke evidence can never attach to another build | `scripts/deploy_receipt.sh:1929` (`publishedRevision !== receiptRevision`) |
+| `tofu-manager` startup | reuses a release only when `manifest.sourceRevision` **equals** the checkout's `git rev-parse HEAD` and `manifest.sourceDirty` is not true; otherwise it compiles from the checkout | `packages/tofu-manager/src/runtime_binaries.rs:137` (`release_source_revision`, `:143` refuses `sourceDirty`), `:150-159` (`release_matches`: `str_of("sourceRevision") != revision`), `:426` (same equality for the canonical release root) |
+
+The manager never reads a build receipt — it reads the slot manifest — so the
+receipt's revision reaches it through `deploy_local.sh` → `release_server.sh` →
+`manifest.sourceRevision`, and the movement flag is refused before any of that
+can happen. `prewarm.rs:224`/`:340`, `spawn.rs:236` and `reconcile.rs:171` only
+**record** the revision of the running generation; they are not admission points.
+
+**Proof.** `tests/build_receipt_source_tree.test.sh` drives the shipped builder in
+a throwaway git project whose stub `cargo` lands a commit mid-compile: red before
+the fix (case 2 `sourceRevision` naming the landing, 14 of 23 assertions),
+green after (25/25), including the receipt filename staying keyed to the start
+revision and `--no-build` still reporting a still tree. In
+`tests/deploy_local_reuse_build.test.sh`, case 14 builds such a receipt, resets
+the checkout back onto the built tree (the one shape where the movement flag is
+the last line of defence) and requires exit `32`; against the pre-change deploy
+the same file publishes it and prints `Deploy complete and verified` (14/185
+red). Case 15 refuses a receipt written before the fields existed (exit `22`),
+case 16 refuses a hand-passed moved block at `provenance` (exit `7`).
+
+The compile-in-the-deploy path had the same hazard and is closed the same way:
+HEAD is read before `guard rust-build build_rust_runtime`
+(`scripts/deploy_local.sh:1610`) and again when the block is written, so
+`provider: deploy-inline-cargo` blocks carry their own two ends and
+`deploy_receipt.sh` refuses a moved one.
 
 ### The frontend bundle is an artifact with a name, not a side effect
 
@@ -888,10 +997,10 @@ that record either: `/proc/3683/exe` is EACCES to every reader that is not that
 process's parent (`manager_activation.sh` reports `procExeUnreadable: EACCES`
 on exactly this host).
 
-The mechanism is the reload ladder. `manager_reload_candidates()`
+The mechanism was the reload ladder. `manager_reload_candidates()`
 (`packages/tofu-manager/src/http.rs`) lists the published `manager-current`, the
 workspace release build, and **`target/debug/tofu-manager`**;
-`Server::reload_candidate_executable()` picks the first candidate whose
+`Server::reload_candidate_executable()` picked the first candidate whose
 `source-fingerprint` equals the requested generation. A `/reload` for a source
 generation that only the debug build had compiled re-execs the supervisor out of
 `target/debug/`, and `execve` preserves the pid, so `ps`/`cmdline` keep showing
@@ -899,12 +1008,85 @@ the original launch (kernel start time) while the mapped image is the debug
 build. That is why a unit whose `ExecStart` names `target/release/tofu-manager`
 can end up with a debug image under its Main PID.
 
+The re-exec itself is `Command::new(image).arg0(&server.executable).exec()` in
+`packages/tofu-manager/src/main.rs` — an in-place `execve`. What systemd sees at
+that moment is **nothing** (measured on this host with a transient
+`systemd --user` unit, `Type=simple`, `ExecStart` = the first image):
+
+- the pid and the kernel start time survive (`serving: pid=2758214
+  starttime=3097721` → `re-exec: pid=2758214 starttime=3097721`), so `MainPID`,
+  `NRestarts=0` and `ExecMainStartTimestamp` are unchanged and the unit stays
+  `active (running)`. **The unit never re-runs `ExecStart` for a re-exec.**
+- `arg0` is deliberately the original executable path, so `/proc/<pid>/cmdline`
+  — what `ps` and `systemctl status` print — still names the release path after
+  the debug image is mapped (`execv` with `argv[0]=/opt/tofu/target/release/tofu-manager`
+  gives `cmdline=[/opt/tofu/target/release/tofu-manager manager …]`).
+- `ExecStart` runs again **only** if the re-exec'd image exits:
+  `Main process exited, code=exited, status=1/FAILURE` → `Scheduled restart job,
+  restart counter is at 1` → systemd re-runs `ExecStart` (the release path). With
+  `Restart=no` the unit goes `inactive` instead: the manager vanishes and nothing
+  returns.
+
+So a debug image that re-execs cleanly is indistinguishable from the release unit
+it displaced, and a unit file cannot prevent it — the refusal has to be the
+manager's own, which is what the next section is.
+
+### The ladder may not climb to a dev build (`select_reload_candidate`)
+
+`http::select_reload_candidate()` (the single decision point; the candidate list
+still comes from `manager_reload_candidates()`) applies two rules:
+
+1. **A `target/debug/…` candidate is never selectable** unless ALL of:
+   the SERVING process is itself a dev host — `SelfImage` reports a `debug`
+   profile or the `workspace-debug` path class — **and**
+   `TOFU_ALLOW_DEV_RELOAD=1` (also `true`, `yes`, `on`, trimmed) is set.
+   Unset is the safe default and refuses; a serving release host refuses even
+   with the opt-in set, so the variable's absence is never a fallback and its
+   presence is never a production bypass. The decision is made by each manager
+   for itself, from its own `/proc/self/exe`, so it cannot be influenced by the
+   caller.
+2. **No silent fallback.** If a requested generation matches no selectable
+   candidate, the manager refuses by name rather than re-execing the first
+   candidate on the ladder:
+   - `reload-refused: no published candidate for generation <id>` — nothing on
+     disk was built from that generation;
+   - `reload-refused: generation <id> is built only at <path> (debug build); set
+     TOFU_ALLOW_DEV_RELOAD=1 to select it on this dev host` — the only image is
+     a dev build on a dev host;
+   - `reload-refused: generation <id> is built only at <path> (debug build); a
+     serving manager never re-execs a target/debug image` — the only image is a
+     dev build and this process is not a dev host.
+
+   Each refusal also carries `rejected[]` (`path`, `why`:
+   `debug-build-without-opt-in` or `debug-build-never-serves-a-release-host`).
+   A request for the generation this process already executes, with unchanged
+   bytes at its own path, stays the `200` no-op — but only after the ladder has
+   refused, so a freshly published candidate reporting the same generation is
+   still adopted.
+
+Residual limit, stated so it is not mistaken for coverage: selection judges a
+candidate by its PATH, because the only verb a candidate manager answers is
+`source-fingerprint`. A debug build copied into
+`data/releases/manager-current/tofu-manager` is therefore selectable — it is
+published by path. That image is caught only after it serves, by
+`/health.executable.profile` and the `debug-build` `ServingRelation` above.
+Closing it would take a profile-reporting verb on the candidate.
+
+The refusal is surfaced, not just returned: `POST /reload` answers `409` with
+`message` = the full sentence and a `refusal` object, and the same refusal stays
+readable on `/health` (`reload.lastRefusal`, plus `reload.devHost`,
+`reload.allowDevReload`, `reload.devCandidateSelectable`, `reload.refusedAt`) and
+on `/status` (`supervisorReload`). An operator who only sees "the deploy did not
+change the serving image" can now read why.
+
 So the manager reports on itself, and every reader compares that:
 
 | surface | field | says |
 | --- | --- | --- |
 | `/health` | `executable` | `path`, `sha256` (of `/proc/self/exe`), `profile` (`debug`/`release`), `flavour` (`dev-host`/`published-release`), `pathClass`, `published`, `mtime`, `size`, `pid` — measured once at startup and cached (`self_image::SelfImage::current`), so it describes the image that is executing, not the file that now sits at its path |
-| `/status` | `releaseVerification.serving` | the same object; `servingRelation`, `servingPathSwap`, `publishedManagerPath` and `trust` (see below) |
+| `/health` | `reload` | `devHost`, `allowDevReload`, `optIn` (`TOFU_ALLOW_DEV_RELOAD`), `devCandidateSelectable`, `lastRefusal` (the `reload-refused:` sentence, its `generation` and the `rejected[]` candidates) and `refusedAt` — what this manager would select and the last image it refused |
+| `/status` | `supervisorReload` | the same object |
+| `/status` | `releaseVerification.serving` | the same `executable` object; `servingRelation`, `servingPathSwap`, `publishedManagerPath` and `trust` (see below) |
 | `deploy_receipt.sh show` | `serving`, `servingRelation` | the same, re-measured by asking `${SUPERVISOR_URL}/health` — the one component that can name the image it executes |
 | `manager_activation.sh measure` | `servingImage` | the same, with `known: false` (digest only) for a manager built before the field existed |
 

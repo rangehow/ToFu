@@ -197,6 +197,49 @@ and the source branch are retained.
   wall time during long lock holds); skipping `fsync` or external `index.lock`
   checks (rejected: weakens crash-recovery and external-Git safety invariants).
 
+### Landing source-pin, preflight and I/O batching decisions (2026-12-13)
+
+- **Problem**: `landing_source_pin::verify` walked `packages/tofu-project/src/`
+  twice and scanned the entire ~8 MiB running binary byte-by-byte on every
+  `land` and `recover-landing` (`171–175 ms` even when the embedded source
+  fingerprint matched); `publish_verified` ran preflight and validation in two
+  sequential waves while scanning hundreds of linked worktrees that publication
+  did not consume; `finish_fresh` serialized and `fsync`ed the ~1 MiB
+  `PendingLanding` record twice; `cl_read_current` pre/post checks and disjoint
+  file writes ran serially; `landing_verification` copied `.git/index` twice per
+  snapshot check; and `LandingQueue::reconcile` re-verified the checkout and
+  source pin for every queued branch.
+- **Decision**:
+  1. `packages/tofu-project/src/landing_source_pin.rs` computes the SHA-256
+     source fingerprint and extracts `// landing-fix:` declarations in one pass,
+     uses `regex::bytes::Regex` SIMD literal scanning in `occurrences()` (with
+     non-UTF-8 byte fallback), and provides `verify_for_operation()` so `land`
+     and `recover-landing` skip scanning `/proc/self/exe` when the source
+     fingerprint matches verbatim (while `landing-source-pin` still reports full
+     binary counts and stale/foreign checkouts always run full literal checks;
+     measured `landing-source-pin` `171.3ms -> 31.1ms`, `recover-landing`
+     `174.6ms -> 20.8ms`).
+  2. `packages/tofu-project/src/git_landing_engine.rs` coalesces preflight and
+     validation into one parallel wave (`bl_land_now_preflight_and_validate_rust`)
+     without scanning unrelated linked worktrees, and parallelizes
+     `cl_read_current` loops inside `cl_plan_steps_rust` and
+     `cl_revalidate_rust`; `packages/tofu-project/src/workspace_meta.rs`
+     parallelizes `wt_worktree_with_branch` across `available_parallelism()`
+     workers for callers that do need worktree branch lookup.
+  3. `packages/tofu-project/src/git_landing_publication.rs` validates preimages
+     in parallel before writing `PendingLanding` once directly in
+     `interrupted-mid-mutation` state (preserving `settle_attempt` pre-mutation
+     withdrawal and `aborted-before-mutation` error annotation when nothing
+     mutated), and parallelizes disjoint regular-file writes and post-write
+     verification.
+  4. `packages/tofu-project/src/landing_verification.rs` reuses a single
+     `PrivateIndex` copy across `diff --quiet` and `ls-files --others`, and
+     `packages/tofu-project/src/git_landing_queue.rs` verifies the checkout and
+     source pin once per `reconcile()` pass.
+- **Alternatives considered**: Disabling `landing_source_pin` or skipping
+  post-write verification (rejected: violates stale-binary and concurrent-editor
+  safety guarantees).
+
 For a requested merge, use the publisher's commit receipt and confirm the
 verified source is an ancestor of the destination branch with
 `git merge-base --is-ancestor <source-commit> <target-branch>`. If publication

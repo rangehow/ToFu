@@ -6,6 +6,9 @@
 //! workspaces, and subscriptions/providers/connectors — into one coherent,
 //! searchable inventory with strict secret-redaction guarantees.
 
+use crate::supply::{
+    ResourceCharter, ResourceOpportunity, SupplyHealthRecord, SupplyTier, SupplyWaterfallTier,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -214,6 +217,10 @@ pub struct HubResourceItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<HubActionHint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supply_tier: Option<SupplyTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_quota: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
 }
 
@@ -248,6 +255,14 @@ pub struct HubHighlights {
     pub mcp_servers: usize,
     pub subscriptions: usize,
     pub model_providers: usize,
+    #[serde(default)]
+    pub free_models: usize,
+    #[serde(default)]
+    pub companion_credits: usize,
+    #[serde(default)]
+    pub local_models: usize,
+    #[serde(default)]
+    pub cooled_supplies: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,6 +303,14 @@ pub struct HubSnapshot {
     pub sources: BTreeMap<String, String>,
     pub items: Vec<HubResourceItem>,
     pub presets: Vec<HubPresetBlueprint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supply_waterfall: Vec<SupplyWaterfallTier>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opportunities: Vec<ResourceOpportunity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resilience: Vec<SupplyHealthRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charter: Option<ResourceCharter>,
 }
 
 /// Durable owner-registered custom resource record stored under
@@ -422,6 +445,8 @@ impl CustomResourceRecord {
                 kind: "custom_item".to_owned(),
                 target: Some(self.id.clone()),
             }),
+            supply_tier: None,
+            free_quota: None,
             meta: Some(serde_json::json!({
                 "custom_id": self.id,
                 "created_at_ms": self.created_at_ms,
@@ -695,6 +720,48 @@ pub fn filter_hub_items(
 pub fn builtin_presets() -> Vec<HubPresetBlueprint> {
     vec![
         HubPresetBlueprint {
+            id: "opencode_free".into(),
+            category: HubCategory::Subscriptions,
+            subtype: "free_cli_pool".into(),
+            name: "OpenCode Free Models".into(),
+            provider: "OpenCode CLI (Free Quota)".into(),
+            action_kind: "open_settings_subscriptions".into(),
+            supports_endpoint: false,
+            supports_mount: false,
+            supports_secret: false,
+            endpoint_placeholder: None,
+            mount_placeholder: None,
+            default_subscription: Some("Free Tier · Auto-Failover".into()),
+        },
+        HubPresetBlueprint {
+            id: "free_api_hub".into(),
+            category: HubCategory::Subscriptions,
+            subtype: "free_api_tier".into(),
+            name: "Free API Tiers (OpenRouter :free / Gemini / Groq / ModelScope)".into(),
+            provider: "Zero-Cost Model APIs".into(),
+            action_kind: "open_settings_api".into(),
+            supports_endpoint: false,
+            supports_mount: false,
+            supports_secret: false,
+            endpoint_placeholder: None,
+            mount_placeholder: None,
+            default_subscription: Some("Free Quota · Zero Marginal Cost".into()),
+        },
+        HubPresetBlueprint {
+            id: "local_gpu_llm".into(),
+            category: HubCategory::Compute,
+            subtype: "local_llm_serve".into(),
+            name: "Local / Paired GPU LLM (Ollama · vLLM · LM Studio)".into(),
+            provider: "Local Self-Hosted Inference".into(),
+            action_kind: "custom_form".into(),
+            supports_endpoint: true,
+            supports_mount: false,
+            supports_secret: false,
+            endpoint_placeholder: Some("http://127.0.0.1:11434/v1".into()),
+            mount_placeholder: None,
+            default_subscription: Some("Free · Local Private".into()),
+        },
+        HubPresetBlueprint {
             id: "google_colab".into(),
             category: HubCategory::Compute,
             subtype: "google_colab".into(),
@@ -935,6 +1002,8 @@ mod tests {
                 version: None,
                 last_probe: None,
                 action: None,
+                supply_tier: None,
+                free_quota: Some(true),
                 meta: None,
             },
         ];

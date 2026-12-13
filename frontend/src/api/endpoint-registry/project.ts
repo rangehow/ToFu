@@ -14,6 +14,7 @@ import type { ProjectDispatchRequest, ProjectDispatchRetry, ProjectDispatchRevok
   ProjectDispatchPage, ProjectDispatchListQuery,
   CoordinatorUsageState } from '../project-dispatch.generated';
 import type { RouterOfficeFacts, RouterOwnerQuestionConfirmation, RouterOwnerQuestionConfirmRequest } from '../router.generated';
+import type { ResourceCharter, ResourceCharterPatchPayload } from '../../features/devices/hub-model';
 // Bound read-only navigation demand; writes keep their own acknowledgement policy.
 const COORDINATION_READ_TIMEOUT_MS = 12_000;
 
@@ -281,6 +282,19 @@ export function createProjectEndpoints(ports: EndpointPorts) {
     // Worker model of any bound Router (Global or Project); null returns to the owner default.
     routerWorkerModel: (path: string, signal?: AbortSignal) =>
       get<RouterState>('/api/v4/router/worker-model', { query: { path }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
+    resourceCharter: (path?: string, signal?: AbortSignal) =>
+      get<{ charter: ResourceCharter; inherited_from_global: boolean }>('/api/v4/resources/charter', {
+        query: path ? { path } : {},
+        signal,
+        timeout: COORDINATION_READ_TIMEOUT_MS,
+        onError: 'throw',
+      }),
+    saveResourceCharter: (payload: ResourceCharterPatchPayload) =>
+      ports.request<{ charter: ResourceCharter; inherited_from_global: boolean }>('/api/v4/resources/charter', {
+        method: 'PUT',
+        json: payload,
+        onError: 'throw',
+      }),
     setRouterWorkerModel: (
       path: string,
       workerModel: string | null | RouterWorkerPolicyOptions,

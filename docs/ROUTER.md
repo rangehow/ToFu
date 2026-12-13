@@ -375,6 +375,25 @@ is `contracts/hope_queue_policy_v1.schema.json`.
     (rejected: violates Standing Principle 5 and masks genuine long-lived or recurring faults);
     relaxing storage's `cancel_requested_at_ms` completion invariant (rejected: weakens Stop/cancel
     fencing guarantees).
+- **Resource Charter, `work_class` free-first delegation, and lossless OpenCode-to-native failover** (2026-12-13):
+  - *Problem*: Leads and Workers could not discover or use connected free models, companion
+    credits, Colab GPUs, or cloud drives during autonomous runs, and delegating to free OpenCode
+    models lacked read-only admission or automatic recovery when free tiers rate-limited or
+    retired mid-run.
+  - *Decision*: Added `resource_brief` across `GlobalRouterL0`, `ProjectCoordinatorL1`,
+    `AttendedCoordinator`, and `TaskWorkerL2`; unlocked charter-gated `resource_query`,
+    `resource_storage`, and `resource_execute` for Leads and Workers while keeping Layer-1
+    resource context KV-cache-stable; added `work_class` and `resource_hints` on
+    `delegate_project_work` (preserving R5: Leads declare task class, Rust resolves authorized
+    models); enabled read-only OpenCode workers (`approval_mode: deny`); and wired intra-pool
+    free-model rotation plus lossless `ExternalRunOutcome::FallbackToNative` continuation into
+    ToFu's native Rust loop backed by the durable `SupplyHealthLedger` circuit breaker
+    (`docs/modules/resource_fabric.md`). Mounted a compact per-Lead Resource Strategy selector
+    (`frontend/src/features/router-resource-charter.ts`) alongside `workerModel`.
+  - *Alternatives considered*: Letting Leads specify raw free model names directly (rejected:
+    bypasses R5 and breaks when free catalogs rotate); failing the Worker Turn on free-tier
+    429/outage and forcing the Lead to re-plan (rejected: wastes tokens and risks losing partial
+    worktree progress).
 
 ## Verification
 

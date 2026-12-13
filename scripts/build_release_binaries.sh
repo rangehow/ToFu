@@ -16,9 +16,26 @@
 #    ./scripts/build_release_binaries.sh                       # build + receipt
 #    ./scripts/deploy_local.sh --reuse-build data/releases/build-<rev>-<artifact>.json
 #
-#  The receipt records the source revision (`git rev-parse HEAD` AT BUILD TIME),
-#  the cargo command line that actually ran, the `--locked` bit, the toolchain
-#  versions, and the path + sha256 + size of every artifact the deploy publishes.
+#  The receipt records the source revision the bytes were COMPILED FROM — measured
+#  before the compiler starts, never when the receipt is written — plus
+#  `headAtStart`/`headAtFinish` and `sourceMovedDuringBuild`, the cargo command
+#  line that actually ran, the `--locked` bit, the toolchain versions, and the
+#  path + sha256 + size of every artifact the deploy publishes.
+#
+#  Why the revision is captured first: a build does not own the repository for its
+#  duration. On 2026-12-13 a release build started at 20:28:24 from `be80504f6`
+#  and `e1c01141f` landed on main at 20:31:23, mid-build. The receipt used to be
+#  stamped with `git rev-parse HEAD` AT RECEIPT-WRITING TIME (line 151), so it
+#  named `e1c01141f` while every byte in it came from `be80504f6` — and nothing
+#  could refuse it, because the deploy's gate compares the receipt's revision with
+#  HEAD and both said `e1c01141f`. A literal unique to the newer commit
+#  (`dev-host`) probing 0 was the only thing that caught it. So the source
+#  identity is measured BEFORE `cargo` runs and recorded with the dirty state of
+#  that same moment, HEAD is measured AGAIN when the build returns, and the
+#  receipt says which tree the bytes came from plus whether the tree moved under
+#  the compiler (`sourceMovedDuringBuild`, which `deploy_local.sh --reuse-build`
+#  refuses). The receipt's FILE NAME is keyed by the start revision too, so a
+#  tree that arrived mid-build cannot take the receipt's name.
 #  The deploy re-hashes every artifact, re-reads HEAD, re-checks the worktree and
 #  re-derives the command from its own build plan before it publishes anything;
 #  a receipt that disagrees refuses by name (see `deploy_local.sh`).
@@ -95,12 +112,65 @@ for (const argument of plan.commandArgv) process.stdout.write(`${argument}\n`);
 ' "$PLAN"
 )
 
+# ── The source identity, measured BEFORE the compiler runs ──────────────────
+# Everything below describes the tree the bytes come from, and it cannot be
+# measured afterwards: by then another landing may own HEAD (see the header).
+mapfile -t GENERATED_PATHS < <(
+    node -e '
+const plan = JSON.parse(process.argv[1] || "{}");
+for (const value of (Array.isArray(plan.generatedPaths) ? plan.generatedPaths : [])) {
+  if (typeof value === "string" && value !== "") process.stdout.write(`${value}\n`);
+}
+' "$PLAN"
+)
+
+source_head() {
+    git -C "$PROJECT" rev-parse HEAD 2>/dev/null || true
+}
+
+# The same measurement the receipt has always made — tracked modifications,
+# untracked files ignored, the plan's generated paths excluded — taken at START
+# instead of at receipt-writing time, because this is the tree the bytes come
+# from. The exclusions are the plan's own list, so a hand-kept second copy cannot
+# drift from `deploy_local.sh`.
+source_status() {
+    local -a argv=(status --porcelain --untracked-files=no -- .)
+    local value
+    for value in ${GENERATED_PATHS[@]+"${GENERATED_PATHS[@]}"}; do
+        argv+=(":(exclude)$value")
+    done
+    git -C "$PROJECT" "${argv[@]}" 2>/dev/null || true
+}
+
+SOURCE_REVISION="$(source_head)"
+if ! printf '%s' "$SOURCE_REVISION" | grep -Eqx '[0-9a-f]{40}'; then
+    echo "build_release_binaries: cannot measure the source revision ('git rev-parse HEAD' in $PROJECT returned '$SOURCE_REVISION'); a receipt that cannot name its source is not written" >&2
+    exit 3
+fi
+SOURCE_STATUS_AT_START="$(source_status)"
+if [ -n "$SOURCE_STATUS_AT_START" ]; then
+    say "Source ${SOURCE_REVISION} is DIRTY (tracked edits outside the generated paths); the receipt records that"
+else
+    say "Source ${SOURCE_REVISION}"
+fi
+
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 if [ "$RUN_BUILD" -eq 1 ]; then
     say "Building in $PROJECT: ${BUILD_ARGV[*]}"
     ( cd "$PROJECT" && "${BUILD_ARGV[@]}" )
 else
     say "--no-build: hashing the artifacts already in $PROJECT/target/release/"
+fi
+
+# HEAD again, now that the compiler is done. Anything but the same value means
+# the tree moved under the build: the receipt keeps the START revision (those are
+# the bytes) and says so, which is what makes it refuseable instead of plausible.
+SOURCE_HEAD_AT_FINISH="$(source_head)"
+SOURCE_MOVED=0
+if [ "$SOURCE_HEAD_AT_FINISH" != "$SOURCE_REVISION" ]; then
+    SOURCE_MOVED=1
+    say "SOURCE MOVED DURING THIS BUILD: it started at ${SOURCE_REVISION} and ended at ${SOURCE_HEAD_AT_FINISH:-an unreadable HEAD}"
+    say "  the receipt names the tree the bytes came from (${SOURCE_REVISION:0:12}) and records sourceMovedDuringBuild; --reuse-build refuses such a receipt"
 fi
 
 mkdir -p -- "$RELEASE_ROOT" || { echo "build_release_binaries: cannot create $RELEASE_ROOT" >&2; exit 5; }
@@ -114,6 +184,10 @@ RECEIPT_PATH="$(
     DEPLOY_BUILD_FRONTEND_TOOL="$PROJECT/scripts/frontend_bundle_digest.mjs" \
     DEPLOY_BUILD_RELEASE_ROOT="$RELEASE_ROOT" \
     DEPLOY_BUILD_STARTED_AT="$STARTED_AT" \
+    DEPLOY_BUILD_SOURCE_REVISION="$SOURCE_REVISION" \
+    DEPLOY_BUILD_SOURCE_STATUS="$SOURCE_STATUS_AT_START" \
+    DEPLOY_BUILD_SOURCE_HEAD_AT_FINISH="$SOURCE_HEAD_AT_FINISH" \
+    DEPLOY_BUILD_SOURCE_MOVED="$SOURCE_MOVED" \
         node - <<'NODE'
 const childProcess = require("node:child_process");
 const crypto = require("node:crypto");
@@ -125,6 +199,12 @@ const project = String(process.env.DEPLOY_BUILD_PROJECT || "");
 const frontendTool = String(process.env.DEPLOY_BUILD_FRONTEND_TOOL || "");
 const releaseRoot = String(process.env.DEPLOY_BUILD_RELEASE_ROOT || "");
 const startedAt = String(process.env.DEPLOY_BUILD_STARTED_AT || "");
+// The source identity comes from the SHELL, measured before (and after) the
+// compiler ran. This program must not read HEAD itself: by the time it runs,
+// HEAD may belong to a tree the build never saw.
+const revisionAtStart = String(process.env.DEPLOY_BUILD_SOURCE_REVISION || "").trim().toLowerCase();
+const revisionAtFinish = String(process.env.DEPLOY_BUILD_SOURCE_HEAD_AT_FINISH || "").trim().toLowerCase();
+const statusAtStart = String(process.env.DEPLOY_BUILD_SOURCE_STATUS || "");
 
 const fail = (message, code) => {
   process.stderr.write(`build_release_binaries: ${message}\n`);
@@ -148,24 +228,26 @@ const sha256 = (file) => {
   }
 };
 
-const revision = run(["git", "-C", project, "rev-parse", "HEAD"]);
+const revision = revisionAtStart;
 if (!/^[0-9a-f]{40}$/.test(revision)) {
   fail(
-    `cannot measure the source revision ('git rev-parse HEAD' in ${project} returned '${revision}'); a receipt that cannot name its source is not written`,
+    `cannot name the source revision the build started from ('${revisionAtStart}'); a receipt that cannot name its source is not written`,
     3,
   );
 }
-const dirty = run([
-  "git",
-  "-C",
-  project,
-  "status",
-  "--porcelain",
-  "--untracked-files=no",
-  "--",
-  ".",
-  ...plan.generatedPaths.map((value) => `:(exclude)${value}`),
-]);
+// Measured at START (see the shell above): this is the tree the bytes came from.
+const dirty = statusAtStart.trim();
+// Whether the tree still held that revision when the compiler returned. A HEAD
+// that cannot be read at the end cannot show that it did, so it counts as
+// moved: the conservative reading of "this receipt cannot prove the tree held
+// still".
+const headAtFinish = /^[0-9a-f]{40}$/.test(revisionAtFinish) ? revisionAtFinish : null;
+const sourceMoved = headAtFinish !== revision;
+if (sourceMoved && process.env.DEPLOY_BUILD_SOURCE_MOVED !== "1") {
+  process.stderr.write(
+    `build_release_binaries: HEAD ended at '${revisionAtFinish || "unmeasurable"}' but the build started at ${revision}; recording sourceMovedDuringBuild\n`,
+  );
+}
 
 // A `file` artifact is one hashed byte sequence. The `frontend` role is a TREE:
 // it is measured by scripts/frontend_bundle_digest.mjs — the same implementation
@@ -234,9 +316,18 @@ const frontendBlock = frontend
 
 const receipt = {
   schema: "tofu.build-receipt/v1",
+  // The tree the bytes were COMPILED FROM: HEAD before the compiler ran, never
+  // the HEAD of the moment this receipt was written (see the header).
   sourceRevision: revision,
   sourceRevisionShort: revision.slice(0, 12),
-  // Recorded, not gated here: the deploy re-measures this before publishing.
+  // Both readings, so a consumer can see that the tree moved instead of having
+  // to infer it from `sourceRevision` alone — the inference that failed when a
+  // landing renamed the receipt mid-build.
+  headAtStart: revision,
+  headAtFinish,
+  sourceMovedDuringBuild: sourceMoved,
+  // Recorded, not gated here: the deploy re-measures the live tree before it
+  // publishes, and refuses a receipt that says the tree moved.
   sourceClean: dirty === "",
   sourceStatus: dirty === "" ? [] : dirty.split("\n").map((line) => line.trim()).filter((line) => line !== ""),
   generatedPaths: [...plan.generatedPaths],

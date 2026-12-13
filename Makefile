@@ -23,7 +23,7 @@ CARGO ?= cargo
 TOFU ?= $(CARGO) run --quiet --locked -p tofu-cli --bin tofu --
 RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 
-.PHONY: help status deploy deploy-frontend build-native build-dist desktop-bundle check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-contract-wiring test-tool-presentation-contract test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check retired-tests-check
+.PHONY: help status deploy deploy-frontend build-native build-dist desktop-bundle check-rust-locks test test-behavior test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-contract-wiring test-tool-presentation-contract test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -83,6 +83,9 @@ RUST_TEST_PARALLEL = $(CARGO) run --quiet --locked --offline -p tofu-xtask -- te
 
 test: ## Run the fast core workspace tests (CLI, manager, runtime, contracts, fabric)
 	$(RUST_TEST_PARALLEL) -p tofu-cli -p tofu-manager -p tofu-runtime -p tofu-agent-runtime -p tofu-resource-fabric -p tofu-process-identity -p tofu-contracts
+
+test-behavior: ## Run behavior-based tests strictly covering changed files and their impact graph
+	$(CARGO) run --quiet --locked --offline -p tofu-xtask -- test-behavior $(BEHAVIOR_ARGS)
 
 test-full: check-rust-locks ## Run ALL crates in the unified Cargo workspace
 	$(RUST_TEST_PARALLEL) --with-server-test-authority -p tofu-db --then --workspace --exclude tofu-db
@@ -155,13 +158,11 @@ test-storage-recovery: ## Verify that an acknowledged write survives abrupt stor
 	$(RUST_TEST) -p tofu-db --test online_backup_process restarted_daemon_recovers_an_acknowledged_write_and_can_back_it_up
 
 robustness-check: ## Run the deterministic hardening suites: catalog paging, refusal diagnostics, atomic JSON persistence, coordination chaos, mailbox replay
-	$(RUST_TEST) -p tofu-db --lib -- catalog_page recency turn_create_pair_refusals_name_the_fence
-	$(RUST_TEST) -p tofu-storage-client --lib
-	$(RUST_TEST) -p tofu-sql-authority --lib -- catalog_page
-	$(RUST_TEST) -p tofu-core-rs --lib -- list_conversations_tests
-	$(RUST_TEST) -p tofu-core-utils --lib -- json_store
-	$(RUST_TEST) -p tofu-project --test coordination_chaos
-	$(RUST_TEST) -p tofu-turn-lifecycle --test mailbox_chaos
+	$(RUST_TEST_PARALLEL) -p tofu-db --lib -- catalog_page recency turn_create_pair_refusals_name_the_fence
+	$(RUST_TEST_PARALLEL) -p tofu-storage-client --lib --then -p tofu-project --test coordination_chaos --then -p tofu-turn-lifecycle --test mailbox_chaos
+	$(RUST_TEST_PARALLEL) -p tofu-sql-authority --lib -- catalog_page
+	$(RUST_TEST_PARALLEL) -p tofu-core-rs --lib -- list_conversations_tests
+	$(RUST_TEST_PARALLEL) -p tofu-core-utils --lib -- json_store
 
 test-slow: test-native ## Run composed runtime suites, including process tests
 
@@ -216,8 +217,7 @@ build-frontend-tools:
 	@true
 
 test-frontend: build-frontend-tools ## Build and test the browser against the Rust contracts
-	npm run check:frontend
-	npm run test:unit
+	npm run check:frontend:all
 
 test-sdk: ## Build and test the public TypeScript SDK
 	npm --prefix clients/typescript run build

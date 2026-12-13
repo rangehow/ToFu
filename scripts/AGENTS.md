@@ -13,7 +13,9 @@ add Python scripts.
   `compose_frontend_styles.mjs`, `compose_settings_panels.mjs`,
   `frontend_vendor_assets.mjs`, `vite_asset_manifest.mjs`,
   `vite_asset_publication.mjs`, `vite_asset_retention.mjs`, `vite_test_bundle.mjs`.
-- **Frontend & i18n generators / gates**: `gen_i18n_contract.mjs`,
+- **Frontend & i18n generators / gates**: `check_frontend_parallel.mjs`
+  (parallel runner for `check:frontend:fast` / `check:frontend`),
+  `gen_i18n_contract.mjs`,
   `gen_system_note_presentation.mjs`, `gen_ui_nav_targets.mjs`,
   `update_runtime_actions.mjs`, `check_i18n_usage.mjs`, `check_i18n_dead_keys.mjs`,
   `check_frontend_tdz.mjs`, `check_style_tokens.mjs`, `check_lazy_runtime_bindings.mjs`,
@@ -90,8 +92,21 @@ same one-liners:
 ./scripts/deploy_local.sh --reuse-build data/releases/build-<rev>-<sha>.json
 ```
 
+The receipt names the tree the bytes were **compiled from**: `sourceRevision`,
+`headAtStart`, `headAtFinish` and `sourceMovedDuringBuild` are all measured around
+the compiler, never at receipt-writing time (on 2026-12-13 a build that started
+on `be80504f6` got stamped `e1c01141f`, which landed mid-build, and no gate could
+see it because the receipt and HEAD agreed). `--reuse-build` refuses such a
+receipt by name — `build-source-moved` 32 when the two readings differ, and
+`build-receipt-incomplete` 22 when it predates the readings — and the deploy
+states `--source-revision` at publish time instead of letting the publisher
+re-read HEAD.
+
 `bash tests/deploy_local_reuse_build.test.sh` drives both in a throwaway git
-project, red against the pre-change deploy via `DEPLOY_LOCAL_OVERRIDE`.
+project, red against the pre-change deploy via `DEPLOY_LOCAL_OVERRIDE`;
+`bash tests/build_receipt_source_tree.test.sh` drives the builder alone with a
+stub `cargo` that lands a commit mid-compile (red-first via
+`BUILD_RELEASE_OVERRIDE=<pre-change builder>`).
 
 The frontend bundle — `static/vite` is gitignored build output, so a complete
 checkout can still have no servable UI. `frontend_bundle_digest.mjs` is the one

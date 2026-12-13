@@ -21,6 +21,7 @@ use tofu_front_host::routes::remote_access::RemoteAccessSupervisor;
 use tofu_front_host::routes::resource_endpoint_probe::{
     ResourceEndpointNetworkError, ResourceEndpointProbe,
 };
+use tofu_front_host::routes::resources_hub::CloudDriveTransport;
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
 use tofu_front_host::storage_auth::ProtectedHosts;
 
@@ -980,4 +981,325 @@ async fn remote_access_custom_url_protected_hosts_and_mobile_qr_flow() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(stopped["data"]["runtime"]["state"], "stopped");
     assert!(!protected.request_is_tunneled(&HeaderMap::new(), "tofu-campus.example.com"));
+}
+
+struct FakeCloudDriveTransport;
+
+impl CloudDriveTransport for FakeCloudDriveTransport {
+    fn send<'a>(
+        &'a self,
+        _owner: u64,
+        request: tofu_resource_fabric::cloud_drive::HttpRequest,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<tofu_resource_fabric::cloud_drive::HttpReply, String>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let reply = if request.url.contains("pan.baidu.com/api/quota") {
+                tofu_resource_fabric::cloud_drive::HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({
+                        "errno": 0, "total": 5_497_558_138_880u64, "used": 1_099_511_627_776u64
+                    }))
+                    .unwrap(),
+                }
+            } else if request.url.contains("method=uinfo") {
+                tofu_resource_fabric::cloud_drive::HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({
+                        "errno": 0, "baidu_name": "Rangehow", "vip_type": 2
+                    }))
+                    .unwrap(),
+                }
+            } else if request.url.contains("method=list") {
+                tofu_resource_fabric::cloud_drive::HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({
+                        "errno": 0,
+                        "list": [
+                            {"fs_id": 5001, "path": "/科研资料", "server_filename": "科研资料", "isdir": 1, "size": 0},
+                            {"fs_id": 5002, "path": "/plan.md", "server_filename": "plan.md", "isdir": 0, "size": 25}
+                        ]
+                    }))
+                    .unwrap(),
+                }
+            } else if request.url.contains("method=filemetas") {
+                tofu_resource_fabric::cloud_drive::HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({
+                        "errno": 0,
+                        "list": [{"fs_id": 5002, "dlink": "https://d.pcs.baidu.com/file/5002"}]
+                    }))
+                    .unwrap(),
+                }
+            } else if request.url.contains("d.pcs.baidu.com/file/5002") {
+                tofu_resource_fabric::cloud_drive::HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: b"# Baidu Plan\nReady to go!".to_vec(),
+                }
+            } else if request.url.contains("method=create") {
+                tofu_resource_fabric::cloud_drive::HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({ "errno": 0, "fs_id": 5099 })).unwrap(),
+                }
+            } else if request
+                .url
+                .contains("drive-pc.quark.cn/1/clouddrive/member")
+            {
+                tofu_resource_fabric::cloud_drive::HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({
+                        "status": 200, "code": 0,
+                        "data": {
+                            "use_capacity": 214_748_364_800u64,
+                            "total_capacity": 6_597_069_766_656u64,
+                            "member_type": "SVIP"
+                        }
+                    }))
+                    .unwrap(),
+                }
+            } else if request.url.contains("pan.quark.cn/account/info") {
+                tofu_resource_fabric::cloud_drive::HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({ "data": { "nickname": "夸克主力" } }))
+                        .unwrap(),
+                }
+            } else if request
+                .url
+                .contains("drive-pc.quark.cn/1/clouddrive/file/sort")
+            {
+                tofu_resource_fabric::cloud_drive::HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({
+                        "status": 200, "code": 0,
+                        "data": { "list": [{"fid": "q99", "file_name": "笔记.md", "dir": false, "size": 12}] }
+                    }))
+                    .unwrap(),
+                }
+            } else if request
+                .url
+                .contains("drive-pc.quark.cn/1/clouddrive/file/download")
+            {
+                tofu_resource_fabric::cloud_drive::HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({
+                        "status": 200, "code": 0,
+                        "data": [{"fid": "q99", "download_url": "https://dl.quark.cn/q99"}]
+                    }))
+                    .unwrap(),
+                }
+            } else if request.url.contains("dl.quark.cn/q99") {
+                tofu_resource_fabric::cloud_drive::HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: b"Quark notes!".to_vec(),
+                }
+            } else {
+                tofu_resource_fabric::cloud_drive::HttpReply {
+                    status: 404,
+                    headers: vec![],
+                    body: vec![],
+                }
+            };
+            Ok(reply)
+        })
+    }
+}
+
+#[tokio::test]
+async fn domestic_baidu_and_quark_cloud_drives_probe_browse_read_write_and_discover() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(HubMockStore::default());
+    let routes = NativeRoutes::with_store(store)
+        .with_data_dir(tmp.path().to_path_buf())
+        .with_cloud_drive_transport(Arc::new(FakeCloudDriveTransport));
+    let admin = principal(1, &["capabilities", "admin"]);
+
+    // 1. Register Baidu Netdisk (RW) and Quark Drive (RO)
+    let (st, created_baidu) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items",
+        None,
+        &admin,
+        Some(json!({
+            "id": "baidu-main",
+            "category": "storage",
+            "subtype": "baidu_pan",
+            "name": "百度网盘 · 主力",
+            "provider": "百度网盘",
+            "endpoint": "baidu://netdisk",
+            "access_mode": "read_write",
+            "secret": "baidu_secret_access_token_xyz"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert!(!serde_json::to_string(&created_baidu)
+        .unwrap()
+        .contains("baidu_secret_access_token_xyz"));
+    assert_eq!(
+        created_baidu["data"]["item"]["action"]["kind"],
+        "browse_drive"
+    );
+
+    let (st, _) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items",
+        None,
+        &admin,
+        Some(json!({
+            "id": "quark-ro",
+            "category": "storage",
+            "subtype": "quark_pan",
+            "name": "夸克网盘 · 资料库",
+            "provider": "夸克云盘",
+            "endpoint": "quark://drive",
+            "access_mode": "read_only",
+            "secret": "Cookie: __pus=test_quark_cookie"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 2. Batch probe-all verifies BOTH domestic drives concurrently and populates live quotas!
+    let (st, batch) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/probe-all",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(batch["data"]["probed"], 2);
+    assert_eq!(batch["data"]["online"], 2);
+
+    // 3. Hub snapshot reflects domestic_drives=2, knowledge category bucket, and storage quota bars
+    let (st, hub) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/hub",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hub["data"]["summary"]["highlights"]["domestic_drives"], 2);
+    assert!(hub["data"]["summary"]["by_category"]["knowledge"].is_object());
+    let baidu_card = hub["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "custom:baidu-main")
+        .unwrap();
+    assert_eq!(baidu_card["last_probe"]["account_label"], "Rangehow · SVIP");
+    assert_eq!(
+        baidu_card["last_probe"]["storage_total_bytes"],
+        5_497_558_138_880u64
+    );
+
+    // 4. Native Baidu list, read, and mkdir
+    let (st, listed) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/hub/items/baidu-main/files",
+        Some("path=/"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(listed["data"]["driver"], "baidu_pan");
+    assert_eq!(listed["data"]["files"].as_array().unwrap().len(), 2);
+
+    let (st, read_res) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items/baidu-main/files/read",
+        None,
+        &admin,
+        Some(json!({ "path": "/plan.md", "file_id": "5002" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(read_res["data"]["content"], "# Baidu Plan\nReady to go!");
+
+    let (st, mkdir_res) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items/baidu-main/files/write",
+        None,
+        &admin,
+        Some(json!({ "action": "mkdir", "path": "/2026科研" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mkdir_res["data"]["ok"], true);
+
+    // 5. Native Quark browse & read + RO write refusal
+    let (st, qlist) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/hub/items/quark-ro/files",
+        Some("path=/"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(qlist["data"]["driver"], "quark_pan");
+    assert_eq!(qlist["data"]["files"][0]["name"], "笔记.md");
+
+    let (st, qread) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items/quark-ro/files/read",
+        None,
+        &admin,
+        Some(json!({ "path": "/笔记.md", "file_id": "q99" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(qread["data"]["content"], "Quark notes!");
+
+    let (st, _) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items/quark-ro/files/write",
+        None,
+        &admin,
+        Some(json!({ "action": "mkdir", "path": "/forbidden" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 6. Local resource discovery endpoint returns valid candidates array
+    let (st, disc) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/hub/discover",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(disc["data"]["candidates"].is_array());
 }

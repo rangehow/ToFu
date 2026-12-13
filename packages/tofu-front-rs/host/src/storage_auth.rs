@@ -84,13 +84,6 @@ pub type AsyncValidateFuture<'a> = Pin<
 pub trait CredentialValidator: Send + Sync {
     fn validate(&self, token: &str) -> Result<Option<AuthContext>, AuthError>;
 
-    /// Non-blocking cache fast-path checked inline on the async worker thread
-    /// before dispatching to `spawn_blocking`. Returns `Some(context)` only for
-    /// a valid, unexpired cached credential.
-    fn try_cached(&self, _token: &str) -> Option<AuthContext> {
-        None
-    }
-
     /// Validate a credential and optionally return a deferred best-effort
     /// audit touch so async callers can dispatch `credential.touch` off the
     /// request and WebSocket handshake critical path.
@@ -220,21 +213,10 @@ pub struct StorageAuth {
     /// the same credential (the browser page-load burst) coalesce onto one
     /// storage RPC instead of one RPC per request. Followers receive the
     /// leader's outcome; the deferred touch is executed by the leader only.
+    /// Sequential requests always consult the storage authority directly over
+    /// the multiplexed `storage.v2` transport so credential revocations take
+    /// effect immediately with zero TTL lag.
     inflight: Arc<Mutex<BTreeMap<String, Arc<InflightValidation>>>>,
-    /// Positive validations by secret hash, bounded by the audit-touch
-    /// window (`TOUCH_INTERVAL`) and the credential's own `expires_at`:
-    /// within that window a repeated request reuses the validated context
-    /// instead of one storage RPC per request, while revocation or
-    /// disable performed elsewhere takes effect within the same bounded
-    /// window the touch throttle already defines as one use-episode.
-    /// Negative results are never cached.
-    validated: Mutex<BTreeMap<String, CachedValidation>>,
-}
-
-struct CachedValidation {
-    context: AuthContext,
-    valid_until: Instant,
-    expires_at: Option<f64>,
 }
 
 struct InflightValidation {
@@ -324,7 +306,6 @@ impl StorageAuth {
             owner_id,
             touches: Mutex::new(BTreeMap::new()),
             inflight: Arc::new(Mutex::new(BTreeMap::new())),
-            validated: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -340,7 +321,6 @@ impl StorageAuth {
             owner_id,
             touches: Mutex::new(BTreeMap::new()),
             inflight: Arc::new(Mutex::new(BTreeMap::new())),
-            validated: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -360,9 +340,6 @@ impl StorageAuth {
             return Ok((None, None));
         }
         let secret_hash = sha256_hex(normalized);
-        if let Some(context) = self.cached_context(&secret_hash) {
-            return Ok((Some(context), None));
-        }
         let (flight, leader) = {
             let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
             match map.get(&secret_hash) {
@@ -409,36 +386,6 @@ impl StorageAuth {
         outcome
     }
 
-    fn cached_context(&self, secret_hash: &str) -> Option<AuthContext> {
-        let mut cache = self.validated.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = cache.get(secret_hash)?;
-        let now_secs = unix_seconds();
-        let expired = entry.expires_at.is_some_and(|expiry| expiry <= now_secs);
-        if Instant::now() >= entry.valid_until || expired {
-            cache.remove(secret_hash);
-            return None;
-        }
-        Some(entry.context.clone())
-    }
-
-    fn cache_context(&self, secret_hash: &str, context: &AuthContext, expires_at: Option<f64>) {
-        let mut cache = self.validated.lock().unwrap_or_else(|e| e.into_inner());
-        cache.insert(
-            secret_hash.to_owned(),
-            CachedValidation {
-                context: context.clone(),
-                valid_until: Instant::now() + TOUCH_INTERVAL,
-                expires_at,
-            },
-        );
-        while cache.len() > TOUCH_CACHE_MAX {
-            let Some(first) = cache.keys().next().cloned() else {
-                break;
-            };
-            cache.remove(&first);
-        }
-    }
-
     fn validate_uncached(
         &self,
         secret_hash: &str,
@@ -449,8 +396,6 @@ impl StorageAuth {
             return Ok((None, None));
         };
         let context = context_from_row(&row)?;
-        let expires_at = row.get("expires_at").and_then(Value::as_f64);
-        self.cache_context(secret_hash, &context, expires_at);
         let touch_payload = self.prepare_touch_payload(&row, now);
         Ok((Some(context), touch_payload))
     }
@@ -517,18 +462,6 @@ impl StorageAuth {
 }
 
 impl CredentialValidator for StorageAuth {
-    fn try_cached(&self, token: &str) -> Option<AuthContext> {
-        let normalized = token.trim();
-        if !TOKEN_PREFIXES
-            .iter()
-            .any(|prefix| normalized.starts_with(prefix))
-        {
-            return None;
-        }
-        let secret_hash = sha256_hex(normalized);
-        self.cached_context(&secret_hash)
-    }
-
     fn validate(&self, token: &str) -> Result<Option<AuthContext>, AuthError> {
         self.validate_sync(token)
     }
@@ -556,19 +489,14 @@ impl CredentialValidator for StorageAuth {
             return Some(Box::pin(async { Ok((None, None)) }));
         }
         let secret_hash = sha256_hex(normalized);
-        if let Some(context) = self.cached_context(&secret_hash) {
-            return Some(Box::pin(async move { Ok((Some(context), None)) }));
-        }
         let now = unix_seconds();
-        let fut = self.store.validate_async(secret_hash.clone(), now)?;
+        let fut = self.store.validate_async(secret_hash, now)?;
         Some(Box::pin(async move {
             let row = fut.await?;
             let Some(row) = row else {
                 return Ok((None, None));
             };
             let context = context_from_row(&row)?;
-            let expires_at = row.get("expires_at").and_then(Value::as_f64);
-            self.cache_context(&secret_hash, &context, expires_at);
             let touch_payload = self.prepare_touch_payload(&row, now);
             let touch = touch_payload.map(|payload| {
                 if let Some(fut) = self.store.touch_async(payload.clone()) {
@@ -906,9 +834,6 @@ impl AuthGate {
         &self,
         token: String,
     ) -> Result<Option<AuthContext>, GateDecision> {
-        if let Some(context) = self.validator.try_cached(&token) {
-            return Ok(Some(context));
-        }
         let key = sha256_hex(token.trim());
         enum Role {
             Leader(AsyncInflightLeaderGuard),
@@ -1745,23 +1670,23 @@ mod credential_store_tests {
             "concurrent same-token validations must share one storage RPC"
         );
 
-        // A later (non-concurrent) validation within the touch window is
-        // served by the bounded positive cache, still without a new call.
+        // A later sequential validation always re-checks the authority so
+        // revocations take effect immediately without a TTL staleness window.
         assert!(auth.validate("tofu_live_abc").unwrap().is_some());
-        assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]
-    fn sequential_validations_reuse_the_bounded_positive_cache() {
-        struct CountingStore {
-            row: Value,
+    fn revoked_credential_is_rejected_immediately_on_next_request() {
+        struct RevocableStore {
+            row: Mutex<Option<Value>>,
             calls: std::sync::atomic::AtomicUsize,
         }
 
-        impl CredentialStore for CountingStore {
+        impl CredentialStore for RevocableStore {
             fn validate(&self, _secret_hash: &str, _now: f64) -> Result<Option<Value>, AuthError> {
                 self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(Some(self.row.clone()))
+                Ok(self.row.lock().unwrap().clone())
             }
 
             fn touch(&self, _payload: &Map<String, Value>) -> Result<(), AuthError> {
@@ -1769,35 +1694,17 @@ mod credential_store_tests {
             }
         }
 
-        // No expiry on the row: the touch-window bound serves repeats.
-        let store = Arc::new(CountingStore {
-            row: row(),
+        let store = Arc::new(RevocableStore {
+            row: Mutex::new(Some(row())),
             calls: std::sync::atomic::AtomicUsize::new(0),
         });
         let auth = StorageAuth::with_store(store.clone(), 1);
-        for _ in 0..3 {
-            assert!(auth.validate("tofu_live_abc").unwrap().is_some());
-        }
-        assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        // A different token still validates against the store.
-        assert!(auth.validate("tofu_live_other").unwrap().is_some());
-        assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-
-        // An already-expired credential is never served from cache: the
-        // expires_at bound wins over the touch window on every repeat.
-        let mut expired_row = row();
-        expired_row
-            .as_object_mut()
-            .unwrap()
-            .insert("expires_at".into(), json!(unix_seconds() - 1.0));
-        let store = Arc::new(CountingStore {
-            row: expired_row,
-            calls: std::sync::atomic::AtomicUsize::new(0),
-        });
-        let auth = StorageAuth::with_store(store.clone(), 1);
-        for _ in 0..2 {
-            assert!(auth.validate("tofu_live_abc").unwrap().is_some());
-        }
+        assert!(auth.validate("tofu_live_abc").unwrap().is_some());
+        *store.row.lock().unwrap() = None;
+        assert!(
+            auth.validate("tofu_live_abc").unwrap().is_none(),
+            "revoked credential must fail closed immediately on the very next request"
+        );
         assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 

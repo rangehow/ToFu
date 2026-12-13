@@ -1309,21 +1309,45 @@ pub(super) fn read_frame(stream: &mut TcpStream) -> io::Result<Value> {
 
 fn read_keepalive_frame(
     stream: &mut TcpStream,
+    conn_id: u64,
     first_request: bool,
     ack_timeout: Duration,
-    closing: &AtomicBool,
+    shared: &ServerShared,
 ) -> io::Result<Option<Value>> {
     if !first_request {
         stream.set_read_timeout(None)?;
+        // Register ONLY while parked idle between requests so `shutdown_and_join`
+        // wakes idle keep-alive sockets immediately without ever severing an
+        // in-flight callback's response stream.
+        if let Ok(idle_handle) = stream.try_clone() {
+            let mut idle = shared
+                .idle_streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if shared.closing.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            idle.insert(conn_id, idle_handle);
+        } else if shared.closing.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
     } else {
         stream.set_read_timeout(Some(ack_timeout))?;
     }
     let mut header = [0u8; 4];
-    match stream.read_exact(&mut header) {
+    let header_read = stream.read_exact(&mut header);
+    if !first_request {
+        shared
+            .idle_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&conn_id);
+    }
+    match header_read {
         Ok(()) => {}
         Err(err)
             if !first_request
-                && (closing.load(Ordering::SeqCst)
+                && (shared.closing.load(Ordering::SeqCst)
                     || matches!(
                         err.kind(),
                         io::ErrorKind::UnexpectedEof
@@ -1361,7 +1385,7 @@ struct ServerShared {
     accepted_connections: AtomicU64,
     next_conn_id: AtomicU64,
     conn_handles: Mutex<HashMap<u64, JoinHandle<()>>>,
-    active_streams: Mutex<HashMap<u64, TcpStream>>,
+    idle_streams: Mutex<HashMap<u64, TcpStream>>,
     registry: Option<Arc<ActiveTurnRegistry>>,
     started_at_ms: u64,
 }
@@ -1420,7 +1444,7 @@ impl CommandControlServer {
             accepted_connections: AtomicU64::new(0),
             next_conn_id: AtomicU64::new(1),
             conn_handles: Mutex::new(HashMap::new()),
-            active_streams: Mutex::new(HashMap::new()),
+            idle_streams: Mutex::new(HashMap::new()),
             registry,
             started_at_ms: now_unix_ms(),
         });
@@ -1446,19 +1470,6 @@ impl CommandControlServer {
                 accept_shared
                     .accepted_connections
                     .fetch_add(1, Ordering::SeqCst);
-                if let Ok(tracked) = stream.try_clone() {
-                    let mut streams = accept_shared
-                        .active_streams
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    streams.insert(conn_id, tracked);
-                    if accept_shared.closing.load(Ordering::SeqCst) {
-                        if let Some(s) = streams.remove(&conn_id) {
-                            let _ = s.shutdown(Shutdown::Both);
-                        }
-                        break;
-                    }
-                }
                 accept_shared
                     .active_connections
                     .fetch_add(1, Ordering::SeqCst);
@@ -1474,7 +1485,7 @@ impl CommandControlServer {
                     impl Drop for ConnGuard<'_> {
                         fn drop(&mut self) {
                             self.shared
-                                .active_streams
+                                .idle_streams
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .remove(&self.conn_id);
@@ -1487,7 +1498,7 @@ impl CommandControlServer {
                         shared: &conn_shared,
                         conn_id,
                     };
-                    serve_connection(stream, &conn_shared, conn_handler.as_ref());
+                    serve_connection(stream, conn_id, &conn_shared, conn_handler.as_ref());
                 });
                 let mut handles = accept_shared
                     .conn_handles
@@ -1567,16 +1578,17 @@ impl CommandControlServer {
                 eprintln!("resident: control server acceptor thread panicked");
             }
         }
-        // Wake every idle keep-alive reader immediately before joining workers.
-        let live_streams: Vec<TcpStream> = {
+        // Wake ONLY idle keep-alive readers parked between requests; in-flight
+        // callbacks retain their response stream and finish cleanly before join.
+        let idle_streams: Vec<TcpStream> = {
             let mut streams = self
                 .shared
-                .active_streams
+                .idle_streams
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             streams.drain().map(|(_, s)| s).collect()
         };
-        for stream in live_streams {
+        for stream in idle_streams {
             let _ = stream.shutdown(Shutdown::Both);
         }
         let handles: Vec<JoinHandle<()>> = {
@@ -1631,7 +1643,12 @@ fn run_paper_control(
     })
 }
 
-fn serve_connection(mut stream: TcpStream, shared: &ServerShared, handler: &dyn ControlHandler) {
+fn serve_connection(
+    mut stream: TcpStream,
+    conn_id: u64,
+    shared: &ServerShared,
+    handler: &dyn ControlHandler,
+) {
     let ack_timeout = Duration::from_millis(ACKNOWLEDGEMENT_MS);
     if let Err(err) = stream.set_write_timeout(Some(ack_timeout)) {
         eprintln!("resident: failed setting control connection write timeout: {err}");
@@ -1642,7 +1659,7 @@ fn serve_connection(mut stream: TcpStream, shared: &ServerShared, handler: &dyn 
     let mut first_request = true;
     loop {
         let raw =
-            match read_keepalive_frame(&mut stream, first_request, ack_timeout, &shared.closing) {
+            match read_keepalive_frame(&mut stream, conn_id, first_request, ack_timeout, shared) {
                 Ok(Some(raw)) => Some(raw),
                 Ok(None) => break,
                 Err(_) => None,

@@ -6,13 +6,23 @@
 //! test pins what the shutdown path did before this change (an opaque
 //! `server_shutdown` stamp with no wait and no count) so the difference is
 //! visible in code rather than claimed in prose.
+//!
+//! The last test drives the *records*: a restart leaves two files in the data
+//! root — the manager's own state record (`server-manager-state.json`, where
+//! `LifecycleManager::restart` mints `lastRestart.restartId`) and the process
+//! record the engine publishes for itself (`--state-file`,
+//! `execution-service.json`). Both are written here with the key lists the real
+//! writers publish, and the settlement line is produced by the engine's own
+//! wiring, so a settlement that cannot name the restart fails here.
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tofu_core_rs::engine::abort::{post_loop_stop, stop_verdict, PLANNED_RESTART};
 use tofu_core_rs::engine::cancel::CancelToken;
 use tofu_core_rs::engine::resident::{ActiveTurnRegistration, ActiveTurnRegistry};
 use tofu_core_rs::engine::restart_drain::{drain_for_planned_restart, DrainBudget};
+use tofu_core_rs::engine::stop_attribution::{RestartIdentity, StopAttribution};
 
 fn registration(task: &str, cancel: &CancelToken) -> ActiveTurnRegistration {
     ActiveTurnRegistration {
@@ -145,4 +155,128 @@ fn the_previous_shutdown_step_settled_in_flight_attempts_opaquely() {
     // The reason the drain stamps is registered in the one abort table, so it
     // settles as a resumable restart rather than as a person's Stop.
     assert!(!tofu_core_rs::engine::abort::abort_cause(PLANNED_RESTART).unregistered);
+}
+
+// ─── the records, as the two writers publish them ────────────────────────────
+
+/// The record the engine publishes for itself (`--state-file`). The manager
+/// prepublishes it before `exec` (`packages/tofu-manager/src/resident.rs`, the
+/// execution branch of `spawn_prepublished`) and the engine preserves those keys
+/// when it publishes its own state, so this is the key list a running engine's
+/// record carries.
+fn engine_state_record(manager_pid: u64, project: &str) -> Value {
+    json!({
+        "format": "tofu.execution-service/v1",
+        "host": "build-host",
+        "projectPath": project,
+        "serviceId": "execution-service:restart-check",
+        "pid": 9001,
+        "processStartTime": 4_242_424,
+        "managerPid": manager_pid,
+        "managerStartTime": 45_687,
+        "managerControl": {"fd": 7, "device": 65_537, "inode": 1_234_567},
+        "implementation": "rust",
+        "plan": {"dataRoot": "/tmp/project/data", "binarySha256": "c6b4"},
+        "state": "starting",
+    })
+}
+
+/// The manager's own state record (`data/server-manager-state.json`), as
+/// `LifecycleManager` keeps it: `default_state`'s key list plus the
+/// `lastRestart` the restart path mints before it stops the engine it is
+/// replacing (`restart_identity`, `source`, `cause`, preparation phase).
+fn manager_state_record(project: &str, restart_id: &str, outcome: &str) -> Value {
+    let mut state = Map::new();
+    state.insert("version".into(), json!(1));
+    state.insert("projectPath".into(), json!(project));
+    state.insert("desired".into(), json!("running"));
+    state.insert("observed".into(), json!("running"));
+    state.insert("worker".into(), json!({"pid": 9001, "ready": true}));
+    state.insert("serverArgs".into(), json!([]));
+    state.insert("serverEnv".into(), json!({}));
+    state.insert("serverEnvOverrides".into(), json!({}));
+    state.insert("port".into(), json!(8790));
+    state.insert("restartCount".into(), json!(7));
+    state.insert(
+        "lastRestart".into(),
+        json!({
+            "source": "application-restart",
+            "outcome": outcome,
+            "restartId": restart_id,
+            "cause": "restart",
+            "startedAt": 1_797_165_756.016_7,
+            "requestedAt": 1_797_165_756.016_7,
+            "uncleanCloses": [],
+            "preparation": {"phase": "checking", "elapsedSeconds": 0, "updatedAt": 1_797_165_756.02},
+        }),
+    );
+    state.insert("lastTransitionAt".into(), json!(1_797_165_756.02));
+    state.insert("launchSource".into(), json!("application-restart"));
+    state.insert("updatedAt".into(), json!(1_797_165_756.02));
+    Value::Object(state)
+}
+
+fn scratch_data_root(label: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "tofu-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn write_record(path: &Path, record: &Value) {
+    std::fs::write(path, serde_json::to_vec_pretty(record).unwrap()).unwrap();
+}
+
+/// The engine's own wiring for a stop's restart identity: read the record the
+/// engine publishes (`--state-file`) and name the restart the supervisor
+/// recorded for this process. Mirrors `engine::serve`'s `stop_identity`.
+fn engine_settlement_line(data_root: &Path, manager_pid: u32) -> String {
+    let record: Value = serde_json::from_str(
+        &std::fs::read_to_string(data_root.join("execution-service.json")).unwrap(),
+    )
+    .unwrap();
+    StopAttribution::new(
+        PLANNED_RESTART,
+        RestartIdentity::from_supervisor_record(&record, Some(manager_pid)),
+        true,
+    )
+    .expect("planned_restart is a stop cause")
+    .render()
+}
+
+/// A restart that settles a Worker's attempt must name *that* restart in the
+/// Worker's settlement — the supervisor mints the id, the engine reads it, and
+/// neither invents it.
+#[test]
+fn the_settlement_of_an_attempt_a_restart_settled_names_that_restart() {
+    let manager_pid = 3683;
+    let project = "/tmp/project";
+    let restart_id = "restart:1797165756.907330:3683";
+    let data_root = scratch_data_root("restart-identity");
+
+    write_record(
+        &data_root.join("execution-service.json"),
+        &engine_state_record(manager_pid, project),
+    );
+    write_record(
+        &data_root.join("server-manager-state.json"),
+        &manager_state_record(project, restart_id, "started"),
+    );
+
+    let line = engine_settlement_line(&data_root, manager_pid as u32);
+    assert_eq!(
+        line,
+        format!(
+            "cancelled (planned_restart) by restart={restart_id} actor=application-restart \
+             cause=restart forced=true passed-by=supervisor_record"
+        ),
+        "the settlement must name the restart the supervisor minted"
+    );
+    let _ = std::fs::remove_dir_all(&data_root);
 }

@@ -468,3 +468,265 @@ impl ModelJournal {
         self.ordinal > 0 && self.matches_prefix(self.ordinal, expected.total_tokens)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::hash::{Hash, Hasher};
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn test_hash(bytes: &[u8]) -> String {
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut h1);
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        b"rd".hash(&mut h2);
+        bytes.hash(&mut h2);
+        format!(
+            "{:016x}{:016x}{:016x}{:016x}",
+            h1.finish(),
+            h2.finish(),
+            h1.finish().rotate_left(17),
+            h2.finish().rotate_right(11)
+        )
+    }
+
+    fn stage_entry(version: &str, contract: &str, tokens: u64) -> Value {
+        json!({
+            "ok": true,
+            "checkpoint_version": version,
+            "checkpoint_contract": contract,
+            "artifact": {"usage": {"total_tokens": tokens}},
+        })
+    }
+
+    fn sample_ideation_run() -> Value {
+        json!({
+            "schema_version": 1,
+            "task_id": "run-1",
+            "status": "running",
+            "created_at": "2026-12-01T00:00:00Z",
+            "direction": "ml-systems",
+            "lang": "en",
+            "request": {"model": "gpt-5"},
+            "research_progress": {
+                "schema_version": 1,
+                "run_id": "run-1",
+                "stage": "ideate",
+                "activity": "stage_done",
+            },
+            "checkpoint": {
+                "version": 1,
+                "stages": {
+                    "harvest": stage_entry("", STAGES[0].2, 100),
+                    "survey": stage_entry(STAGES[1].1, STAGES[1].2, 200),
+                    "ideate": stage_entry(STAGES[2].1, STAGES[2].2, 300),
+                    "evaluate": null,
+                    "publish": null,
+                }
+            }
+        })
+    }
+
+    fn journal_row(
+        prefix: &str,
+        binding: &str,
+        producer: &str,
+        ordinal: u64,
+        phase: &str,
+        reserved: u64,
+        reported: u64,
+        observed: u64,
+    ) -> Value {
+        let key_phase = if phase == "dispatch_intent" {
+            phase
+        } else {
+            "terminal"
+        };
+        json!({
+            "version": 1,
+            "key": format!("{prefix}{ordinal:020}-{key_phase}"),
+            "value": {
+                "schema_version": 1,
+                "binding_sha256": binding,
+                "producer_id": producer,
+                "attempt_ordinal": ordinal,
+                "attempt_task_id": format!("att-{ordinal}"),
+                "phase": phase,
+                "usage_complete": phase != "dispatch_intent",
+                "reserved_tokens": reserved,
+                "reported_tokens": reported,
+                "account_observed_tokens": observed,
+            }
+        })
+    }
+
+    #[test]
+    fn publication_protocols_and_ideation_journal_lifecycle_succeed_and_reject_tampering() {
+        assert!(!publication_protocol().is_empty());
+        assert!(!acknowledged_publication_protocol().is_empty());
+        assert!(!legacy_publication_protocol().is_empty());
+
+        let run = sample_ideation_run();
+        let evidence = PublicationEvidence::from_ideation(&run, 600, test_hash)
+            .expect("valid ideation evidence");
+        assert!(!evidence.has_review_transition());
+
+        // Missing or wrong stage contract is rejected.
+        let mut bad_run = run.clone();
+        bad_run["checkpoint"]["stages"]["survey"]["checkpoint_contract"] = json!("tampered");
+        assert!(PublicationEvidence::from_ideation(&bad_run, 600, test_hash).is_none());
+
+        let budget = json!({
+            "schema_version": 1,
+            "owner_user_id": 7,
+            "task_id": "run-1",
+            "source_identity_sha256": evidence.request_digest,
+            "execution_limits": {
+                "max_tokens": 5000,
+                "max_tool_calls": null,
+                "deadline": 2_000_000.0,
+            }
+        });
+        let binding = test_hash(&sorted_bytes(budget.clone()).unwrap());
+        let owner = json!({
+            "schema_version": 1,
+            "binding_sha256": binding,
+            "nonce": "a".repeat(32),
+            "process": {"pid": 123},
+            "replay_allowed": false,
+        });
+
+        let mut journal = evidence
+            .journal(
+                7,
+                "run-1",
+                "7:run-1".into(),
+                &run,
+                &budget,
+                &owner,
+                test_hash,
+            )
+            .expect("valid journal");
+        assert_eq!(journal.key_prefix(), "7:run-1-");
+        assert!(journal.summary().is_none());
+
+        // Replayed owner (replay_allowed=true) is rejected.
+        let mut bad_owner = owner.clone();
+        bad_owner["replay_allowed"] = json!(true);
+        assert!(evidence
+            .journal(
+                7,
+                "run-1",
+                "7:run-1".into(),
+                &run,
+                &budget,
+                &bad_owner,
+                test_hash
+            )
+            .is_none());
+
+        let producer = "b".repeat(32);
+        let pfx = journal.key_prefix().to_owned();
+        let bnd = journal.binding().to_owned();
+
+        // Attempt 1: dispatch_intent -> settled (600 tokens).
+        journal
+            .observe(&journal_row(
+                &pfx,
+                &bnd,
+                &producer,
+                1,
+                "dispatch_intent",
+                700,
+                0,
+                0,
+            ))
+            .expect("observe intent");
+        assert!(journal.summary().unwrap().pending);
+        // Second intent while pending is refused.
+        assert!(journal
+            .observe(&journal_row(
+                &pfx,
+                &bnd,
+                &producer,
+                2,
+                "dispatch_intent",
+                700,
+                0,
+                0
+            ))
+            .is_none());
+        journal
+            .observe(&journal_row(
+                &pfx, &bnd, &producer, 1, "settled", 700, 600, 600,
+            ))
+            .expect("observe settled");
+
+        // Separate journal rejects a settled row whose reserved_tokens differs from its intent.
+        let mut mismatch = ModelJournal::new(bnd.clone(), pfx.clone());
+        mismatch
+            .observe(&journal_row(
+                &pfx,
+                &bnd,
+                &producer,
+                1,
+                "dispatch_intent",
+                700,
+                0,
+                0,
+            ))
+            .expect("observe intent");
+        assert!(mismatch
+            .observe(&journal_row(
+                &pfx, &bnd, &producer, 1, "settled", 999, 600, 600
+            ))
+            .is_none());
+
+        // Attempt 2: standalone voided attempt without prior intent advances ordinal with 0 tokens.
+        journal
+            .observe(&journal_row(&pfx, &bnd, &producer, 2, "voided", 0, 0, 600))
+            .expect("observe standalone voided");
+
+        // Different producer mid-journal is refused.
+        assert!(journal
+            .observe(&journal_row(
+                &pfx,
+                &bnd,
+                &"c".repeat(32),
+                3,
+                "voided",
+                0,
+                0,
+                600
+            ))
+            .is_none());
+
+        assert!(journal.distinct_producer(&"c".repeat(32)));
+        assert!(!journal.distinct_producer(&producer));
+        assert!(journal.matches_prefix(2, 600));
+        assert!(journal.finish(&evidence));
+    }
+
+    #[test]
+    fn from_terminal_validates_publish_stage_and_rejects_unconfirmed_rows() {
+        let mut terminal = sample_ideation_run();
+        terminal["checkpoint"]["stages"]["evaluate"] = stage_entry(STAGES[3].1, STAGES[3].2, 400);
+        terminal["checkpoint"]["stages"]["publish"] = json!({
+            "ok": true,
+            "checkpoint_version": "research-artifacts-v1",
+            "checkpoint_contract": "bf71544bbf13379ef2353dee5538d0c35198921682a62bf71f551b422c1f4147",
+            "artifact": {"confirmed": true, "rows": 2},
+        });
+        terminal["result"] = json!({"usage": {"total": {"total_tokens": 1000}}});
+
+        let ev = PublicationEvidence::from_terminal(&terminal, test_hash)
+            .expect("valid terminal evidence");
+        assert_eq!(ev.total_tokens, 1000);
+        assert!(!ev.has_review_transition());
+
+        terminal["checkpoint"]["stages"]["publish"]["artifact"]["rows"] = json!(1);
+        assert!(PublicationEvidence::from_terminal(&terminal, test_hash).is_none());
+    }
+}

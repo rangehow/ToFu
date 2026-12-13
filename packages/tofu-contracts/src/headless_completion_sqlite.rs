@@ -206,3 +206,175 @@ pub fn replay(payload: &Map<String, Value>) -> bool {
             .get("include_metadata")
             .is_none_or(Value::is_boolean)
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn tid() -> String {
+        format!("task_{}", "b".repeat(24))
+    }
+
+    fn aid() -> String {
+        format!("agent_{}", "c".repeat(24))
+    }
+
+    #[test]
+    fn blocking_streaming_and_free_agent_checkpoints_enforce_scope_and_phase() {
+        let task = tid();
+        let start_val = json!({
+            RECORD_SCOPE: true,
+            "task_id": task,
+            "user_id": 7,
+            "conv_id": "",
+            "created_at": 100,
+            "completed_at": 0,
+            "messages_snapshot": [],
+            "metadata": {"model": "gpt-5"},
+            "status": "running",
+        });
+        let start_payload = json!({
+            CHECKPOINT_SCOPE: true,
+            "key": task,
+            "user_id": 7,
+            "guard_contract": "tofu.task-results.checkpoint.guard/v1",
+            "expected_version": 0,
+            "value": start_val,
+            "headless_event": {"taskId": task, "type": "start", "seq": 1, "model": "gpt-5"},
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(checkpoint(&start_payload, 7));
+        assert!(!checkpoint(&start_payload, 8));
+
+        // Blocking completion done at version 1 requires seq == 2 and matching usage/finishReason.
+        let done_payload = json!({
+            CHECKPOINT_SCOPE: true,
+            "key": task,
+            "user_id": 7,
+            "guard_contract": "tofu.task-results.checkpoint.guard/v1",
+            "expected_version": 1,
+            "value": {
+                RECORD_SCOPE: true,
+                "task_id": task,
+                "user_id": 7,
+                "conv_id": "",
+                "created_at": 100,
+                "completed_at": 200,
+                "messages_snapshot": [],
+                "metadata": {"model": "gpt-5", "finishReason": "stop"},
+                "status": "done",
+                "content": "hello",
+                "usage": {"total_tokens": 10},
+            },
+            "headless_event": {
+                "taskId": task,
+                "type": "done",
+                "seq": 2,
+                "content": "hello",
+                "usage": {"total_tokens": 10},
+                "finishReason": "stop",
+            },
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(checkpoint(&done_payload, 7));
+
+        // Blocking mode refuses seq > 2; streaming mode allows seq > 2 and aborted at version 2.
+        let mut seq3_blocking = done_payload.clone();
+        seq3_blocking["headless_event"]["seq"] = json!(3);
+        assert!(!checkpoint(&seq3_blocking, 7));
+
+        let mut seq3_streaming = seq3_blocking;
+        seq3_streaming["value"][STREAM_RECORD_SCOPE] = json!(true);
+        assert!(checkpoint(&seq3_streaming, 7));
+        assert!(owns_stream(&seq3_streaming["value"], &task, 7));
+        assert!(!owns_stream(&seq3_streaming["value"], &task, 8));
+
+        // Free agent requires `agent_` prefix and cannot combine with streaming.
+        let agent = aid();
+        let free_agent = json!({
+            CHECKPOINT_SCOPE: true,
+            "key": agent,
+            "user_id": 7,
+            "guard_contract": "tofu.task-results.checkpoint.guard/v1",
+            "expected_version": 0,
+            "value": {
+                RECORD_SCOPE: true,
+                FREE_AGENT_RECORD_SCOPE: true,
+                "task_id": agent,
+                "user_id": 7,
+                "conv_id": "",
+                "created_at": 100,
+                "completed_at": 0,
+                "messages_snapshot": [],
+                "metadata": {"model": "gpt-5"},
+                "status": "running",
+            },
+            "headless_event": {"taskId": agent, "type": "start", "seq": 1, "model": "gpt-5"},
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(checkpoint(&free_agent, 7));
+        let mut bad_free = free_agent;
+        bad_free["value"][STREAM_RECORD_SCOPE] = json!(true);
+        assert!(!checkpoint(&bad_free, 7));
+    }
+
+    #[test]
+    fn delta_stop_event_read_and_replay_guards_reject_extra_fields_and_bad_scopes() {
+        let task = tid();
+        let d = json!({
+            DELTA_SCOPE: true,
+            "task_id": task,
+            "user_id": 7,
+            "sequence": 2,
+            "event": {"taskId": task, "seq": 2, "type": "delta", "content": "chunk"},
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(delta(&d, 7));
+        assert!(!delta(&d, 8));
+
+        let mut bad_seq = d;
+        bad_seq.insert("sequence".into(), json!(1));
+        bad_seq["event"]["seq"] = json!(1);
+        assert!(!delta(&bad_seq, 7));
+
+        let stop_cmd = json!({STOP_SCOPE: true, "task_id": task, "user_id": 7, "source": "user"})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(stop(&stop_cmd, 7, true));
+        assert!(!stop(&stop_cmd, 7, false));
+        let stop_query = json!({STOP_SCOPE: true, "task_id": task, "user_id": 7})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(stop(&stop_query, 7, false));
+        assert!(!stop(&stop_query, 7, true));
+
+        let read_page = json!({EVENTS_SCOPE: true, "task_id": task, "user_id": 7, "after_sequence": 1, "limit": 50})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(event_read(&read_page, true));
+        assert!(!event_read(&read_page, false));
+
+        let replay_ok =
+            json!({REPLAY_SCOPE: true, "key": task, "user_id": 7, "include_metadata": true})
+                .as_object()
+                .unwrap()
+                .clone();
+        assert!(replay(&replay_ok));
+        let mut replay_bad = replay_ok;
+        replay_bad.insert("include_metadata".into(), json!("yes"));
+        assert!(!replay(&replay_bad));
+    }
+}

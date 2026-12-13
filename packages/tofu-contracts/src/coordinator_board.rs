@@ -215,3 +215,170 @@ pub fn already_indexed(stored: &Value, delta: &Value) -> Result<bool, &'static s
     }
     Ok(stored_revision >= delta_revision)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex32(ch: char) -> String {
+        std::iter::repeat_n(ch, 32).collect()
+    }
+
+    fn sample_scope(binding_revision: u64, coordinator: &str) -> ReportScope {
+        ReportScope {
+            owner: 7,
+            project_path: "/repo".into(),
+            coordinator_id: coordinator.into(),
+            binding_revision,
+        }
+    }
+
+    fn sample_head(scope: &ReportScope, revision: u64, updated_at: u64) -> Value {
+        json!({
+            "scope": scope,
+            "board": {
+                "revision": revision,
+                "updatedAt": updated_at,
+                "summary": "In progress",
+                "tasks": [{"title": "Task A", "status": "pending"}],
+            },
+            "taskKeys": [hex32('a')],
+            "historyDelta": [{
+                "scope": scope,
+                "key": hex32('a'),
+                "changedRevision": revision,
+                "title": "Task A",
+            }]
+        })
+    }
+
+    fn sample_write(
+        scope: &ReportScope,
+        expected_version: u64,
+        revision: u64,
+        updated_at: u64,
+    ) -> Write {
+        Write {
+            scope: scope.clone(),
+            turn_id: "turn-1".into(),
+            attempt_id: "att-1".into(),
+            task_id: "task-1".into(),
+            worker_claim: WorkerClaim {
+                worker_id: "w-1".into(),
+                fencing_token: 3,
+            },
+            expected_version,
+            head: sample_head(scope, revision, updated_at),
+        }
+    }
+
+    #[test]
+    fn payload_parsing_validation_and_keys_enforce_exact_scope() {
+        assert!(!namespace().is_empty());
+        assert!(!history_namespace().is_empty());
+
+        let scope = sample_scope(2, "coordinator-1");
+        let hkey = head_key(&scope, |s| format!("h{}", s.len()));
+        let prefix = history_prefix(&scope, |s| format!("p{}", s.len()));
+        assert!(prefix.starts_with("7:p"));
+
+        let write = sample_write(&scope, 0, 1, 1000);
+        assert!(write.valid());
+
+        let payload = json!({
+            "namespace": namespace(),
+            "key": hkey,
+            "user_id": 7,
+            "expected_version": 0,
+            WRITE: write,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let parsed = from_payload(&payload, |s| format!("h{}", s.len())).expect("valid payload");
+        assert_eq!(json!(parsed.scope), json!(scope));
+
+        // Wrong owner rejected.
+        let mut wrong_owner = payload;
+        wrong_owner.insert("user_id".into(), json!(8));
+        assert!(from_payload(&wrong_owner, |s| format!("h{}", s.len())).is_none());
+
+        // Duplicate taskKeys or changedRevision > board.revision invalidates Write.
+        let mut dup_keys = sample_write(&scope, 0, 1, 1000);
+        dup_keys.head["board"]["tasks"] = json!([{"title": "A"}, {"title": "B"}]);
+        dup_keys.head["taskKeys"] = json!([hex32('a'), hex32('a')]);
+        assert!(!dup_keys.valid());
+
+        let mut future_delta = sample_write(&scope, 0, 1, 1000);
+        future_delta.head["historyDelta"][0]["changedRevision"] = json!(2);
+        assert!(!future_delta.valid());
+    }
+
+    #[test]
+    fn prior_scope_enforces_monotonic_revisions_timestamps_and_binding_generations() {
+        let scope1 = sample_scope(2, "coordinator-1");
+        let first = sample_write(&scope1, 0, 1, 1000);
+        assert!(first.prior_scope(&Value::Null, 0).unwrap().is_none());
+        assert_eq!(first.prior_scope(&Value::Null, 1).err(), Some(CONFLICT));
+
+        // Second write under same binding requires revision == prev + 1 and strictly higher updatedAt.
+        let second = sample_write(&scope1, 1, 2, 1001);
+        assert_eq!(
+            json!(second.prior_scope(&first.head, 1).unwrap()),
+            json!(Some(scope1.clone()))
+        );
+
+        let same_time = sample_write(&scope1, 1, 2, 1000);
+        assert_eq!(same_time.prior_scope(&first.head, 1).err(), Some(CONFLICT));
+
+        let skipped_rev = sample_write(&scope1, 1, 3, 1001);
+        assert_eq!(
+            skipped_rev.prior_scope(&first.head, 1).err(),
+            Some(CONFLICT)
+        );
+
+        // Newer binding_revision resets board revision to 1 and allows a new coordinator.
+        let scope2 = sample_scope(3, "coordinator-2");
+        let rebind = sample_write(&scope2, 1, 1, 900);
+        assert_eq!(
+            json!(rebind.prior_scope(&first.head, 1).unwrap()),
+            json!(Some(scope1))
+        );
+
+        // Regressing binding_revision is refused.
+        let old_binding = sample_write(&sample_scope(1, "coordinator-0"), 1, 1, 2000);
+        assert_eq!(
+            old_binding.prior_scope(&first.head, 1).err(),
+            Some(CONFLICT)
+        );
+    }
+
+    #[test]
+    fn already_indexed_ignores_display_translation_and_rejects_divergent_same_revision() {
+        let scope = sample_scope(2, "coordinator-1");
+        let delta = json!({
+            "scope": scope,
+            "key": hex32('a'),
+            "changedRevision": 3,
+            "title": "Task A",
+        });
+
+        assert!(!already_indexed(&Value::Null, &delta).unwrap());
+
+        let mut same_with_translation = delta.clone();
+        same_with_translation["translation"] = json!("任务A");
+        assert!(already_indexed(&same_with_translation, &delta).unwrap());
+
+        let mut newer = delta.clone();
+        newer["changedRevision"] = json!(4);
+        assert!(already_indexed(&newer, &delta).unwrap());
+
+        let mut older = delta.clone();
+        older["changedRevision"] = json!(2);
+        assert!(!already_indexed(&older, &delta).unwrap());
+
+        let mut divergent = delta.clone();
+        divergent["title"] = json!("Mutated");
+        assert_eq!(already_indexed(&divergent, &delta).unwrap_err(), CONFLICT);
+    }
+}

@@ -1009,3 +1009,185 @@ pub fn build_deck_quality_summary(
         "issues": quality_issues,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_object_closes_and_outline_json_classify_truncation_missing_and_valid_replies() {
+        assert!(json_object_closes(r#"{"a": "brace } inside string"}"#, 0));
+        assert!(!json_object_closes(r#"{"a": [1, 2"#, 0));
+
+        let ok = outline_json(r#"prefix {"title":"Demo","pages":[]} suffix"#, &json!({}))
+            .expect("valid json");
+        assert_eq!(ok["title"], json!("Demo"));
+
+        let cut_reason = outline_json(
+            r#"{"title":"Demo"}"#,
+            &json!({"finish_reason": "length", "completion_tokens": 4096}),
+        )
+        .unwrap_err();
+        assert_eq!(cut_reason.error_type, "ValueError");
+        assert!(
+            cut_reason.message.contains("cut off at the output limit")
+                && cut_reason.message.contains("4096 completion tokens"),
+            "{}",
+            cut_reason.message
+        );
+
+        let unclosed = outline_json(r#"{"title":"Demo""#, &json!({})).unwrap_err();
+        assert_eq!(unclosed.error_type, "ValueError");
+        assert!(
+            unclosed.message.contains("before its JSON closed"),
+            "{}",
+            unclosed.message
+        );
+
+        let no_json = outline_json("plain prose without braces", &json!({})).unwrap_err();
+        assert_eq!(no_json.error_type, "ValueError");
+        assert_eq!(no_json.message, "outline reply has no JSON object");
+    }
+
+    #[test]
+    fn outline_candidate_scoring_and_error_checks_enforce_page_count_and_material_citations() {
+        let research = json!({
+            "as_of": "2026-12-01",
+            "cards": [{"id": "S1", "point": "Web fact 42"}],
+            "material_cards": [{"id": "M1", "kind": "material", "point": "Latency drops 35%"}]
+        });
+        let raw = json!({
+            "title": "Latency Study",
+            "scenario": "unknown-scenario",
+            "pages": [
+                {"pageType": "cover", "key_message": "Latency Study", "layout_archetype": "full-bleed-hero", "visual_modality": "hero-image", "content_notes": "Overview"},
+                {"pageType": "content", "key_message": "Latency drops 35%", "layout_archetype": "metric-focus", "visual_modality": "native-chart", "content_notes": "Measured drop [M1] and [S1]"},
+                {"pageType": "final", "key_message": "Adopt v2", "layout_archetype": "closing-resolve", "visual_modality": "minimal-type", "content_notes": "Summary"}
+            ]
+        })
+        .to_string();
+
+        let cand = outline_candidate(
+            &raw,
+            "Fallback",
+            &research,
+            10,
+            &json!({}),
+            &["academic-research".to_string()],
+            "academic-research",
+        )
+        .expect("valid candidate");
+        assert_eq!(cand["scenario"], json!("academic-research"));
+        assert_eq!(cand["pages"][1]["sources"].as_array().unwrap().len(), 2);
+
+        let check = outline_errors_core(&research, &cand);
+        assert_eq!(check["errors"], json!([]));
+        assert_eq!(check["cited_ids"], json!(["S1"]));
+
+        // Removing material citation from content page triggers uncited error.
+        let mut uncited = cand.clone();
+        uncited["pages"][1]["sources"] = json!([]);
+        let bad_check = outline_errors_core(&research, &uncited);
+        assert!(
+            bad_check["errors"][0]
+                .as_str()
+                .unwrap()
+                .contains("content pages [2] cite no supplied-material evidence"),
+            "{bad_check}"
+        );
+
+        // Repeated consecutive layouts reduce outline_score vs varied layouts.
+        let varied_score = outline_score(&cand);
+        let mut repeated = cand.clone();
+        repeated["pages"][0]["layout_archetype"] = json!("metric-focus");
+        repeated["pages"][2]["layout_archetype"] = json!("metric-focus");
+        assert!(varied_score > outline_score(&repeated));
+
+        // Too few pages fails closed with exact ValueError.
+        let too_short = outline_candidate(
+            r#"{"title":"Tiny","pages":[{"pageType":"cover","key_message":"Only one"}]}"#,
+            "T",
+            &research,
+            10,
+            &json!({}),
+            &[],
+            "general",
+        )
+        .unwrap_err();
+        assert_eq!(too_short.error_type, "ValueError");
+        assert!(
+            too_short.message.contains("outline has 1 pages"),
+            "{}",
+            too_short.message
+        );
+    }
+
+    #[test]
+    fn gates_dropped_numbers_safe_name_and_quality_summary_enforce_release_contracts() {
+        assert_eq!(
+            gate_author(&json!({"page_files": []})),
+            vec!["author produced zero pages"]
+        );
+        let fb_err = gate_author(&json!({
+            "page_files": ["p1", "p2"],
+            "total": 2,
+            "authored": 1,
+            "fallback_pages": [2],
+            "fallback_findings": ["invalid yaml"]
+        }));
+        assert_eq!(fb_err.len(), 1);
+        assert!(
+            fb_err[0].contains("1 of 2 pages used a fallback (pages 2)"),
+            "{}",
+            fb_err[0]
+        );
+
+        assert!(gate_render(3, &json!({"skipped": true})).is_empty());
+        let render_errs = gate_render(3, &json!({"previews": ["a"], "failed": ["b"]}));
+        assert_eq!(render_errs.len(), 2);
+        assert!(render_errs[0].contains("1 preview page(s) failed"));
+        assert!(render_errs[1].contains("render produced 1 of 3 page previews"));
+
+        let layout_errs = gate_layout_qa(&json!({
+            "ran": true,
+            "ok": false,
+            "findings": [{"message": "overflow on p1"}]
+        }));
+        assert_eq!(layout_errs.len(), 1);
+        assert!(
+            layout_errs[0].contains("overflow on p1"),
+            "{}",
+            layout_errs[0]
+        );
+
+        let vis_errs = gate_visual_qa(&json!({
+            "remaining": [{"severity": "blocker", "issue": "clipped title"}]
+        }));
+        assert_eq!(vis_errs.len(), 1);
+        assert!(vis_errs[0].contains("clipped title"), "{}", vis_errs[0]);
+
+        // dropped_numbers reports seed numbers removed without feedback mention.
+        let seed =
+            json!({"elements": [{"elementType": "text", "content": {"text": "42.5% vs 18.2%"}}]});
+        let repaired =
+            json!({"elements": [{"elementType": "text", "content": {"text": "42.5% only"}}]});
+        assert_eq!(
+            dropped_numbers(&seed, &repaired, "tighten copy"),
+            vec!["18.2"]
+        );
+        assert!(dropped_numbers(&seed, &repaired, "remove 18.2 as out of scope").is_empty());
+
+        assert_eq!(safe_name("  Q4: Launch / Plan?  "), "Q4_Launch_Plan_");
+        assert_eq!(safe_name("   "), "deck");
+
+        let summary = build_deck_quality_summary(
+            &json!({"fallback_pages": [2]}),
+            &json!({"degraded": true, "reason": "search offline"}),
+            &json!({"ran": false}),
+            &json!({"ran": true, "unreviewed": 1, "coherenceReviewed": false}),
+        );
+        assert_eq!(summary["degraded"], json!(true));
+        let issues = summary["issues"].as_array().unwrap();
+        assert_eq!(issues.len(), 5);
+    }
+}

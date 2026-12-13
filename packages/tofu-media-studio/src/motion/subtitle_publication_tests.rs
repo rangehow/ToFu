@@ -56,7 +56,9 @@ impl Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if self.0.exists() {
+            fs::remove_dir_all(&self.0).expect("cleanup subtitle job dir");
+        }
     }
 }
 

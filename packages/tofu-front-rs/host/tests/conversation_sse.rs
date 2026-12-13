@@ -512,7 +512,7 @@ async fn multiplexed_initial_sync_resume_error_isolation_and_headers() {
         1,
         "alpha",
         vec![
-            // Probe (limit=1)
+            // Page 1 (combined initial ownership probe + first page load)
             Ok(Some(json!({
                 "head": 2,
                 "events": [change_event("alpha", 1, 8)],
@@ -521,14 +521,15 @@ async fn multiplexed_initial_sync_resume_error_isolation_and_headers() {
                 "headDigest": digest_for(2),
                 "changeDigests": [digest_for(1)],
             }))),
-            // Page 1
+            // Page 2 (continuation after syncSeq 1)
             Ok(Some(json!({
                 "head": 2,
-                "events": [change_event("alpha", 1, 8), change_event("alpha", 2, 8)],
+                "events": [change_event("alpha", 2, 8)],
                 "hasMore": false,
                 "authorityEpoch": EPOCH_A,
+                "anchorDigest": digest_for(1),
                 "headDigest": digest_for(2),
-                "changeDigests": [digest_for(1), digest_for(2)],
+                "changeDigests": [digest_for(2)],
             }))),
         ],
     );
@@ -929,7 +930,7 @@ async fn heartbeat_degraded_wedge_recovery_and_generation_supersession() {
         ],
     );
 
-    let (address, _sse) = start_sse_host(
+    let (address, sse) = start_sse_host(
         AuthMode::Open,
         HashMap::new(),
         store.clone(),
@@ -937,19 +938,59 @@ async fn heartbeat_degraded_wedge_recovery_and_generation_supersession() {
     )
     .await;
 
-    // 1. Degraded heartbeat followed by healthy heartbeat on recovery.
+    // 1. Initial empty page confirms idle subscription, then a wake hitting
+    //    transient `database_timeout` emits a degraded heartbeat followed by
+    //    a healthy heartbeat once storage recovers.
     let streams_g1 = json!([{"conversationId": "idle-conv", "streamGeneration": 2}]);
     let (mut tcp1, status1, _headers, mut body1) =
         open_sse(address, &mux_path(&streams_g1, ""), &[]).await;
     assert_eq!(status1, 200);
-    let text = read_until_contains(
+    let _ = read_until_contains(
         &mut tcp1,
         &mut body1,
         "\"degraded\":false",
         Duration::from_secs(3),
     )
     .await;
-    let frames = parse_sse_frames(&text, true);
+    sse.broker()
+        .invalidate(Some(&[(1, "idle-conv".to_owned())]));
+    let text = read_until_contains(
+        &mut tcp1,
+        &mut body1,
+        "\"degraded\":true",
+        Duration::from_secs(3),
+    )
+    .await;
+    // Wait for the post-recovery healthy heartbeat after the degraded one.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut frames = parse_sse_frames(&text, true);
+    loop {
+        let degraded_pos = frames
+            .iter()
+            .position(|f| f.event == "sync.heartbeat" && f.data["degraded"] == true);
+        let recovered = degraded_pos.is_some_and(|idx| {
+            frames[idx + 1..]
+                .iter()
+                .any(|f| f.event == "sync.heartbeat" && f.data["degraded"] == false)
+        });
+        if recovered {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected healthy heartbeat after degraded heartbeat: {frames:?}"
+        );
+        let mut chunk = [0u8; 4096];
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let read = tokio::time::timeout(rem, tcp1.read(&mut chunk))
+            .await
+            .expect("timed out waiting for recovery heartbeat")
+            .unwrap();
+        assert!(read > 0, "EOF before recovery heartbeat: {frames:?}");
+        body1.extend_from_slice(&chunk[..read]);
+        let decoded = String::from_utf8_lossy(&decode_chunked(&body1)).into_owned();
+        frames = parse_sse_frames(&decoded, true);
+    }
     assert!(
         frames
             .iter()
@@ -958,6 +999,7 @@ async fn heartbeat_degraded_wedge_recovery_and_generation_supersession() {
     );
     let healthy = frames
         .iter()
+        .rev()
         .find(|f| f.event == "sync.heartbeat" && f.data["degraded"] == false)
         .expect("expected healthy heartbeat");
     assert_eq!(

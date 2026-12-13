@@ -284,3 +284,155 @@ pub fn expand_subflows(
     layout(&mut result);
     Ok(result)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noop_layout(_: &mut Value) {}
+
+    #[test]
+    fn subflow_scope_and_isolated_passthrough_leave_graph_unchanged() {
+        assert_eq!(
+            subflow_scope(&json!({"params": {"scope": "isolated"}})),
+            "isolated"
+        );
+        assert_eq!(
+            subflow_scope(&json!({"params": {"scope": "inline"}})),
+            "inline"
+        );
+        assert_eq!(subflow_scope(&json!({})), "inline");
+
+        let isolated = json!({
+            "schema": SCHEMA_ID,
+            "name": "parent",
+            "nodes": [
+                {"id": "s", "type": "control", "kind": "start"},
+                {"id": "sub", "type": "subflow", "params": {"scope": "isolated", "ref": "child"}},
+                {"id": "e", "type": "control", "kind": "stop"},
+            ],
+            "edges": [{"from": "s", "to": "sub"}, {"from": "sub", "to": "e"}],
+        });
+        let out =
+            expand_subflows(&isolated, &Map::new(), 0, &noop_layout).expect("isolated unchanged");
+        assert_eq!(out, isolated);
+    }
+
+    #[test]
+    fn expands_inline_ref_splices_passthrough_and_preserves_branch_edge_order() {
+        // Child with a branch node whose first edge goes to stop and second edge goes to an inner barrier.
+        let child_branch = json!({
+            "nodes": [
+                {"id": "cs", "type": "control", "kind": "start"},
+                {"id": "br", "type": "control", "kind": "branch"},
+                {"id": "alt", "type": "control", "kind": "barrier"},
+                {"id": "ce", "type": "control", "kind": "stop"},
+            ],
+            "edges": [
+                {"from": "cs", "to": "br"},
+                {"from": "br", "to": "ce"},
+                {"from": "br", "to": "alt"},
+                {"from": "alt", "to": "ce"},
+            ]
+        });
+        let parent = json!({
+            "name": "with-branch-subflow",
+            "nodes": [
+                {"id": "s", "type": "control", "kind": "start"},
+                {"id": "sf", "type": "subflow", "params": {"ref": "branch_child"}},
+                {"id": "e", "type": "control", "kind": "stop"},
+            ],
+            "edges": [
+                {"from": "s", "to": "sf"},
+                {"from": "sf", "to": "e"},
+            ]
+        });
+        let mut refs = Map::new();
+        refs.insert("branch_child".into(), child_branch);
+
+        let layout_called = std::sync::atomic::AtomicBool::new(false);
+        let expanded = expand_subflows(&parent, &refs, 0, &|val| {
+            layout_called.store(true, std::sync::atomic::Ordering::SeqCst);
+            val["laidOut"] = json!(true);
+        })
+        .expect("branch subflow expands");
+        assert!(layout_called.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(expanded["schema"], SCHEMA_ID);
+        assert_eq!(expanded["laidOut"], true);
+
+        let node_ids: Vec<&str> = expanded["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(node_ids, vec!["s", "sf/br", "sf/alt", "e"]);
+
+        // Authored branch order preserved: sf/br -> e comes BEFORE sf/br -> sf/alt.
+        let br_targets: Vec<&str> = expanded["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["from"] == "sf/br")
+            .map(|e| e["to"].as_str().unwrap())
+            .collect();
+        assert_eq!(br_targets, vec!["e", "sf/alt"]);
+
+        // Empty start->stop inline subflow splices a synthetic barrier node.
+        let empty_child = json!({
+            "nodes": [
+                {"id": "cs", "type": "control", "kind": "start"},
+                {"id": "ce", "type": "control", "kind": "stop"},
+            ],
+            "edges": [{"from": "cs", "to": "ce"}],
+        });
+        let passthrough_parent = json!({
+            "nodes": [
+                {"id": "s", "type": "control", "kind": "start"},
+                {"id": "p", "type": "subflow", "params": {"definition": empty_child}},
+                {"id": "e", "type": "control", "kind": "stop"},
+            ],
+            "edges": [{"from": "s", "to": "p"}, {"from": "p", "to": "e"}],
+        });
+        let spliced = expand_subflows(&passthrough_parent, &Map::new(), 0, &noop_layout)
+            .expect("empty subflow splices passthrough barrier");
+        let ids: Vec<&str> = spliced["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["s", "p/cs", "e"]);
+        assert_eq!(
+            spliced["edges"],
+            json!([{"from": "s", "to": "p/cs"}, {"from": "p/cs", "to": "e"}])
+        );
+    }
+
+    #[test]
+    fn refuses_depth_overflow_unresolved_and_invalid_references() {
+        let simple = json!({"nodes": [], "edges": []});
+        assert!(matches!(
+            expand_subflows(&simple, &Map::new(), MAX_SUBFLOW_DEPTH + 1, &noop_layout),
+            Err(SubflowExpansionError::Depth)
+        ));
+
+        let with_ref = json!({
+            "nodes": [{"id": "sf", "type": "subflow", "params": {"ref": "missing"}}],
+            "edges": []
+        });
+        assert!(matches!(
+            expand_subflows(&with_ref, &Map::new(), 0, &noop_layout),
+            Err(SubflowExpansionError::UnresolvedReference { ref node, ref reference })
+                if node == "sf" && reference == "missing"
+        ));
+
+        let mut bad_refs = Map::new();
+        bad_refs.insert("missing".into(), json!("not-an-object"));
+        assert!(matches!(
+            expand_subflows(&with_ref, &bad_refs, 0, &noop_layout),
+            Err(SubflowExpansionError::InvalidReference { ref node, ref reference })
+                if node == "sf" && reference == "missing"
+        ));
+    }
+}

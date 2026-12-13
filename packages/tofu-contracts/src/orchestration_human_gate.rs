@@ -275,3 +275,221 @@ impl HumanGateDecision {
         self.final_text().map(|_| terminal)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::hash::{Hash, Hasher};
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn test_digest(bytes: &[u8]) -> String {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut h);
+        format!("{:016x}{:016x}", h.finish(), bytes.len())
+    }
+
+    fn canonical_hash(mut val: Value) -> String {
+        val.sort_all_objects();
+        test_digest(&serde_json::to_vec(&val).unwrap())
+    }
+
+    fn sample_opening(mode: &str, expires_at: f64) -> (HumanGateOpening, Value, String) {
+        let gate = json!({"id": "h1", "type": "control", "kind": "human"});
+        let def_val = json!({"nodes": [gate]});
+        let def_map = def_val.as_object().unwrap().clone();
+        let input = "review deploy";
+        let context = "Approve production push?";
+        let def_hash = canonical_hash(def_val.clone());
+        let input_hash = canonical_hash(json!(input));
+        let effect_hash = canonical_hash(json!([gate, context]));
+        let req_id = format!("dg.run-1.{}", "a".repeat(32));
+
+        let events = vec![
+            json!({
+                "type": "execution_journal_start",
+                "parent_run_id": "",
+                "continuation": false,
+                "definition_hash": def_hash,
+                "input_hash": input_hash,
+            }),
+            json!({"type": "execution_journal_ready", "seed_count": 0}),
+            json!({"type": "flow_start"}),
+            json!({"type": "execution_effect_started", "kind": "human", "key": "h1:0", "input_hash": effect_hash}),
+            json!({
+                "type": "human_request",
+                "request_id": req_id,
+                "node_id": "h1",
+                "mode": mode,
+                "continuation": {
+                    "key": "h1:0",
+                    "input_hash": effect_hash,
+                    "expires_at": expires_at,
+                    "context": context,
+                }
+            }),
+        ];
+        (
+            HumanGateOpening {
+                definition: def_map,
+                events,
+                first_edge_branch: false,
+            },
+            def_val,
+            req_id,
+        )
+    }
+
+    #[test]
+    fn opening_validates_hashes_request_id_and_mode_deadlines() {
+        let (opening, _, req_id) = sample_opening("approve", 2000.0);
+        assert_eq!(
+            opening.request_id("run-1", "review deploy", test_digest),
+            Some(req_id.as_str())
+        );
+        // Wrong run_id or tampered input rejected.
+        assert_eq!(
+            opening.request_id("run-2", "review deploy", test_digest),
+            None
+        );
+        assert_eq!(opening.request_id("run-1", "tampered", test_digest), None);
+
+        // Input mode requires deadline == 0.0; approve mode requires deadline > 0.0.
+        let (input_ok, _, input_req) = sample_opening("input", 0.0);
+        assert_eq!(
+            input_ok.request_id("run-1", "review deploy", test_digest),
+            Some(input_req.as_str())
+        );
+        let (input_bad, _, _) = sample_opening("input", 100.0);
+        assert_eq!(
+            input_bad.request_id("run-1", "review deploy", test_digest),
+            None
+        );
+        let (approve_bad, _, _) = sample_opening("approve", 0.0);
+        assert_eq!(
+            approve_bad.request_id("run-1", "review deploy", test_digest),
+            None
+        );
+
+        // same_branch_events ignores seq differences.
+        assert!(same_branch_events(
+            &[json!({"type": "branch_pick", "edge": "a"})],
+            &[json!({"type": "branch_pick", "edge": "a", "seq": 9})]
+        ));
+    }
+
+    #[test]
+    fn decision_terminal_status_covers_approve_reject_answer_owner_cancel_and_legacy_expiry() {
+        let (opening, def_val, req_id) = sample_opening("approve", 2000.0);
+        let eff_hash = opening.events[3]["input_hash"].as_str().unwrap().to_owned();
+        let page = json!({
+            "caught_up": true,
+            "cursor_reset": false,
+            "next_cursor": 5,
+            "events": opening.events,
+        });
+
+        let make_decision = |answer: Value,
+                             resolution: &str,
+                             aborted: bool,
+                             expired: bool,
+                             owner_cancel: bool,
+                             legacy_expiry: bool,
+                             cursor: u64| HumanGateDecision {
+            source_created_at: 100,
+            source_cursor: cursor,
+            request_id: req_id.clone(),
+            mode: "approve".into(),
+            answer: answer.clone(),
+            first_edge_branch: false,
+            legacy_expiry,
+            owner_cancel,
+            events: vec![
+                json!({
+                    "type": "execution_effect_completed",
+                    "kind": "human",
+                    "key": "h1:0",
+                    "input_hash": eff_hash,
+                    "decision_request_id": req_id,
+                    "decision_answer": answer,
+                    "continuation_claim": "claim-1",
+                    "result": {"aborted": aborted, "context": "Approve production push?"}
+                }),
+                json!({
+                    "type": "human_resolved",
+                    "request_id": req_id,
+                    "node_id": "h1",
+                    "mode": "approve",
+                    "resolution": resolution,
+                    "continuation_expired": expired,
+                    "cancelled_by_owner": owner_cancel,
+                }),
+                json!({
+                    "type": "flow_complete",
+                    "lifecycle_status": if aborted { "aborted" } else { "done" },
+                    "ok": !aborted,
+                }),
+            ],
+        };
+
+        // Approved before deadline -> "done".
+        let approved = make_decision(json!(true), "approved", false, false, false, false, 5);
+        assert_eq!(
+            approved.terminal_status(&def_val, &page, 1500.0),
+            Some("done")
+        );
+        assert_eq!(approved.final_text(), Some("Approve production push?"));
+
+        // Rejected before deadline -> "aborted".
+        let rejected = make_decision(json!(false), "rejected", true, false, false, false, 5);
+        assert_eq!(
+            rejected.terminal_status(&def_val, &page, 1500.0),
+            Some("aborted")
+        );
+
+        // Owner cancel before deadline -> "aborted"; with non-null answer refused.
+        let owner_cancelled = make_decision(Value::Null, "cancelled", true, false, true, false, 5);
+        assert_eq!(
+            owner_cancelled.terminal_status(&def_val, &page, 1500.0),
+            Some("aborted")
+        );
+        let bad_cancel = make_decision(json!(true), "cancelled", true, false, true, false, 5);
+        assert_eq!(bad_cancel.terminal_status(&def_val, &page, 1500.0), None);
+
+        // Automatic expiry at/after deadline -> "aborted"; before deadline refused.
+        let expired = make_decision(Value::Null, "cancelled", true, true, false, false, 5);
+        assert_eq!(expired.terminal_status(&def_val, &page, 1999.0), None);
+        assert_eq!(
+            expired.terminal_status(&def_val, &page, 2000.0),
+            Some("aborted")
+        );
+
+        // Legacy two-write expiry skips index 1 (`human_resolved`) in into_new_events.
+        let mut legacy_events = opening.events.clone();
+        legacy_events.push(json!({
+            "type": "human_resolved",
+            "continuation_expired": true,
+            "resolution": "cancelled",
+            "mode": "approve",
+            "request_id": req_id,
+            "node_id": "h1",
+        }));
+        assert!(legacy_expiry_pause(&legacy_events).is_some());
+        let legacy_page = json!({
+            "caught_up": true,
+            "cursor_reset": false,
+            "next_cursor": 6,
+            "events": legacy_events,
+        });
+        let legacy_dec = make_decision(Value::Null, "cancelled", true, true, false, true, 6);
+        assert_eq!(
+            legacy_dec.terminal_status(&def_val, &legacy_page, 2100.0),
+            Some("aborted")
+        );
+        let emitted: Vec<Value> = legacy_dec.into_new_events().collect();
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0]["type"], "execution_effect_completed");
+        assert_eq!(emitted[1]["type"], "flow_complete");
+    }
+}

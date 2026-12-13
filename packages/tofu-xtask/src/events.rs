@@ -733,7 +733,10 @@ mod tests {
             rust_value_type("None").unwrap(),
             ("serde_json::Value".into(), true)
         );
-        assert!(rust_value_type("float").is_err());
+        assert_eq!(
+            rust_value_type("float").unwrap_err(),
+            "unknown FieldSpec kind alternative: \"float\""
+        );
         assert_eq!(ts_type("int | number | None").unwrap(), "number | null");
     }
 }

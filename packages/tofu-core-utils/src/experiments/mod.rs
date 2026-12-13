@@ -239,5 +239,427 @@ mod tests {
         assert_eq!(validated["a/score"], json!(7.0));
         assert_eq!(validated["a/flag"], json!(true));
         assert_eq!(validated["a/missing"], Value::Null);
+
+        let err = service::validate_metric_values(&json!({
+            "values": {"a/bad": {"__nonfinite__": true}}
+        }))
+        .unwrap_err();
+        assert_eq!(err.error_type, "ExperimentPluginError");
+        assert!(err.message.contains("non-finite"));
+
+        let err = service::validate_metric_values(&json!({
+            "values": {"a/bad": "not-a-number"}
+        }))
+        .unwrap_err();
+        assert_eq!(err.error_type, "ExperimentPluginError");
+        assert!(err.message.contains("non-numeric"));
+    }
+
+    #[test]
+    fn registry_digest_provider_validation_registration_and_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("provider.py");
+        std::fs::write(&file, b"def run(): return 1\n").unwrap();
+        let digest = registry::implementation_digest(&json!({"path": file.to_str().unwrap()}))
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(digest.len(), 64);
+
+        let err = registry::implementation_digest(
+            &json!({"path": dir.path().join("missing.py").to_str().unwrap()}),
+        )
+        .unwrap_err();
+        assert_eq!(err.error_type, "FileNotFoundError");
+        let err = registry::implementation_digest(&json!({"path": dir.path().to_str().unwrap()}))
+            .unwrap_err();
+        assert_eq!(err.error_type, "IsADirectoryError");
+
+        // validate_provider covers strategy, metric, analyzer, plugin, and invalid rejections
+        assert_eq!(
+            registry::validate_provider(&json!({
+                "kind": "strategy",
+                "plugin_id": "tofu.demo",
+                "capability_id": "arm_a",
+                "version": "1.0.0",
+                "digest": digest,
+                "callbacks_callable": true,
+            }))
+            .unwrap(),
+            Value::Bool(true)
+        );
+        let err = registry::validate_provider(&json!({
+            "kind": "strategy",
+            "plugin_id": "tofu.demo",
+            "capability_id": "arm_a",
+            "version": "1.0.0",
+            "digest": digest,
+            "callbacks_callable": false,
+        }))
+        .unwrap_err();
+        assert!(err.message.contains("callbacks must be callable"));
+
+        assert_eq!(
+            registry::validate_provider(&json!({
+                "kind": "metric",
+                "plugin_id": "tofu.demo",
+                "capability_id": "cost.usd",
+                "version": "1.0.0",
+                "digest": digest,
+                "direction": "decrease",
+                "unit": "usd",
+                "extract_callable": true,
+            }))
+            .unwrap(),
+            Value::Bool(true)
+        );
+        let err = registry::validate_provider(&json!({
+            "kind": "metric",
+            "plugin_id": "tofu.demo",
+            "capability_id": "cost.usd",
+            "version": "1.0.0",
+            "digest": digest,
+            "direction": "sideways",
+            "unit": "usd",
+            "extract_callable": true,
+        }))
+        .unwrap_err();
+        assert!(err.message.contains("direction is unsupported"));
+
+        assert_eq!(
+            registry::validate_provider(&json!({
+                "kind": "analyzer",
+                "plugin_id": "tofu.demo",
+                "capability_id": "boot",
+                "version": "1.0.0",
+                "digest": digest,
+                "analyze_callable": true,
+            }))
+            .unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            registry::validate_provider(&json!({
+                "kind": "plugin",
+                "plugin_id": "tofu.demo",
+                "version": "1.0.0",
+                "providers": [{"plugin_id": "tofu.demo", "version": "1.0.0"}],
+            }))
+            .unwrap(),
+            Value::Bool(true)
+        );
+        let err = registry::validate_provider(&json!({
+            "kind": "plugin",
+            "plugin_id": "tofu.demo",
+            "version": "1.0.0",
+            "providers": [{"plugin_id": "other.plugin", "version": "1.0.0"}],
+        }))
+        .unwrap_err();
+        assert!(err.message.contains("identity must match"));
+
+        // registry_check_register accepts clean registration and refuses duplicate/existing conflicts
+        assert_eq!(
+            registry::registry_check_register(&json!({
+                "plugin_id": "tofu.demo",
+                "version": "1.0.0",
+                "strategy_keys": [["tofu.demo", "s1", "1.0.0"]],
+                "metric_keys": [["tofu.demo", "m1", "1.0.0"]],
+                "analyzer_keys": [["tofu.demo", "a1", "1.0.0"]],
+                "existing_plugins": [],
+                "existing_strategies": [],
+                "existing_metrics": [],
+                "existing_analyzers": [],
+            }))
+            .unwrap(),
+            Value::Bool(true)
+        );
+        let err = registry::registry_check_register(&json!({
+            "plugin_id": "tofu.demo",
+            "version": "1.0.0",
+            "strategy_keys": [["tofu.demo", "s1", "1.0.0"], ["tofu.demo", "s1", "1.0.0"]],
+        }))
+        .unwrap_err();
+        assert!(err.message.contains("duplicate capability"));
+
+        let err = registry::registry_check_register(&json!({
+            "plugin_id": "tofu.demo",
+            "version": "1.0.0",
+            "existing_plugins": [["tofu.demo", "1.0.0"]],
+        }))
+        .unwrap_err();
+        assert!(err.message.contains("already registered"));
+
+        let err = registry::registry_check_register(&json!({
+            "plugin_id": "tofu.demo",
+            "version": "2.0.0",
+            "metric_keys": [["tofu.demo", "m1", "2.0.0"]],
+            "existing_metrics": [["tofu.demo", "m1", "2.0.0"]],
+        }))
+        .unwrap_err();
+        assert!(err.message.contains("capability already registered"));
+
+        // registry_validate_version & registry_select_version exact/missing
+        assert_eq!(
+            registry::registry_validate_version(&json!({"version": null})).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            registry::registry_validate_version(&json!({"version": "1.2.3"})).unwrap(),
+            json!("1.2.3")
+        );
+        let err =
+            registry::registry_validate_version(&json!({"version": "bad version!"})).unwrap_err();
+        assert!(err.message.contains("version is invalid"));
+
+        assert_eq!(
+            registry::registry_select_version(&json!({
+                "kind": "strategy",
+                "plugin_id": "tofu.demo",
+                "capability_id": "s1",
+                "version": "2.0.0",
+                "available_versions": ["1.0.0", "2.0.0"],
+            }))
+            .unwrap(),
+            json!("2.0.0")
+        );
+        let err = registry::registry_select_version(&json!({
+            "kind": "strategy",
+            "plugin_id": "tofu.demo",
+            "capability_id": "s1",
+            "version": "3.0.0",
+            "available_versions": ["1.0.0"],
+        }))
+        .unwrap_err();
+        assert!(err.message.contains("unavailable"));
+
+        // registry_catalog sorts deterministically by (pluginId, version)
+        let cat = registry::registry_catalog(&json!({
+            "plugins": [
+                {"pluginId": "z.plug", "version": "1.0.0"},
+                {"pluginId": "a.plug", "version": "2.0.0"},
+                {"pluginId": "a.plug", "version": "1.0.0"},
+            ]
+        }))
+        .unwrap();
+        assert_eq!(cat["contractVersion"], "tofu.experiment-plugin-catalog/v1");
+        assert_eq!(cat["plugins"][0]["pluginId"], "a.plug");
+        assert_eq!(cat["plugins"][0]["version"], "1.0.0");
+        assert_eq!(cat["plugins"][2]["pluginId"], "z.plug");
+    }
+
+    #[test]
+    fn service_plans_provider_identity_and_assignment_lifecycle() {
+        let spec = sample_resolved_spec();
+        let digest = "a".repeat(64);
+
+        let app_plan = service::compile_application_plan(&json!({"spec": &spec})).unwrap();
+        assert_eq!(app_plan["strategies"].as_array().unwrap().len(), 2);
+
+        let metric_plan = service::compile_metric_plan(&json!({"spec": &spec})).unwrap();
+        assert_eq!(metric_plan["metrics"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            metric_plan["metrics"][0]["key"],
+            "tofu.context-cost/cost.usd"
+        );
+
+        assert_eq!(
+            service::check_provider_identity(&json!({
+                "reference": {"pluginVersion": "2.0.0", "implementationDigest": &digest},
+                "version": "2.0.0",
+                "implementation_digest": &digest,
+            }))
+            .unwrap(),
+            Value::Bool(true)
+        );
+        let err = service::check_provider_identity(&json!({
+            "reference": {"pluginVersion": "2.0.0", "implementationDigest": &digest},
+            "version": "2.0.0",
+            "implementation_digest": "b".repeat(64),
+        }))
+        .unwrap_err();
+        assert_eq!(err.error_type, "ExperimentPluginError");
+        assert!(err.message.contains("differs from resolved specification"));
+
+        let assigned = service::assign_experiment(&json!({
+            "spec": &spec, "owner_id": 7, "unit_id": "conv-abc", "validated": true
+        }))
+        .unwrap();
+        let applied = service::finalize_assignment(&json!({
+            "assignment": &assigned, "outcome": "applied", "now_ms": 1_700_000_000_000_i64
+        }))
+        .unwrap();
+        assert_eq!(applied["exposureStatus"], "applied");
+        assert_eq!(applied["exposedAt"], 1_700_000_000_000_i64);
+
+        let excluded = service::finalize_assignment(&json!({
+            "assignment": &assigned, "outcome": "excluded", "reason": "request_override"
+        }))
+        .unwrap();
+        assert_eq!(excluded["status"], "excluded");
+        assert_eq!(excluded["exposureStatus"], "not_applied");
+        assert_eq!(excluded["reason"], "request_override");
+
+        let failed = service::finalize_assignment(&json!({
+            "assignment": &assigned, "outcome": "failed"
+        }))
+        .unwrap();
+        assert_eq!(failed["status"], "application_failed");
+        assert_eq!(failed["exposureStatus"], "failed");
+
+        let err = service::finalize_assignment(&json!({
+            "assignment": &assigned, "outcome": "bogus"
+        }))
+        .unwrap_err();
+        assert!(err.message.contains("unknown assignment outcome"));
+    }
+
+    #[test]
+    fn builtins_strategies_metrics_and_decision_guardrail_verdicts() {
+        let defs = builtins::builtin_defs();
+        assert!(defs["contextCost"]["strategies"].is_array());
+        assert!(defs["longAgent"]["policies"].is_object());
+
+        // context_cost_strategy_op: resolve, conflict, apply, and error cases
+        let resolved_cc = builtins::context_cost_strategy_op(&json!({
+            "action": "resolve", "strategy_id": "optimized", "raw": {}
+        }))
+        .unwrap();
+        assert_eq!(resolved_cc["mcpToolExposure"], "auto");
+
+        let err = builtins::context_cost_strategy_op(&json!({
+            "action": "resolve", "strategy_id": "optimized", "raw": {"mcpToolExposure": "tampered"}
+        }))
+        .unwrap_err();
+        assert!(err.message.contains("fixed by its plugin version"));
+
+        assert_eq!(
+            builtins::context_cost_strategy_op(&json!({
+                "action": "conflict", "config": {"mcpToolExposure": "inline"}
+            }))
+            .unwrap(),
+            json!("request_override")
+        );
+        assert_eq!(
+            builtins::context_cost_strategy_op(&json!({"action": "conflict", "config": {}}))
+                .unwrap(),
+            Value::Null
+        );
+        let applied_cc = builtins::context_cost_strategy_op(&json!({
+            "action": "apply",
+            "config": {"other": 1},
+            "policy": resolved_cc,
+        }))
+        .unwrap();
+        assert_eq!(applied_cc["mcpToolExposure"], "auto");
+        assert_eq!(applied_cc["other"], 1);
+
+        // long_agent_strategy_op: resolve & apply
+        let resolved_la = builtins::long_agent_strategy_op(&json!({
+            "action": "resolve", "strategy_id": "prompt_lean_kimi", "raw": {}
+        }))
+        .unwrap();
+        let applied_la = builtins::long_agent_strategy_op(&json!({
+            "action": "apply", "config": {}, "policy": resolved_la
+        }))
+        .unwrap();
+        assert!(applied_la["responses"]["promptProfile"].is_string());
+        assert!(applied_la["tools"]["schemaBudgetTokens"].is_i64());
+
+        // context_cost_extract_metric covers all 4 metrics and rejects unknown metric
+        let outcome = json!({
+            "metrics": {"costUsd": 0.42},
+            "quality": {"oraclePassed": true, "terminalWithoutError": false},
+            "latencyMs": "125.5",
+        });
+        assert_eq!(
+            builtins::context_cost_extract_metric(
+                &json!({"metric_id": "cost.usd", "outcome": &outcome})
+            )
+            .unwrap(),
+            json!(0.42)
+        );
+        assert_eq!(
+            builtins::context_cost_extract_metric(
+                &json!({"metric_id": "quality.oracle_passed", "outcome": &outcome})
+            )
+            .unwrap(),
+            json!(true)
+        );
+        assert_eq!(
+            builtins::context_cost_extract_metric(
+                &json!({"metric_id": "latency.ms", "outcome": &outcome})
+            )
+            .unwrap(),
+            json!(125.5)
+        );
+        assert_eq!(
+            builtins::context_cost_extract_metric(
+                &json!({"metric_id": "health.terminal_without_error", "outcome": &outcome})
+            )
+            .unwrap(),
+            json!(false)
+        );
+        let err = builtins::context_cost_extract_metric(
+            &json!({"metric_id": "unknown", "outcome": &outcome}),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("unknown context-cost metric_id"));
+
+        // Decision verdict branches: collecting, do_not_promote (cost increase), invalid_data (SRM)
+        let spec = sample_resolved_spec();
+        let collecting = decision::analyze_context_cost(&json!({
+            "spec": &spec,
+            "arms": {
+                "control": {"assignedUnits": 3, "fullyPricedCosts": [0.2, 0.2, 0.2], "pricingCoverage": 1.0, "qualityByUnit": [1.0, 1.0, 1.0], "latencyByUnit": [100.0, 100.0, 100.0]},
+                "optimized": {"assignedUnits": 3, "fullyPricedCosts": [0.1, 0.1, 0.1], "pricingCoverage": 1.0, "qualityByUnit": [1.0, 1.0, 1.0], "latencyByUnit": [100.0, 100.0, 100.0]},
+            },
+            "observedSpecDigests": [spec["specDigest"]],
+            "analysisClosed": false,
+            "analysisStartVerified": true,
+            "analysisSealVerified": false,
+            "fixedHorizonReached": false,
+        }))
+        .unwrap();
+        assert_eq!(collecting["status"], "collecting");
+        assert_eq!(collecting["promotionEligible"], false);
+
+        let c20_low = vec![0.10_f64; 20];
+        let c20_high = vec![0.30_f64; 20];
+        let ones20 = vec![1.0_f64; 20];
+        let lat20 = vec![100.0_f64; 20];
+        let worse_cost = decision::analyze_context_cost(&json!({
+            "spec": &spec,
+            "arms": {
+                "control": {"assignedUnits": 20, "fullyPricedCosts": &c20_low, "pricingCoverage": 1.0, "qualityByUnit": &ones20, "latencyByUnit": &lat20},
+                "optimized": {"assignedUnits": 20, "fullyPricedCosts": &c20_high, "pricingCoverage": 1.0, "qualityByUnit": &ones20, "latencyByUnit": &lat20},
+            },
+            "observedSpecDigests": [spec["specDigest"]],
+            "analysisClosed": true,
+            "analysisStartVerified": true,
+            "analysisSealVerified": true,
+            "fixedHorizonReached": true,
+        }))
+        .unwrap();
+        assert_eq!(worse_cost["status"], "do_not_promote");
+        assert_eq!(worse_cost["promotionEligible"], false);
+
+        let c100 = vec![0.20_f64; 100];
+        let ones100 = vec![1.0_f64; 100];
+        let lat100 = vec![100.0_f64; 100];
+        let srm_bad = decision::analyze_context_cost(&json!({
+            "spec": &spec,
+            "arms": {
+                "control": {"assignedUnits": 100, "fullyPricedCosts": &c100, "pricingCoverage": 1.0, "qualityByUnit": &ones100, "latencyByUnit": &lat100},
+                "optimized": {"assignedUnits": 20, "fullyPricedCosts": &c20_low, "pricingCoverage": 1.0, "qualityByUnit": &ones20, "latencyByUnit": &lat20},
+            },
+            "observedSpecDigests": [spec["specDigest"]],
+            "analysisClosed": true,
+            "analysisStartVerified": true,
+            "analysisSealVerified": true,
+            "fixedHorizonReached": true,
+        }))
+        .unwrap();
+        assert_eq!(srm_bad["status"], "invalid_data");
     }
 }

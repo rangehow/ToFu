@@ -45,15 +45,19 @@ impl PoolKey {
 }
 
 /// Lifecycle contract implemented by any shared CLI daemon managed by the pool.
-pub trait PooledRuntime: Send + 'static {
+///
+/// Pooled runtimes multiplex concurrent turns over interior-synchronized I/O
+/// channels, so lifecycle operations take `&self` and never serialize active
+/// turns behind an outer mutex.
+pub trait PooledRuntime: Send + Sync + 'static {
     fn is_alive(&self) -> bool;
-    fn detach_session(&mut self, session: &RuntimeSession);
-    fn shutdown(&mut self);
+    fn detach_session(&self, session: &RuntimeSession);
+    fn shutdown(&self);
 }
 
 struct PoolSlot<R> {
     generation: u64,
-    runtime: Arc<Mutex<R>>,
+    runtime: Arc<R>,
     attached: BTreeMap<String, Option<RuntimeSession>>,
 }
 
@@ -62,7 +66,7 @@ pub struct PoolAttachment<R> {
     pub key: PoolKey,
     pub generation: u64,
     pub reused_process: bool,
-    pub runtime: Arc<Mutex<R>>,
+    pub runtime: Arc<R>,
 }
 
 pub struct RuntimeSessionPool<R: PooledRuntime> {
@@ -108,7 +112,7 @@ impl<R: PooledRuntime> RuntimeSessionPool<R> {
         let existing_alive = guard
             .slots
             .get(&key)
-            .is_some_and(|slot| slot.runtime.lock().map(|rt| rt.is_alive()).unwrap_or(false));
+            .is_some_and(|slot| slot.runtime.is_alive());
 
         if existing_alive {
             let slot = guard.slots.get_mut(&key).expect("checked live slot");
@@ -125,24 +129,20 @@ impl<R: PooledRuntime> RuntimeSessionPool<R> {
 
         // Remove any dead slot before spawning its replacement.
         if let Some(dead) = guard.slots.remove(&key) {
-            if let Ok(mut rt) = dead.runtime.lock() {
-                rt.shutdown();
-            }
+            dead.runtime.shutdown();
         }
         drop(guard);
 
         // Spawn outside the pool lock so other owners/instances never stall.
         let fresh = spawn()?;
-        let runtime = Arc::new(Mutex::new(fresh));
+        let runtime = Arc::new(fresh);
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // Check whether a peer won the race while we spawned; if so, shut down
         // the redundant process and attach to the live winner.
         if let Some(slot) = guard.slots.get_mut(&key) {
-            if slot.runtime.lock().map(|rt| rt.is_alive()).unwrap_or(false) {
-                if let Ok(mut redundant) = runtime.lock() {
-                    redundant.shutdown();
-                }
+            if slot.runtime.is_alive() {
+                runtime.shutdown();
                 slot.attached
                     .entry(conversation_id.to_string())
                     .or_insert(None);
@@ -202,13 +202,11 @@ impl<R: PooledRuntime> RuntimeSessionPool<R> {
             }
             (runtime, session, empty)
         };
-        if let Ok(mut rt) = runtime.lock() {
-            if let Some(session) = detached_session {
-                rt.detach_session(&session);
-            }
-            if shutdown_daemon {
-                rt.shutdown();
-            }
+        if let Some(session) = detached_session {
+            runtime.detach_session(&session);
+        }
+        if shutdown_daemon {
+            runtime.shutdown();
         }
         shutdown_daemon
     }
@@ -230,12 +228,10 @@ impl<R: PooledRuntime> RuntimeSessionPool<R> {
         };
         let count = removed.len();
         for slot in removed {
-            if let Ok(mut rt) = slot.runtime.lock() {
-                for session in slot.attached.values().flatten() {
-                    rt.detach_session(session);
-                }
-                rt.shutdown();
+            for session in slot.attached.values().flatten() {
+                slot.runtime.detach_session(session);
             }
+            slot.runtime.shutdown();
         }
         count
     }
@@ -263,11 +259,11 @@ impl PooledRuntime for crate::codex::CodexRuntime {
         self.is_process_running()
     }
 
-    fn detach_session(&mut self, session: &RuntimeSession) {
+    fn detach_session(&self, session: &RuntimeSession) {
         let _ = self.close_session(session);
     }
 
-    fn shutdown(&mut self) {
+    fn shutdown(&self) {
         self.close();
     }
 }
@@ -287,13 +283,13 @@ mod tests {
         fn is_alive(&self) -> bool {
             self.alive.load(Ordering::SeqCst)
         }
-        fn detach_session(&mut self, session: &RuntimeSession) {
+        fn detach_session(&self, session: &RuntimeSession) {
             self.detached
                 .lock()
                 .unwrap()
                 .push(session.external_session_id.clone());
         }
-        fn shutdown(&mut self) {
+        fn shutdown(&self) {
             self.alive.store(false, Ordering::SeqCst);
             self.shutdowns.fetch_add(1, Ordering::SeqCst);
         }

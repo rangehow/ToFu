@@ -161,15 +161,21 @@ fn frontier_refuses_unknown_phase_identity_bytes_and_missing_paid_state() {
             store.record.lock().unwrap().as_mut().unwrap().2 = None;
         }
         let before = store.record.lock().unwrap().clone();
-        assert!(
+        let expected_err = match fault {
+            "new" | "inflight" | "terminal" | "writer" => Error::Ineligible,
+            "owner" | "task" | "snapshot" | "identity" => Error::Invalid,
+            "bound" => Error::Oversize,
+            _ => unreachable!(),
+        };
+        assert_eq!(
             inspect_abandoned_frontier(
                 &store,
                 if fault == "owner" { 8 } else { 7 },
                 if fault == "task" { "other" } else { "task" },
                 if fault == "bound" { 1 } else { 1048576 },
                 if fault == "identity" { 1 } else { 1024 }
-            )
-            .is_err(),
+            ),
+            Err(expected_err),
             "{fault}"
         );
         assert_eq!(*store.record.lock().unwrap(), before);
@@ -558,7 +564,11 @@ fn simultaneous_acquisitions_have_one_owner() {
             std::thread::spawn(move || {
                 let j = journal(store.as_ref());
                 barrier.wait();
-                j.acquire(&format!("worker-{i}")).is_ok()
+                match j.acquire(&format!("worker-{i}")) {
+                    Ok(_) => true,
+                    Err(Error::Conflict | Error::Ineligible) => false,
+                    Err(other) => panic!("unexpected acquire race error: {other:?}"),
+                }
             })
         })
         .collect::<Vec<_>>();
@@ -601,7 +611,7 @@ fn failed_completed_publication_and_corrupt_headers_never_reopen_effects() {
         }
         assert_eq!(lease.complete(&snapshot()), Err(Error::Storage));
         assert_eq!(lease.begin(1), Err(Error::Poisoned));
-        assert!(j.acquire("other").is_err());
+        assert_eq!(j.acquire("other").err(), Some(Error::Ineligible));
     }
     for mode in 0..5 {
         let store = MemoryStore::default();
@@ -752,10 +762,16 @@ fn task_terminal_fence_precedes_persistence_and_unknown_seal_retry_never_reexecu
         };
         let mut invalid = (*candidate).clone();
         invalid.status = tofu_runtime::task::TaskStatus::Running;
-        assert!(persistence.persist_once(&invalid).is_err());
+        assert!(matches!(
+            persistence.persist_once(&invalid),
+            Err(tofu_runtime::task::PortError)
+        ));
         invalid.status = tofu_runtime::task::TaskStatus::Done;
         invalid.identity.owner_user_id = 8;
-        assert!(persistence.persist_once(&invalid).is_err());
+        assert!(matches!(
+            persistence.persist_once(&invalid),
+            Err(tofu_runtime::task::PortError)
+        ));
         assert_eq!(work.load(Ordering::SeqCst), 1);
         assert_eq!(released.load(Ordering::SeqCst), 1);
         assert_eq!(ports.published.load(Ordering::SeqCst), 1);
@@ -763,7 +779,10 @@ fn task_terminal_fence_precedes_persistence_and_unknown_seal_retry_never_reexecu
             store.record.lock().unwrap().as_ref().unwrap().1["phase"],
             "terminal"
         );
-        assert!(journal(store.as_ref()).acquire("other").is_err());
+        assert_eq!(
+            journal(store.as_ref()).acquire("other").err(),
+            Some(Error::Ineligible)
+        );
     }
 }
 #[test]
@@ -788,9 +807,12 @@ fn committed_suspend_keeps_frontier_but_ordinary_abort_and_cleanup_failure_seal(
             fail_write: false.into(),
             pause: mode == "suspend",
         });
-        assert!(policy
-            .terminal_persistence(Arc::new(MemoryStore::default()), ports.clone())
-            .is_err());
+        assert_eq!(
+            policy
+                .terminal_persistence(Arc::new(MemoryStore::default()), ports.clone())
+                .err(),
+            Some(Error::Invalid)
+        );
         let persistence = policy
             .terminal_persistence(store.clone(), ports.clone())
             .unwrap();
@@ -875,7 +897,7 @@ fn committed_suspend_keeps_frontier_but_ordinary_abort_and_cleanup_failure_seal(
                 Some(snapshot())
             );
         } else {
-            assert!(j.acquire("resumed").is_err());
+            assert_eq!(j.acquire("resumed").err(), Some(Error::Ineligible));
         }
     }
 }
@@ -946,7 +968,12 @@ fn owned_parallel_load_callbacks_have_one_winner() {
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                lease.load().is_ok()
+                match lease.load() {
+                    Ok(None) => true,
+                    Ok(Some(v)) => panic!("unexpected snapshot {v}"),
+                    Err(Error::Ineligible) => false,
+                    Err(other) => panic!("unexpected load race error: {other:?}"),
+                }
             })
         })
         .collect::<Vec<_>>();

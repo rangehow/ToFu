@@ -402,3 +402,31 @@ pub fn frame_packet(scene: &Value, reference_body: Option<&str>) -> String {
     }
     format!("{}\n", lines.join("\n"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalise_film_plan_and_frame_packet_assign_roles_transitions_and_avoid_adjacent_repeats() {
+        let scenes = vec![
+            json!({"id": "s1", "text": "性能提升 50%", "on_screen": "+50%"}),
+            json!({"id": "s2", "text": "原来流程太繁琐", "on_screen": "流程复杂"}),
+            json!({"id": "s3", "text": "立即开始体验", "on_screen": "立即体验"}),
+            json!({"id": "s4", "text": "Sources: example.com", "visual": "sources", "spoken": false}),
+        ];
+        let plan = normalise_film_plan(&scenes);
+        assert_eq!(plan.len(), 4);
+        assert_eq!(plan[0]["narrative_role"], json!("hook"));
+        assert_eq!(plan[0]["transition_in"], json!("cold-open"));
+        assert_eq!(plan[3]["narrative_role"], json!("credits"));
+        assert_ne!(plan[0]["motion_family"], plan[1]["motion_family"]);
+
+        let packet = frame_packet(&plan[0], Some("Blueprint choreography step 1"));
+        assert!(packet.contains("narrative role: hook"), "{packet}");
+        assert!(packet.contains("Full cited blueprint"), "{packet}");
+        // Unavailable craft corpus sentinel is filtered out of packet.
+        let omitted = frame_packet(&plan[0], Some("No craft reference found"));
+        assert!(!omitted.contains("Full cited blueprint"), "{omitted}");
+    }
+}

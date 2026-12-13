@@ -157,3 +157,117 @@ impl Projection {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn dataset_requested_validates_namespace_filters_prefix_cursor_and_index_close_view() {
+        let indices = dataset("indices").expect("indices dataset exists in contract");
+        let macro_ds = dataset("macro").expect("macro dataset exists in contract");
+        assert_eq!(
+            indices.prefix(),
+            format!("row|{}|{:020}|", indices.table, owner())
+        );
+
+        // Without projection key -> Ok(None).
+        assert!(Dataset::requested("tofu.trading", "list", &Map::new())
+            .expect("no projection")
+            .is_none());
+
+        // Standard coverage projection on macro.
+        let macro_payload = json!({
+            projection(): true,
+            "filters": {"logical_table": macro_ds.table, "owner_user_id": owner()},
+            "key_prefix": macro_ds.prefix(),
+            "after_key": format!("{}abc_1-2", macro_ds.prefix()),
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let macro_proj = Dataset::requested("tofu.trading", "list", &macro_payload)
+            .expect("valid macro projection")
+            .expect("Some projection");
+
+        let mut doc = json!({
+            "row": {
+                "id": 1,
+                "user_id": owner(),
+                macro_ds.date_field.as_str(): "2026-12-01",
+                "indicator": "cpi",
+                "close": 12.34,
+                "secret_note": "drop-me",
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        macro_proj.project(&mut doc).expect("projects row");
+        assert!(doc["row"].get("id").is_some());
+        assert!(doc["row"].get(macro_ds.date_field.as_str()).is_some());
+        assert_eq!(doc["row"]["indicator"], "cpi");
+        assert!(
+            doc["row"].get("close").is_none(),
+            "non-index view drops close"
+        );
+        assert!(doc["row"].get("secret_note").is_none());
+
+        // Index close view is permitted on `indices` and retains `close`, but refused on `macro`.
+        let mut macro_close = macro_payload.clone();
+        macro_close.insert(projection().into(), json!(index_close_view()));
+        assert_eq!(
+            Dataset::requested("tofu.trading", "list", &macro_close).err(),
+            Some("Invalid trading coverage projection")
+        );
+
+        let indices_close_payload = json!({
+            projection(): index_close_view(),
+            "filters": {"logical_table": indices.table, "owner_user_id": owner()},
+            "key_prefix": indices.prefix(),
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let idx_proj = Dataset::requested("tofu.trading", "list", &indices_close_payload)
+            .expect("indices close view allowed")
+            .expect("Some projection");
+        let mut idx_doc = json!({
+            "row": {
+                "id": 2,
+                indices.date_field.as_str(): "2026-12-01",
+                "close": 3500.5,
+                "volume": 999,
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        idx_proj.project(&mut idx_doc).expect("projects index row");
+        assert_eq!(idx_doc["row"]["close"], 3500.5);
+        assert!(idx_doc["row"].get("volume").is_none());
+
+        // Bad namespace, bad action, bad cursor, or missing row rejected with exact errors.
+        assert_eq!(
+            Dataset::requested("other.ns", "list", &macro_payload).err(),
+            Some("Invalid trading coverage projection")
+        );
+        assert_eq!(
+            Dataset::requested("tofu.trading", "get", &macro_payload).err(),
+            Some("Invalid trading coverage projection")
+        );
+        let mut bad_cursor = macro_payload;
+        bad_cursor.insert("after_key".into(), json!("wrong-prefix"));
+        assert_eq!(
+            Dataset::requested("tofu.trading", "list", &bad_cursor).err(),
+            Some("Invalid trading coverage projection")
+        );
+        let mut missing_row = Map::new();
+        assert_eq!(
+            idx_proj.project(&mut missing_row).unwrap_err(),
+            "Invalid retained trading coverage row"
+        );
+    }
+}

@@ -238,3 +238,94 @@ pub fn plan_narration_scenes(scenes: &[Value], max_chars: usize) -> Value {
         "voiced_plans": voiced_plans,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_request_contract_validates_finite_speed_and_non_negative_tail_pad() {
+        let ok = manifest_request_contract(&json!("alloy"), &json!("1.15"), "scene", &json!(0.35))
+            .expect("valid contract");
+        assert_eq!(ok["voice"], json!("alloy"));
+        assert_eq!(ok["speed"], json!(1.15));
+        assert_eq!(ok["tail_pad"], json!(0.35));
+
+        let neg_tail =
+            manifest_request_contract(&json!(""), &Value::Null, "scene", &json!(-0.1)).unwrap_err();
+        assert_eq!(neg_tail.error_type, "ValueError");
+        assert_eq!(
+            neg_tail.message,
+            "tail_pad must be a finite non-negative number"
+        );
+
+        let bad_speed = manifest_request_contract(&json!(""), &json!("fast"), "scene", &json!(0.2))
+            .unwrap_err();
+        assert_eq!(bad_speed.error_type, "ValueError");
+        assert_eq!(
+            bad_speed.message,
+            "speed and tail_pad must be finite numbers"
+        );
+    }
+
+    #[test]
+    fn chunk_text_and_plan_narration_scenes_split_sentences_and_refuse_unsafe_or_duplicate_ids() {
+        let chunks = chunk_text("第一句结束。第二句也很重要！第三句收尾。", 10);
+        assert_eq!(
+            chunks,
+            vec!["第一句结束。", "第二句也很重要！", "第三句收尾。"]
+        );
+        assert!(chunk_text("   ", 10).is_empty());
+
+        let plan = plan_narration_scenes(
+            &[
+                json!({"id": "scene-1", "start": 0.0, "end": 4.0, "text": "Hello world."}),
+                json!({"id": "scene-2", "start": 4.0, "end": 7.0, "text": "   "}),
+            ],
+            40,
+        );
+        assert_eq!(plan["ok"], json!(true));
+        assert_eq!(plan["silent_indexes"], json!([1]));
+        assert_eq!(plan["voiced_plans"].as_array().unwrap().len(), 1);
+        assert_eq!(plan["entries"][0]["srt_duration"], json!(4.0));
+
+        // Path traversal scene ID is refused.
+        let unsafe_id = plan_narration_scenes(
+            &[json!({"id": "../escape", "start": 0.0, "end": 2.0, "text": "hi"})],
+            40,
+        );
+        assert_eq!(unsafe_id["ok"], json!(false));
+        assert!(
+            unsafe_id["detail"]
+                .as_str()
+                .unwrap()
+                .contains("unsafe narration scene id"),
+            "{unsafe_id}"
+        );
+
+        // Duplicate scene ID is refused.
+        let dup = plan_narration_scenes(
+            &[
+                json!({"id": "s1", "start": 0.0, "end": 2.0, "text": "a"}),
+                json!({"id": "s1", "start": 2.0, "end": 4.0, "text": "b"}),
+            ],
+            40,
+        );
+        assert_eq!(dup["ok"], json!(false));
+        assert!(dup["detail"]
+            .as_str()
+            .unwrap()
+            .contains("duplicate narration scene id"));
+
+        // Over-limit scene duration (>60s) is refused.
+        let too_long = plan_narration_scenes(
+            &[json!({"id": "s1", "start": 0.0, "end": 65.0, "text": "long"})],
+            40,
+        );
+        assert_eq!(too_long["ok"], json!(false));
+        assert!(too_long["detail"]
+            .as_str()
+            .unwrap()
+            .contains("outside 0..60s"));
+    }
+}

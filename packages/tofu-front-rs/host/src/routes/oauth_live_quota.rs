@@ -405,6 +405,11 @@ pub(crate) async fn refresh_live_oauth_quota(
     routes
         .oauth_live_quota
         .store(owner, provider, entry.clone());
+    if provider == "codex" {
+        if let Some(ref offer) = entry.reset_offer {
+            routes.notify_codex_reset_offer_updated(owner, offer);
+        }
+    }
     Ok(entry)
 }
 
@@ -436,11 +441,18 @@ pub(crate) async fn spawn_background_refresh_if_needed(
         return;
     };
     let cache = routes.oauth_live_quota.clone();
+    let push_hub = routes.push_hub().cloned();
     let provider_owned = provider.to_owned();
     tokio::spawn(async move {
         if let Ok(entry) =
             execute_fetch(network.as_ref(), owner_u64, &provider_owned, &bearer).await
         {
+            if provider_owned == "codex" {
+                if let (Some(hub), Some(offer)) = (push_hub.as_deref(), entry.reset_offer.as_ref())
+                {
+                    crate::routes::liveness::deliver_codex_reset_offer_updated(hub, owner, offer);
+                }
+            }
             cache.store(owner, &provider_owned, entry);
         }
         cache.end_flight(owner, &provider_owned);

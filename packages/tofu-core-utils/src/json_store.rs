@@ -74,18 +74,6 @@ fn sync_parent_dir(_parent: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn scratch() -> std::path::PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "tofu-json-store-{}-{id}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        dir
-    }
 
     fn temp_leftovers(dir: &Path) -> Vec<String> {
         fn walk(dir: &Path, out: &mut Vec<String>) {
@@ -108,30 +96,29 @@ mod tests {
 
     #[test]
     fn writes_round_trip_and_leaves_no_temporary_files() {
-        let dir = scratch();
-        let path = dir.join("nested").join("store.json");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nested").join("store.json");
         replace_json_atomically(&path, &json!({"a": 1})).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
             json!({"a": 1})
         );
-        assert!(temp_leftovers(&dir).is_empty());
+        assert!(temp_leftovers(dir.path()).is_empty());
         // Replacement overwrites in place with the new document.
         replace_json_atomically(&path, &json!({"a": 2, "b": [true]})).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
             json!({"a": 2, "b": [true]})
         );
-        assert!(temp_leftovers(&dir).is_empty());
-        let _ = fs::remove_dir_all(&dir);
+        assert!(temp_leftovers(dir.path()).is_empty());
     }
 
     #[cfg(unix)]
     #[test]
     fn created_file_and_parents_are_owner_only() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = scratch();
-        let path = dir.join("private").join("store.json");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("private").join("store.json");
         replace_json_atomically(&path, &json!({"secret": true})).unwrap();
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -145,7 +132,6 @@ mod tests {
                 & 0o777,
             0o700
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -156,24 +142,24 @@ mod tests {
                 Err(serde::ser::Error::custom("cannot encode"))
             }
         }
-        let dir = scratch();
-        let path = dir.join("store.json");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("store.json");
         replace_json_atomically(&path, &json!({"a": 1})).unwrap();
-        assert!(replace_json_atomically(&path, &Unserializable).is_err());
+        let err = replace_json_atomically(&path, &Unserializable).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("cannot encode"));
         // The previous document is byte-for-byte intact and no temp remains.
         assert_eq!(
             serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
             json!({"a": 1})
         );
-        assert!(temp_leftovers(&dir).is_empty());
-        let _ = fs::remove_dir_all(&dir);
+        assert!(temp_leftovers(dir.path()).is_empty());
     }
 
     #[test]
     fn concurrent_replacements_never_tear_or_strand_temporaries() {
-        let dir = scratch();
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("store.json");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("store.json");
         replace_json_atomically(&path, &json!({"v": 0})).unwrap();
         let mut handles = Vec::new();
         for v in 1..8 {
@@ -192,10 +178,9 @@ mod tests {
         let final_value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!((1..8).contains(&final_value["v"].as_i64().unwrap()));
         assert!(
-            temp_leftovers(&dir).is_empty(),
+            temp_leftovers(dir.path()).is_empty(),
             "stranded: {:?}",
-            temp_leftovers(&dir)
+            temp_leftovers(dir.path())
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 }

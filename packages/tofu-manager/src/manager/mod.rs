@@ -205,6 +205,7 @@ pub struct Inner {
     pub state: Object,
     had_state: bool,
     state_needs_save: bool,
+    last_persisted_structural: Option<String>,
     project_env: Env,
     worker_process: Option<Child>,
     front_door: Option<FrontDoorChild>,
@@ -292,6 +293,7 @@ impl LifecycleManager {
                 state: Object::new(),
                 had_state: false,
                 state_needs_save: false,
+                last_persisted_structural: None,
                 project_env: Env::new(),
                 worker_process: None,
                 front_door: None,
@@ -326,6 +328,8 @@ impl LifecycleManager {
             }
             if s.state_needs_save {
                 manager.save(&mut s)?;
+            } else if s.had_state && manager.state_path.is_file() {
+                s.last_persisted_structural = Some(Self::structural_state_fingerprint(&s.state));
             }
         }
         manager.adopt_existing();

@@ -6,6 +6,7 @@
 //! payloads larger than one frame, strict response-chunk reassembly, and
 //! pipelined reads in send-buffer segments. It holds no retry policy.
 
+use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
@@ -34,6 +35,10 @@ pub enum TransportError {
     },
     /// The peer closed at a frame boundary: the parser is still aligned.
     ConnectionClosed,
+    /// The transport failed before any bytes of this request reached the socket
+    /// (safe to replay even for non-idempotent commands).
+    #[cfg_attr(not(feature = "async"), allow(dead_code))]
+    NotDispatched,
     /// The peer violated framing, checksum or session rules.
     Protocol(String),
     /// Socket I/O failed or timed out.
@@ -760,9 +765,8 @@ impl Session {
             let seg_byte_end = spans[end - 1].2;
             self.stream
                 .write_all(&wire_buf[seg_byte_start..seg_byte_end])?;
-            for (correlation_id, _, _) in &spans[start..end] {
-                responses.push(self.receive_response(*correlation_id)?);
-            }
+            let segment_responses = self.receive_responses_unordered(&spans[start..end])?;
+            responses.extend(segment_responses);
             start = end;
         }
         if !self.reader.buffer().is_empty() {
@@ -799,6 +803,107 @@ impl Session {
         {
             None
         }
+    }
+
+    /// Receive responses for a pipelined segment in any completion order,
+    /// demultiplexing response chunks and terminal responses by `correlation_id`.
+    fn receive_responses_unordered(
+        &mut self,
+        segment: &[([u8; 16], usize, usize)],
+    ) -> TransportResult<Vec<WireResponse>> {
+        if segment.len() == 1 {
+            return Ok(vec![self.receive_response(segment[0].0)?]);
+        }
+        struct Pending {
+            index: usize,
+            streamed: Vec<u8>,
+            stream_id: Option<[u8; 16]>,
+            chunks: u32,
+            final_seen: bool,
+        }
+        let mut pending: HashMap<[u8; 16], Pending> = HashMap::with_capacity(segment.len());
+        for (index, &(correlation_id, _, _)) in segment.iter().enumerate() {
+            pending.insert(
+                correlation_id,
+                Pending {
+                    index,
+                    streamed: Vec::new(),
+                    stream_id: None,
+                    chunks: 0,
+                    final_seen: false,
+                },
+            );
+        }
+        let mut results: Vec<Option<WireResponse>> = (0..segment.len()).map(|_| None).collect();
+        while !pending.is_empty() {
+            let message = self.read_frame()?;
+            let (frame_correlation, frame_schema) = match &message {
+                Message::Response(response) => (response.correlation_id, response.schema_id),
+                Message::ResponseChunk(chunk) => (chunk.correlation_id, chunk.schema_id),
+                Message::Hello(hello) => (hello.correlation_id, 0),
+                Message::Request(request) => (request.correlation_id, request.schema_id),
+                Message::BlobChunk(chunk) => (chunk.correlation_id, chunk.schema_id),
+            };
+            if frame_schema != self.schema_id {
+                return Err(TransportError::Protocol(
+                    "storage.v2 response schema mismatch".to_owned(),
+                ));
+            }
+            match message {
+                Message::ResponseChunk(chunk) => {
+                    let Some(slot) = pending.get_mut(&frame_correlation) else {
+                        return Err(TransportError::Protocol(
+                            "storage.v2 response correlation mismatch".to_owned(),
+                        ));
+                    };
+                    if slot.final_seen
+                        || chunk.payload.is_empty()
+                        || chunk.payload.len() > MAX_BLOB_CHUNK_BYTES
+                        || chunk.stream_id.iter().all(|byte| *byte == 0)
+                        || chunk.chunk_index != slot.chunks
+                    {
+                        return Err(TransportError::Protocol(
+                            "invalid storage.v2 response chunk sequence".to_owned(),
+                        ));
+                    }
+                    match slot.stream_id {
+                        None => slot.stream_id = Some(chunk.stream_id),
+                        Some(identity) if identity != chunk.stream_id => {
+                            return Err(TransportError::Protocol(
+                                "storage.v2 response stream identity changed".to_owned(),
+                            ))
+                        }
+                        Some(_) => {}
+                    }
+                    slot.streamed.extend_from_slice(&chunk.payload);
+                    slot.chunks += 1;
+                    slot.final_seen = chunk.final_chunk;
+                }
+                Message::Response(response) => {
+                    let Some(slot) = pending.remove(&frame_correlation) else {
+                        return Err(TransportError::Protocol(
+                            "storage.v2 response correlation mismatch".to_owned(),
+                        ));
+                    };
+                    let finished = self.finish_response(
+                        response,
+                        slot.chunks,
+                        slot.final_seen,
+                        slot.streamed,
+                    )?;
+                    results[slot.index] = Some(finished);
+                }
+                _ => {
+                    return Err(TransportError::Protocol(
+                        "storage.v2 request answered by non-response".to_owned(),
+                    ))
+                }
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|item| item.expect("every pipelined slot answered"))
+            .collect())
     }
 
     fn receive_response(&mut self, correlation_id: [u8; 16]) -> TransportResult<WireResponse> {

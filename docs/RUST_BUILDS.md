@@ -47,6 +47,37 @@ rules (`scripts/check_frontend_parallel.mjs` + `vitest run --related`), deploy
 and Node gates, docs gates, and the TypeScript SDK, executing every affected
 track concurrently across available cores.
 
+For automated agent live verification and zero-friction local shipping, use
+`make verify-live` and `make ship` (owned by `packages/tofu-xtask/src/ship.rs`):
+
+- **Problem**: Agents repeatedly shelved post-restart testing because local
+  deploys compiled all 4 runtime binaries unconditionally, `make deploy-frontend`
+  rebuilt `static/vite` without updating the release slot's frontend attestation
+  (marking `/api/health` degraded as `frontend-bundle-mismatch`), `make status`
+  emitted contradictory deploy/reverify guidance when an earlier slot had failed
+  and `HEAD` moved on, and worktree agents had no isolated way to verify live
+  HTTP routes + real process restart without disturbing port 15000.
+- **Decision**:
+  1. `make verify-live` (`tofu-xtask verify-live [--probe SPEC]... [--verify-cmd CMD]... [--json]`)
+     compiles `tofu-server` incrementally, asserts/builds `static/vite`, spawns an
+     isolated `tofu-server serve` on an ephemeral loopback port (`127.0.0.1:0`) with
+     isolated data directory, runs `scripts/smoke_server.sh` + declarative HTTP
+     probes + custom verify commands, executes a real `SIGTERM` restart continuity
+     check on the same data directory (verifying a new `bootId`), and cleans up via
+     RAII drop guards.
+  2. `make ship` (`tofu-xtask ship [--plan] [--probe SPEC]... [--verify-cmd CMD]... [--json]`)
+     reuses `test_behavior::WorkspaceGraph` to compute the exact minimal build set
+     against the running release (`no-op`, `reverify-only`, zero-downtime
+     `frontend-only` with `deploy_receipt.sh frontend` hash-chained attestation,
+     targeted `incremental` reusing untouched published binaries, or `full`),
+     uses persistent deploy scratch (`data/scratch/ship/`), runs post-restart smoke
+     + probes + verify commands with automatic rollback on failure, and emits a
+     machine-readable verdict.
+- **Alternatives considered**: Adding more flags and heuristics to the 6,600+ lines
+  of Bash deploy scripts (compounds shell quoting fragility and cannot share the
+  Cargo package graph); disabling frontend bundle attestation on `/api/health`
+  (weakens provenance instead of properly attesting zero-downtime frontend refreshes).
+
 Root `Cargo.toml` sets `[profile.release]` to `opt-level = 3`,
 `codegen-units = 256`, `incremental = true`, `lto = false`, and
 `strip = "symbols"` while keeping `[profile.dist]` (`codegen-units = 1`,

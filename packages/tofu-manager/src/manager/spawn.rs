@@ -392,3 +392,273 @@ impl LifecycleManager {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::envpolicy::Env;
+    use crate::server_binary::PreparedServer;
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    struct ScratchManager {
+        dir: PathBuf,
+        mgr: Arc<LifecycleManager>,
+    }
+
+    impl ScratchManager {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tofu-spawn-{label}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).expect("clean prior scratch");
+            }
+            std::fs::create_dir_all(dir.join("data")).expect("create data dir");
+            std::fs::write(dir.join("data/.keep"), "")
+                .expect("populate data dir for intree layout");
+            std::fs::write(dir.join(".env"), "TOFU_DATA_LAYOUT=intree\n").expect("write .env");
+            let mgr = LifecycleManager::new(&dir, dir.clone()).expect("construct manager");
+            Self { dir, mgr }
+        }
+    }
+
+    impl Drop for ScratchManager {
+        fn drop(&mut self) {
+            if self.dir.exists() {
+                std::fs::remove_dir_all(&self.dir).expect("cleanup scratch");
+            }
+        }
+    }
+
+    fn write_stub_server(dir: &std::path::Path, name: &str, body: &str) -> PreparedServer {
+        let binary = dir.join(name);
+        std::fs::write(&binary, body).expect("write stub server");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod stub server");
+        let sha256 = crate::certification::sha256_file(&binary).expect("hash stub server");
+        PreparedServer {
+            binary,
+            sha256,
+            source_revision: Some("rev-test-1".into()),
+            fingerprints_path: dir.join("data/fingerprints.json"),
+        }
+    }
+
+    #[test]
+    fn spawn_blocks_and_quarantines_production_environment_violations() {
+        let fx = ScratchManager::new("prod-guard");
+        let mut s = fx.mgr.lock();
+        s.state.insert("desired".into(), json!("running"));
+
+        let mut bad_env = Env::new();
+        bad_env.insert("PYTEST_CURRENT_TEST".into(), "tests/test_bad.py::t".into());
+        let prepared = Prepared {
+            environment: bad_env,
+            storage_plan: None,
+            execution_plan: None,
+            server: None,
+            runtime: None,
+        };
+
+        let result = fx.mgr.spawn(&mut s, "manual", Some(prepared), false, false);
+        assert!(!result.truthy("ok"));
+        assert!(
+            result
+                .str_of("message")
+                .contains("inherited pytest context (PYTEST_CURRENT_TEST)"),
+            "unexpected message: {result:?}"
+        );
+        assert_eq!(s.state.str_of("desired"), "stopped");
+        assert_eq!(s.state.str_of("observed"), "stopped");
+        assert!(s.state["environmentQuarantine"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("PYTEST_CURRENT_TEST"));
+        assert!(s.worker_process.is_none());
+    }
+
+    #[test]
+    fn spawn_refuses_tampered_prepared_server_and_invalid_server_args_via_retry_budget() {
+        let fx = ScratchManager::new("tampered-and-args");
+        let mut s = fx.mgr.lock();
+
+        // 1. Tampered digest on PreparedServer -> replacement_failed (retrying, failure accounted).
+        let mut tampered = write_stub_server(&fx.dir, "tampered-server", "#!/bin/sh\nexit 0\n");
+        tampered.sha256 = "0".repeat(64);
+        let prepared = Prepared {
+            environment: Env::new(),
+            storage_plan: None,
+            execution_plan: None,
+            server: Some(tampered),
+            runtime: None,
+        };
+        let res = fx
+            .mgr
+            .spawn(&mut s, "restart", Some(prepared), false, false);
+        assert!(res.truthy("retrying"));
+        assert!(
+            res.str_of("message")
+                .contains("Prepared server executable changed"),
+            "unexpected message: {res:?}"
+        );
+        assert_eq!(s.state.i64_of("consecutiveFailures"), Some(1));
+        assert_eq!(s.state.str_of("lastExitCause"), "replacement_start_failed");
+        assert!(s.worker_process.is_none());
+
+        // 2. Valid PreparedServer with unsupported TLS flag -> refused by serve_argv.
+        let valid = write_stub_server(&fx.dir, "valid-server", "#!/bin/sh\nexit 0\n");
+        s.state.insert(
+            "serverArgs".into(),
+            json!(["--certfile", "/etc/ssl/cert.pem"]),
+        );
+        let prepared_tls = Prepared {
+            environment: Env::new(),
+            storage_plan: None,
+            execution_plan: None,
+            server: Some(valid),
+            runtime: None,
+        };
+        let tls_res = fx
+            .mgr
+            .spawn(&mut s, "restart", Some(prepared_tls), false, false);
+        assert!(tls_res.truthy("retrying"));
+        assert!(
+            tls_res.str_of("message").contains("--certfile"),
+            "unexpected tls message: {tls_res:?}"
+        );
+        assert_eq!(s.state.i64_of("consecutiveFailures"), Some(2));
+        assert!(s.worker_process.is_none());
+    }
+
+    #[test]
+    fn spawn_defers_when_storage_lease_is_held_and_settles_restart_deferred() {
+        let fx = ScratchManager::new("lease-defer");
+        let mut s = fx.mgr.lock();
+        s.state.insert(
+            "lastRestart".into(),
+            json!({"source": "deploy", "outcome": "started"}),
+        );
+
+        let storage_dir = fx.mgr.storage_data_dir(&s);
+        std::fs::create_dir_all(&storage_dir).expect("create storage dir");
+        crate::json::write_private_atomic(
+            &fx.mgr.storage.state_path,
+            &json!({
+                "format": fx.mgr.storage.record_format(),
+                "projectPath": fx.mgr.project.to_string_lossy(),
+                "connectionFile": fx.mgr.storage.connection_path().to_string_lossy(),
+                "state": "stopped",
+                "plan": {"engine": "old"},
+            }),
+        )
+        .expect("write old storage record");
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(storage_dir.join(".storage-sidecar.lock"))
+            .expect("open storage lock");
+        lock_file.lock().expect("acquire flock");
+        std::fs::write(
+            storage_dir.join(".storage-sidecar-lease.json"),
+            json!({
+                "owner_kind": "offline_maintenance",
+                "owner_label": "SQLite deep clean",
+                "host": hostname(),
+            })
+            .to_string(),
+        )
+        .expect("write lease stamp");
+
+        let prepared = Prepared {
+            environment: Env::new(),
+            storage_plan: Some(json!({"engine": "new"})),
+            execution_plan: None,
+            server: None,
+            runtime: None,
+        };
+        let res = fx.mgr.spawn(&mut s, "deploy", Some(prepared), false, false);
+        assert!(res.truthy("ok"));
+        assert!(res.truthy("waitingForMaintenance"));
+        assert!(res.truthy("blockedByStorageLease"));
+        assert_eq!(s.state.str_of("observed"), "maintenance");
+        assert_eq!(s.state["lastRestart"]["outcome"], "deferred");
+        assert!(s.worker_process.is_none());
+        lock_file.unlock().expect("unlock flock explicitly");
+        drop(lock_file);
+    }
+
+    #[test]
+    fn spawn_launches_verified_server_with_expected_argv_env_and_records_runtime_state() {
+        let fx = ScratchManager::new("launch");
+        let mut s = fx.mgr.lock();
+        s.state.insert("port".into(), json!(18765));
+        s.state.insert(
+            "lastRestart".into(),
+            json!({"source": "manual-start", "outcome": "started"}),
+        );
+
+        let dump_path = fx.dir.join("spawned-env.txt");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf 'ARGV=%s\\n' \"$*\" > '{dump}.tmp'\n\
+             printf 'PORT=%s\\n' \"$PORT\" >> '{dump}.tmp'\n\
+             printf 'WORKER=%s\\n' \"$TOFU_SERVER_WORKER\" >> '{dump}.tmp'\n\
+             printf 'MANAGED=%s\\n' \"$TOFU_MANAGED_BY\" >> '{dump}.tmp'\n\
+             printf 'PROJECT=%s\\n' \"$TOFU_PROJECT_PATH\" >> '{dump}.tmp'\n\
+             mv '{dump}.tmp' '{dump}'\n\
+             exit 0\n",
+            dump = dump_path.display()
+        );
+        let server = write_stub_server(&fx.dir, "tofu-server", &script);
+        let expected_sha = server.sha256.clone();
+
+        let mut env = fx
+            .mgr
+            .worker_environment(&Env::new(), 18765)
+            .expect("compose worker env");
+        env.insert("BIND_HOST".into(), "127.0.0.1".into());
+        let prepared = Prepared {
+            environment: env,
+            storage_plan: None,
+            execution_plan: None,
+            server: Some(server),
+            runtime: None,
+        };
+        let res = fx
+            .mgr
+            .spawn(&mut s, "manual-start", Some(prepared), false, false);
+        assert!(res.truthy("ok"), "{res:?}");
+        assert!(!res.truthy("alreadyRunning"));
+        let pid = res.i64_of("launcherPid").expect("launcherPid returned");
+        assert!(pid > 0);
+        assert_eq!(s.state["worker"]["pid"], json!(pid));
+        assert_eq!(s.state.str_of("observed"), "starting");
+        assert_eq!(s.state.str_of("launchSource"), "manual-start");
+        assert_eq!(s.state["lastRestart"]["outcome"], "spawned");
+        assert_eq!(s.state["lastRestart"]["workerPid"], json!(pid));
+        assert_eq!(s.state["workerRuntime"]["implementation"], "rust");
+        assert_eq!(s.state["workerRuntime"]["entrypoint"], "tofu-server");
+        assert_eq!(s.state["workerRuntime"]["binarySha256"], expected_sha);
+        assert_eq!(s.state["workerRuntime"]["sourceRevision"], "rev-test-1");
+
+        // Reap the stub child deterministically so it finishes writing the atomic dump file.
+        let mut child = s.worker_process.take().expect("worker_process stored");
+        let status = child.wait().expect("reap stub server");
+        assert!(status.success(), "stub server exited with {status}");
+
+        let dumped = std::fs::read_to_string(&dump_path).expect("read spawned env dump");
+        let lines: Vec<&str> = dumped.lines().collect();
+        assert_eq!(lines[0], "ARGV=serve --listen 127.0.0.1:18765");
+        assert_eq!(lines[1], "PORT=18765");
+        assert_eq!(lines[2], "WORKER=1");
+        assert_eq!(lines[3], "MANAGED=supervisor");
+        assert_eq!(lines[4], format!("PROJECT={}", fx.mgr.project.display()));
+    }
+}

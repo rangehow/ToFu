@@ -94,8 +94,8 @@ mod tests {
             find_cli_in(std::slice::from_ref(&dir)),
             Some(candidate.clone())
         );
-        let _ = std::fs::remove_file(candidate);
+        std::fs::remove_file(candidate).unwrap();
         assert_eq!(find_cli_in(std::slice::from_ref(&dir)), None);
-        let _ = std::fs::remove_dir(dir);
+        std::fs::remove_dir(dir).unwrap();
     }
 }

@@ -696,7 +696,7 @@ pub fn tool_write_file(
     ToolRun::Finished { output, is_error }
 }
 
-fn post_edit_json_note(rel: &str, before: Option<&str>, after: &str) -> Option<String> {
+pub(super) fn post_edit_json_note(rel: &str, before: Option<&str>, after: &str) -> Option<String> {
     let lower = rel.to_ascii_lowercase();
     if !(lower.ends_with(".json") || lower.ends_with(".jsonc")) {
         return None;
@@ -1173,22 +1173,75 @@ pub fn tool_move_file(workspace: &Path, mutex: &FileEditMutex, args: &Value) -> 
     }
 }
 
+/// Parse the 1-based `old_start` line number from a unified diff hunk header
+/// (`@@ -old_start[,old_len] +new_start[,new_len] @@`). Returns `None` when
+/// omitted or `0` (pure file creation).
+fn parse_hunk_old_start(header: &str) -> Option<usize> {
+    let rest = header.strip_prefix("@@ ")?;
+    for token in rest.split_whitespace() {
+        if let Some(old_spec) = token.strip_prefix('-') {
+            let num_part = old_spec.split(',').next()?;
+            let line = num_part.parse::<usize>().ok()?;
+            return (line >= 1).then_some(line);
+        }
+    }
+    None
+}
+
+/// Find unique closest index in `candidates` to `expected` (returns `Err` when
+/// two candidates tie for minimum distance).
+fn pick_closest_hunk_start(candidates: &[usize], expected: isize) -> Result<usize, Vec<usize>> {
+    let mut best_dist = usize::MAX;
+    let mut best: Vec<usize> = Vec::new();
+    for &idx in candidates {
+        let dist = (idx as isize - expected).unsigned_abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best.clear();
+            best.push(idx);
+        } else if dist == best_dist {
+            best.push(idx);
+        }
+    }
+    if best.len() == 1 {
+        Ok(best[0])
+    } else {
+        Err(best)
+    }
+}
+
 /// Execute `apply_patch`: applies a unified diff (single or multi-file `--- a/...` /
 /// `+++ b/...` with `@@ -l,c +l,c @@` hunks) strictly inside `workspace` with
-/// all-or-nothing hunk validation and atomic per-file writes under `FileEditMutex`.
+/// line-anchor disambiguation, drift-tolerant fallback via
+/// `tofu_project::edit_text::compute_diff`, all-or-nothing hunk validation,
+/// and atomic multi-file rollback under `FileEditMutex`.
 pub fn tool_apply_patch(workspace: &Path, mutex: &FileEditMutex, args: &Value) -> (String, bool) {
+    let (output, is_error, _) = tool_apply_patch_with_paths(workspace, mutex, args);
+    (output, is_error)
+}
+
+pub(super) fn tool_apply_patch_with_paths(
+    workspace: &Path,
+    mutex: &FileEditMutex,
+    args: &Value,
+) -> (String, bool, Vec<(String, PathBuf)>) {
     let Some(patch_text) = args
         .get("patch")
         .or_else(|| args.get("diff"))
         .and_then(Value::as_str)
     else {
-        return ("Error: apply_patch requires patch".into(), true);
+        return ("Error: apply_patch requires patch".into(), true, Vec::new());
     };
     if patch_text.trim().is_empty() {
-        return ("Error: apply_patch patch must not be empty".into(), true);
+        return (
+            "Error: apply_patch patch must not be empty".into(),
+            true,
+            Vec::new(),
+        );
     }
 
     struct Hunk {
+        old_start: Option<usize>,
         old_lines: Vec<String>,
         new_lines: Vec<String>,
     }
@@ -1216,6 +1269,7 @@ pub fn tool_apply_patch(workspace: &Path, mutex: &FileEditMutex, args: &Value) -
                 return (
                     "Error: malformed unified diff: expected +++ header after ---".into(),
                     true,
+                    Vec::new(),
                 );
             }
             let new_header = lines[i]
@@ -1237,12 +1291,14 @@ pub fn tool_apply_patch(workspace: &Path, mutex: &FileEditMutex, args: &Value) -
                 return (
                     "Error: malformed unified diff: empty target file path".into(),
                     true,
+                    Vec::new(),
                 );
             }
             let mut hunks = Vec::new();
             while i < lines.len() && !lines[i].starts_with("--- ") && !lines[i].starts_with("diff ")
             {
                 if lines[i].starts_with("@@ ") {
+                    let old_start = parse_hunk_old_start(lines[i]);
                     i += 1;
                     let mut old_lines = Vec::new();
                     let mut new_lines = Vec::new();
@@ -1269,6 +1325,7 @@ pub fn tool_apply_patch(workspace: &Path, mutex: &FileEditMutex, args: &Value) -
                         i += 1;
                     }
                     hunks.push(Hunk {
+                        old_start,
                         old_lines,
                         new_lines,
                     });
@@ -1291,6 +1348,7 @@ pub fn tool_apply_patch(workspace: &Path, mutex: &FileEditMutex, args: &Value) -
         return (
             "Error: apply_patch found no file headers (`--- ` / `+++ `)".into(),
             true,
+            Vec::new(),
         );
     }
 
@@ -1302,88 +1360,361 @@ pub fn tool_apply_patch(workspace: &Path, mutex: &FileEditMutex, args: &Value) -
                 return (
                     format!("Error applying patch to {}: {err}", fp.rel_path),
                     true,
+                    Vec::new(),
                 )
             }
         }
     }
 
     let _guard = mutex.lock_paths(&resolved_paths);
-    let mut writes: Vec<(PathBuf, Option<String>)> = Vec::with_capacity(file_patches.len());
+    let mut preimages: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
+    let mut writes: Vec<(String, PathBuf, Option<String>)> = Vec::with_capacity(file_patches.len());
+
     for (fp, target) in file_patches.iter().zip(resolved_paths.iter()) {
+        if !preimages.contains_key(target) {
+            let snap = if target.exists() {
+                if target.is_dir() {
+                    return (
+                        format!(
+                            "Error reading {} for apply_patch: path is a directory",
+                            fp.rel_path
+                        ),
+                        true,
+                        Vec::new(),
+                    );
+                }
+                match fs::read(target) {
+                    Ok(bytes) => Some(bytes),
+                    Err(err) => {
+                        return (
+                            format!("Error reading {} for apply_patch: {err}", fp.rel_path),
+                            true,
+                            Vec::new(),
+                        )
+                    }
+                }
+            } else {
+                None
+            };
+            preimages.insert(target.clone(), snap);
+        }
+
         if fp.is_delete {
-            writes.push((target.clone(), None));
+            writes.push((fp.rel_path.clone(), target.clone(), None));
             continue;
         }
-        let mut current = if fp.is_create && !target.exists() {
+
+        let raw_current = if fp.is_create && preimages[target].is_none() {
             String::new()
         } else {
-            match fs::read_to_string(target) {
+            let Some(bytes) = preimages[target].as_ref() else {
+                return (
+                    format!(
+                        "Error reading {} for apply_patch: file does not exist",
+                        fp.rel_path
+                    ),
+                    true,
+                    Vec::new(),
+                );
+            };
+            if looks_binary(bytes) {
+                return (
+                    format!(
+                        "Error applying patch to {}: refusing to patch binary file",
+                        fp.rel_path
+                    ),
+                    true,
+                    Vec::new(),
+                );
+            }
+            match String::from_utf8(bytes.clone()) {
                 Ok(s) => s,
-                Err(err) => {
+                Err(_) => {
                     return (
-                        format!("Error reading {} for apply_patch: {err}", fp.rel_path),
+                        format!(
+                            "Error applying patch to {}: file is not valid UTF-8",
+                            fp.rel_path
+                        ),
                         true,
+                        Vec::new(),
                     )
                 }
             }
         };
-        let trailing_newline = current.ends_with('\n') || fp.is_create;
+
+        let uses_crlf = raw_current.contains("\r\n");
+        let norm_current = if uses_crlf {
+            raw_current.replace("\r\n", "\n")
+        } else {
+            raw_current
+        };
+        let trailing_newline = norm_current.ends_with('\n') || fp.is_create;
+        let body_without_trail = norm_current.strip_suffix('\n').unwrap_or(&norm_current);
+        let mut file_lines: Vec<String> =
+            if body_without_trail.is_empty() && norm_current.is_empty() {
+                Vec::new()
+            } else {
+                body_without_trail.split('\n').map(str::to_owned).collect()
+            };
+
+        let mut line_offset: isize = 0;
         for (h_idx, hunk) in fp.hunks.iter().enumerate() {
+            let old_len = hunk.old_lines.len();
+            let new_len = hunk.new_lines.len();
+            if old_len == 0 {
+                let insert_at = match hunk.old_start {
+                    Some(start) if !file_lines.is_empty() => ((start as isize - 1) + line_offset)
+                        .clamp(0, file_lines.len() as isize)
+                        as usize,
+                    _ => file_lines.len(),
+                };
+                file_lines.splice(insert_at..insert_at, hunk.new_lines.iter().cloned());
+                line_offset += new_len as isize;
+                continue;
+            }
+
+            let exact_starts: Vec<usize> = if file_lines.len() >= old_len {
+                (0..=file_lines.len() - old_len)
+                    .filter(|&idx| file_lines[idx..idx + old_len] == hunk.old_lines[..])
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            if exact_starts.len() == 1 {
+                let pos = exact_starts[0];
+                file_lines.splice(pos..pos + old_len, hunk.new_lines.iter().cloned());
+                line_offset += new_len as isize - old_len as isize;
+                continue;
+            }
+
+            if exact_starts.len() > 1 {
+                let Some(old_start) = hunk.old_start else {
+                    let lines_list: Vec<String> =
+                        exact_starts.iter().map(|i| (i + 1).to_string()).collect();
+                    return (
+                        format!(
+                            "Error applying patch to {}: hunk {} is ambiguous (matches {} locations at lines {}); include a `@@ -<line>,... @@` line anchor or more surrounding context",
+                            fp.rel_path,
+                            h_idx + 1,
+                            exact_starts.len(),
+                            lines_list.join(", ")
+                        ),
+                        true,
+                        Vec::new(),
+                    );
+                };
+                let expected = (old_start as isize - 1) + line_offset;
+                match pick_closest_hunk_start(&exact_starts, expected) {
+                    Ok(pos) => {
+                        file_lines.splice(pos..pos + old_len, hunk.new_lines.iter().cloned());
+                        line_offset += new_len as isize - old_len as isize;
+                        continue;
+                    }
+                    Err(tied) => {
+                        let lines_list: Vec<String> =
+                            tied.iter().map(|i| (i + 1).to_string()).collect();
+                        return (
+                            format!(
+                                "Error applying patch to {}: hunk {} is ambiguous (equidistant matches at lines {} for anchor line {old_start})",
+                                fp.rel_path,
+                                h_idx + 1,
+                                lines_list.join(", ")
+                            ),
+                            true,
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
+
+            // Drift-tolerant fallback via `tofu_project::edit_text::compute_diff`
+            // (handles trailing whitespace, CRLF, and uniform indentation drift).
             let old_block = hunk.old_lines.join("\n");
             let new_block = hunk.new_lines.join("\n");
-            if old_block.is_empty() {
-                if !current.is_empty() && !current.ends_with('\n') {
-                    current.push('\n');
-                }
-                current.push_str(&new_block);
-                if trailing_newline && !current.ends_with('\n') {
-                    current.push('\n');
-                }
-            } else if current.contains(&old_block) {
-                current = current.replacen(&old_block, &new_block, 1);
-            } else {
-                return (
-                    format!(
-                        "Error applying patch to {}: hunk {} did not match file contents",
-                        fp.rel_path,
-                        h_idx + 1
-                    ),
-                    true,
-                );
+            let joined = file_lines.join("\n");
+            let outcome = tofu_project::edit_text::compute_diff(
+                &joined,
+                &fp.rel_path,
+                &old_block,
+                &new_block,
+                false,
+            );
+            if outcome.get("ok").and_then(Value::as_bool) == Some(true) {
+                let updated = outcome
+                    .get("new_content")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&joined);
+                file_lines = if updated.is_empty() {
+                    Vec::new()
+                } else {
+                    updated.split('\n').map(str::to_owned).collect()
+                };
+                line_offset += new_len as isize - old_len as isize;
+                continue;
             }
+
+            // If drift-tolerant matching found multiple ambiguous locations AND
+            // a line anchor is present, disambiguate among drift-matched windows
+            // (trailing whitespace or uniform indent offset) closest to the anchor.
+            if outcome.get("errorKind").and_then(Value::as_str) == Some("ambiguous_match") {
+                if let Some(old_start) = hunk.old_start {
+                    let drift_starts: Vec<usize> = if file_lines.len() >= old_len {
+                        (0..=file_lines.len() - old_len)
+                            .filter(|&idx| {
+                                let window = &file_lines[idx..idx + old_len];
+                                let trim_eq = window
+                                    .iter()
+                                    .zip(hunk.old_lines.iter())
+                                    .all(|(a, b)| a.trim_end() == b.trim_end());
+                                trim_eq
+                                    || tofu_project::edit_text::uniform_indent_offset(
+                                        &hunk.old_lines,
+                                        window,
+                                        false,
+                                    )
+                                    .is_some()
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let expected = (old_start as isize - 1) + line_offset;
+                    if let Ok(pos) = pick_closest_hunk_start(&drift_starts, expected) {
+                        let slice_text = file_lines[pos..pos + old_len].join("\n");
+                        let local = tofu_project::edit_text::compute_diff(
+                            &slice_text,
+                            &fp.rel_path,
+                            &old_block,
+                            &new_block,
+                            false,
+                        );
+                        if local.get("ok").and_then(Value::as_bool) == Some(true) {
+                            let updated_slice = local
+                                .get("new_content")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&slice_text);
+                            let replacement_lines: Vec<String> = if updated_slice.is_empty() {
+                                Vec::new()
+                            } else {
+                                updated_slice.split('\n').map(str::to_owned).collect()
+                            };
+                            let rep_len = replacement_lines.len();
+                            file_lines.splice(pos..pos + old_len, replacement_lines);
+                            line_offset += rep_len as isize - old_len as isize;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let detail = outcome
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("hunk did not match file contents");
+            return (
+                format!(
+                    "Error applying patch to {}: hunk {} failed: {detail}",
+                    fp.rel_path,
+                    h_idx + 1
+                ),
+                true,
+                Vec::new(),
+            );
         }
-        writes.push((target.clone(), Some(current)));
+
+        let mut rebuilt = file_lines.join("\n");
+        if trailing_newline && !rebuilt.is_empty() && !rebuilt.ends_with('\n') {
+            rebuilt.push('\n');
+        }
+        if uses_crlf {
+            rebuilt = rebuilt.replace('\n', "\r\n");
+        }
+        writes.push((fp.rel_path.clone(), target.clone(), Some(rebuilt)));
     }
 
-    let mut applied_files = Vec::with_capacity(writes.len());
-    for (target, maybe_content) in writes {
+    // Publish every modified/created/deleted file atomically; on any partial I/O
+    // failure, roll back every previously published path to its exact preimage.
+    let mut published: Vec<PathBuf> = Vec::with_capacity(writes.len());
+    let mut applied_files: Vec<String> = Vec::with_capacity(writes.len());
+    let mut modified_paths: Vec<(String, PathBuf)> = Vec::new();
+    let mut post_notes: Vec<String> = Vec::new();
+
+    let rollback = |published: &[PathBuf], preimages: &HashMap<PathBuf, Option<Vec<u8>>>| {
+        for prev in published.iter().rev() {
+            match preimages.get(prev).and_then(|o| o.as_ref()) {
+                Some(orig_bytes) => {
+                    let _ = atomic_write_file(prev, orig_bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(prev);
+                }
+            }
+        }
+    };
+
+    for (rel_hint, target, maybe_content) in writes {
         let rel = workspace_relative_display(workspace, &target);
         match maybe_content {
             Some(content) => {
                 if let Err(err) = atomic_write_file(&target, content.as_bytes()) {
-                    return (format!("Error writing patched {rel}: {err}"), true);
+                    rollback(&published, &preimages);
+                    let suffix = if published.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " (rolled back {} previously written file(s))",
+                            published.len()
+                        )
+                    };
+                    return (
+                        format!("Error writing patched {rel}: {err}{suffix}"),
+                        true,
+                        Vec::new(),
+                    );
                 }
+                let before_text = preimages
+                    .get(&target)
+                    .and_then(|opt| opt.as_deref())
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok());
+                if let Some(note) = post_edit_json_note(&rel, before_text, &content) {
+                    post_notes.push(note);
+                }
+                modified_paths.push((rel_hint, target.clone()));
             }
             None => {
                 if target.exists() {
                     if let Err(err) = fs::remove_file(&target) {
+                        rollback(&published, &preimages);
+                        let suffix = if published.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " (rolled back {} previously written file(s))",
+                                published.len()
+                            )
+                        };
                         return (
-                            format!("Error deleting {rel} during apply_patch: {err}"),
+                            format!("Error deleting {rel} during apply_patch: {err}{suffix}"),
                             true,
+                            Vec::new(),
                         );
                     }
                 }
             }
         }
+        published.push(target);
         applied_files.push(rel);
     }
 
-    (
-        format!(
-            "applied patch to {} file(s): {}",
-            applied_files.len(),
-            applied_files.join(", ")
-        ),
-        false,
-    )
+    let mut receipt = format!(
+        "applied patch to {} file(s): {}",
+        applied_files.len(),
+        applied_files.join(", ")
+    );
+    if !post_notes.is_empty() {
+        receipt.push('\n');
+        receipt.push_str(&post_notes.join("\n"));
+    }
+    (receipt, false, modified_paths)
 }

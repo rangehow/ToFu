@@ -1690,4 +1690,96 @@ mod tests {
         assert!(ids.contains(&"2205.14135"), "missed landmark: {ids:?}");
         assert!(ids.contains(&"2601.00123"), "missed frontier: {ids:?}");
     }
+
+    #[test]
+    fn test_semantic_crossref_records_capability_bindings_and_scaffold_zip_export() {
+        let s2 = semantic_record(&json!({
+            "paperId": "s2abc",
+            "title": "Sparse Attention",
+            "year": 2024,
+            "citationCount": 120,
+            "venue": "ICML",
+            "externalIds": {"ArXiv": "2402.12345", "DOI": "10.1145/999"},
+            "abstract": "Sub-quadratic attention."
+        }));
+        assert_eq!(s2["arxiv_id"], "2402.12345");
+        assert_eq!(s2["doi"], "10.1145/999");
+        assert_eq!(s2["citation_count"], 120);
+
+        let cr = crossref_record(&json!({
+            "DOI": "10.1000/XYZ",
+            "title": ["CrossRef Title"],
+            "is-referenced-by-count": 77,
+            "container-title": ["NeurIPS"],
+            "issued": {"date-parts": [[2025, 1, 1]]}
+        }));
+        assert_eq!(cr["doi"], "10.1000/XYZ");
+        assert_eq!(normalize_doi(&cr["doi"]), "10.1000/xyz");
+        assert_eq!(cr["title"], "CrossRef Title");
+        assert_eq!(cr["year"], 2025);
+        assert_eq!(cr["citation_count"], 77);
+
+        // Capability catalog & binding validation (valid match, changed hash, unavailable tool)
+        let slurm_hash = "1".repeat(64);
+        let arxiv_hash = "2".repeat(64);
+        let catalog = build_capability_catalog_from_rows(&[
+            json!({
+                "namespaced_name": "mcp__slurm__submit",
+                "description": "Submit GPU compute job to Slurm cluster",
+                "schema_hash": slurm_hash,
+                "read_only_hint": false
+            }),
+            json!({
+                "namespaced_name": "mcp__arxiv__search",
+                "description": "Search academic literature papers on arXiv",
+                "schema_hash": arxiv_hash,
+                "read_only_hint": true
+            }),
+        ]);
+        assert_eq!(catalog["tools"].as_array().unwrap().len(), 2);
+        let valid_report = validate_bindings(
+            &[
+                json!({"capability": "compute.submit", "tool": "mcp__slurm__submit", "schema_hash": slurm_hash, "enabled": true}),
+                json!({"capability": "literature.search", "tool": "mcp__arxiv__search", "schema_hash": "0".repeat(64), "enabled": true}),
+                json!({"capability": "evaluation.run", "tool": "missing_tool", "schema_hash": arxiv_hash, "enabled": true}),
+            ],
+            &catalog,
+        );
+        assert_eq!(valid_report["resolved"].as_array().unwrap().len(), 1);
+        assert_eq!(valid_report["resolved"][0]["tool"], "mcp__slurm__submit");
+        let problems = valid_report["problems"].as_array().unwrap();
+        assert_eq!(problems.len(), 2);
+        assert!(problems.iter().any(|p| p["code"] == "tool_schema_changed"));
+        assert!(problems
+            .iter()
+            .any(|p| p["code"] == "tool_unavailable" && p["tool"] == "missing_tool"));
+
+        // Scaffold + deterministic ZIP export roundtrip
+        let prog = json!({
+            "direction": "KV Routing",
+            "manuscript": {
+                "title": "KV Routing & 50% Speedup",
+                "abstract": "Fast attention.",
+                "method": "Exact projection."
+            }
+        });
+        let files = scaffold_source_files(&prog, 1_700_000_000).unwrap();
+        let paths: Vec<&str> = files.iter().filter_map(|f| f["path"].as_str()).collect();
+        assert!(paths.contains(&"main.tex"));
+        assert!(paths.contains(&"references.bib"));
+        assert!(paths.contains(&"sections/abstract.tex"));
+        let main_tex = files.iter().find(|f| f["path"] == "main.tex").unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(main_tex.contains(r"KV Routing \& 50\% Speedup"));
+
+        let zip_b64 = export_source_zip_b64(&json!({"source_files": files})).unwrap();
+        let zip_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&zip_b64)
+            .unwrap();
+        assert!(zip_bytes.starts_with(b"PK\x03\x04"));
+        // Deterministic: second export yields identical bytes
+        let zip_b64_again = export_source_zip_b64(&json!({"source_files": files})).unwrap();
+        assert_eq!(zip_b64, zip_b64_again);
+    }
 }

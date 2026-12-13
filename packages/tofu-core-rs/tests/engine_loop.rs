@@ -896,3 +896,483 @@ fn execute_batch_children_reach_the_live_projection_as_real_rounds() {
     }
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn streaming_speculation_write_barrier_prevents_stale_read_after_write() {
+    use tofu_core_rs::engine::session::{run_with_runtime, RuntimeOptions};
+    use tofu_core_rs::engine::tools::ProductionToolPort;
+
+    let ws = std::env::temp_dir().join(format!("tofu-wave2-raw-barrier-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("target.txt"), "OLD_PRE_EDIT_CONTENT").unwrap();
+
+    struct StreamingRawProvider {
+        round: std::sync::atomic::AtomicUsize,
+    }
+    impl ProviderPort for StreamingRawProvider {
+        fn stream(
+            &self,
+            request: &ProviderRequest,
+            on_item: &mut dyn FnMut(StreamItem),
+            _cancel: &CancelToken,
+        ) -> ProviderOutcome {
+            let idx = self.round.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if idx == 0 {
+                let write_call = ToolCall {
+                    id: "c-write".into(),
+                    name: "write_file".into(),
+                    arguments: json!({"path": "target.txt", "content": "NEW_POST_WRITE_CONTENT"})
+                        .to_string(),
+                };
+                let read_call = ToolCall {
+                    id: "c-read".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "target.txt"}).to_string(),
+                };
+                // Stream mutating call first, then read call while still streaming.
+                on_item(StreamItem::ToolCall(write_call.clone()));
+                on_item(StreamItem::ToolCall(read_call.clone()));
+                // Give any wrongly spawned speculative thread ample time to read stale bytes.
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                ProviderOutcome::Completed {
+                    text: String::new(),
+                    tool_calls: vec![write_call, read_call],
+                    finish_reason: "tool_calls".into(),
+                    usage: json!({}),
+                    reasoning_blocks: Vec::new(),
+                }
+            } else {
+                let read_result = request
+                    .messages
+                    .iter()
+                    .find(|m| m.tool_call_id.as_deref() == Some("c-read"))
+                    .map(|m| m.content.clone())
+                    .unwrap_or_default();
+                answer(&format!("observed:{read_result}"))
+            }
+        }
+    }
+
+    let provider = StreamingRawProvider {
+        round: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let tools = ProductionToolPort::new(ws.clone(), 7, "t-raw", None, None);
+    let store = MemoryStore::new();
+    let sink = Published(Mutex::new(Vec::new()));
+    let redactor = ExactValueRedactor::new([]);
+    let pause = |_: f64| {};
+    let ports = Ports {
+        provider: &provider,
+        tools: &tools,
+        store: &store,
+        sink: &sink,
+        redactor: &redactor,
+        pause: &pause,
+    };
+    let runtime = RuntimeOptions {
+        enable_streaming_tool_exec: true,
+        enable_tool_input_repair: true,
+        ..RuntimeOptions::default()
+    };
+    let outcome = run_with_runtime(
+        &config(),
+        vec![Message::text(Role::User, "write then read")],
+        String::new(),
+        &ports,
+        &runtime,
+        &CancelToken::new(),
+    );
+    let _ = std::fs::remove_dir_all(&ws);
+
+    assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+    assert_eq!(outcome.content, "observed:NEW_POST_WRITE_CONTENT");
+    let read_rec = outcome
+        .tools
+        .iter()
+        .find(|t| t.call.id == "c-read")
+        .expect("read record");
+    assert_eq!(read_rec.result, "NEW_POST_WRITE_CONTENT");
+}
+
+#[test]
+fn causal_waves_run_disjoint_edits_concurrently_and_enforce_barriers() {
+    struct WaveToolPort {
+        disjoint_barrier: Barrier,
+        log: Mutex<Vec<String>>,
+        same_path_active: std::sync::atomic::AtomicUsize,
+        same_path_overlap: std::sync::atomic::AtomicBool,
+    }
+    impl ToolPort for WaveToolPort {
+        fn effect_class(&self, name: &str) -> EffectClass {
+            match name {
+                "read_file" => EffectClass::ReadOnly,
+                _ => EffectClass::Mutating,
+            }
+        }
+        fn run(&self, call: &ToolCall, _: &CancelToken) -> ToolRun {
+            match call.id.as_str() {
+                "e-a" | "e-b" => {
+                    self.log.lock().unwrap().push(format!("start:{}", call.id));
+                    // Both disjoint edits MUST reach this barrier concurrently in Wave 0!
+                    self.disjoint_barrier.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    self.log.lock().unwrap().push(format!("end:{}", call.id));
+                    ToolRun::Finished {
+                        output: format!("edited {}", call.id),
+                        is_error: false,
+                    }
+                }
+                "cmd-1" | "r-c" => {
+                    self.log.lock().unwrap().push(format!("start:{}", call.id));
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    self.log.lock().unwrap().push(format!("end:{}", call.id));
+                    ToolRun::Finished {
+                        output: format!("ran {}", call.id),
+                        is_error: false,
+                    }
+                }
+                "same-1" | "same-2" => {
+                    let prev = self
+                        .same_path_active
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if prev > 0 {
+                        self.same_path_overlap
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    self.log.lock().unwrap().push(format!("start:{}", call.id));
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    self.log.lock().unwrap().push(format!("end:{}", call.id));
+                    self.same_path_active
+                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    ToolRun::Finished {
+                        output: format!("seq {}", call.id),
+                        is_error: false,
+                    }
+                }
+                _ => ToolRun::Finished {
+                    output: "ok".into(),
+                    is_error: false,
+                },
+            }
+        }
+    }
+
+    let provider = Script(Mutex::new(vec![
+        ProviderOutcome::Completed {
+            text: String::new(),
+            tool_calls: vec![
+                ToolCall {
+                    id: "e-a".into(),
+                    name: "edit_file".into(),
+                    arguments: json!({"path": "a.rs", "target": "x", "replacement": "y"})
+                        .to_string(),
+                },
+                ToolCall {
+                    id: "e-b".into(),
+                    name: "edit_file".into(),
+                    arguments: json!({"path": "b.rs", "target": "x", "replacement": "y"})
+                        .to_string(),
+                },
+                ToolCall {
+                    id: "cmd-1".into(),
+                    name: "run_command".into(),
+                    arguments: json!({"command": "cargo test"}).to_string(),
+                },
+                ToolCall {
+                    id: "r-c".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "c.rs"}).to_string(),
+                },
+            ],
+            finish_reason: "tool_calls".into(),
+            usage: json!({}),
+            reasoning_blocks: Vec::new(),
+        },
+        ProviderOutcome::Completed {
+            text: String::new(),
+            tool_calls: vec![
+                ToolCall {
+                    id: "same-1".into(),
+                    name: "edit_file".into(),
+                    arguments: json!({"path": "./same.rs", "target": "a", "replacement": "b"})
+                        .to_string(),
+                },
+                ToolCall {
+                    id: "same-2".into(),
+                    name: "edit_file".into(),
+                    arguments: json!({"path": "same.rs", "target": "b", "replacement": "c"})
+                        .to_string(),
+                },
+            ],
+            finish_reason: "tool_calls".into(),
+            usage: json!({}),
+            reasoning_blocks: Vec::new(),
+        },
+        answer("all waves complete"),
+    ]));
+
+    let tools = WaveToolPort {
+        disjoint_barrier: Barrier::new(2),
+        log: Mutex::new(Vec::new()),
+        same_path_active: std::sync::atomic::AtomicUsize::new(0),
+        same_path_overlap: std::sync::atomic::AtomicBool::new(false),
+    };
+    let store = MemoryStore::new();
+    let redactor = ExactValueRedactor::new([]);
+    let (outcome, _) = drive(&provider, &tools, &store, &redactor);
+
+    assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+    assert_eq!(outcome.content, "all waves complete");
+    // Exact declaration order preserved in settled tool records!
+    let settled_ids: Vec<&str> = outcome.tools.iter().map(|t| t.call.id.as_str()).collect();
+    assert_eq!(
+        settled_ids,
+        vec!["e-a", "e-b", "cmd-1", "r-c", "same-1", "same-2"]
+    );
+
+    let log = tools.log.lock().unwrap().clone();
+    let end_ea = log.iter().position(|e| e == "end:e-a").unwrap();
+    let end_eb = log.iter().position(|e| e == "end:e-b").unwrap();
+    let start_cmd = log.iter().position(|e| e == "start:cmd-1").unwrap();
+    let end_cmd = log.iter().position(|e| e == "end:cmd-1").unwrap();
+    let start_rc = log.iter().position(|e| e == "start:r-c").unwrap();
+    assert!(
+        start_cmd > end_ea && start_cmd > end_eb,
+        "run_command must start strictly after both disjoint edits finish: {log:?}"
+    );
+    assert!(
+        start_rc > end_cmd,
+        "read_file after run_command must start strictly after run_command finishes: {log:?}"
+    );
+    assert!(
+        !tools
+            .same_path_overlap
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "same-path edits `./same.rs` and `same.rs` must never execute concurrently: {log:?}"
+    );
+}
+
+#[test]
+fn length_truncated_write_file_refuses_before_entry_leaves_disk_untouched_and_succeeds_round_2() {
+    use tofu_core_rs::engine::session::{run_with_runtime, RuntimeOptions};
+    use tofu_core_rs::engine::tools::ProductionToolPort;
+
+    let ws = std::env::temp_dir().join(format!("tofu-wave2-length-trunc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).unwrap();
+    let target = ws.join("code.rs");
+    std::fs::write(&target, "ORIGINAL_SAFE_CONTENT\n").unwrap();
+
+    let provider = Script(Mutex::new(vec![
+        // Round 1: truncated at max_tokens (`finish_reason == "length"`) with incomplete JSON.
+        ProviderOutcome::Completed {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "call-trunc".into(),
+                name: "write_file".into(),
+                arguments:
+                    r#"{"path":"code.rs","content":"fn broken() {\n    // truncated mid-stream"#
+                        .into(),
+            }],
+            finish_reason: "length".into(),
+            usage: json!({}),
+            reasoning_blocks: Vec::new(),
+        },
+        // Round 2: model recovers and writes complete file cleanly.
+        ProviderOutcome::Completed {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "call-ok".into(),
+                name: "write_file".into(),
+                arguments: json!({"path": "code.rs", "content": "fn complete() {}\n"}).to_string(),
+            }],
+            finish_reason: "tool_calls".into(),
+            usage: json!({}),
+            reasoning_blocks: Vec::new(),
+        },
+        answer("wrote cleanly on round 2"),
+    ]));
+
+    let tools = ProductionToolPort::new(ws.clone(), 7, "t-trunc", None, None);
+    let store = MemoryStore::new();
+    let sink = Published(Mutex::new(Vec::new()));
+    let redactor = ExactValueRedactor::new([]);
+    let pause = |_: f64| {};
+    let ports = Ports {
+        provider: &provider,
+        tools: &tools,
+        store: &store,
+        sink: &sink,
+        redactor: &redactor,
+        pause: &pause,
+    };
+    let runtime = RuntimeOptions {
+        enable_tool_input_repair: true,
+        tool_schemas: Some(&tools.tool_schemas),
+        ..RuntimeOptions::default()
+    };
+    let outcome = run_with_runtime(
+        &config(),
+        vec![Message::text(Role::User, "write code.rs")],
+        String::new(),
+        &ports,
+        &runtime,
+        &CancelToken::new(),
+    );
+
+    assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+    assert_eq!(outcome.content, "wrote cleanly on round 2");
+    assert_eq!(outcome.tools.len(), 2);
+    // Round 1 call was refused before entry (`not_started`), NOT executed!
+    assert!(outcome.tools[0].is_error);
+    assert!(
+        outcome.tools[0].result.contains("max_tokens")
+            || outcome.tools[0].result.contains("length"),
+        "{:?}",
+        outcome.tools[0]
+    );
+    assert_eq!(
+        outcome.tools[0]
+            .effect
+            .as_ref()
+            .map(|e| e.to_json()["state"].clone()),
+        Some(json!("not_started"))
+    );
+    // Round 2 succeeded and updated disk cleanly.
+    assert!(!outcome.tools[1].is_error);
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "fn complete() {}\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn context_overflow_triggers_reactive_compaction_and_fails_immediately_when_unshrinkable() {
+    use tofu_core_rs::engine::session::{run_with_runtime, RuntimeOptions};
+
+    struct NoopTools;
+    impl ToolPort for NoopTools {
+        fn effect_class(&self, _: &str) -> EffectClass {
+            EffectClass::ReadOnly
+        }
+        fn run(&self, _: &ToolCall, _: &CancelToken) -> ToolRun {
+            ToolRun::Finished {
+                output: "ok".into(),
+                is_error: false,
+            }
+        }
+    }
+
+    // Part A: shrinkable multi-turn history overflows on first dispatch ->
+    // reactive compaction summarizes older turns -> retries on SAME primary
+    // model (never fallback!) -> succeeds!
+    let shrinkable_provider = Script(Mutex::new(vec![
+        // 1. Primary call hits ContextOverflow
+        ProviderOutcome::ContextOverflow {
+            detail: "maximum context length exceeded".into(),
+        },
+        // 2. Reactive L2 compaction summary call succeeds with compact summary
+        answer("## Summary\nUser asked about architecture; resolved earlier steps."),
+        // 3. Re-dispatched main request with compacted history succeeds!
+        answer("recovered after reactive compaction"),
+    ]));
+    let mut cfg = config();
+    cfg.fallback_model = Some("fallback-model".into());
+
+    let store = MemoryStore::new();
+    let sink = Published(Mutex::new(Vec::new()));
+    let redactor = ExactValueRedactor::new([]);
+    let pause = |_: f64| {};
+    let ports = Ports {
+        provider: &shrinkable_provider,
+        tools: &NoopTools,
+        store: &store,
+        sink: &sink,
+        redactor: &redactor,
+        pause: &pause,
+    };
+    let long_history = vec![
+        Message::text(Role::System, "You are a helpful assistant."),
+        Message::text(
+            Role::User,
+            format!("Turn 1 details: {}", "alpha ".repeat(400)),
+        ),
+        Message::text(
+            Role::Assistant,
+            format!("Turn 1 analysis: {}", "beta ".repeat(400)),
+        ),
+        Message::text(
+            Role::User,
+            format!("Turn 2 details: {}", "gamma ".repeat(400)),
+        ),
+        Message::text(
+            Role::Assistant,
+            format!("Turn 2 analysis: {}", "delta ".repeat(400)),
+        ),
+        Message::text(Role::User, "Please conclude concisely."),
+    ];
+    let outcome = run_with_runtime(
+        &cfg,
+        long_history,
+        String::new(),
+        &ports,
+        &RuntimeOptions::default(),
+        &CancelToken::new(),
+    );
+    assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+    assert_eq!(outcome.content, "recovered after reactive compaction");
+    assert!(
+        outcome.fallbacks.is_empty(),
+        "ContextOverflow must NEVER switch to fallback model: {:?}",
+        outcome.fallbacks
+    );
+    // Main request was sent twice (overflow + compacted retry), both on primary model,
+    // and the second request had strictly fewer messages/tokens than the first.
+    assert_eq!(outcome.requests.len(), 2);
+    assert_eq!(outcome.requests[0].model, "primary");
+    assert_eq!(outcome.requests[1].model, "primary");
+    assert!(
+        tofu_core_rs::engine::context::estimate_messages_tokens(&outcome.requests[1].messages)
+            < tofu_core_rs::engine::context::estimate_messages_tokens(
+                &outcome.requests[0].messages
+            )
+    );
+
+    // Part B: non-shrinkable single huge user message overflows -> fails
+    // immediately with `context_limit` without switching fallback or looping!
+    let unshrinkable_provider = Script(Mutex::new(vec![ProviderOutcome::ContextOverflow {
+        detail: "413 prompt too long".into(),
+    }]));
+    let store2 = MemoryStore::new();
+    let sink2 = Published(Mutex::new(Vec::new()));
+    let ports2 = Ports {
+        provider: &unshrinkable_provider,
+        tools: &NoopTools,
+        store: &store2,
+        sink: &sink2,
+        redactor: &redactor,
+        pause: &pause,
+    };
+    let outcome2 = run_with_runtime(
+        &cfg,
+        vec![
+            Message::text(Role::System, "sys"),
+            Message::text(Role::User, "huge ".repeat(2_000)),
+        ],
+        String::new(),
+        &ports2,
+        &RuntimeOptions::default(),
+        &CancelToken::new(),
+    );
+    assert_eq!(outcome2.finish_reason.as_deref(), Some("context_limit"));
+    assert_eq!(outcome2.error_kind.as_deref(), Some("context_limit"));
+    assert!(outcome2.fallbacks.is_empty());
+    assert_eq!(
+        outcome2.requests.len(),
+        1,
+        "non-shrinkable overflow must fail immediately without retry loop"
+    );
+}

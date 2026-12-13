@@ -135,3 +135,160 @@ pub fn sanitise_extra_headers(raw: Option<&Value>) -> Result<Map<String, Value>,
     }
     Ok(clean)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn credential_header_classification_matches_all_secret_markers_case_insensitively() {
+        for secret_name in [
+            "Authorization",
+            "X-API-Key",
+            "x-session-token",
+            "  X-Client-Secret  ",
+            "X-Proxy-Password",
+            "Cookie",
+            "X-Aws-Credential-Scope",
+        ] {
+            assert!(
+                is_credential_header(secret_name),
+                "expected credential header: {secret_name}"
+            );
+        }
+        for public_name in [
+            "X-OpenRouter-Title",
+            "HTTP-Referer",
+            "X-Request-Id",
+            "Accept-Language",
+            "User-Agent",
+        ] {
+            assert!(
+                !is_credential_header(public_name),
+                "unexpected credential classification: {public_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_header_secrecy_routes_secret_and_forbidden_headers_to_envelope() {
+        let mut raw = Map::new();
+        raw.insert("X-API-Key".into(), json!("sk-live"));
+        raw.insert("Host".into(), json!("override.example"));
+        raw.insert("X-Session-Token".into(), json!(12345));
+        raw.insert("X-Tenant".into(), json!("acme"));
+        raw.insert("X-Debug".into(), json!(true));
+
+        let (envelope, connection) = split_header_secrecy(&raw);
+        assert_eq!(envelope.len(), 3);
+        assert_eq!(envelope.get("X-API-Key"), Some(&json!("sk-live")));
+        assert_eq!(envelope.get("Host"), Some(&json!("override.example")));
+        assert_eq!(envelope.get("X-Session-Token"), Some(&json!("12345")));
+
+        assert_eq!(connection.len(), 2);
+        assert_eq!(connection.get("X-Tenant"), Some(&json!("acme")));
+        assert_eq!(connection.get("X-Debug"), Some(&json!("True")));
+    }
+
+    #[test]
+    fn merge_header_layers_overrides_case_insensitively_and_preserves_order() {
+        let mut base = Map::new();
+        base.insert("X-First".into(), json!("a"));
+        base.insert("X-Case".into(), json!("old"));
+        base.insert("X-Keep".into(), json!("k"));
+
+        let mut override_layer = Map::new();
+        override_layer.insert("x-case".into(), json!("new"));
+        override_layer.insert("X-Added".into(), json!("z"));
+
+        let merged = merge_header_layers(&[&base, &override_layer]);
+        let entries: Vec<(&String, &Value)> = merged.iter().collect();
+        assert_eq!(
+            entries,
+            vec![
+                (&"X-First".to_owned(), &json!("a")),
+                (&"x-case".to_owned(), &json!("new")),
+                (&"X-Keep".to_owned(), &json!("k")),
+                (&"X-Added".to_owned(), &json!("z")),
+            ]
+        );
+    }
+
+    #[test]
+    fn sanitise_extra_headers_enforces_types_limits_and_forbidden_headers() {
+        assert_eq!(sanitise_extra_headers(None), Ok(Map::new()));
+        assert_eq!(sanitise_extra_headers(Some(&Value::Null)), Ok(Map::new()));
+        assert_eq!(sanitise_extra_headers(Some(&json!({}))), Ok(Map::new()));
+
+        // Valid mixed scalars normalize to strings and trim keys.
+        let clean = sanitise_extra_headers(Some(&json!({
+            " X-Title ": "Tofu",
+            "X-Count": 42,
+            "X-On": true,
+            "X-Off": false,
+        })))
+        .unwrap();
+        assert_eq!(clean.get("X-Title"), Some(&json!("Tofu")));
+        assert_eq!(clean.get("X-Count"), Some(&json!("42")));
+        assert_eq!(clean.get("X-On"), Some(&json!("True")));
+        assert_eq!(clean.get("X-Off"), Some(&json!("False")));
+
+        // Non-object rejected.
+        assert_eq!(
+            sanitise_extra_headers(Some(&json!(["X-A"]))),
+            Err("`extra_headers` must be an object".to_owned())
+        );
+
+        // Exceeding MAX_EXTRA_HEADERS rejected.
+        let mut too_many = Map::new();
+        for idx in 0..=MAX_EXTRA_HEADERS {
+            too_many.insert(format!("X-H-{idx}"), json!("v"));
+        }
+        assert_eq!(
+            sanitise_extra_headers(Some(&Value::Object(too_many))),
+            Err(format!(
+                "`extra_headers` has too many entries (max {MAX_EXTRA_HEADERS})"
+            ))
+        );
+
+        // Blank key rejected.
+        assert_eq!(
+            sanitise_extra_headers(Some(&json!({"   ": "val"}))),
+            Err("`extra_headers` keys must be non-empty strings".to_owned())
+        );
+
+        // Every forbidden header rejected regardless of casing.
+        for &forbidden in FORBIDDEN_EXTRA_HEADERS {
+            let mixed = forbidden.to_uppercase();
+            let mut obj = Map::new();
+            obj.insert(mixed.clone(), json!("injected"));
+            let err = sanitise_extra_headers(Some(&Value::Object(obj))).unwrap_err();
+            assert!(
+                err.contains("is reserved; forbidden names:"),
+                "unexpected error for {mixed}: {err}"
+            );
+        }
+
+        // Non-scalar values (array/object/null) rejected.
+        for bad_val in [json!(null), json!(["a"]), json!({"nested": 1})] {
+            let err = sanitise_extra_headers(Some(&json!({"X-Bad": bad_val}))).unwrap_err();
+            assert_eq!(
+                err,
+                "`extra_headers['X-Bad']` must be a scalar (string/number/bool)"
+            );
+        }
+
+        // Overlong header value rejected; exact limit accepted.
+        let exact = "x".repeat(MAX_HEADER_VALUE_LEN);
+        let ok = sanitise_extra_headers(Some(&json!({"X-Max": exact}))).unwrap();
+        assert_eq!(ok["X-Max"].as_str().unwrap().len(), MAX_HEADER_VALUE_LEN);
+
+        let over = "x".repeat(MAX_HEADER_VALUE_LEN + 1);
+        let err = sanitise_extra_headers(Some(&json!({"X-Over": over}))).unwrap_err();
+        assert_eq!(
+            err,
+            format!("`extra_headers['X-Over']` value too long (max {MAX_HEADER_VALUE_LEN})")
+        );
+    }
+}

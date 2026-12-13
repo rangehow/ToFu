@@ -207,6 +207,7 @@ pub(crate) async fn serve_conditional_file(
         cache_control,
         is_font: false,
         advertise_accept_ranges: true,
+        cache_representation: false,
     };
     match crate::static_http::serve_file_result(method, request_headers, file, options).await {
         Ok(mut response) => {
@@ -412,12 +413,54 @@ pub(crate) fn http_idempotency_command_id(
     format!("http:{}", sha256_hex(material.as_bytes()))
 }
 
-fn file_mutex_for(path: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = resolve_realpath_lexical(path);
-    let mut guard = table.lock().unwrap_or_else(|p| p.into_inner());
-    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+fn file_mutex_table() -> &'static Mutex<HashMap<PathBuf, std::sync::Weak<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct FileMutexLease {
+    key: PathBuf,
+    lock: Option<Arc<Mutex<()>>>,
+}
+
+impl FileMutexLease {
+    fn acquire(path: &Path) -> Self {
+        let key = resolve_realpath_lexical(path);
+        let mut guard = file_mutex_table().lock().unwrap_or_else(|p| p.into_inner());
+        let lock = if let Some(existing) = guard.get(&key).and_then(std::sync::Weak::upgrade) {
+            existing
+        } else {
+            guard.retain(|_, weak| weak.strong_count() > 0);
+            let created = Arc::new(Mutex::new(()));
+            guard.insert(key.clone(), Arc::downgrade(&created));
+            created
+        };
+        Self {
+            key,
+            lock: Some(lock),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock
+            .as_ref()
+            .expect("lease lock alive until drop")
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl Drop for FileMutexLease {
+    fn drop(&mut self) {
+        self.lock.take();
+        let mut guard = file_mutex_table().lock().unwrap_or_else(|p| p.into_inner());
+        if guard
+            .get(&self.key)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            guard.remove(&self.key);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -439,8 +482,8 @@ pub(crate) fn update_json_file_atomic<F, T, E>(
 where
     F: FnOnce(Value) -> Result<(Option<Value>, T), E>,
 {
-    let lock = file_mutex_for(path);
-    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let lease = FileMutexLease::acquire(path);
+    let _guard = lease.lock();
     #[cfg(unix)]
     let _server_config_lock = if path
         .file_name()
@@ -667,5 +710,24 @@ mod tests {
         let key_b = project_channel_key("/tmp/demo/");
         assert_eq!(key_a, key_b);
         assert_eq!(key_a, sha1_hex(b"/tmp/demo")[..16]);
+    }
+
+    #[test]
+    fn file_mutex_lease_prunes_dead_entries_on_drop() {
+        let path = PathBuf::from("/tmp/tofu-weak-file-mutex-prune-test.json");
+        let canonical = resolve_realpath_lexical(&path);
+        {
+            let lease_a = FileMutexLease::acquire(&path);
+            let lease_b = FileMutexLease::acquire(&path);
+            assert!(file_mutex_table().lock().unwrap().contains_key(&canonical));
+            drop(lease_a);
+            // Still held by `lease_b`.
+            assert!(file_mutex_table().lock().unwrap().contains_key(&canonical));
+            drop(lease_b);
+        }
+        assert!(
+            !file_mutex_table().lock().unwrap().contains_key(&canonical),
+            "file mutex entry must be pruned once all leases drop"
+        );
     }
 }

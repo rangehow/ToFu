@@ -1089,3 +1089,440 @@ pub fn validate_node_registry(value: &Value, name: &str) -> OpsResult<()> {
     };
     res.map_err(|e| e.format("node registry", name))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn full_tiers() -> Value {
+        json!({
+            "read": true,
+            "write": true,
+            "exec": false,
+            "gui": false,
+            "egress": true,
+            "codex_login": false,
+        })
+    }
+
+    fn full_ceiling() -> Value {
+        json!({
+            "write": true,
+            "exec": false,
+            "gui": false,
+            "egress": true,
+            "codex_login": false,
+        })
+    }
+
+    fn full_defaults() -> Value {
+        json!({"computer": "node-1", "server": null, "browser": "br-1"})
+    }
+
+    #[test]
+    fn system_facts_matrix_validates_os_shells_lengths_and_sentinels() {
+        let valid = json!({
+            "os": "linux",
+            "release": "6.8.0",
+            "version": "#1 SMP",
+            "arch": "x86_64",
+            "shells": {"available": ["sh", "powershell"], "default": "sh"},
+        });
+        assert!(is_valid_system_facts(&valid));
+        assert!(is_valid_system_facts(&json!({
+            "os": "windows",
+            "shells": {"available": ["cmd", "powershell", "sh"], "default": "powershell"},
+        })));
+        assert!(is_valid_system_facts(&json!({
+            "os": "macos",
+            "shells": {"available": ["sh"], "default": "sh"},
+        })));
+
+        // Non-object, sentinel, unknown os, over-length strings, empty/dup/bad shells all fail.
+        let invalid_cases = [
+            json!("not-an-object"),
+            json!({"__nonfinite__": true}),
+            json!({"os": "freebsd", "shells": {"available": ["sh"], "default": "sh"}}),
+            json!({"os": "linux", "release": "x".repeat(129), "shells": {"available": ["sh"], "default": "sh"}}),
+            json!({"os": "linux", "arch": 64, "shells": {"available": ["sh"], "default": "sh"}}),
+            json!({"os": "linux", "shells": {"available": [], "default": "sh"}}),
+            json!({"os": "linux", "shells": {"available": ["sh", "sh"], "default": "sh"}}),
+            json!({"os": "linux", "shells": {"available": ["bash"], "default": "sh"}}),
+            json!({"os": "linux", "shells": {"available": ["sh"], "default": "zsh"}}),
+        ];
+        for bad in invalid_cases {
+            assert!(!is_valid_system_facts(&bad), "expected invalid: {bad}");
+        }
+    }
+
+    #[test]
+    fn device_policy_schema_matrix_covers_all_definitions_and_negative_controls() {
+        let perms = json!({
+            "node_id": "node-1",
+            "home": full_tiers(),
+            "device": full_tiers(),
+            "effective": full_tiers(),
+            "rev": 3,
+        });
+        let positive = [
+            ("Tiers", full_tiers()),
+            ("Kind", json!("computer")),
+            ("NodeId", json!("node-1")),
+            ("Ceiling", full_ceiling()),
+            ("Defaults", full_defaults()),
+            (
+                "PolicyRecord",
+                json!({
+                    "version": 1,
+                    "owner": 7,
+                    "ceilings": {"node-1": full_ceiling()},
+                    "defaults": full_defaults(),
+                    "last_ceiling_write": "node-1",
+                }),
+            ),
+            ("DevicePermissions", perms.clone()),
+            (
+                "PermissionsListing",
+                json!({"permissions": {"node-1": perms}, "rev": 3, "liveness_window_s": 15}),
+            ),
+            (
+                "CeilingRequest",
+                json!({"expected_revision": 0, "tiers": {"read": true, "write": false}}),
+            ),
+            ("ExecutionReconcile", json!("applied")),
+            (
+                "CeilingResponse",
+                json!({
+                    "node_id": "node-1",
+                    "home": full_tiers(),
+                    "device": null,
+                    "effective": full_tiers(),
+                    "rev": 4,
+                    "execution": "not_split",
+                }),
+            ),
+            (
+                "DefaultsRequest",
+                json!({"computer": null, "server": "srv-1"}),
+            ),
+            (
+                "DefaultsWriteResponse",
+                json!({"defaults": full_defaults(), "rev": 2, "execution": "applied"}),
+            ),
+            (
+                "DefaultsResponse",
+                json!({"defaults": full_defaults(), "rev": 2}),
+            ),
+        ];
+        for (name, val) in positive {
+            assert!(
+                validate_device_policy(&val, name).is_ok(),
+                "{name} should validate: {val}"
+            );
+        }
+
+        let negative = [
+            (
+                "CeilingRequest",
+                json!({"expected_revision": 0, "tiers": {"read": false}}),
+                "(tiers.read): True was expected",
+            ),
+            (
+                "CeilingRequest",
+                json!({"expected_revision": -1, "tiers": {}}),
+                "(expected_revision): -1 is less than the minimum of 0",
+            ),
+            (
+                "PolicyRecord",
+                json!({"version": 2, "owner": 1, "ceilings": {}, "defaults": full_defaults()}),
+                "(version): 1 was expected",
+            ),
+            (
+                "PolicyRecord",
+                json!({"version": 1, "owner": 0, "ceilings": {}, "defaults": full_defaults()}),
+                "(owner): 0 is less than the minimum of 1",
+            ),
+            (
+                "PermissionsListing",
+                json!({"permissions": {}, "rev": 0, "liveness_window_s": 30}),
+                "(liveness_window_s): 15 was expected",
+            ),
+            (
+                "DefaultsRequest",
+                json!({"unknown_kind": "x"}),
+                "Additional properties are not allowed ('unknown_kind' was unexpected)",
+            ),
+            ("Kind", json!("tablet"), "'tablet' is not one of"),
+            (
+                "ExecutionReconcile",
+                json!("ignored"),
+                "'ignored' is not one of",
+            ),
+            ("NodeId", json!(""), "string is too short"),
+            (
+                "Tiers",
+                json!({"__cycle__": true}),
+                "value is not of type 'object'",
+            ),
+        ];
+        for (name, val, expected_substr) in negative {
+            let err = validate_device_policy(&val, name)
+                .expect_err(&format!("{name} should reject {val}"));
+            assert!(
+                err.message.contains(expected_substr),
+                "{name}: expected {expected_substr:?} in {:?}",
+                err.message
+            );
+        }
+
+        assert_eq!(
+            validate_device_policy(&json!({}), "NoSuchSchema")
+                .unwrap_err()
+                .message,
+            "Unknown device policy schema: NoSuchSchema"
+        );
+    }
+
+    #[test]
+    fn device_wait_schema_matrix_covers_all_definitions_and_negative_controls() {
+        let dev_key = "0123456789abcdef0123456789abcdef";
+        let delivery = json!({
+            "agentId": "a1",
+            "connectionEpoch": 1,
+            "connectedAt": 1000,
+            "commandId": "cmd-1",
+            "disposition": "started",
+            "deliveredAt": 1001,
+        });
+        let wait = json!({
+            "version": 1,
+            "owner": 1,
+            "waitId": "dw-1",
+            "state": "delivered",
+            "conversationId": "conv-1",
+            "device": {"selector": "mac", "agentId": "a1", "name": "Mac", "key": dev_key},
+            "reason": "run tests",
+            "wake": {"toolsConfig": {}, "overrides": {}},
+            "source": {"taskId": "t1", "turnId": null},
+            "createdAt": 900,
+            "delivery": delivery,
+            "closedAt": 1001,
+            "closeReason": null,
+        });
+        let public_wait = json!({
+            "waitId": "dw-1",
+            "state": "cancelled",
+            "conversationId": "conv-1",
+            "device": {"selector": "mac", "agentId": null, "name": null},
+            "reason": "run tests",
+            "createdAt": 900,
+            "delivery": null,
+            "closedAt": 1001,
+            "closeReason": "owner_cancelled",
+        });
+
+        let positive = [
+            ("id", json!("abc")),
+            ("cursor", json!("cur-1")),
+            ("timestamp", json!(0)),
+            ("deviceKey", json!(dev_key)),
+            ("reason", json!("wait for build")),
+            (
+                "device",
+                json!({"selector": "mac", "agentId": null, "name": null, "key": dev_key}),
+            ),
+            ("wake", json!({"toolsConfig": {}, "overrides": {}})),
+            ("delivery", delivery),
+            ("closeReason", Value::Null),
+            ("closeReason", json!("conversation_missing")),
+            ("wait", wait),
+            (
+                "pendingPointer",
+                json!({"version": 1, "owner": 1, "waitId": "dw-1", "conversationId": "c1", "deviceKey": dev_key}),
+            ),
+            ("publicWait", public_wait.clone()),
+            (
+                "waitPage",
+                json!({"waits": [public_wait], "nextCursor": "c1"}),
+            ),
+            (
+                "waitListQuery",
+                json!({"includeClosed": "true", "cursor": "c1"}),
+            ),
+            (
+                "awaitDeviceArguments",
+                json!({"device": "mac", "reason": "build"}),
+            ),
+        ];
+        for (name, val) in positive {
+            assert!(
+                validate_device_wait(&val, name).is_ok(),
+                "{name} should validate: {val}"
+            );
+        }
+
+        let negative = [
+            (
+                "deviceKey",
+                json!("0123456789ABCDEF0123456789ABCDEF"),
+                "does not match",
+            ),
+            ("timestamp", json!(-1), "is less than the minimum of 0"),
+            ("reason", json!("x".repeat(2001)), "string is too long"),
+            ("closeReason", json!("timeout"), "'timeout' is not one of"),
+            (
+                "delivery",
+                json!({"agentId": "a1", "connectionEpoch": 0, "connectedAt": 1, "commandId": "c", "disposition": "started", "deliveredAt": 2}),
+                "(connectionEpoch): 0 is less than the minimum of 1",
+            ),
+            (
+                "waitListQuery",
+                json!({"includeClosed": true}),
+                "value is not one of",
+            ),
+            (
+                "awaitDeviceArguments",
+                json!({"device": "mac"}),
+                "'reason' is a required property",
+            ),
+        ];
+        for (name, val, expected_substr) in negative {
+            let err =
+                validate_device_wait(&val, name).expect_err(&format!("{name} should reject {val}"));
+            assert!(
+                err.message.contains(expected_substr),
+                "{name}: expected {expected_substr:?} in {:?}",
+                err.message
+            );
+        }
+        assert_eq!(
+            validate_device_wait(&json!({}), "NoSuchWait")
+                .unwrap_err()
+                .message,
+            "Unknown device wait schema: NoSuchWait"
+        );
+    }
+
+    #[test]
+    fn node_registry_schema_matrix_covers_all_definitions_and_negative_controls() {
+        let digest64 = "0123456789abcdef".repeat(4);
+        let pairing_id = "pr-0123456789abcdef0123456789abcdef";
+        let pending_cred = json!({
+            "credentialId": "cred-2",
+            "fingerprint": "ABCD-1234",
+            "pairedAt": 100.5,
+            "name": "Laptop",
+            "platform": "macos",
+            "kind": "computer",
+        });
+        let conflict = json!({"reason": "node_id_taken", "agentId": "a9", "at": 101.0});
+        let node_rec = json!({
+            "version": 1,
+            "owner": 5,
+            "nodeId": "node_1.a-b",
+            "state": "active",
+            "credentialId": "cred-1",
+            "fingerprint": "00FF-99AA",
+            "name": "Dev Box",
+            "platform": "linux",
+            "kind": "server",
+            "origin": "pairing",
+            "pairedAt": 50.0,
+            "confirmedAt": 60.0,
+            "replacement": pending_cred,
+            "conflict": conflict,
+            "predecessorCredentialId": "cred-0",
+            "predecessor": "node-0",
+        });
+
+        let positive = [
+            ("id", json!("node_1.a-b")),
+            ("owner", json!(1)),
+            ("timestamp", json!(0.0)),
+            ("fingerprint", json!("ABCD-0123")),
+            ("pendingCredential", pending_cred),
+            ("conflict", conflict),
+            ("nodeRecord", node_rec),
+            (
+                "credentialIndex",
+                json!({"version": 1, "owner": 5, "credentialId": "cred-1", "nodeId": "node-1"}),
+            ),
+            (
+                "pairingRecord",
+                json!({
+                    "version": 1,
+                    "owner": 5,
+                    "accountUserId": "u5",
+                    "tenantId": null,
+                    "pairingId": pairing_id,
+                    "expiresAt": 999.0,
+                    "state": "open",
+                    "codeDigest": digest64,
+                    "linkDigest": digest64,
+                    "redeemedBy": null,
+                }),
+            ),
+            (
+                "pairingIndex",
+                json!({"version": 1, "pairingKey": format!("5:{pairing_id}")}),
+            ),
+            ("confirmRequest", json!({"name": "My Mac"})),
+            ("confirmRequest", json!({})),
+            ("renameRequest", json!({"name": "New Name"})),
+            (
+                "nodeTransition",
+                json!({"node_id": "node-1", "state": "removed", "revoked_credentials": ["c1"], "disconnected": ["a1"]}),
+            ),
+            ("devicesChanged", json!({"userId": "5", "rev": 0})),
+        ];
+        for (name, val) in positive {
+            assert!(
+                validate_node_registry(&val, name).is_ok(),
+                "{name} should validate: {val}"
+            );
+        }
+
+        let negative = [
+            ("id", json!("bad/slash"), "does not match"),
+            ("fingerprint", json!("abcd-1234"), "does not match"),
+            ("timestamp", json!(true), "value is not of type 'number'"),
+            ("timestamp", json!(-0.5), "is less than the minimum of 0"),
+            (
+                "pairingIndex",
+                json!({"version": 1, "pairingKey": "abc:pr-0123456789abcdef0123456789abcdef"}),
+                "(pairingKey):",
+            ),
+            (
+                "renameRequest",
+                json!({"name": ""}),
+                "(name): string is too short",
+            ),
+            (
+                "renameRequest",
+                json!({"name": "x".repeat(81)}),
+                "(name): string is too long",
+            ),
+            (
+                "nodeTransition",
+                json!({"node_id": "node-1", "state": "active", "revoked_credentials": "not-array"}),
+                "(revoked_credentials): value is not of type 'array'",
+            ),
+        ];
+        for (name, val, expected_substr) in negative {
+            let err = validate_node_registry(&val, name)
+                .expect_err(&format!("{name} should reject {val}"));
+            assert!(
+                err.message.contains(expected_substr),
+                "{name}: expected {expected_substr:?} in {:?}",
+                err.message
+            );
+        }
+        assert_eq!(
+            validate_node_registry(&json!({}), "NoSuchRegistry")
+                .unwrap_err()
+                .message,
+            "Unknown node registry schema: NoSuchRegistry"
+        );
+    }
+}

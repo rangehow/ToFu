@@ -314,5 +314,72 @@ mod tests {
             pick_persona(&json!({"totalConversations": 3, "totalMessages": 20}))["name"],
             "智慧猫头鹰"
         );
+        // Exercise remaining persona tiers and precedence order
+        assert_eq!(
+            pick_persona(&json!({
+                "totalConversations": 2,
+                "toolTypesUsed": ["a", "b", "c", "d", "e"]
+            }))["name"],
+            "瑞士军刀狐"
+        );
+        assert_eq!(
+            pick_persona(&json!({"totalConversations": 2, "activeHours": 8.0}))["name"],
+            "耐力狼"
+        );
+        assert_eq!(
+            pick_persona(&json!({"totalConversations": 2, "totalMessages": 50}))["name"],
+            "社交海豚"
+        );
+        assert_eq!(
+            pick_persona(&json!({"totalConversations": 2, "codeRelated": true, "projectCount": 2}))
+                ["name"],
+            "代码蟒蛇"
+        );
+        // Precedence: searchCount >= 10 outranks toolTypesUsed >= 5 and activeHours >= 8
+        assert_eq!(
+            pick_persona(&json!({
+                "totalConversations": 2,
+                "searchCount": 10,
+                "toolTypesUsed": ["a", "b", "c", "d", "e"],
+                "activeHours": 12
+            }))["name"],
+            "信息猎鹰"
+        );
+        assert_eq!(
+            op_pick_persona(&json!({"stats": {"totalConversations": 0}})).unwrap()["name"],
+            "休眠树懒"
+        );
+    }
+
+    #[test]
+    fn test_fence_stripping_balanced_blocks_and_repair_controls() {
+        assert_eq!(strip_code_fences("```json\n{\"a\": 1}\n```"), "{\"a\": 1}");
+        assert_eq!(strip_code_fences("```{\"a\": 1}```"), "{\"a\": 1}");
+        assert_eq!(strip_code_fences("  plain  "), "plain");
+
+        // Braces and escaped quotes inside string literals must not break balanced extraction
+        let wrapped = r#"Prefix text {"msg": "quote \"} still inside", "ok": true} trailing"#;
+        let extracted = first_balanced_block(wrapped).expect("extract balanced block");
+        assert_eq!(extracted["msg"], "quote \"} still inside");
+        assert_eq!(extracted["ok"], true);
+
+        // Repair flag controls whether truncated JSON is salvaged
+        let truncated = r#"{"streams": [{"title": "kept", "count": 3},"#;
+        assert_eq!(extract_json(truncated, false), None);
+        let repaired = extract_json(truncated, true).expect("repair truncated json");
+        assert_eq!(repaired["streams"][0]["title"], "kept");
+        assert_eq!(repaired["streams"][0]["count"], 3);
+
+        // Non-array `streams` rejects the whole payload rather than leaking tomorrow/yesterday
+        let (s, t, y) = extract_json_result(r#"{"streams": "bad", "tomorrow": ["task"]}"#);
+        assert!(s.is_empty() && t.is_empty() && y.is_empty());
+
+        let rpc = op_extract_json_result(&json!({
+            "text": r#"{"streams":[{"title":"t"}],"tomorrow":["next"],"yesterday_done":["prev"]}"#
+        }))
+        .unwrap();
+        assert_eq!(rpc["streams"][0]["title"], "t");
+        assert_eq!(rpc["tomorrow"], json!(["next"]));
+        assert_eq!(rpc["yesterday_done"], json!(["prev"]));
     }
 }

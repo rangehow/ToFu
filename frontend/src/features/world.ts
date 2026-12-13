@@ -1,8 +1,10 @@
 import '../styles/application/27-world-office.css';
 /** Lazy office-world composition: only this adapter knows the application shell. The world reads live
  * data itself (read-only) and reaches the shell through explicit ports: the application's push owner for
- * wake hints, the brief's dock, leaving for a person's whole conversation in the classic view (at a Turn or
- * an open question), artifact download addresses, and the persisted switch to the classic Session UI. */
+ * wake hints, the right dock (`brief` / `chat` / `payroll` / `desk` + wide toggle), unsuspending the
+ * shared ConversationTurnStore transport ONLY while docked `chat` is open, launching in-office chats,
+ * questions, Settings, Command Palette, My Day, Project Brain, Debug Inspector and New Project dialogs
+ * without forcing the user back to the classic Session UI. */
 import { invokeFeatureEntry, type FeatureCallable } from '../runtime-bridge';
 import { featureRegistry, readLiveRuntimeBinding } from '../feature-registry';
 import { goToWorkspace, hasMountedWorkspace, mountWorkspacePage, showWorkspace } from '../application-shell/page-host';
@@ -36,6 +38,26 @@ function pushPort(): PushPort | null {
   };
 }
 
+function invokeAppAction(name: string, args: unknown[] = []): void {
+  const modules = window.TofuModules as {
+    resolveAction?(key: string): ((...a: unknown[]) => unknown) | undefined;
+    invokeFeature?(key: string, a: readonly unknown[], fn: (...x: unknown[]) => unknown): unknown;
+  } | undefined;
+  const action = modules?.resolveAction?.(name);
+  if (typeof action === 'function') {
+    if (typeof modules?.invokeFeature === 'function') {
+      void modules.invokeFeature(name, args, action);
+    } else {
+      action(...args);
+    }
+    return;
+  }
+  const bound = readLiveRuntimeBinding(name) as ((...a: unknown[]) => unknown) | undefined;
+  if (typeof bound === 'function') { bound(...args); return; }
+  const fallback = (featureRegistry as unknown as Record<string, unknown>)[name];
+  if (typeof fallback === 'function') (fallback as (...a: unknown[]) => unknown)(...args);
+}
+
 type OpenAtQuestion = (conversationId: string, question: { turnId: string; ordinal?: number; guidanceId: string } | null) => Promise<boolean>;
 type AnswerPorts = (conversationId: string, turnId: string,
   options?: { deferDisplayTranslation?: boolean }) => ChoicePorts;
@@ -51,19 +73,16 @@ export function openWorld(): void {
   const root = document.getElementById('worldPageContainer');
   if (!root) throw new Error('World page container is missing');
   let leaving = false;
-  // The office shows progress and files; the whole conversation is the classic view's (owner request
-  // 2026-11-18). Leaving for it keeps the office as the landing view; the conversation opens once the
-  // office is gone, so tearing the office down cannot cancel the pending reveal of its Turn.
   let handoff: (() => void) | null = null;
   const leaveFor = (open: () => void) => {
     handoff = open;
     goToWorkspace('chat');
   };
+  let page: ReturnType<typeof mountWorld> | null = null;
   const shell: WorldShell = {
     openConversation(conversationId, turn) {
       leaveFor(() => openConversationTurn(conversationId, turn));
     },
-    // The same handler as a '?' lead in the sidebar's lead office (runtime ui/turn_nav.js).
     openQuestion(conversationId, question) {
       leaveFor(() => {
         cancelPendingReveal();
@@ -71,6 +90,25 @@ export function openWorld(): void {
         if (typeof openAt === 'function') void openAt(conversationId, question);
         else legacy.loadConversation?.(conversationId);
       });
+    },
+    setChatSuspended(suspended) {
+      if (leaving) return;
+      const turns = readLiveRuntimeBinding('ConversationTurnStore') as { setTransportSuspended?(s: boolean): void } | undefined;
+      turns?.setTransportSuspended?.(suspended);
+    },
+    openDockedConversation(conversationId, turn) {
+      cancelPendingReveal();
+      openConversationTurn(conversationId, turn);
+    },
+    openDockedQuestion(conversationId, question) {
+      cancelPendingReveal();
+      const openAt = readLiveRuntimeBinding('openConversationAtQuestion') as OpenAtQuestion | undefined;
+      if (typeof openAt === 'function') void openAt(conversationId, question);
+      else legacy.loadConversation?.(conversationId);
+    },
+    startNewChat() {
+      cancelPendingReveal();
+      invokeAppAction('newChat');
     },
     answerPorts(conversationId, turnId) {
       const ports = readLiveRuntimeBinding('guidanceAnswerPorts') as AnswerPorts | undefined;
@@ -86,29 +124,33 @@ export function openWorld(): void {
     dock: mode => {
       if (!leaving) document.body.dataset.conversationDock = mode;
     },
+    setDockWide: wide => {
+      if (leaving) return;
+      if (wide) document.body.dataset.dockWide = 'true';
+      else delete document.body.dataset.dockWide;
+    },
     classic: () => { rememberLanding('chat'); goToWorkspace('chat'); },
     async activateOffice() {
       const project = createProjectEndpoints(createEndpointPorts(apiTransport, () => document.documentElement.lang || 'zh'));
       const router = await project.ensureGlobalRouter();
-      if (router?.conversationId) {
-        leaveFor(() => openConversationTurn(router.conversationId, null));
+      if (router?.conversationId && page) {
+        page.openDockedChat(router.conversationId, null);
       } else {
         goToWorkspace('chat');
       }
     },
     openPaper: () => { goToWorkspace('paper'); },
-    openSubscriptions: () => {
-      leaveFor(() => {
-        const jump = window.TofuModules?.resolveAction?.('jumpToSetting');
-        if (typeof jump === 'function') jump('oauth');
-      });
+    openResources: () => { goToWorkspace('resources'); },
+    openSettings: () => { invokeAppAction('openSettings'); },
+    openCommandPalette: () => { invokeAppAction('openCommandPalette'); },
+    openMyDay: () => { invokeAppAction('openDailyReport'); },
+    openProjectBrain: projectPath => {
+      invokeAppAction('openProjectBrain', projectPath ? [{ path: projectPath }] : []);
     },
-    openEdition: () => {
-      leaveFor(() => {
-        const jump = window.TofuModules?.resolveAction?.('jumpToSetting');
-        if (typeof jump === 'function') jump('edition');
-      });
-    },
+    toggleDebug: () => { invokeAppAction('toggleDebug'); },
+    createProject: () => { invokeAppAction('_promptCreateFolder'); },
+    openSubscriptions: () => { invokeAppAction('jumpToSetting', ['oauth']); },
+    openEdition: () => { invokeAppAction('jumpToSetting', ['edition']); },
     async readEditionTier() {
       const { createLicensingEndpoints } = await import('../api/endpoint-registry/licensing');
       const endpoints = createLicensingEndpoints(
@@ -119,13 +161,14 @@ export function openWorld(): void {
     },
     push: pushPort(),
   };
-  const page = mountWorld(root, shell);
+  page = mountWorld(root, shell);
   // The dock belongs to the office: leaving it leaves no dock behind in the next workspace.
   mountWorkspacePage(() => {
     leaving = true;
     cancelPendingReveal();
-    page.dispose();
+    page?.dispose();
     delete document.body.dataset.conversationDock;
+    delete document.body.dataset.dockWide;
     const open = handoff;
     handoff = null;
     open?.();

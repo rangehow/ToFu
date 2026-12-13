@@ -50,4 +50,27 @@ describe('citations in the production response path', () => {
     expect(root.querySelector<HTMLButtonElement>('.rich-citation-inline button')?.disabled).toBe(true);
     expect(root.textContent).toContain('Source unavailable'); disposeRichMarkdown(root);
   });
+  it('preserves streaming prose Text nodes in rich-markdown turns when no inline citation mounts exist', () => {
+    const root = host();
+    const fence = '\n\n```tofu-ui\n' + JSON.stringify(sources()) + '\n```';
+    expect(renderRichMarkdown(root, 'Streaming prose hello' + fence, false, ports, 'owned', 't1')).toBe(true);
+    const p = root.querySelector('p')!;
+    const textNode = p.firstChild as Text;
+    expect(textNode.data).toBe('Streaming prose hello');
+
+    // Without inline [[cite:...]] mounts, renderRichMarkdown must retain managed HTML identity
+    // so setStreamingMarkdownHtml appends O(delta) to the existing Text node instead of rebuilding innerHTML.
+    expect(renderRichMarkdown(root, 'Streaming prose hello world' + fence, false, ports, 'owned', 't1')).toBe(true);
+    expect(root.querySelector('p')).toBe(p);
+    expect(p.firstChild).toBe(textNode);
+    expect(textNode.data).toBe('Streaming prose hello world');
+
+    // Once an inline citation arrives and mutates the prose DOM, subsequent updates safely reset and re-mount.
+    expect(renderRichMarkdown(root, 'Streaming prose hello world [[cite:sources/guide]]' + fence, false, ports, 'owned', 't1')).toBe(true);
+    expect(root.querySelectorAll('.rich-citation-inline button')).toHaveLength(1);
+    expect(renderRichMarkdown(root, 'Streaming prose hello world [[cite:sources/guide]]!' + fence, true, ports, 'owned', 't1')).toBe(true);
+    expect(root.querySelectorAll('.rich-citation-inline button')).toHaveLength(1);
+    expect(root.querySelector('p')?.textContent).toContain('!');
+    disposeRichMarkdown(root);
+  });
 });

@@ -1308,8 +1308,14 @@ mod tests {
             false,
             false
         ));
-        assert!(check_ssrf_target("http://169.254.169.254/v1/models", &env).is_err());
-        assert!(check_ssrf_target("file:///etc/passwd", &env).is_err());
+        assert_eq!(
+            check_ssrf_target("http://169.254.169.254/v1/models", &env).unwrap_err(),
+            "model endpoint resolves to blocked address 169.254.169.254"
+        );
+        assert_eq!(
+            check_ssrf_target("file:///etc/passwd", &env).unwrap_err(),
+            "model endpoint must be an http(s) URL with a hostname"
+        );
     }
 
     #[test]

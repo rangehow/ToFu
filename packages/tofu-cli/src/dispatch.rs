@@ -414,7 +414,21 @@ mod tests {
         assert!(msg.contains("tofu db"), "{msg}");
         assert!(msg.contains("tofu-db"), "{msg}");
         assert!(msg.contains("packages/tofu-db"), "{msg}");
-        assert!(!err.searched.is_empty());
+        assert!(
+            err.searched.contains(&root.join("empty-bin/tofu-db")),
+            "expected sibling search path in {:?}",
+            err.searched
+        );
+        assert!(
+            err.searched.contains(&root.join("target/release/tofu-db")),
+            "expected release search path in {:?}",
+            err.searched
+        );
+        assert!(
+            err.searched.contains(&root.join("target/debug/tofu-db")),
+            "expected debug search path in {:?}",
+            err.searched
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -155,7 +155,8 @@
       "path": "06-file-changes-settings-shell.css"
     },
     {
-      "path": "07-settings-providers-onboarding.css"
+      "path": "07-cost-tags.css",
+      "responsibility": "Compact .btn-sm utility and message finish cost tags"
     },
     {
       "path": "08-swarm-shell.css",
@@ -399,8 +400,7 @@
     },
     {
       "path": "10-light-foundation.css",
-      "responsibility": "Light palette, typography and syntax",
-      "legacyTokenSha256": "cc085c6a169face2dd002302e4a3188e9a0151ff44dd4e580006dc5ad618afc9"
+      "responsibility": "Light structural and reading overrides (palette tokens live in 00-design-tokens.css)"
     },
     {
       "path": "10-light-activity.css",
@@ -447,8 +447,7 @@
     },
     {
       "path": "14-conversation-branches.css",
-      "responsibility": "Conversation branch lanes and composer branch state",
-      "legacyTokenSha256": "4f4ffd1290880494f7b906dba2652285802741c3e82989447f031cab4fb87dc8"
+      "responsibility": "Conversation branch lanes and composer branch state"
     },
     {
       "path": "14-conversation-context.css",
@@ -784,6 +783,21 @@
       "responsibility": "Settings modal shell and panels, demand-loaded with Settings",
       "legacyTokenSha256": "88d2715f9833e8063ea24b8c6f719311c4bf8a0f9ede03430e8b8c5243c516bd",
       "featureEntry": "frontend/src/features/settings.ts"
+    },
+    {
+      "path": "07-settings-providers-onboarding.css",
+      "responsibility": "Settings modal tables, provider/onboarding modals and footer buttons, demand-loaded with Settings & Onboarding",
+      "featureEntry": "frontend/src/features/settings.ts"
+    },
+    {
+      "path": "18-artifacts-panel.css",
+      "responsibility": "Artifacts side-panel viewer and library, demand-loaded with Artifacts",
+      "featureEntry": "frontend/src/features/artifacts.ts"
+    },
+    {
+      "path": "21-local-knowledge.css",
+      "responsibility": "Local Knowledge workbench modal and Settings Knowledge tab, demand-loaded with Knowledge Base",
+      "featureEntry": "frontend/src/features/settings/knowledge-tab.ts"
     }
   ]
 }

@@ -87,36 +87,35 @@ pub fn process_boot_id() -> &'static str {
 }
 
 /// Read the active Vite main bundle basename (e.g. `main-<hash>.js`) from
-/// `<static_root>/vite/manifest.json`, cached with a short stat throttle so
-/// `/api/push` pong frames detect newly published frontend builds cheaply.
+/// `<static_root>/vite/manifest.json` using an exact `(mtime, size)` witness
+/// cached behind a lock-free-read snapshot. Inside a Tokio runtime, refreshes
+/// run asynchronously on `spawn_blocking` so `/api/push` WebSocket ping frames
+/// never block Tokio worker threads on disk I/O.
 fn build_id_provider_for_static_root(static_root: PathBuf) -> crate::push::socket::BuildIdProvider {
     #[derive(Default)]
     struct Cache {
-        checked_at: Option<std::time::Instant>,
         signature: Option<(std::time::SystemTime, u64)>,
         build_id: Option<String>,
     }
-    let manifest_path = static_root.join("vite").join("manifest.json");
-    let cache = std::sync::Mutex::new(Cache::default());
-    Arc::new(move || {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        let now = std::time::Instant::now();
-        if let Some(last) = guard.checked_at {
-            if now.duration_since(last) < Duration::from_secs(3) {
-                return guard.build_id.clone();
-            }
-        }
-        guard.checked_at = Some(now);
-        let Ok(meta) = std::fs::metadata(&manifest_path) else {
+
+    fn read_manifest_if_changed(
+        manifest_path: &Path,
+        cache: &std::sync::RwLock<Cache>,
+    ) -> Option<String> {
+        let Ok(meta) = std::fs::metadata(manifest_path) else {
+            let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
             guard.signature = None;
             guard.build_id = None;
             return None;
         };
         let sig = meta.modified().ok().map(|mtime| (mtime, meta.len()));
-        if sig.is_some() && sig == guard.signature {
-            return guard.build_id.clone();
+        {
+            let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+            if sig.is_some() && sig == guard.signature {
+                return guard.build_id.clone();
+            }
         }
-        let parsed = std::fs::read_to_string(&manifest_path)
+        let parsed = std::fs::read_to_string(manifest_path)
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .and_then(|root| {
@@ -127,9 +126,39 @@ fn build_id_provider_for_static_root(static_root: PathBuf) -> crate::push::socke
                     .filter(|name| name.starts_with("main-") && name.ends_with(".js"))
                     .map(str::to_owned)
             });
+        let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
         guard.signature = sig;
         guard.build_id = parsed.clone();
         parsed
+    }
+
+    let manifest_path = Arc::new(static_root.join("vite").join("manifest.json"));
+    let cache = Arc::new(std::sync::RwLock::new(Cache::default()));
+    let refresh_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Prime initial snapshot once at startup so the very first ping already
+    // carries the current bundle ID.
+    let _ = read_manifest_if_changed(&manifest_path, &cache);
+
+    Arc::new(move || {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let snapshot = cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .build_id
+                .clone();
+            if !refresh_in_flight.swap(true, Ordering::AcqRel) {
+                let path = Arc::clone(&manifest_path);
+                let cache = Arc::clone(&cache);
+                let flag = Arc::clone(&refresh_in_flight);
+                handle.spawn_blocking(move || {
+                    let _ = read_manifest_if_changed(&path, &cache);
+                    flag.store(false, Ordering::Release);
+                });
+            }
+            snapshot
+        } else {
+            read_manifest_if_changed(&manifest_path, &cache)
+        }
     })
 }
 
@@ -737,6 +766,7 @@ impl FrontHost {
                                 cache_control: "no-store",
                                 is_font: false,
                                 advertise_accept_ranges: false,
+                                cache_representation: true,
                             },
                         )
                         .await
@@ -757,6 +787,7 @@ impl FrontHost {
                                 cache_control: "public, max-age=43200",
                                 is_font: false,
                                 advertise_accept_ranges: false,
+                                cache_representation: true,
                             },
                         )
                         .await
@@ -903,6 +934,7 @@ impl FrontHost {
                 cache_control: "no-store",
                 is_font: false,
                 advertise_accept_ranges: true,
+                cache_representation: true,
             },
         )
         .await
@@ -920,6 +952,7 @@ impl FrontHost {
                     cache_control: "public, max-age=86400",
                     is_font: false,
                     advertise_accept_ranges: false,
+                    cache_representation: true,
                 },
             )
             .await
@@ -935,6 +968,7 @@ impl FrontHost {
                 cache_control: "public, max-age=86400",
                 is_font: false,
                 advertise_accept_ranges: false,
+                cache_representation: true,
             },
         )
     }
@@ -957,6 +991,7 @@ impl FrontHost {
                 cache_control,
                 is_font: false,
                 advertise_accept_ranges: true,
+                cache_representation: true,
             },
         )
         .await
@@ -1022,6 +1057,7 @@ impl FrontHost {
                 cache_control,
                 is_font,
                 advertise_accept_ranges: true,
+                cache_representation: true,
             },
         )
         .await

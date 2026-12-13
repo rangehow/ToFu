@@ -56,8 +56,8 @@ export function renderRichMarkdown(host: HTMLElement, original: string, terminal
       const previous = state!.prose.get(key);
       if (previous?.identity !== identity) {
         previous?.mounts.forEach(mount => mount.dispose());
-        // Managed-html identity must not reuse DOM mutated by inline citation mounts.
-        resetManagedHtml(el);
+        // Only reset managed-html identity when prior inline citation mounts mutated the DOM.
+        if (previous?.mounts.length) resetManagedHtml(el);
         (terminal ? setCompletedMarkdownHtml : setStreamingMarkdownHtml)(el, html);
         state!.prose.set(key, { identity, mounts: mountProseReferences(el, state!.citations) });
       }

@@ -128,12 +128,28 @@ struct IsolatedTofuDb {
 
 impl IsolatedTofuDb {
     fn start(db_dir: &Path) -> Self {
+        Self::start_with_config(db_dir, false)
+    }
+
+    fn start_normal_durability(db_dir: &Path) -> Self {
+        Self::start_with_config(db_dir, true)
+    }
+
+    fn start_with_config(db_dir: &Path, normal_durability: bool) -> Self {
         if !db_dir.exists() {
             drop(Engine::initialize(db_dir).unwrap());
         }
-        let config =
+        let mut config =
             DaemonConfig::new(db_dir, OWNER_ID, Some(TENANT_ID), &mut AUTH_SECRET.to_vec())
                 .unwrap();
+        if normal_durability {
+            config = config
+                .with_wal_durability(
+                    tofu_db::wal::WalDurability::Normal,
+                    Duration::from_millis(500),
+                )
+                .unwrap();
+        }
         let (lease, reader) = UnixStream::pair().unwrap();
         let (ready, mut writer) = UnixStream::pair().unwrap();
         let worker = thread::spawn(move || {
@@ -3400,6 +3416,238 @@ fn session_drops_early_announced_tools_on_midstream_drop_without_stuck_searching
         rounds.is_empty(),
         "dropped early-announced tool_start must not linger as stuck searching row: {rounds:?}"
     );
+
+    drop(client);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn managed_file_write_concurrent_same_file_edits_both_succeed() {
+    use std::sync::Barrier;
+    use tofu_core_rs::engine::ports::ToolEventPublisher;
+    use tofu_core_rs::engine::storage_v2::{claim_next_worker_job, start_attempt, WorkerClaim};
+
+    let dir = unique_test_dir("managed-write-same-file");
+    let db = IsolatedTofuDb::start(&dir.join("db"));
+    let client = db.client();
+    let now = now_unix_ms();
+    let conv_id = "conv-managed-write-same-file".to_owned();
+    let pair = client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id": conv_id,
+                "user_id": OWNER_ID,
+                "command_id": "pair-managed-same-file",
+                "input_projection": {"content": "Edit shared.txt concurrently."},
+                "config": {"model": "test-model"},
+                "now": now,
+                "conversation_defaults": {
+                    "allowCreate": true,
+                    "title": "managed-write-same-file",
+                    "createdAt": now,
+                    "settings": {},
+                },
+            })
+            .as_object(),
+            Some("pair-managed-same-file"),
+            None,
+        )
+        .unwrap();
+    let turn_id = pair["attempt"]["turnId"].as_str().unwrap().to_owned();
+    let attempt_id = pair["attempt"]["attemptId"].as_str().unwrap().to_owned();
+    let task_id = format!("conversation-attempt:{attempt_id}");
+    dispatch_attempt_worker(
+        &client,
+        OWNER_ID,
+        &attempt_id,
+        now,
+        "dispatch-managed-same-file",
+    )
+    .unwrap();
+    let job = claim_next_worker_job(
+        &client,
+        "test-managed-write-worker",
+        &["conversation-attempt"],
+        now,
+        60_000,
+        "claim-managed-same-file",
+    )
+    .unwrap();
+    let claim = WorkerClaim::from_job_document(&job, "test-managed-write-worker").unwrap();
+    start_attempt(
+        &client,
+        OWNER_ID,
+        &attempt_id,
+        &task_id,
+        &claim,
+        None,
+        "start-managed-same-file",
+    )
+    .unwrap();
+
+    let ws = dir.join("ws");
+    let data_root = dir.join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data_root).unwrap();
+    fs::write(ws.join("shared.txt"), "line alpha\nline beta\nline gamma\n").unwrap();
+
+    let tools = Arc::new(
+        ProductionToolPort::new(ws.clone(), OWNER_ID, task_id.clone(), None, None)
+            .with_storage(Arc::clone(&client), conv_id)
+            .with_managed_file_write(data_root, turn_id, claim),
+    );
+
+    let prepared_count = Arc::new(AtomicUsize::new(0));
+    let prepared_count_hook = Arc::clone(&prepared_count);
+    let publish: ToolEventPublisher = Arc::new(move |kind, _fields| {
+        if kind == "project_file_write_prepared" {
+            prepared_count_hook.fetch_add(1, Ordering::SeqCst);
+        }
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(true);
+        Some(rx)
+    });
+
+    let barrier = Arc::new(Barrier::new(2));
+    let cancel = CancelToken::new();
+
+    let call1 = ToolCall {
+        id: "edit-alpha".into(),
+        name: "edit_file".into(),
+        arguments: json!({
+            "path": "shared.txt",
+            "old_text": "line alpha",
+            "new_text": "line ALPHA"
+        })
+        .to_string(),
+    };
+    let call2 = ToolCall {
+        id: "edit-gamma".into(),
+        name: "edit_file".into(),
+        arguments: json!({
+            "path": "shared.txt",
+            "old_text": "line gamma",
+            "new_text": "line GAMMA"
+        })
+        .to_string(),
+    };
+
+    let t1 = {
+        let tools = Arc::clone(&tools);
+        let publish = Arc::clone(&publish);
+        let barrier = Arc::clone(&barrier);
+        let cancel = cancel.clone();
+        thread::spawn(move || {
+            barrier.wait();
+            tools.run_with_live_events(
+                &call1,
+                1,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                publish,
+                &cancel,
+            )
+        })
+    };
+    let t2 = {
+        let tools = Arc::clone(&tools);
+        let publish = Arc::clone(&publish);
+        let barrier = Arc::clone(&barrier);
+        let cancel = cancel.clone();
+        thread::spawn(move || {
+            barrier.wait();
+            tools.run_with_live_events(
+                &call2,
+                2,
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                publish,
+                &cancel,
+            )
+        })
+    };
+
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+    match r1 {
+        ToolRun::Finished { is_error, output } => {
+            assert!(!is_error, "first concurrent managed edit failed: {output}");
+        }
+        other => panic!("unexpected r1: {other:?}"),
+    }
+    match r2 {
+        ToolRun::Finished { is_error, output } => {
+            assert!(!is_error, "second concurrent managed edit failed: {output}");
+        }
+        other => panic!("unexpected r2: {other:?}"),
+    }
+    assert_eq!(
+        prepared_count.load(Ordering::SeqCst),
+        2,
+        "both edits must commit through managed_file_write without preimage race fallback"
+    );
+    let final_body = fs::read_to_string(ws.join("shared.txt")).unwrap();
+    assert_eq!(final_body, "line ALPHA\nline beta\nline GAMMA\n");
+
+    drop(tools);
+    drop(client);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_and_sync_owner_memories_paginates_past_1000_records() {
+    let dir = unique_test_dir("mem-paginate-1050");
+    let db = IsolatedTofuDb::start_normal_durability(&dir.join("db"));
+    let client = db.client();
+    let now = now_unix_ms();
+
+    let total = 1_050usize;
+    for i in 0..total {
+        let id = format!("mem-{i:04}");
+        let payload = json!({
+            "namespace": MEMORY_NAMESPACE,
+            "key": id,
+            "value": {
+                "id": id,
+                "owner_user_id": OWNER_ID,
+                "scope": "global",
+                "status": "active",
+                "title": format!("Lesson {i:04}"),
+                "body": format!("Paginated memory record number {i:04}"),
+                "tags": ["pagination"],
+                "created_at_ms": now,
+                "updated_at_ms": now,
+            },
+            "expected_version": 0,
+        });
+        client
+            .command(
+                "record.put",
+                payload.as_object(),
+                Some(&format!("seed-mem-{i:04}")),
+                None,
+            )
+            .unwrap();
+    }
+
+    let loaded = tofu_core_rs::engine::memory_index::load_and_sync_owner_memories(
+        &client, None, None, OWNER_ID,
+    )
+    .expect("load_and_sync_owner_memories must paginate cleanly");
+    assert_eq!(
+        loaded.len(),
+        total,
+        "must load all {total} owner memories across record.list pages"
+    );
+    let ids: std::collections::HashSet<&str> = loaded
+        .iter()
+        .filter_map(|(_, v)| v.get("id").and_then(Value::as_str))
+        .collect();
+    assert!(ids.contains("mem-0000"));
+    assert!(ids.contains("mem-0999"));
+    assert!(ids.contains("mem-1000"));
+    assert!(ids.contains("mem-1049"));
 
     drop(client);
     drop(db);

@@ -91,7 +91,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-process-identity` | `checkpoint_writer`, `path_reference` |
 | `tofu-project` | `ansi_normalize`, `command_heredoc`, `command_setup`, `command_structure`, `command_targets`, `context_core`, `copy_plan`, `dag_pump`, … |
 | `tofu-research` | `error`, `json_util`, `research`, `zip_util` |
-| `tofu-resource-fabric` | `access`, `adapters`, `capability`, `changes`, `colab`, `colab_execution`, `command_services`, `discovery`, … |
+| `tofu-resource-fabric` | `access`, `adapters`, `capability`, `changes`, `cloud_drive`, `colab`, `colab_execution`, `command_services`, … |
 | `tofu-runtime` | `agent_checkpoint`, `checkpoint_control`, `checkpoint_goal_claim`, `checkpoint_goal_codec`, `checkpoint_goal_consume`, `checkpoint_goal_context`, `checkpoint_goal_policy`, `checkpoint_journal`, … |
 | `tofu-runtime-ops` | `desktop`, `error`, `rootless_vm`, `serverctl` |
 | `tofu-scheduler` | `authority`, `calendar`, `contract`, `cron`, `manager`, `proactive` |

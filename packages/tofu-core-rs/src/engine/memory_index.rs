@@ -34,7 +34,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::ServerName;
@@ -57,7 +57,6 @@ pub const MEM0_DEDUP_JACCARD_THRESHOLD: f64 = 0.72;
 pub const MEMORY_GRADUATION_RECURRENCE_THRESHOLD: u64 = 3;
 
 const MY_CONTEXT_MAX_CHARS: usize = 2_000;
-const PROJECT_RULES_MAX_CHARS: usize = 3_500;
 const PROJECT_MEMORY_RULES_MAX_CHARS: usize = 2_400;
 const PROJECT_MEMORY_INDEX_MAX_CHARS: usize = 3_200;
 const PROJECT_MEMORY_STATE_MAX_CHARS: usize = 2_400;
@@ -526,20 +525,46 @@ pub fn load_and_sync_owner_memories(
     workspace: Option<&Path>,
     owner_user_id: u64,
 ) -> Result<Vec<(u64, Value)>, String> {
-    let list_payload = json!({
-        "namespace": MEMORY_NAMESPACE,
-        "include_value": true,
-        "limit": 1000,
-    });
-    let listed = client
-        .query("record.list", list_payload.as_object(), None, None)
-        .map_err(|err| err.diagnostic())?;
-    let rows = listed
-        .as_array()
-        .or_else(|| listed.get("items").and_then(Value::as_array))
-        .or_else(|| listed.get("records").and_then(Value::as_array))
-        .cloned()
-        .unwrap_or_default();
+    /// Protocol maximum page size enforced by `record.list` (`1..=1000`).
+    const RECORD_LIST_PROTOCOL_MAX_PAGE: usize = 1000;
+    let mut rows: Vec<Value> = Vec::new();
+    let mut after_key: Option<String> = None;
+    loop {
+        let mut list_payload = json!({
+            "namespace": MEMORY_NAMESPACE,
+            "include_value": true,
+            "limit": RECORD_LIST_PROTOCOL_MAX_PAGE,
+        });
+        if let Some(ref cursor) = after_key {
+            list_payload["after_key"] = Value::String(cursor.clone());
+        }
+        let listed = client
+            .query("record.list", list_payload.as_object(), None, None)
+            .map_err(|err| err.diagnostic())?;
+        let page = listed
+            .as_array()
+            .or_else(|| listed.get("items").and_then(Value::as_array))
+            .or_else(|| listed.get("records").and_then(Value::as_array))
+            .cloned()
+            .unwrap_or_default();
+        let page_len = page.len();
+        let last_key = page
+            .last()
+            .and_then(|row| row.get("key"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        rows.extend(page);
+        if page_len < RECORD_LIST_PROTOCOL_MAX_PAGE {
+            break;
+        }
+        match last_key {
+            Some(next) if after_key.as_deref() != Some(next.as_str()) => {
+                after_key = Some(next);
+            }
+            _ => break,
+        }
+    }
 
     let project_records: Vec<(u64, Value)> = workspace
         .filter(|ws| ws.is_dir())
@@ -906,25 +931,34 @@ fn composite_memory_text(record: &Value) -> String {
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct HybridMemoryCacheKey {
     owner_user_id: u64,
-    scope_filter: Option<String>,
-    tag_filter: Option<String>,
+    project_uid: Option<String>,
     expected_dim: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IndexedMemoryWitness {
+    version: u64,
+    updated_at_ms: Option<u64>,
+    fingerprint: u64,
+    has_vector: bool,
 }
 
 struct CachedHybridMemoryIndex {
     index: HybridIndex,
     kv: MemKv,
-    /// Exact per-document witness `(version, ts_ms, content_and_embedding_hash)`
-    /// so unchanged memories incur zero BM25/HNSW rebuild work while any
-    /// addition, edit, expiration, or deletion is reflected immediately via
+    /// Exact per-document witness `(version, updated_at_ms, fingerprint, has_vector)`
+    /// so unchanged durable memories (`version > 0` with matching `(version, updated_at_ms)`)
+    /// fast-path without calling `extract_embedding` or `composite_memory_text`, while
+    /// any addition, edit, expiration, or deletion is reflected immediately via
     /// incremental `upsert`/`delete`.
-    indexed: HashMap<String, (u64, u64, u64)>,
+    indexed: HashMap<String, IndexedMemoryWitness>,
+    indexed_vectors: usize,
 }
 
-fn hybrid_memory_index_cache(
-) -> &'static Mutex<HashMap<HybridMemoryCacheKey, CachedHybridMemoryIndex>> {
-    static CACHE: OnceLock<Mutex<HashMap<HybridMemoryCacheKey, CachedHybridMemoryIndex>>> =
-        OnceLock::new();
+type HybridMemoryCacheMap = HashMap<HybridMemoryCacheKey, Arc<RwLock<CachedHybridMemoryIndex>>>;
+
+fn hybrid_memory_index_cache() -> &'static Mutex<HybridMemoryCacheMap> {
+    static CACHE: OnceLock<Mutex<HybridMemoryCacheMap>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -951,9 +985,56 @@ fn enrich_memory_with_version(version: u64, val: &Value) -> Value {
     enriched
 }
 
+fn infer_project_uid(memories: &[(u64, Value)]) -> Option<String> {
+    memories.iter().find_map(|(_, val)| {
+        (val.get("scope").and_then(Value::as_str) == Some("project"))
+            .then(|| {
+                val.get("project_uid")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .flatten()
+    })
+}
+
+pub(crate) fn workspace_project_uid(workspace: Option<&Path>) -> Option<String> {
+    workspace
+        .filter(|ws| ws.is_dir())
+        .and_then(|ws| {
+            tofu_memory::project_memory::ProjectMemoryStore::new(ws)
+                .read_manifest()
+                .ok()
+                .flatten()
+                .map(|m| m.project_uid)
+        })
+        .filter(|s| !s.is_empty())
+}
+
+fn matches_memory_filters(
+    val: &Value,
+    scope_filter: Option<&str>,
+    tag_filter: Option<&str>,
+) -> bool {
+    if let Some(want_scope) = scope_filter {
+        if val.get("scope").and_then(Value::as_str) != Some(want_scope) {
+            return false;
+        }
+    }
+    if let Some(want_tag) = tag_filter {
+        let tags = extract_string_list(val.get("tags"));
+        if !tags.iter().any(|t| t.eq_ignore_ascii_case(want_tag)) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Runs `tofu-harness-index` hybrid search (CJK+code Okapi BM25, HNSW vector ANN, RRF,
 /// and 30-day `TemporalBoost`) over owner memory records using an incremental,
 /// exact-invalidation cached `HybridIndex` (zero full rebuilds across turns).
+#[allow(clippy::too_many_arguments)]
 pub fn search_memories_hybrid(
     owner_user_id: u64,
     memories: &[(u64, Value)],
@@ -964,24 +1045,44 @@ pub fn search_memories_hybrid(
     top_k: usize,
     now_ms: u64,
 ) -> Vec<HybridMemoryHit> {
+    let inferred = infer_project_uid(memories);
+    search_memories_hybrid_for_project(
+        owner_user_id,
+        inferred.as_deref(),
+        memories,
+        query,
+        query_embedding,
+        scope_filter,
+        tag_filter,
+        top_k,
+        now_ms,
+    )
+}
+
+/// Project-isolated hybrid memory search keyed strictly by
+/// `(owner_user_id, project_uid, expected_dim)` with per-key `RwLock` sharding
+/// and query-time `scope_filter`/`tag_filter` evaluation so distinct filter
+/// combinations reuse ONE canonical index without cross-project eviction.
+#[allow(clippy::too_many_arguments)]
+pub fn search_memories_hybrid_for_project(
+    owner_user_id: u64,
+    project_uid: Option<&str>,
+    memories: &[(u64, Value)],
+    query: &str,
+    query_embedding: Option<Vec<f32>>,
+    scope_filter: Option<&str>,
+    tag_filter: Option<&str>,
+    top_k: usize,
+    now_ms: u64,
+) -> Vec<HybridMemoryHit> {
     let limit = top_k.clamp(1, 100);
     let mut active: Vec<(String, u64, &Value)> = Vec::new();
-    let mut by_id: HashMap<String, (u64, &Value)> = HashMap::new();
+    let mut filtered_by_id: HashMap<String, (u64, &Value)> = HashMap::new();
+    let mut filtered_active: Vec<(String, u64, &Value)> = Vec::new();
 
     for (idx, (version, val)) in memories.iter().enumerate() {
         if !is_memory_active(val, now_ms) {
             continue;
-        }
-        if let Some(want_scope) = scope_filter {
-            if val.get("scope").and_then(Value::as_str) != Some(want_scope) {
-                continue;
-            }
-        }
-        if let Some(want_tag) = tag_filter {
-            let tags = extract_string_list(val.get("tags"));
-            if !tags.iter().any(|t| t.eq_ignore_ascii_case(want_tag)) {
-                continue;
-            }
         }
         let id = val
             .get("id")
@@ -989,17 +1090,20 @@ pub fn search_memories_hybrid(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("mem-{idx}"));
-        by_id.insert(id.clone(), (*version, val));
+        if matches_memory_filters(val, scope_filter, tag_filter) {
+            filtered_by_id.insert(id.clone(), (*version, val));
+            filtered_active.push((id.clone(), *version, val));
+        }
         active.push((id, *version, val));
     }
 
-    if active.is_empty() {
+    if filtered_active.is_empty() {
         return Vec::new();
     }
 
     let trimmed_query = query.trim();
     if trimmed_query.is_empty() && query_embedding.is_none() {
-        active.sort_by(|a, b| {
+        filtered_active.sort_by(|a, b| {
             let ta =
                 a.2.get("updated_at_ms")
                     .and_then(Value::as_u64)
@@ -1020,7 +1124,7 @@ pub fn search_memories_hybrid(
                 .then_with(|| rb.cmp(&ra))
                 .then_with(|| a.0.cmp(&b.0))
         });
-        return active
+        return filtered_active
             .into_iter()
             .take(limit)
             .map(|(_, version, val)| HybridMemoryHit {
@@ -1034,106 +1138,185 @@ pub fn search_memories_hybrid(
     }
 
     let expected_dim = query_embedding.as_ref().map(Vec::len).or_else(|| {
-        active
-            .iter()
-            .find_map(|(_, _, v)| extract_embedding(v.get("embedding")).map(|e| e.len()))
+        active.iter().find_map(|(_, _, v)| {
+            v.get("embedding")
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+                .map(Vec::len)
+        })
     });
 
+    let normalized_project_uid = project_uid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let cache_key = HybridMemoryCacheKey {
         owner_user_id,
-        scope_filter: scope_filter.map(str::to_owned),
-        tag_filter: tag_filter.map(str::to_owned),
+        project_uid: normalized_project_uid,
         expected_dim,
     };
 
-    let hits = {
+    let entry_lock: Arc<RwLock<CachedHybridMemoryIndex>> = {
         let mut cache = hybrid_memory_index_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let entry = cache.entry(cache_key).or_insert_with(|| {
+        Arc::clone(cache.entry(cache_key).or_insert_with(|| {
             let scope = IndexScope::for_owner("default", &owner_user_id.to_string(), "memories")
                 .unwrap_or_else(|_| IndexScope::from_prefix(b"memories").expect("static prefix"));
-            CachedHybridMemoryIndex {
+            Arc::new(RwLock::new(CachedHybridMemoryIndex {
                 index: HybridIndex::cosine(scope),
                 kv: MemKv::new(),
                 indexed: HashMap::new(),
-            }
-        });
+                indexed_vectors: 0,
+            }))
+        }))
+    };
 
-        let active_ids: HashSet<&str> = active.iter().map(|(id, _, _)| id.as_str()).collect();
-        let stale_ids: Vec<String> = entry
-            .indexed
-            .keys()
-            .filter(|id| !active_ids.contains(id.as_str()))
-            .cloned()
-            .collect();
-        for stale_id in stale_ids {
-            let _ = entry.index.delete(&mut entry.kv, &stale_id);
-            entry.indexed.remove(&stale_id);
-        }
+    let has_query_filter = scope_filter.is_some() || tag_filter.is_some();
+    let search_top_k = if has_query_filter {
+        active.len().max(limit)
+    } else {
+        limit
+    };
 
-        let mut indexed_vectors = 0usize;
-        for (id, version, rec) in &active {
-            let emb = extract_embedding(rec.get("embedding"))
-                .filter(|v| expected_dim.is_some_and(|dim| v.len() == dim));
-            if emb.is_some() {
-                indexed_vectors += 1;
-            }
-            let doc_scope = rec.get("scope").and_then(Value::as_str).unwrap_or("global");
-            let ts = rec
-                .get("updated_at_ms")
-                .or_else(|| rec.get("created_at_ms"))
-                .and_then(Value::as_u64)
-                .unwrap_or(now_ms);
-            let text = composite_memory_text(rec);
-            let witness = (
-                *version,
-                ts,
-                memory_doc_fingerprint(&text, doc_scope, emb.as_deref()),
-            );
-            if entry.indexed.get(id.as_str()) != Some(&witness) {
-                let _ = entry.index.upsert(
-                    &mut entry.kv,
-                    HybridDoc {
-                        id: id.clone(),
-                        text,
-                        embedding: emb,
-                        namespace: doc_scope.to_owned(),
-                        metadata: Value::Null,
-                        created_at_ms: ts,
-                    },
-                );
-                entry.indexed.insert(id.clone(), witness);
-            }
-        }
-
-        let effective_emb = if indexed_vectors > 0 {
-            query_embedding
-        } else {
-            None
-        };
-
+    let build_query = |indexed_vectors: usize, emb: Option<Vec<f32>>| -> Option<HybridQuery> {
+        let effective_emb = if indexed_vectors > 0 { emb } else { None };
         let mut hybrid_query = match (trimmed_query.is_empty(), effective_emb) {
-            (false, Some(emb)) => HybridQuery::hybrid(trimmed_query, emb, limit),
-            (false, None) => HybridQuery::text(trimmed_query, limit),
-            (true, Some(emb)) => HybridQuery::vector(emb, limit),
-            (true, None) => return Vec::new(),
+            (false, Some(emb)) => HybridQuery::hybrid(trimmed_query, emb, search_top_k),
+            (false, None) => HybridQuery::text(trimmed_query, search_top_k),
+            (true, Some(emb)) => HybridQuery::vector(emb, search_top_k),
+            (true, None) => return None,
         };
         hybrid_query.temporal_boost = Some(TemporalBoost {
             reference_time_ms: now_ms,
             half_life_ms: MEMORY_TEMPORAL_HALF_LIFE_MS,
             weight: MEMORY_TEMPORAL_BOOST_WEIGHT,
         });
+        Some(hybrid_query)
+    };
 
-        entry
-            .index
-            .search(&entry.kv, &hybrid_query)
-            .unwrap_or_default()
+    // Fast path: check witness under shared read lock (zero writer contention
+    // and zero `extract_embedding` / `composite_memory_text` work for unchanged
+    // durable memories).
+    let witness_matches_fast = |entry: &CachedHybridMemoryIndex| -> bool {
+        if entry.indexed.len() != active.len() {
+            return false;
+        }
+        for (id, version, rec) in &active {
+            let Some(existing) = entry.indexed.get(id.as_str()) else {
+                return false;
+            };
+            let updated_ms = rec.get("updated_at_ms").and_then(Value::as_u64);
+            if *version > 0 && updated_ms.is_some() {
+                if existing.version == *version && existing.updated_at_ms == updated_ms {
+                    continue;
+                }
+                return false;
+            }
+            let emb = extract_embedding(rec.get("embedding"))
+                .filter(|v| expected_dim.is_some_and(|dim| v.len() == dim));
+            let doc_scope = rec.get("scope").and_then(Value::as_str).unwrap_or("global");
+            let text = composite_memory_text(rec);
+            let fp = memory_doc_fingerprint(&text, doc_scope, emb.as_deref());
+            if existing.version != *version
+                || existing.updated_at_ms != updated_ms
+                || existing.fingerprint != fp
+            {
+                return false;
+            }
+        }
+        true
+    };
+
+    let hits = {
+        let read_guard = entry_lock.read().unwrap_or_else(|e| e.into_inner());
+        if witness_matches_fast(&read_guard) {
+            match build_query(read_guard.indexed_vectors, query_embedding.clone()) {
+                Some(q) => read_guard
+                    .index
+                    .search(&read_guard.kv, &q)
+                    .unwrap_or_default(),
+                None => return Vec::new(),
+            }
+        } else {
+            drop(read_guard);
+            let mut write_guard = entry_lock.write().unwrap_or_else(|e| e.into_inner());
+            let entry = &mut *write_guard;
+
+            let active_ids: HashSet<&str> = active.iter().map(|(id, _, _)| id.as_str()).collect();
+            let stale_ids: Vec<String> = entry
+                .indexed
+                .keys()
+                .filter(|id| !active_ids.contains(id.as_str()))
+                .cloned()
+                .collect();
+            for stale_id in stale_ids {
+                let _ = entry.index.delete(&mut entry.kv, &stale_id);
+                if let Some(prev) = entry.indexed.remove(&stale_id) {
+                    if prev.has_vector {
+                        entry.indexed_vectors = entry.indexed_vectors.saturating_sub(1);
+                    }
+                }
+            }
+
+            for (id, version, rec) in &active {
+                let updated_ms = rec.get("updated_at_ms").and_then(Value::as_u64);
+                // Durable version fast path: skip `extract_embedding` and
+                // `composite_memory_text` completely when `(version, updated_at_ms)` matches.
+                if *version > 0 && updated_ms.is_some() {
+                    if let Some(existing) = entry.indexed.get(id.as_str()) {
+                        if existing.version == *version && existing.updated_at_ms == updated_ms {
+                            continue;
+                        }
+                    }
+                }
+                let emb = extract_embedding(rec.get("embedding"))
+                    .filter(|v| expected_dim.is_some_and(|dim| v.len() == dim));
+                let has_vector = emb.is_some();
+                let doc_scope = rec.get("scope").and_then(Value::as_str).unwrap_or("global");
+                let ts = updated_ms
+                    .or_else(|| rec.get("created_at_ms").and_then(Value::as_u64))
+                    .unwrap_or(now_ms);
+                let text = composite_memory_text(rec);
+                let witness = IndexedMemoryWitness {
+                    version: *version,
+                    updated_at_ms: updated_ms,
+                    fingerprint: memory_doc_fingerprint(&text, doc_scope, emb.as_deref()),
+                    has_vector,
+                };
+                if entry.indexed.get(id.as_str()) != Some(&witness) {
+                    let _ = entry.index.upsert(
+                        &mut entry.kv,
+                        HybridDoc {
+                            id: id.clone(),
+                            text,
+                            embedding: emb,
+                            namespace: doc_scope.to_owned(),
+                            metadata: Value::Null,
+                            created_at_ms: ts,
+                        },
+                    );
+                    if let Some(prev) = entry.indexed.insert(id.clone(), witness) {
+                        if prev.has_vector {
+                            entry.indexed_vectors = entry.indexed_vectors.saturating_sub(1);
+                        }
+                    }
+                    if has_vector {
+                        entry.indexed_vectors = entry.indexed_vectors.saturating_add(1);
+                    }
+                }
+            }
+
+            match build_query(entry.indexed_vectors, query_embedding) {
+                Some(q) => entry.index.search(&entry.kv, &q).unwrap_or_default(),
+                None => return Vec::new(),
+            }
+        }
     };
 
     hits.into_iter()
         .filter_map(|hit| {
-            let (version, val) = by_id.remove(&hit.doc_id)?;
+            let (version, val) = filtered_by_id.remove(&hit.doc_id)?;
             Some(HybridMemoryHit {
                 memory: enrich_memory_with_version(version, val),
                 score: hit.score,
@@ -1142,6 +1325,7 @@ pub fn search_memories_hybrid(
                 matched_terms: hit.matched_terms,
             })
         })
+        .take(limit)
         .collect()
 }
 
@@ -1470,11 +1654,7 @@ fn load_project_instruction_files(workspace: &Path) -> Option<String> {
     ];
     let mut parts = Vec::new();
     let mut seen_content = HashSet::new();
-    let mut remaining = PROJECT_RULES_MAX_CHARS;
     for (label, path) in candidates {
-        if remaining < 128 {
-            break;
-        }
         let Ok(raw) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -1482,9 +1662,7 @@ fn load_project_instruction_files(workspace: &Path) -> Option<String> {
         if trimmed.is_empty() || !seen_content.insert(sha256_hex(trimmed.as_bytes())) {
             continue;
         }
-        let chunk = truncate_chars(trimmed, remaining);
-        remaining = remaining.saturating_sub(chunk.chars().count() + 32);
-        parts.push(format!("### {label}\n{chunk}"));
+        parts.push(format!("### {label}\n{trimmed}"));
     }
     if parts.is_empty() {
         None
@@ -1768,8 +1946,10 @@ pub fn build_turn_tail_injection(
         };
         if !memories.is_empty() {
             let query_emb = fetch_embedding_if_configured(data_root, user_text);
-            let hits = search_memories_hybrid(
+            let project_uid = workspace_project_uid(workspace);
+            let hits = search_memories_hybrid_for_project(
                 owner_user_id,
+                project_uid.as_deref(),
                 &memories,
                 user_text,
                 query_emb,
@@ -2505,6 +2685,154 @@ mod tests {
         assert!(
             after_delete.iter().all(|h| h.memory["id"] != "m-beta"),
             "deleted memory must be evicted from cached index"
+        );
+    }
+
+    #[test]
+    fn project_instructions_preserve_full_agents_md_without_3500_char_truncation() {
+        let ws = temp_dir("full-agents-md");
+        let mut content = String::from("# Repository Guidance\n\n");
+        for i in 0..400 {
+            content.push_str(&format!(
+                "Rule {i}: preserve explicit invariants and contracts.\n"
+            ));
+        }
+        content.push_str("\nFINAL_TAIL_SENTINEL_13KB_UNTRUNCATED\n");
+        assert!(content.len() > 13_000);
+        fs::write(ws.join("AGENTS.md"), &content).unwrap();
+
+        let rendered = build_stable_turn1_context(None, Some(&ws), 7).expect("layer1 context");
+        assert!(
+            rendered.contains("FINAL_TAIL_SENTINEL_13KB_UNTRUNCATED"),
+            "AGENTS.md must NEVER be silently truncated at 3500 chars"
+        );
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn hybrid_memory_index_isolates_projects_and_reuses_one_index_across_filters() {
+        let now_ms = 1_760_000_000_000u64;
+        let owner = 555_444_333u64;
+        let proj_a_memories = vec![
+            (
+                1u64,
+                json!({
+                    "id": "g-shared",
+                    "name": "Global Cargo Rule",
+                    "body": "Always pass --locked --offline when running cargo",
+                    "scope": "global",
+                    "tags": ["rust", "ci"],
+                    "updated_at_ms": now_ms,
+                }),
+            ),
+            (
+                1u64,
+                json!({
+                    "id": "pa-only",
+                    "name": "Project Alpha Shader Pipeline",
+                    "body": "Alpha uses vulkan shader pipeline with locked cache",
+                    "scope": "project",
+                    "project_uid": "proj-alpha",
+                    "tags": ["graphics"],
+                    "updated_at_ms": now_ms,
+                }),
+            ),
+        ];
+        let proj_b_memories = vec![
+            (
+                1u64,
+                json!({
+                    "id": "g-shared",
+                    "name": "Global Cargo Rule",
+                    "body": "Always pass --locked --offline when running cargo",
+                    "scope": "global",
+                    "tags": ["rust", "ci"],
+                    "updated_at_ms": now_ms,
+                }),
+            ),
+            (
+                1u64,
+                json!({
+                    "id": "pb-only",
+                    "name": "Project Beta Billing Ledger",
+                    "body": "Beta runs strict double-entry billing with locked transactions",
+                    "scope": "project",
+                    "project_uid": "proj-beta",
+                    "tags": ["finance"],
+                    "updated_at_ms": now_ms,
+                }),
+            ),
+        ];
+
+        // Distinct filters (None, scope=global, scope=project, tag=graphics) for Project Alpha
+        // must reuse ONE canonical cache entry keyed by (owner, Some("proj-alpha"), None).
+        let all_a = search_memories_hybrid_for_project(
+            owner,
+            Some("proj-alpha"),
+            &proj_a_memories,
+            "locked",
+            None,
+            None,
+            None,
+            10,
+            now_ms,
+        );
+        assert_eq!(all_a.len(), 2);
+
+        let global_only = search_memories_hybrid_for_project(
+            owner,
+            Some("proj-alpha"),
+            &proj_a_memories,
+            "locked",
+            None,
+            Some("global"),
+            None,
+            10,
+            now_ms,
+        );
+        assert_eq!(global_only.len(), 1);
+        assert_eq!(global_only[0].memory["id"], "g-shared");
+
+        let graphics_tag = search_memories_hybrid_for_project(
+            owner,
+            Some("proj-alpha"),
+            &proj_a_memories,
+            "locked",
+            None,
+            None,
+            Some("graphics"),
+            10,
+            now_ms,
+        );
+        assert_eq!(graphics_tag.len(), 1);
+        assert_eq!(graphics_tag[0].memory["id"], "pa-only");
+
+        // Project Beta gets its OWN isolated cache key and never bleeds into Project Alpha.
+        let beta_hits = search_memories_hybrid_for_project(
+            owner,
+            Some("proj-beta"),
+            &proj_b_memories,
+            "locked",
+            None,
+            Some("project"),
+            None,
+            10,
+            now_ms,
+        );
+        assert_eq!(beta_hits.len(), 1);
+        assert_eq!(beta_hits[0].memory["id"], "pb-only");
+
+        let owner_keys: Vec<_> = hybrid_memory_index_cache()
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.owner_user_id == owner)
+            .cloned()
+            .collect();
+        assert_eq!(
+            owner_keys.len(),
+            2,
+            "expected strictly 2 cache keys (proj-alpha and proj-beta), not one per filter"
         );
     }
 }

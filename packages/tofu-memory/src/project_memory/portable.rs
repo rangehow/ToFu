@@ -562,13 +562,17 @@ mod tests {
         assert_eq!(reimport.items_skipped_tombstoned, 1);
         assert!(store_b.list_items(false).unwrap().is_empty());
 
-        // Corrupted bundle fails closed.
+        // Corrupted bundle fails closed with SHA-256 verification error.
         let mut bad = bundle.clone();
         bad.state.objective = "tampered".into();
-        assert!(store_b.import_bundle(&bad, ActorClass::Owner).is_err());
+        let bad_err = store_b.import_bundle(&bad, ActorClass::Owner).unwrap_err();
+        assert!(
+            matches!(bad_err, ProjectMemoryError::BadRequest(ref msg) if msg.contains("SHA-256 verification failed")),
+            "expected SHA-256 verification failure, got: {bad_err:?}"
+        );
 
-        let _ = fs::remove_dir_all(&server_a);
-        let _ = fs::remove_dir_all(&server_b);
+        fs::remove_dir_all(&server_a).unwrap();
+        fs::remove_dir_all(&server_b).unwrap();
     }
 
     #[test]
@@ -593,6 +597,6 @@ mod tests {
         let agents_txt = fs::read_to_string(ws.join("AGENTS.md")).unwrap();
         assert!(agents_txt.contains(".tofu/memory/INDEX.md"));
 
-        let _ = fs::remove_dir_all(&ws);
+        fs::remove_dir_all(&ws).unwrap();
     }
 }

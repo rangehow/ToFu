@@ -60,6 +60,22 @@ fn provider_templates_doc() -> &'static Value {
     })
 }
 
+pub(crate) fn find_provider_template(key: &str) -> Option<&'static Map<String, Value>> {
+    provider_templates_doc()
+        .get("items")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_object)
+        .find(|tpl| tpl.get("key").and_then(Value::as_str) == Some(key))
+}
+
+pub(crate) fn compile_provider_template_bundle(
+    template: &Map<String, Value>,
+    current_document: &Value,
+) -> Result<Value, String> {
+    compile_template_bundle(template, current_document, None)
+}
+
 enum ProvidersExtRoute {
     TemplatesList,
     TemplatesCompile,
@@ -216,9 +232,8 @@ async fn decrypt_credential_secret_from_store(
         Value::String(secret_reference.clone()),
     );
     let row =
-        tokio::task::spawn_blocking(move || store.query("model_routing.secret.get", &payload))
+        crate::routes::storage_port::port_query_async(&store, "model_routing.secret.get", payload)
             .await
-            .map_err(|e| format!("secret query task failed: {e}"))?
             .map_err(|e| format!("secret lookup failed: {}", e.message))?;
     let ciphertext = row
         .as_object()

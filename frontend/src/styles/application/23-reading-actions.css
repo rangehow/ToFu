@@ -261,7 +261,7 @@
   min-width: 0;
   max-width: var(--msg-measure);
   min-height: 1px;
-  color: var(--text-muted);
+  color: var(--text-tertiary);
   font-size: var(--conversation-font-size-caption);
   text-align: center;
   overflow-anchor: none;

@@ -19,6 +19,8 @@ import type { ChoiceInteraction, ChoicePorts } from '../../rich-response/choices
 import { mountGuidanceAnswerFor, type GuidanceAnswerMount } from '../../rich-response/guidance-answer';
 import { deliverableDayLabel, type DeliverableVisual, type LeadDeliverable } from '../lead-deliverables/model';
 import type { Brief, BriefCheck, BriefDecision, BriefEntry, BriefFile, TurnRef, Verdict, WorkerStep } from './brief';
+import type { PersonHarness } from './model';
+import { formatWageCny } from './payroll';
 import { renderText } from './text';
 import { worldTheme } from './skin';
 import { portraitStyle } from './sprites';
@@ -29,7 +31,7 @@ export interface PanelPorts {
   conversation(turn: TurnRef | null): void;
   /** Answer ports bound to this question's conversation and Turn; undefined where it cannot be answered. */
   answerPorts(decision: BriefDecision): ChoicePorts | undefined;
-  /** Opens the lead's conversation in the classic view at this question with the composer replying to it. */
+  /** Opens the lead's conversation at this question with the composer replying to it. */
   answerInChat(decision: BriefDecision): void;
   /** The owner answered this question from the card. */
   answered(decision: BriefDecision): void;
@@ -45,9 +47,41 @@ export interface PanelPorts {
   cancel(): void;
   /** Settles a non-blocking question on its stated default without sending the lead anything; rejects on failure. */
   confirmDefault(decision: BriefDecision): Promise<void>;
+  /** Switch the docked person view between calm Brief and live in-office Session chat. */
+  setViewMode?(mode: 'brief' | 'chat'): void;
+  /** Open the Company Payroll Ledger drawer. */
+  openPayroll?(): void;
+  /** Open the Owner Command Desk drawer (All Sessions / Harness / Files). */
+  openDesk?(tab?: 'sessions' | 'harness' | 'files'): void;
+  /** Open Project Brain overlay for the active project conversation. */
+  openProjectBrain?(): void;
+  /** Toggle the debug inspector overlay while in docked chat mode. */
+  toggleDebug?(): void;
+  /** Toggle wide docked column mode. */
+  toggleWide?(): void;
 }
 export type StatusTone = 'decision' | 'exception' | 'working' | 'waiting' | 'idle';
-export interface PanelIdentity { team: string; color: string; state: string; tone: StatusTone }
+export interface PanelIdentity {
+  team: string;
+  color: string;
+  state: string;
+  tone: StatusTone;
+  wageCny?: number;
+  cacheSavingsCny?: number;
+  primaryModel?: string;
+  harness?: PersonHarness;
+  isProject?: boolean;
+}
+export interface CustomHeaderSpec {
+  id: string;
+  title: string;
+  subtitle: string;
+  icon: string;
+  color?: string;
+  wageCny?: number;
+  kind: 'chat' | 'payroll' | 'desk';
+  showProjectBrain?: boolean;
+}
 
 const VERDICT_ICON: Record<Verdict, string> = { met: '✓', unmet: '✕', unknown: '?', unreviewed: '○' };
 const VERDICT_KEYS = {
@@ -62,13 +96,13 @@ const REVIEW_KEYS = {
 } as const satisfies Record<'accept' | 'rework' | 'reject', I18nKey>;
 const GLYPHS: Readonly<Record<DeliverableVisual, string>> = {
   delivery: 'checkCircle', progress: 'chart', decision: 'messageCircle', blocked: 'alertTriangle', report: 'inbox',
-  deck: 'slides', pdf: 'file', sheet: 'fileSheet', image: 'image', document: 'file', file: 'fileCode', merge: 'gitMerge',
+  deck: 'slides', video: 'film', audio: 'volume', pdf: 'file', sheet: 'fileSheet', image: 'image', document: 'file', file: 'fileCode', merge: 'gitMerge',
   completion: 'checkCircle',
 };
 /** The tone a timeline entry's dot and label take. */
 const TONE: Readonly<Record<DeliverableVisual, 'good' | 'info' | 'bad' | 'warn'>> = {
   delivery: 'good', completion: 'good', merge: 'good', progress: 'info', report: 'info', decision: 'warn', blocked: 'bad',
-  deck: 'info', pdf: 'info', sheet: 'info', image: 'info', document: 'info', file: 'info',
+  deck: 'info', video: 'info', audio: 'info', pdf: 'info', sheet: 'info', image: 'info', document: 'info', file: 'info',
 };
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, parent?: HTMLElement): HTMLElementTagNameMap[K] {
@@ -120,6 +154,9 @@ export function createPanel(ports: PanelPorts) {
   head.setAttribute('role', 'region');
   const portrait = el('span', 'w-portrait', head);
   portrait.setAttribute('aria-hidden', 'true');
+  const customIcon = el('span', 'w-panel-custom-icon', head);
+  customIcon.setAttribute('aria-hidden', 'true');
+  customIcon.hidden = true;
   const titles = el('div', 'w-panel-titles', head);
   const name = el('h2', '', titles);
   name.id = 'w-panel-name';
@@ -127,7 +164,66 @@ export function createPanel(ports: PanelPorts) {
   const line = el('p', 'w-panel-line', titles);
   const status = el('span', 'w-status', line);
   const team = el('span', 'w-panel-team', line);
+  const wagePill = el('button', 'w-wage-pill', line);
+  wagePill.type = 'button';
+  wagePill.hidden = true;
+  wagePill.title = t('world.hud.payrollHint');
+  wagePill.addEventListener('click', () => ports.openPayroll?.());
+
   const actions = el('div', 'w-panel-actions', head);
+
+  // Segmented [Brief | Session] switch for office people when docked chat is enabled
+  const modeSwitch = el('div', 'w-mode-switch', actions);
+  modeSwitch.setAttribute('role', 'tablist');
+  modeSwitch.hidden = true;
+  const makeModeBtn = (mode: 'brief' | 'chat', labelKey: 'world.panel.modeBrief' | 'world.panel.modeChat') => {
+    const btn = el('button', 'w-mode-btn', modeSwitch);
+    btn.type = 'button';
+    btn.setAttribute('role', 'tab');
+    btn.dataset.mode = mode;
+    btn.textContent = t(labelKey);
+    btn.addEventListener('click', () => ports.setViewMode?.(mode));
+    return btn;
+  };
+  const briefTabBtn = makeModeBtn('brief', 'world.panel.modeBrief');
+  const chatTabBtn = makeModeBtn('chat', 'world.panel.modeChat');
+
+  const deskBackBtn = createIconButton({
+    icon: glyph('inbox'),
+    label: t('world.hud.sessions'),
+    size: 'sm',
+    onClick: () => ports.openDesk?.('sessions'),
+  });
+  deskBackBtn.classList.add('w-panel-tool');
+  deskBackBtn.hidden = true;
+
+  const brainBtn = createIconButton({
+    icon: glyph('brain'),
+    label: t('world.panel.projectBrain'),
+    size: 'sm',
+    onClick: () => ports.openProjectBrain?.(),
+  });
+  brainBtn.classList.add('w-panel-tool');
+  brainBtn.hidden = true;
+
+  const debugBtn = createIconButton({
+    icon: glyph('terminal'),
+    label: t('world.panel.debug'),
+    size: 'sm',
+    onClick: () => ports.toggleDebug?.(),
+  });
+  debugBtn.classList.add('w-panel-tool');
+  debugBtn.hidden = true;
+
+  const wideBtn = createIconButton({
+    icon: glyph('maximize'),
+    label: t('world.panel.wide'),
+    size: 'sm',
+    onClick: () => ports.toggleWide?.(),
+  });
+  wideBtn.classList.add('w-panel-tool', 'w-panel-wide');
+  wideBtn.hidden = true;
+
   // A narrow column keeps only the glyph; the accessible name stays the whole action.
   const full = createButton({ label: '', size: 'sm', variant: 'secondary', title: t('world.panel.fullHint'),
     onClick: () => ports.conversation(null) });
@@ -137,12 +233,14 @@ export function createPanel(ports: PanelPorts) {
   full.setAttribute('aria-label', t('world.panel.fullHint'));
   const close = createIconButton({ icon: glyph('x'), label: t('world.panel.close'), size: 'sm', onClick: () => ports.close() });
   close.classList.add('w-panel-close');
-  actions.append(full, close);
+  actions.append(deskBackBtn, brainBtn, debugBtn, wideBtn, full, close);
   const body = el('section', 'w-brief');
   body.hidden = true;
   body.tabIndex = -1;
   body.setAttribute('aria-labelledby', name.id);
   let personId = '';
+  let currentViewMode: 'brief' | 'chat' = 'brief';
+  let customKind: CustomHeaderSpec['kind'] | null = null;
   // The question card's state for the open person: the page shown, the mounted answer controls (kept so a
   // draft survives live repaints) and the questions answered here (still shown, marked answered, after the
   // office stops listing them). The result's disclosure survives repaints too.
@@ -183,7 +281,9 @@ export function createPanel(ports: PanelPorts) {
     return node;
   }
   function rerender() {
-    if (lastRender && personId === lastRender.brief.person.id) render(lastRender.brief, lastRender.identity, lastRender.now);
+    if (lastRender && personId === lastRender.brief.person.id && !customKind) {
+      render(lastRender.brief, lastRender.identity, lastRender.now, currentViewMode);
+    }
   }
   function markAnswered(decision: BriefDecision) {
     if (answeredHere.has(decision.guidanceId)) return;
@@ -539,23 +639,94 @@ export function createPanel(ports: PanelPorts) {
     }
   }
 
-  function render(brief: Brief, identity: PanelIdentity, now: number) {
+  function payrollAndHarness(parent: HTMLElement, brief: Brief, identity: PanelIdentity) {
+    const wage = identity.wageCny ?? 0;
+    const saved = identity.cacheSavingsCny ?? 0;
+    const harness = identity.harness;
+    const activeSwarms = harness ? harness.swarmsRunning + harness.swarmsQueued : 0;
+    const activeCommands = harness ? harness.commandsRunning : 0;
+    const hasHarness = activeSwarms > 0 || activeCommands > 0;
+    if (wage <= 0 && !hasHarness && brief.person.role === 'worker') return;
+
+    const block = section(parent, 'payroll');
+    heading(block, t('world.brief.payroll'));
+    const card = el('div', 'w-card w-slip-card', block);
+
+    const row = el('div', 'w-slip-row', card);
+    const amountWrap = el('div', 'w-slip-main', row);
+    el('strong', 'w-slip-wage', amountWrap).textContent = formatWageCny(wage);
+    if (saved >= 0.01) {
+      el('span', 'w-slip-saved', amountWrap).textContent = t('world.payroll.savedPill', { saved: formatWageCny(saved, true) });
+    }
+    if (identity.primaryModel) {
+      const tail = identity.primaryModel.split('/').pop() || identity.primaryModel;
+      el('code', 'w-slip-model', row).textContent = tail;
+    }
+
+    const slipActions = el('div', 'w-slip-actions', card);
+    if (hasHarness) {
+      const pill = el('span', 'w-slip-harness', slipActions);
+      pill.textContent = t('world.person.harness', {
+        swarms: activeSwarms,
+        commands: activeCommands,
+      });
+    }
+    if (ports.openPayroll) {
+      const ledgerBtn = el('button', 'w-link', slipActions);
+      ledgerBtn.type = 'button';
+      ledgerBtn.textContent = t('world.brief.viewLedger');
+      ledgerBtn.addEventListener('click', () => ports.openPayroll?.());
+    }
+    if (ports.setViewMode) {
+      const liveBtn = el('button', 'w-link w-link-primary', slipActions);
+      liveBtn.type = 'button';
+      liveBtn.textContent = t('world.panel.openChat');
+      liveBtn.addEventListener('click', () => ports.setViewMode?.('chat'));
+    }
+  }
+
+  function render(brief: Brief, identity: PanelIdentity, now: number, viewMode: 'brief' | 'chat' = 'brief') {
     const person = brief.person;
     if (person.id !== personId) resetPerson();
     lastRender = { brief, identity, now };
     personId = person.id;
+    currentViewMode = viewMode;
+    customKind = null;
     head.dataset.person = person.id;
+    head.dataset.mode = viewMode;
     head.hidden = false;
-    body.hidden = false;
+    body.hidden = viewMode === 'chat';
+    portrait.hidden = false;
+    customIcon.hidden = true;
     head.style.setProperty('--c', identity.color);
     body.style.setProperty('--c', identity.color);
     portrait.style.cssText = portraitStyle(person, worldTheme(), 92);
     name.textContent = person.name;
     name.title = person.detail ? `${person.name} — ${person.detail}` : person.name;
+    status.hidden = false;
     status.textContent = identity.state;
     status.dataset.tone = identity.tone;
     team.textContent = identity.team;
     team.hidden = !identity.team;
+
+    const wage = identity.wageCny ?? 0;
+    wagePill.hidden = wage <= 0;
+    if (wage > 0) wagePill.textContent = formatWageCny(wage, true);
+
+    modeSwitch.hidden = !ports.setViewMode;
+    briefTabBtn.setAttribute('aria-selected', String(viewMode === 'brief'));
+    briefTabBtn.dataset.active = String(viewMode === 'brief');
+    chatTabBtn.setAttribute('aria-selected', String(viewMode === 'chat'));
+    chatTabBtn.dataset.active = String(viewMode === 'chat');
+
+    deskBackBtn.hidden = true;
+    brainBtn.hidden = !(viewMode === 'chat' && identity.isProject && ports.openProjectBrain);
+    debugBtn.hidden = !(viewMode === 'chat' && ports.toggleDebug);
+    wideBtn.hidden = !(viewMode === 'chat' && ports.toggleWide);
+    full.hidden = false;
+
+    if (viewMode === 'chat') return;
+
     const restoreJournalFocus = body.contains(document.activeElement)
       && document.activeElement?.classList.contains('w-journal-action');
     body.replaceChildren();
@@ -576,23 +747,75 @@ export function createPanel(ports: PanelPorts) {
         el('li', '', list).textContent = `${item.title} · ${t('world.brief.dueAgo', { when: ago(item.dueAt, now) })}`;
       }
     }
+    payrollAndHarness(body, brief, identity);
     if (person.role === 'worker') workerNow(body, brief);
     else leadNow(body, brief, now);
     if (person.role !== 'worker' || brief.journal.days.length) timeline(body, brief, now);
     files(body, brief, now);
     const footer = el('footer', 'w-classic-note', body);
     el('p', '', footer).textContent = t('world.brief.classicNote');
+    const footerActions = el('div', 'w-classic-note-actions', footer);
+    if (ports.setViewMode) {
+      const dockChatBtn = createButton({
+        label: t('world.panel.openChat'),
+        size: 'sm',
+        variant: 'primary',
+        onClick: () => ports.setViewMode?.('chat'),
+      });
+      dockChatBtn.classList.add('w-open-dock-chat');
+      footerActions.append(dockChatBtn);
+    }
     const classic = createButton({ label: t('world.brief.openClassic'), size: 'sm', variant: 'secondary', onClick: () => ports.conversation(null) });
-    footer.append(classic);
+    footerActions.append(classic);
     if (restoreJournalFocus) body.querySelector<HTMLElement>('.w-journal-action')?.focus({ preventScroll: true });
+  }
+
+  function renderCustomHeader(spec: CustomHeaderSpec) {
+    personId = '';
+    customKind = spec.kind;
+    lastRender = null;
+    head.dataset.person = spec.id;
+    head.dataset.mode = spec.kind;
+    head.hidden = false;
+    body.hidden = true;
+    portrait.hidden = true;
+    customIcon.hidden = false;
+    customIcon.innerHTML = iconHtml(spec.icon);
+    head.style.setProperty('--c', spec.color || '#d9b25f');
+    name.textContent = spec.title;
+    name.title = spec.title;
+    status.hidden = true;
+    team.textContent = spec.subtitle;
+    team.hidden = !spec.subtitle;
+    const wage = spec.wageCny ?? 0;
+    wagePill.hidden = wage <= 0;
+    if (wage > 0) wagePill.textContent = formatWageCny(wage, true);
+    modeSwitch.hidden = true;
+    deskBackBtn.hidden = !(spec.kind === 'chat' && ports.openDesk);
+    brainBtn.hidden = !(spec.kind === 'chat' && spec.showProjectBrain && ports.openProjectBrain);
+    debugBtn.hidden = !(spec.kind === 'chat' && ports.toggleDebug);
+    wideBtn.hidden = !ports.toggleWide;
+    full.hidden = spec.kind !== 'chat';
   }
 
   return {
     head, body,
     render,
+    renderCustomHeader,
+    setWide(wide: boolean) {
+      wideBtn.setAttribute('aria-pressed', String(wide));
+      wideBtn.dataset.active = String(wide);
+    },
     person: () => personId,
     isOpen: () => !head.hidden,
-    hide() { head.hidden = true; body.hidden = true; personId = ''; resetPerson(); lastRender = null; },
+    hide() {
+      head.hidden = true;
+      body.hidden = true;
+      personId = '';
+      customKind = null;
+      resetPerson();
+      lastRender = null;
+    },
     focus() { body.focus({ preventScroll: true }); },
   };
 }

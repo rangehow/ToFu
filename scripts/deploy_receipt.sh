@@ -282,7 +282,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$COMMAND" in
-    begin|stage|manager|confirm|fail|reverify|provenance|show|verify-chain|restarted|smoke|retry) ;;
+    begin|stage|manager|confirm|fail|reverify|provenance|frontend|show|verify-chain|restarted|smoke|retry) ;;
     "")
         usage >&2
         exit 2
@@ -372,7 +372,7 @@ if [ "$DEPLOY_RECEIPT_SERVING_SCOPE" = live ]; then
 fi
 export DEPLOY_RECEIPT_PROJECT DEPLOY_RECEIPT_SERVER DEPLOY_RECEIPT_SUPERVISOR \
     DEPLOY_RECEIPT_SMOKE DEPLOY_RECEIPT_PROVER DEPLOY_RECEIPT_EXECUTION_SERVICE \
-    DEPLOY_RECEIPT_BUILD DEPLOY_RECEIPT_LIVE_FRONTEND \
+    DEPLOY_RECEIPT_BUILD DEPLOY_RECEIPT_FRONTEND DEPLOY_RECEIPT_LIVE_FRONTEND \
     DEPLOY_RECEIPT_SERVING_SCOPE DEPLOY_RECEIPT_SERVING
 
 exec node - "$COMMAND" "$JSON" "$RELEASE_DIR" "$RELEASE_ROOT" "$STATE" "$DETAIL" \
@@ -1537,6 +1537,83 @@ if (command === "provenance") {
       ? `recorded audited build ${path.basename(build.receipt)} (sha256 ${receiptSha256.slice(0, 12)})`
       : `recorded an in-deploy build by ${provider} (no audited build receipt)`} in ${written}\n`,
   );
+  process.exit(0);
+}
+
+// `frontend`: zero-downtime frontend bundle refresh on an existing release slot.
+// Updates the expected + live frontend manifest attestation ONLY after the caller
+// proves the live server serves the new bundle and passes smoke_server.sh, while
+// appending a hash-chained history entry so the evidence trail stays intact.
+if (command === "frontend") {
+  const existingRead = readReceipt(dir);
+  if (!existingRead.document) {
+    fail(`no existing deploy receipt at ${existingRead.file} to refresh frontend attestation on`, 1);
+  }
+  const existing = existingRead.document;
+  const rawFrontend = String(process.env.DEPLOY_RECEIPT_FRONTEND || process.env.DEPLOY_RECEIPT_BUILD || "").trim();
+  if (!rawFrontend) fail("frontend requires DEPLOY_RECEIPT_FRONTEND JSON (from frontend_bundle_digest.mjs)", 2);
+  let supplied;
+  try {
+    supplied = JSON.parse(rawFrontend);
+  } catch (error) {
+    fail(`frontend JSON is unreadable: ${error.message}`, 2);
+  }
+  const manifestDigest = str(supplied.manifestSha256).trim().toLowerCase();
+  const treeDigest = str(supplied.treeSha256).trim().toLowerCase();
+  const source = str(supplied.source).trim() || "checkout";
+  if (!/^[0-9a-f]{64}$/.test(manifestDigest)) fail("frontend needs 64-hex manifestSha256", 2);
+  if (!/^[0-9a-f]{64}$/.test(treeDigest)) fail("frontend needs 64-hex treeSha256", 2);
+  const liveFrontend = str(liveFrontendManifestSha).trim().toLowerCase();
+  if (liveFrontend && liveFrontend !== manifestDigest) {
+    fail(
+      `frontend-bundle-mismatch: refusing frontend refresh: live manifest ${liveFrontend.slice(0, 12)} != measured ${manifestDigest.slice(0, 12)}`,
+      7,
+    );
+  }
+  const at = formatLocalIso();
+  const nextFrontend = {
+    source,
+    path: str(supplied.path).trim() || "static/vite",
+    manifestPath: str(supplied.manifestPath).trim() || "static/vite/manifest.json",
+    manifestSha256: manifestDigest,
+    treeSha256: treeDigest,
+    files: Number(supplied.files) || 0,
+    entries: Number(supplied.entries) || 0,
+    entryChunk: str(supplied.entryChunk).trim(),
+    refreshedAt: at,
+  };
+  const extra = {
+    frontend: nextFrontend,
+    liveFrontendManifestSha256: liveFrontend || manifestDigest,
+  };
+  if (existing.build && typeof existing.build === "object") {
+    const nextArtifacts = Array.isArray(existing.build.artifacts)
+      ? existing.build.artifacts.map((artifact) => (
+        artifact && artifact.role === "frontend"
+          ? {
+            ...artifact,
+            source,
+            sha256: treeDigest,
+            size: Number(supplied.bytes) || Number(artifact.size) || 0,
+            manifestSha256: manifestDigest,
+            files: nextFrontend.files,
+            entries: nextFrontend.entries,
+            entryChunk: nextFrontend.entryChunk,
+          }
+          : artifact
+      ))
+      : existing.build.artifacts;
+    extra.build = {
+      ...existing.build,
+      frontend: nextFrontend,
+      ...(nextArtifacts ? { artifacts: nextArtifacts } : {}),
+    };
+  }
+  const state = str(existing.state) || VERIFIED;
+  const note = detail
+    || `frontend bundle refreshed in place: manifest ${manifestDigest.slice(0, 12)} (entry ${nextFrontend.entryChunk || "unknown"}, smoke passed)`;
+  const written = transition(dir, state, extra, note);
+  process.stdout.write(`${written}\n`);
   process.exit(0);
 }
 

@@ -334,3 +334,288 @@ pub fn op_child_storage_environment(payload: &Value) -> OpsResult<Value> {
         "PYTHONPYCACHEPREFIX": join(&["pycache"]),
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct PrivateBase(PathBuf);
+
+    impl PrivateBase {
+        fn new(label: &str) -> Self {
+            // Prefer std::env::temp_dir() when it is private (non-world-writable, non-forbidden),
+            // otherwise fall back to the workspace target dir so tests remain hermetic even if TMPDIR=/tmp.
+            let candidate_root = std::env::temp_dir();
+            let usable_temp = !FORBIDDEN.iter().any(|f| candidate_root.starts_with(f))
+                && !has_world_writable_ancestor(&candidate_root);
+            let parent = if usable_temp {
+                candidate_root
+            } else {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("target")
+            };
+            let dir = parent.join(format!(
+                "tofu-host-paths-{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&dir)
+                .expect("create private test root");
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for PrivateBase {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    fn has_world_writable_ancestor(path: &Path) -> bool {
+        let mut cur = Some(path);
+        while let Some(p) = cur {
+            if let Ok(m) = fs::symlink_metadata(p) {
+                if m.file_type().is_dir() && (m.mode() & 0o002) != 0 {
+                    return true;
+                }
+            }
+            cur = p.parent();
+        }
+        false
+    }
+
+    fn base_ctx(checkout: &Path, euid: u32, home: &Path) -> HostPathContext {
+        HostPathContext {
+            checkout_root: checkout.to_path_buf(),
+            euid,
+            home: home.to_string_lossy().into_owned(),
+            allow_private_local_roots: String::new(),
+            local_scratch: String::new(),
+            tmpdir_set: false,
+            tmpdir: String::new(),
+            eval_root_set: false,
+            eval_root: String::new(),
+        }
+    }
+
+    #[test]
+    fn network_volume_opt_in_and_local_scratch_base_policy() {
+        assert_eq!(
+            op_network_volume(&json!({"path": "/mnt/rangehow/repo/sub"})).unwrap(),
+            json!("/mnt/rangehow")
+        );
+        assert_eq!(
+            op_network_volume(&json!({"path": "/home/alice/repo"})).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            op_network_volume(&json!({"path": "/mnt"})).unwrap(),
+            Value::Null
+        );
+
+        for yes in ["1", "true", "YES", " on "] {
+            assert_eq!(
+                op_local_storage_opt_in(&json!({"allow_private_local_roots": yes})).unwrap(),
+                json!(true)
+            );
+        }
+        for no in ["", "0", "false", "no"] {
+            assert_eq!(
+                op_local_storage_opt_in(&json!({"allow_private_local_roots": no})).unwrap(),
+                json!(false)
+            );
+        }
+
+        assert_eq!(
+            op_local_scratch_base(&json!({"home": "/home/alice"})).unwrap(),
+            json!("/home/alice/.local/share/tofu/rootless-vm")
+        );
+        assert_eq!(
+            op_local_scratch_base(
+                &json!({"home": "/home/alice", "local_scratch": "~/custom//dir"})
+            )
+            .unwrap(),
+            json!("/home/alice/custom/dir")
+        );
+    }
+
+    #[test]
+    fn host_path_validation_refuses_traversal_shared_tmp_network_escape_symlinks_and_world_writable(
+    ) {
+        let base = PrivateBase::new("validate");
+        let uid = fs::metadata(&base.0).unwrap().uid();
+        let mnt_checkout = PathBuf::from("/mnt/vol-a/checkout");
+        let ctx_mnt = base_ctx(&mnt_checkout, uid, &base.0);
+
+        // Relative path and '..' traversal refused.
+        for bad in ["relative/path", "/mnt/vol-a/sub/../escape", "~/../escape"] {
+            let err = validate_host_path_inner(bad, &ctx_mnt).expect_err("bad path refused");
+            assert_eq!(err.error_type, "ValueError");
+            assert!(err
+                .message
+                .contains("host path must be absolute without '..'"));
+        }
+
+        // Root '/' and shared host tmp roots refused without local opt-in.
+        for shared in ["/", "/tmp", "/tmp/job", "/var/tmp/job", "/dev/shm/job"] {
+            let err = validate_host_path_inner(shared, &ctx_mnt).expect_err("shared tmp refused");
+            assert_eq!(err.error_type, "ValueError");
+            assert!(err
+                .message
+                .contains("shared host temporary path is forbidden"));
+        }
+
+        // Checkout under /mnt/<vol> refuses storage outside /mnt/<vol> unless opted in.
+        let escaped = validate_host_path_inner("/mnt/vol-b/scratch", &ctx_mnt)
+            .expect_err("cross-volume storage refused");
+        assert_eq!(escaped.error_type, "ValueError");
+        assert_eq!(
+            escaped.message,
+            "this checkout requires host storage under /mnt/vol-a"
+        );
+
+        // Opt-in relaxes /mnt/<vol> confinement (checked against real private dir).
+        let mut ctx_local = base_ctx(&base.0, uid, &base.0);
+        ctx_local.allow_private_local_roots = "1".into();
+
+        // Symlink ancestor refused.
+        let real_sub = base.0.join("real");
+        fs::DirBuilder::new().mode(0o700).create(&real_sub).unwrap();
+        let link_sub = base.0.join("sym");
+        symlink(&real_sub, &link_sub).unwrap();
+        let sym_err =
+            validate_host_path_inner(&link_sub.join("child").to_string_lossy(), &ctx_local)
+                .expect_err("symlink ancestor refused");
+        assert_eq!(sym_err.error_type, "ValueError");
+        assert!(sym_err
+            .message
+            .contains("host path must not contain symlinks"));
+
+        // Non-directory ancestor refused.
+        let reg = base.0.join("file-ancestor");
+        fs::write(&reg, b"x").unwrap();
+        let file_err = validate_host_path_inner(&reg.join("child").to_string_lossy(), &ctx_local)
+            .expect_err("file ancestor refused");
+        assert_eq!(file_err.error_type, "ValueError");
+        assert!(file_err
+            .message
+            .contains("host path ancestor is not a directory"));
+
+        // World-writable directory refused.
+        let ww = base.0.join("world-writable");
+        fs::create_dir(&ww).unwrap();
+        fs::set_permissions(&ww, fs::Permissions::from_mode(0o777)).unwrap();
+        let ww_err = validate_host_path_inner(&ww.join("child").to_string_lossy(), &ctx_local)
+            .expect_err("world-writable dir refused");
+        assert_eq!(ww_err.error_type, "PermissionError");
+        assert!(ww_err
+            .message
+            .contains("host path directory is world-writable"));
+        fs::set_permissions(&ww, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Valid private descendant succeeds via op_validate_host_path.
+        let valid_target = real_sub.join("scratch");
+        let ok = op_validate_host_path(&json!({
+            "path": valid_target.to_string_lossy(),
+            "checkout_root": base.0.to_string_lossy(),
+            "euid": uid,
+            "home": base.0.to_string_lossy(),
+            "allow_private_local_roots": "1",
+        }))
+        .expect("valid host path");
+        assert_eq!(ok, json!(valid_target.to_string_lossy()));
+    }
+
+    #[test]
+    fn private_temporary_root_and_child_storage_environment_create_0700_layout() {
+        let base = PrivateBase::new("env");
+        let uid = fs::metadata(&base.0).unwrap().uid();
+
+        // Empty ROOTLESS_VM_TMPDIR or TOFU_EVAL_ROOT is explicitly refused.
+        let empty_tmp = op_private_temporary_root(&json!({
+            "checkout_root": base.0.to_string_lossy(),
+            "euid": uid,
+            "home": base.0.to_string_lossy(),
+            "allow_private_local_roots": "1",
+            "tmpdir_set": true,
+            "tmpdir": "   ",
+        }))
+        .expect_err("empty tmpdir refused");
+        assert_eq!(empty_tmp.message, "ROOTLESS_VM_TMPDIR must not be empty");
+
+        let empty_eval = op_private_temporary_root(&json!({
+            "checkout_root": base.0.to_string_lossy(),
+            "euid": uid,
+            "home": base.0.to_string_lossy(),
+            "allow_private_local_roots": "1",
+            "eval_root_set": true,
+            "eval_root": "",
+        }))
+        .expect_err("empty eval_root refused");
+        assert_eq!(empty_eval.message, "TOFU_EVAL_ROOT must not be empty");
+
+        // Owner root builds full private runtime layout and exports all expected env keys.
+        let owner_root = base.0.join("owner-job");
+        let env_map = op_child_storage_environment(&json!({
+            "owner_root": owner_root.to_string_lossy(),
+            "checkout_root": base.0.to_string_lossy(),
+            "euid": uid,
+            "home": base.0.to_string_lossy(),
+            "allow_private_local_roots": "1",
+        }))
+        .expect("child storage environment");
+
+        let expected_tmp = owner_root.join(".runtime").join("tmp");
+        assert_eq!(env_map["TMPDIR"], json!(expected_tmp.to_string_lossy()));
+        assert_eq!(env_map["TMP"], env_map["TMPDIR"]);
+        assert_eq!(env_map["TEMP"], env_map["TMPDIR"]);
+        assert_eq!(env_map["ROOTLESS_VM_TMPDIR"], env_map["TMPDIR"]);
+        assert_eq!(
+            env_map["XDG_CACHE_HOME"],
+            json!(owner_root.join(".runtime/cache").to_string_lossy())
+        );
+        assert_eq!(
+            env_map["HF_HUB_CACHE"],
+            json!(owner_root
+                .join(".runtime/cache/huggingface/hub")
+                .to_string_lossy())
+        );
+
+        for sub in ["tmp", "cache", "state", "data", "home", "config"] {
+            let p = owner_root.join(".runtime").join(sub);
+            let meta = fs::metadata(&p).expect("subdir created");
+            assert!(meta.is_dir());
+            assert_eq!(meta.mode() & 0o077, 0, "{sub} must be private 0700");
+        }
+
+        // Group-readable root fails ownership/privacy check.
+        let bad_tmp = base.0.join("loose-tmp");
+        fs::create_dir(&bad_tmp).unwrap();
+        fs::set_permissions(&bad_tmp, fs::Permissions::from_mode(0o750)).unwrap();
+        let perm_err = op_private_temporary_root(&json!({
+            "checkout_root": base.0.to_string_lossy(),
+            "euid": uid,
+            "home": base.0.to_string_lossy(),
+            "allow_private_local_roots": "1",
+            "tmpdir_set": true,
+            "tmpdir": bad_tmp.to_string_lossy(),
+        }))
+        .expect_err("group-readable scratch root refused");
+        assert_eq!(perm_err.error_type, "PermissionError");
+        assert!(perm_err
+            .message
+            .contains("must be owned and private (0700)"));
+    }
+}

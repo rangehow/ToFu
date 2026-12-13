@@ -1326,6 +1326,7 @@
     "_loadOAuthStatus",
     "_oauthConsumeReset",
     "_oauthLogin",
+    "_oauthRefreshQuota",
     "_populateAdvancedTab",
     "_populateFeishuTab",
     "_populateMcpTab",

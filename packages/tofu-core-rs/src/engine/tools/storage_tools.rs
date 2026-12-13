@@ -30,7 +30,7 @@ use tofu_storage_client::{StorageError, StorageV2Client};
 use crate::engine::cancel::CancelToken;
 use crate::engine::memory_index::{
     consolidate_memory_write, fetch_embedding_if_configured, load_and_sync_owner_memories,
-    search_memories_hybrid, MemoryWriteInput,
+    search_memories_hybrid_for_project, workspace_project_uid, MemoryWriteInput,
 };
 use crate::engine::types::ToolRun;
 
@@ -272,8 +272,10 @@ pub fn tool_search_memories_with_roots(
     } else {
         fetch_embedding_if_configured(data_root, query)
     };
-    let hits = search_memories_hybrid(
+    let project_uid = workspace_project_uid(workspace);
+    let hits = search_memories_hybrid_for_project(
         ctx.owner_user_id,
+        project_uid.as_deref(),
         &records,
         query,
         query_emb,

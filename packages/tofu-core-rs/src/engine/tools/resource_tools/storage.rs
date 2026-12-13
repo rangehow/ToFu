@@ -23,12 +23,13 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_resource_fabric::{
+    cloud_drive::CloudDriveDriver,
     gdrive::{
         Authorization as GdriveAuth, DriveAccessScope, GrantTokens as GdriveGrantTokens,
         OAuthClient as GdriveOAuthClient, Tokens as GdriveTokens,
         AUTHORIZATION_NAMESPACE as GDRIVE_AUTH_NAMESPACE, SECRET_PURPOSE as GDRIVE_SECRET_PURPOSE,
     },
-    hub::{CustomResourceRecord, HubAccessMode, HUB_ITEMS_NAMESPACE},
+    hub::{CustomResourceRecord, HubAccessMode, HUB_ITEMS_NAMESPACE, HUB_SECRET_PURPOSE},
 };
 
 pub const NAME: &str = "resource_storage";
@@ -48,16 +49,20 @@ pub fn schema() -> Value {
             },
             "action": {
                 "type": "string",
-                "enum": ["list", "search", "read", "write", "stat"],
-                "description": "Operation to perform on the storage resource ('search' is supported for native Google Drive)."
+                "enum": ["list", "search", "read", "write", "stat", "mkdir"],
+                "description": "Operation to perform on the cloud drive or storage resource."
             },
             "path": {
                 "type": "string",
-                "description": "Relative path inside the mounted storage root or Google Drive (or 'id:<drive_file_id>' for Google Drive). Defaults to '.' for list."
+                "description": "Path inside the cloud drive or mounted storage root (e.g. '/', '/Papers/notes.md', or 'id:<file_id>'). Defaults to '/' for list."
+            },
+            "file_id": {
+                "type": "string",
+                "description": "Optional provider-specific file ID (from list/search) when reading files on Baidu Netdisk, Quark Drive, Aliyun Drive, or 123Pan."
             },
             "query": {
                 "type": "string",
-                "description": "Filename search query when action is 'search' on native Google Drive."
+                "description": "Filename search query when action is 'search'."
             },
             "content": {
                 "type": "string",
@@ -86,7 +91,7 @@ pub fn specification() -> Value {
         "type": "function",
         "function": {
             "name": NAME,
-            "description": "List, search, inspect, read, or write files inside native OAuth Google Drive (resource_id='google_drive') or any mounted cloud drive (OneDrive, Rclone, WebDAV, S3, NAS) registered in the user's Resource Hub.",
+            "description": "List, search, inspect, read, write, or create folders inside native cloud drives — including Baidu Netdisk (百度网盘), Quark Drive (夸克网盘), Aliyun Drive (阿里云盘), 123Pan, Nutstore (坚果云) / WebDAV, AList / OpenList, S3 / Aliyun OSS / Tencent COS / R2 / MinIO, OneDrive, Dropbox, Google Drive (resource_id='google_drive') — or any mounted storage/Obsidian/NAS directory registered in the user's Resource Hub.",
             "parameters": schema()
         }
     })
@@ -322,6 +327,120 @@ fn execute_native_gdrive(
     }
 }
 
+fn open_hub_item_secret(
+    ctx: &StorageToolContext<'_>,
+    config_dir: &Path,
+    item: &CustomResourceRecord,
+) -> Result<Option<String>, &'static str> {
+    let Some(sealed) = item.sealed_secret.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let secret_key = SecretKeySource::ConfigDir(config_dir.to_owned())
+        .resolve_key_bytes()
+        .map_err(|_| "Could not open Resource Hub secret key.")?;
+    let raw = fernet_decrypt(&secret_key, sealed)
+        .ok_or("Could not decrypt Resource Hub item credential.")?;
+    let envelope: Value =
+        serde_json::from_slice(&raw).map_err(|_| "Invalid Resource Hub credential envelope.")?;
+    if envelope["purpose"] != HUB_SECRET_PURPOSE
+        || envelope["version"] != 1
+        || envelope["owner_user_id"].as_u64() != Some(ctx.owner_user_id)
+        || envelope["record_id"] != item.id
+    {
+        return Err("Resource Hub credential binding mismatch.");
+    }
+    Ok(envelope["value"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned))
+}
+
+fn execute_native_cloud_drive(
+    ctx: &StorageToolContext<'_>,
+    item: &CustomResourceRecord,
+    driver: CloudDriveDriver,
+    args: &Value,
+    action: &str,
+    config_dir: Option<&Path>,
+    mcp_host: Option<&McpHostClient>,
+    cancel: &CancelToken,
+) -> ToolRun {
+    let (Some(cfg), Some(host)) = (config_dir, mcp_host) else {
+        return ToolRun::RefusedBeforeEntry {
+            reason: "Native cloud drive API requires a resident owner-scoped execution host."
+                .into(),
+        };
+    };
+    if matches!(action, "write" | "mkdir") && item.access_mode == Some(HubAccessMode::ReadOnly) {
+        return ToolRun::RefusedBeforeEntry {
+            reason: format!(
+                "Cloud drive '{}' is configured as read_only. Switch it to read_write in the Resource Hub to allow writes.",
+                item.name
+            ),
+        };
+    }
+    if action == "write" {
+        if let Some(content) = args["content"].as_str() {
+            if content.len() > MAX_WRITE_BYTES {
+                return ToolRun::Finished {
+                    output: format!(
+                        "Content exceeds {MAX_WRITE_BYTES}-byte limit for resource_storage write."
+                    ),
+                    is_error: true,
+                };
+            }
+        }
+    }
+    let secret = match open_hub_item_secret(ctx, cfg, item) {
+        Ok(s) => s,
+        Err(reason) => {
+            return ToolRun::Finished {
+                output: reason.into(),
+                is_error: true,
+            }
+        }
+    };
+    let mut request = json!({
+        "owner_user_id": ctx.owner_user_id,
+        "driver": driver.as_str(),
+        "resource_id": item.id,
+        "resource_name": item.name,
+        "endpoint": item.endpoint,
+        "region": item.region,
+        "cached_drive_id": item.last_probe.as_ref().and_then(|p| p.remote_drive_id.as_deref()),
+        "action": action,
+        "path": args["path"].as_str().unwrap_or("/"),
+    });
+    if let Some(sec) = secret {
+        request["secret"] = json!(sec);
+    }
+    if let Some(fid) = args["file_id"].as_str().filter(|s| !s.is_empty()) {
+        request["file_id"] = json!(fid);
+    }
+    if let Some(q) = args["query"].as_str() {
+        request["query"] = json!(q);
+    }
+    if let Some(c) = args["content"].as_str() {
+        request["content"] = json!(c);
+    }
+    if let Some(n) = args["max_bytes"].as_u64() {
+        request["max_bytes"] = json!(n);
+    }
+    if let Some(n) = args["max_entries"].as_u64() {
+        request["max_entries"] = json!(n);
+    }
+    match host.request("native_cloud_drive_op", request, Some(cancel)) {
+        Ok(val) => ToolRun::Finished {
+            output: val.to_string(),
+            is_error: false,
+        },
+        Err(err) => ToolRun::Finished {
+            output: format!("Cloud drive '{}' operation failed: {err}", item.name),
+            is_error: true,
+        },
+    }
+}
+
 pub(in crate::engine::tools) fn execute(
     ctx: &StorageToolContext<'_>,
     args: &Value,
@@ -345,7 +464,7 @@ pub(in crate::engine::tools) fn execute(
     let Some(action) = args["action"].as_str() else {
         return ToolRun::Finished {
             output:
-                "resource_storage requires action ('list', 'search', 'read', 'write', or 'stat')."
+                "resource_storage requires action ('list', 'search', 'read', 'write', 'stat', or 'mkdir')."
                     .into(),
             is_error: true,
         };
@@ -367,6 +486,33 @@ pub(in crate::engine::tools) fn execute(
         }
         Err(err) => return err,
     };
+
+    // Route native remote cloud drives (Baidu Netdisk, Quark, Aliyun, 123Pan, AList,
+    // WebDAV/Nutstore, S3/OSS/COS/R2, OneDrive, Dropbox) directly over their native API
+    // when configured, without requiring FUSE or rclone mounts.
+    if let Some(driver) = item.cloud_driver() {
+        let can_use_native = match driver {
+            CloudDriveDriver::BaiduPan
+            | CloudDriveDriver::QuarkPan
+            | CloudDriveDriver::AliyunDrive
+            | CloudDriveDriver::Pan123
+            | CloudDriveDriver::OneDrive
+            | CloudDriveDriver::Dropbox => item.has_secret(),
+            CloudDriveDriver::Alist | CloudDriveDriver::WebDav => item.endpoint.is_some(),
+            CloudDriveDriver::S3Compat => {
+                item.has_secret()
+                    && item
+                        .endpoint
+                        .as_deref()
+                        .is_some_and(tofu_resource_fabric::hub::is_http_probeable)
+            }
+        };
+        if can_use_native {
+            return execute_native_cloud_drive(
+                ctx, &item, driver, args, action, config_dir, mcp_host, cancel,
+            );
+        }
+    }
 
     let Some(raw_mount) = item
         .mount_path
@@ -417,11 +563,25 @@ pub(in crate::engine::tools) fn execute(
         }
     }
 
-    let raw_rel = args["path"]
+    let raw_rel_input = args["path"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(".");
+    let raw_rel = if raw_rel_input == "/" {
+        "."
+    } else if raw_rel_input.starts_with('/')
+        && !Path::new(raw_rel_input).starts_with(&canonical_root)
+    {
+        let stripped = raw_rel_input.trim_start_matches('/');
+        if stripped.is_empty() {
+            "."
+        } else {
+            stripped
+        }
+    } else {
+        raw_rel_input
+    };
     let target = match resolve_confined_path(&canonical_root, raw_rel) {
         Ok(path) => path,
         Err(err) => {
@@ -618,6 +778,103 @@ pub(in crate::engine::tools) fn execute(
                     "resource_name": item.name,
                     "path": raw_rel,
                     "bytes_written": content.len(),
+                    "ok": true,
+                })
+                .to_string(),
+                is_error: false,
+            }
+        }
+        "search" => {
+            let query_str = args["query"]
+                .as_str()
+                .or_else(|| args["path"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != ".")
+                .unwrap_or("");
+            if query_str.is_empty() {
+                return ToolRun::Finished {
+                    output: "resource_storage search requires a non-empty 'query'.".into(),
+                    is_error: true,
+                };
+            }
+            let max_entries = args["max_entries"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(DEFAULT_MAX_ENTRIES)
+                .clamp(1, MAX_ENTRIES);
+            let needle = query_str.to_lowercase();
+            let mut stack = vec![target.clone()];
+            let mut entries = Vec::new();
+            let mut visited_dirs = 0usize;
+            while let Some(dir) = stack.pop() {
+                if visited_dirs >= 256 || entries.len() >= max_entries {
+                    break;
+                }
+                visited_dirs += 1;
+                let Ok(rd) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for ent in rd.flatten() {
+                    let path = ent.path();
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    let meta = ent.metadata().ok();
+                    let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+                    if name.to_lowercase().contains(&needle) {
+                        let rel = path
+                            .strip_prefix(&canonical_root)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .into_owned();
+                        entries.push(json!({
+                            "name": name,
+                            "path": format!("/{rel}"),
+                            "kind": if is_dir { "dir" } else { "file" },
+                            "size_bytes": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                        }));
+                        if entries.len() >= max_entries {
+                            break;
+                        }
+                    }
+                    if is_dir && !name.starts_with('.') {
+                        stack.push(path);
+                    }
+                }
+            }
+            ToolRun::Finished {
+                output: json!({
+                    "resource_id": item.id,
+                    "resource_name": item.name,
+                    "query": query_str,
+                    "entries": entries,
+                })
+                .to_string(),
+                is_error: false,
+            }
+        }
+        "mkdir" => {
+            if item.access_mode == Some(HubAccessMode::ReadOnly) {
+                return ToolRun::RefusedBeforeEntry {
+                    reason: format!(
+                        "Resource '{}' is configured as read_only. Switch it to read_write in the Resource Hub to create folders.",
+                        item.name
+                    ),
+                };
+            }
+            if let Err(err) = fs::create_dir_all(&target) {
+                return ToolRun::Finished {
+                    output: format!(
+                        "Failed to create directory '{raw_rel}' in '{}': {err}",
+                        item.name
+                    ),
+                    is_error: true,
+                };
+            }
+            ToolRun::Finished {
+                output: json!({
+                    "resource_id": item.id,
+                    "resource_name": item.name,
+                    "path": raw_rel,
+                    "is_folder": true,
                     "ok": true,
                 })
                 .to_string(),

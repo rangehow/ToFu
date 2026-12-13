@@ -222,6 +222,274 @@ pub fn subscription_price_tiers(provider: &str) -> &'static [PlanTierSpec] {
                 note: "China membership plan; Kimi Code included.",
             },
         ],
+        "bailian_token_plan" => &[
+            PlanTierSpec {
+                name: "Lite",
+                amount: 39.0,
+                currency: "CNY",
+                unit: UNIT_PLAN,
+                source_url: "https://docs.bailian.console.aliyun.com/zh/model-studio/token-plan-personal-overview",
+                checked_at: "2026-12-13",
+                note: "Personal Token Plan (20,000 Credits/month).",
+            },
+            PlanTierSpec {
+                name: "Essential",
+                amount: 79.0,
+                currency: "CNY",
+                unit: UNIT_PLAN,
+                source_url: "https://docs.bailian.console.aliyun.com/zh/model-studio/token-plan-personal-overview",
+                checked_at: "2026-12-13",
+                note: "Personal Token Plan (45,000 Credits/month).",
+            },
+            PlanTierSpec {
+                name: "Standard",
+                amount: 139.0,
+                currency: "CNY",
+                unit: UNIT_PLAN,
+                source_url: "https://docs.bailian.console.aliyun.com/zh/model-studio/token-plan-personal-overview",
+                checked_at: "2026-12-13",
+                note: "Personal Token Plan (80,000 Credits/month).",
+            },
+            PlanTierSpec {
+                name: "Pro",
+                amount: 312.0,
+                currency: "CNY",
+                unit: UNIT_PLAN,
+                source_url: "https://docs.bailian.console.aliyun.com/zh/model-studio/token-plan-personal-overview",
+                checked_at: "2026-12-13",
+                note: "Personal Token Plan (200,000 Credits/month).",
+            },
+        ],
+        "ark_coding_plan" => &[
+            PlanTierSpec {
+                name: "Lite",
+                amount: 40.0,
+                currency: "CNY",
+                unit: UNIT_PLAN,
+                source_url: "https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+            PlanTierSpec {
+                name: "Pro",
+                amount: 200.0,
+                currency: "CNY",
+                unit: UNIT_PLAN,
+                source_url: "https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+        ],
+        "minimax_mplan" => &[
+            PlanTierSpec {
+                name: "Go",
+                amount: 49.0,
+                currency: "CNY",
+                unit: UNIT_PLAN,
+                source_url: "https://platform.minimax.cn/docs/m-plan/faq",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+            PlanTierSpec {
+                name: "Explore",
+                amount: 119.0,
+                currency: "CNY",
+                unit: UNIT_PLAN,
+                source_url: "https://platform.minimax.cn/docs/m-plan/faq",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+            PlanTierSpec {
+                name: "Build",
+                amount: 469.0,
+                currency: "CNY",
+                unit: UNIT_PLAN,
+                source_url: "https://platform.minimax.cn/docs/m-plan/faq",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+            PlanTierSpec {
+                name: "Scale",
+                amount: 1299.0,
+                currency: "CNY",
+                unit: UNIT_PLAN,
+                source_url: "https://platform.minimax.cn/docs/m-plan/faq",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+        ],
+        "glm_coding_plan" => &[
+            PlanTierSpec {
+                name: "Lite",
+                amount: 49.0,
+                currency: "CNY",
+                unit: UNIT_PLAN,
+                source_url: "https://docs.bigmodel.cn/cn/coding-plan/overview",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+            PlanTierSpec {
+                name: "Pro",
+                amount: 149.0,
+                currency: "CNY",
+                unit: UNIT_PLAN,
+                source_url: "https://docs.bigmodel.cn/cn/coding-plan/overview",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+            PlanTierSpec {
+                name: "Max",
+                amount: 469.0,
+                currency: "CNY",
+                unit: UNIT_PLAN,
+                source_url: "https://docs.bigmodel.cn/cn/coding-plan/overview",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+        ],
+        "baidu_token_plan" => &[
+            PlanTierSpec {
+                name: "Mini",
+                amount: 9.9,
+                currency: "CNY",
+                unit: UNIT_PLAN,
+                source_url: "https://cloud.baidu.com/doc/qianfan-api/index.html",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+            PlanTierSpec {
+                name: "Lite",
+                amount: 40.0,
+                currency: "CNY",
+                unit: UNIT_PLAN,
+                source_url: "https://cloud.baidu.com/doc/qianfan-api/index.html",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+            PlanTierSpec {
+                name: "Pro",
+                amount: 200.0,
+                currency: "CNY",
+                unit: UNIT_PLAN,
+                source_url: "https://cloud.baidu.com/doc/qianfan-api/index.html",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+            PlanTierSpec {
+                name: "Max",
+                amount: 600.0,
+                currency: "CNY",
+                unit: UNIT_PLAN,
+                source_url: "https://cloud.baidu.com/doc/qianfan-api/index.html",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+        ],
+        "command_code" => &[
+            PlanTierSpec {
+                name: "Go",
+                amount: 1.0,
+                currency: "USD",
+                unit: UNIT_PLAN,
+                source_url: "https://commandcode.ai/docs/reference/cli/models",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+            PlanTierSpec {
+                name: "GOAT",
+                amount: 10.0,
+                currency: "USD",
+                unit: UNIT_PLAN,
+                source_url: "https://commandcode.ai/docs/reference/cli/models",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+            PlanTierSpec {
+                name: "Pro",
+                amount: 20.0,
+                currency: "USD",
+                unit: UNIT_PLAN,
+                source_url: "https://commandcode.ai/docs/reference/cli/models",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+            PlanTierSpec {
+                name: "Max 10×",
+                amount: 100.0,
+                currency: "USD",
+                unit: UNIT_PLAN,
+                source_url: "https://commandcode.ai/docs/reference/cli/models",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+            PlanTierSpec {
+                name: "Max 20×",
+                amount: 200.0,
+                currency: "USD",
+                unit: UNIT_PLAN,
+                source_url: "https://commandcode.ai/docs/reference/cli/models",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+        ],
+        "opendesign" => &[
+            PlanTierSpec {
+                name: "Go",
+                amount: 10.0,
+                currency: "USD",
+                unit: UNIT_PLAN,
+                source_url: "https://open-design.ai/pricing/",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+            PlanTierSpec {
+                name: "Go Plus",
+                amount: 20.0,
+                currency: "USD",
+                unit: UNIT_PLAN,
+                source_url: "https://open-design.ai/pricing/",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+        ],
+        "antigravity" => &[
+            PlanTierSpec {
+                name: "Google AI Plus",
+                amount: 4.99,
+                currency: "USD",
+                unit: UNIT_PLAN,
+                source_url: "https://antigravity.google",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+            PlanTierSpec {
+                name: "Google AI Pro",
+                amount: 19.9,
+                currency: "USD",
+                unit: UNIT_PLAN,
+                source_url: "https://antigravity.google",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+            PlanTierSpec {
+                name: "Google AI Ultra (5x)",
+                amount: 99.99,
+                currency: "USD",
+                unit: UNIT_PLAN,
+                source_url: "https://antigravity.google",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+            PlanTierSpec {
+                name: "Google AI Ultra (20x)",
+                amount: 199.9,
+                currency: "USD",
+                unit: UNIT_PLAN,
+                source_url: "https://antigravity.google",
+                checked_at: "2026-12-13",
+                note: "",
+            },
+        ],
         _ => &[],
     }
 }
@@ -229,8 +497,16 @@ pub fn subscription_price_tiers(provider: &str) -> &'static [PlanTierSpec] {
 pub fn subscription_prices_catalog_json() -> Value {
     let providers = [
         "bailian_coding_plan",
+        "bailian_token_plan",
+        "ark_coding_plan",
         "tencent_coding_plan",
+        "minimax_mplan",
+        "glm_coding_plan",
+        "baidu_token_plan",
         "opencode_go",
+        "command_code",
+        "opendesign",
+        "antigravity",
         "codex",
         "claude",
         "kimi",
@@ -430,6 +706,22 @@ pub fn companion_api_preset(subscription_id: &str) -> Value {
                 "openai",
                 "opendesign",
                 "https://open-design.ai/cloud/api-keys",
+            ),
+            "glm_coding_plan" => (
+                "Zhipu BigModel API",
+                "https://open.bigmodel.cn/api/paas/v4",
+                "openai_chat",
+                "openai",
+                "",
+                "https://open.bigmodel.cn/usercenter/proj-mgmt/apikeys",
+            ),
+            "baidu_token_plan" => (
+                "Baidu Qianfan API",
+                "https://qianfan.baidubce.com/v2",
+                "openai_chat",
+                "openai",
+                "baidu",
+                "https://console.bce.baidu.com/iam/#/iam/apikey/list",
             ),
             _ => ("API", "", "openai_chat", "openai", "", ""),
         };
@@ -1127,17 +1419,163 @@ mod tests {
         assert_eq!(plus["selected"]["amountUsd"], 20.0);
 
         assert_eq!(validate_tier("codex", Some("Pro 200")).unwrap(), "Pro 200");
-        assert!(validate_tier("codex", Some("Bogus")).is_err());
-        assert!(validate_tier("bailian_coding_plan", Some("Pro")).is_err());
+        let bogus_err = validate_tier("codex", Some("Bogus")).unwrap_err();
+        assert_eq!(bogus_err.error_type(), "ModelRoutingError");
+        assert_eq!(bogus_err.message(), "Unknown subscription tier");
+        assert_eq!(
+            bogus_err.to_response_map().get("kind"),
+            Some(&json!("subscription_tier_invalid"))
+        );
+        assert_eq!(
+            bogus_err.to_response_map().get("field"),
+            Some(&json!("tier"))
+        );
+
+        let single_tier_err = validate_tier("bailian_coding_plan", Some("Pro")).unwrap_err();
+        assert_eq!(
+            single_tier_err.message(),
+            "This subscription publishes no selectable tier"
+        );
+        assert_eq!(
+            single_tier_err.to_response_map().get("kind"),
+            Some(&json!("subscription_tier_invalid"))
+        );
     }
 
     #[test]
-    fn detect_codex_tier_handles_plus_and_ambiguous_pro() {
+    fn detect_codex_tier_handles_plus_ambiguous_pro_team_and_multi_account_guard() {
         let subs = vec![json!({"provider": "codex", "connected": true, "account_count": 1})];
         let plus = detect_codex_tier(&subs, Some(&json!({"plan_type": "plus"})));
         assert_eq!(plus["codex"]["tier"], "Plus");
         let pro = detect_codex_tier(&subs, Some(&json!({"plan_type": "pro"})));
         assert!(pro["codex"]["tier"].is_null());
         assert!(pro["codex"]["note"].as_str().unwrap().contains("Pro 100"));
+        let team = detect_codex_tier(&subs, Some(&json!({"plan_type": "team"})));
+        assert!(team["codex"]["tier"].is_null());
+        assert!(team["codex"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("chatgpt_plan_type=team"));
+
+        // Multi-account or disconnected codex never guesses a single tier.
+        let multi = vec![json!({"provider": "codex", "connected": true, "account_count": 2})];
+        assert_eq!(
+            detect_codex_tier(&multi, Some(&json!({"plan_type": "plus"}))),
+            json!({})
+        );
+        let disconnected =
+            vec![json!({"provider": "codex", "connected": false, "account_count": 1})];
+        assert_eq!(
+            detect_codex_tier(&disconnected, Some(&json!({"plan_type": "plus"}))),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn pricing_fallback_multi_account_aggregation_and_tier_mutation_guards() {
+        // Missing exchange rate marks CNY-denominated plan as exchange_rate_unavailable.
+        let no_fx = subscription_price("bailian_coding_plan", None, None, false);
+        assert_eq!(no_fx["status"], "unknown");
+        assert_eq!(no_fx["missing"], MISSING_EXCHANGE_RATE);
+
+        // Cleared selection overrides provider detection and sets tier_cleared.
+        let cleared = subscription_price("codex", None, Some("Plus"), true);
+        assert_eq!(cleared["status"], "unknown");
+        assert_eq!(cleared["missing"], MISSING_TIER_CLEARED);
+
+        // Invalid owner selection surfaces tier_selection_invalid.
+        let invalid_sel = subscription_price("codex", None, Some("Enterprise"), false);
+        assert_eq!(invalid_sel["status"], "unknown");
+        assert_eq!(invalid_sel["missing"], MISSING_TIER_SELECTION_INVALID);
+
+        // Unpublished provider surfaces not_published.
+        let unpublished = subscription_price("unknown_vendor", Some(7.2), None, false);
+        assert_eq!(unpublished["missing"], MISSING_NOT_PUBLISHED);
+
+        // build_subscription_pricing aggregates monthlyPriceUsd across multiple accounts,
+        // applies owner > provider detection precedence, and flags account_not_connected when 0.
+        let exchange = extract_exchange_rate(Some(&json!({
+            "usdRates": {"CNY": 7.2},
+            "exchangeRateSource": "ecb",
+            "exchangeRateUpdated": 1_700_000_000
+        })));
+        assert_eq!(exchange["usdToCny"], 7.2);
+        let selections = json!({"codex": "Pro 100", "claude": null})
+            .as_object()
+            .unwrap()
+            .clone();
+        let detected = json!({
+            "codex": {"tier": "Plus", "basis": "ignored because owner selected"},
+            "claude": {"tier": "Pro", "note": "cleared suppresses detection"}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let subs = vec![
+            json!({"provider": "codex", "account_count": 3}),
+            json!({"provider": "claude", "account_count": 1}),
+            json!({"provider": "bailian_coding_plan", "account_count": 0}),
+        ];
+        let pricing =
+            build_subscription_pricing(&subs, &exchange, Some(&selections), Some(&detected));
+        assert_eq!(pricing["providers"]["codex"]["monthlyPriceUsd"], 300.0);
+        assert_eq!(pricing["providers"]["codex"]["selectionSource"], "owner");
+        assert_eq!(
+            pricing["providers"]["claude"]["missing"],
+            MISSING_TIER_CLEARED
+        );
+        assert!(pricing["providers"]["claude"]
+            .get("detectionNote")
+            .is_none());
+        assert_eq!(
+            pricing["providers"]["bailian_coding_plan"]["missing"],
+            MISSING_ACCOUNT
+        );
+
+        // Private tier guard blocks direct mutation outside tier lifecycle service.
+        let cur = json!({"subscription_tiers": {"codex": "Plus"}});
+        let tampered = json!({"subscription_tiers": {"codex": "Pro 200"}});
+        let guard_err = retain_private_tiers(&tampered, &cur, false).unwrap_err();
+        assert_eq!(
+            guard_err.to_response_map().get("kind"),
+            Some(&json!("subscription_tier_lifecycle_required"))
+        );
+        // Omitting subscription_tiers in candidate restores current private tiers.
+        let restored = retain_private_tiers(&json!({"other": 1}), &cur, false).unwrap();
+        assert_eq!(restored["subscription_tiers"]["codex"], "Plus");
+
+        // Provider classification and channel ranking.
+        let plan_ids = BTreeSet::from(["opencode_go".to_owned()]);
+        assert_eq!(
+            classify_provider("oauth_codex", &plan_ids),
+            ("subscription_primary", Some("codex".to_owned()))
+        );
+        assert_eq!(
+            classify_provider("sub_credit_codex", &plan_ids),
+            ("subscription_api_credit", Some("codex".to_owned()))
+        );
+        assert_eq!(
+            preferred_provider_rank("sub_credit_codex", "oauth_codex", &plan_ids),
+            1
+        );
+        assert_eq!(channel_tier("oauth_codex", &plan_ids), 0);
+        assert_eq!(channel_tier("sub_credit_codex", &plan_ids), 1);
+        assert_eq!(channel_tier("openrouter", &plan_ids), 2);
+
+        // normalize_subscription_tiers rejects bad provider pattern and control chars.
+        assert_eq!(
+            normalize_subscription_tiers(&json!({"BAD_PROVIDER": "Plus"}))
+                .unwrap_err()
+                .to_response_map()
+                .get("field"),
+            Some(&json!(TIER_FIELD))
+        );
+        assert_eq!(
+            normalize_subscription_tiers(&json!({"codex": "Plus\n"}))
+                .unwrap_err()
+                .to_response_map()
+                .get("field"),
+            Some(&json!(TIER_FIELD))
+        );
     }
 }

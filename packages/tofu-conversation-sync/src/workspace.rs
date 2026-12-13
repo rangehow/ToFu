@@ -208,4 +208,226 @@ mod tests {
         let verified = verify_workspace_binding(resolved, "/var/tofu", "conv-1", 7, false).unwrap();
         assert_eq!(verified, p);
     }
+
+    #[test]
+    fn workspace_path_enforces_identity_bounds_and_hashes_traversal_safely() {
+        assert_eq!(
+            workspace_path("/var/tofu", "", 7),
+            Err((
+                "conversationId".to_owned(),
+                "A bounded conversation identity is required for a workspace".to_owned(),
+            ))
+        );
+        assert_eq!(
+            workspace_path("/var/tofu", &"x".repeat(257), 7),
+            Err((
+                "conversationId".to_owned(),
+                "A bounded conversation identity is required for a workspace".to_owned(),
+            ))
+        );
+        // Path traversal characters in conversation_id are SHA-256 hashed so the
+        // resulting path stays strictly inside data/conversation_workspaces/u<id>/<64-hex>.
+        let traversal = workspace_path("/var/tofu", "../../etc/passwd", 7).unwrap();
+        assert!(traversal.starts_with("/var/tofu/data/conversation_workspaces/u7/"));
+        assert!(!traversal.contains(".."));
+        assert!(!traversal.contains("passwd"));
+        let leaf = Path::new(&traversal).file_name().unwrap().to_str().unwrap();
+        assert_eq!(leaf.len(), 64);
+        assert!(leaf.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        // Different owners or conversations never collide.
+        let p_u7 = workspace_path("/var/tofu", "conv-1", 7).unwrap();
+        let p_u8 = workspace_path("/var/tofu", "conv-1", 8).unwrap();
+        let p_c2 = workspace_path("/var/tofu", "conv-2", 7).unwrap();
+        assert_ne!(p_u7, p_u8);
+        assert_ne!(p_u7, p_c2);
+
+        // is_conversation_workspace rejects None, empty, traversal suffixes, foreign owners/convs.
+        assert!(!is_conversation_workspace(None, "/var/tofu", "conv-1", 7));
+        assert!(!is_conversation_workspace(
+            Some(""),
+            "/var/tofu",
+            "conv-1",
+            7
+        ));
+        assert!(!is_conversation_workspace(
+            Some(&p_u7),
+            "/var/tofu",
+            "conv-1",
+            8
+        ));
+        assert!(!is_conversation_workspace(
+            Some(&p_u7),
+            "/var/tofu",
+            "conv-2",
+            7
+        ));
+        assert!(!is_conversation_workspace(
+            Some(&format!("{p_u7}/../escape")),
+            "/var/tofu",
+            "conv-1",
+            7
+        ));
+        assert!(!is_conversation_workspace(Some(&p_u7), "/var/tofu", "", 7));
+    }
+
+    #[test]
+    fn resolve_workspace_config_covers_bypass_validation_and_needs_owner() {
+        // Inactive chat mode, remote project, explicit tools, explicit schemas, or admission bypass resolution.
+        for (chat_active, raw_cfg) in [
+            (false, json!({})),
+            (true, json!({"project_remote": true})),
+            (true, json!({"tools": [{"name": "custom"}]})),
+            (true, json!({"_explicitToolSchemas": true})),
+            (true, json!({"_projectDispatchAdmission": {}})),
+        ] {
+            let map = raw_cfg.as_object().unwrap();
+            let res =
+                resolve_workspace_config(map, "conv-1", Some(7), "/var/tofu", chat_active).unwrap();
+            assert_eq!(res["status"], "resolved");
+            assert_eq!(res["config"], raw_cfg);
+        }
+
+        // Non-string projectPath (number/object/true) fails with exact field & message.
+        for bad_path in [json!(123), json!(true), json!(["/tmp"])] {
+            let cfg = json!({"projectPath": bad_path});
+            assert_eq!(
+                resolve_workspace_config(cfg.as_object().unwrap(), "c1", Some(7), "/base", true),
+                Err((
+                    Some("config.projectPath".to_owned()),
+                    "projectPath must be a string".to_owned(),
+                ))
+            );
+        }
+
+        // Invalid projectPaths / readOnlyPaths lists fail closed.
+        for bad_cfg in [
+            json!({"projectPaths": "not-an-array"}),
+            json!({"projectPaths": [""]}),
+            json!({"projectPaths": [123]}),
+            json!({"readOnlyPaths": [""]}),
+            json!({"readOnlyPaths": {"a": 1}}),
+        ] {
+            assert_eq!(
+                resolve_workspace_config(
+                    bad_cfg.as_object().unwrap(),
+                    "c1",
+                    Some(7),
+                    "/base",
+                    true
+                ),
+                Err((
+                    None,
+                    "Workspace root lists must contain nonempty paths".to_owned(),
+                ))
+            );
+        }
+
+        // readOnlyPaths without any explicit workspace root is refused.
+        let ro_only = json!({"readOnlyPaths": ["/readonly"]});
+        assert_eq!(
+            resolve_workspace_config(ro_only.as_object().unwrap(), "c1", Some(7), "/base", true),
+            Err((
+                Some("config.readOnlyPaths".to_owned()),
+                "Read-only roots require an explicit workspace selection".to_owned(),
+            ))
+        );
+
+        // projectPaths[0] promotes to projectPath when projectPath is omitted/false.
+        let promoted = json!({"projectPath": false, "projectPaths": ["/repo/a", "/repo/b"]});
+        let res =
+            resolve_workspace_config(promoted.as_object().unwrap(), "c1", Some(7), "/base", true)
+                .unwrap();
+        assert_eq!(res["status"], "resolved");
+        assert_eq!(res["config"]["projectPath"], "/repo/a");
+        assert!(res["config"].get(WORKSPACE_CONFIG_KEY).is_none());
+
+        // No explicit path and no owner_user_id signals needs_owner.
+        let empty = Map::new();
+        assert_eq!(
+            resolve_workspace_config(&empty, "c1", None, "/base", true).unwrap(),
+            json!({"status": "needs_owner"})
+        );
+
+        // Empty conversation_id when synthesizing managed workspace fails with field error.
+        assert_eq!(
+            resolve_workspace_config(&empty, "", Some(7), "/base", true),
+            Err((
+                Some("conversationId".to_owned()),
+                "A bounded conversation identity is required for a workspace".to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn verify_workspace_binding_rejects_foreign_owner_traversal_and_abort() {
+        let res =
+            resolve_workspace_config(&Map::new(), "conv-1", Some(7), "/var/tofu", true).unwrap();
+        let valid = res["config"].as_object().unwrap().clone();
+        let perm_err = Err((
+            "permission".to_owned(),
+            "Managed workspace does not match its accepted owner and roots".to_owned(),
+        ));
+
+        // Foreign owner or foreign conversation is rejected.
+        assert_eq!(
+            verify_workspace_binding(&valid, "/var/tofu", "conv-1", 8, false),
+            perm_err
+        );
+        assert_eq!(
+            verify_workspace_binding(&valid, "/var/tofu", "conv-other", 7, false),
+            perm_err
+        );
+
+        // Tampered projectPath (including traversal), extra projectPaths, injected readOnlyPaths,
+        // or tampered binding metadata all fail with permission error.
+        let mut tampered_path = valid.clone();
+        tampered_path.insert("projectPath".to_owned(), json!("/var/tofu/../../etc"));
+        assert_eq!(
+            verify_workspace_binding(&tampered_path, "/var/tofu", "conv-1", 7, false),
+            perm_err
+        );
+
+        let mut extra_root = valid.clone();
+        extra_root.insert(
+            "projectPaths".to_owned(),
+            json!([valid["projectPath"], "/etc"]),
+        );
+        assert_eq!(
+            verify_workspace_binding(&extra_root, "/var/tofu", "conv-1", 7, false),
+            perm_err
+        );
+
+        let mut injected_ro = valid.clone();
+        injected_ro.insert("readOnlyPaths".to_owned(), json!(["/etc"]));
+        assert_eq!(
+            verify_workspace_binding(&injected_ro, "/var/tofu", "conv-1", 7, false),
+            perm_err
+        );
+
+        let mut bad_meta = valid.clone();
+        bad_meta[WORKSPACE_CONFIG_KEY]["version"] = json!(2);
+        assert_eq!(
+            verify_workspace_binding(&bad_meta, "/var/tofu", "conv-1", 7, false),
+            perm_err
+        );
+
+        // Aborted task fails with cancellation error even when binding is valid.
+        assert_eq!(
+            verify_workspace_binding(&valid, "/var/tofu", "conv-1", 7, true),
+            Err((
+                "permission".to_owned(),
+                "Task cancelled before workspace admission".to_owned(),
+            ))
+        );
+
+        // Empty conversation_id fails with bad_request prefix.
+        assert_eq!(
+            verify_workspace_binding(&valid, "/var/tofu", "", 7, false),
+            Err((
+                "bad_request:conversationId".to_owned(),
+                "A bounded conversation identity is required for a workspace".to_owned(),
+            ))
+        );
+    }
 }

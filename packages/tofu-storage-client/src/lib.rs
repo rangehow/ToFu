@@ -7,6 +7,8 @@
 //! `redaction` (write-time credential redaction), `checkpoint` (instance-bound
 //! checkpoint control) and `contract` (constants from `contracts/*.json`).
 
+#[cfg(feature = "async")]
+mod async_mux;
 mod cancel;
 mod checkpoint;
 mod client;

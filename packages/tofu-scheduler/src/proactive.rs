@@ -1026,15 +1026,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn code_tier_ambiguity_demotes_at_the_threshold() {
-        let predicate = Predicate {
+    fn code_tier_ambiguity_demotion_hysteresis_and_recovery() {
+        let ambiguous = Predicate {
             matched: None,
             exit_code: -1,
             error_note: "timeout".into(),
         };
-        let outcome = reconcile(
+        // Below threshold: stays in code tier, falls back to LLM, increments ambiguity streak.
+        let waiting = reconcile(
             "code",
-            Some(&predicate),
+            Some(&ambiguous),
+            None,
+            false,
+            3,
+            1,
+            3,
+            3,
+            true,
+            true,
+        );
+        assert!(!waiting.demoted);
+        assert!(waiting.fallback_to_llm);
+        assert_eq!(waiting.new_kind, "code");
+        assert_eq!(waiting.new_fallback_streak, 2);
+        assert_eq!(waiting.new_streak, 0);
+        assert_eq!(waiting.predicate_matched, -1);
+        assert!(waiting.note.contains("waiting (ambiguity 2/3)"));
+
+        // At threshold with allow_demotion=false: does NOT demote.
+        let suppressed = reconcile(
+            "code",
+            Some(&ambiguous),
+            None,
+            false,
+            0,
+            2,
+            3,
+            3,
+            true,
+            false,
+        );
+        assert!(!suppressed.demoted);
+        assert_eq!(suppressed.new_kind, "code");
+        assert_eq!(suppressed.new_fallback_streak, 3);
+
+        // At threshold with allow_demotion=true: demotes to hybrid and resets fallback streak.
+        let demoted = reconcile(
+            "code",
+            Some(&ambiguous),
             None,
             false,
             0,
@@ -1044,21 +1083,67 @@ mod tests {
             true,
             true,
         );
-        assert!(outcome.demoted);
-        assert_eq!(outcome.new_kind, "hybrid");
-        assert_eq!(outcome.new_fallback_streak, 0);
-    }
+        assert!(demoted.demoted);
+        assert!(demoted.fallback_to_llm);
+        assert_eq!(demoted.new_kind, "hybrid");
+        assert_eq!(demoted.new_fallback_streak, 0);
+        assert!(demoted.note.contains("demoting to hybrid"));
 
-    #[test]
-    fn hybrid_agreement_promotes_only_at_threshold() {
-        let predicate = Predicate {
+        // Unambiguous predicate resets fallback streak and does not fall back to LLM.
+        let clear = Predicate {
             matched: Some(true),
             exit_code: 0,
             error_note: String::new(),
         };
-        let outcome = reconcile(
+        let recovered = reconcile("code", Some(&clear), None, false, 3, 2, 3, 3, true, true);
+        assert!(recovered.authoritative_ready);
+        assert!(!recovered.demoted);
+        assert!(!recovered.fallback_to_llm);
+        assert_eq!(recovered.new_fallback_streak, 0);
+        assert_eq!(recovered.predicate_matched, 1);
+        assert_eq!(recovered.note, "predicate matched (exit=0)");
+    }
+
+    #[test]
+    fn hybrid_promotion_hysteresis_handles_agreement_disagreement_and_ambiguity() {
+        let matched_true = Predicate {
+            matched: Some(true),
+            exit_code: 0,
+            error_note: String::new(),
+        };
+        let matched_false = Predicate {
+            matched: Some(false),
+            exit_code: 1,
+            error_note: String::new(),
+        };
+        let ambiguous = Predicate {
+            matched: None,
+            exit_code: 2,
+            error_note: "ambiguous exit code 2".into(),
+        };
+
+        // Below threshold: streak increments without promoting.
+        let step2 = reconcile(
             "hybrid",
-            Some(&predicate),
+            Some(&matched_true),
+            Some(true),
+            true,
+            1,
+            0,
+            3,
+            3,
+            true,
+            true,
+        );
+        assert!(!step2.promoted);
+        assert_eq!(step2.new_kind, "hybrid");
+        assert_eq!(step2.new_streak, 2);
+        assert_eq!(step2.llm_agreed, 1);
+
+        // Disagreement resets streak to 0 and keeps LLM authoritative.
+        let disagreed = reconcile(
+            "hybrid",
+            Some(&matched_false),
             Some(true),
             true,
             2,
@@ -1068,61 +1153,482 @@ mod tests {
             true,
             true,
         );
-        assert!(outcome.promoted);
-        assert_eq!(outcome.new_kind, "code");
-        assert_eq!(outcome.new_streak, 3);
+        assert!(disagreed.authoritative_ready);
+        assert!(!disagreed.promoted);
+        assert_eq!(disagreed.new_streak, 0);
+        assert_eq!(disagreed.llm_agreed, 0);
+        assert!(disagreed.note.contains("disagrees"));
+
+        // Unparsed LLM or ambiguous predicate resets streak without marking agreement.
+        let no_llm = reconcile(
+            "hybrid",
+            Some(&matched_true),
+            None,
+            false,
+            2,
+            0,
+            3,
+            3,
+            true,
+            true,
+        );
+        assert!(!no_llm.authoritative_ready);
+        assert_eq!(no_llm.new_streak, 0);
+        assert_eq!(no_llm.llm_agreed, -1);
+        assert_eq!(no_llm.note, "cannot reconcile (LLM unparsed)");
+
+        let ambig_hybrid = reconcile(
+            "hybrid",
+            Some(&ambiguous),
+            Some(false),
+            true,
+            2,
+            0,
+            3,
+            3,
+            true,
+            true,
+        );
+        assert_eq!(ambig_hybrid.new_streak, 0);
+        assert_eq!(ambig_hybrid.llm_agreed, -1);
+        assert!(ambig_hybrid.note.contains("streak reset"));
+
+        // At threshold with allow_promotion=false: increments streak but does not promote.
+        let no_promote = reconcile(
+            "hybrid",
+            Some(&matched_true),
+            Some(true),
+            true,
+            2,
+            0,
+            3,
+            3,
+            false,
+            true,
+        );
+        assert!(!no_promote.promoted);
+        assert_eq!(no_promote.new_kind, "hybrid");
+        assert_eq!(no_promote.new_streak, 3);
+
+        // At threshold with allow_promotion=true: promotes to code tier.
+        let promoted = reconcile(
+            "hybrid",
+            Some(&matched_true),
+            Some(true),
+            true,
+            2,
+            0,
+            3,
+            3,
+            true,
+            true,
+        );
+        assert!(promoted.promoted);
+        assert_eq!(promoted.new_kind, "code");
+        assert_eq!(promoted.new_streak, 3);
+        assert!(promoted.note.contains("PROMOTED to code"));
     }
 
     #[test]
-    fn condition_kind_derivation_matches_the_contract() {
+    fn reconcile_poll_counts_trailing_ambiguity_and_builds_db_updates() {
+        // Two trailing ambiguous code polls, stopped by a matched poll before an older ambiguous one.
+        let logs = vec![
+            json!({"tier": "code", "predicate_matched": -1}),
+            json!({"tier": "code", "predicate_matched": -1}),
+            json!({"tier": "code", "predicate_matched": 0}),
+            json!({"tier": "code", "predicate_matched": -1}),
+        ];
+        assert_eq!(count_trailing_ambiguous_code_polls(&logs), 2);
+
+        let pred = Predicate {
+            matched: None,
+            exit_code: 2,
+            error_note: "ambiguous exit code 2".into(),
+        };
+        let res = reconcile_poll(
+            "task_id",
+            "t-42",
+            7,
+            "code",
+            3,
+            &logs,
+            Some(&pred),
+            None,
+            false,
+            3,
+            3,
+            true,
+            true,
+            "2026-11-30T09:00:00",
+            Some("active"),
+            "scheduler.reconcile",
+            "s1",
+        );
+        assert_eq!(res["outcome"]["demoted"], true);
+        assert_eq!(res["outcome"]["new_kind"], "hybrid");
+        assert_eq!(res["update_fields"]["condition_kind"], "hybrid");
+        assert_eq!(res["update_fields"]["promotion_streak"], 0);
+        assert_eq!(res["update_fields"]["promoted_at"], "");
+        assert_eq!(res["update_fields"]["expected_status"], "active");
+        assert_eq!(res["command_id"], "scheduler.reconcile:t-42:s1");
+
+        // No-op transition in llm tier emits null update_fields.
+        let noop = reconcile_poll(
+            "task_id",
+            "t-42",
+            7,
+            "llm",
+            0,
+            &[],
+            None,
+            Some(true),
+            true,
+            3,
+            3,
+            true,
+            true,
+            "2026-11-30T09:00:00",
+            None,
+            "scheduler.reconcile",
+            "s2",
+        );
+        assert_eq!(noop["outcome"]["authoritative_ready"], true);
+        assert_eq!(noop["update_fields"], Value::Null);
+    }
+
+    #[test]
+    fn condition_kind_and_predicate_classification_enforce_exit_and_regex_contracts() {
         assert_eq!(derive_condition_kind("check", "cmd"), "hybrid");
         assert_eq!(derive_condition_kind("", "cmd"), "code");
         assert_eq!(derive_condition_kind("check", ""), "llm");
         assert_eq!(derive_scheduled_condition_kind("agent", " cmd "), "code");
         assert_eq!(derive_scheduled_condition_kind("prompt", "cmd"), "llm");
+
+        assert_eq!(validate_condition_regex("", ""), Ok(()));
+        assert_eq!(
+            validate_condition_regex("  ", "^ok$"),
+            Err("condition_regex requires condition_command".to_owned())
+        );
+        let bad_rx = validate_condition_regex("echo ok", "[bad").unwrap_err();
+        assert!(bad_rx.starts_with("invalid condition_regex: "));
+        assert_eq!(validate_condition_regex("echo ok", "^ok$"), Ok(()));
+
+        // Exit code contract without regex: 0 -> true, 1 -> false, other -> ambiguous.
+        let ok0 = classify_predicate_result("ready\n", "", Some(0), "", false, false, "");
+        assert_eq!(ok0["matched"], true);
+        assert_eq!(ok0["errored"], false);
+        let ok1 = classify_predicate_result("", "minor", Some(1), "", false, false, "");
+        assert_eq!(ok1["matched"], false);
+        assert_eq!(ok1["output"], "[stderr] minor");
+        let ambig = classify_predicate_result("", "", Some(2), "", false, false, "");
+        assert_eq!(ambig["matched"], Value::Null);
+        assert_eq!(ambig["errored"], true);
+        assert_eq!(ambig["warning"], "ambiguous_exit");
+        let timeout = classify_predicate_result("partial", "", Some(0), "timeout", true, false, "");
+        assert_eq!(timeout["matched"], Value::Null);
+        assert_eq!(timeout["exit_code"], -1);
+        assert_eq!(timeout["errored"], true);
+
+        // Regex contract: multiline matching, non-zero exit error, and invalid regex warning.
+        let rx_hit = classify_predicate_result(
+            "line1\nREADY=1\n",
+            "",
+            Some(0),
+            "",
+            false,
+            false,
+            "^READY=1$",
+        );
+        assert_eq!(rx_hit["matched"], true);
+        let rx_miss = classify_predicate_result(
+            "line1\nWAIT=1\n",
+            "",
+            Some(0),
+            "",
+            false,
+            false,
+            "^READY=1$",
+        );
+        assert_eq!(rx_miss["matched"], false);
+        let rx_nz =
+            classify_predicate_result("READY=1", "", Some(1), "", false, false, "^READY=1$");
+        assert_eq!(rx_nz["matched"], Value::Null);
+        assert_eq!(rx_nz["errored"], true);
+        assert_eq!(rx_nz["error_note"], "evidence command exit 1");
+        let rx_invalid = classify_predicate_result("READY=1", "", Some(0), "", false, false, "(");
+        assert_eq!(rx_invalid["matched"], Value::Null);
+        assert!(rx_invalid["warning"]
+            .as_str()
+            .unwrap()
+            .starts_with("invalid_regex:"));
     }
 
     #[test]
-    fn fence_and_decision_parsing_match_python() {
+    fn fence_and_decision_parsing_reject_malformed_inputs_with_exact_error_types() {
+        // Fence length always exceeds the longest backtick run inside untrusted content.
+        assert_eq!(
+            fence_untrusted("plain text", "DATA"),
+            "```DATA\nplain text\n```"
+        );
         assert_eq!(
             fence_untrusted("hi ``` there", "DATA"),
             "````DATA\nhi ``` there\n````"
         );
-        let parsed = parse_json_decision(
-            Some("```json\n{\"ready\": true, \"reason\": \"ok\"}\n```"),
+        assert_eq!(
+            fence_untrusted("attempt ````` breakout", "STATUS"),
+            "``````STATUS\nattempt ````` breakout\n``````"
+        );
+
+        assert_eq!(
+            parse_json_decision(
+                Some("```json\n{\"ready\": true, \"reason\": \"ok\"}\n```"),
+                "ready",
+            ),
+            Ok((true, "ok".to_owned()))
+        );
+        // Missing reason defaults to empty string; long reason truncates at 200 chars.
+        assert_eq!(
+            parse_json_decision(Some("{\"ready\": false}"), "ready"),
+            Ok((false, String::new()))
+        );
+        let long_reason = "r".repeat(250);
+        let (_, truncated) = parse_json_decision(
+            Some(&format!(
+                "{{\"ready\": true, \"reason\": \"{long_reason}\"}}"
+            )),
             "ready",
         )
         .unwrap();
-        assert_eq!(parsed, (true, "ok".to_owned()));
-        assert!(parse_json_decision(Some("{\"ready\": \"yes\"}"), "ready").is_err());
-        assert!(parse_json_decision(None, "ready").is_err());
+        assert_eq!(truncated.chars().count(), 200);
+
+        // Exact error classification: missing/malformed JSON -> JSONDecodeError;
+        // non-object or wrong value type -> TypeError.
+        let none_err = parse_json_decision(None, "ready").unwrap_err();
+        assert_eq!(none_err.error_type, "JSONDecodeError");
+        let malformed_err =
+            parse_json_decision(Some("```json\n{not json\n```"), "ready").unwrap_err();
+        assert_eq!(malformed_err.error_type, "JSONDecodeError");
+
+        for wrong_type_json in [
+            "{\"ready\": \"yes\"}",
+            "{\"ready\": 1}",
+            "{\"other\": true}",
+            "[true]",
+        ] {
+            let err = parse_json_decision(Some(wrong_type_json), "ready").unwrap_err();
+            assert_eq!(
+                err,
+                RpcError::type_error("ready must be a JSON boolean in an object")
+            );
+        }
+
+        let finalized_err =
+            finalize_poll_llm_response(Some("not-json"), &json!({"total_tokens": 42}), "act");
+        assert_eq!(finalized_err["ok"], false);
+        assert_eq!(finalized_err["flag"], false);
+        assert_eq!(finalized_err["tokens_used"], 42);
+        assert_eq!(finalized_err["reason"], "Parse error: not-json");
     }
 
     #[test]
-    fn auto_disable_checks_max_executions_and_expiry() {
-        assert!(
+    fn auto_disable_enforces_exact_max_executions_and_rfc3339_or_naive_expiry_boundaries() {
+        // Unlimited (0) or below limit stays active.
+        assert_eq!(
+            should_auto_disable(
+                &json!({"max_executions": 0, "execution_count": 99}),
+                "2026-11-30T09:00:00",
+                "2026-11-30T01:00:00+00:00"
+            ),
+            (false, None)
+        );
+        assert_eq!(
+            should_auto_disable(
+                &json!({"max_executions": 2, "execution_count": 1}),
+                "2026-11-30T09:00:00",
+                "2026-11-30T01:00:00+00:00"
+            ),
+            (false, None)
+        );
+        // Exact boundary disables with reason.
+        assert_eq!(
             should_auto_disable(
                 &json!({"max_executions": 2, "execution_count": 2}),
                 "2026-11-30T09:00:00",
                 "2026-11-30T01:00:00+00:00"
-            )
-            .0
+            ),
+            (true, Some("max_executions=2 reached".to_owned()))
         );
-        assert!(
+
+        // Naive expiry exact boundary & future boundary.
+        assert_eq!(
             should_auto_disable(
-                &json!({"expires_at": "2026-11-30T08:00:00"}),
+                &json!({"expires_at": "2026-11-30T09:00:00"}),
                 "2026-11-30T09:00:00",
                 "2026-11-30T01:00:00+00:00"
-            )
-            .0
+            ),
+            (true, Some("expired at 2026-11-30T09:00:00".to_owned()))
         );
-        assert!(
-            !should_auto_disable(
-                &json!({"expires_at": "2026-11-30T10:00:00"}),
+        assert_eq!(
+            should_auto_disable(
+                &json!({"expires_at": "2026-11-30T09:00:01"}),
                 "2026-11-30T09:00:00",
                 "2026-11-30T01:00:00+00:00"
-            )
-            .0
+            ),
+            (false, None)
         );
+
+        // RFC3339 Z/offset expiry compares against now_utc_rfc3339 across offsets.
+        assert_eq!(
+            should_auto_disable(
+                &json!({"expires_at": "2026-11-30T01:00:00Z"}),
+                "2026-11-30T09:00:00",
+                "2026-11-30T01:00:00+00:00"
+            ),
+            (true, Some("expired at 2026-11-30T01:00:00Z".to_owned()))
+        );
+        assert_eq!(
+            should_auto_disable(
+                &json!({"expires_at": "2026-11-30T03:00:00+01:00"}),
+                "2026-11-30T09:00:00",
+                "2026-11-30T01:00:00+00:00"
+            ),
+            (false, None)
+        );
+        // Unparseable expires_at stays safe (does not disable).
+        assert_eq!(
+            should_auto_disable(
+                &json!({"expires_at": "not-a-timestamp"}),
+                "2026-11-30T09:00:00",
+                "2026-11-30T01:00:00+00:00"
+            ),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn proactive_payload_builders_and_streak_parsing_match_contracts() {
+        assert_eq!(parse_streak_threshold(None, 3), (3, None));
+        assert_eq!(parse_streak_threshold(Some("0"), 3), (1, None));
+        assert_eq!(parse_streak_threshold(Some("-5"), 3), (1, None));
+        assert_eq!(parse_streak_threshold(Some(" 7 "), 3), (7, None));
+        let (fallback_val, parse_err) = parse_streak_threshold(Some("abc"), 3);
+        assert_eq!(fallback_val, 3);
+        assert!(parse_err.is_some());
+
+        // Turn request returns None when target_conv_id or command is missing.
+        assert_eq!(
+            proactive_turn_request(
+                &json!({"id": "t1", "user_id": 1, "command": "run"}),
+                "2026-11-30T09:00:00"
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            proactive_turn_request(
+                &json!({"id": "t1", "user_id": 1, "target_conv_id": "c1"}),
+                "2026-11-30T09:00:00"
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            proactive_turn_request(
+                &json!({"target_conv_id": "c1", "command": "run", "user_id": 1}),
+                "2026-11-30T09:00:00"
+            )
+            .unwrap_err(),
+            RpcError::key_error("id")
+        );
+        let turn = proactive_turn_request(
+            &json!({
+                "id": "t1",
+                "user_id": 9,
+                "name": "Watcher",
+                "target_conv_id": "c1",
+                "command": "Deploy",
+                "poll_count": 4,
+            }),
+            "2026-11-30T09:00:00",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(turn["command_id"], "proactive:t1:5");
+        assert_eq!(turn["user_message"]["_proactive"], true);
+        assert!(turn["user_message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Poll #5"));
+
+        // Status report, poll finalization, and execution finalization.
+        let report = build_status_report(
+            &json!({"name": "Watch", "poll_count": 2, "execution_count": 1, "max_executions": 5}),
+            &[json!({"task_id": "r1", "conv_id": "c1", "elapsed": 12})],
+            "conv-1234567890",
+            Some(&json!({
+                "title": "Main",
+                "msg_count": 3,
+                "messages": [
+                    {"role": "user", "content": "first"},
+                    {"role": "assistant", "content": "second"},
+                    {"role": "user", "content": [{"type": "image"}]},
+                ]
+            })),
+            false,
+            "2026-11-30 09:00",
+        );
+        assert!(report.contains("Poll #3"));
+        assert!(report.contains("task=r1 conv=c1 running for 12s"));
+        assert!(report.contains("[multimodal]"));
+        assert!(report.contains("Max executions: 5"));
+
+        let skip_poll = finalize_proactive_poll(
+            "t1",
+            9,
+            "hybrid",
+            Some(
+                &json!({"authoritative_ready": false, "note": "predicate agrees", "tier": "llm", "predicate_matched": 0, "llm_agreed": 1}),
+            ),
+            false,
+            "idle",
+            15,
+            &report,
+            "2026-11-30T09:00:00",
+            2,
+        );
+        assert_eq!(skip_poll["decision"], "skip");
+        assert_eq!(skip_poll["reason"], "idle [predicate agrees]");
+        assert_eq!(skip_poll["skip_record"][0], "scheduler.poll.append");
+
+        let started = finalize_proactive_execution(
+            "t1",
+            9,
+            Some("exec-9"),
+            "ready",
+            20,
+            "snap",
+            "code",
+            1,
+            -1,
+            "2026-11-30T09:00:00",
+            1,
+        );
+        assert_eq!(started["started"], true);
+        assert_eq!(started["exec_fields"]["execution_count"], 2);
+        let failed = finalize_proactive_execution(
+            "t1",
+            9,
+            Some(""),
+            "launch failed",
+            20,
+            "snap",
+            "code",
+            1,
+            -1,
+            "2026-11-30T09:00:00",
+            1,
+        );
+        assert_eq!(failed["started"], false);
+        assert_eq!(failed["record"][1]["decision"], "act_failed");
     }
 }

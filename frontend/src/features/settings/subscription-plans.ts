@@ -1,8 +1,10 @@
 /** Settings → Subscription detail for plan-key subscriptions.
  *
  * The directory is the only source of plan identity, links and connection
- * state. A plan card owns one generic account inventory: every account is an
- * independent plan key, and removing the last one disconnects the provider.
+ * state. Each plan detail uses the same sibling-card vertical stack as OAuth
+ * subscriptions (Hero + Guide card, Accounts card, optional CLI card, Local
+ * Usage card, and Companion API Credit card) so there are zero nested double
+ * borders across any subscription page.
  */
 import {featureRegistry} from '../../feature-registry';
 import {t} from '../../i18n';
@@ -14,6 +16,7 @@ import {kimiCodeLogin} from './kimi-code-login';
 import {currentSettingsReadSession} from './panel-read-session';
 import {mountSubscriptionApiCredit, unmountSubscriptionApiCredit} from './subscription-api-credit';
 import {mountOpencodeCliCard, prepareOpencodeDetail} from './opencode-card';
+import {renderSubscriptionGuide, subscriptionDisplayName} from './subscription-guides';
 import type {LifecycleScope} from '../../lifecycle';
 
 interface Globals {
@@ -25,6 +28,19 @@ const globals = () => featureRegistry as unknown as Globals;
 export interface SubscriptionPlanPorts {
   directory?(): Promise<directory>;
 }
+
+const PLAN_SORT_ORDER = [
+  'glm_coding_plan',
+  'bailian_token_plan',
+  'bailian_coding_plan',
+  'ark_coding_plan',
+  'tencent_coding_plan',
+  'minimax_mplan',
+  'baidu_token_plan',
+  'opencode_go',
+  'command_code',
+  'opendesign',
+];
 
 let generation = 0;
 let specs: subscription[] = [];
@@ -84,13 +100,14 @@ export function connectedModels(key: string): number | null {
     .map(row => `${row.model!.creator_id}::${row.model!.model_id}`)).size;
 }
 
-function link(href: string | undefined, label: string): HTMLAnchorElement | null {
+function externalLinkPill(href: string | undefined, label: string): HTMLAnchorElement | null {
   if (!href?.startsWith('https://')) return null;
   const anchor = document.createElement('a');
+  anchor.className = 'oauth-header-link-pill';
   anchor.href = href;
   anchor.target = '_blank';
   anchor.rel = 'noopener noreferrer';
-  anchor.textContent = label;
+  anchor.textContent = `${label} ↗`;
   return anchor;
 }
 
@@ -102,13 +119,17 @@ function badgeText(summary: {total: number; ready: number} | null): string {
 }
 
 function card(spec: subscription): HTMLElement {
-  const root = document.createElement('div');
-  root.className = 'oauth-provider-card oauth-plan-detail';
+  const root = document.createElement('section');
+  root.className = 'oauth-plan-detail oauth-detail-stack';
   root.dataset.planKey = spec.provider;
   root.dataset.subscriptionBrand = spec.brand || 'generic';
   root.dataset.subscriptionMethod = 'plan_key';
   root.id = `oauthPlanDetail-${spec.provider}`;
   root.hidden = true;
+
+  // 1. Hero & Onboarding Guide card (sibling card #1 — matches Codex/Claude/Kimi hero).
+  const hero = document.createElement('div');
+  hero.className = 'oauth-provider-card oauth-plan-hero';
   const header = document.createElement('div');
   header.className = 'oauth-provider-header';
   const icon = document.createElement('span');
@@ -118,7 +139,7 @@ function card(spec: subscription): HTMLElement {
   const name = document.createElement('h3');
   name.className = 'oauth-provider-name';
   name.tabIndex = -1;
-  name.textContent = spec.name || spec.provider;
+  name.textContent = subscriptionDisplayName(spec.provider, spec.name || spec.provider);
   const method = document.createElement('span');
   method.className = 'oauth-account-method';
   method.textContent = t('settings.subscriptionAccountMethodKey');
@@ -128,31 +149,46 @@ function card(spec: subscription): HTMLElement {
     ? {total: spec.account_count, ready: spec.ready_account_count} : null);
   const actions = document.createElement('div');
   actions.className = 'oauth-provider-actions';
+  for (const anchor of [
+    externalLinkPill(spec.key_console_url, t('settings.subscriptionPlanGetKey')),
+    externalLinkPill(spec.terms_url, t('settings.subscriptionPlanTerms')),
+  ]) {
+    if (anchor) actions.append(anchor);
+  }
   header.append(icon, name, method, badge, actions);
 
-  const links = document.createElement('p');
-  links.className = 'oauth-provider-desc';
-  for (const anchor of [link(spec.key_console_url, t('settings.subscriptionPlanGetKey')),
-    link(spec.terms_url, t('settings.subscriptionPlanTerms'))]) {
-    if (anchor) links.append(anchor, document.createTextNode(' '));
-  }
-  root.append(header, links);
+  const guideHost = document.createElement('div');
+  guideHost.className = 'oauth-guide-host';
+  renderSubscriptionGuide(guideHost, {
+    provider: spec.provider,
+    connected: Boolean(spec.connected),
+    consoleUrl: spec.key_console_url,
+    docsUrl: spec.terms_url,
+  });
+  hero.append(header, guideHost);
 
-  const accounts = document.createElement('div');
-  accounts.className = 'oauth-plan-accounts';
+  // 2. Accounts card (sibling card #2).
+  const accounts = document.createElement('section');
+  accounts.className = 'oauth-provider-card oauth-account-panel oauth-plan-accounts';
   accounts.id = `oauthPlanAccounts-${spec.provider}`;
+
+  // 3. Optional Local CLI sibling card (OpenCode dual-mode).
   const cliHost = spec.provider === 'opencode_go' ? (() => {
     const el = document.createElement('section');
     el.className = 'oauth-cli-host';
     el.id = `oauthPlanCli-${spec.provider}`;
     return el;
   })() : null;
-  const creditHost = document.createElement('div');
+
+  // 4. Companion API Credit sibling card.
+  const creditHost = document.createElement('section');
   creditHost.className = 'oauth-credit-host';
   creditHost.id = `oauthPlanCredit-${spec.provider}`;
-  if (cliHost) root.append(accounts, cliHost, creditHost);
-  else root.append(accounts, creditHost);
+
+  if (cliHost) root.append(hero, accounts, cliHost, creditHost);
+  else root.append(hero, accounts, creditHost);
   root.dataset.accountBadge = '1';
+
   // The inventory is mounted on first open, never for every card in the grid.
   (root as HTMLElement & {prepareAccounts?: () => void}).prepareAccounts = () => {
     if (cliHost) {
@@ -181,6 +217,12 @@ function card(spec: subscription): HTMLElement {
         badge.className = 'oauth-status-badge'
           + (summary.ready ? ' authenticated' : summary.total ? ' error' : '');
         root.dataset.accountCount = String(summary.total);
+        renderSubscriptionGuide(guideHost, {
+          provider: spec.provider,
+          connected: summary.total > 0,
+          consoleUrl: spec.key_console_url,
+          docsUrl: spec.terms_url,
+        });
       },
       onInventorySnapshot(snapshot) {
         creditHandle?.syncSnapshot(snapshot);
@@ -206,8 +248,16 @@ function render(next: subscription[]): void {
     cliCardScopes.get(provider)?.destroy();
     cliCardScopes.delete(provider);
   }
-  specs = next;
-  host.replaceChildren(...next.map(card));
+  const sorted = [...next].sort((a, b) => {
+    const connDiff = Number(Boolean(b.connected)) - Number(Boolean(a.connected));
+    if (connDiff !== 0) return connDiff;
+    const ia = PLAN_SORT_ORDER.indexOf(a.provider);
+    const ib = PLAN_SORT_ORDER.indexOf(b.provider);
+    if (ia !== -1 || ib !== -1) return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+    return (a.name || a.provider).localeCompare(b.name || b.provider);
+  });
+  specs = sorted;
+  host.replaceChildren(...sorted.map(card));
 }
 
 async function refresh(next?: SubscriptionPlanPorts): Promise<void> {

@@ -280,56 +280,313 @@ mod tests {
     #[test]
     fn normalizes_dispatch_modes_and_validates_snapshots() {
         assert_eq!(normalize_attempt_dispatch_mode(None).unwrap(), "");
+        assert_eq!(normalize_attempt_dispatch_mode(Some("")).unwrap(), "");
         assert_eq!(
             normalize_attempt_dispatch_mode(Some("conversation_executor")).unwrap(),
             "conversation_executor"
         );
-        assert!(normalize_attempt_dispatch_mode(Some("invalid")).is_err());
+        assert_eq!(
+            normalize_attempt_dispatch_mode(Some("invalid")),
+            Err("Invalid conversation attempt dispatch mode".to_owned())
+        );
 
-        let pinned = json!({
-            "status": "source_pinned",
-            "conversationId": "c1",
-            "turnId": "t1",
-            "attemptId": "a1",
-            "projectionRevision": 3,
-            "sourceStatus": "interrupted"
-        });
-        let parsed = parse_resume_source_snapshot(&pinned, "c1", "t1", "a1", 3).unwrap();
-        assert_eq!(parsed["kind"], "snapshot");
-        assert_eq!(parsed["sourceStatus"], "interrupted");
+        // Snapshot parsing: pinned (all 3 resumable statuses), status-only variants, and malformed rejections.
+        for src_status in ["interrupted", "failed", "truncated"] {
+            let pinned = json!({
+                "status": "source_pinned",
+                "conversationId": "c1",
+                "turnId": "t1",
+                "attemptId": "a1",
+                "projectionRevision": 3,
+                "sourceStatus": src_status
+            });
+            let parsed = parse_resume_source_snapshot(&pinned, "c1", "t1", "a1", 3).unwrap();
+            assert_eq!(parsed["kind"], "snapshot");
+            assert_eq!(parsed["sourceStatus"], src_status);
+            assert_eq!(parsed["projectionRevision"], 3);
+        }
+        assert_eq!(
+            parse_resume_source_snapshot(
+                &json!({"status": "source_unavailable"}),
+                "c1",
+                "t1",
+                "a1",
+                3
+            ),
+            Ok(json!({"kind": "status", "status": "source_unavailable"}))
+        );
+        assert_eq!(
+            parse_resume_source_snapshot(&json!({"status": "stale_source"}), "c1", "t1", "a1", 3),
+            Ok(json!({"kind": "status", "status": "stale_source"}))
+        );
+        for bad_snap in [
+            json!(null),
+            json!({"status": "source_unavailable", "extra": 1}),
+            json!({"status": "source_pinned", "conversationId": "c1", "turnId": "t1", "attemptId": "a1", "projectionRevision": 3, "sourceStatus": "completed"}),
+            json!({"status": "source_pinned", "conversationId": "c2", "turnId": "t1", "attemptId": "a1", "projectionRevision": 3, "sourceStatus": "failed"}),
+            json!({"status": "source_pinned", "conversationId": "c1", "turnId": "t1", "attemptId": "a1", "projectionRevision": 3.0, "sourceStatus": "failed"}),
+            json!({"status": "source_pinned", "conversationId": "c1", "turnId": "t1", "attemptId": "a1", "projectionRevision": 4, "sourceStatus": "failed"}),
+        ] {
+            assert_eq!(
+                parse_resume_source_snapshot(&bad_snap, "c1", "t1", "a1", 3),
+                Err("Malformed resume source snapshot".to_owned()),
+                "must reject {bad_snap}"
+            );
+        }
+
+        // Resume error classification.
         assert_eq!(
             classify_resume_source_error("unknown_operation", ""),
             "source_unavailable"
         );
-        let ids = extract_task_resume_identities(
-            json!({"id": "t-1", "convId": "c1", "config": {"_attemptId": "a1", "_turnId": "turn1"}}).as_object().unwrap(),
-        ).unwrap();
-        assert_eq!(ids["attemptId"], "a1");
-        assert!(step_producer_ancestry_budget("a1", "t1", &["a1".into()], 1024).is_err());
         assert_eq!(
-            step_producer_ancestry_budget("a2", "t1", &["a1".into()], 200).unwrap(),
-            68
+            classify_resume_source_error("operation_not_implemented", ""),
+            "source_unavailable"
         );
-        assert!(validate_resume_source_request_value(
-            &json!("c1"),
-            &json!("t1"),
-            &json!("a1"),
-            &json!(0)
+        assert_eq!(
+            classify_resume_source_error("database_protocol_error", "Unknown storage operation"),
+            "source_unavailable"
+        );
+        assert_eq!(
+            classify_resume_source_error("database_protocol_error", "other error"),
+            "reraise"
+        );
+        assert_eq!(
+            classify_resume_source_error("timeout", "Unknown storage operation"),
+            "reraise"
+        );
+
+        // Resume source request validation boundaries.
+        let pin_err = Err("prospective resume requires an exact source pin".to_owned());
+        assert_eq!(
+            validate_resume_source_request_value(
+                &json!("c1"),
+                &json!("t1"),
+                &json!("a1"),
+                &json!(0)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_resume_source_request_value(
+                &json!("c".repeat(256)),
+                &json!("t".repeat(128)),
+                &json!("a".repeat(128)),
+                &json!(i64::MAX)
+            ),
+            Ok(())
+        );
+        for (c, t, a, r) in [
+            (json!("c1"), json!("t1"), json!("a1"), json!(true)),
+            (json!("c1"), json!("t1"), json!("a1"), json!(1.0)),
+            (json!("c1"), json!("t1"), json!("a1"), json!(-1)),
+            (
+                json!("c1"),
+                json!("t1"),
+                json!("a1"),
+                json!(9_223_372_036_854_775_808_u64),
+            ),
+            (json!(""), json!("t1"), json!("a1"), json!(0)),
+            (json!("c".repeat(257)), json!("t1"), json!("a1"), json!(0)),
+            (json!("c1"), json!("t".repeat(129)), json!("a1"), json!(0)),
+            (json!("c1"), json!("t1"), json!("a".repeat(129)), json!(0)),
+            (json!(1), json!("t1"), json!("a1"), json!(0)),
+        ] {
+            assert_eq!(
+                validate_resume_source_request_value(&c, &t, &a, &r),
+                pin_err
+            );
+        }
+    }
+
+    #[test]
+    fn validates_lineage_target_receipt_source_ancestry_and_budget() {
+        // Accepted resume target accepts all 3 resume operations while running, refuses others.
+        for op in ["continue", "checkpoint_resume", "answer_guidance"] {
+            let target = json!({
+                "attemptId": "a2",
+                "taskId": "task-2",
+                "turnId": "t1",
+                "conversationId": "c1",
+                "operation": op,
+                "status": "running"
+            });
+            assert_eq!(
+                validate_accepted_resume_target(&target, "a2", "task-2", "t1", "c1"),
+                Ok(())
+            );
+        }
+        let target_err = Err("resume lineage target differs from accepted execution".to_owned());
+        assert_eq!(
+            validate_accepted_resume_target(&Value::Null, "a2", "task-2", "t1", "c1"),
+            target_err
+        );
+        assert_eq!(
+            validate_accepted_resume_target(
+                &json!({"attemptId": "a2", "taskId": "task-2", "turnId": "t1", "conversationId": "c1", "operation": "start", "status": "running"}),
+                "a2",
+                "task-2",
+                "t1",
+                "c1"
+            ),
+            target_err
+        );
+        assert_eq!(
+            validate_accepted_resume_target(
+                &json!({"attemptId": "a2", "taskId": "task-2", "turnId": "t1", "conversationId": "c1", "operation": "continue", "status": "completed"}),
+                "a2",
+                "task-2",
+                "t1",
+                "c1"
+            ),
+            target_err
+        );
+
+        // Resume source receipt extraction enforces 4 string keys and forbids self-reference.
+        let receipt_err = Err("resume lineage source receipt is missing or ambiguous".to_owned());
+        let accepted = json!({
+            "config": {
+                "_resumeSource": {
+                    "attemptId": "a1",
+                    "taskId": "task-1",
+                    "status": "interrupted",
+                    "cause": "restart"
+                }
+            }
+        });
+        let extracted =
+            extract_resume_source_receipt(accepted.as_object().unwrap(), "a2", "task-2").unwrap();
+        assert_eq!(extracted["attemptId"], "a1");
+        assert_eq!(extracted["taskId"], "task-1");
+        // Self-referencing attemptId or taskId is refused.
+        assert_eq!(
+            extract_resume_source_receipt(accepted.as_object().unwrap(), "a1", "task-2"),
+            receipt_err
+        );
+        assert_eq!(
+            extract_resume_source_receipt(accepted.as_object().unwrap(), "a2", "task-1"),
+            receipt_err
+        );
+        // Extra key, non-string value, empty id, or missing receipt are refused.
+        for bad_acc in [
+            json!({}),
+            json!({"config": {"_resumeSource": {"attemptId": "a1", "taskId": "task-1", "status": "failed", "cause": "x", "extra": "y"}}}),
+            json!({"config": {"_resumeSource": {"attemptId": "a1", "taskId": 1, "status": "failed", "cause": "x"}}}),
+            json!({"config": {"_resumeSource": {"attemptId": "", "taskId": "task-1", "status": "failed", "cause": "x"}}}),
+        ] {
+            assert_eq!(
+                extract_resume_source_receipt(bad_acc.as_object().unwrap(), "a2", "task-2"),
+                receipt_err
+            );
+        }
+
+        // Source attempt validation matches receipt and resumable status.
+        let src_ok = json!({
+            "attemptId": "a1",
+            "taskId": "task-1",
+            "conversationId": "c1",
+            "turnId": "t1",
+            "status": "interrupted"
+        });
+        assert_eq!(
+            validate_resume_source_attempt(&src_ok, &extracted, "c1", "t1"),
+            Ok(())
+        );
+        let src_err = Err("resume lineage source differs from accepted receipt".to_owned());
+        assert_eq!(
+            validate_resume_source_attempt(&Value::Null, &extracted, "c1", "t1"),
+            src_err
+        );
+        assert_eq!(
+            validate_resume_source_attempt(&src_ok, &extracted, "c2", "t1"),
+            src_err
+        );
+        let mut wrong_status = src_ok.clone();
+        wrong_status["status"] = json!("failed");
+        assert_eq!(
+            validate_resume_source_attempt(&wrong_status, &extracted, "c1", "t1"),
+            src_err
+        );
+
+        // Current turn running check rejects superseded attemptId or terminal turn.
+        let running = json!({
+            "turnId": "t1",
+            "conversationId": "c1",
+            "currentAttemptId": "a2",
+            "status": "running"
+        });
+        assert_eq!(
+            validate_current_turn_running(&running, "t1", "c1", "a2"),
+            Ok(())
+        );
+        let sup_err = Err("resume lineage was superseded".to_owned());
+        assert_eq!(
+            validate_current_turn_running(&Value::Null, "t1", "c1", "a2"),
+            sup_err
+        );
+        assert_eq!(
+            validate_current_turn_running(&running, "t1", "c1", "a1"),
+            sup_err
+        );
+
+        // Ancestry attempt requires resumable status + resume operation.
+        let anc_ok = json!({
+            "attemptId": "a1",
+            "taskId": "task-1",
+            "turnId": "t1",
+            "conversationId": "c1",
+            "status": "truncated",
+            "operation": "checkpoint_resume"
+        });
+        assert_eq!(
+            validate_ancestry_attempt(&anc_ok, "a1", "task-1", "t1", "c1"),
+            Ok(())
+        );
+        let anc_err = Err("resume producer is outside accepted ancestry".to_owned());
+        assert_eq!(
+            validate_ancestry_attempt(&Value::Null, "a1", "task-1", "t1", "c1"),
+            anc_err
+        );
+        let mut anc_bad = anc_ok.clone();
+        anc_bad["status"] = json!("completed");
+        assert_eq!(
+            validate_ancestry_attempt(&anc_bad, "a1", "task-1", "t1", "c1"),
+            anc_err
+        );
+
+        // Task identity extraction prefers top-level fields over config fallback and rejects incomplete rows.
+        let ids = extract_task_resume_identities(
+            json!({"id": "t-1", "convId": "c1", "_attemptId": "top-a", "config": {"_attemptId": "cfg-a", "_turnId": "turn1"}})
+                .as_object()
+                .unwrap(),
         )
-        .is_ok());
-        assert!(validate_resume_source_request_value(
-            &json!("c1"),
-            &json!("t1"),
-            &json!("a1"),
-            &json!(true)
-        )
-        .is_err());
-        assert!(validate_resume_source_request_value(
-            &json!("c1"),
-            &json!("t1"),
-            &json!("a1"),
-            &json!(9_223_372_036_854_775_808_u64)
-        )
-        .is_err());
+        .unwrap();
+        assert_eq!(
+            ids,
+            json!({"attemptId": "top-a", "turnId": "turn1", "conversationId": "c1", "taskId": "t-1"})
+        );
+        assert_eq!(
+            extract_task_resume_identities(
+                json!({"id": "t-1", "convId": "c1"}).as_object().unwrap()
+            ),
+            Err("resume lineage requires bound task identities".to_owned())
+        );
+
+        // Producer ancestry budget detects cycles and exact byte-bound exhaustion.
+        let budget_err =
+            Err("resume producer ancestry is cyclic or exceeds its byte bound".to_owned());
+        assert_eq!(
+            step_producer_ancestry_budget("a1", "t1", &["a1".into()], 1024),
+            budget_err
+        );
+        assert_eq!(
+            step_producer_ancestry_budget("a2", "t1", &["a1".into()], 200),
+            Ok(68)
+        );
+        assert_eq!(step_producer_ancestry_budget("a2", "t1", &[], 132), Ok(0));
+        assert_eq!(
+            step_producer_ancestry_budget("a2", "t1", &[], 131),
+            budget_err
+        );
     }
 }

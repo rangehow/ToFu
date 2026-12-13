@@ -29,6 +29,34 @@ pub const EVENT_FORMAT_VERSION: u32 = 1;
 /// (`contracts/tofudb_ir_v1.json` `logicalTables[turns].maximumTurnProjectionTextAppendBytes`).
 pub const MAX_TURN_PROJECTION_TEXT_APPEND_BYTES: usize = 65536;
 
+/// Catalog operations owned end-to-end by the native TofuDB authority. The
+/// unified context ledger (`docs/CONTEXT_COMPACTION.md`) writes versioned
+/// native documents and an in-transaction inverted index; the SQL sidecar owns
+/// no table or transaction for it, so it never shared these semantics.
+pub const NATIVE_ONLY_STORAGE_OPERATIONS: &[(&str, &str)] = &[
+    (
+        "turn.compaction.load_slice",
+        "unified native context ledger",
+    ),
+    (
+        "turn.compaction.seal_episode",
+        "unified native context ledger",
+    ),
+    ("turn.compaction.seal_era", "unified native context ledger"),
+    ("turn.frame.fold", "unified native context ledger"),
+    ("turn.ledger.append_group", "unified native context ledger"),
+    ("turn.ledger.compile_view", "unified native context ledger"),
+    ("turn.ledger.recall_span", "unified native context ledger"),
+    ("turn.rule_board.mutate", "unified native context ledger"),
+];
+
+pub fn native_only_storage_operation(name: &str) -> Option<&'static str> {
+    NATIVE_ONLY_STORAGE_OPERATIONS
+        .iter()
+        .find(|(operation, _)| *operation == name)
+        .map(|(_, owner)| *owner)
+}
+
 const AUTH_TOKEN_DOMAIN: &[u8] = b"tofu.storage.v2.auth-token\0";
 
 pub fn derive_auth_token(secret: &[u8]) -> io::Result<[u8; 32]> {

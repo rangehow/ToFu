@@ -1102,7 +1102,10 @@ mod tests {
         for _ in 0..(MAX_SUBSCRIBERS - 1) {
             subs.push(bus.subscribe().unwrap());
         }
-        assert!(bus.subscribe().is_err());
+        assert_eq!(
+            bus.subscribe().err().as_deref(),
+            Some("Too many status streams")
+        );
         // Full slow subscribers never block producers.
         bus.emit("log", "new");
         for s in &subs {

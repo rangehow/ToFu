@@ -290,3 +290,295 @@ pub(super) fn run(args: &[String]) -> i32 {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+    fn scratch(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-native-source-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).expect("clean prior scratch dir");
+        }
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    fn write_marker(root: &Path, relative: &str) {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create marker parent");
+        }
+        fs::write(&path, "fixture").expect("write marker");
+    }
+
+    #[test]
+    fn options_parse_accepts_valid_flags_and_rejects_bad_inputs_with_exact_messages() {
+        let parsed = Options::parse(&s(&[
+            "--project",
+            "/srv/tofu",
+            "--port",
+            "16000",
+            "--api-key-file",
+            "/run/key",
+            "--no-launch",
+        ]))
+        .expect("valid flags parse");
+        assert_eq!(parsed.project, Some(PathBuf::from("/srv/tofu")));
+        assert_eq!(parsed.port, Some(16000));
+        assert_eq!(parsed.key_file, Some(PathBuf::from("/run/key")));
+        assert!(parsed.no_launch);
+
+        assert_eq!(
+            Options::parse(&s(&["--project"])).err().as_deref(),
+            Some("--project requires a directory")
+        );
+        assert_eq!(
+            Options::parse(&s(&["--port"])).err().as_deref(),
+            Some("--port requires a number")
+        );
+        assert_eq!(
+            Options::parse(&s(&["--port", "0"])).err().as_deref(),
+            Some("Invalid port")
+        );
+        assert_eq!(
+            Options::parse(&s(&["--port", "70000"])).err().as_deref(),
+            Some("Invalid port")
+        );
+        assert_eq!(
+            Options::parse(&s(&["--api-key-file"])).err().as_deref(),
+            Some("--api-key-file requires a file")
+        );
+        assert_eq!(
+            Options::parse(&s(&["--bogus"])).err().as_deref(),
+            Some("Unknown source installation option: --bogus")
+        );
+    }
+
+    #[test]
+    fn validate_checkout_accepts_complete_source_or_packaged_release_and_names_missing_marker() {
+        let source = scratch("checkout-source");
+        let markers = [
+            "Cargo.lock",
+            "packages/tofu-cli/Cargo.toml",
+            "packages/tofu-server/Cargo.toml",
+            "packages/tofu-core-rs/Cargo.toml",
+            "contracts/storage_v2.json",
+        ];
+        for (idx, marker) in markers.iter().enumerate() {
+            let err = validate_checkout(&source).unwrap_err();
+            assert!(
+                err.contains(marker),
+                "step {idx}: expected missing marker {marker} in error: {err}"
+            );
+            write_marker(&source, marker);
+        }
+        assert_eq!(validate_checkout(&source), Ok(()));
+        assert!(!is_packaged_release(&source));
+
+        let release = scratch("checkout-release");
+        write_marker(&release, "current/release-slot.json");
+        write_marker(&release, "current/VERSION");
+        write_marker(&release, "current/static/vite/manifest.json");
+        assert!(!is_packaged_release(&release));
+        write_marker(&release, "current/contracts/storage_v2.json");
+        assert!(is_packaged_release(&release));
+        assert_eq!(validate_checkout(&release), Ok(()));
+
+        fs::remove_dir_all(&source).expect("remove source dir");
+        fs::remove_dir_all(&release).expect("remove release dir");
+    }
+
+    #[test]
+    fn load_key_trims_single_key_and_rejects_invalid_shapes_and_non_files() {
+        let dir = scratch("load-key");
+        let valid = dir.join("valid.key");
+        fs::write(&valid, "  sk-test-key-12345  \n").expect("write valid key");
+        assert_eq!(
+            load_key(&valid).expect("valid key loads"),
+            "sk-test-key-12345"
+        );
+
+        let empty = dir.join("empty.key");
+        fs::write(&empty, "   \n").expect("write empty key");
+        assert_eq!(
+            load_key(&empty).unwrap_err(),
+            "The API key file must contain exactly one key"
+        );
+
+        let multi = dir.join("multi.key");
+        fs::write(&multi, "sk-one,sk-two").expect("write multi key");
+        assert_eq!(
+            load_key(&multi).unwrap_err(),
+            "The API key file must contain exactly one key"
+        );
+
+        let multiline = dir.join("multiline.key");
+        fs::write(&multiline, "sk-one\nsk-two").expect("write multiline key");
+        assert_eq!(
+            load_key(&multiline).unwrap_err(),
+            "The API key file must contain exactly one key"
+        );
+
+        let oversized = dir.join("oversized.key");
+        fs::write(&oversized, "a".repeat(8193)).expect("write oversized key");
+        assert_eq!(
+            load_key(&oversized).unwrap_err(),
+            "The API key file exceeds 8192 bytes"
+        );
+
+        let bad_utf8 = dir.join("bad-utf8.key");
+        fs::write(&bad_utf8, [0xff, 0xfe, 0x00]).expect("write bad utf8");
+        assert_eq!(
+            load_key(&bad_utf8).unwrap_err(),
+            "The API key file must be UTF-8"
+        );
+
+        assert_eq!(
+            load_key(&dir).unwrap_err(),
+            "The API key must be stored in a regular file"
+        );
+
+        fs::remove_dir_all(&dir).expect("remove dir");
+    }
+
+    #[test]
+    fn initialize_storage_guards_sqlite_migration_and_executes_managed_engine_init() {
+        let dir = scratch("init-storage");
+        let mut env = envpolicy::Env::new();
+        env.insert("TOFU_DATA_LAYOUT".into(), "intree".into());
+
+        // External connection file skips initialization completely.
+        let mut external_env = env.clone();
+        external_env.insert(
+            "TOFU_STORAGE_CONNECTION_FILE".into(),
+            dir.join("conn.json").to_string_lossy().into_owned(),
+        );
+        assert_eq!(initialize_storage(&dir, &external_env), Ok(()));
+
+        // Existing SQLite database selects sqlite implicitly (skipping TofuDB init),
+        // and refuses automatic TofuDB initialization when TofuDB is explicitly requested.
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+        fs::write(data_dir.join("tofu.db"), b"sqlite-placeholder").expect("write tofu.db");
+        assert_eq!(initialize_storage(&dir, &env), Ok(()));
+        let mut explicit_tofudb_env = env.clone();
+        explicit_tofudb_env.insert("TOFU_PERSONAL_STORAGE_BACKEND".into(), "tofudb".into());
+        let migration_err = initialize_storage(&dir, &explicit_tofudb_env).unwrap_err();
+        assert_eq!(
+            migration_err,
+            "Existing SQLite data requires an explicit storage migration before TofuDB initialization"
+        );
+        fs::remove_file(data_dir.join("tofu.db")).expect("remove tofu.db");
+
+        // Missing TOFUDB_BIN fails closed naming the missing binary.
+        let missing_bin = dir.join("missing-tofu-db");
+        env.insert(
+            "TOFUDB_BIN".into(),
+            missing_bin.to_string_lossy().into_owned(),
+        );
+        let missing_err = initialize_storage(&dir, &env).unwrap_err();
+        assert!(
+            missing_err.starts_with(&format!("Could not run {}:", missing_bin.display())),
+            "unexpected error: {missing_err}"
+        );
+
+        // Failing engine binary fails closed with exit status.
+        let failing_bin = dir.join("failing-tofu-db");
+        fs::write(&failing_bin, "#!/bin/sh\nexit 7\n").expect("write failing bin");
+        fs::set_permissions(&failing_bin, fs::Permissions::from_mode(0o700))
+            .expect("chmod failing bin");
+        env.insert(
+            "TOFUDB_BIN".into(),
+            failing_bin.to_string_lossy().into_owned(),
+        );
+        let fail_err = initialize_storage(&dir, &env).unwrap_err();
+        assert!(
+            fail_err.starts_with("Native storage initialization failed ("),
+            "unexpected failure error: {fail_err}"
+        );
+
+        // Succeeding engine binary receives `init --data-dir <authority>` and creates authority markers.
+        let args_log = dir.join("init-args.txt");
+        let ok_bin = dir.join("ok-tofu-db");
+        fs::write(
+            &ok_bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nmkdir -p \"$3\"\n: > \"$3/CONTROL\"\n: > \"$3/store-format.v1\"\nexit 0\n",
+                args_log.display()
+            ),
+        )
+        .expect("write ok bin");
+        fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o700)).expect("chmod ok bin");
+        env.insert("TOFUDB_BIN".into(), ok_bin.to_string_lossy().into_owned());
+        assert_eq!(initialize_storage(&dir, &env), Ok(()));
+        let recorded = fs::read_to_string(&args_log).expect("read init args");
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec![
+                "init",
+                "--data-dir",
+                data_dir.join("tofudb-authority").to_string_lossy().as_ref()
+            ]
+        );
+
+        // Second call sees existing CONTROL + store-format.v1 and becomes an idempotent no-op.
+        env.insert(
+            "TOFUDB_BIN".into(),
+            failing_bin.to_string_lossy().into_owned(),
+        );
+        assert_eq!(initialize_storage(&dir, &env), Ok(()));
+
+        fs::remove_dir_all(&dir).expect("remove dir");
+    }
+
+    #[test]
+    fn lock_installation_enforces_private_permissions_and_refuses_symlinks() {
+        let dir = scratch("lock");
+        let lock = lock_installation(&dir).expect("acquire install lock");
+        let logs_mode = fs::metadata(dir.join("logs")).expect("logs meta").mode() & 0o777;
+        let lock_mode = fs::metadata(dir.join("logs/.native-install.lock"))
+            .expect("lock meta")
+            .mode()
+            & 0o777;
+        assert_eq!(logs_mode, 0o700);
+        assert_eq!(lock_mode, 0o600);
+        drop(lock);
+
+        // Replace lock file with a symlink -> O_NOFOLLOW must refuse it.
+        let decoy = dir.join("decoy");
+        fs::write(&decoy, "").expect("write decoy");
+        let lock_path = dir.join("logs/.native-install.lock");
+        fs::remove_file(&lock_path).expect("remove regular lock");
+        symlink(&decoy, &lock_path).expect("create symlink lock");
+        let err = lock_installation(&dir).unwrap_err();
+        assert!(
+            err.to_lowercase().contains("too many")
+                || err.to_lowercase().contains("symlink")
+                || err.contains("os error 40"),
+            "expected ELOOP symlink refusal, got: {err}"
+        );
+
+        fs::remove_dir_all(&dir).expect("remove dir");
+    }
+
+    #[test]
+    fn run_returns_expected_exit_codes_for_help_bad_flags_and_invalid_checkout() {
+        assert_eq!(run(&s(&["--help"])), 0);
+        assert_eq!(run(&s(&["-h"])), 0);
+        assert_eq!(run(&s(&["--bogus"])), 2);
+        let empty = scratch("run-empty-checkout");
+        let empty_str = empty.to_string_lossy().into_owned();
+        assert_eq!(run(&s(&["--project", &empty_str, "--no-launch"])), 1);
+        fs::remove_dir_all(&empty).expect("remove empty dir");
+    }
+}

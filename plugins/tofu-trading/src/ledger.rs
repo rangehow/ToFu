@@ -162,3 +162,172 @@ fn valid_price(value: f64) -> Result<(), SimulationError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1e-10,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn ledger_construction_and_atomic_buy_sell_accounting() {
+        for bad in [-0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                SimulationLedger::new(bad),
+                Err(SimulationError::InvalidAmount)
+            );
+        }
+        let zero = SimulationLedger::new(0.0).expect("zero capital allowed");
+        approx(zero.cash(), 0.0);
+
+        let fees = FeeBook::default();
+        let mut ledger = SimulationLedger::new(10_000.0).expect("ledger");
+
+        // Overbuy leaves ledger completely unchanged.
+        assert_eq!(
+            ledger.buy(&fees, "600519", 10_000.01, 100.0),
+            Err(SimulationError::InsufficientCash)
+        );
+        approx(ledger.cash(), 10_000.0);
+        approx(ledger.total_fees(), 0.0);
+
+        // Invalid price or non-positive gross rejected atomically.
+        for bad_price in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                ledger.buy(&fees, "600519", 1_000.0, bad_price),
+                Err(SimulationError::InvalidPrice)
+            );
+        }
+        for bad_gross in [0.0, -100.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                ledger.buy(&fees, "600519", bad_gross, 100.0),
+                Err(SimulationError::InvalidAmount)
+            );
+        }
+
+        // Buy 510300 (ETF): gross 5_000 -> fee = max(1.25, 0.1) = 1.25 -> net = 4_998.75 -> shares = 499.875 at price 10.0.
+        let shares = ledger.buy(&fees, "510300", 5_000.0, 10.0).expect("etf buy");
+        approx(shares, 499.875);
+        approx(ledger.cash(), 5_000.0);
+        approx(ledger.total_fees(), 1.25);
+
+        let pos = Position {
+            shares,
+            buy_price: 10.0,
+            current_price: Some(12.0),
+        };
+        approx(
+            ledger.value(std::iter::once(&pos)).expect("mark to market"),
+            5_000.0 + 499.875 * 12.0,
+        );
+        let pos_fallback = Position {
+            current_price: None,
+            ..pos
+        };
+        approx(
+            ledger
+                .value(std::iter::once(&pos_fallback))
+                .expect("fallback to buy_price"),
+            5_000.0 + 499.875 * 10.0,
+        );
+
+        // Winning sell (+20%): increments both closed_trades and winning_trades.
+        let pnl_win = ledger
+            .sell(&fees, "510300", pos, 12.0, 5)
+            .expect("win sell");
+        approx(pnl_win, 20.0);
+        assert_eq!(ledger.closed_trades(), 1);
+        assert_eq!(ledger.winning_trades(), 1);
+
+        // Flat sell (0%): increments closed_trades, NOT winning_trades.
+        let flat_pos = Position {
+            shares: 10.0,
+            buy_price: 10.0,
+            current_price: None,
+        };
+        let pnl_flat = ledger
+            .sell(&fees, "510300", flat_pos, 10.0, 1)
+            .expect("flat sell");
+        approx(pnl_flat, 0.0);
+        assert_eq!(ledger.closed_trades(), 2);
+        assert_eq!(ledger.winning_trades(), 1);
+    }
+
+    #[test]
+    fn sell_refuses_short_positions_and_fee_exceeding_cash_atomically() {
+        let fees = FeeBook::default();
+        let mut ledger = SimulationLedger::new(0.0).expect("zero cash ledger");
+
+        // Zero or negative shares (short/oversell) or invalid prices are rejected.
+        for bad_pos in [
+            Position {
+                shares: 0.0,
+                buy_price: 10.0,
+                current_price: None,
+            },
+            Position {
+                shares: -5.0,
+                buy_price: 10.0,
+                current_price: None,
+            },
+            Position {
+                shares: 5.0,
+                buy_price: 0.0,
+                current_price: None,
+            },
+        ] {
+            assert_eq!(
+                ledger.sell(&fees, "600519", bad_pos, 10.0, 1),
+                Err(SimulationError::InvalidPrice)
+            );
+        }
+
+        // Stock sell of gross 1.0 incurs min_commission 5.0 -> net_amount = -4.0 -> pushes zero cash negative -> refused atomically!
+        let tiny_pos = Position {
+            shares: 1.0,
+            buy_price: 1.0,
+            current_price: None,
+        };
+        assert_eq!(
+            ledger.sell(&fees, "600519", tiny_pos, 1.0, 1),
+            Err(SimulationError::InsufficientCash)
+        );
+        approx(ledger.cash(), 0.0);
+        approx(ledger.total_fees(), 0.0);
+        assert_eq!(ledger.closed_trades(), 0);
+    }
+
+    #[test]
+    fn checkpoint_tamper_detection_rejects_corrupt_invariants_and_unknown_fields() {
+        let valid = SimulationLedger::new(1_000.0).expect("valid");
+        assert!(valid.valid_checkpoint());
+
+        let tampered_cases = [
+            // winning_trades > total_trades
+            r#"{"cash":1000.0,"total_fees":0.0,"total_trades":1,"winning_trades":2}"#,
+            // negative cash
+            r#"{"cash":-1.0,"total_fees":0.0,"total_trades":0,"winning_trades":0}"#,
+            // negative total_fees
+            r#"{"cash":1000.0,"total_fees":-0.5,"total_trades":0,"winning_trades":0}"#,
+        ];
+        for raw in tampered_cases {
+            let decoded: SimulationLedger = serde_json::from_str(raw).expect("deserialize");
+            assert!(
+                !decoded.valid_checkpoint(),
+                "tampered checkpoint should fail validation: {raw}"
+            );
+        }
+
+        // Unknown fields rejected by serde(deny_unknown_fields).
+        let extra_field =
+            r#"{"cash":1000.0,"total_fees":0.0,"total_trades":0,"winning_trades":0,"extra":1}"#;
+        let err = serde_json::from_str::<SimulationLedger>(extra_field)
+            .expect_err("unknown field must be rejected");
+        assert!(err.to_string().contains("unknown field `extra`"));
+    }
+}

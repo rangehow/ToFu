@@ -39,7 +39,7 @@ impl WarningDeduper {
 
 #[derive(Default)]
 pub(crate) struct Stop {
-    token: Cancellation,
+    token: Arc<Cancellation>,
     changed: Notify,
 }
 
@@ -146,11 +146,9 @@ async fn watch(
     cursor: Value,
     deadline: u64,
 ) -> Result<Value, StorageError> {
-    let storage = Arc::clone(storage);
-    let stop = Arc::clone(stop);
-    tokio::task::spawn_blocking(move || storage.timer_schedule_watch(cursor, deadline, &stop.token))
+    storage
+        .timer_schedule_watch_async(cursor, deadline, &stop.token)
         .await
-        .map_err(|_| StorageError::new("database_unavailable", "Timer watch ended unexpectedly"))?
 }
 
 fn now_ms() -> u64 {

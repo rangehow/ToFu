@@ -223,3 +223,233 @@ pub(crate) fn validate_doc_id(doc_id: &str) -> Result<(), IndexError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tenant_and_owner_scopes_maintain_disjoint_key_prefixes() {
+        let tenant = IndexScope::for_tenant("acme", "memories").expect("tenant scope");
+        let owner = IndexScope::for_owner("acme", "alice", "memories").expect("owner scope");
+        let tenant_colliding =
+            IndexScope::for_tenant("to", "acme").expect("tenant named 'to' scope");
+
+        assert_eq!(tenant.as_bytes(), b"t/acme/memories");
+        assert_eq!(owner.as_bytes(), b"to/acme/alice/memories");
+        assert_eq!(tenant_colliding.as_bytes(), b"t/to/acme");
+
+        // Slash-delimited keys from tenant vs owner scopes never prefix-overlap.
+        let t_key = tenant.join_key(b"doc/1");
+        let o_key = owner.join_key(b"doc/1");
+        let tc_key = tenant_colliding.join_key(b"alice/memories/doc/1");
+        assert_eq!(t_key, b"t/acme/memories/doc/1");
+        assert_eq!(o_key, b"to/acme/alice/memories/doc/1");
+        assert!(!o_key.starts_with(&tenant.join_key(b"")));
+        assert!(!t_key.starts_with(&owner.join_key(b"")));
+        assert!(!o_key.starts_with(&tenant_colliding.join_key(b"")));
+        assert!(!tc_key.starts_with(&owner.join_key(b"")));
+
+        assert_eq!(
+            owner.join_key2(b"p/", b"term\0doc1"),
+            b"to/acme/alice/memories/p/term\0doc1"
+        );
+
+        // End-to-end isolation on a shared MemKv.
+        let mut kv = MemKv::new();
+        let tenant_idx = HybridIndex::cosine(tenant);
+        let owner_idx = HybridIndex::cosine(owner);
+        tenant_idx
+            .upsert(
+                &mut kv,
+                HybridDoc {
+                    id: "shared-id".into(),
+                    text: "tenant secret architecture note".into(),
+                    embedding: Some(vec![1.0, 0.0]),
+                    namespace: "ns".into(),
+                    metadata: json!({"scope": "tenant"}),
+                    created_at_ms: 100,
+                },
+            )
+            .expect("upsert tenant doc");
+        owner_idx
+            .upsert(
+                &mut kv,
+                HybridDoc {
+                    id: "shared-id".into(),
+                    text: "owner private journal entry".into(),
+                    embedding: Some(vec![1.0, 0.0]),
+                    namespace: "ns".into(),
+                    metadata: json!({"scope": "owner"}),
+                    created_at_ms: 100,
+                },
+            )
+            .expect("upsert owner doc");
+
+        let tenant_hits = tenant_idx
+            .search(&kv, &HybridQuery::text("journal", 5))
+            .expect("tenant query");
+        assert!(tenant_hits.is_empty());
+        let owner_hits = owner_idx
+            .search(&kv, &HybridQuery::text("architecture", 5))
+            .expect("owner query");
+        assert!(owner_hits.is_empty());
+
+        let owner_self = owner_idx
+            .search(&kv, &HybridQuery::text("journal", 5))
+            .expect("owner self query");
+        assert_eq!(owner_self.len(), 1);
+        assert_eq!(owner_self[0].metadata, json!({"scope": "owner"}));
+    }
+
+    #[test]
+    fn scope_constructors_reject_prefix_escape_empty_and_nul_segments() {
+        assert_eq!(
+            IndexScope::for_tenant("", "memories"),
+            Err(IndexError::InvalidArgument(
+                "tenant_id must not be empty".into()
+            ))
+        );
+        assert_eq!(
+            IndexScope::for_tenant("acme", ""),
+            Err(IndexError::InvalidArgument(
+                "index_name must not be empty".into()
+            ))
+        );
+        assert_eq!(
+            IndexScope::for_owner("acme", "", "memories"),
+            Err(IndexError::InvalidArgument(
+                "owner_id must not be empty".into()
+            ))
+        );
+
+        // Prefix escaping via '/' in any segment is forbidden.
+        assert_eq!(
+            IndexScope::for_tenant("acme/other", "memories"),
+            Err(IndexError::InvalidArgument(
+                "tenant_id must not contain '/' or NUL bytes".into()
+            ))
+        );
+        assert_eq!(
+            IndexScope::for_owner("acme", "../escape", "memories"),
+            Err(IndexError::InvalidArgument(
+                "owner_id must not contain '/' or NUL bytes".into()
+            ))
+        );
+        assert_eq!(
+            IndexScope::for_owner("acme", "alice", "mem/sub"),
+            Err(IndexError::InvalidArgument(
+                "index_name must not contain '/' or NUL bytes".into()
+            ))
+        );
+
+        // NUL byte injection in any segment is forbidden.
+        assert_eq!(
+            IndexScope::for_tenant("acme\0evil", "memories"),
+            Err(IndexError::InvalidArgument(
+                "tenant_id must not contain '/' or NUL bytes".into()
+            ))
+        );
+        assert_eq!(
+            IndexScope::for_owner("acme", "alice\0", "memories"),
+            Err(IndexError::InvalidArgument(
+                "owner_id must not contain '/' or NUL bytes".into()
+            ))
+        );
+
+        // Explicit prefix normalizes trailing slashes and rejects empty/NUL.
+        let normalized = IndexScope::from_prefix(b"custom/ns///".to_vec()).expect("normalize");
+        assert_eq!(normalized.as_bytes(), b"custom/ns");
+        assert_eq!(
+            IndexScope::from_prefix(Vec::new()),
+            Err(IndexError::InvalidArgument(
+                "index scope prefix must not be empty".into()
+            ))
+        );
+        assert_eq!(
+            IndexScope::from_prefix(b"////".to_vec()),
+            Err(IndexError::InvalidArgument(
+                "index scope prefix must not be empty".into()
+            ))
+        );
+        assert_eq!(
+            IndexScope::from_prefix(b"custom\0ns".to_vec()),
+            Err(IndexError::InvalidArgument(
+                "index scope prefix must not contain NUL bytes".into()
+            ))
+        );
+
+        // Serde roundtrip preserves scope equality.
+        let encoded = serde_json::to_string(&normalized).expect("serialize scope");
+        let decoded: IndexScope = serde_json::from_str(&encoded).expect("deserialize scope");
+        assert_eq!(decoded, normalized);
+    }
+
+    #[test]
+    fn validate_doc_id_enforces_non_empty_and_nul_free_injective_keys() {
+        assert_eq!(
+            validate_doc_id(""),
+            Err(IndexError::InvalidArgument(
+                "doc_id must not be empty".into()
+            ))
+        );
+        for nul_id in ["\0", "prefix\0", "\0suffix", "mid\0dle", "文档\0id"] {
+            assert_eq!(
+                validate_doc_id(nul_id),
+                Err(IndexError::InvalidArgument(
+                    "doc_id must not contain NUL bytes".into()
+                )),
+                "expected NUL rejection for {nul_id:?}"
+            );
+        }
+
+        // Valid ASCII, Unicode, punctuation, and long identifiers pass validation.
+        let long_id = "d".repeat(4096);
+        for ok_id in ["doc_1", "a/b/c", "记忆-🦀-42", "line\twith\nctrl", &long_id] {
+            assert_eq!(validate_doc_id(ok_id), Ok(()));
+        }
+
+        // Distinct non-NUL doc_ids map injectively under NUL-delimited posting keys.
+        let scope = IndexScope::for_tenant("t", "idx").expect("scope");
+        let k1 = scope.join_key2(b"p/term\0", b"doc_1");
+        let k2 = scope.join_key2(b"p/term\0", b"doc_10");
+        assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn index_error_display_messages_include_diagnostic_context() {
+        assert_eq!(
+            IndexError::Storage("io down".into()).to_string(),
+            "kv storage error: io down"
+        );
+        assert_eq!(
+            IndexError::Codec("bad header".into()).to_string(),
+            "corrupted index payload: bad header"
+        );
+        assert_eq!(
+            IndexError::InvalidArgument("empty".into()).to_string(),
+            "invalid argument: empty"
+        );
+        assert_eq!(
+            IndexError::DimensionMismatch {
+                expected: 128,
+                actual: 64
+            }
+            .to_string(),
+            "vector dimension mismatch: expected 128, got 64"
+        );
+        assert_eq!(
+            IndexError::InvalidVector("NaN".into()).to_string(),
+            "invalid vector: NaN"
+        );
+        assert_eq!(
+            IndexError::MetricMismatch {
+                expected: DistanceMetric::Cosine,
+                actual: DistanceMetric::L2
+            }
+            .to_string(),
+            "distance metric mismatch: index uses Cosine, caller specified L2"
+        );
+    }
+}

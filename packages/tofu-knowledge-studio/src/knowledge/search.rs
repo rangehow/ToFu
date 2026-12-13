@@ -633,4 +633,147 @@ mod tests {
             "/api/v4/knowledge/assets/asset-1"
         );
     }
+
+    #[test]
+    fn test_prepare_query_empty_punctuation_and_filler_fallback() {
+        let empty = op_prepare_query(&json!({"query": "   \n\t  "})).unwrap();
+        assert_eq!(empty["query"], "");
+        assert_eq!(empty["tokens"], json!([]));
+        assert_eq!(empty["candidate_limit"], CANDIDATE_LIMIT);
+
+        let punct = op_prepare_query(&json!({"query": "!!! ??? ---"})).unwrap();
+        assert_eq!(punct["tokens"], json!([]));
+        assert_eq!(punct["candidate_tokens"], json!([]));
+
+        // Filler-only query falls back to original tokens instead of returning empty
+        let filler_only = op_prepare_query(&json!({"query": "是什么"})).unwrap();
+        assert!(filler_only["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "是什么" || t == "什么"));
+
+        // English software + setup triggers both expansion groups
+        let en = op_prepare_query(&json!({"query": "install software"})).unwrap();
+        let expanded: Vec<&str> = en["expanded_tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(expanded.contains(&"app"));
+        assert!(expanded.contains(&"配置"));
+    }
+
+    #[test]
+    fn test_rank_and_select_scoring_caps_neighbor_context_and_asset_warnings() {
+        let rows = json!([
+            {
+                "document_id": "doc-1",
+                "name": "guide.md",
+                "ordinal": 0,
+                "section": "Setup",
+                "location": "line 1",
+                "content": "Install VPN client immediately.",
+                "next_section": "Setup",
+                "next_content": "Then verify SSO token.",
+                "bm25_score": -1.5,
+                "assets": [{
+                    "id": "img-1",
+                    "pages_json": "{bad-json",
+                    "bbox_json": "not-json"
+                }]
+            },
+            {
+                "document_id": "doc-1",
+                "name": "guide.md",
+                "ordinal": 1,
+                "section": "Setup",
+                "location": "line 20",
+                "content": "VPN client certificate check for corporate laptops.",
+                "next_section": "OtherSection",
+                "next_content": "Should not merge across different sections.",
+                "bm25_score": -1.0,
+                "assets": []
+            },
+            {
+                "document_id": "doc-1",
+                "name": "guide.md",
+                "ordinal": 2,
+                "section": "Setup",
+                "location": "line 40",
+                "content": "Third chunk in same section must be capped at two per section.",
+                "bm25_score": -0.9,
+                "assets": []
+            },
+            {
+                "document_id": "doc-2",
+                "name": "visual.pdf",
+                "ordinal": 0,
+                "section": "Diagram",
+                "location": "page 2",
+                "content": "Visual evidence: Install VPN client diagram",
+                "bm25_score": -1.5,
+                "assets": [{"id": "img-2", "pages_json": "[2]", "bbox_json": "[0,0,10,10]"}]
+            },
+            {
+                "document_id": "doc-3",
+                "name": "irrelevant.txt",
+                "ordinal": 0,
+                "section": "Misc",
+                "location": "line 1",
+                "content": "Completely unrelated cafeteria menu.",
+                "bm25_score": 0.0,
+                "assets": []
+            }
+        ]);
+
+        let out = op_rank_and_select(&json!({
+            "query": "Install VPN client",
+            "tokens": ["install", "vpn", "client"],
+            "expanded_tokens": [],
+            "rows": rows,
+            "limit": 100, // clamped to 10
+        }))
+        .unwrap();
+
+        let results = out["results"].as_array().unwrap();
+        // doc-3 has score 0.0 (excluded), doc-1 ordinal 2 excluded by per-section cap of 2
+        assert_eq!(results.len(), 3);
+        // Non-visual text chunk outranks identical-BM25 visual proxy (0.8x multiplier)
+        assert_eq!(results[0]["evidence_id"], "doc-1:0");
+        assert!(results[0]["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("Then verify SSO token."));
+        // Second chunk in Setup does NOT merge different next_section
+        let second = results
+            .iter()
+            .find(|r| r["evidence_id"] == "doc-1:1")
+            .expect("doc-1:1 kept");
+        assert!(!second["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("Should not merge"));
+        // doc-2 visual proxy kept with valid parsed pages/bbox
+        let visual = results
+            .iter()
+            .find(|r| r["evidence_id"] == "doc-2:0")
+            .expect("doc-2:0 kept");
+        assert_eq!(visual["assets"][0]["pages"], json!([2]));
+        assert_eq!(visual["assets"][0]["bbox"], json!([0, 0, 10, 10]));
+        assert!(results[0]["score"].as_f64().unwrap() > visual["score"].as_f64().unwrap());
+
+        // Malformed pages_json & bbox_json produce two warnings
+        let warnings = out["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0]
+            .as_str()
+            .unwrap()
+            .contains("invalid pages metadata"));
+        assert!(warnings[1]
+            .as_str()
+            .unwrap()
+            .contains("invalid bounding-box metadata"));
+    }
 }

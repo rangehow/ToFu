@@ -191,6 +191,24 @@ const MAX_HISTORY_CHAIN_STEPS: usize = 2048;
 const RESTART_HISTORY_FILE: &str = "engine_restart_history.json";
 const RESTART_STORM_WINDOW_MS: u64 = 120_000;
 const RESTART_STORM_THRESHOLD: usize = 4;
+/// How many recent run *outcomes* the history retains.
+///
+/// Bounded on purpose: the array is rewritten on every boot, so it must never
+/// grow without limit. Old entries also fall out by the same
+/// [`RESTART_STORM_WINDOW_MS`] window as `recentStartMs`.
+const MAX_RECENT_RUN_OUTCOMES: usize = 8;
+/// How many stops that were *asked for* may leave their drain unfinished inside
+/// the window before that is a pattern instead of one slow stop.
+const DRAIN_TIMEOUT_REPEAT_THRESHOLD: usize = 3;
+/// Name of the second, separate pause guard: repeated orchestrated stops that
+/// never finished draining.
+///
+/// It is deliberately *not* `restart_storm` and its reason never says "crash":
+/// the honest statement is that stops keep not finishing, which is a hang, not a
+/// crash loop. A drain timeout is a `clean` stop
+/// ([`restart_forensics::DRAIN_TIMEOUT_REASON`]) and must never be re-labelled a
+/// crash to make a detector fire.
+const DRAIN_TIMEOUT_REPEAT_GUARD: &str = "drain_timeout_repeat";
 
 /// Settle any orphaned non-worker attempts (e.g. legacy `sched-wake:*` or
 /// pre-restart in-process tasks) created before this engine booted.
@@ -237,10 +255,96 @@ pub(super) fn recover_orphaned_non_worker_turns(
     total_recovered
 }
 
+/// One entry of the bounded run-*outcome* history: how a run ended, and why.
+///
+/// This is an outcome, never an intent: it is only produced once a verdict and a
+/// reason exist for the run (exit evidence, the clean-shutdown record, or the
+/// successor settlement). Recency is measured on the run's own `startedAtMs`, so
+/// the same [`RESTART_STORM_WINDOW_MS`] window and the same clock as
+/// `recentStartMs` apply, and the tally survives a restart instead of living in a
+/// process counter.
+fn run_outcome(record: &Value, verdict: &str, reason: &str) -> Option<Value> {
+    let started_at_ms = record.get("startedAtMs").and_then(Value::as_u64)?;
+    if verdict.is_empty() || reason.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "startedAtMs": started_at_ms,
+        "finishedAtMs": record.get("finishedAtMs").cloned().unwrap_or(Value::Null),
+        "verdict": verdict,
+        "reason": reason,
+    }))
+}
+
+/// Retain the recorded run outcomes that are still inside the window.
+fn recent_run_outcomes(existing: &Value, started_at_ms: u64) -> Vec<Value> {
+    existing
+        .get("recentRuns")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .get("startedAtMs")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|ts| {
+                            started_at_ms.saturating_sub(ts) <= RESTART_STORM_WINDOW_MS
+                        })
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Append one outcome, keeping at most [`MAX_RECENT_RUN_OUTCOMES`] entries and
+/// never counting the same run twice (the same predecessor record can be
+/// evaluated by more than one boot).
+fn push_run_outcome(outcomes: &mut Vec<Value>, outcome: Option<Value>) {
+    let Some(outcome) = outcome else {
+        return;
+    };
+    let already_counted = outcomes.iter().any(|existing| {
+        existing.get("startedAtMs") == outcome.get("startedAtMs")
+            && existing.get("verdict") == outcome.get("verdict")
+            && existing.get("reason") == outcome.get("reason")
+    });
+    if already_counted {
+        return;
+    }
+    outcomes.push(outcome);
+    if outcomes.len() > MAX_RECENT_RUN_OUTCOMES {
+        let excess = outcomes.len() - MAX_RECENT_RUN_OUTCOMES;
+        outcomes.drain(0..excess);
+    }
+}
+
+/// Count the *hang* signature the crash-loop gate is blind to by design: stops
+/// that were asked for and did not finish draining, repeatedly.
+///
+/// A drain timeout is `clean`, so [`RESTART_STORM_THRESHOLD`] never sees it —
+/// which is correct — but an engine that hangs on every boot would then be
+/// invisible to every guard that stands automatic resume down. This counts by
+/// `(reason, recency)`: `clean` + [`restart_forensics::DRAIN_TIMEOUT_REASON`]
+/// among the retained, in-window outcomes.
+fn drain_timeout_repeat(outcomes: &[Value]) -> bool {
+    let unfinished_stops = outcomes
+        .iter()
+        .filter(|entry| {
+            entry.get("verdict").and_then(Value::as_str) == Some("clean")
+                && entry.get("reason").and_then(Value::as_str)
+                    == Some(restart_forensics::DRAIN_TIMEOUT_REASON)
+        })
+        .count();
+    unfinished_stops >= DRAIN_TIMEOUT_REPEAT_THRESHOLD
+}
+
 /// Load the previous run's shutdown/crash history, evaluate the
-/// `tofu_turn_lifecycle::restart_session::pause_reason` guard (detecting both
-/// crash-loop restart storms and clean manual owner shutdowns), and atomically
-/// record the start of the current process as an in-flight run until clean exit.
+/// `tofu_turn_lifecycle::restart_session::pause_reason` guards (crash-loop
+/// restart storms, clean manual owner shutdowns, and — separately named — stops
+/// that keep not finishing their drain), and atomically record the start of the
+/// current process as an in-flight run until clean exit.
 pub(super) fn evaluate_and_record_boot_history(
     data_root: &Path,
     pid: u32,
@@ -341,10 +445,29 @@ pub(super) fn evaluate_and_record_boot_history(
 
     // A clean manual shutdown resets the crash-loop counter; otherwise keep
     // recent start timestamps so repeated SIGKILL/crash loops trip the guard.
+    // The outcome history below needs no such reset: the 120 s window decays it,
+    // and a manual stop already takes precedence over the drain guard.
     if prev_verdict == "clean" && prev_reason == "manual" {
         recent_starts.clear();
     }
     recent_starts.push(started_at_ms);
+
+    // Retain how the runs inside the window actually ENDED, with their reasons.
+    // `prev_verdict`/`prev_reason` are the settled verdict of the predecessor —
+    // exit evidence, its own clean-shutdown record, or the successor settlement
+    // above — so this records outcomes, never intents, and a run still in flight
+    // contributes nothing.
+    let mut run_outcomes = recent_run_outcomes(&existing, started_at_ms);
+    if prev_verdict != "in_flight" {
+        push_run_outcome(
+            &mut run_outcomes,
+            run_outcome(&prev_last_run, prev_verdict, prev_reason),
+        );
+    }
+    // Stops that keep not finishing: a separate guard, counted from the retained
+    // (reason, recency) outcomes above. It never re-labels a drain timeout as a
+    // crash, and it never loosens the crash gate below.
+    let drain_timeout_repeat = drain_timeout_repeat(&run_outcomes);
 
     // A predecessor that is still running has not crashed, so it never counts
     // toward the crash-loop guard.
@@ -355,17 +478,26 @@ pub(super) fn evaluate_and_record_boot_history(
         "verdict": prev_verdict,
         "reason": prev_reason,
         "restart_storm": restart_storm,
+        // Named separately from `restart_storm` on purpose: a reader (guard JSON,
+        // stderr line, `recentRuns` in the history file) can tell "the engine
+        // keeps crashing" apart from "the engine is asked to stop and keeps not
+        // finishing".
+        DRAIN_TIMEOUT_REPEAT_GUARD: drain_timeout_repeat,
     });
     let pause_guard = tofu_turn_lifecycle::restart_session::pause_reason(&previous_shutdown);
 
-    let next_state = json!({
-        "version": 1,
-        "recentStartMs": recent_starts,
-        // Keep the previous run's record (including any exit evidence a
-        // supervisor or the panic hook persisted) so forensics survive the boot
-        // marker overwrite.
-        "previousRun": prev_last_run,
-        "lastRun": {
+    let mut next_state = Map::new();
+    next_state.insert("version".into(), json!(1));
+    next_state.insert("recentStartMs".into(), json!(recent_starts));
+    // Bounded outcome history, written in the same atomic record write.
+    next_state.insert("recentRuns".into(), Value::Array(run_outcomes));
+    // Keep the previous run's record (including any exit evidence a
+    // supervisor or the panic hook persisted) so forensics survive the boot
+    // marker overwrite.
+    next_state.insert("previousRun".into(), prev_last_run);
+    next_state.insert(
+        "lastRun".into(),
+        json!({
             "pid": pid,
             "startedAtMs": started_at_ms,
             // This run has not ended, so it carries NO verdict and NO reason:
@@ -379,9 +511,9 @@ pub(super) fn evaluate_and_record_boot_history(
             // lifetime.
             "inFlight": true,
             "placeholder": true,
-        }
-    });
-    let _ = write_control_file_atomic(&path, &next_state);
+        }),
+    );
+    let _ = write_control_file_atomic(&path, &Value::Object(next_state));
     pause_guard
 }
 
@@ -427,6 +559,13 @@ pub(super) fn record_clean_shutdown_history(
         .get("recentStartMs")
         .cloned()
         .unwrap_or_else(|| json!([]));
+    // The bounded outcome history must survive a clean exit: the successor boot
+    // is what appends this run's outcome, so wiping the array here would reset
+    // the tally on every restart — exactly the counter the guard must not have.
+    let recent_runs = existing
+        .get("recentRuns")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
     let normalized_reason = match shutdown_reason {
         "manual" | "owner_stop" => "manual",
         other if !other.is_empty() => other,
@@ -435,6 +574,7 @@ pub(super) fn record_clean_shutdown_history(
     let next_state = json!({
         "version": 1,
         "recentStartMs": recent_starts,
+        "recentRuns": recent_runs,
         "lastRun": {
             "pid": pid,
             "startedAtMs": started_at_ms,
@@ -1891,6 +2031,274 @@ mod restart_guard_tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&panic_dir);
+    }
+
+    /// Have the run that just booted at `started_at_ms` be asked to stop without
+    /// finishing the drain.
+    ///
+    /// `record_shutdown_intent` stamps the request at the real clock, so the
+    /// request is then backdated past every drain budget the environment can
+    /// configure (`TOFU_RESTART_DRAIN_MAX_WAIT_S` is clamped to 30 s). No sleep
+    /// and no env seam: the successor must settle this run as
+    /// `clean` / `shutdown_intent_drain_timeout`.
+    fn abandon_drain(dir: &Path, pid: u32, started_at_ms: u64) {
+        restart_forensics::record_shutdown_intent(dir, pid, started_at_ms, "sigterm");
+        let path = dir.join(RESTART_HISTORY_FILE);
+        let mut state: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        state["lastRun"]["shutdownRequestedAtMs"] = json!(now_unix_ms() - 40_000);
+        fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
+    }
+
+    /// Boot, then abandon the drain: one iteration of the hang signature.
+    fn boot_abandoning_drain(dir: &Path, pid: u32, started_at_ms: u64) -> Option<Value> {
+        let guard = evaluate_and_record_boot_history(dir, pid, started_at_ms);
+        abandon_drain(dir, pid, started_at_ms);
+        guard
+    }
+
+    #[test]
+    fn repeated_unfinished_drains_arm_their_own_guard_and_never_the_crash_gate() {
+        let base = 1_700_000_000_000u64;
+        let dir = history_dir("drain-repeat");
+
+        // Three consecutive boots are each asked to stop (SIGTERM) and never
+        // finish draining; the boot that follows each one is the first witness.
+        for index in 0..3u64 {
+            let settled = boot_abandoning_drain(&dir, dead_pid(), base + 5_000 * index);
+            assert!(
+                settled.is_none(),
+                "boot {index} has seen too few unfinished stops to pause: {settled:?}"
+            );
+            assert_eq!(
+                read_run(&dir, "recentRuns").as_array().map(Vec::len),
+                Some(index as usize),
+                "the unfinished stop of boot {index} is only known to its successor"
+            );
+        }
+
+        // The 4th boot settles the 3rd unfinished drain: that is 3 of the last N
+        // runs `clean` / `shutdown_intent_drain_timeout` inside the window.
+        let guard = evaluate_and_record_boot_history(&dir, dead_pid(), base + 15_000)
+            .expect("three unfinished drains in a row must stand automatic resume down");
+        assert_eq!(
+            guard["guard"],
+            json!("drain_timeout_repeat"),
+            "the hang signature gets its own name: {guard}"
+        );
+        let reason = guard["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("asked to stop") && reason.contains("draining"),
+            "the reason must say what actually happened: {reason}"
+        );
+        for forbidden in ["crash", "crash loop"] {
+            assert!(
+                !reason.to_lowercase().contains(forbidden),
+                "a stop that did not finish draining is not a crash, so the reason must not say {forbidden:?}: {reason}"
+            );
+        }
+
+        // The crash gate stays silent: every one of those stops was `clean`, and
+        // the new guard must not be implemented by loosening that exclusion.
+        let settled = read_run(&dir, "previousRun");
+        assert_eq!(settled["verdict"], json!("clean"), "{settled}");
+        assert_eq!(
+            settled["reason"],
+            json!("shutdown_intent_drain_timeout"),
+            "{settled}"
+        );
+        let outcomes = read_run(&dir, "recentRuns");
+        let entries = outcomes.as_array().expect("recentRuns is an array");
+        assert_eq!(entries.len(), 3, "{outcomes}");
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry["verdict"] == json!("clean")
+                    && entry["reason"] == json!("shutdown_intent_drain_timeout")),
+            "the history records the honest reason of each stop: {outcomes}"
+        );
+
+        // Bounded: the array never grows past its cap, however long the loop runs.
+        for index in 4..16u64 {
+            boot_abandoning_drain(&dir, dead_pid(), base + 5_000 * index);
+        }
+        let capped = read_run(&dir, "recentRuns");
+        assert_eq!(
+            capped.as_array().map(Vec::len),
+            Some(MAX_RECENT_RUN_OUTCOMES),
+            "the outcome history must stay bounded: {capped}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn three_completed_planned_stops_arm_no_guard_at_all() {
+        let base = 1_700_000_000_000u64;
+        let dir = history_dir("drain-complete");
+
+        // The legitimate planned restart from tonight's incident: the process is
+        // asked to stop and finishes draining inside its budget, so it is a
+        // plain `clean` / `stopped_for_restart` stop.
+        for index in 0..3u64 {
+            let started = base + 5_000 * index;
+            let pid = dead_pid();
+            let settled = evaluate_and_record_boot_history(&dir, pid, started);
+            assert!(
+                settled.is_none(),
+                "boot {index} pauses nothing: {settled:?}"
+            );
+            restart_forensics::record_shutdown_intent(&dir, pid, started, "sigterm");
+        }
+
+        let guard = evaluate_and_record_boot_history(&dir, dead_pid(), base + 15_000);
+        assert!(
+            guard.is_none(),
+            "a stop that finishes draining is not a hang and arms nothing: {guard:?}"
+        );
+        let settled = read_run(&dir, "previousRun");
+        assert_eq!(settled["verdict"], json!("clean"), "{settled}");
+        assert_eq!(settled["reason"], json!("stopped_for_restart"), "{settled}");
+        let outcomes = read_run(&dir, "recentRuns");
+        let entries = outcomes.as_array().expect("recentRuns is an array");
+        assert_eq!(entries.len(), 3, "{outcomes}");
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry["reason"] == json!("stopped_for_restart")),
+            "no stop is miscounted as a blown drain budget: {outcomes}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_real_sigkill_trio_arms_the_crash_gate_and_not_the_drain_guard() {
+        let base = 1_700_000_000_000u64;
+        let dir = history_dir("sigkill-trio");
+
+        // Three real SIGKILLs mid-drain: each leaves exit evidence, so each run
+        // ends `crash` / `sigkill` and none of them is an unfinished drain.
+        for index in 0..3u64 {
+            let started = base + 5_000 * index;
+            let mut victim = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("sleep 30")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn SIGKILL victim");
+            let pid = victim.id();
+            let settled = evaluate_and_record_boot_history(&dir, pid, started);
+            assert!(
+                settled.is_none(),
+                "boot {index} pauses nothing: {settled:?}"
+            );
+            restart_forensics::record_shutdown_intent(&dir, pid, started, "sigterm");
+            // SAFETY: `kill` with SIGKILL on a child we spawned.
+            let killed = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            assert_eq!(killed, 0, "kill(SIGKILL) must reach the child");
+            let status = victim.wait().expect("wait SIGKILL victim");
+            record_supervised_run_outcome(&dir, pid, started, status);
+            assert_eq!(
+                read_run(&dir, "lastRun")["reason"],
+                json!("sigkill"),
+                "a kill is a crash, not an unfinished stop"
+            );
+        }
+
+        let guard = evaluate_and_record_boot_history(&dir, dead_pid(), base + 15_000)
+            .expect("three SIGKILLed engines in a row must trip the crash gate");
+        assert_eq!(
+            guard["guard"],
+            json!("restart_storm"),
+            "a real crash loop is still the crash gate's business: {guard}"
+        );
+        let reason = guard["reason"].as_str().unwrap_or_default();
+        assert!(
+            !reason.contains("draining"),
+            "a SIGKILL is not an unfinished drain: {reason}"
+        );
+        let outcomes = read_run(&dir, "recentRuns");
+        let entries = outcomes.as_array().expect("recentRuns is an array");
+        assert_eq!(entries.len(), 3, "{outcomes}");
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry["verdict"] == json!("crash")
+                    && entry["reason"] == json!("sigkill")),
+            "the history names the crashes as crashes: {outcomes}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unfinished_drains_outside_the_window_never_arm_the_guard() {
+        let base = 1_700_000_000_000u64;
+
+        // The same three unfinished stops, but old enough that the 120 s window
+        // has already forgotten them: a slow old hang is not a live loop.
+        let seed = |dir: &Path, starts: [u64; 3]| {
+            let entries: Vec<Value> = starts
+                .iter()
+                .map(|started| {
+                    json!({
+                        "startedAtMs": started,
+                        "finishedAtMs": started,
+                        "verdict": "clean",
+                        "reason": restart_forensics::DRAIN_TIMEOUT_REASON,
+                    })
+                })
+                .collect();
+            fs::write(
+                dir.join(RESTART_HISTORY_FILE),
+                serde_json::to_string(&json!({
+                    "version": 1,
+                    // A clean predecessor that is not a manual stop, so neither
+                    // the crash gate nor the manual gate can fire.
+                    "recentStartMs": [base - 2_000],
+                    "recentRuns": entries,
+                    "lastRun": {
+                        "pid": dead_pid(),
+                        "startedAtMs": base - 2_000,
+                        "verdict": "clean",
+                        "reason": "deploy",
+                    },
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+
+        let stale = RESTART_STORM_WINDOW_MS + 60_000;
+        let old_dir = history_dir("drain-stale");
+        seed(
+            &old_dir,
+            [base - stale, base - stale + 1_000, base - stale + 2_000],
+        );
+        let guard = evaluate_and_record_boot_history(&old_dir, dead_pid(), base);
+        assert!(
+            guard.is_none(),
+            "an unfinished stop from outside the window must not pause anything: {guard:?}"
+        );
+        let pruned = read_run(&old_dir, "recentRuns");
+        let entries = pruned.as_array().expect("recentRuns is an array");
+        assert_eq!(
+            entries.len(),
+            1,
+            "only the in-window predecessor survives the prune: {pruned}"
+        );
+        assert_eq!(entries[0]["reason"], json!("deploy"), "{pruned}");
+        let _ = fs::remove_dir_all(&old_dir);
+
+        // The identical three stops inside the window do arm the guard, so it is
+        // recency that kept the stale ones quiet, not a broken count.
+        let fresh_dir = history_dir("drain-fresh");
+        seed(&fresh_dir, [base - 3_000, base - 2_000, base - 1_000]);
+        let guard = evaluate_and_record_boot_history(&fresh_dir, dead_pid(), base)
+            .expect("three unfinished stops inside the window must pause auto-resume");
+        assert_eq!(guard["guard"], json!("drain_timeout_repeat"), "{guard}");
+        let _ = fs::remove_dir_all(&fresh_dir);
     }
 
     #[test]

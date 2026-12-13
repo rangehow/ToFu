@@ -85,12 +85,14 @@ result_large_err = "allow"
 
 [profile.release]
 # Parallel codegen without cross-crate LTO keeps local and managed server
-# rebuilds fast (~20-45s instead of 7+ min) while preserving full opt-level=3
-# runtime performance. Symbol stripping removes ~11 MiB of unstripped debug
-# symbol tables per release binary. Shipping distribution builds can opt into
-# --profile dist.
+# rebuilds fast while preserving full opt-level=3 runtime performance. Matching
+# rustc's incremental 256-CGU granularity eliminates the 16-CGU bottleneck on
+# large workspace crates and many-core hosts (measured 2.8x faster incremental
+# release builds on tofu-project). Symbol stripping removes ~11 MiB of
+# unstripped debug symbol tables per release binary. Shipping distribution
+# builds can opt into --profile dist.
 lto = false
-codegen-units = 16
+codegen-units = 256
 incremental = true
 strip = "symbols"
 

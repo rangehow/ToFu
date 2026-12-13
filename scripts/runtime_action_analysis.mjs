@@ -29,8 +29,7 @@ function filesIn(directory, predicate) {
   return paths.sort();
 }
 
-function sourceFile(sourcePath) {
-  const source = fs.readFileSync(sourcePath, 'utf8');
+function parseSourceFile(sourcePath, source) {
   const scriptKind = sourcePath.endsWith('.tsx')
     ? ts.ScriptKind.TSX
     : sourcePath.endsWith('.ts')
@@ -39,6 +38,10 @@ function sourceFile(sourcePath) {
   return ts.createSourceFile(
     sourcePath, source, ts.ScriptTarget.Latest, true, scriptKind,
   );
+}
+
+function mayDeclareAction(source) {
+  return source.includes('data-tofu-action') || source.includes('tofuAction');
 }
 
 function htmlSourcesIn(directory) {
@@ -143,13 +146,16 @@ export function readRepositoryActionReferences(repositoryRoot) {
   const retainedSourceFiles = filesIn(
     path.join(repositoryRoot, 'frontend/src/runtime/sections'),
     (sourcePath) => sourcePath.endsWith('.js'),
-  ).map(sourceFile);
+  ).flatMap((sourcePath) => {
+    const source = fs.readFileSync(sourcePath, 'utf8');
+    return mayDeclareAction(source) ? [parseSourceFile(sourcePath, source)] : [];
+  });
   const typedSourceFiles = filesIn(
     path.join(repositoryRoot, 'frontend/src'),
     (sourcePath) => sourcePath.endsWith('.ts') || sourcePath.endsWith('.tsx'),
   ).flatMap((sourcePath) => {
     const source = fs.readFileSync(sourcePath, 'utf8');
-    return source.includes('data-tofu-action') ? [sourceFile(sourcePath)] : [];
+    return mayDeclareAction(source) ? [parseSourceFile(sourcePath, source)] : [];
   });
   const rawSources = [
     fs.readFileSync(path.join(repositoryRoot, 'index.html'), 'utf8'),

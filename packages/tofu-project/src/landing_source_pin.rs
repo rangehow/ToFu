@@ -155,14 +155,70 @@ pub fn markers(checkout: &Path) -> ProjectResult<Vec<FixMarker>> {
     Ok(markers)
 }
 
+/// Single-pass walk over `source_identity::inputs`: computes the exact same
+/// SHA-256 fingerprint as `source_identity::fingerprint` while simultaneously
+/// extracting and validating every `// landing-fix:` declaration from `.rs`
+/// files under `packages/tofu-project/src/`.
+fn fingerprint_and_markers(
+    checkout: &Path,
+    paths: &[PathBuf],
+) -> ProjectResult<(String, Vec<FixMarker>)> {
+    use sha2::{Digest, Sha256};
+
+    let src_prefix = Path::new(source_identity::CRATE).join("src");
+    let mut digest = Sha256::new();
+    digest.update(b"tofu-project-landing-source/v1\0");
+    let mut found_markers = Vec::new();
+    for path in paths {
+        let path_bytes = path.as_os_str().as_encoded_bytes();
+        let bytes = std::fs::read(checkout.join(path))
+            .map_err(|error| ProjectError::os(format!("reading {}: {error}", path.display())))?;
+        digest.update((path_bytes.len() as u64).to_le_bytes());
+        digest.update(path_bytes);
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(&bytes);
+        if path.starts_with(&src_prefix)
+            && path.extension().is_some_and(|extension| extension == "rs")
+        {
+            let text = std::str::from_utf8(&bytes).map_err(|error| {
+                ProjectError::os(format!("reading {}: {error}", path.display()))
+            })?;
+            for line in text.lines() {
+                if let Some(marker) = declared(line, path)? {
+                    if !found_markers
+                        .iter()
+                        .any(|known: &FixMarker| known.literal == marker.literal)
+                    {
+                        found_markers.push(marker);
+                    }
+                }
+            }
+        }
+    }
+    Ok((format!("{:x}", digest.finalize()), found_markers))
+}
+
 /// Occurrences of `needle` in `haystack`, counted without overlap.
 pub fn occurrences(haystack: &[u8], needle: &[u8]) -> usize {
     if needle.is_empty() || needle.len() > haystack.len() {
         return 0;
     }
+    if let Ok(text) = std::str::from_utf8(needle) {
+        if let Ok(re) = regex::bytes::Regex::new(&regex::escape(text)) {
+            return re.find_iter(haystack).count();
+        }
+    }
+    let first = needle[0];
     let mut count = 0;
     let mut offset = 0;
     while offset + needle.len() <= haystack.len() {
+        let Some(rel) = haystack[offset..haystack.len() - needle.len() + 1]
+            .iter()
+            .position(|&byte| byte == first)
+        else {
+            break;
+        };
+        offset += rel;
         if haystack[offset..offset + needle.len()] == *needle {
             count += 1;
             offset += needle.len();
@@ -233,9 +289,27 @@ fn named(missing: &[Value]) -> Vec<String> {
 
 /// Refuse to land when this binary cannot contain the checkout's landing fixes.
 ///
-/// Returns the verification record on success; nothing is written on either
-/// path, and a refusal is a [`ProjectError::ToolStale`].
+/// Returns the full diagnostic verification record (including per-fix binary
+/// occurrence counts) on success; nothing is written on either path, and a
+/// refusal is a [`ProjectError::ToolStale`].
 pub fn verify(checkout: &Path, pin: &SourcePin) -> ProjectResult<Value> {
+    verify_inner(checkout, pin, true)
+}
+
+/// Fast operational guard used by `land` and `recover-landing`: skips reading
+/// and scanning `/proc/self/exe` once the single-pass source fingerprint proves
+/// the binary matches the checkout verbatim, while still validating every
+/// declared marker and performing full binary literal verification whenever the
+/// fingerprints differ.
+pub(crate) fn verify_for_operation(checkout: &Path, pin: &SourcePin) -> ProjectResult<Value> {
+    verify_inner(checkout, pin, false)
+}
+
+fn verify_inner(
+    checkout: &Path,
+    pin: &SourcePin,
+    always_scan_binary: bool,
+) -> ProjectResult<Value> {
     let crate_dir = checkout.join(source_identity::CRATE);
     if !source_identity::has_source(checkout) {
         return Ok(json!({
@@ -247,12 +321,20 @@ pub fn verify(checkout: &Path, pin: &SourcePin) -> ProjectResult<Value> {
     }
     let paths = source_identity::inputs(checkout)
         .map_err(|error| ProjectError::os(format!("reading landing source inputs: {error}")))?;
-    let fingerprint = source_identity::fingerprint(checkout, &paths).map_err(|error| {
-        ProjectError::os(format!("fingerprinting landing source inputs: {error}"))
-    })?;
+    let (fingerprint, declared) = fingerprint_and_markers(checkout, &paths)?;
     let built_here = same_directory(&crate_dir, pin.manifest_dir());
     let current = fingerprint == pin.fingerprint;
-    let declared = markers(checkout)?;
+    if current && !always_scan_binary {
+        return Ok(json!({
+            "status": "current",
+            "checkout": checkout.display().to_string(),
+            "embeddedSourceFingerprint": pin.fingerprint,
+            "checkoutSourceFingerprint": fingerprint,
+            "builtFromThisCheckout": built_here,
+            "checked": [],
+            "rebuild": REBUILD,
+        }));
+    }
     let own = own_binary_bytes();
     // A generation match is proof on its own; counts are reported either way so
     // `landing-source-pin` shows what the binary carries without grepping.

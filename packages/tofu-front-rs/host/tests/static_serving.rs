@@ -830,3 +830,109 @@ async fn validator_cache_revalidates_and_invalidates_on_mtime_change() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn gzip_negotiation_caches_compressed_assets_preserves_range_and_skips_fonts() {
+    use flate2::read::GzDecoder;
+    use std::io::Read as _;
+
+    let root = temp_static_dir("gzip");
+    std::fs::create_dir_all(root.join("vite/assets")).unwrap();
+    std::fs::create_dir_all(root.join("fonts")).unwrap();
+    let index_file = root.join("index.html");
+    std::fs::write(&index_file, b"<!doctype html><title>x</title>").unwrap();
+
+    let js_payload = "export const tofu = '数据不出本地，交付逐项可溯源';\n".repeat(120);
+    let font_payload = vec![0x5a_u8; 4096];
+    std::fs::write(
+        root.join("vite/assets/app-gztest.js"),
+        js_payload.as_bytes(),
+    )
+    .unwrap();
+    std::fs::write(root.join("fonts/inter.woff2"), &font_payload).unwrap();
+
+    let address = start_host(root.clone(), index_file).await;
+    let js_path = "/static/vite/assets/app-gztest.js";
+
+    // 1. Gzip request compresses JS dramatically, emits Vary + distinct -gz ETag, and decodes identically.
+    let gz = send_with_headers(address, "GET", js_path, &[("Accept-Encoding", "gzip, br")]).await;
+    assert_eq!(gz.status, 200);
+    assert_eq!(
+        gz.headers.get("content-encoding").map(String::as_str),
+        Some("gzip")
+    );
+    assert_eq!(
+        gz.headers.get("vary").map(String::as_str),
+        Some("Accept-Encoding")
+    );
+    assert!(
+        gz.body.len() * 5 < js_payload.len(),
+        "expected >5x gzip compression on JS"
+    );
+    let gz_etag = gz.headers.get("etag").expect("gz etag").clone();
+    assert!(gz_etag.ends_with("-gz\""), "gz_etag={gz_etag}");
+
+    let mut decoded = String::new();
+    GzDecoder::new(&gz.body[..])
+        .read_to_string(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, js_payload);
+
+    // 2. HEAD parity with Accept-Encoding: gzip matches exact compressed Content-Length and -gz ETag.
+    let gz_head = send_with_headers(address, "HEAD", js_path, &[("Accept-Encoding", "gzip")]).await;
+    assert_eq!(gz_head.status, 200);
+    assert!(gz_head.body.is_empty());
+    assert_eq!(
+        gz_head.headers.get("content-encoding").map(String::as_str),
+        Some("gzip")
+    );
+    assert_eq!(
+        gz_head.headers.get("content-length"),
+        gz.headers.get("content-length")
+    );
+    assert_eq!(gz_head.headers.get("etag"), Some(&gz_etag));
+
+    // 3. Conditional 304 matches the -gz ETag immediately.
+    let gz_304 = send_with_headers(
+        address,
+        "GET",
+        js_path,
+        &[("Accept-Encoding", "gzip"), ("If-None-Match", &gz_etag)],
+    )
+    .await;
+    assert_eq!(gz_304.status, 304);
+    assert!(gz_304.body.is_empty());
+
+    // 4. Explicit gzip;q=0 refuses compression and serves raw bytes.
+    let refused =
+        send_with_headers(address, "GET", js_path, &[("Accept-Encoding", "gzip;q=0")]).await;
+    assert_eq!(refused.status, 200);
+    assert!(!refused.headers.contains_key("content-encoding"));
+    assert_eq!(refused.body, js_payload.as_bytes());
+
+    // 5. Range request with Accept-Encoding: gzip always serves exact raw byte slice (206).
+    let ranged = send_with_headers(
+        address,
+        "GET",
+        js_path,
+        &[("Accept-Encoding", "gzip"), ("Range", "bytes=0-15")],
+    )
+    .await;
+    assert_eq!(ranged.status, 206);
+    assert!(!ranged.headers.contains_key("content-encoding"));
+    assert_eq!(ranged.body.as_slice(), &js_payload.as_bytes()[..16]);
+
+    // 6. Already-compressed WOFF2 font is never re-compressed.
+    let font = send_with_headers(
+        address,
+        "GET",
+        "/static/fonts/inter.woff2",
+        &[("Accept-Encoding", "gzip")],
+    )
+    .await;
+    assert_eq!(font.status, 200);
+    assert!(!font.headers.contains_key("content-encoding"));
+    assert_eq!(font.body, font_payload);
+
+    let _ = std::fs::remove_dir_all(root);
+}

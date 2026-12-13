@@ -7315,6 +7315,7 @@
   "world.empty.activating": "起動中…",
   "world.empty.openPaper": "論文・研究スタジオ",
   "world.empty.connectSubs": "AIサブスクリプションを接続",
+  "world.empty.subtitle": "ローカル完結の24時間AIチーム — WeChat・WeCom・Feishuから指示し、検証済みの成果物を出力。",
   "welcome.studio.deliverableTitle": "検証済み成果物スタジオ",
   "welcome.studio.deliverablePrompt": "検証済み成果物を作成してください（論文査読・引用監査 / Morph PPTX / 解説動画 / リサーチレポート）：\nテーマと目標：",
   "settings.tabEdition": "エディションとライセンス",

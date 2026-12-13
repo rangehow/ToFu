@@ -7315,6 +7315,7 @@
   "world.empty.activating": "Запуск…",
   "world.empty.openPaper": "Студия статей и исследований",
   "world.empty.connectSubs": "Подключить ИИ-подписки",
+  "world.empty.subtitle": "Локальная ИИ-команда 24/7 — управление из WeChat, WeCom или Feishu с проверяемыми результатами.",
   "welcome.studio.deliverableTitle": "Проверенные результаты",
   "welcome.studio.deliverablePrompt": "Запустите проверенный результат (рецензирование и аудит цитат / Morph PPTX / видеообзор / исследовательский отчёт):\nТема и цель:",
   "settings.tabEdition": "Редакция и лицензия",

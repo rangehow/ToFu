@@ -4804,12 +4804,14 @@ function _planQuotaToStatusQuota(planQuota) {
   var rolling = planQuota.windows.find(function(w) { return w && w.name === 'rolling'; });
   var weekly = planQuota.windows.find(function(w) { return w && w.name === 'weekly'; });
   var primary = rolling || planQuota.windows[0];
-  var secondary = weekly || (planQuota.windows.length > 1 && planQuota.windows[1] !== primary ? planQuota.windows[1] : null);
+  var secondary = (weekly && weekly !== primary)
+    ? weekly
+    : (planQuota.windows.find(function(w) { return w && w !== primary; }) || null);
   if (primary) {
     out.primary = {
       used_percent: Number(primary.used_percent),
       remaining_percent: Number(primary.remaining_percent),
-      window_minutes: primary.name === 'weekly' ? 10080 : 300,
+      window_minutes: Number(primary.window_minutes) || (primary.name === 'weekly' ? 10080 : 300),
       resets_at: primary.resets_at || null,
     };
   }
@@ -4817,7 +4819,7 @@ function _planQuotaToStatusQuota(planQuota) {
     out.secondary = {
       used_percent: Number(secondary.used_percent),
       remaining_percent: Number(secondary.remaining_percent),
-      window_minutes: secondary.name === 'rolling' ? 300 : 10080,
+      window_minutes: Number(secondary.window_minutes) || (secondary.name === 'rolling' ? 300 : 10080),
       resets_at: secondary.resets_at || null,
     };
   }
@@ -4864,9 +4866,13 @@ function _renderOAuthQuota(provider, quota, authenticated, refreshing) {
     return;
   }
   var rows = [];
+  var seenWindows = {};
   ['primary', 'secondary'].forEach(function(name) {
     var win = quota[name];
     if (!win || !Number.isFinite(Number(win.remaining_percent))) return;
+    var dedupeKey = String(win.window_minutes || '') + '|' + String(win.resets_at || '') + '|' + String(win.remaining_percent);
+    if (seenWindows[dedupeKey]) return;
+    seenWindows[dedupeKey] = true;
     var remaining = Math.max(0, Math.min(100, Number(win.remaining_percent)));
     var fillClass = _oauthQuotaFillClass(remaining);
     var label = _oauthQuotaWindowLabel(win.window_minutes);

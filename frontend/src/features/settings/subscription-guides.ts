@@ -40,12 +40,12 @@ const GUIDES: Record<string, SubscriptionGuideSpec> = {
     docsUrl: 'https://help.openai.com/en/articles/9793128-what-is-chatgpt-pro',
     stepsZh: [
       '若本机已登录 Codex CLI，可直接在下方「一键复用本机登录」，无需重新授权。',
-      '也可点击「连接 ChatGPT」浏览器授权，或在远程服务器上使用「设备码登录」。',
+      '也可点击「登录 ChatGPT」浏览器授权，或在远程服务器上使用「设备码登录」。',
       '连接后自动同步可用模型并拉取 5 小时 / 7 天实时额度；可在「账号」区添加多个账号切换。',
     ],
     stepsEn: [
       'If Codex CLI is already signed in on this host, reuse the local login in one click.',
-      'Or click Connect ChatGPT for browser OAuth, or Device Code Login on remote servers.',
+      'Or click Login ChatGPT for browser OAuth, or Device Code Login on remote servers.',
       'Models and live 5h/7d usage windows sync automatically; add extra accounts under Accounts.',
     ],
     tipZh: '若订阅额度临时耗尽，可在底部配置「API 增金」自动无缝接力 OpenAI API 余额。',
@@ -62,12 +62,12 @@ const GUIDES: Record<string, SubscriptionGuideSpec> = {
     quotaCapability: 'live_api',
     docsUrl: 'https://support.claude.com/en/articles/11049741-what-is-the-max-plan',
     stepsZh: [
-      '点击上方「连接 Claude」，在弹出的 Anthropic 官方授权页登录你的 Pro / Max / Ultra 账号。',
+      '点击上方「登录 Claude」，在弹出的 Anthropic 官方授权页登录你的 Pro / Max / Ultra 账号。',
       '授权完成后会自动回调；若页面显示授权码，将其粘贴到下方输入框并点击「继续」。',
       '连接后自动拉取 5 小时与 7 天实时额度窗口，并开启 Claude 模型路由。',
     ],
     stepsEn: [
-      'Click Connect Claude and sign in with your Anthropic Pro, Max, or Ultra account.',
+      'Click Login Claude and sign in with your Anthropic Pro, Max, or Ultra account.',
       'Authorization returns automatically; if a code is shown, paste it into the box and submit.',
       'Live 5h and 7d quota meters and Claude model routes activate automatically.',
     ],
@@ -76,8 +76,8 @@ const GUIDES: Record<string, SubscriptionGuideSpec> = {
   },
   antigravity: {
     provider: 'antigravity',
-    nameZh: 'Antigravity (Google)',
-    nameEn: 'Antigravity (Google)',
+    nameZh: 'Antigravity',
+    nameEn: 'Antigravity',
     summaryZh: '通过本机官方 agy CLI 复用 Google AI Plus / Pro / Ultra 会话',
     summaryEn: 'Connects Google AI Plus / Pro / Ultra via official local agy CLI',
     priceHintZh: '$4.99/月起',
@@ -86,8 +86,8 @@ const GUIDES: Record<string, SubscriptionGuideSpec> = {
     docsUrl: 'https://antigravity.google',
     stepsZh: [
       '首次打开时 Tofu 会自动检测并安装官方 Antigravity CLI（agy）。',
-      '点击「连接 Google」在浏览器完成官方授权，凭据仅保存在本机系统钥匙串中。',
-      '连接成功后点击「刷新模型」同步最新 Gemini / Claude 模型，并在模型列表直接调用。',
+      '点击「登录 Google」在浏览器完成官方授权，凭据仅保存在本机系统钥匙串中。',
+      '连接成功后点击「刷新模型列表」同步最新 Gemini / Claude 模型，并在模型列表直接调用。',
     ],
     stepsEn: [
       'Tofu automatically checks for and installs the official Antigravity CLI (agy).',

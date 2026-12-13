@@ -2035,6 +2035,7 @@ pub(crate) async fn handle(
                 ));
             }
             routes.oauth_flows.cancel(owner_id, &provider);
+            routes.oauth_live_quota.invalidate(owner_id, &provider);
             if let Some(ctx) = principal {
                 if super::oauth::can_use_host_oauth_files(routes, ctx) {
                     let path = routes

@@ -344,6 +344,7 @@ impl DeviceAttempt {
 pub(super) async fn logout(routes: &NativeRoutes, owner: i64) -> Result<(), Failure> {
     routes.oauth_device.cancel();
     routes.oauth_flows.cancel(owner, "codex");
+    routes.oauth_live_quota.invalidate(owner, "codex");
     let config = routes.config_dir();
     let mode = routes.auth_mode_provider.clone();
     tokio::task::spawn_blocking(move || {

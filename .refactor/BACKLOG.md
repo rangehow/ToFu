@@ -1,0 +1,158 @@
+# AI-Native Refactoring Backlog
+
+> Execution order: **P0 (Real Defects & Red Baseline)** -> **P1 (Bottom-Up L0 -> L5 Structural Refactoring, Dedup, Locality, Characterization Tests & AGENTS.md Navigation)** -> **P2 (Extended / Peer-Contended Cleanup)**.
+>
+> Status lifecycle: `[TODO]` -> `[IN_PROGRESS]` -> `[DONE] <commit>` (or `[BLOCKED]` -> `.refactor/BLOCKED.md`).
+
+---
+
+## P0 — Real Defects, Red Baseline Tests, Static Warnings & Dead-Code Audit
+
+- [ ] **[TODO] P0-01: Fix `tests/deploy_receipt_reverify.test.cjs` (restore `make test-frontend` to 100% GREEN)**
+  - **Target**: `tests/deploy_receipt_reverify.test.cjs`
+  - **Action**: Update the fixture's `execution-service.json` and stub `DEPLOY_RECEIPT_PROC_ROOT` so live engine identity provides measured `executableSha256` + `executableMeasuredBy: "proc-self-exe"` + matching `processStartTime` ticks required by `d3ac12bf8`; add explicit regression assertion verifying plan-only `binarySha256` without `executableSha256` is refused at gate `engine-identity`.
+  - **Verify**: `node --test tests/deploy_receipt_reverify.test.cjs && make test-frontend`
+
+- [ ] **[TODO] P0-02: Eliminate all workspace `cargo clippy --workspace --all-targets` warnings (2 -> 0)**
+  - **Target**: `packages/tofu-resource-fabric/src/cloud_drive.rs`, `packages/tofu-front-rs/host/src/routes/resources_hub.rs`
+  - **Action**: Replace manual no-op `RawWaker` implementation with `std::task::Waker::noop()` in `cloud_drive.rs` tests; remove redundant `.into_iter()` in `resources_hub.rs`.
+  - **Verify**: `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` (or verify 0 warnings on `make clippy`)
+
+- [ ] **[TODO] P0-03: Audit all 18 `#[allow(dead_code)]` / `#[allow(unused*)]` sites**
+  - **Target**: `packages/tofu-manager/src/lockstatus.rs`, `packages/tofu-db/src/certification_matrix.rs`, `packages/tofu-front-rs/host/src/routes/{fernet.rs,translate_agents_ext.rs}`, `packages/tofu-core-rs/src/engine/tools/web_evidence.rs`, `packages/tofu-db/src/turn/projection_residency.rs`, `.refactor/NEEDS_HUMAN_REVIEW.md`
+  - **Action**: Statically prove reachability for all 18 sites; delete 100%-unreachable private dead code/fields (`listener_pids_procfs`, unused fields/helpers where verified), keep legitimate RAII/shared-include guards, and document any dynamic/serde/uncertain items (such as `projection_residency::forget_prefix` and `MediaPricing.currency`) in `.refactor/NEEDS_HUMAN_REVIEW.md`.
+  - **Verify**: `cargo clippy --workspace --all-targets --locked --offline && cargo test --locked --offline -p tofu-manager -p tofu-db -p tofu-front-host`
+
+- [ ] **[TODO] P0-04: Fix baseline Rust test failures in `tofu-db`**
+  - **Target**: `packages/tofu-db/tests/online_gc_process.rs`, `packages/tofu-db/src/{server,turn,turn_projection_segments,turn_search_projection_recovery,engine_adoption_tests}*`
+  - **Action**: Merge latest `main` first; diagnose and resolve every remaining deterministic failure across `online_gc_process` and `tofu-db::lib` (fixing real code defects or stale strict assertions where contracts evolved legitimately, never weakening/skipping assertions).
+  - **Verify**: `make test-tofudb`
+
+- [ ] **[TODO] P0-05: Fix baseline Rust test failures in `tofu-front-host` and `tofu-core-rs`**
+  - **Target**: `packages/tofu-front-rs/host/tests/{conversation_sse.rs,project_dispatch_dag.rs}`, `packages/tofu-core-rs/tests/{engine_streaming_and_tools.rs,engine_resident_serve.rs}`, `packages/tofu-core-rs/src/engine/`
+  - **Action**: Merge latest `main` first (incorporating peer auth/resident fixes); diagnose and fix every remaining deterministic failure in `host::conversation_sse`, `host::project_dispatch_dag`, `tofu-core-rs::lib`, `engine_streaming_and_tools`, and `engine_resident_serve`.
+  - **Verify**: `make test-api-core && make test-engine`
+
+- [ ] **[TODO] P0-06: Fix baseline Rust test failures in `tofu-server`**
+  - **Target**: `packages/tofu-server/src/opencode_install.rs`, `packages/tofu-server/tests/{server_binary.rs,golden_streaming_e2e.rs,storage_backed_route.rs}` and underlying SQL sidecar/route owners
+  - **Action**: Merge latest `main` first; fix the `opencode_install.rs` process-spawn boundary failure, `golden_streaming_e2e` drift/regression, `antigravity_verify` host-PATH leakage (`opencode` binary), and `storage_backed_route` SQL sidecar/route failures until `make test-server` passes 100%.
+  - **Verify**: `make test-server`
+
+---
+
+## P1 — Bottom-Up AI-Native Structural Refactoring (L0 -> L5, Frontend, Tests & Navigation)
+
+- [ ] **[TODO] P1-01: Consolidate duplicated `constant_time_eq`, `python_float_repr`, `sha256_hex`, and `truncate_chars` into `tofu-bytes-util` (L0)**
+  - **Target**: `packages/tofu-bytes-util/src/lib.rs` and callers in `tofu-oauth`, `tofu-knowledge-studio`, `tofu-core-utils`, `tofu-paper`, `tofu-research`, `tofu-mcp`, `tofu-sql-authority`, `tofu-core-rs`, `tofu-front-host`, `tofu-resource-fabric`, `tofu-contracts`
+  - **Action**: Add audited `constant_time_eq` and `python_float_repr` to `tofu-bytes-util` with thorough characterization tests; replace duplicate crate-local copies across crates already depending on `tofu-bytes-util` (keeping `tofu-contracts` leaf dependency invariant intact per `make architecture-check`).
+  - **Verify**: `make architecture-check && cargo test --locked --offline -p tofu-bytes-util -p tofu-oauth -p tofu-knowledge-studio -p tofu-core-utils -p tofu-paper -p tofu-research -p tofu-mcp -p tofu-sql-authority -p tofu-resource-fabric`
+
+- [ ] **[TODO] P1-02: Remove redundant workspace-covered `#[allow(clippy::too_many_arguments / result_large_err / type_complexity)]` clutter**
+  - **Target**: `packages/tofu-front-rs/host/src/**` and sibling crates inheriting `[lints] workspace = true`
+  - **Action**: Strip redundant per-function `#[allow(clippy::too_many_arguments)]`, `#[allow(clippy::result_large_err)]`, and `#[allow(clippy::type_complexity)]` attributes where `[workspace.lints.clippy]` already covers them, improving code SNR without relaxing any lint.
+  - **Verify**: `cargo clippy --workspace --all-targets --locked --offline && make fmt`
+
+- [ ] **[TODO] P1-03: Decompose `packages/tofu-resource-fabric/src/cloud_drive.rs` (5,423 LOC, L0)**
+  - **Target**: `packages/tofu-resource-fabric/src/cloud_drive/`
+  - **Action**: Split into cohesive semantic submodules (`mod.rs`, `types.rs`, `encoding.rs`, provider-specific modules, and `tests.rs`) preserving all public re-exports and keeping every production module well under 800 LOC.
+  - **Verify**: `cargo test --locked --offline -p tofu-resource-fabric && make architecture-check`
+
+- [ ] **[TODO] P1-04: Decompose `packages/tofu-conversation-sync/src/command_policy.rs` (3,240 LOC, L0)**
+  - **Target**: `packages/tofu-conversation-sync/src/command_policy/`
+  - **Action**: Split into cohesive semantic submodules (`mod.rs`, `turn_creation.rs`, `execute_plan.rs`, `file_changes.rs`, `guidance_resume.rs`, `attempt_dispatch.rs`, `tests.rs`) with all public functions re-exported from `command_policy`.
+  - **Verify**: `cargo test --locked --offline -p tofu-conversation-sync && make architecture-check`
+
+- [ ] **[TODO] P1-05: Decompose `packages/tofu-harness-index/src/vector.rs` (3,138 LOC, L0)**
+  - **Target**: `packages/tofu-harness-index/src/vector/`
+  - **Action**: Split into cohesive semantic submodules (`mod.rs`, `metrics.rs`, `quantization.rs`, `codec.rs`, `hnsw.rs`, `tests.rs`) preserving zero-unsafe, deterministic replay, SQ8 parity, and SIMD performance.
+  - **Verify**: `make test-harness-index && make architecture-check`
+
+- [ ] **[TODO] P1-06: Decompose `packages/tofu-project/src/delete_guard.rs` (5,299 LOC, L1)**
+  - **Target**: `packages/tofu-project/src/delete_guard/`
+  - **Action**: Split into cohesive semantic submodules (`mod.rs`, `syntax.rs`, `values.rs`, `expansion.rs`, `shell_state.rs`, `analyzer.rs`, `tests.rs`) preserving every delete-guard invariant.
+  - **Verify**: `make test-project && make architecture-check`
+
+- [ ] **[TODO] P1-07: Decompose `packages/tofu-storage-client/src/sql_session.rs` (4,261 LOC) & `policy.rs` inline tests (L1)**
+  - **Target**: `packages/tofu-storage-client/src/sql_session/`, `packages/tofu-storage-client/src/policy/`
+  - **Action**: Split `sql_session.rs` by semantic concern (connection/auth, framing/protocol, query/command dispatch, turn/conversation operations, tests) and move `policy.rs` inline tests (504 LOC) into sibling `tests.rs`.
+  - **Verify**: `cargo test --locked --offline -p tofu-storage-client && make architecture-check`
+
+- [ ] **[TODO] P1-08: Decompose `packages/tofu-search/rust/src/http_fetch.rs` (4,340 LOC, L1)**
+  - **Target**: `packages/tofu-search/rust/src/http_fetch/`
+  - **Action**: Split into cohesive semantic submodules (URL/SSRF safety policy, HTTP client/request/redirect handling, body decoding/charset, extraction/caching, tests).
+  - **Verify**: `cargo test --locked --offline -p tofu-search-native && make architecture-check`
+
+- [ ] **[TODO] P1-09: Decompose `packages/tofu-memory/src/project_memory/mod.rs` (3,036 LOC) & `contracts.rs` inline tests (L1)**
+  - **Target**: `packages/tofu-memory/src/project_memory/`, `packages/tofu-memory/src/contracts/`
+  - **Action**: Split `project_memory/mod.rs` into domain submodules (types/records, store/persistence, query/search, state/rules, sync/compaction, tests) and extract inline tests from `contracts.rs`.
+  - **Verify**: `cargo test --locked --offline -p tofu-memory && make architecture-check`
+
+- [ ] **[TODO] P1-10: Decompose `packages/tofu-xtask/src/tofudb_ir.rs` (4,361 LOC) & `ship.rs` (3,139 LOC) (L1)**
+  - **Target**: `packages/tofu-xtask/src/tofudb_ir/`, `packages/tofu-xtask/src/ship/`
+  - **Action**: Split `tofudb_ir.rs` (schema model, Rust IR codegen, validation, tests) and `ship.rs` (planner, verify-live harness, ship execution/rollback, probes, tests) into clean semantic submodules.
+  - **Verify**: `cargo test --locked --offline -p tofu-xtask && make contracts-check && make architecture-check`
+
+- [ ] **[TODO] P1-11: Extract massive inline `#[cfg(test)]` blocks across L0–L2 files whose prod code is already <=800 LOC**
+  - **Target**: ~20+ files across `tofu-channels-router`, `tofu-node`, `tofu-oauth`, `tofu-tasks`, `tofu-runtime-ops`, `tofu-cli`, `tofu-mcp`, `tofu-resource-fabric`, `tofu-db` (excluding peer-contended files)
+  - **Action**: Move inline `#[cfg(test)] mod tests { ... }` (>250 LOC) into sibling `tests.rs` files (`#[cfg(test)] mod tests;`) so production source files fit cleanly in <=800 LOC for single-read LLM comprehension.
+  - **Verify**: `cargo test --locked --offline -p tofu-channels-router -p tofu-node -p tofu-oauth -p tofu-tasks -p tofu-runtime-ops -p tofu-cli -p tofu-mcp -p tofu-resource-fabric -p tofu-db && make architecture-check`
+
+- [ ] **[TODO] P1-12: Decompose `packages/tofu-db/src/semantic_executor/compile_domains.rs` (8,080 LOC — #1 largest prod file, L2)**
+  - **Target**: `packages/tofu-db/src/semantic_executor/compile_domains/`
+  - **Action**: Split into per-domain submodules (`mod.rs`, `artifacts.rs`, `records.rs`, `projects_logs.rs`, `paper.rs`, `research_knowledge.rs`, `scheduler_timers.rs`, `orchestration_swarm.rs`, and remaining domain compilers in lines 4500–8080) keeping each module cohesive and <800 LOC.
+  - **Verify**: `make test-tofudb && make architecture-check`
+
+- [ ] **[TODO] P1-13: Decompose `tofu-channels-router/src/channels/outbox.rs` (3,107 LOC), `tofu-node/src/commands/project.rs` (3,823 LOC), and `tofu-cli/src/ctl.rs` (2,982 LOC) (L2)**
+  - **Target**: `packages/tofu-channels-router/src/channels/outbox/`, `packages/tofu-node/src/commands/project/`, `packages/tofu-cli/src/ctl/`
+  - **Action**: Split each monolith into semantic domain submodules plus sibling `tests.rs`.
+  - **Verify**: `cargo test --locked --offline -p tofu-channels-router -p tofu-node -p tofu-cli && make architecture-check`
+
+- [ ] **[TODO] P1-14: Decompose `tofu-sql-authority/src/maintenance_deep_clean.rs` (3,607 LOC) and `tofu-manager/src/http.rs` (3,134 LOC) (L1–L2)**
+  - **Target**: `packages/tofu-sql-authority/src/maintenance_deep_clean/`, `packages/tofu-manager/src/http/`
+  - **Action**: Split into semantic submodules (planning/scan, SQLite/Postgres execution, verification/reporting; HTTP router, health/status, restart/reload, certification/admin endpoints, tests).
+  - **Verify**: `make test-sql-authority && cargo test --locked --offline -p tofu-manager && make architecture-check`
+
+- [ ] **[TODO] P1-15: Decompose `tofu-front-host` route monoliths: `routes/resources_hub.rs` (3,200 LOC), `routes/devices.rs` (4,102 LOC), and `routes/router.rs` (5,182 LOC) (L3)**
+  - **Target**: `packages/tofu-front-rs/host/src/routes/{resources_hub,devices,router}/`
+  - **Action**: Split each monolithic route module into cohesive domain submodules (dispatch, per-resource handlers, payload validation/mappers, tests) while keeping O(1) prefix dispatcher contracts unchanged.
+  - **Verify**: `make test-api-core && make architecture-check`
+
+- [ ] **[TODO] P1-16: Decompose `tofu-core-rs` & `tofu-server` tool/execution monoliths: `tools/web.rs` (4,775 LOC), `tools/router_channel_watchdog.rs` (4,774 LOC), and `native_execution.rs` (4,548 LOC) (L3–L5)**
+  - **Target**: `packages/tofu-core-rs/src/engine/tools/{web,router_channel_watchdog}/`, `packages/tofu-server/src/native_execution/`
+  - **Action**: Split each monolith into cohesive semantic submodules plus sibling `tests.rs`, checking latest `main` beforehand to avoid peer conflicts.
+  - **Verify**: `make test-engine && make test-server && make architecture-check`
+
+- [ ] **[TODO] P1-17: Decompose oversized TypeScript modules in `frontend/src/` (>1,000 LOC)**
+  - **Target**: `frontend/src/features/settings/database.ts` (1,416), `frontend/src/features/paper/report-runtime.ts` (1,365), `frontend/src/conversation/presentation/tool-result-presentation.ts` (1,343), `frontend/src/features/world/scene.ts` (1,326), `frontend/src/conversation/ui/surface-engine.ts` (1,197), `frontend/src/features/skills/panel.ts` (1,160), `frontend/src/core/conversation-sync.ts` (1,016)
+  - **Action**: Split each oversized `.ts` file into focused <=500–600 LOC sibling modules while keeping existing entry-point re-exports intact and running `npm run generate:frontend-map` if needed.
+  - **Verify**: `make test-frontend`
+
+- [ ] **[TODO] P1-18: Add deterministic characterization & contract-boundary tests for low-density core modules**
+  - **Target**: `packages/tofu-bytes-util`, `packages/tofu-turn-lifecycle`, `packages/tofu-orchestration`, `packages/tofu-scheduler`, `packages/tofu-search/rust`
+  - **Action**: Add fast (<1s) unit characterization tests covering edge cases, boundary validation, serialization round-trips, and error paths so future AI edits receive instant deterministic feedback.
+  - **Verify**: `cargo test --locked --offline -p tofu-bytes-util -p tofu-turn-lifecycle -p tofu-orchestration -p tofu-scheduler -p tofu-search-native`
+
+- [ ] **[TODO] P1-19: Build & verify complete AI-Readiness Indexing (`AGENTS.md` navigation layer)**
+  - **Target**: Root `AGENTS.md`, missing crate guides (`packages/tofu-harness-index/AGENTS.md`, `packages/tofu-memory/AGENTS.md`, `packages/tofu-node/AGENTS.md`, `packages/tofu-resource-fabric/AGENTS.md`), 10 massive Rust subtree guides (`packages/tofu-front-rs/host/src/routes/AGENTS.md`, `packages/tofu-core-rs/src/engine/AGENTS.md`, `packages/tofu-sql-authority/src/ops/AGENTS.md`, `packages/tofu-db/src/turn/AGENTS.md`, `packages/tofu-db/src/semantic_executor/AGENTS.md`, `packages/tofu-media-studio/src/motion/AGENTS.md`, `packages/tofu-media-studio/src/slides/AGENTS.md`, `packages/tofu-research/src/research/AGENTS.md`, `packages/tofu-contracts/src/route_registry/AGENTS.md`, `packages/tofu-node/src/commands/AGENTS.md`), updated `docs/PACKAGE_MAP.md` (`make package-map`)
+  - **Action**: Write concise, high-SNR `AGENTS.md` guides (scope/boundaries, 1-hop entry map, core data flow, invariants, verified build/test commands); update existing crate `AGENTS.md` files for all decomposed modules; execute every documented command and run `make package-map-check && make docs-paths-check`.
+  - **Verify**: `make package-map-check && make docs-paths-check && make fmt`
+
+---
+
+## P2 — Extended Decomposition & Lower-Priority Cleanup (Post-Peer Convergence)
+
+- [ ] **[TODO] P2-01**: Decompose peer-active `tofu-db` core monoliths (`entity.rs`, `block.rs`, `engine.rs`, `turn/mutations.rs`, `turn/attempts.rs`, `turn/ledger_ops.rs`) after wave4a lands.
+  - **Target**: `packages/tofu-db/src/`
+  - **Verify**: `make test-tofudb && make architecture-check`
+- [ ] **[TODO] P2-02**: Decompose peer-active `tofu-core-rs` monoliths (`serve/execute_job.rs`, `session.rs`, `provider_wire.rs`, `tools/coordination_runtime.rs`, `tools/ptc_runtime.rs`) after Tranche 2 & Wave 3 land.
+  - **Target**: `packages/tofu-core-rs/src/engine/`
+  - **Verify**: `make test-engine && make architecture-check`
+- [ ] **[TODO] P2-03**: Decompose `browser_extension/background.js` (6,350 LOC) and `scripts/deploy_{local,receipt}.sh` (2,076 / 2,357 LOC) into modular components with full contract probe / Node test coverage.
+  - **Target**: `browser_extension/`, `scripts/`
+  - **Verify**: `make test-frontend`
+- [ ] **[TODO] P2-04**: Decompose remaining `packages/tofu-paper/src/{build_ops,research_pipeline,tex_diagnostics}.rs` and `packages/tofu-project/src/{git_lanes_engine,git_landing_engine}.rs` monoliths.
+  - **Target**: `packages/tofu-paper/src/`, `packages/tofu-project/src/`
+  - **Verify**: `cargo test --locked --offline -p tofu-paper -p tofu-project && make architecture-check`
+- [ ] **[TODO] P2-05**: Extract remaining ~50 inline `#[cfg(test)]` blocks from 800–1,500 LOC files across `tofu-db`, `tofu-core-rs`, and `tofu-front-host` to push production file median even lower.
+  - **Target**: `packages/tofu-db/src/`, `packages/tofu-core-rs/src/`, `packages/tofu-front-rs/host/src/`
+  - **Verify**: `make test-full`

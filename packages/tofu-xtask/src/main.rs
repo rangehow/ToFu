@@ -70,6 +70,7 @@ mod policy_and_abi;
 mod project_contracts;
 mod retired_tests;
 mod schema_ts;
+mod ship;
 mod storage_and_replay;
 mod storage_operations;
 mod storage_v2;
@@ -468,6 +469,12 @@ fn run() -> Result<ExitCode, String> {
     }
     if args.first().is_some_and(|arg| arg == "test-behavior") {
         return test_behavior::run(&args[1..], &resolve_root(explicit)?);
+    }
+    if args.first().is_some_and(|arg| arg == "ship") {
+        return ship::run_ship(&args[1..], &resolve_root(explicit)?);
+    }
+    if args.first().is_some_and(|arg| arg == "verify-live") {
+        return ship::run_verify_live(&args[1..], &resolve_root(explicit)?);
     }
     let command = parse_args(&args)?;
     let root = resolve_root(explicit)?;

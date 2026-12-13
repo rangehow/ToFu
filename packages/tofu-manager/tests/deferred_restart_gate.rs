@@ -470,7 +470,11 @@ fn a_front_door_that_cannot_be_read_does_not_hide_the_engines_count() {
     );
     // An unbound port is a *refusal*, which is positive proof and still not a
     // count: the engine's five attempts outrank it either way.
-    assert_eq!(decision.front_door_at_start, FrontDoorProof::Refused, "{decision:?}");
+    assert_eq!(
+        decision.front_door_at_start,
+        FrontDoorProof::Refused,
+        "{decision:?}"
+    );
     assert_eq!(decision.engine_at_start, Some(5), "{decision:?}");
     assert_eq!(decision.outcome, "deadline", "{decision:?}");
     assert!(!decision.settles_quietly(), "{decision:?}");
@@ -485,7 +489,11 @@ fn a_front_door_that_cannot_be_read_does_not_hide_the_engines_count() {
         Duration::from_millis(20),
         || Server::observe_sources(true, broken_front, &record),
     );
-    assert_eq!(broken.front_door_at_start, FrontDoorProof::Unknown, "{broken:?}");
+    assert_eq!(
+        broken.front_door_at_start,
+        FrontDoorProof::Unknown,
+        "{broken:?}"
+    );
     assert_eq!(broken.engine_at_start, Some(5), "{broken:?}");
     assert_eq!(broken.outcome, "deadline", "{broken:?}");
     assert!(!broken.settles_quietly(), "{broken:?}");

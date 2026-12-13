@@ -1364,3 +1364,183 @@ pub fn fallback_page_data(
         "elements": elements,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legibility_floor_detection_and_raise_lift_explicit_inherited_and_inline_sizes() {
+        let theme = json!({
+            "textStyles": {
+                "caption": {"fontSize": 11},
+                "body": {"fontSize": 18}
+            }
+        });
+        let page = json!({
+            "elements": [
+                {
+                    "elementId": "cap",
+                    "elementType": "text",
+                    "bounds": [40, 660, 400, 30],
+                    "content": {"style": "$caption", "text": "Footnote"}
+                },
+                {
+                    "elementId": "inline-small",
+                    "elementType": "text",
+                    "bounds": [40, 200, 400, 80],
+                    "content": {
+                        "style": "$body",
+                        "text": "<p>Normal <span style=\"font-size:10.5px\">tiny</span></p>"
+                    }
+                }
+            ]
+        });
+
+        let findings = legibility_findings(1280, &theme, page["elements"].as_array().unwrap());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].contains("14px"), "{}", findings[0]);
+        assert!(
+            findings[0].contains("cap") && findings[0].contains("inline-small"),
+            "{}",
+            findings[0]
+        );
+
+        let raised = raise_to_legibility_floor_data(1280, &theme, &page);
+        assert_eq!(raised["changed"], json!(true));
+        let updated = &raised["data"];
+        assert_eq!(updated["elements"][0]["content"]["fontSize"], json!(14.0));
+        assert!(
+            updated["elements"][1]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("font-size:14px"),
+            "{updated}"
+        );
+        // After raising, no legibility findings remain and a second pass is a no-op.
+        assert!(
+            legibility_findings(1280, &theme, updated["elements"].as_array().unwrap()).is_empty()
+        );
+        assert_eq!(
+            raise_to_legibility_floor_data(1280, &theme, updated)["changed"],
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn brief_fidelity_text_numbers_coverage_and_claim_numbers_enforce_evidence_grounding() {
+        let brief = json!({
+            "key_message": "Retriever lifts recall from 61% to 78%",
+            "content_notes": "Measured on 200 queries: baseline 61%, new 78%.",
+            "deck_evidence_numbers": ["61", "78", "200"],
+            "coverage": [
+                {"kind": "result", "label": "Recall jump", "numbers": ["78"]}
+            ]
+        });
+        let bad_page = json!({
+            "elements": [
+                {
+                    "elementId": "title",
+                    "elementType": "text",
+                    "bounds": [40, 40, 900, 80],
+                    "content": {"style": "$title", "text": "Retriever hits 99.9% accuracy"}
+                },
+                {
+                    "elementId": "chart1",
+                    "elementType": "chart",
+                    "bounds": [40, 160, 600, 300],
+                    "chartType": "column",
+                    "data": {
+                        "categories": ["Base", "New"],
+                        "series": [
+                            {"name": "S1", "color": "$primary", "values": [61, 88]},
+                            {"name": "S2", "color": "$primary", "values": [61, 78]}
+                        ]
+                    }
+                }
+            ]
+        });
+
+        let findings = brief_fidelity_findings(&brief, &bad_page, 10);
+        let joined = findings.join("\n");
+        assert!(
+            joined.contains("99.9"),
+            "expected unsupported text number 99.9:\n{joined}"
+        );
+        assert!(
+            joined.contains("颜色相同"),
+            "expected duplicate series color:\n{joined}"
+        );
+        assert!(
+            joined.contains("88"),
+            "expected unsupported chart value 88:\n{joined}"
+        );
+
+        // Missing coverage number when neither text nor chart shows 78.
+        let missing_cov_page = json!({
+            "elements": [{
+                "elementId": "title",
+                "elementType": "text",
+                "bounds": [40, 40, 900, 80],
+                "content": {"style": "$title", "text": "Baseline stays at 61%"}
+            }]
+        });
+        let cov = coverage_findings(&brief, &missing_cov_page);
+        assert_eq!(cov.len(), 1);
+        assert!(
+            cov[0].contains("Recall jump") && cov[0].contains("78"),
+            "{}",
+            cov[0]
+        );
+
+        // Repair dropping a headline number from the seed title is flagged.
+        let seed = json!({
+            "elements": [{
+                "elementId": "title",
+                "elementType": "text",
+                "content": {"style": "$title", "text": "Recall rises from 61% to 78%"}
+            }]
+        });
+        let dropped = claim_number_findings(&seed, &missing_cov_page);
+        assert_eq!(dropped.len(), 1);
+        assert!(dropped[0].contains("78"), "{}", dropped[0]);
+    }
+
+    #[test]
+    fn extract_yaml_and_validate_page_data_catch_markup_leak_and_language_violations() {
+        let fenced = "Here is the slide:\n```yaml\npageType: content\nelements: []\n```\nDone.";
+        assert_eq!(extract_yaml(fenced), "pageType: content\nelements: []");
+        let bare = "Draft:\npageType: cover\nelements: []";
+        assert_eq!(extract_yaml(bare), "pageType: cover\nelements: []");
+
+        let theme = json!({"colors": {"bg": "#FFFFFF", "ink": "#111111"}});
+        let page = json!({
+            "pageType": "content",
+            "background": {"type": "solid", "color": "#FFFFFF"},
+            "elements": [{
+                "elementId": "body",
+                "elementType": "text",
+                "bounds": [40, 40, 800, 120],
+                "content": {
+                    "fontSize": 20,
+                    "text": "<p>See [S1] placeholder <script>x</script> 中文泄漏</p>"
+                }
+            }]
+        });
+        let findings = validate_page_data(
+            "English Deck",
+            [1280, 720],
+            &theme,
+            ".",
+            "pages/01.page",
+            &page,
+            None,
+            "en",
+        );
+        let joined = findings.join("\n");
+        assert!(joined.contains("不支持的标签"), "{joined}");
+        assert!(joined.contains("Chinese text"), "{joined}");
+        assert!(joined.contains("内部策划/版式指令"), "{joined}");
+        assert!(joined.contains("[S1]"), "{joined}");
+    }
+}

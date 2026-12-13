@@ -31,7 +31,13 @@ pub fn sample_svg_path(d: &str, per_curve: usize) -> Vec<[f64; 2]> {
 
     while i < tokens.len() {
         let t = tokens[i];
-        if t.len() == 1 && "MLHVCQAZ".contains(t) {
+        if t == "Z" {
+            if let Some(s) = start {
+                pts.push([s.0, s.1]);
+            }
+            break;
+        }
+        if t.len() == 1 && "MLHVCQA".contains(t) {
             cmd = t;
             i += 1;
             continue;
@@ -141,12 +147,6 @@ pub fn sample_svg_path(d: &str, per_curve: usize) -> Vec<[f64; 2]> {
                 }
                 cur = end;
                 Ok(false)
-            }
-            "Z" => {
-                if let Some(s) = start {
-                    pts.push([s.0, s.1]);
-                }
-                Ok(true)
             }
             _ => {
                 i += 1;
@@ -443,4 +443,103 @@ pub fn collect_font_usage(
         out.insert(fam, Value::Object(sm));
     }
     Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_svg_path_samples_rect_curves_and_smooth_lines_accurately() {
+        let rect = sample_svg_path("M0,0 H100 V50 H0 Z", 4);
+        assert_eq!(
+            rect,
+            vec![
+                [0.0, 0.0],
+                [100.0, 0.0],
+                [100.0, 50.0],
+                [0.0, 50.0],
+                [0.0, 0.0]
+            ]
+        );
+        let open_rect = sample_svg_path("M0,0 H100 V50 H0", 4);
+        assert_eq!(
+            open_rect,
+            vec![[0.0, 0.0], [100.0, 0.0], [100.0, 50.0], [0.0, 50.0]]
+        );
+
+        let quad = sample_svg_path("M0,0 Q50,100 100,0", 2);
+        assert_eq!(quad.len(), 3);
+        assert_eq!(quad[0], [0.0, 0.0]);
+        assert!((quad[1][0] - 50.0).abs() < 1e-6 && (quad[1][1] - 50.0).abs() < 1e-6);
+        assert_eq!(quad[2], [100.0, 0.0]);
+
+        let short = sample_smooth_line(&[[0.0, 0.0], [10.0, 10.0]]);
+        assert_eq!(short, vec![[0.0, 0.0], [10.0, 10.0]]);
+
+        let smooth = sample_smooth_line(&[[0.0, 0.0], [50.0, 20.0], [100.0, 0.0]]);
+        assert_eq!(smooth.len(), 1 + 2 * 8);
+        assert_eq!(smooth[0], [0.0, 0.0]);
+        assert_eq!(*smooth.last().unwrap(), [100.0, 0.0]);
+    }
+
+    #[test]
+    fn collect_font_usage_tracks_text_tables_and_charts_by_family_and_weight_slot() {
+        let deck = json!({
+            "theme": {
+                "textStyles": {
+                    "title": {"fontFamily": "Inter", "bold": true}
+                },
+                "tableStyles": {
+                    "default": {"firstRowStyle": {"bold": true}}
+                }
+            },
+            "pages": [{
+                "elements": [
+                    {
+                        "elementType": "text",
+                        "content": {
+                            "style": "$title",
+                            "text": "<ul><li>Hi <em>italic</em></li></ul>"
+                        }
+                    },
+                    {
+                        "elementType": "table",
+                        "style": "$default",
+                        "rows": [
+                            [{"text": "Hdr", "colSpan": 2}],
+                            [{"text": "A"}, {"text": "B"}]
+                        ]
+                    },
+                    {
+                        "elementType": "chart",
+                        "data": {
+                            "categories": ["Q1"],
+                            "series": [{"name": "Rev", "values": [42]}]
+                        }
+                    }
+                ]
+            }]
+        });
+        let mut font_map = HashMap::new();
+        font_map.insert("Inter".to_string(), "InterDisplay".to_string());
+
+        let usage = collect_font_usage(&deck, &font_map, "ChartSans");
+        let inter_bold = usage["InterDisplay"]["bold"].as_str().expect("bold slot");
+        assert!(inter_bold.contains('•') && inter_bold.contains('H') && inter_bold.contains('i'));
+        let inter_bi = usage["InterDisplay"]["boldItalic"]
+            .as_str()
+            .expect("boldItalic slot");
+        assert!(inter_bi.contains('t') && inter_bi.contains('l'));
+
+        let table_bold = usage["MiSans"]["bold"].as_str().expect("table header bold");
+        assert!(table_bold.contains('H') && table_bold.contains('d'));
+        let table_reg = usage["MiSans"]["regular"]
+            .as_str()
+            .expect("table body regular");
+        assert!(table_reg.contains('A') && table_reg.contains('B'));
+
+        let chart_reg = usage["ChartSans"]["regular"].as_str().expect("chart font");
+        assert!(chart_reg.contains('Q') && chart_reg.contains('R') && chart_reg.contains('4'));
+    }
 }

@@ -584,3 +584,63 @@ pub fn shot_recipe_catalog() -> Vec<Value> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choose_normalise_and_validate_shot_contracts_enforce_role_and_pacing_invariants() {
+        let hook = normalise_shot_contract(
+            &json!({"id": "s1", "narrative_role": "hook", "text": "性能提升 42%"}),
+            "hook",
+            1,
+            "",
+            "",
+        );
+        assert_eq!(hook["shot_recipe"], json!("hook-counter-burst"));
+        assert_eq!(hook["shot_contract_version"], json!(SHOT_CONTRACT_VERSION));
+
+        let credits = normalise_shot_contract(
+            &json!({"id": "s2", "narrative_role": "credits"}),
+            "credits",
+            2,
+            "",
+            "",
+        );
+        assert_eq!(credits["shot_recipe"], json!(""));
+        assert!(shot_contract_errors(&json!([hook.clone(), credits])).is_empty());
+
+        // Mismatched role/recipe, drift, and unsorted qa_progresses are rejected.
+        let broken = json!([{
+            "id": "bad",
+            "shot_contract_version": SHOT_CONTRACT_VERSION,
+            "narrative_role": "problem",
+            "shot_recipe": "hook-counter-burst",
+            "blueprint": "other",
+            "motion_family": "wrong",
+            "qa_progresses": [0.8, 0.2, 0.9]
+        }]);
+        let errs = shot_contract_errors(&broken).join("\n");
+        assert!(errs.contains("is for hook, not problem"), "{errs}");
+        assert!(errs.contains("blueprint/shot_recipe drift"), "{errs}");
+        assert!(errs.contains("motion_family drift"), "{errs}");
+        assert!(errs.contains("invalid qa_progresses"), "{errs}");
+
+        // Adjacent same motion family and 3-shot flat energy run surface findings.
+        let findings = shot_plan_findings(&[
+            json!({"id": "a", "narrative_role": "hook", "motion_family": "kinetic-type", "shot_energy": 4}),
+            json!({"id": "b", "narrative_role": "mechanism", "motion_family": "kinetic-type", "shot_energy": 4}),
+            json!({"id": "c", "narrative_role": "cta", "motion_family": "tactile-cta", "shot_energy": 4}),
+        ]);
+        assert_eq!(findings.len(), 2);
+        assert!(findings[0]["issue"]
+            .as_str()
+            .unwrap()
+            .contains("repeat motion family"));
+        assert!(findings[1]["issue"]
+            .as_str()
+            .unwrap()
+            .contains("three consecutive shots hold energy 4/5"));
+    }
+}

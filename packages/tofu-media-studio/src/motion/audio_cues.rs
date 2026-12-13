@@ -1081,3 +1081,210 @@ pub fn mix_args(
     ]);
     Ok((args, graph))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-media-audio-cues-{tag}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn beat_grid_and_beat_alignment_enforce_bpm_observation_and_drift_thresholds() {
+        let verified = beat_grid(Some(&json!({
+            "bpm": 120.0,
+            "offset_s": 0.5,
+            "verified": true,
+            "first_beat_valid": true,
+            "beat_observations_s": [0.500, 1.002, 1.499, 2.001, 2.500]
+        })))
+        .expect("verified beat grid");
+        assert_eq!(verified["verified"], json!(true));
+        assert_eq!(verified["first_beat_valid"], json!(true));
+        assert!(verified["max_residual_ms"].as_f64().unwrap() <= 3.0);
+
+        // Bad BPM fails closed.
+        let bad_bpm = beat_grid(Some(&json!({"bpm": 10.0}))).unwrap_err();
+        assert_eq!(bad_bpm.error_type, "ValueError");
+        assert_eq!(bad_bpm.message, "beat_grid bpm must be between 20 and 300");
+
+        // Verified grid with <4 observations fails closed.
+        let few_obs = beat_grid(Some(&json!({
+            "bpm": 120.0,
+            "verified": true,
+            "first_beat_valid": true,
+            "beat_observations_s": [0.0, 0.5, 1.0]
+        })))
+        .unwrap_err();
+        assert_eq!(few_obs.error_type, "ValueError");
+        assert_eq!(
+            few_obs.message,
+            "verified beat_grid requires at least 4 beat observations"
+        );
+
+        // Verified grid with large residual fails closed.
+        let noisy = beat_grid(Some(&json!({
+            "bpm": 120.0,
+            "offset_s": 0.0,
+            "verified": true,
+            "first_beat_valid": true,
+            "beat_observations_s": [0.0, 0.5, 1.0, 1.6]
+        })))
+        .unwrap_err();
+        assert_eq!(noisy.error_type, "ValueError");
+        assert!(
+            noisy.message.contains("residual<=15ms"),
+            "{}",
+            noisy.message
+        );
+
+        // Beat alignment checks scene transition starts against verified grid.
+        let scenes = vec![
+            json!({"id": "s1", "timeline_start_s": 0.0, "transition_in_duration_s": 0.0}),
+            json!({"id": "s2", "timeline_start_s": 2.01, "transition_in_duration_s": 0.3}),
+            json!({"id": "s3", "timeline_start_s": 4.20, "transition_in_duration_s": 0.3}),
+        ];
+        let align = beat_alignment(&verified, &scenes, "audit", 30.0);
+        assert_eq!(align["checked"], json!(2));
+        assert_eq!(align["failed"], json!(1));
+        assert_eq!(align["status"], json!("failed"));
+        assert_eq!(align["items"][0]["ok"], json!(true));
+        assert_eq!(align["items"][1]["ok"], json!(false));
+    }
+
+    #[test]
+    fn normalise_audio_plan_stages_assets_refuses_escape_and_builds_mix_graph() {
+        let dir = temp_dir("plan");
+        let audio_dir = dir.join("audio");
+        let stage_dir = dir.join("staged");
+        std::fs::create_dir_all(&audio_dir).expect("audio dir");
+        std::fs::write(audio_dir.join("bgm.wav"), b"RIFF-bgm").expect("write bgm");
+        std::fs::write(audio_dir.join("hit.wav"), b"RIFF-hit").expect("write hit");
+
+        let scenes = vec![json!({"id": "s1", "timeline_start_s": 0.0, "content_duration_s": 6.0})];
+        let plan = json!({
+            "version": AUDIO_CONTRACT_VERSION,
+            "beat_sync_mode": "off",
+            "bgm": {
+                "asset": "audio/bgm.wav",
+                "title": "Opening Pulse",
+                "license": "CC-BY-4.0",
+                "source_url": "https://example.com/bgm",
+                "attribution": "Studio Demo",
+                "gain_db": -12.0,
+                "fade_in_s": 0.5,
+                "fade_out_s": 1.0,
+                "loop": true
+            },
+            "cues": [{
+                "id": "impact-1",
+                "kind": "impact",
+                "asset": "audio/hit.wav",
+                "license": "original",
+                "scene_id": "s1",
+                "progress": 0.5,
+                "duration_s": 1.0,
+                "gain_db": -6.0
+            }]
+        });
+
+        let norm = normalise_audio_plan(
+            &plan,
+            &scenes,
+            dir.to_str().unwrap(),
+            stage_dir.to_str().unwrap(),
+            6.0,
+        )
+        .expect("normalise valid plan");
+        assert!(Path::new(norm["bgm"]["asset_path"].as_str().unwrap()).is_file());
+        assert_eq!(norm["cues"][0]["start_s"], json!(3.0));
+
+        let attr = format_audio_attribution(&norm);
+        assert!(
+            attr.contains("Opening Pulse") && attr.contains("Studio Demo"),
+            "{attr}"
+        );
+
+        let (args, graph) = mix_args("ffmpeg", "v.mp4", "narr.wav", &norm, "out.mp4").expect("mix");
+        assert!(args.contains(&"-stream_loop".to_string()));
+        assert!(graph.contains("sidechaincompress"), "{graph}");
+        assert!(graph.contains("adelay=3000:all=1"), "{graph}");
+        assert!(graph.contains("amix=inputs=3"), "{graph}");
+
+        // Empty tracks mix fails closed.
+        let empty_err = mix_args(
+            "ffmpeg",
+            "v.mp4",
+            "",
+            &json!({"program_duration_s": 5.0}),
+            "out.mp4",
+        )
+        .unwrap_err();
+        assert_eq!(empty_err.error_type, "ValueError");
+        assert_eq!(empty_err.message, "audio mix has no tracks");
+
+        // Path traversal and remote URLs are strictly refused.
+        let mut esc_plan = plan.clone();
+        esc_plan["bgm"]["asset"] = json!("../../etc/passwd");
+        let esc_err = normalise_audio_plan(
+            &esc_plan,
+            &scenes,
+            dir.to_str().unwrap(),
+            stage_dir.to_str().unwrap(),
+            6.0,
+        )
+        .unwrap_err();
+        assert_eq!(esc_err.error_type, "ValueError");
+        assert!(
+            esc_err.message.contains("escapes its plan directory"),
+            "{}",
+            esc_err.message
+        );
+
+        let mut remote_plan = plan.clone();
+        remote_plan["bgm"]["asset"] = json!("https://example.com/bgm.wav");
+        let rem_err = normalise_audio_plan(
+            &remote_plan,
+            &scenes,
+            dir.to_str().unwrap(),
+            stage_dir.to_str().unwrap(),
+            6.0,
+        )
+        .unwrap_err();
+        assert_eq!(rem_err.error_type, "ValueError");
+        assert_eq!(
+            rem_err.message,
+            "audio assets must be local; runtime downloads are forbidden"
+        );
+
+        // CC-BY without attribution is refused.
+        let mut no_attr = plan;
+        no_attr["bgm"]["attribution"] = json!("");
+        let attr_err = normalise_audio_plan(
+            &no_attr,
+            &scenes,
+            dir.to_str().unwrap(),
+            stage_dir.to_str().unwrap(),
+            6.0,
+        )
+        .unwrap_err();
+        assert_eq!(attr_err.error_type, "ValueError");
+        assert!(attr_err
+            .message
+            .contains("CC-BY audio requires attribution text"));
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+}

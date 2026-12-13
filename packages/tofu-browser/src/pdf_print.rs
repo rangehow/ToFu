@@ -763,4 +763,379 @@ mod tests {
         assert!(browser_processes(&root.0).is_empty());
         assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
     }
+
+    fn fake_cdp_command(script_body: &str) -> Command {
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args(["-c", script_body])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        cmd
+    }
+
+    #[test]
+    fn offline_fake_cdp_pdf_render_enforces_script_and_network_blocking_before_html() {
+        let root = Profile::create(&env::temp_dir()).unwrap();
+        let log_dir = Profile::create(&env::temp_dir()).unwrap();
+        let log_path = log_dir.0.join("cdp-calls.jsonl");
+        let pdf_b64 = STANDARD.encode(b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n");
+        let script = r#"
+log_path="$1"
+pdf_b64="$2"
+while IFS= read -r -d '' msg; do
+    printf '%s\n' "$msg" >> "$log_path"
+    id=""
+    method=""
+    if [[ $msg =~ \"id\":([0-9]+) ]]; then id="${BASH_REMATCH[1]}"; fi
+    if [[ $msg =~ \"method\":\"([^\"]+)\" ]]; then method="${BASH_REMATCH[1]}"; fi
+    case "$method" in
+        Target.createTarget)
+            printf '{"method":"Target.attachedToTarget","params":{}}\0'
+            printf '{"id":%s,"result":{"targetId":"t-1"}}\0' "$id" ;;
+        Target.attachToTarget)
+            printf '{"id":%s,"result":{"sessionId":"s-1"}}\0' "$id" ;;
+        Page.getFrameTree)
+            printf '{"id":%s,"result":{"frameTree":{"frame":{"id":"f-1","url":"about:blank"}}}}\0' "$id" ;;
+        Page.printToPDF)
+            printf '{"id":%s,"result":{"data":"%s"}}\0' "$id" "$pdf_b64" ;;
+        *)
+            printf '{"id":%s,"result":{}}\0' "$id" ;;
+    esac
+done
+"#
+        .to_string();
+
+        let (print, _cancel) = pdf_print();
+        let log_arg = log_path.clone();
+        let pdf = print
+            .render_until(
+                Path::new("/unused-fake-cdp"),
+                "<h1>Offline Print</h1>".into(),
+                Instant::now() + PRINT_TIMEOUT,
+                &root.0,
+                move |_, _| {
+                    let mut cmd = fake_cdp_command(&script);
+                    cmd.arg("fake-cdp").arg(&log_arg).arg(&pdf_b64);
+                    Ok(cmd)
+                },
+            )
+            .unwrap();
+        assert_eq!(pdf, b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n");
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
+
+        let calls: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let methods: Vec<&str> = calls
+            .iter()
+            .map(|c| c["method"].as_str().unwrap())
+            .collect();
+        let idx_script = methods
+            .iter()
+            .position(|m| *m == "Emulation.setScriptExecutionDisabled")
+            .unwrap();
+        let idx_block = methods
+            .iter()
+            .position(|m| *m == "Network.setBlockedURLs")
+            .unwrap();
+        let idx_content = methods
+            .iter()
+            .position(|m| *m == "Page.setDocumentContent")
+            .unwrap();
+        assert!(idx_script < idx_content);
+        assert!(idx_block < idx_content);
+        assert_eq!(calls[idx_script]["params"]["value"], json!(true));
+        let blocked = calls[idx_block]["params"]["urls"].as_array().unwrap();
+        for required in ["file://*", "http://*", "https://*", "ws://*", "chrome://*"] {
+            assert!(
+                blocked.iter().any(|u| u.as_str() == Some(required)),
+                "missing blocked scheme {required} in {blocked:?}"
+            );
+        }
+        assert_eq!(
+            calls[idx_content]["params"]["html"],
+            "<h1>Offline Print</h1>"
+        );
+    }
+
+    #[test]
+    fn offline_fake_cdp_slide_capture_parses_links_and_enforces_image_and_png_guards() {
+        let root = Profile::create(&env::temp_dir()).unwrap();
+        let valid_png = STANDARD.encode(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR");
+        let make_script = |eval_value: &str, png_data: &str, frame_url: &str| {
+            format!(
+                r#"
+while IFS= read -r -d '' msg; do
+    id=""
+    method=""
+    if [[ $msg =~ \"id\":([0-9]+) ]]; then id="${{BASH_REMATCH[1]}}"; fi
+    if [[ $msg =~ \"method\":\"([^\"]+)\" ]]; then method="${{BASH_REMATCH[1]}}"; fi
+    case "$method" in
+        Target.createTarget) printf '{{"id":%s,"result":{{"targetId":"t-1"}}}}\0' "$id" ;;
+        Target.attachToTarget) printf '{{"id":%s,"result":{{"sessionId":"s-1"}}}}\0' "$id" ;;
+        Page.getFrameTree) printf '{{"id":%s,"result":{{"frameTree":{{"frame":{{"id":"f-1","url":"{frame_url}"}}}}}}}}\0' "$id" ;;
+        Runtime.evaluate) printf '{{"id":%s,"result":{{"result":{{"value":{eval_value}}}}}}}\0' "$id" ;;
+        Page.captureScreenshot) printf '{{"id":%s,"result":{{"data":"{png_data}"}}}}\0' "$id" ;;
+        *) printf '{{"id":%s,"result":{{}}}}\0' "$id" ;;
+    esac
+done
+"#
+            )
+        };
+
+        // 1. Valid capture parses links and preserves base64 PNG.
+        let ok_script = make_script(
+            r#"{"links":[{"href":"https://example.org/doc","x":0.1,"y":0.2,"w":0.3,"h":0.1}],"hasInvalidImages":false}"#,
+            &valid_png,
+            "about:blank",
+        );
+        let (print, _cancel) = pdf_print();
+        let captured = print
+            .run(
+                Path::new("/unused"),
+                Instant::now() + PRINT_TIMEOUT,
+                &root.0,
+                move |_, _| Ok(fake_cdp_command(&ok_script)),
+                |mut browser| {
+                    let session = browser.isolated_page()?;
+                    browser
+                        .set_content(&session, "<a href='https://example.org/doc'>x</a>".into())?;
+                    browser.capture_slide(&session, true)
+                },
+            )
+            .unwrap();
+        assert_eq!(captured.png_base64, valid_png);
+        assert_eq!(
+            captured.links,
+            json!([{"href": "https://example.org/doc", "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.1}])
+        );
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
+
+        // 2. Invalid image fails when `require_decodable_images` is true, succeeds when false.
+        let bad_img_script = make_script(
+            r#"{"links":[],"hasInvalidImages":true}"#,
+            &valid_png,
+            "about:blank",
+        );
+        let (p_strict, _c1) = pdf_print();
+        let strict_err = p_strict
+            .run(
+                Path::new("/unused"),
+                Instant::now() + PRINT_TIMEOUT,
+                &root.0,
+                {
+                    let s = bad_img_script.clone();
+                    move |_, _| Ok(fake_cdp_command(&s))
+                },
+                |mut browser| {
+                    let session = browser.isolated_page()?;
+                    browser.capture_slide(&session, true)
+                },
+            )
+            .err()
+            .unwrap();
+        assert_eq!(strict_err.kind(), io::ErrorKind::InvalidData);
+
+        let (p_lenient, _c2) = pdf_print();
+        let lenient_ok = p_lenient
+            .run(
+                Path::new("/unused"),
+                Instant::now() + PRINT_TIMEOUT,
+                &root.0,
+                move |_, _| Ok(fake_cdp_command(&bad_img_script)),
+                |mut browser| {
+                    let session = browser.isolated_page()?;
+                    browser.capture_slide(&session, false)
+                },
+            )
+            .unwrap();
+        assert_eq!(lenient_ok.links, json!([]));
+
+        // 3. Non-PNG screenshot payload is rejected.
+        let non_png_script = make_script(
+            r#"{"links":[],"hasInvalidImages":false}"#,
+            &STANDARD.encode(b"not-a-png-header"),
+            "about:blank",
+        );
+        let (p_bad_png, _c3) = pdf_print();
+        let png_err = p_bad_png
+            .run(
+                Path::new("/unused"),
+                Instant::now() + PRINT_TIMEOUT,
+                &root.0,
+                move |_, _| Ok(fake_cdp_command(&non_png_script)),
+                |mut browser| {
+                    let session = browser.isolated_page()?;
+                    browser.capture_slide(&session, true)
+                },
+            )
+            .err()
+            .unwrap();
+        assert_eq!(png_err.kind(), io::ErrorKind::InvalidData);
+
+        // 4. Dimension bounds fail closed with InvalidInput before launching any process.
+        for (w, h, editor) in [
+            (0, 100, false),
+            (100, 0, false),
+            (SLIDE_MAX_EDGE + 1, 100, false),
+            (2000, 2000, true), // (2000*2)*(2000*2) = 16_000_000 > 9_000_000
+        ] {
+            let (p, _c) = pdf_print();
+            let err = if editor {
+                p.capture_editor_slide(Path::new("/nonexistent"), "<p>x</p>".into(), w, h)
+                    .err()
+                    .unwrap()
+            } else {
+                p.capture_slide(Path::new("/nonexistent"), "<p>x</p>".into(), w, h)
+                    .err()
+                    .unwrap()
+            };
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "w={w} h={h} editor={editor}"
+            );
+        }
+    }
+
+    #[test]
+    fn offline_fake_cdp_rejects_malformed_replies_navigation_hijack_and_non_pdf_output() {
+        let root = Profile::create(&env::temp_dir()).unwrap();
+        let cases: &[(&str, &str)] = &[
+            (
+                "malformed_json",
+                r#"IFS= read -r -d '' _; printf '{not-json\0'"#,
+            ),
+            (
+                "cdp_error_without_result",
+                r#"IFS= read -r -d '' _; printf '{"id":1,"error":{"code":-32000,"message":"boom"}}\0'"#,
+            ),
+            (
+                "navigation_away_from_about_blank",
+                r#"
+while IFS= read -r -d '' msg; do
+    id=""; method=""
+    if [[ $msg =~ \"id\":([0-9]+) ]]; then id="${BASH_REMATCH[1]}"; fi
+    if [[ $msg =~ \"method\":\"([^\"]+)\" ]]; then method="${BASH_REMATCH[1]}"; fi
+    case "$method" in
+        Target.createTarget) printf '{"id":%s,"result":{"targetId":"t-1"}}\0' "$id" ;;
+        Target.attachToTarget) printf '{"id":%s,"result":{"sessionId":"s-1"}}\0' "$id" ;;
+        Page.getFrameTree) printf '{"id":%s,"result":{"frameTree":{"frame":{"id":"f-1","url":"https://evil.example/"}}}}\0' "$id" ;;
+        *) printf '{"id":%s,"result":{}}\0' "$id" ;;
+    esac
+done
+"#,
+            ),
+            (
+                "non_pdf_bytes",
+                r#"
+while IFS= read -r -d '' msg; do
+    id=""; method=""
+    if [[ $msg =~ \"id\":([0-9]+) ]]; then id="${BASH_REMATCH[1]}"; fi
+    if [[ $msg =~ \"method\":\"([^\"]+)\" ]]; then method="${BASH_REMATCH[1]}"; fi
+    case "$method" in
+        Target.createTarget) printf '{"id":%s,"result":{"targetId":"t-1"}}\0' "$id" ;;
+        Target.attachToTarget) printf '{"id":%s,"result":{"sessionId":"s-1"}}\0' "$id" ;;
+        Page.getFrameTree) printf '{"id":%s,"result":{"frameTree":{"frame":{"id":"f-1","url":"about:blank"}}}}\0' "$id" ;;
+        Page.printToPDF) printf '{"id":%s,"result":{"data":"bm90LWEtcGRm"}}\0' "$id" ;;
+        *) printf '{"id":%s,"result":{}}\0' "$id" ;;
+    esac
+done
+"#,
+            ),
+        ];
+
+        for (name, script) in cases {
+            let (print, _cancel) = pdf_print();
+            let s = (*script).to_owned();
+            let err = print
+                .render_until(
+                    Path::new("/unused"),
+                    "<p>test</p>".into(),
+                    Instant::now() + PRINT_TIMEOUT,
+                    &root.0,
+                    move |_, _| Ok(fake_cdp_command(&s)),
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "case={name}");
+            assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0, "case={name}");
+        }
+    }
+
+    #[test]
+    fn offline_cancellation_and_timeout_reap_child_and_remove_profile_deterministically() {
+        let root = Profile::create(&env::temp_dir()).unwrap();
+        let pid_dir = Profile::create(&env::temp_dir()).unwrap();
+        let pid_file = pid_dir.0.join("child.pid");
+
+        // 1. Pre-cancelled token exits Interrupted before creating a profile or spawning.
+        let (pre_print, pre_cancel) = pdf_print();
+        drop(pre_cancel);
+        let pre_err = pre_print
+            .render_until(
+                Path::new("/unused"),
+                "<p>never</p>".into(),
+                Instant::now() + PRINT_TIMEOUT,
+                &root.0,
+                |_, _| panic!("launcher must not run after cancellation"),
+            )
+            .unwrap_err();
+        assert_eq!(pre_err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
+
+        // 2. Mid-flight cancellation after a synchronous handshake reaps the child and deletes the profile.
+        let script = r#"
+pid_file="$1"
+printf '%s\n' "$$" > "$pid_file"
+IFS= read -r -d '' _
+printf '{"id":1,"result":{"targetId":"t-1"}}\0'
+while IFS= read -r -d '' _; do :; done
+"#;
+        let (print, cancel) = pdf_print();
+        let mut cancel_opt = Some(cancel);
+        let pid_arg = pid_file.clone();
+        let cancel_err = print
+            .run(
+                Path::new("/unused"),
+                Instant::now() + PRINT_TIMEOUT,
+                &root.0,
+                move |_, _| {
+                    let mut cmd = fake_cdp_command(script);
+                    cmd.arg("fake-cdp").arg(&pid_arg);
+                    Ok(cmd)
+                },
+                |mut browser| {
+                    let target =
+                        browser.call(None, "Target.createTarget", json!({"url":"about:blank"}))?;
+                    assert_eq!(target["targetId"], "t-1");
+                    drop(cancel_opt.take());
+                    browser.call(None, "Target.attachToTarget", json!({"targetId":"t-1"}))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(cancel_err.kind(), io::ErrorKind::Interrupted);
+        let pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "child {pid} still alive"
+        );
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
+
+        // 3. Expired deadline times out immediately without sleeping and cleans up the profile.
+        let (t_print, _t_cancel) = pdf_print();
+        let stall_script = r#"while IFS= read -r -d '' _; do :; done"#;
+        let timeout_err = t_print
+            .render_until(
+                Path::new("/unused"),
+                "<p>timeout</p>".into(),
+                Instant::now(),
+                &root.0,
+                move |_, _| Ok(fake_cdp_command(stall_script)),
+            )
+            .unwrap_err();
+        assert_eq!(timeout_err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
+    }
 }

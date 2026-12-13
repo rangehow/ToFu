@@ -1052,3 +1052,162 @@ pub fn detect_image_ext(path_or_url: &str, bytes: &[u8]) -> &'static str {
         ".png"
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-ooxml-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn posix_path_normalization_rels_and_escaping_behave_strictly() {
+        assert_eq!(posix_normpath(""), ".");
+        assert_eq!(
+            posix_normpath("ppt/slides/../media/./img1.png"),
+            "ppt/media/img1.png"
+        );
+        assert_eq!(posix_normpath("/a/b/../../c"), "/c");
+        assert_eq!(posix_normpath("../a/b"), "../a/b");
+        assert_eq!(
+            posix_split("ppt/slides/slide1.xml"),
+            ("ppt/slides", "slide1.xml")
+        );
+        assert_eq!(posix_split("slide1.xml"), ("", "slide1.xml"));
+        assert_eq!(
+            posix_join("ppt/slides", "../media/a.png"),
+            "ppt/slides/../media/a.png"
+        );
+        assert_eq!(
+            resolve_rel_target("ppt/slides", "../media/img1.png"),
+            "ppt/media/img1.png"
+        );
+        assert_eq!(
+            resolve_rel_target("ppt/slides", "/ppt/theme/theme1.xml"),
+            "ppt/theme/theme1.xml"
+        );
+        assert_eq!(
+            rels_part_for("ppt/slides/slide1.xml"),
+            "ppt/slides/_rels/slide1.xml.rels"
+        );
+        assert_eq!(rels_part_for("root.xml"), "_rels/root.xml.rels");
+        assert_eq!(local_name(&clark(NS_P, "sld")), "sld");
+
+        // xml_escape strips illegal XML 1.0 control chars while preserving tab/LF/CR.
+        assert_eq!(
+            xml_escape("a\x00\x07\tb\nc\r<tag attr=\"1\" '2'>&"),
+            "a\tb\nc\r&lt;tag attr=&quot;1&quot; &apos;2&apos;&gt;&amp;"
+        );
+        assert_eq!(html_escape_no_quote("<a>\"'&"), "&lt;a&gt;\"'&amp;");
+        assert_eq!(html_escape_quote("<a>\"'&"), "&lt;a&gt;&quot;&#x27;&amp;");
+    }
+
+    #[test]
+    fn strict_xml_parser_resolves_namespaces_and_forbids_dtd_or_malformed_markup() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <!-- comment -->
+  <p:cSld name="Slide &amp; 1"><a:t><![CDATA[raw <text> & ok]]></a:t></p:cSld>
+</p:sld>"#;
+        let root = parse_xml_strict(xml).unwrap();
+        assert_eq!(root.tag, clark(NS_P, "sld"));
+        let csld = root.find_direct(&clark(NS_P, "cSld")).unwrap();
+        assert_eq!(csld.get_attr("name"), Some("Slide & 1"));
+        let text_node = csld.find_direct(&clark(NS_A, "t")).unwrap();
+        assert_eq!(text_node.text, "raw <text> & ok");
+
+        // DTD / XXE declarations are strictly refused.
+        let xxe = b"<?xml version=\"1.0\"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><foo>&xxe;</foo>";
+        let dtd_err = parse_xml_strict(xxe).unwrap_err();
+        assert!(
+            dtd_err.contains("DTD") || dtd_err.contains("DOCTYPE") || dtd_err.contains("forbidden"),
+            "{dtd_err}"
+        );
+
+        // Mismatched tags fail closed.
+        let mismatch = parse_xml_strict(b"<a><b></a></b>").unwrap_err();
+        assert!(
+            mismatch.contains("mismatched")
+                || mismatch.contains("unclosed")
+                || mismatch.contains("tag"),
+            "{mismatch}"
+        );
+    }
+
+    #[test]
+    fn zip_writer_and_bounded_reader_verify_crc_caps_and_image_headers() {
+        let mut zw = ZipWriter::new();
+        let big = "OOXML slide payload line\n".repeat(40);
+        zw.add_file("ppt/slides/slide1.xml", big.as_bytes())
+            .unwrap();
+        zw.add_file("short.txt", b"hi").unwrap();
+        assert_eq!(
+            zw.add_file("short.txt", b"dup").unwrap_err(),
+            "duplicate zip entry: short.txt"
+        );
+        let mut archive = zw.finish().unwrap();
+
+        let entries = parse_zip_directory(&archive).unwrap();
+        assert_eq!(entries.len(), 2);
+        let slide_data = read_zip_entry(&archive, &entries[0], 10_000).unwrap();
+        assert_eq!(slide_data, big.as_bytes());
+        let short_data = read_zip_entry(&archive, &entries[1], 10_000).unwrap();
+        assert_eq!(short_data, b"hi");
+
+        // Exceeding read cap fails closed.
+        let cap_err = read_zip_entry(&archive, &entries[0], 16).unwrap_err();
+        assert!(
+            cap_err.contains("exceeds")
+                || cap_err.contains("limit")
+                || cap_err.contains("cap")
+                || cap_err.contains("large"),
+            "{cap_err}"
+        );
+
+        // Flipping a byte inside stored entry triggers CRC mismatch refusal.
+        let short_off = entries[1].local_header_offset as usize + 30 + "short.txt".len();
+        archive[short_off] ^= 0xFF;
+        let crc_err = read_zip_entry(&archive, &entries[1], 1024).unwrap_err();
+        assert!(crc_err.to_ascii_lowercase().contains("crc"), "{crc_err}");
+
+        assert_eq!(
+            parse_zip_directory(b"not a zip").unwrap_err(),
+            "File is not a zip file"
+        );
+
+        // Image header probing for PNG, GIF89a, and minimal JPEG SOF0.
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
+        png.extend_from_slice(&320u32.to_be_bytes());
+        png.extend_from_slice(&180u32.to_be_bytes());
+        assert_eq!(probe_image_size(&png), Some((320, 180)));
+        assert_eq!(detect_image_ext("x.bin", &png), ".png");
+
+        let gif = b"GIF89a\x40\x01\xf0\x00";
+        assert_eq!(probe_image_size(gif), Some((320, 240)));
+        assert_eq!(detect_image_ext("x", gif), ".gif");
+
+        let jpeg = [
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x64, 0x00, 0xC8, 0x03, 0x01, 0xFF,
+            0xD9,
+        ];
+        assert_eq!(probe_image_size(&jpeg), Some((200, 100)));
+        assert_eq!(detect_image_ext("x", &jpeg), ".jpg");
+
+        let dir = temp_dir("atomic");
+        let target = dir.join("nested/out.txt");
+        atomic_write_text(&target, "hello atomic").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello atomic");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

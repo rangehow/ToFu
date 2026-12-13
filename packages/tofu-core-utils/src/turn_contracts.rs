@@ -1491,3 +1491,635 @@ pub fn merge_client_trace_evidence(
     let source = merged.get("source").cloned();
     compact_trace_document(&Value::Object(merged), source.as_ref())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proposed_plan_extraction_document_and_prompt_enforce_contract() {
+        assert_eq!(extract_proposed_plan(&json!(123)), None);
+        assert_eq!(extract_proposed_plan(&json!("no tags here")), None);
+        assert_eq!(
+            extract_proposed_plan(&json!("<proposed_plan>   </proposed_plan>")),
+            None
+        );
+
+        let multi = "draft:\n<proposed_plan>\nFirst\n</proposed_plan>\nrevised:\n<PROPOSED_PLAN>\n  Step 1 & <check> > done  \n</PROPOSED_PLAN>";
+        let extracted = extract_proposed_plan(&json!(multi)).expect("last plan extracted");
+        assert_eq!(extracted, "Step 1 & <check> > done");
+        let plan_id = proposed_plan_id(&extracted);
+        assert!(plan_id.starts_with("plan_"));
+        assert_eq!(plan_id.len(), 29);
+
+        // Oversized plan rejected
+        let huge = format!(
+            "<proposed_plan>{}</proposed_plan>",
+            "a".repeat(MAX_PROPOSED_PLAN_CHARS + 1)
+        );
+        assert_eq!(extract_proposed_plan(&json!(huge)), None);
+
+        // Document validation with content supplied
+        let doc = proposed_plan_document(
+            Some(&json!({
+                "text": extracted,
+                "planId": plan_id,
+                "blockId": "proposed-plan",
+                "revision": 1,
+                "format": "markdown"
+            })),
+            true,
+            Some(&json!(multi)),
+        )
+        .expect("valid plan document");
+        assert_eq!(doc["planId"], plan_id);
+        assert_eq!(doc["revision"], 1);
+        assert_eq!(doc["format"], "markdown");
+
+        // Mismatches rejected
+        assert_eq!(
+            proposed_plan_document(Some(&json!({"text": "other"})), true, Some(&json!(multi))),
+            None
+        );
+        assert_eq!(
+            proposed_plan_document(
+                Some(&json!({"text": extracted, "planId": "plan_wrong"})),
+                true,
+                Some(&json!(multi))
+            ),
+            None
+        );
+        assert_eq!(
+            proposed_plan_document(
+                Some(&json!({"text": extracted, "blockId": "wrong"})),
+                true,
+                Some(&json!(multi))
+            ),
+            None
+        );
+        assert_eq!(
+            proposed_plan_document(
+                Some(&json!({"text": extracted, "revision": 2})),
+                true,
+                Some(&json!(multi))
+            ),
+            None
+        );
+        assert_eq!(
+            proposed_plan_document(
+                Some(&json!({"text": extracted, "format": "html"})),
+                true,
+                Some(&json!(multi))
+            ),
+            None
+        );
+        // Without content supplied, falls back to value.text
+        let standalone =
+            proposed_plan_document(Some(&json!({"text": "  Run tests  "})), false, None)
+                .expect("standalone");
+        assert_eq!(standalone["text"], "Run tests");
+        assert_eq!(proposed_plan_document(None, false, None), None);
+
+        // Plan execution document + model prompt HTML escaping
+        let exec = json!({
+            "planText": extracted,
+            "sourceTurnId": "  turn-9  ",
+            "sourceProjectionRevision": 3,
+            "contextMode": "fresh",
+            "planId": plan_id,
+            "blockId": "plan-execution"
+        });
+        let exec_doc = plan_execution_document(&exec).expect("exec doc");
+        assert_eq!(exec_doc["sourceTurnId"], "turn-9");
+        assert_eq!(exec_doc["contextMode"], "fresh");
+
+        let prompt = plan_execution_model_prompt(&exec).expect("model prompt");
+        assert!(prompt.contains("<accepted_plan_json>"));
+        assert!(prompt.contains("\\u0026"));
+        assert!(prompt.contains("\\u003c"));
+        assert!(prompt.contains("\\u003e"));
+        assert!(!prompt.contains("<check>"));
+
+        // Invalid plan execution documents rejected
+        for mut bad in [
+            json!({"planText": "ok", "sourceTurnId": "  ", "sourceProjectionRevision": 0, "contextMode": "current"}),
+            json!({"planText": "ok", "sourceTurnId": "t1", "sourceProjectionRevision": -1, "contextMode": "current"}),
+            json!({"planText": "ok", "sourceTurnId": "t1", "sourceProjectionRevision": 0, "contextMode": "invalid"}),
+            json!({"planText": "ok", "sourceTurnId": "t1", "sourceProjectionRevision": 0, "contextMode": "current", "planId": "plan_bad"}),
+            json!({"planText": "ok", "sourceTurnId": "t1", "sourceProjectionRevision": 0, "contextMode": "current", "blockId": "bad"}),
+        ] {
+            assert_eq!(plan_execution_document(&bad), None);
+            let err = plan_execution_model_prompt(&bad).unwrap_err();
+            assert_eq!(err.error_type, "ValueError");
+            assert_eq!(err.message, "invalid plan execution handoff");
+            bad["contextMode"] = json!("current");
+        }
+    }
+
+    #[test]
+    fn background_command_status_completion_injection_and_handoff_normalization() {
+        // Exit code, timeout, interrupt parsing
+        let ok = command_result_status("hello\n[exit code: 0]\n");
+        assert_eq!(ok["exitCode"], 0);
+        assert_eq!(ok["timedOut"], false);
+        assert_eq!(ok["interrupted"], false);
+
+        let to = command_result_status("out\n[Command timed out]\n[exit code: 124]");
+        assert_eq!(to["exitCode"], 124);
+        assert_eq!(to["timedOut"], true);
+        assert_eq!(to["interrupted"], false);
+
+        let intr = command_result_status("out\n[Command interrupted by SIGTERM]\n[exit code: -15]");
+        assert_eq!(intr["exitCode"], -15);
+        assert_eq!(intr["interrupted"], true);
+
+        let aborted = command_result_status("out\n[Command aborted by user]\n[exit code: 130]");
+        assert_eq!(aborted["interrupted"], true);
+        assert!(command_result_status("no trailer").is_empty());
+
+        // Background command completion bounding & projection bounding
+        let payload = json!({
+            "_backgroundCommand": "bg_0123456789ab",
+            "_backgroundCommandCompletion": {
+                "command": "c".repeat(40),
+                "resultPreview": "r".repeat(50),
+                "exitCode": 0,
+                "timedOut": false,
+                "interrupted": false,
+            }
+        });
+        let comp = background_command_completion(payload.as_object().unwrap(), 10, 12)
+            .expect("completion");
+        assert_eq!(comp["commandId"], "bg_0123456789ab");
+        assert_eq!(comp["command"], "c".repeat(10));
+        assert_eq!(comp["resultPreview"], "r".repeat(12));
+        assert_eq!(comp["resultTruncated"], true);
+        assert_eq!(comp["exitCode"], 0);
+        assert_eq!(
+            background_command_completion(
+                json!({"_backgroundCommand": ""}).as_object().unwrap(),
+                10,
+                10
+            ),
+            None
+        );
+
+        let mut proj = json!({
+            "backgroundCommand": {"command": "abcdef", "resultPreview": "0123456789"},
+            "_bgCommandInjects": [
+                {"previews": [{"backgroundCommand": {"command": "abcdef", "resultPreview": "0123456789"}}, "raw"]},
+                "non-obj"
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        bound_projection_completion_previews(&mut proj, 3, 4);
+        assert_eq!(proj["backgroundCommand"]["command"], "abc");
+        assert_eq!(proj["backgroundCommand"]["resultPreview"], "0123");
+        assert_eq!(proj["backgroundCommand"]["resultTruncated"], true);
+        assert_eq!(
+            proj["_bgCommandInjects"][0]["previews"][0]["backgroundCommand"]["resultPreview"],
+            "0123"
+        );
+
+        // Injection record determinism & invalid errors
+        let ev = json!({"roundNum": 2, "previews": [{"commandId": "bg_1"}]});
+        let rec1 = background_command_injection_record(ev.as_object().unwrap(), "att-1").unwrap();
+        let rec2 = background_command_injection_record(ev.as_object().unwrap(), "att-1").unwrap();
+        assert_eq!(rec1["blockId"], rec2["blockId"]);
+        assert!(rec1["blockId"]
+            .as_str()
+            .unwrap()
+            .starts_with("injection:background-command:"));
+        assert_eq!(rec1["count"], 1);
+        assert_eq!(rec1["round"], 2);
+
+        let err_empty =
+            background_command_injection_record(json!({"previews": []}).as_object().unwrap(), "a")
+                .unwrap_err();
+        assert_eq!(
+            err_empty.message,
+            "Invalid background-command receipt batch"
+        );
+        let err_item = background_command_injection_record(
+            json!({"previews": ["not-obj"]}).as_object().unwrap(),
+            "a",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_item.message,
+            "Invalid background-command receipt preview"
+        );
+
+        // Handoff round normalization extracts bg_... id from output
+        let round = json!({
+            "toolName": "run_command",
+            "content": "started\n[Command moved to background: bg_abcdef012345. The command is still running; check later]\n",
+            "results": [
+                {"backgrounded": true},
+                {"backgrounded": false},
+                {"exitCode": "background", "backgroundCommandId": "bg_existing"}
+            ]
+        });
+        let norm = normalize_handoff_round(round.as_object().unwrap());
+        assert_eq!(norm["results"][0]["backgroundCommandId"], "bg_abcdef012345");
+        assert!(norm["results"][1].get("backgroundCommandId").is_none());
+        assert_eq!(norm["results"][2]["backgroundCommandId"], "bg_existing");
+
+        let untouched = json!({"toolName": "read_file", "results": [{"backgrounded": true}]});
+        assert_eq!(
+            normalize_handoff_round(untouched.as_object().unwrap()),
+            *untouched.as_object().unwrap()
+        );
+    }
+
+    #[test]
+    fn turn_initiation_steer_extraction_and_human_authorization_boundaries() {
+        assert!(is_nonhuman_notice(&format!(
+            "  [System{NONHUMAN_NOTICE_MARK}\nbody"
+        )));
+        assert!(!is_nonhuman_notice("Hello world"));
+
+        assert_eq!(resolve_initiator(&json!({})), ("human".into(), None));
+        assert_eq!(
+            resolve_initiator(&json!({"origin": {"initiator": "timer"}})),
+            ("timer".into(), None)
+        );
+        assert_eq!(
+            resolve_initiator(&json!({"origin": {"initiator": "rogue"}})),
+            ("unknown".into(), None)
+        );
+        assert_eq!(
+            resolve_initiator(&json!({"_initiator": "brain"})),
+            ("brain".into(), None)
+        );
+        assert_eq!(
+            resolve_initiator(&json!({"_initiator": 42})),
+            ("unknown".into(), Some("int".into()))
+        );
+        assert_eq!(
+            resolve_initiator(&json!({"_initiator": true})),
+            ("unknown".into(), Some("bool".into()))
+        );
+
+        assert_eq!(resolve_turn_initiator(&json!("not-obj")), "unknown");
+        assert_eq!(resolve_turn_initiator(&json!({})), "human");
+        assert_eq!(
+            resolve_turn_initiator(&json!({"projection": {"origin": {"initiator": "channel"}}})),
+            "channel"
+        );
+        assert_eq!(
+            resolve_turn_initiator(&json!({"projection": {"origin": {"initiator": "bad"}}})),
+            "unknown"
+        );
+
+        // Steered input turn extraction and refusal cases
+        let valid_reply = json!({
+            "turnId": "t-reply",
+            "conversationId": "conv-1",
+            "actor": "assistant",
+            "projection": {
+                "_userSteerInjects": [{
+                    "blockId": "injection:user-steer:cmd-1",
+                    "commandId": "cmd-1",
+                    "deliveryState": "delivered",
+                    "author": {"actor": "human", "text": "Change course", "origin": {"initiator": "human"}}
+                }]
+            }
+        });
+        let steered = steered_input_turn(&valid_reply, "cmd-1").expect("steered");
+        assert_eq!(steered["actor"], "human");
+        assert_eq!(steered["steerId"], "cmd-1");
+        assert_eq!(steered["projection"]["content"], "Change course");
+
+        let wrong_actor =
+            steered_input_turn(&json!({"turnId": "t1", "actor": "human"}), "cmd-1").unwrap_err();
+        assert!(wrong_actor.message.contains("not a reply"));
+
+        let missing_steer = steered_input_turn(&valid_reply, "cmd-missing").unwrap_err();
+        assert!(missing_steer.message.contains("has no steered message"));
+
+        let mut queued_reply = valid_reply.clone();
+        queued_reply["projection"]["_userSteerInjects"][0]["deliveryState"] = json!("queued");
+        let queued_err = steered_input_turn(&queued_reply, "cmd-1").unwrap_err();
+        assert!(queued_err
+            .message
+            .contains("was queued as the next request"));
+
+        let mut no_author = valid_reply.clone();
+        no_author["projection"]["_userSteerInjects"][0]["author"] = json!({"actor": "human"});
+        let author_err = steered_input_turn(&no_author, "cmd-1").unwrap_err();
+        assert!(author_err.message.contains("no recorded human author"));
+
+        // Human authorization check
+        let human_turn = json!({
+            "actor": "human",
+            "projection": {"role": "user", "actor": "human", "origin": {"initiator": "human"}}
+        });
+        assert!(!check_require_human_turn(&human_turn, false).unwrap());
+
+        let forwarded = json!({
+            "actor": "human",
+            "projection": {
+                "role": "user",
+                "origin": {
+                    "initiator": "human",
+                    "forwardedFrom": {"conversationId": "c1", "turnId": "t1"}
+                }
+            }
+        });
+        assert!(check_require_human_turn(&forwarded, true).unwrap());
+        let fwd_err = check_require_human_turn(&forwarded, false).unwrap_err();
+        assert!(fwd_err
+            .message
+            .contains("requires owner-scoped verification"));
+
+        let synth_origin = json!({
+            "actor": "human",
+            "projection": {"origin": {"initiator": "human", "autopilotRunId": "run-1"}}
+        });
+        assert_eq!(
+            check_require_human_turn(&synth_origin, true)
+                .unwrap_err()
+                .message,
+            "Synthetic authorization origin denied"
+        );
+
+        let synth_marker = json!({
+            "actor": "human",
+            "projection": {"role": "user", "_peerMessage": true}
+        });
+        assert_eq!(
+            check_require_human_turn(&synth_marker, true)
+                .unwrap_err()
+                .message,
+            "Synthetic source cannot grant dispatch authority"
+        );
+    }
+
+    #[test]
+    fn legacy_image_transport_parses_base64_and_data_uri_and_rejects_invalid() {
+        let b64_img = json!({"base64": "QUFBQQ==", "mediaType": " IMAGE/PNG "});
+        let desc = legacy_turn_image_payload_desc(&b64_img).expect("base64 desc");
+        assert_eq!(desc.source_field, "base64");
+        assert_eq!(desc.encoded_start, 0);
+        assert_eq!(desc.encoded_length, 8);
+        assert_eq!(desc.media_type, "image/png");
+
+        // Fallback to preview data URI mediaType when base64 lacks allowed mediaType
+        let fallback_img = json!({
+            "base64": "QUFBQQ==",
+            "mediaType": "image/bmp",
+            "preview": "data:image/webp;base64,QUFBQQ=="
+        });
+        let desc2 = legacy_turn_image_payload_desc(&fallback_img).expect("fallback desc");
+        assert_eq!(desc2.source_field, "base64");
+        assert_eq!(desc2.media_type, "image/webp");
+
+        // Preview-only data URI
+        let preview_only = json!({"preview": "data:image/jpeg;base64,QUFBQQ=="});
+        let desc3 = legacy_turn_image_payload_desc(&preview_only).expect("preview desc");
+        assert_eq!(desc3.source_field, "preview");
+        assert_eq!(desc3.encoded_start, "data:image/jpeg;base64,".len());
+        assert_eq!(desc3.encoded_length, 8);
+        assert_eq!(desc3.media_type, "image/jpeg");
+
+        // Rejects non-multiple-of-4 base64, unsupported mime, and empty payloads
+        assert!(legacy_turn_image_payload_desc(
+            &json!({"base64": "AAA", "mediaType": "image/png"})
+        )
+        .is_none());
+        assert!(legacy_turn_image_payload_desc(
+            &json!({"preview": "data:text/html;base64,QUFBQQ=="})
+        )
+        .is_none());
+        assert!(
+            legacy_turn_image_payload_desc(&json!({"preview": "data:image/png;base64,"})).is_none()
+        );
+        assert!(legacy_turn_image_payload_desc(&json!("not-obj")).is_none());
+    }
+
+    #[test]
+    fn trace_compaction_observation_validation_and_evidence_merge() {
+        // sanitize_trace_value strips _private keys and flattens depth >= 5
+        let deep = json!({"_secret": 1, "a": {"b": {"c": {"d": {"e": {"f": 9}}}}}});
+        let clean = sanitize_trace_value(&deep, 0);
+        assert!(clean.get("_secret").is_none());
+        assert!(clean["a"]["b"]["c"]["d"]["e"].is_string());
+
+        // bounded_trace_rows keeps head+tail when keep_recent=false, or tail when keep_recent=true
+        let rows: Value = (0..10).map(|i| json!({"i": i})).collect::<Vec<_>>().into();
+        let (ht, d1) = bounded_trace_rows(Some(&rows), 4, false);
+        assert_eq!(d1, 6);
+        assert_eq!(
+            ht,
+            vec![
+                json!({"i": 0}),
+                json!({"i": 1}),
+                json!({"i": 8}),
+                json!({"i": 9})
+            ]
+        );
+        let (rec, d2) = bounded_trace_rows(Some(&rows), 4, true);
+        assert_eq!(d2, 6);
+        assert_eq!(
+            rec,
+            vec![
+                json!({"i": 6}),
+                json!({"i": 7}),
+                json!({"i": 8}),
+                json!({"i": 9})
+            ]
+        );
+
+        // Tight byte-budget compaction exercises progressive shedding through summary-only fallback
+        let big_spans: Vec<Value> = (0..40)
+            .map(|i| json!({"id": i, "attrs": {"blob": "x".repeat(200)}}))
+            .collect();
+        let big_trace = json!({
+            "version": 1,
+            "taskId": "task-1",
+            "spans": big_spans,
+            "gaps": (0..25).map(|i| json!({"gap": i, "note": "g".repeat(100)})).collect::<Vec<_>>(),
+            "statusHistory": (0..25).map(|i| json!({"s": i, "detail": "d".repeat(100)})).collect::<Vec<_>>(),
+            "clientObservations": (0..20).map(|i| json!({"o": i, "reason": "r".repeat(100)})).collect::<Vec<_>>(),
+            "summary": {
+                "totalMs": 500,
+                "extraStripped": "y".repeat(400),
+                "overBudget": (0..10).map(|i| json!({"k": i, "blob": "o".repeat(120)})).collect::<Vec<_>>(),
+            }
+        });
+        let compacted = with_max_status_entries(Some(20), || {
+            compact_trace_document_with_budget(&big_trace, Some(&json!("server")), 600)
+        });
+        assert_eq!(compacted["compacted"], true);
+        assert_eq!(compacted["detailCompacted"], true);
+        assert_eq!(compacted["source"], "server");
+        assert_eq!(compacted["summary"]["totalMs"], 500);
+        assert!(compacted["summary"].get("extraStripped").is_none());
+        assert!(compacted["droppedSpans"].as_i64().unwrap() > 0);
+        assert!(compacted["statusDroppedCount"].as_i64().unwrap() > 0);
+
+        // append_client_trace_observation: valid, dedup, clock skew, and all rejection cases
+        let obs = json!({
+            "observationId": "obs-1:alpha",
+            "attemptId": "att-1",
+            "clientId": "browser-1",
+            "kind": "phase_painted",
+            "phase": "streaming",
+            "visibility": "visible",
+            "healthState": "live",
+            "serverEmittedAt": 2000,
+            "receivedAt": 1950, // negative transport -> clockSkewSuspected=true, transportMs=0
+            "paintedAt": 2020,  // renderMs = 70
+        });
+        let (trace1, added) =
+            append_client_trace_observation(&json!({}), &obs, "task-1", "att-1", 2050).unwrap();
+        assert!(added);
+        let row = &trace1["clientObservations"][0];
+        assert_eq!(row["renderMs"], 70);
+        assert_eq!(row["transportMs"], 0);
+        assert_eq!(row["clockSkewSuspected"], true);
+
+        // Duplicate observationId is idempotent (added=false)
+        let (_, added_dup) = append_client_trace_observation(
+            &Value::Object(trace1.clone()),
+            &obs,
+            "task-1",
+            "att-1",
+            2100,
+        )
+        .unwrap();
+        assert!(!added_dup);
+
+        // Extreme positive skew sets clockSkewSuspected without transportMs
+        let extreme = json!({
+            "observationId": "obs-2",
+            "attemptId": "att-1",
+            "clientId": "browser-1",
+            "kind": "terminal_painted",
+            "serverEmittedAt": 1000,
+            "receivedAt": 1000 + 25 * 60 * 60 * 1000,
+        });
+        let (trace2, added2) = append_client_trace_observation(
+            &Value::Object(trace1.clone()),
+            &extreme,
+            "task-1",
+            "att-1",
+            2200,
+        )
+        .unwrap();
+        assert!(added2);
+        assert_eq!(trace2["clientObservations"][1]["clockSkewSuspected"], true);
+        assert!(trace2["clientObservations"][1].get("transportMs").is_none());
+
+        // Validation errors
+        assert_eq!(
+            append_client_trace_observation(&json!({}), &json!("x"), "t", "a", 0)
+                .unwrap_err()
+                .message,
+            "observation must be an object"
+        );
+        assert!(append_client_trace_observation(
+            &json!({}),
+            &json!({"unknownField": 1}),
+            "t",
+            "a",
+            0
+        )
+        .unwrap_err()
+        .message
+        .contains("unsupported perception fields"));
+        assert_eq!(
+            append_client_trace_observation(
+                &json!({}),
+                &json!({"observationId": "-bad", "attemptId": "a", "clientId": "c", "kind": "phase_painted"}),
+                "t",
+                "a",
+                0
+            )
+            .unwrap_err()
+            .message,
+            "observationId has an invalid format"
+        );
+        assert_eq!(
+            append_client_trace_observation(
+                &json!({}),
+                &json!({"observationId": "ok1", "attemptId": "wrong", "clientId": "c", "kind": "phase_painted"}),
+                "t",
+                "a",
+                0
+            )
+            .unwrap_err()
+            .message,
+            "attemptId does not match the authoritative attempt"
+        );
+        assert_eq!(
+            append_client_trace_observation(
+                &json!({}),
+                &json!({"observationId": "ok1", "attemptId": "a", "clientId": "c", "kind": "phase_painted", "visibility": "minimized"}),
+                "t",
+                "a",
+                0
+            )
+            .unwrap_err()
+            .message,
+            "invalid perception visibility"
+        );
+        assert_eq!(
+            append_client_trace_observation(
+                &json!({}),
+                &json!({"observationId": "ok1", "attemptId": "a", "clientId": "c", "kind": "phase_painted", "healthState": "broken"}),
+                "t",
+                "a",
+                0
+            )
+            .unwrap_err()
+            .message,
+            "invalid perception healthState"
+        );
+        assert_eq!(
+            append_client_trace_observation(
+                &json!({}),
+                &json!({"observationId": "ok1", "attemptId": "a", "clientId": "c", "kind": "phase_painted", "retryCount": -1}),
+                "t",
+                "a",
+                0
+            )
+            .unwrap_err()
+            .message,
+            "retryCount must be a nonnegative safe integer"
+        );
+        assert_eq!(
+            append_client_trace_observation(
+                &json!({}),
+                &json!({"observationId": "ok1", "attemptId": "a", "clientId": "c", "kind": "bogus"}),
+                "t",
+                "a",
+                0
+            )
+            .unwrap_err()
+            .message,
+            "invalid perception observation kind"
+        );
+
+        // merge_client_trace_evidence ignores mismatched taskId and merges matching taskId
+        let server = json!({"version": 1, "taskId": "task-1", "totalMs": 120});
+        let ignored = merge_client_trace_evidence(
+            &server,
+            &json!({"taskId": "other-task", "clientObservations": [{"observationId": "x"}]}),
+            "task-1",
+        );
+        assert!(ignored.get("clientObservations").is_none());
+
+        let merged = merge_client_trace_evidence(
+            &server,
+            &json!({"taskId": "task-1", "clientObservations": [{"observationId": "obs-1"}], "clientObservationDroppedCount": 3}),
+            "task-1",
+        );
+        assert_eq!(merged["clientObservations"].as_array().unwrap().len(), 1);
+        assert_eq!(merged["clientObservationDroppedCount"], 3);
+        assert_eq!(merged["compacted"], true);
+    }
+}

@@ -18,16 +18,22 @@
 //! - `DELETE` `/api/v4/daily-report/task`
 
 use crate::auth::AuthContext;
+use crate::routes::oauth_accounts::TURN_USAGE_BATCH_SIZE;
+use crate::routes::usage::{
+    load_owner_namespace_usage_records, PersistedUsageRecord, COMPACTION_USAGE_NAMESPACE,
+    TRANSLATION_USAGE_NAMESPACE,
+};
 use crate::routes::{
     civil_from_unix_secs, local_now, local_utc_offset_seconds, now_millis, parse_json_body,
-    percent_decode_segment, random_hex, require_owner_id, sha256_hex, unix_secs_from_civil,
-    update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_internal_error,
-    v4_json_response, v4_not_found, v4_unauthorized, CivilDateTime, JsonFileError, NativeRoutes,
+    percent_decode_segment, pricing, random_hex, require_owner_id, sha256_hex,
+    unix_secs_from_civil, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
+    v4_internal_error, v4_json_response, v4_not_found, v4_unauthorized, CivilDateTime,
+    JsonFileError, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
@@ -911,6 +917,727 @@ async fn month_conv_days(
     Some(out)
 }
 
+/// Existing `conversation.list` query candidate page bound.
+const CALENDAR_COST_CONVERSATION_LIMIT: usize = 10_000;
+
+fn round_cny(value: f64, places: i32) -> f64 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0.0;
+    }
+    let factor = 10f64.powi(places);
+    (value * factor).round_ties_even() / factor
+}
+
+fn cost_json_f64(val: Option<&Value>) -> f64 {
+    match val {
+        Some(Value::Number(n)) => n.as_f64().filter(|f| f.is_finite()).unwrap_or(0.0),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+fn cost_json_u64(val: Option<&Value>) -> u64 {
+    match val {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_i64().filter(|&v| v >= 0).map(|v| v as u64))
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(|f| f as u64)
+            })
+            .unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn cost_json_i64(val: Option<&Value>) -> i64 {
+    match val {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+            .unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn non_empty_field<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(s) = obj.get(*key).and_then(Value::as_str).map(str::trim) {
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_legacy_preset_model(raw: &str) -> &str {
+    match raw {
+        "qwen" | "low" => "qwen3.5-plus",
+        "gemini" | "gemini_flash" => "gemini-3-flash-preview",
+        "minimax" => "MiniMax-M2.7",
+        "doubao" => "Doubao-Seed-2.0-pro",
+        "opus" | "medium" | "high" | "xhigh" | "max" => "aws.claude-opus-4.7",
+        other => other,
+    }
+}
+
+fn day_index_for_timestamp(ts_ms: i64, boundaries: &[i64], ndays: u32) -> Option<u32> {
+    if ts_ms <= 0 || boundaries.len() != (ndays as usize + 1) {
+        return None;
+    }
+    if ts_ms < boundaries[0] || ts_ms >= boundaries[ndays as usize] {
+        return None;
+    }
+    let idx = boundaries.partition_point(|&b| b <= ts_ms);
+    if idx >= 1 && idx <= ndays as usize {
+        Some(idx as u32)
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+struct DayCostAcc {
+    cost_cny: f64,
+    has_evidence: bool,
+    partial: bool,
+}
+
+#[derive(Default)]
+struct TodayTokenCostAcc {
+    input_tokens: u64,
+    input_cost_cny: f64,
+    output_tokens: u64,
+    output_cost_cny: f64,
+    cache_read_tokens: u64,
+    cache_read_cost_cny: f64,
+    cache_write_tokens: u64,
+    cache_write_cost_cny: f64,
+    cache_write_1h_tokens: u64,
+    partial: bool,
+    used_fallback_rates: bool,
+}
+
+impl TodayTokenCostAcc {
+    fn total_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
+    }
+
+    fn total_cny(&self) -> f64 {
+        self.input_cost_cny
+            + self.output_cost_cny
+            + self.cache_read_cost_cny
+            + self.cache_write_cost_cny
+    }
+
+    fn build_model_estimates(&self, pricing_data: &Map<String, Value>) -> Vec<Value> {
+        if self.total_tokens() == 0 {
+            return Vec::new();
+        }
+        let prompt_total = self
+            .input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens);
+        let mut usage = Map::new();
+        usage.insert("prompt_tokens".to_owned(), Value::from(prompt_total));
+        usage.insert(
+            "completion_tokens".to_owned(),
+            Value::from(self.output_tokens),
+        );
+        if self.cache_read_tokens > 0 {
+            usage.insert(
+                "cache_read_tokens".to_owned(),
+                Value::from(self.cache_read_tokens),
+            );
+        }
+        if self.cache_write_tokens > 0 {
+            usage.insert(
+                "cache_write_tokens".to_owned(),
+                Value::from(self.cache_write_tokens),
+            );
+        }
+        if self.cache_write_1h_tokens > 0 {
+            usage.insert(
+                "cache_creation".to_owned(),
+                json!({ "ephemeral_1h_input_tokens": self.cache_write_1h_tokens }),
+            );
+        }
+
+        let Some(model_table) = pricing::pricing_tables()
+            .get("model_pricing")
+            .and_then(Value::as_object)
+        else {
+            return Vec::new();
+        };
+        let mut quotes: Vec<(f64, String, String)> = Vec::new();
+        for (model_id, row) in model_table {
+            let Some(priced) = pricing::compute_cost(&usage, model_id, None, pricing_data) else {
+                continue;
+            };
+            let Some(obj) = priced.as_object() else {
+                continue;
+            };
+            let est = cost_json_f64(obj.get("inputCostCny")).max(0.0)
+                + cost_json_f64(obj.get("outputCostCny")).max(0.0)
+                + cost_json_f64(obj.get("cacheReadCostCny")).max(0.0)
+                + cost_json_f64(obj.get("cacheWriteCostCny")).max(0.0);
+            let name = row
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(model_id.as_str())
+                .to_owned();
+            quotes.push((round_cny(est, 6), model_id.clone(), name));
+        }
+        quotes.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        quotes
+            .into_iter()
+            .map(|(cost_cny, id, name)| {
+                json!({
+                    "id": id,
+                    "name": name,
+                    "cost_cny": cost_cny,
+                })
+            })
+            .collect()
+    }
+
+    fn finish(&self, date_str: &str, pricing_data: &Map<String, Value>) -> Value {
+        let total_cny = round_cny(self.total_cny(), 6);
+        let models = self.build_model_estimates(pricing_data);
+        json!({
+            "date": date_str,
+            "buckets": {
+                "input": {
+                    "tokens": self.input_tokens,
+                    "cost_cny": round_cny(self.input_cost_cny, 6),
+                },
+                "output": {
+                    "tokens": self.output_tokens,
+                    "cost_cny": round_cny(self.output_cost_cny, 6),
+                },
+                "cache_read": {
+                    "tokens": self.cache_read_tokens,
+                    "cost_cny": round_cny(self.cache_read_cost_cny, 6),
+                },
+                "cache_write": {
+                    "tokens": self.cache_write_tokens,
+                    "cost_cny": round_cny(self.cache_write_cost_cny, 6),
+                },
+            },
+            "total_cny": total_cny,
+            "models": models,
+            "partial": self.partial,
+            "used_fallback_rates": self.used_fallback_rates,
+        })
+    }
+}
+
+fn fold_priced_cost(
+    day: u32,
+    cost_obj: &Map<String, Value>,
+    day_costs: &mut BTreeMap<u32, DayCostAcc>,
+    today_day: Option<u32>,
+    today_acc: &mut TodayTokenCostAcc,
+) {
+    let in_tok = cost_json_u64(cost_obj.get("inputTokens"));
+    let out_tok = cost_json_u64(cost_obj.get("outputTokens"));
+    let cr_tok = cost_json_u64(cost_obj.get("cacheReadTokens"));
+    let cw_tok = cost_json_u64(cost_obj.get("cacheWriteTokens"));
+    let cw_1h = cost_json_u64(cost_obj.get("cacheWrite1hTokens"));
+    let in_cny = cost_json_f64(cost_obj.get("inputCostCny")).max(0.0);
+    let out_cny = cost_json_f64(cost_obj.get("outputCostCny")).max(0.0);
+    let cr_cny = cost_json_f64(cost_obj.get("cacheReadCostCny")).max(0.0);
+    let cw_cny = cost_json_f64(cost_obj.get("cacheWriteCostCny")).max(0.0);
+    let component_sum = in_cny + out_cny + cr_cny + cw_cny;
+    let total_cny = if component_sum > 0.0 {
+        component_sum
+    } else {
+        cost_json_f64(cost_obj.get("costCny")).max(0.0)
+    };
+    let has_tokens = in_tok > 0 || out_tok > 0 || cr_tok > 0 || cw_tok > 0;
+    if !has_tokens && total_cny <= 0.0 {
+        return;
+    }
+
+    let entry = day_costs.entry(day).or_default();
+    entry.cost_cny += total_cny;
+    entry.has_evidence = true;
+
+    if today_day == Some(day) {
+        today_acc.input_tokens = today_acc.input_tokens.saturating_add(in_tok);
+        today_acc.output_tokens = today_acc.output_tokens.saturating_add(out_tok);
+        today_acc.cache_read_tokens = today_acc.cache_read_tokens.saturating_add(cr_tok);
+        today_acc.cache_write_tokens = today_acc.cache_write_tokens.saturating_add(cw_tok);
+        today_acc.cache_write_1h_tokens = today_acc.cache_write_1h_tokens.saturating_add(cw_1h);
+        if component_sum > 0.0 {
+            today_acc.input_cost_cny += in_cny;
+            today_acc.output_cost_cny += out_cny;
+            today_acc.cache_read_cost_cny += cr_cny;
+            today_acc.cache_write_cost_cny += cw_cny;
+        } else if total_cny > 0.0 {
+            today_acc.input_cost_cny += total_cny;
+        }
+        if cost_obj.get("pricingSource").and_then(Value::as_str) == Some("default_estimate") {
+            today_acc.used_fallback_rates = true;
+        }
+    }
+}
+
+fn fold_recorded_cost_fallback(
+    day: u32,
+    recorded: &Map<String, Value>,
+    usd_to_cny: f64,
+    day_costs: &mut BTreeMap<u32, DayCostAcc>,
+    today_day: Option<u32>,
+    today_acc: &mut TodayTokenCostAcc,
+) -> bool {
+    let mut cost_cny = cost_json_f64(recorded.get("costCny")).max(0.0);
+    let cost_usd = cost_json_f64(recorded.get("costUsd")).max(0.0);
+    if cost_cny == 0.0 && cost_usd > 0.0 {
+        cost_cny = cost_usd * usd_to_cny;
+    }
+    let in_tok = cost_json_u64(recorded.get("inputTokens"));
+    let out_tok = cost_json_u64(recorded.get("outputTokens"));
+    let cr_tok = cost_json_u64(recorded.get("cacheReadTokens"));
+    let cw_tok = cost_json_u64(recorded.get("cacheWriteTokens"));
+    if cost_cny <= 0.0 && in_tok == 0 && out_tok == 0 && cr_tok == 0 && cw_tok == 0 {
+        return false;
+    }
+    let entry = day_costs.entry(day).or_default();
+    entry.cost_cny += cost_cny;
+    entry.has_evidence = true;
+    if today_day == Some(day) {
+        let in_cny = cost_json_f64(recorded.get("inputCostCny")).max(0.0);
+        let out_cny = cost_json_f64(recorded.get("outputCostCny")).max(0.0);
+        let cr_cny = cost_json_f64(recorded.get("cacheReadCostCny")).max(0.0);
+        let cw_cny = cost_json_f64(recorded.get("cacheWriteCostCny")).max(0.0);
+        let comp = in_cny + out_cny + cr_cny + cw_cny;
+        today_acc.input_tokens = today_acc.input_tokens.saturating_add(in_tok);
+        today_acc.output_tokens = today_acc.output_tokens.saturating_add(out_tok);
+        today_acc.cache_read_tokens = today_acc.cache_read_tokens.saturating_add(cr_tok);
+        today_acc.cache_write_tokens = today_acc.cache_write_tokens.saturating_add(cw_tok);
+        if comp > 0.0 {
+            today_acc.input_cost_cny += in_cny;
+            today_acc.output_cost_cny += out_cny;
+            today_acc.cache_read_cost_cny += cr_cny;
+            today_acc.cache_write_cost_cny += cw_cny;
+        } else {
+            today_acc.input_cost_cny += cost_cny;
+        }
+    }
+    true
+}
+
+fn fold_persisted_usage_records(
+    records: &[PersistedUsageRecord],
+    boundaries: &[i64],
+    ndays: u32,
+    pricing_data: &Map<String, Value>,
+    usd_to_cny: f64,
+    day_costs: &mut BTreeMap<u32, DayCostAcc>,
+    today_day: Option<u32>,
+    today_acc: &mut TodayTokenCostAcc,
+) {
+    for rec in records {
+        let Some(day) = day_index_for_timestamp(rec.recorded_at_ms, boundaries, ndays) else {
+            continue;
+        };
+        let usage_map = rec.to_pricing_usage_map();
+        let model = resolve_legacy_preset_model(&rec.model);
+        if let Some(Value::Object(cost_obj)) =
+            pricing::compute_cost(&usage_map, model, rec.provider_id.as_deref(), pricing_data)
+        {
+            fold_priced_cost(day, &cost_obj, day_costs, today_day, today_acc);
+        } else if rec.cost_cny.is_some() || rec.cost_usd.is_some() {
+            let mut recorded = Map::new();
+            if let Some(cny) = rec.cost_cny {
+                recorded.insert("costCny".to_owned(), json!(cny));
+            }
+            if let Some(usd) = rec.cost_usd {
+                recorded.insert("costUsd".to_owned(), json!(usd));
+            }
+            fold_recorded_cost_fallback(
+                day, &recorded, usd_to_cny, day_costs, today_day, today_acc,
+            );
+        }
+    }
+}
+
+struct MonthCostOverview {
+    cost_days: Map<String, Value>,
+    today_token_costs: Option<Value>,
+}
+
+async fn compute_month_cost_overview(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    year: i32,
+    month: u32,
+    today: &CivilDateTime,
+) -> MonthCostOverview {
+    let ndays = days_in_month(year, month);
+    let is_future_month = year > today.year || (year == today.year && month > today.month);
+    if ndays == 0 || is_future_month {
+        return MonthCostOverview {
+            cost_days: Map::new(),
+            today_token_costs: None,
+        };
+    }
+
+    let (next_y, next_m) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let ms_start = local_midnight_ms(year, month, 1);
+    let ms_end = local_midnight_ms(next_y, next_m, 1);
+    let mut boundaries = Vec::with_capacity((ndays + 1) as usize);
+    for d in 1..=ndays {
+        boundaries.push(local_midnight_ms(year, month, d));
+    }
+    boundaries.push(ms_end);
+
+    let is_current_month = year == today.year && month == today.month;
+    let today_day = is_current_month.then_some(today.day);
+
+    let list_payload = Map::from_iter([
+        ("user_id".to_owned(), Value::from(owner_id)),
+        ("updated_at_gte".to_owned(), Value::from(ms_start)),
+        ("created_at_lt".to_owned(), Value::from(ms_end)),
+        (
+            "order_by".to_owned(),
+            Value::String("updated_at_desc".to_owned()),
+        ),
+        ("include_messages".to_owned(), Value::Bool(false)),
+        (
+            "settings_keys".to_owned(),
+            json!(["model", "preset", "effort"]),
+        ),
+        (
+            "limit".to_owned(),
+            Value::from(CALENDAR_COST_CONVERSATION_LIMIT),
+        ),
+    ]);
+
+    let (pricing_data, list_res, comp_res, trans_res) = tokio::join!(
+        pricing::load_pricing_data(routes),
+        routes.query("conversation.list", list_payload),
+        load_owner_namespace_usage_records(routes, owner_id, COMPACTION_USAGE_NAMESPACE),
+        load_owner_namespace_usage_records(routes, owner_id, TRANSLATION_USAGE_NAMESPACE),
+    );
+    let usd_to_cny = pricing_data
+        .get("usdToCny")
+        .and_then(Value::as_f64)
+        .filter(|&v| v > 0.0 && v.is_finite())
+        .unwrap_or(pricing::DEFAULT_USD_CNY_RATE);
+
+    let mut day_costs: BTreeMap<u32, DayCostAcc> = BTreeMap::new();
+    let mut today_acc = TodayTokenCostAcc::default();
+    let mut any_source_ok = false;
+    let mut any_scan_partial = false;
+
+    match list_res {
+        Ok(list_val) => {
+            let rows = match &list_val {
+                Value::Array(items) => items.as_slice(),
+                Value::Object(obj) => obj
+                    .get("conversations")
+                    .or_else(|| obj.get("items"))
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+                _ => &[],
+            };
+            if rows.len() >= CALENDAR_COST_CONVERSATION_LIMIT {
+                any_scan_partial = true;
+            }
+            struct ConvCandidate {
+                fallback_model: String,
+                fallback_ts_ms: i64,
+                req: Map<String, Value>,
+            }
+            let mut candidates = Vec::new();
+            for row in rows {
+                let meta = row
+                    .get("metadata")
+                    .and_then(Value::as_object)
+                    .or_else(|| row.as_object());
+                let Some(meta) = meta else {
+                    continue;
+                };
+                let msg_count = row
+                    .get("msgCount")
+                    .or_else(|| row.get("message_count"))
+                    .or_else(|| meta.get("msgCount").or_else(|| meta.get("message_count")))
+                    .and_then(Value::as_u64);
+                if msg_count == Some(0) {
+                    continue;
+                }
+                let Some(conv_id) = row
+                    .get("id")
+                    .or_else(|| meta.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let settings = row
+                    .get("settings")
+                    .or_else(|| meta.get("settings"))
+                    .and_then(Value::as_object);
+                let fallback_model = settings
+                    .and_then(|s| non_empty_field(s, &["model", "preset"]))
+                    .unwrap_or("")
+                    .to_owned();
+                let fallback_ts_ms = cost_json_i64(
+                    row.get("updatedAt")
+                        .or_else(|| row.get("updated_at"))
+                        .or_else(|| meta.get("updatedAt"))
+                        .or_else(|| meta.get("updated_at")),
+                );
+                let req = Map::from_iter([
+                    ("user_id".to_owned(), Value::from(owner_id)),
+                    ("conv_id".to_owned(), Value::String(conv_id.to_owned())),
+                    ("timestamp_gte".to_owned(), Value::from(ms_start)),
+                    ("timestamp_lt".to_owned(), Value::from(ms_end)),
+                    ("title_fallback_characters".to_owned(), Value::from(0)),
+                ]);
+                candidates.push(ConvCandidate {
+                    fallback_model,
+                    fallback_ts_ms,
+                    req,
+                });
+            }
+
+            if candidates.is_empty() {
+                any_source_ok = true;
+            } else {
+                let mut turn_batches_ok = 0usize;
+                for chunk in candidates.chunks(TURN_USAGE_BATCH_SIZE) {
+                    let payloads: Vec<Map<String, Value>> =
+                        chunk.iter().map(|c| c.req.clone()).collect();
+                    match routes.query_many("conversation.turn_usage", payloads).await {
+                        Ok(projections) => {
+                            turn_batches_ok += 1;
+                            for (cand, projection) in chunk.iter().zip(projections) {
+                                let proj_settings = projection
+                                    .pointer("/metadata/settings")
+                                    .and_then(Value::as_object);
+                                let conv_model = proj_settings
+                                    .and_then(|s| non_empty_field(s, &["model", "preset"]))
+                                    .unwrap_or(cand.fallback_model.as_str());
+                                let turns = projection
+                                    .get("turns")
+                                    .and_then(Value::as_array)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                for turn in turns {
+                                    let Some(turn_obj) = turn.as_object() else {
+                                        continue;
+                                    };
+                                    let turn_model = resolve_legacy_preset_model(
+                                        non_empty_field(turn_obj, &["model", "preset"])
+                                            .unwrap_or(conv_model),
+                                    );
+                                    let turn_provider =
+                                        non_empty_field(turn_obj, &["providerId", "provider_id"]);
+                                    let turn_ts = {
+                                        let ts = cost_json_i64(turn_obj.get("timestamp"));
+                                        if ts > 0 {
+                                            ts
+                                        } else {
+                                            cand.fallback_ts_ms
+                                        }
+                                    };
+                                    let mut turn_counted = false;
+                                    if let Some(rounds) =
+                                        turn_obj.get("apiRounds").and_then(Value::as_array)
+                                    {
+                                        for round in rounds {
+                                            let Some(round_obj) = round.as_object() else {
+                                                continue;
+                                            };
+                                            let round_ts = {
+                                                let ts = cost_json_i64(
+                                                    round_obj.get("requestTimestampMs"),
+                                                );
+                                                if ts > 0 {
+                                                    ts
+                                                } else {
+                                                    turn_ts
+                                                }
+                                            };
+                                            let Some(day) = day_index_for_timestamp(
+                                                round_ts,
+                                                &boundaries,
+                                                ndays,
+                                            ) else {
+                                                continue;
+                                            };
+                                            let model = resolve_legacy_preset_model(
+                                                non_empty_field(round_obj, &["model"])
+                                                    .unwrap_or(turn_model),
+                                            );
+                                            let provider = non_empty_field(
+                                                round_obj,
+                                                &["providerId", "provider_id"],
+                                            )
+                                            .or(turn_provider);
+                                            let priced = round_obj
+                                                .get("usage")
+                                                .and_then(Value::as_object)
+                                                .filter(|u| !u.is_empty())
+                                                .and_then(|usage| {
+                                                    pricing::compute_cost(
+                                                        usage,
+                                                        model,
+                                                        provider,
+                                                        &pricing_data,
+                                                    )
+                                                });
+                                            if let Some(Value::Object(cost_obj)) = priced {
+                                                fold_priced_cost(
+                                                    day,
+                                                    &cost_obj,
+                                                    &mut day_costs,
+                                                    today_day,
+                                                    &mut today_acc,
+                                                );
+                                                turn_counted = true;
+                                            } else if let Some(recorded) =
+                                                round_obj.get("cost").and_then(Value::as_object)
+                                            {
+                                                if fold_recorded_cost_fallback(
+                                                    day,
+                                                    recorded,
+                                                    usd_to_cny,
+                                                    &mut day_costs,
+                                                    today_day,
+                                                    &mut today_acc,
+                                                ) {
+                                                    turn_counted = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !turn_counted {
+                                        if let Some(day) =
+                                            day_index_for_timestamp(turn_ts, &boundaries, ndays)
+                                        {
+                                            if let Some(usage) = turn_obj
+                                                .get("usage")
+                                                .and_then(Value::as_object)
+                                                .filter(|u| !u.is_empty())
+                                            {
+                                                if let Some(Value::Object(cost_obj)) =
+                                                    pricing::compute_cost(
+                                                        usage,
+                                                        turn_model,
+                                                        turn_provider,
+                                                        &pricing_data,
+                                                    )
+                                                {
+                                                    fold_priced_cost(
+                                                        day,
+                                                        &cost_obj,
+                                                        &mut day_costs,
+                                                        today_day,
+                                                        &mut today_acc,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            any_scan_partial = true;
+                        }
+                    }
+                }
+                if turn_batches_ok > 0 {
+                    any_source_ok = true;
+                }
+            }
+        }
+        Err(_) => {
+            any_scan_partial = true;
+        }
+    }
+
+    for res in [comp_res, trans_res] {
+        match res {
+            Ok(records) => {
+                any_source_ok = true;
+                fold_persisted_usage_records(
+                    &records,
+                    &boundaries,
+                    ndays,
+                    &pricing_data,
+                    usd_to_cny,
+                    &mut day_costs,
+                    today_day,
+                    &mut today_acc,
+                );
+            }
+            Err(_) => {
+                any_scan_partial = true;
+            }
+        }
+    }
+
+    if any_scan_partial {
+        today_acc.partial = true;
+        for entry in day_costs.values_mut() {
+            entry.partial = true;
+        }
+    }
+
+    let mut cost_days = Map::new();
+    for (day, acc) in day_costs {
+        if !acc.has_evidence && !acc.partial {
+            continue;
+        }
+        let mut entry = Map::new();
+        entry.insert("cost".to_owned(), json!(round_cny(acc.cost_cny, 4)));
+        if acc.partial {
+            entry.insert("partial".to_owned(), Value::Bool(true));
+        }
+        cost_days.insert(day.to_string(), Value::Object(entry));
+    }
+
+    let today_token_costs = if is_current_month && any_source_ok {
+        let today_str = format!("{:04}-{:02}-{:02}", today.year, today.month, today.day);
+        Some(today_acc.finish(&today_str, &pricing_data))
+    } else {
+        None
+    };
+
+    MonthCostOverview {
+        cost_days,
+        today_token_costs,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_calendar(
     routes: &NativeRoutes,
@@ -933,20 +1660,22 @@ async fn handle_calendar(
     }
     let today = local_now();
     let month_u32 = month as u32;
-    let conv_days = month_conv_days(routes, owner_id, year, month_u32)
-        .await
-        .unwrap_or_default();
+    let (conv_days, cost_overview) = tokio::join!(
+        month_conv_days(routes, owner_id, year, month_u32),
+        compute_month_cost_overview(routes, owner_id, year, month_u32, &today),
+    );
+    let conv_days = conv_days.unwrap_or_default();
     let days = scan_month_report_days(routes, owner_id, year, month_u32);
     let mut payload = json!({
         "year": year,
         "month": month,
         "days": Value::Object(days),
         "conv_days": Value::Object(conv_days),
-        "cost_days": {},
+        "cost_days": Value::Object(cost_overview.cost_days),
     });
-    if year == today.year && month_u32 == today.month {
+    if let Some(today_token_costs) = cost_overview.today_token_costs {
         if let Some(obj) = payload.as_object_mut() {
-            obj.insert("today_token_costs".to_owned(), json!({}));
+            obj.insert("today_token_costs".to_owned(), today_token_costs);
         }
     }
     Some(v4_conditional_read_response(
@@ -1795,5 +2524,292 @@ mod tests {
         let redacted = redact_sk_key_shapes_str("token sk-1234567890abcdef1234 end");
         assert!(redacted.starts_with("token [redacted credential: sk-key sha256:"));
         assert!(redacted.ends_with("] end"));
+    }
+
+    struct CalendarMockStore {
+        conversations: Vec<Value>,
+        turn_usage: HashMap<String, Value>,
+        records: BTreeMap<String, Vec<Value>>,
+        fail_all: bool,
+    }
+
+    impl crate::routes::ApiStoragePort for CalendarMockStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            if self.fail_all {
+                return Err(crate::routes::RouteStorageError::new(
+                    "database_unavailable",
+                    "storage offline",
+                    true,
+                    None,
+                    None,
+                ));
+            }
+            match operation {
+                "record.get" => Ok(Value::Null),
+                "conversation.activity_dates" => Ok(json!({ "counts": [] })),
+                "conversation.list" => Ok(Value::Array(self.conversations.clone())),
+                "conversation.turn_usage" => {
+                    let cid = payload
+                        .get("conv_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    Ok(self
+                        .turn_usage
+                        .get(cid)
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "turns": [] })))
+                }
+                "record.list" => {
+                    let ns = payload
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let prefix = payload
+                        .get("prefix")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let rows = self
+                        .records
+                        .get(ns)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|row| {
+                            row.get("key")
+                                .and_then(Value::as_str)
+                                .is_some_and(|k| k.starts_with(prefix))
+                        })
+                        .collect();
+                    Ok(Value::Array(rows))
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    fn owner_principal(owner_id: i64) -> AuthContext {
+        AuthContext {
+            key_id: "key-cal".to_owned(),
+            name: "Owner".to_owned(),
+            scopes: std::collections::BTreeSet::from(["admin".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(owner_id),
+            account_user_id: "acct-cal".to_owned(),
+            tenant_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn calendar_aggregates_turn_compaction_and_translation_costs_with_honest_unavailability()
+    {
+        use http_body_util::BodyExt;
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let today = local_now();
+        let today_start_ms = local_midnight_ms(today.year, today.month, today.day);
+        let today_mid_ms = today_start_ms + 3_600_000;
+        let today_str = format!("{:04}-{:02}-{:02}", today.year, today.month, today.day);
+
+        let pricing_data = pricing::load_pricing_data(
+            &NativeRoutes::with_store(Arc::new(CalendarMockStore {
+                conversations: Vec::new(),
+                turn_usage: HashMap::new(),
+                records: BTreeMap::new(),
+                fail_all: false,
+            }))
+            .with_data_dir(tmp.path()),
+        )
+        .await;
+
+        let turn_usage_map = Map::from_iter([
+            ("prompt_tokens".to_owned(), json!(10_000)),
+            ("completion_tokens".to_owned(), json!(2_000)),
+            ("cache_read_tokens".to_owned(), json!(4_000)),
+        ]);
+        let comp_usage_map = Map::from_iter([
+            ("prompt_tokens".to_owned(), json!(5_000)),
+            ("completion_tokens".to_owned(), json!(1_000)),
+        ]);
+        let trans_usage_map = Map::from_iter([
+            ("prompt_tokens".to_owned(), json!(3_000)),
+            ("completion_tokens".to_owned(), json!(500)),
+        ]);
+
+        let expected_turn =
+            pricing::compute_cost(&turn_usage_map, "qwen3.5-plus", None, &pricing_data).unwrap();
+        let expected_comp =
+            pricing::compute_cost(&comp_usage_map, "qwen3.5-plus", None, &pricing_data).unwrap();
+        let expected_trans =
+            pricing::compute_cost(&trans_usage_map, "qwen3.5-plus", None, &pricing_data).unwrap();
+        let sum_components = |v: &Value| {
+            v["inputCostCny"].as_f64().unwrap()
+                + v["outputCostCny"].as_f64().unwrap()
+                + v["cacheReadCostCny"].as_f64().unwrap()
+                + v["cacheWriteCostCny"].as_f64().unwrap()
+        };
+        let expected_total_cny = sum_components(&expected_turn)
+            + sum_components(&expected_comp)
+            + sum_components(&expected_trans);
+        assert!(expected_total_cny > 0.0);
+
+        let mut turn_usage = HashMap::new();
+        turn_usage.insert(
+            "conv-today".to_owned(),
+            json!({
+                "metadata": { "id": "conv-today", "settings": { "model": "qwen3.5-plus" } },
+                "turns": [{
+                    "timestamp": today_mid_ms,
+                    "model": "qwen3.5-plus",
+                    "usage": Value::Object(turn_usage_map.clone()),
+                }]
+            }),
+        );
+        let mut records = BTreeMap::new();
+        records.insert(
+            COMPACTION_USAGE_NAMESPACE.to_owned(),
+            vec![
+                json!({
+                    "key": format!("u7:conv-today:{today_mid_ms}"),
+                    "value": {
+                        "ownerUserId": 7,
+                        "conversationId": "conv-today",
+                        "model": "qwen3.5-plus",
+                        "promptTokens": 5_000,
+                        "completionTokens": 1_000,
+                        "recordedAtMs": today_mid_ms,
+                    }
+                }),
+                // Cross-owner record must be excluded.
+                json!({
+                    "key": format!("u99:conv-other:{today_mid_ms}"),
+                    "value": {
+                        "ownerUserId": 99,
+                        "model": "qwen3.5-plus",
+                        "promptTokens": 500_000,
+                        "completionTokens": 500_000,
+                        "recordedAtMs": today_mid_ms,
+                    }
+                }),
+            ],
+        );
+        records.insert(
+            TRANSLATION_USAGE_NAMESPACE.to_owned(),
+            vec![json!({
+                "key": format!("u7:tr-1:{today_mid_ms}"),
+                "value": {
+                    "ownerUserId": 7,
+                    "model": "qwen3.5-plus",
+                    "promptTokens": 3_000,
+                    "completionTokens": 500,
+                    "recordedAtMs": today_mid_ms,
+                }
+            })],
+        );
+
+        let routes = NativeRoutes::with_store(Arc::new(CalendarMockStore {
+            conversations: vec![json!({
+                "id": "conv-today",
+                "updatedAt": today_mid_ms,
+                "msgCount": 2,
+                "settings": { "model": "qwen3.5-plus" },
+            })],
+            turn_usage,
+            records,
+            fail_all: false,
+        }))
+        .with_data_dir(tmp.path());
+
+        let principal = owner_principal(7);
+        let path = format!(
+            "/api/v4/daily-report/calendar/{}/{}",
+            today.year, today.month
+        );
+        let resp = handle_calendar(
+            &routes,
+            today.year,
+            today.month as i32,
+            &Method::GET,
+            &path,
+            &HeaderMap::new(),
+            Some(&principal),
+            "req-cal-1",
+        )
+        .await
+        .unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let data = &body["data"];
+
+        let today_key = today.day.to_string();
+        let cost_days = data["cost_days"].as_object().unwrap();
+        assert_eq!(
+            cost_days.len(),
+            1,
+            "days with no usage evidence must not be fabricated as zero entries"
+        );
+        let day_cost = cost_days[&today_key]["cost"].as_f64().unwrap();
+        assert!(
+            (day_cost - round_cny(expected_total_cny, 4)).abs() < 1e-6,
+            "expected {expected_total_cny} rounded, got {day_cost}"
+        );
+
+        let tc = &data["today_token_costs"];
+        assert_eq!(tc["date"], today_str);
+        assert_eq!(tc["partial"], false);
+        // Uncached input = (10_000 - 4_000) + 5_000 + 3_000 = 14_000
+        assert_eq!(tc["buckets"]["input"]["tokens"], 14_000);
+        // Output = 2_000 + 1_000 + 500 = 3_500
+        assert_eq!(tc["buckets"]["output"]["tokens"], 3_500);
+        // Cache read = 4_000
+        assert_eq!(tc["buckets"]["cache_read"]["tokens"], 4_000);
+        assert_eq!(tc["buckets"]["cache_write"]["tokens"], 0);
+        assert!(
+            (tc["total_cny"].as_f64().unwrap() - round_cny(expected_total_cny, 6)).abs() < 1e-6
+        );
+        assert!(
+            !tc["models"].as_array().unwrap().is_empty(),
+            "model estimates must be populated when observed tokens > 0"
+        );
+
+        // When all usage scans fail, `today_token_costs` must be omitted (not fabricated zeros).
+        let failing_routes = NativeRoutes::with_store(Arc::new(CalendarMockStore {
+            conversations: Vec::new(),
+            turn_usage: HashMap::new(),
+            records: BTreeMap::new(),
+            fail_all: true,
+        }))
+        .with_data_dir(tmp.path());
+        let fail_resp = handle_calendar(
+            &failing_routes,
+            today.year,
+            today.month as i32,
+            &Method::GET,
+            &path,
+            &HeaderMap::new(),
+            Some(&principal),
+            "req-cal-2",
+        )
+        .await
+        .unwrap();
+        let fail_bytes = fail_resp.into_body().collect().await.unwrap().to_bytes();
+        let fail_body: Value = serde_json::from_slice(&fail_bytes).unwrap();
+        assert!(fail_body["data"].get("today_token_costs").is_none());
+        assert_eq!(fail_body["data"]["cost_days"], json!({}));
     }
 }

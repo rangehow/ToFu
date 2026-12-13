@@ -205,3 +205,115 @@ impl std::fmt::Display for BrowserError {
 }
 
 impl std::error::Error for BrowserError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn constructors_populate_expected_types_messages_and_extras() {
+        let val = BrowserError::value_error("bad input");
+        assert_eq!(val.error_type, "ValueError");
+        assert_eq!(val.message, "bad input");
+        assert!(val.extra.is_none());
+        assert_eq!(val.to_string(), "ValueError: bad input");
+
+        let rt = BrowserError::runtime_error("missing lease");
+        assert_eq!(rt.error_type, "RuntimeError");
+        assert_eq!(rt.message, "missing lease");
+
+        let bad_with_field = BrowserError::bad_request("invalid domain", "domain");
+        assert_eq!(bad_with_field.error_type, "BadRequest");
+        assert_eq!(
+            bad_with_field.extra.as_ref().unwrap().field.as_deref(),
+            Some("domain")
+        );
+
+        let bad_empty_field = BrowserError::bad_request("missing payload", "");
+        assert_eq!(bad_empty_field.error_type, "BadRequest");
+        assert!(bad_empty_field.extra.is_none());
+
+        let proto = BrowserError::protocol_rejected("Browser protocol 2 is required");
+        assert_eq!(proto.error_type, "BrowserProtocolRejected");
+        assert_eq!(proto.message, "Browser protocol 2 is required");
+
+        let denied = BrowserError::access_denied("forbidden");
+        assert_eq!(denied.error_type, "BrowserAccessDenied");
+
+        let throttled = BrowserError::site_throttled("slow down");
+        assert_eq!(throttled.error_type, "SiteReadThrottled");
+
+        let cmd = BrowserError::command_error("no active tab");
+        assert_eq!(cmd.error_type, "BrowserCommandError");
+
+        let adapter_val = BrowserError::adapter_validation("bad adapter");
+        assert_eq!(adapter_val.error_type, "AdapterValidationError");
+    }
+
+    #[test]
+    fn upgrade_required_deduplicates_and_sorts_missing_capabilities() {
+        let err = BrowserError::upgrade_required(
+            vec!["tabs".into(), "click".into(), "tabs".into(), "read".into()],
+            "client-7",
+            2,
+        );
+        assert_eq!(err.error_type, "BrowserUpgradeRequired");
+        assert_eq!(
+            err.message,
+            "Browser extension upgrade required; missing capabilities: click, read, tabs"
+        );
+        let map = err.to_response_map();
+        assert_eq!(map["ok"], json!(false));
+        assert_eq!(map["error_type"], json!("BrowserUpgradeRequired"));
+        assert_eq!(map["missing"], json!(["click", "read", "tabs"]));
+        assert_eq!(map["client_id"], json!("client-7"));
+        assert_eq!(map["protocol_version"], json!(2));
+        assert!(!map.contains_key("code"));
+        assert!(!map.contains_key("field"));
+    }
+
+    #[test]
+    fn structured_errors_serialize_exact_response_maps_and_json() {
+        let write_auth = BrowserError::write_auth_required("example.test", "dev-9", "Work");
+        let wm = write_auth.to_response_map();
+        assert_eq!(wm["ok"], json!(false));
+        assert_eq!(wm["error_type"], json!("BrowserWriteAuthorizationRequired"));
+        assert_eq!(wm["domain"], json!("example.test"));
+        assert_eq!(wm["client_id"], json!("dev-9"));
+        assert_eq!(wm["profile"], json!("Work"));
+        assert!(wm["error"].as_str().unwrap().contains("example.test"));
+
+        let ft = BrowserError::file_transfer("transfer_expired", "gone", 410);
+        let ftm = ft.to_response_map();
+        assert_eq!(ftm["error_type"], json!("BrowserFileTransferError"));
+        assert_eq!(ftm["code"], json!("transfer_expired"));
+        assert_eq!(ftm["status"], json!(410));
+
+        let dl = BrowserError::download_target("disk_full", "no space", true, "free space");
+        let dlm = dl.to_response_map();
+        assert_eq!(dlm["error_type"], json!("BrowserDownloadTargetError"));
+        assert_eq!(dlm["code"], json!("disk_full"));
+        assert_eq!(dlm["retryable"], json!(true));
+        assert_eq!(dlm["next_action"], json!("free space"));
+
+        let exec = BrowserError::adapter_execution(
+            "login_required",
+            "sign in",
+            true,
+            Some(json!({"login_url": "https://a.test/login"})),
+        );
+        let parsed: Value = serde_json::from_str(&exec.to_json_string()).unwrap();
+        assert_eq!(parsed["ok"], json!(false));
+        assert_eq!(parsed["error_type"], json!("AdapterExecutionError"));
+        assert_eq!(parsed["code"], json!("login_required"));
+        assert_eq!(parsed["retryable"], json!(true));
+        assert_eq!(
+            parsed["details"]["login_url"],
+            json!("https://a.test/login")
+        );
+
+        let err_ref: &dyn std::error::Error = &exec;
+        assert_eq!(err_ref.to_string(), "AdapterExecutionError: sign in");
+    }
+}

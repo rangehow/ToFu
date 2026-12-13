@@ -61,7 +61,9 @@ impl Film {
 
 impl Drop for Film {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if self.0.exists() {
+            fs::remove_dir_all(&self.0).expect("cleanup film dir");
+        }
     }
 }
 
@@ -144,7 +146,8 @@ fn failed_or_cancelled_render_preserves_the_published_scene_and_film() {
         &mut no_author,
         || false,
     );
-    assert!(result.is_err());
+    let fail_err = result.err().expect("failed film render must return error");
+    assert_eq!(fail_err.kind(), io::ErrorKind::Other);
     assert_eq!(
         job.read("scenes/scene-01/index.html"),
         "current composition"

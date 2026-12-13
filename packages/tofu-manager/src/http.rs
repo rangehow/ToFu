@@ -1121,6 +1121,10 @@ pub struct Server {
     pub source_fingerprint: String,
     pub executable: PathBuf,
     binary_sha256: String,
+    /// The dev-host gate this process applies to its own reload ladder.
+    reload_policy: ReloadPolicy,
+    /// The last reload this process REFUSED by name, and when.
+    reload_refusal: Mutex<Option<(ReloadRefusal, f64)>>,
     reload_request: Mutex<Option<PendingReload>>,
     deferred: Mutex<BTreeSet<String>>,
     shutdown: AtomicBool,
@@ -1253,6 +1257,8 @@ impl Server {
             source_fingerprint,
             executable,
             binary_sha256: crate::self_image::SelfImage::current().sha256.clone(),
+            reload_policy: ReloadPolicy::from_environment(),
+            reload_refusal: Mutex::new(None),
             reload_request: Mutex::new(None),
             deferred: Mutex::new(BTreeSet::new()),
             shutdown: AtomicBool::new(false),
@@ -1292,6 +1298,27 @@ impl Server {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|reload| (reload.request.clone(), reload.executable()))
+    }
+
+    /// What this manager will and will not re-exec, and the last refusal.
+    ///
+    /// Carried on `/health` (and `/status`) because a refusal that exists only
+    /// in a 409 body is invisible to every prover that asks the manager what it
+    /// is: the operator sees "the deploy did not change the serving image", not
+    /// "the ladder refused a generation that only a debug build had compiled".
+    pub fn reload_report(&self) -> Value {
+        let refusal = self
+            .reload_refusal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        json!({
+            "devHost": self.reload_policy.serving_dev_host,
+            "allowDevReload": self.reload_policy.allow_dev_reload,
+            "optIn": DEV_RELOAD_OPT_IN_ENV,
+            "devCandidateSelectable": self.reload_policy.may_select_dev(),
+            "lastRefusal": refusal.as_ref().map(|(refusal, _)| refusal.to_json()),
+            "refusedAt": refusal.as_ref().map(|(_, at)| *at),
+        })
     }
 
     fn manager(&self, project: &str) -> Option<Arc<LifecycleManager>> {
@@ -1351,6 +1378,10 @@ impl Server {
                     // profile, flavour, mtime) even when it is non-dumpable and
                     // every external reader gets EACCES on `/proc/<pid>/exe`.
                     "executable": crate::self_image::SelfImage::current().to_json(),
+                    // What a reload would select, and the last refusal by name:
+                    // the manager's own answer to "will you ever re-exec a
+                    // development image, and did you refuse one?".
+                    "reload": self.reload_report(),
                 }),
             ),
             "/status" => {
@@ -1372,6 +1403,7 @@ impl Server {
                     "supervisorSourceFingerprint": self.source_fingerprint,
                     "supervisorSourceProjectPath": self.config.source_root.to_string_lossy(),
                     "supervisorStartedAt": self.started_at,
+                    "supervisorReload": self.reload_report(),
                 });
                 for (key, value) in manager.status(probe) {
                     payload[key] = value;
@@ -1654,22 +1686,19 @@ impl Server {
         }
     }
 
-    fn reload_candidate_executable(&self, expected_fingerprint: Option<&str>) -> PathBuf {
-        let mut candidates = manager_reload_candidates(&self.config.source_root);
-        if !candidates.contains(&self.executable) {
-            candidates.push(self.executable.clone());
-        }
-        if let Some(expected) = expected_fingerprint.filter(|v| !v.is_empty()) {
-            if let Some(matched) = candidates.iter().find(|candidate| {
-                executable_source_fingerprint(candidate).as_deref() == Some(expected)
-            }) {
-                return matched.clone();
-            }
-        }
-        candidates
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| self.executable.clone())
+    /// The image a reload of THIS process may re-exec, or the named refusal.
+    ///
+    /// The dev-host gate is the manager's own: [`ReloadPolicy::from_environment`]
+    /// reads this process's image (`/proc/self/exe`, measured once) and the
+    /// `TOFU_ALLOW_DEV_RELOAD` opt-in. Tests substitute the field, never the
+    /// environment, so no decision here depends on which binary is running.
+    fn reload_selection(&self, expected_fingerprint: Option<&str>) -> ReloadSelection {
+        select_reload_candidate(
+            &self.config.source_root,
+            expected_fingerprint,
+            Some(&self.executable),
+            self.reload_policy,
+        )
     }
 
     fn reload(&self, project: &str, body: &Object, source: &str) -> (u16, Value) {
@@ -1701,7 +1730,52 @@ impl Server {
                        "expectedFingerprint": expected, "diskFingerprint": disk}),
             );
         }
-        let candidate_path = self.reload_candidate_executable(Some(&expected));
+        let candidate_path = match self.reload_selection(Some(&expected)) {
+            ReloadSelection::Selected(path) => path,
+            // A refusal is a NAMED answer, never a quiet fallback to whatever
+            // image happens to sit first on the ladder. This is the one fact
+            // that turned a release unit into a dev host on 2026-12-13: the
+            // requested generation was only compiled into `target/debug`, the
+            // ladder fell through to it, and nothing in the reply said so.
+            ReloadSelection::Refused(refusal) => {
+                // One refusal is not a refusal: the requested generation is the
+                // one THIS process already executes, and the file at our own
+                // path still holds the bytes we execute. Nothing can be re-exec'd
+                // and nothing needs to be. Asked only AFTER the ladder (so a
+                // freshly published candidate that reports the same generation
+                // is still adopted above) and keyed on the bytes (so a rebuilt
+                // image that only claims the generation is not mistaken for a
+                // no-op).
+                if refusal.generation == self.source_fingerprint
+                    && crate::certification::sha256_file(&self.executable)
+                        .ok()
+                        .as_deref()
+                        == Some(self.binary_sha256.as_str())
+                {
+                    return (
+                        200,
+                        json!({"ok": true, "reloading": false,
+                               "sourceFingerprint": expected,
+                               "binarySha256": self.binary_sha256}),
+                    );
+                }
+                *self
+                    .reload_refusal
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((refusal.clone(), now()));
+                audit_log("supervisor_reload_refused", refusal.to_json());
+                slog!(Warning, "{}", refusal.reason);
+                return (
+                    409,
+                    json!({
+                        "ok": false, "reloading": false,
+                        "expectedFingerprint": expected,
+                        "message": refusal.reason,
+                        "refusal": refusal.to_json(),
+                    }),
+                );
+            }
+        };
         let Ok(image) = std::fs::File::open(&candidate_path) else {
             return (
                 409,
@@ -1988,6 +2062,11 @@ impl Server {
 /// precedence order: explicit `TOFU_MANAGER_BINARY`, published release
 /// `data/releases/manager-current/tofu-manager`, workspace release build
 /// `target/release/tofu-manager`, and debug build `target/debug/tofu-manager`.
+///
+/// This is what EXISTS on the disk, not what may be selected: the debug rung is
+/// listed (so a refusal can name it) but [`select_reload_candidate`] is the only
+/// function that decides, and it never returns a `target/debug` image to a
+/// serving release host.
 pub fn manager_reload_candidates(source_root: &Path) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     let mut push_unique = |path: PathBuf| {
@@ -2007,6 +2086,221 @@ pub fn manager_reload_candidates(source_root: &Path) -> Vec<PathBuf> {
     candidates
 }
 
+/// The explicit opt-in that lets a DEV HOST re-exec a `target/debug` image.
+///
+/// Unset — the only state a unit file, a deploy script or a shell inherits by
+/// accident — refuses every `target/debug` candidate. A serving manager that is
+/// not itself a dev host refuses them even with this variable set.
+pub const DEV_RELOAD_OPT_IN_ENV: &str = "TOFU_ALLOW_DEV_RELOAD";
+
+/// A rejected candidate's reason, as `/health` carries it.
+pub const REFUSED_DEV_WITHOUT_OPT_IN: &str = "debug-build-without-opt-in";
+pub const REFUSED_DEV_ON_SERVING_HOST: &str = "debug-build-never-serves-a-release-host";
+
+/// Whether `candidate` is a workspace debug build (`target/debug/…`).
+///
+/// Decided by the path's STRUCTURE ([`crate::self_image::classify_path`]), so a
+/// debug image copied to another name is still a debug image, and a candidate
+/// under `target/debug/deps/` counts too.
+pub fn is_dev_candidate(candidate: &Path) -> bool {
+    crate::self_image::classify_path(&candidate.to_string_lossy())
+        == crate::self_image::PATH_CLASS_WORKSPACE_DEBUG
+}
+
+/// Who is asking for a reload, and whether the operator opted in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReloadPolicy {
+    /// The SERVING process is a dev host: a debug build, or an image mapped out
+    /// of `target/debug/`. Measured by the process itself.
+    pub serving_dev_host: bool,
+    /// `TOFU_ALLOW_DEV_RELOAD` is set to a truthy value.
+    pub allow_dev_reload: bool,
+}
+
+impl ReloadPolicy {
+    /// The policy of the process asking: its own image, and the opt-in variable.
+    pub fn from_environment() -> Self {
+        Self::new(
+            crate::self_image::SelfImage::current(),
+            std::env::var(DEV_RELOAD_OPT_IN_ENV).ok().as_deref(),
+        )
+    }
+
+    /// `opt_in` is the variable's raw value, or `None` when it is not set.
+    pub fn new(image: &crate::self_image::SelfImage, opt_in: Option<&str>) -> Self {
+        Self {
+            serving_dev_host: image.is_debug()
+                || image.path_class == crate::self_image::PATH_CLASS_WORKSPACE_DEBUG,
+            allow_dev_reload: matches!(
+                opt_in
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("1" | "true" | "yes" | "on")
+            ),
+        }
+    }
+
+    /// A debug image may be re-exec'd only when BOTH hold: this process already
+    /// is a dev host, and the operator asked for dev reloads explicitly. Neither
+    /// alone is enough, so an unset variable is safe.
+    pub fn may_select_dev(&self) -> bool {
+        self.serving_dev_host && self.allow_dev_reload
+    }
+}
+
+/// A candidate that was on disk but not selectable, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RejectedCandidate {
+    pub path: String,
+    pub why: &'static str,
+}
+
+impl RejectedCandidate {
+    pub fn to_json(&self) -> Value {
+        json!({"path": self.path, "why": self.why})
+    }
+}
+
+/// The named refusal a reload answers with when no candidate may serve.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReloadRefusal {
+    /// The whole sentence, always starting `reload-refused: `. This is the
+    /// name a log line, a `/health` reply and a `tofu ctl` error carry.
+    pub reason: String,
+    /// The source generation whose image was asked for.
+    pub generation: String,
+    /// Candidates the dev-host gate refused, with the reason each was refused.
+    pub rejected: Vec<RejectedCandidate>,
+}
+
+impl ReloadRefusal {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "reason": self.reason,
+            "generation": self.generation,
+            "rejected": self.rejected.iter().map(RejectedCandidate::to_json).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// The outcome of asking the reload ladder for an image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReloadSelection {
+    Selected(PathBuf),
+    Refused(ReloadRefusal),
+}
+
+impl ReloadSelection {
+    pub fn selected(&self) -> Option<&Path> {
+        match self {
+            ReloadSelection::Selected(path) => Some(path),
+            ReloadSelection::Refused(_) => None,
+        }
+    }
+
+    pub fn refusal(&self) -> Option<&ReloadRefusal> {
+        match self {
+            ReloadSelection::Selected(_) => None,
+            ReloadSelection::Refused(refusal) => Some(refusal),
+        }
+    }
+}
+
+/// Choose the image a reload may re-exec — or refuse by name.
+///
+/// Two rules, in this order:
+///
+/// 1. **A `target/debug` candidate is never selectable** unless
+///    [`ReloadPolicy::may_select_dev`] says this is a dev host AND the operator
+///    opted in. That is the fix for 2026-12-13: the ladder's third rung was a
+///    debug build, the requested generation existed only there, and `execve`
+///    preserved the pid so the release unit kept looking like a release launch.
+/// 2. **No silent fallback.** A requested generation that no selectable
+///    candidate reports is refused by name
+///    (`reload-refused: no published candidate for generation <id>`), and a
+///    generation that only a refused dev candidate reports names that path and
+///    the opt-in that would allow it. The old code returned the first candidate
+///    on the ladder instead, which is how a wrong image became the serving one
+///    with no record of the choice.
+pub fn select_reload_candidate(
+    source_root: &Path,
+    expected_fingerprint: Option<&str>,
+    serving_executable: Option<&Path>,
+    policy: ReloadPolicy,
+) -> ReloadSelection {
+    let mut candidates = manager_reload_candidates(source_root);
+    if let Some(serving) = serving_executable {
+        if !candidates.iter().any(|candidate| candidate == serving) {
+            candidates.push(serving.to_path_buf());
+        }
+    }
+    let expected = expected_fingerprint
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let generation = expected.unwrap_or_default().to_owned();
+
+    let mut rejected = Vec::new();
+    let mut selectable = Vec::new();
+    for candidate in candidates {
+        if is_dev_candidate(&candidate) && !policy.may_select_dev() {
+            rejected.push(RejectedCandidate {
+                path: candidate.to_string_lossy().into_owned(),
+                why: if policy.serving_dev_host {
+                    REFUSED_DEV_WITHOUT_OPT_IN
+                } else {
+                    REFUSED_DEV_ON_SERVING_HOST
+                },
+            });
+            continue;
+        }
+        selectable.push(candidate);
+    }
+    let refusal = |reason: String| {
+        ReloadSelection::Refused(ReloadRefusal {
+            reason,
+            generation: generation.clone(),
+            rejected: rejected.clone(),
+        })
+    };
+
+    let Some(expected) = expected else {
+        return match selectable.into_iter().next() {
+            Some(path) => ReloadSelection::Selected(path),
+            None => refusal(
+                "reload-refused: no selectable manager candidate is installed for this source tree"
+                    .to_owned(),
+            ),
+        };
+    };
+    if let Some(matched) = selectable
+        .iter()
+        .find(|candidate| executable_source_fingerprint(candidate).as_deref() == Some(expected))
+    {
+        return ReloadSelection::Selected(matched.clone());
+    }
+    // A generation only a REFUSED dev candidate reports is a different fact
+    // from a generation nothing on disk was built from, and the two refusals
+    // send an operator to different places, so they are named apart.
+    let elsewhere = rejected.iter().find(|candidate| {
+        executable_source_fingerprint(Path::new(&candidate.path)).as_deref() == Some(expected)
+    });
+    match elsewhere {
+        Some(candidate) if candidate.why == REFUSED_DEV_WITHOUT_OPT_IN => refusal(format!(
+            "reload-refused: generation {expected} is built only at {} (debug build); \
+             set {DEV_RELOAD_OPT_IN_ENV}=1 to select it on this dev host",
+            candidate.path
+        )),
+        Some(candidate) => refusal(format!(
+            "reload-refused: generation {expected} is built only at {} (debug build); \
+             a serving manager never re-execs a target/debug image",
+            candidate.path
+        )),
+        None => refusal(format!(
+            "reload-refused: no published candidate for generation {expected}"
+        )),
+    }
+}
+
 /// Probe `candidate source-fingerprint` when `candidate` is an executable file.
 pub fn executable_source_fingerprint(candidate: &Path) -> Option<String> {
     if !crate::server_binary::is_executable_file(candidate) {
@@ -2022,14 +2316,22 @@ pub fn executable_source_fingerprint(candidate: &Path) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-/// Whether any installed or built `tofu-manager` candidate on disk reports
-/// `expected_fingerprint` via `source-fingerprint`.
+/// Whether the reload ladder may select an image reporting
+/// `expected_fingerprint` for `source_root`.
+///
+/// Asks the same [`select_reload_candidate`] the manager asks, so a client that
+/// uses this to skip a doomed reload also skips one the dev-host gate will
+/// refuse: a `target/debug` candidate alone does not answer `true` on a host
+/// that may not re-exec it.
 pub fn has_reload_candidate_matching(source_root: &Path, expected_fingerprint: &str) -> bool {
-    manager_reload_candidates(source_root)
-        .into_iter()
-        .any(|candidate| {
-            executable_source_fingerprint(&candidate).as_deref() == Some(expected_fingerprint)
-        })
+    select_reload_candidate(
+        source_root,
+        Some(expected_fingerprint),
+        None,
+        ReloadPolicy::from_environment(),
+    )
+    .selected()
+    .is_some()
 }
 
 #[cfg(test)]
@@ -2213,6 +2515,306 @@ mod tests {
             accepted["binarySha256"],
             crate::certification::sha256_file(&built_bin).unwrap()
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Write an executable `tofu-manager` stand-in that reports `fingerprint`
+    /// for `source-fingerprint` — the one verb the reload ladder asks.
+    fn write_candidate(path: &Path, fingerprint: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("#!/bin/sh\nprintf '%s\\n' '{fingerprint}'\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// A release host: it may never re-exec a `target/debug` image.
+    const RELEASE_HOST: ReloadPolicy = ReloadPolicy {
+        serving_dev_host: false,
+        allow_dev_reload: false,
+    };
+    const DEV_HOST_NO_OPT_IN: ReloadPolicy = ReloadPolicy {
+        serving_dev_host: true,
+        allow_dev_reload: false,
+    };
+    const DEV_HOST_OPTED_IN: ReloadPolicy = ReloadPolicy {
+        serving_dev_host: true,
+        allow_dev_reload: true,
+    };
+
+    fn scratch_server(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "tofu-manager-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// A server for `root` whose own image is `serving` and whose dev-host gate
+    /// is `policy`.
+    ///
+    /// Production `Server::new` reads both from this process (`/proc/self/exe`
+    /// and `TOFU_ALLOW_DEV_RELOAD`); a test names them so the decision never
+    /// depends on whether the test binary itself is a debug build, and no test
+    /// mutates process-global environment.
+    fn server_with(root: &Path, serving: &Path, policy: ReloadPolicy) -> Arc<Server> {
+        let mut server = Server::new(Config {
+            source_root: root.to_path_buf(),
+            allowlist: BTreeSet::new(),
+            host: "127.0.0.1".into(),
+            port: 0,
+            owner_pid: None,
+        })
+        .unwrap();
+        let instance = Arc::get_mut(&mut server).unwrap();
+        instance.executable = serving.to_path_buf();
+        instance.binary_sha256 = crate::certification::sha256_file(serving).unwrap_or_default();
+        instance.reload_policy = policy;
+        server
+    }
+
+    fn health_of(server: &Server) -> Value {
+        let request = Request {
+            method: "GET".into(),
+            path: "/health".into(),
+            query: BTreeMap::new(),
+            body: Vec::new(),
+            version: "HTTP/1.1".into(),
+            raw_target: "/health".into(),
+        };
+        let (status, payload) = server.route_get(&request);
+        assert_eq!(status, 200);
+        payload
+    }
+
+    /// The ladder that put a debug image under a release unit's Main PID, now
+    /// refused by name.
+    ///
+    /// The candidate list is the REAL [`manager_reload_candidates`] answer (not
+    /// hand-built): published `manager-current`, then `target/release`, then
+    /// `target/debug`. The published release and the workspace release build are
+    /// both stale, and the requested generation exists only at
+    /// `target/debug/tofu-manager` — the exact shape that let the third rung win
+    /// on 2026-12-13.
+    #[test]
+    fn a_generation_only_the_debug_build_has_is_refused_by_name() {
+        let root = scratch_server("reload-debug-rung");
+        let generation = "c".repeat(64);
+        let stale = "b".repeat(64);
+        let published = root.join("data/releases/manager-current/tofu-manager");
+        let release = root.join("target/release/tofu-manager");
+        let debug = root.join("target/debug/tofu-manager");
+        write_candidate(&published, &stale);
+        write_candidate(&release, &stale);
+        write_candidate(&debug, &generation);
+        // The serving image is the release build that was launched; nothing
+        // published or built from the new generation exists outside target/debug.
+        let serving = root.join("data/releases/manager-current/tofu-manager");
+        let server = server_with(&root, &serving, RELEASE_HOST);
+
+        let candidates = manager_reload_candidates(&root);
+        assert_eq!(
+            candidates,
+            vec![published.clone(), release, debug.clone()],
+            "the real ladder, in precedence order: {candidates:?}"
+        );
+
+        let selection = server.reload_selection(Some(&generation));
+        let refusal = selection.refusal().unwrap_or_else(|| {
+            panic!("the ladder selected {selection:?} for a debug-only generation")
+        });
+        println!("REFUSED: {}", refusal.reason);
+        assert!(
+            refusal.reason.starts_with("reload-refused: "),
+            "a refusal must be named: {}",
+            refusal.reason
+        );
+        assert!(
+            refusal.reason.contains(debug.to_string_lossy().as_ref()),
+            "the refusal must name the debug image it refused: {}",
+            refusal.reason
+        );
+        assert!(
+            refusal.reason.contains("debug build"),
+            "the refusal must say why: {}",
+            refusal.reason
+        );
+        assert_eq!(refusal.generation, generation);
+        assert_eq!(refusal.rejected.len(), 1, "{refusal:?}");
+        assert_eq!(refusal.rejected[0].path, debug.to_string_lossy());
+        assert_eq!(refusal.rejected[0].why, REFUSED_DEV_ON_SERVING_HOST);
+
+        // End to end: POST /reload refuses, tells the caller the same sentence,
+        // and starts no re-exec.
+        let payload = json!({"expectedFingerprint": generation});
+        let (status, refused) = server.reload("test", payload.as_object().unwrap(), "test");
+        assert_eq!(status, 409, "{refused}");
+        assert_eq!(refused["reloading"], json!(false));
+        assert_eq!(refused["message"], json!(refusal.reason));
+        assert_eq!(
+            refused["refusal"]["rejected"][0]["why"],
+            json!(REFUSED_DEV_ON_SERVING_HOST)
+        );
+        assert!(
+            server.reload_request().is_none(),
+            "a refusal must not queue an exec"
+        );
+
+        // ... and the refusal is on /health, not only in the 409 body.
+        let health = health_of(&server);
+        assert_eq!(
+            health["reload"]["lastRefusal"]["reason"],
+            json!(refusal.reason)
+        );
+        assert_eq!(health["reload"]["devHost"], json!(false));
+        assert_eq!(health["reload"]["devCandidateSelectable"], json!(false));
+        assert_eq!(health["reload"]["optIn"], json!(DEV_RELOAD_OPT_IN_ENV));
+        assert!(health["reload"]["refusedAt"].as_f64().unwrap_or(0.0) > 0.0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The dev-host gate is a conjunction, and it is not a blanket deny: a
+    /// release host refuses a debug image even when the operator opted in, a dev
+    /// host refuses it while the opt-in is unset, and a dev host that opted in
+    /// gets the debug image it asked for.
+    #[test]
+    fn only_a_dev_host_that_opted_in_may_select_a_debug_candidate() {
+        let root = scratch_server("reload-dev-gate");
+        let generation = "d".repeat(64);
+        let debug = root.join("target/debug/tofu-manager");
+        write_candidate(&debug, &generation);
+        assert!(is_dev_candidate(&debug));
+        // Published and workspace releases are both stale, as they were on
+        // 2026-12-13: the requested generation exists ONLY at target/debug.
+        let serving = root.join("data/releases/manager-current/tofu-manager");
+        write_candidate(&serving, &"e".repeat(64));
+
+        let select = |policy: ReloadPolicy| {
+            select_reload_candidate(&root, Some(&generation), Some(&serving), policy)
+        };
+
+        // A serving RELEASE host never re-execs a debug image, opt-in or not.
+        let never = select(ReloadPolicy {
+            serving_dev_host: false,
+            allow_dev_reload: true,
+        });
+        assert_eq!(
+            never.refusal().map(|r| r.rejected[0].why),
+            Some(REFUSED_DEV_ON_SERVING_HOST),
+            "{never:?}"
+        );
+
+        // A dev host without the explicit opt-in refuses it too, and names the
+        // variable rather than falling back to the debug build.
+        let unset = select(DEV_HOST_NO_OPT_IN);
+        let refusal = unset.refusal().expect("the debug rung must be refused");
+        assert_eq!(refusal.rejected[0].why, REFUSED_DEV_WITHOUT_OPT_IN);
+        assert!(
+            refusal.reason.contains(DEV_RELOAD_OPT_IN_ENV),
+            "the refusal must name the opt-in: {}",
+            refusal.reason
+        );
+
+        // The opt-in is honoured only on a dev host: that is what makes it an
+        // explicit development choice rather than a production bypass.
+        assert_eq!(select(DEV_HOST_OPTED_IN).selected(), Some(debug.as_path()));
+
+        // The variable's own reader: unset, empty and "0" are all OFF.
+        let image = crate::self_image::SelfImage::current();
+        assert!(!ReloadPolicy::new(image, None).allow_dev_reload);
+        assert!(!ReloadPolicy::new(image, Some("")).allow_dev_reload);
+        assert!(!ReloadPolicy::new(image, Some("0")).allow_dev_reload);
+        assert!(ReloadPolicy::new(image, Some(" 1 ")).allow_dev_reload);
+        assert!(ReloadPolicy::new(image, Some("true")).allow_dev_reload);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A generation that no selectable candidate reports is refused BY NAME —
+    /// never satisfied with whatever image sits first on the ladder.
+    #[test]
+    fn a_generation_no_candidate_reports_is_refused_by_name() {
+        let root = scratch_server("reload-no-candidate");
+        let stale = "e".repeat(64);
+        let published = root.join("data/releases/manager-current/tofu-manager");
+        let release = root.join("target/release/tofu-manager");
+        write_candidate(&published, &stale);
+        write_candidate(&release, &stale);
+        let server = server_with(&root, &published, RELEASE_HOST);
+
+        let generation = "f".repeat(64);
+        let payload = json!({"expectedFingerprint": generation});
+        let (status, refused) = server.reload("test", payload.as_object().unwrap(), "test");
+        assert_eq!(status, 409, "{refused}");
+        let expected =
+            format!("reload-refused: no published candidate for generation {generation}");
+        assert_eq!(refused["message"], json!(expected));
+        assert_eq!(refused["refusal"]["reason"], json!(expected));
+        assert!(server.reload_request().is_none());
+
+        let health = health_of(&server);
+        assert_eq!(health["reload"]["lastRefusal"]["reason"], json!(expected));
+        assert_eq!(
+            health["reload"]["lastRefusal"]["generation"],
+            json!(generation)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The production wiring: `Server::new` reads the gate from THIS process —
+    /// its own `/proc/self/exe` measurement and `TOFU_ALLOW_DEV_RELOAD` — and
+    /// `/health` publishes that decision. `cargo test` always runs a debug
+    /// build, so the serving process here IS a dev host; what the opt-in says is
+    /// whatever the operator's environment says, and the report must agree.
+    #[test]
+    fn health_publishes_the_gate_this_process_applies() {
+        let root = scratch_server("reload-health-gate");
+        let serving = root.join("data/releases/manager-current/tofu-manager");
+        write_candidate(&serving, &"b".repeat(64));
+        let server = server_with(&root, &serving, ReloadPolicy::from_environment());
+        let image = crate::self_image::SelfImage::current();
+        let health = health_of(&server);
+        let report = &health["reload"];
+        assert_eq!(report["optIn"], json!(DEV_RELOAD_OPT_IN_ENV));
+        assert_eq!(
+            report["devHost"],
+            json!(
+                image.is_debug()
+                    || image.path_class == crate::self_image::PATH_CLASS_WORKSPACE_DEBUG
+            ),
+            "{}",
+            image.to_json()
+        );
+        assert_eq!(
+            report["devCandidateSelectable"],
+            json!(report["devHost"] == json!(true) && report["allowDevReload"] == json!(true))
+        );
+        assert_eq!(
+            report["allowDevReload"],
+            json!(
+                ReloadPolicy::new(image, std::env::var(DEV_RELOAD_OPT_IN_ENV).ok().as_deref())
+                    .allow_dev_reload
+            )
+        );
+        assert_eq!(report["lastRefusal"], Value::Null);
+        assert_eq!(report["refusedAt"], Value::Null);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The gate must not cost a working host its reload: when a release build
+    /// matches the generation, a present debug build is not even considered.
+    #[test]
+    fn a_matching_release_candidate_beats_a_present_debug_build() {
+        let root = scratch_server("reload-release-wins");
+        let generation = "a".repeat(64);
+        let published = root.join("data/releases/manager-current/tofu-manager");
+        let debug = root.join("target/debug/tofu-manager");
+        write_candidate(&published, &generation);
+        write_candidate(&debug, &generation);
+        let selection =
+            select_reload_candidate(&root, Some(&generation), Some(&published), RELEASE_HOST);
+        assert_eq!(selection.selected(), Some(published.as_path()));
         std::fs::remove_dir_all(root).unwrap();
     }
 

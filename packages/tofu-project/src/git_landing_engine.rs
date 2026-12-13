@@ -1504,7 +1504,8 @@ pub fn cl_plan_steps_rust(
         .cloned()
         .unwrap_or_default();
     let mut steps: Vec<StepWork> = Vec::with_capacity(kept.len());
-    let mut file_paths_to_hash: Vec<String> = Vec::new();
+    let mut parsed_rows: Vec<(String, Option<(String, String)>, Option<(String, String)>)> =
+        Vec::with_capacity(kept.len());
     for row in kept {
         let Some(arr) = row.as_array() else { continue };
         if arr.len() != 3 {
@@ -1520,11 +1521,59 @@ pub fn cl_plan_steps_rust(
         };
         let old = parse_entry(&arr[1]);
         let new = parse_entry(&arr[2]);
-        let current = if let Some(obs) = observed.get(&path) {
-            obs.clone()
-        } else {
-            cl_read_current(top, &path, true)?
-        };
+        parsed_rows.push((path, old, new));
+    }
+    let current_values: Vec<Value> = if parsed_rows.len() <= 1 {
+        let mut out = Vec::with_capacity(parsed_rows.len());
+        for (path, _, _) in &parsed_rows {
+            let current = if let Some(obs) = observed.get(path) {
+                obs.clone()
+            } else {
+                cl_read_current(top, path, true)?
+            };
+            out.push(current);
+        }
+        out
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(parsed_rows.len());
+        let chunk_size = parsed_rows.len().div_ceil(workers);
+        let parts: Vec<ProjectResult<Vec<Value>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = parsed_rows
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || -> ProjectResult<Vec<Value>> {
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for (path, _, _) in chunk {
+                            let current = if let Some(obs) = observed.get(path) {
+                                obs.clone()
+                            } else {
+                                cl_read_current(top, path, true)?
+                            };
+                            local.push(current);
+                        }
+                        Ok(local)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(landing_err("plan read worker panicked")))
+                })
+                .collect()
+        });
+        let mut out = Vec::with_capacity(parsed_rows.len());
+        for part in parts {
+            out.extend(part?);
+        }
+        out
+    };
+    let mut file_paths_to_hash: Vec<String> = Vec::new();
+    for ((path, old, new), current) in parsed_rows.into_iter().zip(current_values) {
         if current.get("kind").and_then(Value::as_str) == Some("file") {
             file_paths_to_hash.push(path.clone());
         }
@@ -2020,27 +2069,69 @@ pub fn cl_revalidate_rust(
                 })
             });
             let h_preimage = scope.spawn(|| -> ProjectResult<bool> {
+                let mut checks: Vec<(&str, &str, Option<&Value>)> =
+                    Vec::with_capacity(steps.len() + observed.len());
                 for step in steps {
-                    let path = step.get("path").and_then(Value::as_str).unwrap_or("");
-                    let expected_kind = step
-                        .get("current_kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let expected_fp = step.get("current_fingerprint");
-                    let now = cl_read_current(top, path, false)?;
-                    if now.get("kind").and_then(Value::as_str) != Some(expected_kind)
-                        || now.get("fingerprint") != expected_fp
-                    {
-                        return Ok(false);
-                    }
+                    checks.push((
+                        step.get("path").and_then(Value::as_str).unwrap_or(""),
+                        step.get("current_kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        step.get("current_fingerprint"),
+                    ));
                 }
                 for (path, obs) in observed {
-                    let expected_kind = obs.get("kind").and_then(Value::as_str).unwrap_or("");
-                    let expected_fp = obs.get("fingerprint");
-                    let now = cl_read_current(top, path, false)?;
-                    if now.get("kind").and_then(Value::as_str) != Some(expected_kind)
-                        || now.get("fingerprint") != expected_fp
-                    {
+                    checks.push((
+                        path.as_str(),
+                        obs.get("kind").and_then(Value::as_str).unwrap_or(""),
+                        obs.get("fingerprint"),
+                    ));
+                }
+                if checks.len() <= 1 {
+                    for (path, expected_kind, expected_fp) in checks {
+                        let now = cl_read_current(top, path, false)?;
+                        if now.get("kind").and_then(Value::as_str) != Some(expected_kind)
+                            || now.get("fingerprint") != expected_fp
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+                let workers = std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(1)
+                    .min(checks.len());
+                let chunk_size = checks.len().div_ceil(workers);
+                let results: Vec<ProjectResult<bool>> = std::thread::scope(|inner| {
+                    let handles: Vec<_> = checks
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            inner.spawn(move || -> ProjectResult<bool> {
+                                for &(path, expected_kind, expected_fp) in chunk {
+                                    let now = cl_read_current(top, path, false)?;
+                                    if now.get("kind").and_then(Value::as_str)
+                                        != Some(expected_kind)
+                                        || now.get("fingerprint") != expected_fp
+                                    {
+                                        return Ok(false);
+                                    }
+                                }
+                                Ok(true)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                Err(landing_err("preimage check worker panicked"))
+                            })
+                        })
+                        .collect()
+                });
+                for res in results {
+                    if !res? {
                         return Ok(false);
                     }
                 }
@@ -2366,6 +2457,124 @@ pub fn bl_land_now_preflight_rust(
         "is_branch": is_branch,
         "label": label,
         "worktree": worktree,
+    }))
+}
+
+/// Coalesced single-wave preflight + validation for publication paths that do
+/// not need a worktree-directory lookup (avoiding scanning hundreds of linked
+/// worktrees and collapsing two sequential git waves into one parallel wave).
+pub(super) fn bl_land_now_preflight_and_validate_rust(
+    top: &str,
+    branch: &str,
+    expected_target: Option<&str>,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let top_p = Path::new(top);
+    let (branch_res, source_ref_res, source_rev_res, busy_res, fm_res) =
+        std::thread::scope(|scope| {
+            let h_branch = scope.spawn(|| {
+                cl_git(
+                    top_p,
+                    &["symbolic-ref", "-q", "HEAD"],
+                    env,
+                    &[],
+                    None,
+                    false,
+                )
+            });
+            let h_source_ref = scope.spawn(|| {
+                cl_git(
+                    top_p,
+                    &["rev-parse", "--symbolic-full-name", branch],
+                    env,
+                    &[],
+                    None,
+                    false,
+                )
+            });
+            let h_source_rev = scope.spawn(|| cl_rev(top_p, branch, env));
+            let h_busy = scope.spawn(|| cl_operations_in_progress(top_p, env));
+            let h_fm = scope.spawn(|| {
+                cl_git(
+                    top_p,
+                    &["config", "--bool", "core.fileMode"],
+                    env,
+                    &[],
+                    None,
+                    false,
+                )
+            });
+            (
+                h_branch
+                    .join()
+                    .unwrap_or_else(|_| Err(landing_err("symbolic-ref worker panicked"))),
+                h_source_ref
+                    .join()
+                    .unwrap_or_else(|_| Err(landing_err("rev-parse worker panicked"))),
+                h_source_rev
+                    .join()
+                    .unwrap_or_else(|_| Err(landing_err("rev-parse commit worker panicked"))),
+                h_busy
+                    .join()
+                    .unwrap_or_else(|_| Err(landing_err("operations-in-progress worker panicked"))),
+                h_fm.join()
+                    .unwrap_or_else(|_| Err(landing_err("core.fileMode worker panicked"))),
+            )
+        });
+    let branch_ref = branch_res?.stdout_str().trim().to_owned();
+    if !branch_ref.starts_with("refs/heads/") {
+        return Ok(refused_json(
+            &format!("{top} has no checked-out branch to land on"),
+            Vec::new(),
+            "",
+        ));
+    }
+    if let Some(expected) = expected_target {
+        if expected != branch_ref {
+            return Err(landing_err("the integration checkout changed branches"));
+        }
+    }
+    let source_ref = source_ref_res?.stdout_str().trim().to_owned();
+    let is_branch = source_ref.starts_with("refs/heads/");
+    let label = if let Some(stripped) = source_ref.strip_prefix("refs/heads/") {
+        stripped.to_owned()
+    } else {
+        truncate_chars(branch, 12).to_owned()
+    };
+    let source = source_rev_res?;
+    if source.is_empty() {
+        return Ok(refused_json(
+            &format!("'{branch}' does not name a commit"),
+            Vec::new(),
+            "",
+        ));
+    }
+    if source_ref == branch_ref {
+        return Ok(refused_json(
+            &format!("{branch} is the branch checked out in {top}"),
+            Vec::new(),
+            "",
+        ));
+    }
+    let busy = busy_res?;
+    if !busy.is_empty() {
+        return Ok(refused_json(
+            &format!("{top} has an operation in progress ({})", busy.join(", ")),
+            Vec::new(),
+            "Rerun after it finishes.",
+        ));
+    }
+    let fm = fm_res?.stdout_str();
+    let file_mode = fm.trim() != "false";
+    Ok(json!({
+        "status": "ok",
+        "branch_ref": branch_ref,
+        "target": branch_ref.strip_prefix("refs/heads/").unwrap_or(&branch_ref),
+        "source_ref": source_ref,
+        "is_branch": is_branch,
+        "label": label,
+        "source": source,
+        "file_mode": file_mode,
     }))
 }
 

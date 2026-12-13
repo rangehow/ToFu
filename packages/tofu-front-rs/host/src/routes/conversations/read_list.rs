@@ -287,24 +287,49 @@ pub(super) async fn handle_list_conversations(
     }
 
     // The cached representation includes pagination and optional prefetch data.
-    // Hash directly without cloning `data_obj`; weak If-None-Match comparison
-    // (RFC 9110 §13.1.2) keeps 304 revalidation working after gzip weakens `"..."` -> `W/"..."`.
+    // Hash directly without cloning `data_obj`; negotiate gzip via the shared
+    // static_http authority and check both strong and `-gz` tags on 304.
     let data_val = Value::Object(data_obj);
     let etag = sorted_json_sha256_hex(&data_val);
+    let gz_tag = format!("{etag}-gz");
 
-    if if_none_match_matches(headers, &etag, true) {
+    if if_none_match_matches(headers, &etag, true) || if_none_match_matches(headers, &gz_tag, true)
+    {
         let mut response = Response::new(full_body(Bytes::new()));
         *response.status_mut() = StatusCode::NOT_MODIFIED;
+        response.headers_mut().insert(
+            http::header::VARY,
+            HeaderValue::from_static("Accept-Encoding"),
+        );
         return response;
     }
 
-    let body = encode_v4_envelope_bytes(&data_val, request_id, now_millis());
-    let mut extra = Vec::with_capacity(2);
-    if let Ok(value) = HeaderValue::from_str(&format!("\"{etag}\"")) {
+    let raw_body = encode_v4_envelope_bytes(&data_val, request_id, now_millis());
+    let (body, active_tag, is_gzip) = if crate::static_http::accepts_gzip(headers) {
+        if let Some(gz) = crate::static_http::gzip_if_smaller(&raw_body) {
+            (gz.to_vec(), gz_tag, true)
+        } else {
+            (raw_body, etag, false)
+        }
+    } else {
+        (raw_body, etag, false)
+    };
+    let mut extra = Vec::with_capacity(4);
+    if let Ok(value) = HeaderValue::from_str(&format!("\"{active_tag}\"")) {
         extra.push((ETAG, value));
     }
     if let Ok(value) = HeaderValue::from_str(&total_count.to_string()) {
         extra.push((HEADER_X_TOTAL_COUNT, value));
+    }
+    extra.push((
+        http::header::VARY,
+        HeaderValue::from_static("Accept-Encoding"),
+    ));
+    if is_gzip {
+        extra.push((
+            http::header::CONTENT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        ));
     }
     json_bytes_response(
         method,

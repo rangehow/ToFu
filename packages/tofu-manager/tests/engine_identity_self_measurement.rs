@@ -481,8 +481,11 @@ fn a_starting_record_is_not_a_serving_engine() {
 #[test]
 fn the_liveness_binding_holds_against_the_real_proc() {
     let fixture = Fixture::new("real-proc");
-    let mut child = Command::new("sh")
-        .args(["-c", "sleep 60"])
+    let mut child = Command::new("sleep")
+        .arg("60")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .expect("a live child to stand in for the engine");
     let pid = child.id();

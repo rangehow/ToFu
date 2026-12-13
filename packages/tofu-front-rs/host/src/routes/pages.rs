@@ -6,18 +6,20 @@
 
 use crate::auth_mode::AuthMode;
 use crate::routes::{random_hex, serve_conditional_file, sha256_hex, NativeRoutes};
+use crate::static_http::{accepts_gzip, gzip_if_smaller};
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use http::header::{
-    HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, LINK, SET_COOKIE,
+    HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE,
+    LINK, SET_COOKIE, VARY,
 };
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -257,24 +259,18 @@ fn html_escape_attr(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct FileStamp {
-    modified: SystemTime,
-    len: u64,
-}
+type FileStamp = Option<(SystemTime, u64)>;
 
-fn file_stamp(path: &Path) -> Option<FileStamp> {
+fn file_stamp(path: &Path) -> FileStamp {
     let meta = std::fs::metadata(path).ok()?;
-    Some(FileStamp {
-        modified: meta.modified().ok()?,
-        len: meta.len(),
-    })
+    let mtime = meta.modified().ok()?;
+    Some((mtime, meta.len()))
 }
 
-type LangConfigCache = HashMap<PathBuf, (Option<FileStamp>, String, HashSet<String>)>;
+type UiLangCacheEntry = (FileStamp, String, HashSet<String>);
 
-fn lang_config_cache() -> &'static Mutex<LangConfigCache> {
-    static CACHE: OnceLock<Mutex<LangConfigCache>> = OnceLock::new();
+fn ui_lang_cache() -> &'static Mutex<HashMap<PathBuf, UiLangCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, UiLangCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -284,18 +280,20 @@ fn resolve_ui_lang(project_root: &Path, cookies: &HashMap<String, String>) -> St
         .join("src")
         .join("i18n")
         .join("languages.json");
-    let current_stamp = file_stamp(&manifest_path);
-    let (default_lang, allowed) = {
-        let hit = lang_config_cache().lock().ok().and_then(|cache| {
-            cache
-                .get(&manifest_path)
-                .filter(|(stamp, _, _)| *stamp == current_stamp)
-                .map(|(_, def, set)| (def.clone(), set.clone()))
-        });
-        if let Some(pair) = hit {
-            pair
-        } else {
-            let loaded = std::fs::read_to_string(&manifest_path)
+    let stamp = file_stamp(&manifest_path);
+    let cached = ui_lang_cache().lock().ok().and_then(|guard| {
+        guard.get(&manifest_path).and_then(|(s, def, allowed)| {
+            if *s == stamp {
+                Some((def.clone(), allowed.clone()))
+            } else {
+                None
+            }
+        })
+    });
+    let (default_lang, allowed) = match cached {
+        Some(pair) => pair,
+        None => {
+            let parsed = std::fs::read_to_string(&manifest_path)
                 .ok()
                 .and_then(|t| serde_json::from_str::<Value>(&t).ok())
                 .map(|v| {
@@ -323,13 +321,10 @@ fn resolve_ui_lang(project_root: &Path, cookies: &HashMap<String, String>) -> St
                     set.insert("en".to_owned());
                     ("zh".to_owned(), set)
                 });
-            if let Ok(mut cache) = lang_config_cache().lock() {
-                cache.insert(
-                    manifest_path,
-                    (current_stamp, loaded.0.clone(), loaded.1.clone()),
-                );
+            if let Ok(mut guard) = ui_lang_cache().lock() {
+                guard.insert(manifest_path, (stamp, parsed.0.clone(), parsed.1.clone()));
             }
-            loaded
+            parsed
         }
     };
     let raw = cookies
@@ -437,7 +432,7 @@ fn font_mime_type(asset: &str) -> Option<&'static str> {
     }
 }
 
-type AuthoringEntriesCache = HashMap<PathBuf, (Option<FileStamp>, HashMap<String, String>)>;
+type AuthoringEntriesCache = HashMap<PathBuf, (FileStamp, HashMap<String, String>)>;
 
 fn authoring_entries_cache() -> &'static Mutex<AuthoringEntriesCache> {
     static CACHE: OnceLock<Mutex<AuthoringEntriesCache>> = OnceLock::new();
@@ -449,14 +444,17 @@ fn authoring_entries_cache() -> &'static Mutex<AuthoringEntriesCache> {
 pub(crate) fn resolve_vite_entry_key(project_root: &Path, entry_name: &str) -> String {
     let authoring = project_root.join("frontend").join("authoring-inputs.json");
     let stamp = file_stamp(&authoring);
-    let cached_key = authoring_entries_cache().lock().ok().and_then(|cache| {
-        cache
-            .get(&authoring)
-            .filter(|(s, _)| *s == stamp)
-            .map(|(_, entries)| entries.get(entry_name).cloned())
+    let cached = authoring_entries_cache().lock().ok().and_then(|guard| {
+        guard.get(&authoring).and_then(|(s, map)| {
+            if *s == stamp {
+                Some(map.get(entry_name).cloned())
+            } else {
+                None
+            }
+        })
     });
-    if let Some(found) = cached_key {
-        if let Some(key) = found {
+    if let Some(hit) = cached {
+        if let Some(key) = hit {
             return key;
         }
     } else {
@@ -473,8 +471,8 @@ pub(crate) fn resolve_vite_entry_key(project_root: &Path, entry_name: &str) -> S
             }
         }
         let found = entries.get(entry_name).cloned();
-        if let Ok(mut cache) = authoring_entries_cache().lock() {
-            cache.insert(authoring, (stamp, entries));
+        if let Ok(mut guard) = authoring_entries_cache().lock() {
+            guard.insert(authoring, (stamp, entries));
         }
         if let Some(key) = found {
             return key;
@@ -521,8 +519,7 @@ fn clear_vite_fallback_warning(vite_dir: &Path, entry_key: &str) {
     }
 }
 
-type ParsedManifestCache =
-    HashMap<PathBuf, (FileStamp, std::sync::Arc<serde_json::Map<String, Value>>)>;
+type ParsedManifestCache = HashMap<PathBuf, (FileStamp, Arc<serde_json::Map<String, Value>>)>;
 
 fn parsed_manifest_cache() -> &'static Mutex<ParsedManifestCache> {
     static CACHE: OnceLock<Mutex<ParsedManifestCache>> = OnceLock::new();
@@ -531,70 +528,28 @@ fn parsed_manifest_cache() -> &'static Mutex<ParsedManifestCache> {
 
 fn load_parsed_manifest(
     manifest_path: &Path,
-) -> Result<std::sync::Arc<serde_json::Map<String, Value>>, String> {
+) -> Result<Arc<serde_json::Map<String, Value>>, String> {
     let stamp = file_stamp(manifest_path);
-    if let Some(stamp) = stamp {
-        if let Ok(cache) = parsed_manifest_cache().lock() {
-            if let Some((cached_stamp, parsed)) = cache.get(manifest_path) {
+    if stamp.is_some() {
+        if let Ok(guard) = parsed_manifest_cache().lock() {
+            if let Some((cached_stamp, parsed)) = guard.get(manifest_path) {
                 if *cached_stamp == stamp {
-                    return Ok(std::sync::Arc::clone(parsed));
+                    return Ok(Arc::clone(parsed));
                 }
             }
         }
     }
     let text = std::fs::read_to_string(manifest_path)
         .map_err(|e| format!("Vite manifest missing: {e}"))?;
-    let parsed: serde_json::Map<String, Value> =
+    let manifest: serde_json::Map<String, Value> =
         serde_json::from_str(&text).map_err(|e| format!("Vite manifest invalid JSON: {e}"))?;
-    let arc = std::sync::Arc::new(parsed);
-    if let Some(stamp) = stamp {
-        if let Ok(mut cache) = parsed_manifest_cache().lock() {
-            cache.insert(
-                manifest_path.to_path_buf(),
-                (stamp, std::sync::Arc::clone(&arc)),
-            );
+    let parsed = Arc::new(manifest);
+    if stamp.is_some() {
+        if let Ok(mut guard) = parsed_manifest_cache().lock() {
+            guard.insert(manifest_path.to_path_buf(), (stamp, Arc::clone(&parsed)));
         }
     }
-    Ok(arc)
-}
-
-/// Optional cold-boot preload hints for the immediate dynamic application
-/// chunk (`frontend/src/application.ts`) and the active UI locale JSON
-/// (`frontend/src/i18n/locales/{ui_lang}.generated.json`), collapsing the
-/// 3-RTT startup waterfall to 1 RTT. Every emitted asset is verified on disk.
-fn build_main_shell_preload_hints(project_root: &Path, ui_lang: &str) -> String {
-    let vite_dir = project_root.join("static").join("vite");
-    let manifest_path = vite_dir.join("manifest.json");
-    let Ok(manifest) = load_parsed_manifest(&manifest_path) else {
-        return String::new();
-    };
-    let mut tags = Vec::new();
-    if let Some(app_file) = manifest
-        .get("frontend/src/application.ts")
-        .and_then(|v| v.get("file"))
-        .and_then(Value::as_str)
-    {
-        if vite_dir.join(app_file).is_file() {
-            tags.push(format!(
-                "<link rel=\"modulepreload\" href=\"static/vite/{}\">",
-                html_escape_attr(app_file)
-            ));
-        }
-    }
-    let locale_key = format!("frontend/src/i18n/locales/{ui_lang}.generated.json");
-    if let Some(locale_file) = manifest
-        .get(&locale_key)
-        .and_then(|v| v.get("file"))
-        .and_then(Value::as_str)
-    {
-        if vite_dir.join(locale_file).is_file() {
-            tags.push(format!(
-                "<link rel=\"preload\" as=\"fetch\" crossorigin href=\"static/vite/{}\">",
-                html_escape_attr(locale_file)
-            ));
-        }
-    }
-    tags.join("\n")
+    Ok(parsed)
 }
 
 /// Validate one candidate manifest and render the shell's asset tags from it.
@@ -603,6 +558,10 @@ fn build_main_shell_preload_hints(project_root: &Path, ui_lang: &str) -> String 
 /// it for the published manifest and then for the fallback, and
 /// [`crate::frontend_bundle`] calls it to name which of the two the process is
 /// actually serving, so health and the rendered page cannot disagree.
+///
+/// Only the parsed manifest JSON is cached by `(mtime, len)`; live asset
+/// existence on disk is verified on every call so a repaired or missing asset
+/// graph is reflected immediately.
 pub(crate) fn build_vite_asset_tags_from_manifest(
     vite_dir: &Path,
     manifest_path: &Path,
@@ -728,6 +687,30 @@ pub(crate) fn build_vite_asset_tags_from_manifest(
             "<link rel=\"modulepreload\" href=\"static/vite/{}\">",
             html_escape_attr(imp)
         ));
+    }
+    // Preload the main application shell dynamic chunk when present on disk so
+    // the browser fetches it in parallel with `main-*.js` instead of waiting
+    // for module evaluation to discover the dynamic import.
+    if let Some(dyn_imports) = entry.get("dynamicImports").and_then(Value::as_array) {
+        for dyn_key in dyn_imports.iter().filter_map(Value::as_str) {
+            let Some(file) = manifest
+                .get(dyn_key)
+                .and_then(Value::as_object)
+                .and_then(|row| row.get("file"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if file.contains("_application-")
+                && !imports.iter().any(|x| x == file)
+                && vite_dir.join(file).is_file()
+            {
+                tags.push(format!(
+                    "<link rel=\"modulepreload\" href=\"static/vite/{}\">",
+                    html_escape_attr(file)
+                ));
+            }
+        }
     }
     tags.push(format!(
         "<script type=\"module\" src=\"static/vite/{}\"></script>",
@@ -867,7 +850,7 @@ fn inject_named_markers_tracked(
     mut html: String,
     prefix: &str,
     dir: &Path,
-    witnesses: &mut Vec<(PathBuf, Option<FileStamp>)>,
+    tracked: &mut Vec<(PathBuf, FileStamp)>,
 ) -> String {
     let mut search_from = 0;
     while let Some(rel_start) = html[search_from..].find("<!--") {
@@ -885,7 +868,7 @@ fn inject_named_markers_tracked(
             if valid {
                 let frag_path = dir.join(format!("{name}.html"));
                 let stamp = file_stamp(&frag_path);
-                witnesses.push((frag_path.clone(), stamp));
+                tracked.push((frag_path.clone(), stamp));
                 if let Ok(content) = std::fs::read_to_string(&frag_path) {
                     let trimmed = content.trim_end_matches('\n');
                     html.replace_range(start..end, trimmed);
@@ -900,10 +883,9 @@ fn inject_named_markers_tracked(
 }
 
 struct CachedIndexTemplate {
-    opensource_flag: String,
-    styles_tag: String,
-    witnesses: Vec<(PathBuf, Option<FileStamp>)>,
-    html_with_marker: String,
+    opensource_build: bool,
+    tracked_files: Vec<(PathBuf, FileStamp)>,
+    assembled: Arc<str>,
 }
 
 fn index_template_cache() -> &'static Mutex<HashMap<PathBuf, CachedIndexTemplate>> {
@@ -911,32 +893,39 @@ fn index_template_cache() -> &'static Mutex<HashMap<PathBuf, CachedIndexTemplate
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn load_index_shell_template(project_root: &Path) -> Result<String, String> {
-    let opensource_flag = std::env::var("TOFU_OPENSOURCE_BUILD").unwrap_or_else(|_| "1".to_owned());
-    let styles_tag = css_link_tag(project_root, "styles");
-    if let Ok(cache) = index_template_cache().lock() {
-        if let Some(entry) = cache.get(project_root) {
-            if entry.opensource_flag == opensource_flag
-                && entry.styles_tag == styles_tag
+fn is_opensource_build_enabled() -> bool {
+    let opensource = std::env::var("TOFU_OPENSOURCE_BUILD").unwrap_or_else(|_| "1".to_owned());
+    matches!(
+        opensource.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Assemble `index.html` + all `APPLICATION_SHELL_FRAGMENT:*` and
+/// `SETTINGS_PANEL:*` fragments once and reuse the assembled shell across
+/// requests while every participating file's `(mtime, len)` stamp is unchanged.
+fn load_assembled_index_template(project_root: &Path) -> Result<Arc<str>, String> {
+    let index_path = project_root.join("index.html");
+    let opensource_build = is_opensource_build_enabled();
+    if let Ok(guard) = index_template_cache().lock() {
+        if let Some(entry) = guard.get(&index_path) {
+            if entry.opensource_build == opensource_build
                 && entry
-                    .witnesses
+                    .tracked_files
                     .iter()
                     .all(|(path, stamp)| file_stamp(path) == *stamp)
             {
-                return Ok(entry.html_with_marker.clone());
+                return Ok(Arc::clone(&entry.assembled));
             }
         }
     }
 
-    let index_path = project_root.join("index.html");
-    let mut witnesses = vec![(index_path.clone(), file_stamp(&index_path))];
+    let mut tracked_files = vec![(index_path.clone(), file_stamp(&index_path))];
     let mut html = std::fs::read_to_string(&index_path)
         .map_err(|e| format!("Failed to read index.html: {e}"))?;
     if html.matches(APP_ASSET_MARKER).count() != 1 {
         return Err("index.html must contain exactly one app asset marker".to_owned());
     }
-    html = replace_stylesheet_link(&html, "styles", &styles_tag);
-
     let app_frags_dir = project_root
         .join("frontend")
         .join("src")
@@ -946,24 +935,24 @@ fn load_index_shell_template(project_root: &Path) -> Result<String, String> {
         html,
         "APPLICATION_SHELL_FRAGMENT:",
         &app_frags_dir,
-        &mut witnesses,
+        &mut tracked_files,
     );
     html = strip_opensource_experiments_tab(html);
     let panels_dir = project_root.join("static").join("settings_panels");
-    html = inject_named_markers_tracked(html, "SETTINGS_PANEL:", &panels_dir, &mut witnesses);
+    html = inject_named_markers_tracked(html, "SETTINGS_PANEL:", &panels_dir, &mut tracked_files);
 
-    if let Ok(mut cache) = index_template_cache().lock() {
-        cache.insert(
-            project_root.to_path_buf(),
+    let assembled: Arc<str> = Arc::from(html);
+    if let Ok(mut guard) = index_template_cache().lock() {
+        guard.insert(
+            index_path,
             CachedIndexTemplate {
-                opensource_flag,
-                styles_tag,
-                witnesses,
-                html_with_marker: html.clone(),
+                opensource_build,
+                tracked_files,
+                assembled: Arc::clone(&assembled),
             },
         );
     }
-    Ok(html)
+    Ok(assembled)
 }
 
 fn frontend_unavailable_response(method: &Method) -> Response<BoxBody> {
@@ -1019,15 +1008,24 @@ fn render_index_html_sync(
     push_proof: &str,
 ) -> Result<String, String> {
     let vite_tag = build_vite_asset_tags(project_root, "main")?;
-    let html = load_index_shell_template(project_root)?;
+    let template = load_assembled_index_template(project_root)?;
     let boot_tag = boot_config_tag("main", push_proof, ui_lang);
-    let preload_hints = build_main_shell_preload_hints(project_root, ui_lang);
-    let assets = if preload_hints.is_empty() {
-        format!("{boot_tag}\n{vite_tag}\n")
-    } else {
-        format!("{boot_tag}\n{preload_hints}\n{vite_tag}\n")
+    let i18n_preload = {
+        let rel = format!("frontend/src/i18n/generated/{ui_lang}.generated.json");
+        if project_root.join(&rel).is_file() {
+            format!(
+                "<link rel=\"preload\" as=\"fetch\" crossorigin href=\"/{}\">\n",
+                html_escape_attr(&rel)
+            )
+        } else {
+            String::new()
+        }
     };
-    Ok(html.replacen(APP_ASSET_MARKER, &assets, 1))
+    let assets = format!("{boot_tag}\n{i18n_preload}{vite_tag}\n");
+    let html = template.replacen(APP_ASSET_MARKER, &assets, 1);
+
+    let styles_tag = css_link_tag(project_root, "styles");
+    Ok(replace_stylesheet_link(&html, "styles", &styles_tag))
 }
 
 fn render_admin_html_sync(
@@ -1067,16 +1065,26 @@ fn render_trading_html_sync(
 
 fn html_page_response(
     method: &Method,
+    request_headers: &HeaderMap,
     html: String,
     minted_nonce: Option<String>,
     with_crash_reporting: bool,
 ) -> Response<BoxBody> {
-    let bytes = html.into_bytes();
-    let len = bytes.len();
+    let raw_bytes = html.into_bytes();
+    let (wire_bytes, is_gzip) = if accepts_gzip(request_headers) {
+        if let Some(gz) = gzip_if_smaller(&raw_bytes) {
+            (gz, true)
+        } else {
+            (Bytes::from(raw_bytes), false)
+        }
+    } else {
+        (Bytes::from(raw_bytes), false)
+    };
+    let len = wire_bytes.len();
     let body = if *method == Method::HEAD {
         full_body(Bytes::new())
     } else {
-        full_body(Bytes::from(bytes))
+        full_body(wire_bytes)
     };
     let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::OK;
@@ -1088,6 +1096,12 @@ fn html_page_response(
     );
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    if is_gzip {
+        resp.headers_mut()
+            .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
     if with_crash_reporting {
         resp.headers_mut().insert(
             HeaderName::from_static("reporting-endpoints"),
@@ -1146,13 +1160,25 @@ pub(crate) async fn handle(
             })
             .await;
             match rendered {
-                Ok(Ok(html)) => Some(html_page_response(method, html, minted_nonce, true)),
+                Ok(Ok(html)) => Some(html_page_response(
+                    method,
+                    headers,
+                    html,
+                    minted_nonce,
+                    true,
+                )),
                 _ => {
                     // Fallback to raw pre-rendered index.html if present without marker
                     let idx = root.join("index.html");
                     if let Ok(raw) = tokio::fs::read_to_string(&idx).await {
                         if !raw.contains(APP_ASSET_MARKER) {
-                            return Some(html_page_response(method, raw, minted_nonce, true));
+                            return Some(html_page_response(
+                                method,
+                                headers,
+                                raw,
+                                minted_nonce,
+                                true,
+                            ));
                         }
                     }
                     Some(frontend_unavailable_response(method))
@@ -1169,7 +1195,13 @@ pub(crate) async fn handle(
             })
             .await;
             match rendered {
-                Ok(Ok(html)) => Some(html_page_response(method, html, minted_nonce, false)),
+                Ok(Ok(html)) => Some(html_page_response(
+                    method,
+                    headers,
+                    html,
+                    minted_nonce,
+                    false,
+                )),
                 _ => Some(frontend_unavailable_response(method)),
             }
         }
@@ -1182,7 +1214,13 @@ pub(crate) async fn handle(
             })
             .await;
             match rendered {
-                Ok(Ok(html)) => Some(html_page_response(method, html, minted_nonce, false)),
+                Ok(Ok(html)) => Some(html_page_response(
+                    method,
+                    headers,
+                    html,
+                    minted_nonce,
+                    false,
+                )),
                 _ => Some(frontend_unavailable_response(method)),
             }
         }
@@ -1206,6 +1244,7 @@ pub(crate) async fn handle(
             }
             Some(html_page_response(
                 method,
+                headers,
                 "<!doctype html><meta charset=\"utf-8\"><title>Sign in</title>".to_owned(),
                 None,
                 false,
@@ -1231,6 +1270,7 @@ pub(crate) async fn handle(
             }
             Some(html_page_response(
                 method,
+                headers,
                 "<!doctype html><meta charset=\"utf-8\"><title>Dashboard</title>".to_owned(),
                 None,
                 false,
@@ -1506,5 +1546,53 @@ mod trading_replay_page_tests {
         std::fs::write(assets_dir.join("main-UNBUILT1.js"), "export {};").unwrap();
         let html_primary = render_index_html_sync(root.path(), "en", "proof").unwrap();
         assert!(html_primary.contains("src=\"static/vite/assets/main-UNBUILT1.js\""));
+
+        // (e) Shell template cache invalidates immediately when an injected fragment changes,
+        // and GET / negotiates gzip compression when Accept-Encoding: gzip is sent.
+        let panels_dir = root.path().join("static/settings_panels");
+        std::fs::create_dir_all(&panels_dir).unwrap();
+        std::fs::write(
+            root.path().join("index.html"),
+            "<!doctype html><html><head><!-- TOFU_APP_ASSETS --></head><body><!-- SETTINGS_PANEL:demo --></body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            panels_dir.join("demo.html"),
+            "<section>v1-panel-content</section>",
+        )
+        .unwrap();
+        let v1 = render_index_html_sync(root.path(), "zh", "proof-1").unwrap();
+        assert!(v1.contains("v1-panel-content"));
+
+        // Rewrite fragment with different length -> exact stamp invalidation refreshes immediately.
+        std::fs::write(
+            panels_dir.join("demo.html"),
+            "<section>v2-updated-panel-content-longer-for-gzip-compression-test-payload-repeated-repeated-repeated</section>",
+        )
+        .unwrap();
+        let v2 = render_index_html_sync(root.path(), "zh", "proof-2").unwrap();
+        assert!(v2.contains("v2-updated-panel-content"));
+
+        let mut gz_headers = HeaderMap::new();
+        gz_headers.insert(
+            http::header::ACCEPT_ENCODING,
+            http::HeaderValue::from_static("gzip, deflate"),
+        );
+        let gz_resp = handle(&routes, &Method::GET, "/", &gz_headers, "req-gz")
+            .await
+            .expect("gzipped index response");
+        assert_eq!(gz_resp.status(), StatusCode::OK);
+        assert_eq!(
+            gz_resp
+                .headers()
+                .get(http::header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let gz_bytes = gz_resp.into_body().collect().await.unwrap().to_bytes();
+        let mut decoder = flate2::read::GzDecoder::new(&gz_bytes[..]);
+        let mut decoded = String::new();
+        std::io::Read::read_to_string(&mut decoder, &mut decoded).unwrap();
+        assert!(decoded.contains("v2-updated-panel-content"));
     }
 }

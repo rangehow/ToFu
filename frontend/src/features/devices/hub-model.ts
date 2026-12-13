@@ -20,6 +20,75 @@ export type HubSourceKind =
 
 export type HubAccessMode = 'read_only' | 'read_write';
 
+export type SupplyTier =
+  | 'free'
+  | 'local_hosted'
+  | 'expiring_quota'
+  | 'companion_credit'
+  | 'subscription'
+  | 'paid_byo';
+
+export type ResourceStrategy = 'free_first' | 'balanced' | 'quality_first' | 'local_private';
+
+export interface WorkerResourceGrants {
+  compute: boolean;
+  storage: boolean;
+  network: boolean;
+  isolated_browser: boolean;
+  desktop_nodes: string[];
+  personal_browser_domains: string[];
+}
+
+export interface ResourceCharter {
+  schema: string;
+  scope: string;
+  strategy: ResourceStrategy;
+  allow_free_external_workers: boolean;
+  auto_fallback_on_free_failure: boolean;
+  worker_grants: WorkerResourceGrants;
+  version?: number;
+  updated_at_ms: number;
+}
+
+export interface ResourceCharterPatchPayload {
+  path?: string;
+  strategy?: ResourceStrategy;
+  allow_free_external_workers?: boolean;
+  auto_fallback_on_free_failure?: boolean;
+  worker_grants?: WorkerResourceGrants;
+}
+
+export interface SupplyHealthRecord {
+  supply_id: string;
+  status: 'healthy' | 'cooled' | 'exhausted' | 'evicted' | 'attention';
+  failure_class?: string;
+  detail?: string;
+  consecutive_failures: number;
+  cooled_until_ms?: number;
+  last_failure_at_ms?: number;
+  last_success_at_ms?: number;
+  updated_at_ms: number;
+}
+
+export interface SupplyWaterfallTier {
+  tier: SupplyTier;
+  total: number;
+  healthy: number;
+  cooled: number;
+  soonest_reset_at_ms?: number;
+  sources: string[];
+}
+
+export interface ResourceOpportunity {
+  id: string;
+  kind: 'free_ready' | 'expiring_quota' | 'companion_credit' | 'idle_gpu' | 'failover_active' | 'unconfigured_free';
+  title: string;
+  detail: string;
+  tone: 'accent' | 'info' | 'warn';
+  action_kind?: string;
+  action_target?: string;
+}
+
 export interface HubMetric {
   label: string;
   value: string;
@@ -63,6 +132,8 @@ export interface HubResourceItem {
   version?: number;
   last_probe?: HubProbeSnapshot;
   action?: HubActionHint;
+  supply_tier?: SupplyTier;
+  free_quota?: boolean;
   meta?: Record<string, unknown>;
 }
 
@@ -87,6 +158,10 @@ export interface HubHighlights {
   mcp_servers: number;
   subscriptions: number;
   model_providers: number;
+  free_models?: number;
+  companion_credits?: number;
+  local_models?: number;
+  cooled_supplies?: number;
 }
 
 export interface HubSummary {
@@ -121,6 +196,10 @@ export interface HubSnapshot {
   sources: Record<string, string>;
   items: HubResourceItem[];
   presets: HubPresetBlueprint[];
+  supply_waterfall?: SupplyWaterfallTier[];
+  opportunities?: ResourceOpportunity[];
+  resilience?: SupplyHealthRecord[];
+  charter?: ResourceCharter;
 }
 
 export interface CustomResourceCreatePayload {

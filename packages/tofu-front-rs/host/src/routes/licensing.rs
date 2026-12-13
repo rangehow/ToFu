@@ -15,6 +15,7 @@
 //! `docs/COMMERCIALIZATION.md`. Zero Python backend code in this domain.
 
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 use crate::licensing::{
     AdminError, AdminMintRequest, CommercialFeature, CommercialTier, DeliverableKind, DeviceError,
@@ -197,41 +198,44 @@ pub(crate) async fn handle(
     }
 }
 
-fn plans_catalog() -> Value {
-    json!([
-        {
-            "tier": "community",
-            "priceUsdMonthly": 0,
-            "priceUsdYearly": 0,
-            "priceCnyMonthly": 0,
-            "priceCnyYearly": 0,
-            "maxDevices": 1,
-            "seats": 1,
-            "recommended": false
-        },
-        {
-            "tier": "pro",
-            "priceUsdMonthly": 19,
-            "priceUsdYearly": 149,
-            "priceCnyMonthly": 39,
-            "priceCnyYearly": 299,
-            "earlyBirdUsd": 99,
-            "earlyBirdCny": 199,
-            "maxDevices": 5,
-            "seats": 1,
-            "recommended": true
-        },
-        {
-            "tier": "lab",
-            "priceUsdMonthly": null,
-            "priceUsdYearly": 2900,
-            "priceCnyMonthly": null,
-            "priceCnyYearly": 19800,
-            "maxDevices": null,
-            "seats": 25,
-            "recommended": false
-        }
-    ])
+fn plans_catalog() -> &'static Value {
+    static CATALOG: OnceLock<Value> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        json!([
+            {
+                "tier": "community",
+                "priceUsdMonthly": 0,
+                "priceUsdYearly": 0,
+                "priceCnyMonthly": 0,
+                "priceCnyYearly": 0,
+                "maxDevices": 1,
+                "seats": 1,
+                "recommended": false
+            },
+            {
+                "tier": "pro",
+                "priceUsdMonthly": 19,
+                "priceUsdYearly": 149,
+                "priceCnyMonthly": 39,
+                "priceCnyYearly": 299,
+                "earlyBirdUsd": 99,
+                "earlyBirdCny": 199,
+                "maxDevices": 5,
+                "seats": 1,
+                "recommended": true
+            },
+            {
+                "tier": "lab",
+                "priceUsdMonthly": null,
+                "priceUsdYearly": 2900,
+                "priceCnyMonthly": null,
+                "priceCnyYearly": 19800,
+                "maxDevices": null,
+                "seats": 25,
+                "recommended": false
+            }
+        ])
+    })
 }
 
 fn status_payload(snapshot: &OwnerLicenseSnapshot) -> Value {
@@ -249,7 +253,7 @@ fn status_payload(snapshot: &OwnerLicenseSnapshot) -> Value {
             "commercial_enforced".to_owned(),
             Value::Bool(snapshot.commercial_enforced),
         );
-        map.insert("plans".to_owned(), plans_catalog());
+        map.insert("plans".to_owned(), plans_catalog().clone());
     }
     data
 }

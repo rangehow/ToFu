@@ -1128,7 +1128,7 @@ fn execute_conversation_attempt(
 
     if external_runtime {
         match antigravity::run(ctx, &identity, &claim, &attempt_config, &cancel) {
-            Ok((status, error, content)) => {
+            Ok(antigravity::ExternalRunOutcome::Settled(status, error, content)) => {
                 ctx.registry.set_status(task_id, status);
                 finish_worker_job(&ctx.client, task_id, &claim, status, error.clone());
                 // Delegated ACP workers wake their lead exactly like native
@@ -1177,6 +1177,28 @@ fn execute_conversation_attempt(
                     cancel_reason.as_deref(),
                 );
                 drain_next_queued_turn(ctx, conversation_id, &attempt_config);
+                return;
+            }
+            Ok(antigravity::ExternalRunOutcome::FallbackToNative {
+                native_model,
+                trail,
+                worktree_status,
+            }) => {
+                eprintln!(
+                    "tofu-engine serve: free external runtime failed over to native model `{native_model}` for {attempt_id} after {} attempt(s)",
+                    trail.len()
+                );
+                attempt_config.remove("externalRuntime");
+                attempt_config.insert("model".into(), json!(native_model));
+                attempt_config.insert(
+                    "_freeSupplyFailover".into(),
+                    json!({
+                        "trail": trail,
+                        "worktreeStatus": worktree_status,
+                    }),
+                );
+                // Fall through cleanly into the native Rust Turn execution loop
+                // on the same attempt with zero lost worktree progress.
             }
             Err(error) => {
                 eprintln!(
@@ -1184,9 +1206,9 @@ fn execute_conversation_attempt(
                     error.code
                 );
                 integration::defer_claimed_effect(ctx, &job, &claim);
+                return;
             }
         }
-        return;
     }
     let file_worker = if staged_file_grant {
         match project_file_worker::FileWorker::bind(ctx, &identity, &claim, &attempt["config"]) {
@@ -1507,8 +1529,32 @@ fn execute_conversation_attempt(
         );
     }
 
+    let charter_project_path = attempt_config
+        .get("canonicalProjectPath")
+        .or_else(|| attempt_config.get("projectPath"))
+        .and_then(Value::as_str);
+    let effective_charter = super::super::tools::resource_brief::load_effective_charter(
+        &ctx.client,
+        ctx.owner_user_id,
+        charter_project_path,
+        now_unix_ms() as i64,
+    );
     let resource_tools_allowed =
         !restricted_project && conversation_input_allowed && !conversation_id.is_empty();
+    let delegated_resource_read_allowed = !resource_tools_allowed
+        && !restricted_project
+        && !planner
+        && !deadline_notice
+        && !conversation_id.is_empty()
+        && (session_role.is_coordination_role()
+            || session_role == super::super::tools::SessionRole::TaskWorkerL2);
+    let delegated_worker_storage_allowed = delegated_resource_read_allowed
+        && session_role == super::super::tools::SessionRole::TaskWorkerL2
+        && effective_charter.worker_grants.storage;
+    let delegated_worker_compute_allowed = delegated_resource_read_allowed
+        && session_role == super::super::tools::SessionRole::TaskWorkerL2
+        && !worker_read_only
+        && effective_charter.worker_grants.compute;
     #[cfg(unix)]
     let working_fact_scope = tofu_contracts::working_facts_records::attempt_tenant(
         &attempt_config,
@@ -1578,8 +1624,9 @@ fn execute_conversation_attempt(
         }
     }
     let colab_config = ctx.data_root.join("config");
-    let colab_host = (resource_tools_allowed
-        && ProductionToolPort::permits_resource_execution(&attempt_config)
+    let colab_host = (((resource_tools_allowed
+        && ProductionToolPort::permits_resource_execution(&attempt_config))
+        || delegated_worker_compute_allowed)
         && colab_config.join("colab-oauth.json").is_file())
     .then(|| ctx.mcp_client.clone())
     .flatten();
@@ -1593,6 +1640,15 @@ fn execute_conversation_attempt(
                 specs.push(super::super::tools::research_document::specification());
             }
             ProductionToolPort::advertise_resources(specs, colab_host.is_some());
+        }
+    } else if delegated_resource_read_allowed {
+        let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
+        if let Some(specs) = specs.as_array_mut() {
+            ProductionToolPort::advertise_delegated_resources(
+                specs,
+                delegated_worker_storage_allowed,
+                colab_host.is_some(),
+            );
         }
     }
     let download_allowed = cfg!(unix)
@@ -2202,6 +2258,11 @@ fn execute_conversation_attempt(
         if let Some(host) = colab_host {
             tools = tools.with_resource_execution(colab_config, host, Some(&attempt_config));
         }
+    } else if delegated_resource_read_allowed {
+        tools = tools.with_delegated_resource_tools(delegated_worker_storage_allowed);
+        if let Some(host) = colab_host {
+            tools = tools.with_resource_execution(colab_config, host, Some(&attempt_config));
+        }
     }
     if let Some(publication) = response_publication {
         #[cfg(unix)]
@@ -2751,18 +2812,21 @@ fn execute_conversation_attempt(
                                 }
                             }
                         }
-                        if resource_tools_allowed
+                        if (resource_tools_allowed || delegated_resource_read_allowed)
                             && !planner
                             && !restricted_project
                             && consultation.is_none()
                             && file_worker.is_none()
                             && !staged_automation_agent
+                            && session_role != super::super::tools::SessionRole::Watchdog
                         {
                             if let Some(res_ctx) = super::resource_context::build_system_context(
                                 &ctx.client,
                                 &ctx.data_root,
                                 ctx.owner_user_id,
                                 colab_execution_available,
+                                session_role,
+                                &effective_charter,
                             ) {
                                 let end = messages
                                     .iter()
@@ -2826,6 +2890,28 @@ fn execute_conversation_attempt(
                                         conversation_id,
                                     );
                                 tail_notes.extend(mailbox_blocks);
+                            }
+                            if let Some(failover) = attempt_config.get("_freeSupplyFailover") {
+                                let trail_str = failover
+                                    .get("trail")
+                                    .map(|t| t.to_string())
+                                    .unwrap_or_else(|| "[]".into());
+                                let wt = failover
+                                    .get("worktreeStatus")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim();
+                                let wt_note = if wt.is_empty() {
+                                    "The worktree is clean (zero partial edits from the failed free attempt)."
+                                        .to_owned()
+                                } else {
+                                    format!(
+                                        "The failed free attempt left worktree changes (`git status --porcelain`):\n{wt}\nInspect and reconcile them before editing so no work is duplicated or corrupted."
+                                    )
+                                };
+                                tail_notes.push(format!(
+                                    "<free_supply_failover>\nThis delegated Worker automatically failed over from the free external supply pool to the owner's native route after free-resource failures: {trail_str}\n{wt_note}\nContinue and complete the objective cleanly.\n</free_supply_failover>"
+                                ));
                             }
                             if !tail_notes.is_empty() {
                                 let mut note_msg =

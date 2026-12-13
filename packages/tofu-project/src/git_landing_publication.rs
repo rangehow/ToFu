@@ -127,6 +127,44 @@ impl Drop for OwnedGitLock {
     }
 }
 
+/// What the attempt that published a pending record actually did before it
+/// stopped. The two names are the claim an operator reads, so they spell out the
+/// difference between a landing that cost nothing and one that needs recovery.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+enum LandingState {
+    /// The record was published and the attempt never reached its first
+    /// mutation: no planned path, index byte, delivery ref or branch ref
+    /// changed. There is nothing to recover, so the next landing may replace
+    /// the record.
+    #[serde(rename = "aborted-before-mutation")]
+    AbortedBeforeMutation,
+    /// The attempt reached its first mutation, so only recovery can tell how
+    /// far it got.
+    #[serde(rename = "interrupted-mid-mutation")]
+    InterruptedMidMutation,
+}
+
+impl LandingState {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::AbortedBeforeMutation => "aborted-before-mutation",
+            Self::InterruptedMidMutation => "interrupted-mid-mutation",
+        }
+    }
+}
+
+impl Default for LandingState {
+    /// A record written by a binary that did not record this may describe a real
+    /// interruption, so it keeps blocking until the checkout proves otherwise.
+    fn default() -> Self {
+        Self::InterruptedMidMutation
+    }
+}
+
+/// The named outcome an attempt reports when it withdraws its own record.
+const ABORTED_NOTE: &str = "state=aborted-before-mutation: no planned path, index byte or ref \
+changed and the pending landing record was withdrawn, so this landing needs no recovery";
+
 #[derive(Serialize, Deserialize)]
 struct PendingLanding {
     branch_ref: String,
@@ -137,6 +175,10 @@ struct PendingLanding {
     index_after: String,
     prepared_index: String,
     steps: Vec<Value>,
+    /// What the attempt did before it stopped. Absent means a real interruption,
+    /// because a record that cannot say might be one.
+    #[serde(default)]
+    state: LandingState,
     #[serde(default)]
     input_snapshot: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -165,6 +207,212 @@ fn read_record(path: &Path) -> ProjectResult<PendingLanding> {
     }
     serde_json::from_reader(file)
         .map_err(|error| landing_err(format!("Invalid publication receipt: {error}")))
+}
+
+fn write_record(path: &Path, record: &PendingLanding) -> ProjectResult<()> {
+    write_atomic(
+        path,
+        &serde_json::to_vec(record).map_err(|error| landing_err(error.to_string()))?,
+        0o600,
+    )
+}
+
+/// Say on disk that this attempt is about to mutate the checkout.
+///
+/// The record is published before the first mutation so a crash is recoverable,
+/// but until that first mutation lands the record must not be able to claim an
+/// interruption: nothing is mutated while it still says nothing was mutated, and
+/// this transition runs immediately before the first mutating call.
+fn begin_mutation(record_path: &Path, record: &PendingLanding) -> ProjectResult<()> {
+    if record.state == LandingState::InterruptedMidMutation {
+        return Ok(());
+    }
+    let mut mutated =
+        serde_json::to_value(record).map_err(|error| landing_err(error.to_string()))?;
+    mutated["state"] = json!(LandingState::InterruptedMidMutation.name());
+    write_atomic(
+        record_path,
+        &serde_json::to_vec(&mutated).map_err(|error| landing_err(error.to_string()))?,
+        0o600,
+    )
+}
+
+/// An existing pending record, read without trusting what it claims.
+enum PendingRecord {
+    Absent,
+    Record(Box<PendingLanding>),
+    /// Present but unreadable: never treated as harmless.
+    Unreadable,
+}
+
+fn read_pending(index: &Path) -> PendingRecord {
+    let path = pending_path(index);
+    if fs::symlink_metadata(&path).is_err() {
+        return PendingRecord::Absent;
+    }
+    match read_record(&path) {
+        Ok(record) => PendingRecord::Record(Box::new(record)),
+        Err(_) => PendingRecord::Unreadable,
+    }
+}
+
+/// What a pending record allows an already planned landing to do.
+enum PendingVerdict {
+    /// No record, or one whose attempt provably mutated nothing. The second
+    /// value names a record that this landing may replace.
+    Replaceable(Option<LandingState>),
+    /// A mutation may have happened, so only recovery may proceed.
+    Blocked,
+}
+
+/// Does the checkout still prove that the pending attempt mutated nothing?
+///
+/// Only then may its record be replaced or withdrawn. The branch ref must still
+/// point at the recorded `head`, the index the attempt prepared must never have
+/// been installed, and every planned path must still hold the preimage the
+/// record captured. Any doubt answers `false`, which keeps the refusal.
+fn aborted_before_mutation(
+    top: &str,
+    index: &Path,
+    record: &PendingLanding,
+    env: &HashMap<String, String>,
+) -> bool {
+    let root = Path::new(top);
+    if record.branch_ref.is_empty() || record.head.is_empty() {
+        return false;
+    }
+    match cl_rev(root, &record.branch_ref, env) {
+        Ok(head) if head == record.head => {}
+        _ => return false,
+    }
+    let Ok(live) = read_index(index, true) else {
+        return false;
+    };
+    if hash(&live) != record.index_before {
+        // Installing the bytes the plan prepared is the attempt's only index
+        // mutation, so live staged content that still differs from them proves
+        // the installation never happened. `git status` rewrites identical
+        // staged content with new stat data, so the byte digest alone is not
+        // enough; an index that cannot be parsed keeps the digest verdict.
+        let Ok(prepared) = decode_b64(&record.prepared_index) else {
+            return false;
+        };
+        if prepared.is_empty() || hash(&prepared) != record.index_after {
+            return false;
+        }
+        match (
+            index_content_tree(root, &live, env),
+            index_content_tree(root, &prepared, env),
+        ) {
+            (Some(live_tree), Some(prepared_tree)) if live_tree != prepared_tree => {}
+            _ => return false,
+        }
+    }
+    for step in &record.steps {
+        if step["action"] == "keep" {
+            continue;
+        }
+        let Some(path) = step["path"].as_str() else {
+            return false;
+        };
+        let Ok(current) = cl_read_current(top, path, false) else {
+            return false;
+        };
+        if current["fingerprint"] != step["current"]["fingerprint"] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Decide what a pending record means for a landing that holds the publication
+/// lock.
+fn pending_verdict(top: &str, index: &Path, env: &HashMap<String, String>) -> PendingVerdict {
+    match read_pending(index) {
+        PendingRecord::Absent => PendingVerdict::Replaceable(None),
+        PendingRecord::Unreadable => PendingVerdict::Blocked,
+        PendingRecord::Record(record) => match record.state {
+            // The attempt itself said a mutation was in flight; no later reader
+            // gets to decide that it was not.
+            LandingState::InterruptedMidMutation => PendingVerdict::Blocked,
+            LandingState::AbortedBeforeMutation => {
+                if aborted_before_mutation(top, index, &record, env) {
+                    PendingVerdict::Replaceable(Some(LandingState::AbortedBeforeMutation))
+                } else {
+                    PendingVerdict::Blocked
+                }
+            }
+        },
+    }
+}
+
+fn withdraw_record(record_path: &Path) -> ProjectResult<()> {
+    match fs::remove_file(record_path) {
+        Ok(()) => sync(record_path.parent().expect("recovery record has a parent")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(landing_err(format!(
+            "withdrawing {}: {error}",
+            record_path.display()
+        ))),
+    }
+}
+
+/// Name the pre-mutation outcome on the error the caller already reports without
+/// changing what failed.
+fn note_aborted(error: ProjectError, note: &str) -> ProjectError {
+    match error {
+        ProjectError::Value(message) => ProjectError::Value(format!("{message}; {note}")),
+        ProjectError::Type(message) => ProjectError::Type(format!("{message}; {note}")),
+        ProjectError::Key(message) => ProjectError::Key(format!("{message}; {note}")),
+        ProjectError::Runtime(message) => ProjectError::Runtime(format!("{message}; {note}")),
+        ProjectError::Permission(message) => ProjectError::Permission(format!("{message}; {note}")),
+        ProjectError::Aborted(message) => ProjectError::Aborted(format!("{message}; {note}")),
+        ProjectError::WorkspaceBusy(message) => {
+            ProjectError::WorkspaceBusy(format!("{message}; {note}"))
+        }
+        ProjectError::ProjectDispatch(message) => {
+            ProjectError::ProjectDispatch(format!("{message}; {note}"))
+        }
+        ProjectError::Os(message) => ProjectError::Os(format!("{message}; {note}")),
+        ProjectError::FileNotFound(message) => {
+            ProjectError::FileNotFound(format!("{message}; {note}"))
+        }
+        other => other,
+    }
+}
+
+/// A record may not outlive the attempt that wrote it unless a mutation can have
+/// happened. Leaving one behind makes every later landing refuse with `an
+/// interrupted landing is pending` because of an interruption that never
+/// occurred, so an attempt that stops before mutating withdraws it and says so.
+fn settle_attempt<T>(
+    top: &str,
+    index: &Path,
+    record_path: &Path,
+    record: &PendingLanding,
+    outcome: ProjectResult<T>,
+    env: &HashMap<String, String>,
+) -> ProjectResult<T> {
+    let state = match read_pending(index) {
+        // Absent: the attempt finished and already withdrew its own record.
+        // Unreadable: leave it for recovery to read rather than guess.
+        PendingRecord::Absent | PendingRecord::Unreadable => return outcome,
+        PendingRecord::Record(pending) => pending.state,
+    };
+    // The writing attempt knows its own ordering: it flipped the record before
+    // its first mutation, so a record still naming the pre-mutation state proves
+    // this attempt mutated nothing. A record that names a mutation in flight is
+    // withdrawn only when the checkout itself proves nothing landed.
+    if state == LandingState::InterruptedMidMutation
+        && !aborted_before_mutation(top, index, record, env)
+    {
+        return outcome;
+    }
+    withdraw_record(record_path)?;
+    match outcome {
+        Ok(value) => Ok(value),
+        Err(error) => Err(note_aborted(error, ABORTED_NOTE)),
+    }
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -536,6 +784,10 @@ fn finish_inner(
     if !changed.is_empty() {
         return Ok(conflicts(changed));
     }
+    // Everything up to here only read the checkout, so the record must still say
+    // that this landing has mutated nothing. From this statement on a crash may
+    // leave a partial landing behind, which is what recovery exists for.
+    begin_mutation(record_path, record)?;
 
     // Validate the entire remaining delta before writing, then check each
     // path again immediately before its atomic replacement.
@@ -1039,7 +1291,15 @@ fn publish_verified(
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
     let record_path = pending_path(&index);
-    if record_path.exists()
+    // A record that names `aborted-before-mutation` describes an attempt that
+    // changed nothing, so it does not block this landing: the locked decision
+    // below re-proves that against the checkout before replacing it.
+    let blocks = match read_pending(&index) {
+        PendingRecord::Absent => false,
+        PendingRecord::Unreadable => true,
+        PendingRecord::Record(record) => record.state == LandingState::InterruptedMidMutation,
+    };
+    if blocks
         || managed_adoption::pending(Path::new(&top))
         || input_snapshot::policy_journal_path(&index).exists()
     {
@@ -1362,8 +1622,25 @@ fn publish_verified(
             ));
         }
         let lock = IndexLock::acquire(&index)?;
-        if record_path.exists()
-            || managed_adoption::pending(Path::new(&top))
+        // Under the lock the record's claim is checked against the checkout. A
+        // record that says its attempt aborted before mutating anything, and
+        // whose checkout still proves it, carries nothing to recover: replacing
+        // it is safe and keeps an aborted attempt from wedging every later
+        // landing. A real interruption still stops this landing.
+        let replaced = match pending_verdict(&top, &index, env) {
+            PendingVerdict::Replaceable(state) => state,
+            PendingVerdict::Blocked => {
+                return Ok(refused_json(
+                    "an interrupted landing is pending",
+                    Vec::new(),
+                    "Run recover-landing.",
+                ))
+            }
+        };
+        if replaced.is_some() {
+            withdraw_record(&record_path)?;
+        }
+        if managed_adoption::pending(Path::new(&top))
             || input_snapshot::policy_journal_path(&index).exists()
         {
             return Ok(refused_json(
@@ -1406,17 +1683,28 @@ fn publish_verified(
             index_after: hash(&index_bytes),
             prepared_index: encode_b64(&index_bytes),
             steps,
+            state: LandingState::AbortedBeforeMutation,
             input_snapshot: false,
             managed_admin: Vec::new(),
             delivery_ref: None,
             delivery_mode: DeliveryMode::WorkingTree,
         };
-        write_atomic(
+        write_record(&record_path, &record)?;
+        let settled = settle_attempt(
+            &top,
+            &index,
             &record_path,
-            &serde_json::to_vec(&record).map_err(|error| landing_err(error.to_string()))?,
-            0o600,
-        )?;
-        return finish_fresh(&top, &index, &record_path, &record, Some(&index_bytes), env);
+            &record,
+            finish_fresh(&top, &index, &record_path, &record, Some(&index_bytes), env),
+            env,
+        );
+        return match (replaced, settled) {
+            (Some(state), Ok(mut value)) => {
+                value["replaced_pending"] = json!(state.name());
+                Ok(value)
+            }
+            (_, outcome) => outcome,
+        };
     }
 }
 
@@ -1474,6 +1762,17 @@ fn recover_verified(
     if record_path == input_snapshot::policy_journal_path(&index) {
         input_snapshot::validate_policy_record(&record)?;
     }
+    if record.state == LandingState::AbortedBeforeMutation
+        && aborted_before_mutation(&top, &index, &record, env)
+    {
+        // The attempt mutated nothing, so there is no landing to finish: retire the
+        // record instead of publishing a merge nobody still asked for.
+        withdraw_record(&record_path)?;
+        return Ok(json!({
+            "status": "no_pending_landing",
+            "discarded": LandingState::AbortedBeforeMutation.name(),
+        }));
+    }
     finish(&top, &index, &record_path, &record, env)
 }
 
@@ -1529,6 +1828,7 @@ mod tests {
             index_after: hash(&after),
             prepared_index: encode_b64(&after),
             steps: Vec::new(),
+            state: LandingState::InterruptedMidMutation,
             input_snapshot: true,
             managed_admin: Vec::new(),
             delivery_ref: None,
@@ -2041,6 +2341,7 @@ mod tests {
             index_after: hash(&index_bytes),
             prepared_index: encode_b64(&index_bytes),
             steps,
+            state: LandingState::InterruptedMidMutation,
             input_snapshot: false,
             managed_admin: Vec::new(),
             delivery_ref: None,
@@ -2199,10 +2500,14 @@ mod tests {
         );
     }
 
-    /// Journal a plain landing that was interrupted before it applied a single
-    /// step: the checkout's index and tree are still the plan's `index_before`
-    /// state, and `record.prepared_index` holds the bytes the plan staged.
-    fn interrupted_landing(top: &Path, env: &HashMap<String, String>) -> (PathBuf, PendingLanding) {
+    /// Journal a plain landing that stopped before it applied a single step: the
+    /// checkout's index and tree are still the plan's `index_before` state, and
+    /// `record.prepared_index` holds the bytes the plan staged.
+    fn recorded_landing(
+        top: &Path,
+        env: &HashMap<String, String>,
+        state: LandingState,
+    ) -> (PathBuf, PendingLanding) {
         let (root, index) = checkout(top, env).unwrap();
         let head = git(top, &["rev-parse", "HEAD"]);
         let source = git(top, &["rev-parse", "topic"]);
@@ -2231,6 +2536,7 @@ mod tests {
             index_after: hash(&index_bytes),
             prepared_index: encode_b64(&index_bytes),
             steps,
+            state,
             input_snapshot: false,
             managed_admin: Vec::new(),
             delivery_ref: None,
@@ -2239,6 +2545,171 @@ mod tests {
         let journal = pending_path(&index);
         write_atomic(&journal, &serde_json::to_vec(&record).unwrap(), 0o600).unwrap();
         (index, record)
+    }
+
+    /// The record a process that reached its mutation window leaves behind.
+    fn interrupted_landing(top: &Path, env: &HashMap<String, String>) -> (PathBuf, PendingLanding) {
+        recorded_landing(top, env, LandingState::InterruptedMidMutation)
+    }
+
+    /// The 2026-12-12 queue stop, reproduced: the attempt plans cleanly and its
+    /// first write is denied (a sandbox EPERM creating the first working file's
+    /// temporary), so it returns before it changes a single byte. A record left
+    /// behind then claims an interruption that never happened, and every later
+    /// landing refuses with `an interrupted landing is pending` until a person
+    /// runs recover-landing.
+    #[test]
+    fn a_land_that_aborts_before_mutation_leaves_no_pending_record() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDirGuard::new("landing-pre-mutation-abort-").unwrap();
+        let top = dir.path();
+        let env: HashMap<String, String> = std::env::vars().collect();
+        git(top, &["init", "-b", "main"]);
+        git(top, &["config", "user.name", "Landing Test"]);
+        git(
+            top,
+            &["config", "user.email", "landing-test@example.invalid"],
+        );
+        fs::create_dir(top.join("readonly")).unwrap();
+        fs::write(top.join("readonly/one.txt"), "base\n").unwrap();
+        git(top, &["add", "."]);
+        git(top, &["commit", "-m", "base"]);
+        git(top, &["switch", "-c", "topic"]);
+        fs::write(top.join("readonly/one.txt"), "topic\n").unwrap();
+        git(top, &["commit", "-am", "topic"]);
+        git(top, &["switch", "main"]);
+        let (_, index) = checkout(top, &env).unwrap();
+        let journal = pending_path(&index);
+        let head_before = cl_rev(top, "refs/heads/main", &env).unwrap();
+        let index_before = fs::read(&index).unwrap();
+
+        fs::set_permissions(top.join("readonly"), fs::Permissions::from_mode(0o500)).unwrap();
+        let failure = land(top, "topic", &env);
+        fs::set_permissions(top.join("readonly"), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let error = failure.expect_err("a read-only directory must refuse the working-file write");
+        // The failure names what happened and what the reader must not do next.
+        assert!(
+            error.to_string().contains("aborted-before-mutation"),
+            "the failure must name the pre-mutation outcome: {error}"
+        );
+        assert!(
+            error.to_string().contains("needs no recovery"),
+            "the failure must say that no recovery is needed: {error}"
+        );
+        assert_eq!(cl_rev(top, "refs/heads/main", &env).unwrap(), head_before);
+        assert_eq!(
+            fs::read(&index).unwrap(),
+            index_before,
+            "the attempt must abort before the index advances"
+        );
+        assert_eq!(
+            fs::read_to_string(top.join("readonly/one.txt")).unwrap(),
+            "base\n"
+        );
+        assert!(
+            !journal.exists(),
+            "a landing that mutated nothing must not leave a pending record ({error})"
+        );
+
+        // The next landing must not be wedged by an interruption that never
+        // happened.
+        let receipt = land(top, "topic", &env).unwrap();
+        assert_eq!(receipt["status"], json!("landed"), "{receipt}");
+        assert_eq!(
+            cl_rev(top, "refs/heads/main", &env).unwrap(),
+            receipt["commit"].as_str().unwrap()
+        );
+        assert!(!journal.exists());
+    }
+
+    /// The other half of the same stop: an attempt whose process died before it
+    /// could withdraw its record leaves one that names `aborted-before-mutation`.
+    /// It still points at the landing, but there is nothing to recover, so the
+    /// next landing replaces it instead of refusing until a person intervenes.
+    #[test]
+    fn a_pre_mutation_record_is_replaced_instead_of_wedging_the_next_landing() {
+        let dir = fixture();
+        let top = dir.path();
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let (index, record) = recorded_landing(top, &env, LandingState::AbortedBeforeMutation);
+        let journal = pending_path(&index);
+        let head_before = cl_rev(top, "refs/heads/main", &env).unwrap();
+        let index_before = fs::read(&index).unwrap();
+        assert_eq!(
+            read_record(&journal).unwrap().state,
+            LandingState::AbortedBeforeMutation
+        );
+
+        let receipt = land(top, "topic", &env).unwrap();
+        assert_eq!(receipt["status"], json!("landed"), "{receipt}");
+        assert_eq!(
+            receipt["replaced_pending"],
+            json!("aborted-before-mutation")
+        );
+        assert_ne!(cl_rev(top, "refs/heads/main", &env).unwrap(), head_before);
+        assert_ne!(fs::read(&index).unwrap(), index_before);
+        assert_eq!(git(top, &["show", "main:two.txt"]), "new");
+        assert_eq!(git(top, &["status", "--porcelain"]), "");
+        assert!(!journal.exists(), "the replaced record must be gone");
+        assert_ne!(record.commit, head_before);
+    }
+
+    /// A real interruption - the attempt reached its mutation window - still
+    /// refuses a new landing and still demands recovery. Recording the
+    /// pre-mutation outcome must not paper over that case.
+    #[test]
+    fn a_genuine_interruption_still_refuses_a_new_landing() {
+        let dir = fixture();
+        let top = dir.path();
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let (index, record) = interrupted_landing(top, &env);
+        let journal = pending_path(&index);
+        let head_before = cl_rev(top, "refs/heads/main", &env).unwrap();
+        assert_eq!(
+            read_record(&journal).unwrap().state,
+            LandingState::InterruptedMidMutation
+        );
+
+        let refusal = land(top, "topic", &env).unwrap();
+        assert_eq!(refusal["status"], json!("refused"), "{refusal}");
+        assert_eq!(
+            refusal["reason"],
+            json!("an interrupted landing is pending")
+        );
+        assert_eq!(refusal["advice"], json!("Run recover-landing."));
+        assert_eq!(cl_rev(top, "refs/heads/main", &env).unwrap(), head_before);
+        assert!(journal.exists(), "a real interruption keeps its record");
+
+        // Recovery still finishes the landing the attempt started.
+        let recovered = recover(top, &env).unwrap();
+        assert_eq!(recovered["status"], json!("landed"), "{recovered}");
+        assert_eq!(recovered["commit"], json!(record.commit));
+        assert_eq!(git(top, &["rev-parse", "HEAD"]), record.commit);
+        assert!(!journal.exists());
+    }
+
+    /// Recovery of a record that names `aborted-before-mutation` has nothing to
+    /// resume: it retires the record instead of publishing a merge nobody asked
+    /// for again.
+    #[test]
+    fn recovery_retires_a_pre_mutation_record_and_publishes_nothing() {
+        let dir = fixture();
+        let top = dir.path();
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let (index, _record) = recorded_landing(top, &env, LandingState::AbortedBeforeMutation);
+        let journal = pending_path(&index);
+        let head_before = cl_rev(top, "refs/heads/main", &env).unwrap();
+        let index_before = fs::read(&index).unwrap();
+
+        let retired = recover(top, &env).unwrap();
+        assert_eq!(retired["status"], json!("no_pending_landing"), "{retired}");
+        assert_eq!(retired["discarded"], json!("aborted-before-mutation"));
+        assert!(!journal.exists());
+        assert_eq!(cl_rev(top, "refs/heads/main", &env).unwrap(), head_before);
+        assert_eq!(fs::read(&index).unwrap(), index_before);
+        assert_eq!(fs::read_to_string(top.join("two.txt")).unwrap(), "old\n");
+        assert_eq!(git(top, &["status", "--porcelain"]), "");
     }
 
     #[test]
@@ -2376,6 +2847,7 @@ mod tests {
             index_after: "1".repeat(64),
             prepared_index: encode_b64(&before),
             steps: vec![json!({"action": "write", "path": "feat.txt"})],
+            state: LandingState::InterruptedMidMutation,
             input_snapshot: false,
             managed_admin: Vec::new(),
             delivery_ref: None,

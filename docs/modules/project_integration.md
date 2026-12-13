@@ -211,6 +211,22 @@ the recorded before/after states. Unexpected content leaves the record intact
 and identifies the affected paths. A native publisher holds a kernel lease
 while its `index.lock` shares the inode of a private ownership marker.
 
+The record names what the attempt that wrote it did: `aborted-before-mutation`
+while the attempt has only read the checkout, and `interrupted-mid-mutation`
+from immediately before its first mutating call. The attempt names that
+transition on disk first, so a record still saying `aborted-before-mutation`
+proves nothing was mutated. Such an attempt withdraws its own record when it
+fails, and the error it returns says `aborted-before-mutation` and that no
+recovery is needed. A record left behind by a process that died before that
+withdrawal is replaced by the next landing, but only while the checkout still
+proves it: the branch ref still points at the recorded `head`, the prepared
+index was never installed and every planned path holds its recorded preimage.
+`recover-landing` retires such a record as `no_pending_landing` instead of
+publishing a merge nobody asked for again. A record that says
+`interrupted-mid-mutation` keeps refusing a new landing and still demands
+`recover-landing`; records written before this field existed are read the same
+way, because a record that cannot say might describe a real interruption.
+
 Git's index lock coordinates Git writers. Independent filesystem editors can
 still race the file writes, so the publisher checks each file identity before
 writing and checks projected bytes again before advancing `HEAD`. For landings

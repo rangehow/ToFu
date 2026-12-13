@@ -102,6 +102,7 @@ pub mod projects;
 pub mod proof;
 pub mod providers;
 pub mod providers_ext;
+pub mod quiescence;
 pub mod remote_access;
 pub mod research;
 pub mod research_ext;
@@ -295,6 +296,10 @@ pub struct NativeRoutes {
     slide_page_patch: Option<Arc<slides::PatchPage>>,
     orchestration_replay: orchestrations_ext::CompletedReplays,
     task_execution: Option<execution::SharedTaskExecutionPort>,
+    /// The engine's live-attempt source for `GET /health/quiescence`. The front
+    /// host does not own attempts, so without an attached source the route
+    /// answers `unknown` — never the constant `quiet` it used to print.
+    live_attempts: Option<quiescence::SharedLiveAttemptsProbe>,
     wechat_login_network: Option<Arc<dyn channels::wechat::WeChatNetwork>>,
     wechat_bridge_wake: Arc<tokio::sync::Notify>,
     channel_outbox_wake: Arc<tokio::sync::Notify>,
@@ -371,6 +376,7 @@ impl NativeRoutes {
             slide_page_patch: None,
             orchestration_replay: orchestrations_ext::CompletedReplays::default(),
             task_execution: None,
+            live_attempts: None,
             wechat_login_network: None,
             wechat_bridge_wake: Arc::new(tokio::sync::Notify::new()),
             channel_outbox_wake: Arc::new(tokio::sync::Notify::new()),
@@ -682,6 +688,27 @@ impl NativeRoutes {
 
     pub(crate) fn task_execution(&self) -> Option<&execution::SharedTaskExecutionPort> {
         self.task_execution.as_ref()
+    }
+
+    /// Attach the engine's live-attempt source for `GET /health/quiescence`.
+    ///
+    /// The source must observe the *engine* (its registry, or its resident
+    /// command-control `health` reply); the front host itself does not own
+    /// attempts and must not answer from its own bookkeeping. Detaching it —
+    /// the default — makes the route say `unknown`, which is the truth for a
+    /// front door that cannot see the engine.
+    pub fn with_live_attempts(
+        mut self: Arc<Self>,
+        probe: quiescence::SharedLiveAttemptsProbe,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("the live-attempt probe attaches before NativeRoutes is shared")
+            .live_attempts = Some(probe);
+        self
+    }
+
+    pub(crate) fn live_attempts_probe(&self) -> Option<quiescence::SharedLiveAttemptsProbe> {
+        self.live_attempts.clone()
     }
 
     /// Replace the 微信 login handshake's outbound transport. Production uses

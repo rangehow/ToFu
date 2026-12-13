@@ -846,13 +846,25 @@ mod tests {
     fn responsibility_reservation_refuses_invalid_allowance_and_unbalanced_records() {
         let mut corrupt = standing_view();
         corrupt["tokensReserved"] = json!(u64::MAX);
-        assert!(resp_reserve_plan(&corrupt, "pr_fixture", "first", false, 100.0).is_err());
+        assert!(matches!(
+            resp_reserve_plan(&corrupt, "pr_fixture", "first", false, 100.0),
+            Err(ProjectError::Value(ref msg)) if !msg.is_empty()
+        ));
         let mut invalid = standing_view();
         invalid["request"]["assignment"]["budget"]["maxTokens"] = json!(0);
-        assert!(resp_reserve_plan(&invalid, "pr_fixture", "first", false, 100.0).is_err());
+        assert!(matches!(
+            resp_reserve_plan(&invalid, "pr_fixture", "first", false, 100.0),
+            Err(ProjectError::Value(ref msg)) if !msg.is_empty()
+        ));
         let view = standing_view();
-        assert!(resp_reserve_plan(&view, "different", "first", false, 100.0).is_err());
-        assert!(resp_reserve_plan(&view, "pr_fixture", "first", false, f64::NAN).is_err());
+        assert!(matches!(
+            resp_reserve_plan(&view, "different", "first", false, 100.0),
+            Err(ProjectError::Value(ref msg)) if !msg.is_empty()
+        ));
+        assert!(matches!(
+            resp_reserve_plan(&view, "pr_fixture", "first", false, f64::NAN),
+            Err(ProjectError::Value(ref msg)) if !msg.is_empty()
+        ));
     }
 
     #[test]

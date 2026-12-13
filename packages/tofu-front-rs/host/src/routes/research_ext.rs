@@ -80,7 +80,6 @@ fn valid_task_id(task_id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

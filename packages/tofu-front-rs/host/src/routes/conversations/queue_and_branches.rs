@@ -23,7 +23,6 @@ fn value_is_truthy_str(value: Option<&Value>) -> bool {
     matches!(value, Some(Value::String(s)) if !s.is_empty())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_chat_queue_get(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -48,7 +47,6 @@ pub(super) async fn handle_chat_queue_get(
     v4_conditional_read_response(method, headers, &json!({"items": items}), request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_chat_queue_remove(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -106,7 +104,6 @@ pub(super) async fn handle_chat_queue_remove(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_chat_queue_clear(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -246,7 +243,6 @@ pub(super) async fn handle_autopilot_report(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_chat_tool_state(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -378,7 +374,6 @@ pub(super) fn handle_classify_branch(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_delete_turns_v3(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -471,7 +466,6 @@ pub(super) async fn handle_delete_turns_v3(
     raw_v3_ok(method, &result)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_create_lane_v3(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -589,7 +583,6 @@ pub(super) async fn handle_create_lane_v3(
     raw_v3_ok(method, &result)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_delete_lane_v3(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -636,7 +629,6 @@ pub(super) async fn handle_delete_lane_v3(
     raw_v3_ok(method, &result)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_queue_cancel_v3(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -703,7 +695,6 @@ pub(super) async fn handle_queue_cancel_v3(
     Some(raw_v3_ok(method, &result))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_cancel_scheduled_compaction(
     routes: &NativeRoutes,
     conv_id: &str,

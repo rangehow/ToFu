@@ -292,7 +292,6 @@ pub(super) async fn handle_autopilot_disarm(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_chat_flow_trace(
     routes: &NativeRoutes,
     task_id: &str,
@@ -1200,7 +1199,6 @@ pub(super) async fn handle_autopilot_kick(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_compact_conversation(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -1668,7 +1666,6 @@ fn raw_v3_lifecycle_conflict(
     json_bytes_response(method, StatusCode::CONFLICT, bytes, None, &[])
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_usage_recovery_post_v3(
     routes: &NativeRoutes,
     conv_id: &str,

@@ -167,7 +167,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -443,7 +442,6 @@ async fn handle_list_defs(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_get_def(
     routes: &NativeRoutes,
     orch_id: &str,
@@ -523,7 +521,6 @@ fn parse_if_match(headers: &HeaderMap) -> Result<i64, &'static str> {
     Ok(version)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_delete_def(
     routes: &NativeRoutes,
     orch_id: &str,
@@ -794,7 +791,6 @@ fn layout_definition(defn: &mut Map<String, Value>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_layout(
     routes: &NativeRoutes,
     method: &Method,
@@ -994,7 +990,6 @@ fn project_run_outcome(run: &mut Map<String, Value>) {
 
 // ── Durable task list, detail, events, delete ─────────────────────────
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_list_tasks(
     routes: &NativeRoutes,
     method: &Method,
@@ -1099,7 +1094,6 @@ async fn handle_list_tasks(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_get_task(
     routes: &NativeRoutes,
     run_id: &str,
@@ -1143,7 +1137,6 @@ async fn handle_get_task(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_task_events(
     routes: &NativeRoutes,
     run_id: &str,
@@ -1287,7 +1280,6 @@ async fn handle_task_events(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn orch_mutation_envelope(
     action: &str,
     ok: bool,
@@ -1313,7 +1305,6 @@ fn orch_mutation_envelope(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn delete_run_mutation_envelope(
     ok: bool,
     reason: &str,
@@ -1337,7 +1328,6 @@ fn delete_run_mutation_envelope(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_abort_task(
     routes: &NativeRoutes,
     run_id: &str,
@@ -2368,7 +2358,6 @@ fn raw_mutation_error(
     raw_json_response(method, status, &Value::Object(body))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_delete_task(
     routes: &NativeRoutes,
     run_id: &str,

@@ -205,7 +205,6 @@ fn parse_event_types(map: &Map<String, Value>) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

@@ -147,7 +147,6 @@ pub fn job_owner(owner: Option<&Value>) -> i64 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

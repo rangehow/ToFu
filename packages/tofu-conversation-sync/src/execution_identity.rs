@@ -237,7 +237,6 @@ pub enum CapabilityIssuance<'a> {
 }
 
 /// Build the captured execution identity config from validated principal payload.
-#[allow(clippy::too_many_arguments)]
 pub fn capture_execution_identity(
     contract: &IdentityContract,
     config: &Map<String, Value>,
@@ -457,7 +456,6 @@ pub fn validate_restore_execution_identity(
 }
 
 /// Validate durable detect records (`attempt` and `turn`) before restoring principal.
-#[allow(clippy::too_many_arguments)]
 pub fn validate_durable_detect_records(
     contract: &IdentityContract,
     attempt: &Map<String, Value>,

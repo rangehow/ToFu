@@ -69,7 +69,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
         || (*method == Method::POST && path == "/api/v4/boot/retry")
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -183,7 +182,6 @@ fn resolved_auth_mode_state(routes: &NativeRoutes) -> AuthModeState {
     provider_state
 }
 
-#[allow(clippy::result_large_err)]
 async fn build_auth_mode_payload(
     routes: &NativeRoutes,
     method: &Method,

@@ -124,7 +124,6 @@ pub(crate) async fn read_review_record(
     Ok((value, version))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn put_review_record(
     routes: &NativeRoutes,
     namespace: &'static str,
@@ -1084,7 +1083,6 @@ pub fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST && match_turn_review_path(path).is_some()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn handle(
     routes: &NativeRoutes,
     method: &Method,

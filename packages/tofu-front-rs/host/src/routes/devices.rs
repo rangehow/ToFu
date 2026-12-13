@@ -263,7 +263,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -2011,7 +2010,6 @@ async fn claim_pairing_index(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_desktop_pair_code_mint(
     routes: &NativeRoutes,
     method: &Method,
@@ -2296,7 +2294,6 @@ struct DesktopDetachment {
     disconnected: Vec<String>,
 }
 
-#[allow(clippy::result_large_err)]
 async fn detach_desktop_tokens(
     routes: &NativeRoutes,
     owner: i64,
@@ -2501,7 +2498,6 @@ async fn handle_desktop_build(
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_desktop_build_start(
     routes: &NativeRoutes,
     method: &Method,
@@ -3024,7 +3020,6 @@ async fn read_desktop_presence(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_desktop_status(
     routes: &NativeRoutes,
     method: &Method,
@@ -3339,7 +3334,6 @@ fn desktop_node_detachment(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_desktop_node_rename(
     routes: &NativeRoutes,
     method: &Method,
@@ -3467,7 +3461,6 @@ async fn handle_desktop_node_remove(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_desktop_node_confirm(
     routes: &NativeRoutes,
     method: &Method,
@@ -3754,7 +3747,6 @@ async fn handle_desktop_node_reject(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_defaults_put(
     routes: &NativeRoutes,
     method: &Method,
@@ -3908,7 +3900,6 @@ async fn handle_defaults_put(
         request_id,
     ))
 }
-#[allow(clippy::too_many_arguments)]
 async fn handle_ceiling_put(
     routes: &NativeRoutes,
     method: &Method,

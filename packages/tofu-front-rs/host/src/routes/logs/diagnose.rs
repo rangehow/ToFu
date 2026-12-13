@@ -2,7 +2,6 @@
 
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_diagnostics(
     routes: &NativeRoutes,
     method: &Method,
@@ -389,7 +388,6 @@ impl DiagScan {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn diagnose_logs_native(
     log_dir: &Path,
     data_dir: &Path,

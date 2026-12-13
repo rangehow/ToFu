@@ -250,7 +250,6 @@ pub fn merge_withheld(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_withheld(
     shown: usize,
     fired: &str,
@@ -324,7 +323,6 @@ pub fn render_withheld(
     ]
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn format_grep_output(
     base: &str,
     raw_output: &str,
@@ -609,7 +607,6 @@ pub fn build_rg_cmd(
     cmd
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_grep_cmd(
     base: &str,
     target: &str,
@@ -700,7 +697,6 @@ pub fn format_grep_circuit_open(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn scan_directory_entries(
     target: &str,
     show_hidden: bool,
@@ -796,7 +792,6 @@ fn rel_to_base(path: &Path, base: &Path) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn fallback_grep(
     base: &str,
     target: &str,
@@ -963,7 +958,6 @@ pub fn fallback_grep(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn fallback_find(
     target: &str,
     base: &str,

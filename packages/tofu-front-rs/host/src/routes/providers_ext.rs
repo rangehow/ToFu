@@ -151,7 +151,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     !matches!(method, &Method::GET | &Method::HEAD) && match_route(method, path).is_some()
 }
 
-#[allow(clippy::result_large_err)]
 fn require_providers_scope(
     method: &Method,
     path: &str,
@@ -361,7 +360,6 @@ pub(crate) async fn load_authority_document(
 
 /// Retain private account/tier metadata, admit registration changes, record
 /// explicit revocations, normalize, then CAS the aggregate.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn commit_candidate_document(
     routes: &NativeRoutes,
     method: &Method,
@@ -494,7 +492,6 @@ pub(crate) async fn delete_secret_refs(
 
 /// Commit one complete model-routing authority through the same server-owned
 /// admission path the retired Python route used.
-#[allow(clippy::too_many_arguments)]
 async fn commit_model_routing_authority(
     routes: &NativeRoutes,
     method: &Method,
@@ -584,7 +581,6 @@ async fn commit_model_routing_authority(
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

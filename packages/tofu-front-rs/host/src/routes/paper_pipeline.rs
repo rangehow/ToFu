@@ -664,7 +664,6 @@ async fn save_paper_library_entry(
     Ok(title)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn ingest_pdf_bytes_into_library(
     routes: &NativeRoutes,
     owner_id: i64,
@@ -843,7 +842,6 @@ async fn request_paper_chat_text(
     Ok(Some(content))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn spawn_paper_background_task(
     routes: &NativeRoutes,
     owner_id: i64,
@@ -967,7 +965,6 @@ async fn load_library_paper_text(routes: &NativeRoutes, owner_id: i64, paper_id:
         .unwrap_or_default()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_paper_translate_task(
     routes: &NativeRoutes,
     owner_id: i64,
@@ -1033,7 +1030,6 @@ pub(crate) async fn start_paper_translate_task(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_paper_report_task(
     routes: &NativeRoutes,
     owner_id: i64,
@@ -1103,7 +1099,6 @@ fn arxiv_api_base() -> String {
     ARXIV_API_BASE.to_owned()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

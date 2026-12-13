@@ -645,7 +645,6 @@ impl RuleStore {
         Ok(None)
     }
 
-    #[allow(clippy::type_complexity)]
     pub fn eval_dir_batch(
         &self,
         gitignore_handles: &[u64],

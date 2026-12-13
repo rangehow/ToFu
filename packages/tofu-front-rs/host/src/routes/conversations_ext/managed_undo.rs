@@ -77,7 +77,6 @@ impl UndoError {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::routes) async fn apply(
     routes: &NativeRoutes,
     principal: &AuthContext,
@@ -140,7 +139,6 @@ pub(in crate::routes) async fn apply(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn apply_single(
     routes: &NativeRoutes,
     principal: &AuthContext,
@@ -386,7 +384,6 @@ async fn apply_single(
         .map(Some)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn apply_multi(
     routes: &NativeRoutes,
     principal: &AuthContext,
@@ -731,7 +728,6 @@ pub(in crate::routes) async fn attach_legacy_file_history_resume(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn prove_quote(
     routes: &NativeRoutes,
     principal: &AuthContext,
@@ -825,7 +821,6 @@ async fn prove_quote(
     Ok(Some((quote, reference)))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn prove_multi_quote(
     routes: &NativeRoutes,
     principal: &AuthContext,
@@ -2510,7 +2505,6 @@ async fn refresh_turn(
         .map_err(UndoError::Storage)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn update_projection(
     routes: &NativeRoutes,
     owner: i64,
@@ -2722,7 +2716,6 @@ mod tests {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn commit_journal_write(
         data_dir: &Path,
         workspace: &Path,

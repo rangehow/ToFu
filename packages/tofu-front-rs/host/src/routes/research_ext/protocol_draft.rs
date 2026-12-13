@@ -15,7 +15,6 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use tofu_research::{json_util::sha256_hex, research::protocol_draft::ProtocolSource};
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn draft(
     routes: &NativeRoutes,
     method: &Method,

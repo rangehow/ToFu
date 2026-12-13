@@ -612,7 +612,6 @@ impl SearchRuntime {
 
     /// Execute an HTTP request with per-hop URL blocklist & SSRF enforcement
     /// and streaming response byte-budget capping.
-    #[allow(clippy::too_many_arguments)]
     pub async fn fetch_raw(
         &self,
         method: Method,
@@ -636,7 +635,6 @@ impl SearchRuntime {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn fetch_raw_body(
         &self,
         method: Method,
@@ -667,7 +665,6 @@ impl SearchRuntime {
         .map_err(|_| ("timeout".into(), "HTTP request deadline expired".into()))?
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn fetch_http_response(
         &self,
         method: Method,

@@ -895,7 +895,6 @@ pub fn cache_write_1h_tokens(usage: &Value, cache_write: i64) -> i64 {
     parsed.min(cache_write).max(0)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn compute_cost(
     usage: &Value,
     model_id: &str,

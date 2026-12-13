@@ -522,7 +522,6 @@ pub fn claims_mutation(method: &Method, path: &str) -> bool {
         )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn handle(
     routes: &NativeRoutes,
     method: &Method,

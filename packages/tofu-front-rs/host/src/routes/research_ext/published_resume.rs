@@ -438,7 +438,6 @@ pub(super) async fn resume(
 /// ideation does not apply (no budget binding, already finalized, or the
 /// survey has not synthesized yet) so the caller falls through to review /
 /// publication recovery.
-#[allow(clippy::too_many_arguments)]
 async fn maybe_enqueue_ideate(
     routes: &NativeRoutes,
     method: &Method,

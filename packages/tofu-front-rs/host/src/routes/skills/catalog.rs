@@ -881,7 +881,6 @@ fn validate_clawhub_github_handoff(body: &Value) -> Result<(String, String), Cla
     Ok((archive_url, subdir))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_catalog_search(
     routes: &NativeRoutes,
     method: &Method,
@@ -1488,7 +1487,6 @@ fn install_catalog_archive_blocking(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_catalog_install(
     routes: &NativeRoutes,
     method: &Method,

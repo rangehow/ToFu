@@ -1249,7 +1249,6 @@ pub fn field_spec_registry_schema(registry_names: &[String]) -> Value {
 
 // ── FieldSpec validation (field_spec_validation) ─────────────────────
 
-#[allow(clippy::too_many_arguments)]
 pub fn validate_field_specs(
     schema: &[Value],
     where_label: &str,

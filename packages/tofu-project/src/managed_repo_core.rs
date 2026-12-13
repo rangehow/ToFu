@@ -261,7 +261,6 @@ pub fn safe_relative_str(path: &str) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn plan_content(
     root: &str,
     untracked: &[String],
@@ -448,7 +447,6 @@ fn atomic_write_bytes(path: &Path, payload: &[u8]) -> ProjectResult<()> {
     res.map_err(|e| ProjectError::os(format!("atomic write {} failed: {e}", path.display())))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn write_exclude(
     git_dir: &str,
     shared: &[String],

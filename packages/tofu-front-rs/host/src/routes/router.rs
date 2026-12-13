@@ -147,7 +147,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
         )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -1002,7 +1001,6 @@ fn check_owned_record(
     Ok((val.clone(), version))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_instructions_read(
     routes: &NativeRoutes,
     method: &Method,
@@ -1262,7 +1260,6 @@ async fn handle_instructions_read(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_instruction_transition(
     routes: &NativeRoutes,
     action: &'static str,
@@ -2139,7 +2136,6 @@ async fn handle_owner_delegation(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_watchdog_ensure(
     routes: &NativeRoutes,
     method: &Method,
@@ -2239,7 +2235,6 @@ fn delegation_coverage_is_full(rec: &Map<String, Value>) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_owner_delegation_post(
     routes: &NativeRoutes,
     method: &Method,
@@ -2483,7 +2478,6 @@ async fn handle_owner_delegation_post(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_owner_delegation_history(
     routes: &NativeRoutes,
     method: &Method,
@@ -2768,7 +2762,6 @@ fn write_watchdog_heartbeat(routes: &NativeRoutes, owner_id: i64, schedule: &str
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_watchdog_review(
     routes: &NativeRoutes,
     method: &Method,
@@ -2943,7 +2936,6 @@ async fn handle_watchdog_review(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_portfolio_review(
     routes: &NativeRoutes,
     method: &Method,
@@ -3072,7 +3064,6 @@ async fn handle_portfolio_review(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_set_session_model(
     routes: &NativeRoutes,
     method: &Method,
@@ -3288,7 +3279,6 @@ async fn handle_set_session_model(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn project_execution_health(
     routes: &NativeRoutes,
     owner: i64,
@@ -3605,7 +3595,6 @@ async fn question_record_cas(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_confirm_default(
     routes: &NativeRoutes,
     method: &Method,
@@ -4325,7 +4314,6 @@ async fn ensure_default_portfolio_review_task(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_router_ensure(
     routes: &NativeRoutes,
     method: &Method,

@@ -2849,7 +2849,6 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
     Ok(ExitCode::FAILURE)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_ship_verdict(
     json_output: bool,
     ok: bool,

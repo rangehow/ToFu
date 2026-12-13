@@ -3664,7 +3664,6 @@ fn expanded_command_events(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn program_choice_events(
     items: &[ShellItem],
     index: usize,

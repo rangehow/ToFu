@@ -154,7 +154,6 @@ pub(in crate::routes) fn cached_podcast_view(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_podcast_audio(
     routes: &NativeRoutes,
     paper_hash: &str,

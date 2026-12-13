@@ -744,7 +744,6 @@ async fn handle_get_key(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_update_key(
     routes: &NativeRoutes,
     method: &Method,

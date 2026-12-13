@@ -1431,7 +1431,6 @@ where
 /// pointer move in the same head-CAS commit. The caller is the compile/reconcile
 /// owner (the resident harness); the permutation of node documents is written by
 /// the same caller through [`commit_dag_transition_with_cas`].
-#[allow(clippy::too_many_arguments)]
 pub async fn publish_dag_revision(
     routes: &NativeRoutes,
     user_id: i64,
@@ -1656,7 +1655,6 @@ fn resolution_for_option(
 }
 
 /// `POST /api/v4/projects/decisions/{decision_id}/resolve`.
-#[allow(clippy::too_many_arguments)]
 pub async fn resolve_decision(
     routes: &NativeRoutes,
     user_id: i64,
@@ -1726,7 +1724,6 @@ pub async fn resolve_decision(
 }
 
 /// `POST /api/v4/projects/memos/{memo_id}/rework`.
-#[allow(clippy::too_many_arguments)]
 pub async fn rework_memo(
     routes: &NativeRoutes,
     user_id: i64,
@@ -1787,7 +1784,6 @@ pub async fn rework_memo(
 }
 
 /// `POST /api/v4/projects/directives/{directive_id}/revoke`.
-#[allow(clippy::too_many_arguments)]
 pub async fn revoke_directive(
     routes: &NativeRoutes,
     user_id: i64,

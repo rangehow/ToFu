@@ -353,7 +353,6 @@ pub fn sc_check_cancellation(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn sc_append_plan(
     value: &Value,
     request: &Value,
@@ -1177,7 +1176,6 @@ pub fn pub_held_conflict(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn pub_project_delivery_view(
     task_id: &str,
     row: &Value,

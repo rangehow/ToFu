@@ -1304,7 +1304,6 @@ pub fn da_valid_record(record: &Value) -> bool {
     check_ok(&checks[0], "builtin") && check_ok(&checks[1], "project_command")
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn da_gate_record(
     base: &str,
     target: &str,

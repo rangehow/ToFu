@@ -293,7 +293,6 @@ pub fn check_memory_eligible(
     (reasons.is_empty(), reasons)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn assemble_memory_record(
     meta: &Map<String, Value>,
     body: &str,
@@ -678,7 +677,6 @@ pub fn refuse_fields_secrets(fields: &Map<String, Value>) -> Result<(), Contract
 }
 
 /// Validate, secret-scan, auto-derive description, and construct a new memory record.
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_memory_create(
     name: &Value,
     description: &Value,
@@ -735,7 +733,6 @@ pub fn prepare_memory_create(
     Ok((record, short_desc_warning, auto_desc))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn new_memory_record(
     name: &str,
     description: &str,

@@ -184,7 +184,6 @@ pub fn require_bridge_check(state: &str, channel: &str) -> Result<String, RpcErr
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn admission_decide(
     key: &ThreadKey,
     thread_record: Option<&Value>,

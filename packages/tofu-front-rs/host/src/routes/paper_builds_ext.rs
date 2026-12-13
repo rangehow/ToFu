@@ -373,7 +373,6 @@ async fn schedule_build(
     }))
 }
 
-#[allow(clippy::result_large_err)]
 fn require_tasks_scope(
     method: &Method,
     path: &str,
@@ -847,7 +846,6 @@ enum SourceEditMode {
     Edits(Vec<SourceEditSpec>),
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_document_source_edit(
     routes: &NativeRoutes,
     owner: i64,
@@ -1302,7 +1300,6 @@ async fn handle_document_source_edit(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_overleaf_select(
     routes: &NativeRoutes,
     owner: i64,
@@ -1965,7 +1962,6 @@ fn extract_arxiv_into_root(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_arxiv_import_with_base(
     routes: &NativeRoutes,
     owner: i64,
@@ -2249,7 +2245,6 @@ async fn handle_arxiv_import_with_base(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

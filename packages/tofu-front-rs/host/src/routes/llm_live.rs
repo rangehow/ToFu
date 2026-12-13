@@ -48,7 +48,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
         )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -81,7 +80,6 @@ pub(crate) async fn handle(
     }
 }
 
-#[allow(clippy::result_large_err)] // the error is the projected RFC 7807 response
 fn require_scope<'a>(
     principal: Option<&'a AuthContext>,
     scope: &str,
@@ -388,7 +386,6 @@ fn canonical_openai_completion(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn persist_task_upsert(
     store: &Arc<dyn crate::routes::ApiStoragePort>,
     owner_id: i64,
@@ -419,7 +416,6 @@ async fn persist_task_upsert(
 }
 
 /// Relay one headless provider stream and persist the same output for replay.
-#[allow(clippy::too_many_arguments)]
 fn stream_headless_task(
     mut journal: TaskJournal,
     owner: i64,
@@ -1721,7 +1717,6 @@ fn sniff_image_ext(bytes: &[u8]) -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn generate_image_for_owner(
     routes: &NativeRoutes,
     owner_id: i64,

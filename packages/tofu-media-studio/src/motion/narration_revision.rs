@@ -55,7 +55,6 @@ pub fn revise_narration(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prepare_and_publish(
     request: &NarrationRevision<'_>,
     job: &Path,

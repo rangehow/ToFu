@@ -468,7 +468,6 @@ fn task_key_suffix(task: &Value) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn board_task_line(
     task: &Value,
     dispatched: Option<&HashMap<String, Vec<(String, String)>>>,
@@ -622,7 +621,6 @@ pub fn board_task_line(
     format!("{line} ({facts}){}", task_key_suffix(task))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn stale_in_progress_lines(
     tasks: &[Value],
     active: &Map<String, Value>,

@@ -893,7 +893,6 @@ fn application_readiness(routes: &NativeRoutes) -> (bool, Value) {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

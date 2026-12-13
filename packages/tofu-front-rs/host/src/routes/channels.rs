@@ -179,7 +179,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -946,7 +945,6 @@ fn channel_runtime_unavailable(method: &Method, path: &str, request_id: &str) ->
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_bot_account(
     routes: &NativeRoutes,
     channel: &'static str,
@@ -1075,7 +1073,6 @@ async fn handle_bot_account(
 
 // ── Thread list & thread config write ─────────────────────────────────
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_thread_page(
     routes: &NativeRoutes,
     channel: &'static str,
@@ -1155,7 +1152,6 @@ async fn handle_thread_page(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_update_thread(
     routes: &NativeRoutes,
     channel: &'static str,
@@ -2528,7 +2524,6 @@ async fn handle_approve_outbox(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_bot_account_update(
     routes: &NativeRoutes,
     channel: &'static str,
@@ -2895,7 +2890,6 @@ async fn handle_bot_account_update(
     Some(v4_json_response(method, StatusCode::OK, &view, request_id))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_github_account_update(
     routes: &NativeRoutes,
     method: &Method,
@@ -3262,7 +3256,6 @@ fn github_managed_entry(base: &str, name: &str) -> bool {
             })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn commit_github_account_update(
     routes: &NativeRoutes,
     method: &Method,

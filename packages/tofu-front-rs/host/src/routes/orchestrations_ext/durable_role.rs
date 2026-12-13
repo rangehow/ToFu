@@ -26,7 +26,6 @@ pub(super) enum RolePlan {
     Checklist(TextRoleChain),
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn start(
     routes: &NativeRoutes,
     method: &Method,

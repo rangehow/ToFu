@@ -445,7 +445,6 @@ fn bridge_error(method: &Method, error: PollError, request_id: &str) -> Response
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

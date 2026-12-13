@@ -1162,7 +1162,6 @@ pub fn validate_update_turn_request(
 }
 
 /// Prepare steer/queue delivery metadata for `_deliver_while_running`.
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_deliver_while_running(
     data: &Map<String, Value>,
     input_projection: &Value,
@@ -1224,7 +1223,6 @@ pub fn prepare_deliver_while_running(
 }
 
 /// Build the `queue_binding` payload for `_deliver_while_running`.
-#[allow(clippy::too_many_arguments)]
 pub fn build_queue_binding_payload(
     raw_message: &Value,
     input_projection: &Value,
@@ -1387,7 +1385,6 @@ pub fn assemble_restored_attempt_config(
 }
 
 /// Validate `create_turn` goal-recovery / review-continuity guards and abort floor.
-#[allow(clippy::too_many_arguments)]
 pub fn validate_create_turn_guards(
     autopilot: bool,
     input_has_goal_continuation: bool,
@@ -1515,7 +1512,6 @@ pub fn build_attempt_start_error_spec(
 }
 
 /// Plan `restore_accepted_attempt_config` stamping, binding verification, and resume flags.
-#[allow(clippy::too_many_arguments)]
 pub fn plan_restore_accepted_attempt(
     accepted_config: &Map<String, Value>,
     turn: &Map<String, Value>,
@@ -1561,7 +1557,6 @@ pub fn plan_restore_accepted_attempt(
 }
 
 /// Assemble `create_turn_pair` kwargs for `create_turn` or `_deliver_while_running`.
-#[allow(clippy::too_many_arguments)]
 pub fn plan_create_turn_pair_args(
     data: &Map<String, Value>,
     command_id: &str,

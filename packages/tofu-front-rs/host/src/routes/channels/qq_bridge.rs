@@ -205,7 +205,6 @@ pub fn account_ready_for_session(account: &Map<String, Value>) -> bool {
 
 /// Run one QQ WebSocket gateway session (with automatic in-session Resume on
 /// `op: 7` reconnects) until stopped, auth-refused, or permanently closed.
-#[allow(clippy::too_many_arguments)]
 pub async fn run_session(
     routes: Arc<NativeRoutes>,
     owner: i64,
@@ -612,7 +611,6 @@ pub async fn run_session(
 /// Send one QQ outbox message via `POST /v2/{users|groups}/{peer}/messages`,
 /// preferring passive reply within QQ's documented window/count (`qq_passive_allowed`
 /// + `qq_msg_seq`) and falling back cleanly to active message on `passiveExpired`.
-#[allow(clippy::too_many_arguments)]
 pub async fn send_outbox_text(
     routes: &NativeRoutes,
     owner: i64,

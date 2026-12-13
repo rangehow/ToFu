@@ -199,7 +199,6 @@ fn proxy_pool_view(saved: &Map<String, Value>) -> Value {
     Value::Array(view)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

@@ -606,7 +606,6 @@ impl<'a, 'p> InnerLexer<'a, 'p> {
         })
     }
 
-    #[allow(clippy::type_complexity)]
     fn trailing_redirects(
         &mut self,
     ) -> ProjectResult<(Vec<(String, String)>, Vec<Vec<RawItem>>, Vec<usize>)> {
@@ -1768,7 +1767,6 @@ where
     Ok(RewriteText { view, ranges })
 }
 
-#[allow(clippy::type_complexity)]
 fn rewrite_regions<F>(
     chars: &[char],
     base: usize,

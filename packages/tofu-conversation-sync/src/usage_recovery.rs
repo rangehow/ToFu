@@ -436,7 +436,6 @@ pub fn build_recovery_preview(
 }
 
 /// Compute budget + budget-sufficiency reason + preview in a single pass.
-#[allow(clippy::too_many_arguments)]
 pub fn finalize_recovery_preview(
     conversation_id: &str,
     turn_id: &str,

@@ -284,7 +284,6 @@ pub(crate) fn render_export_markdown(
     format!("{}\n", joined.trim_end())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_export_conversation(
     routes: &NativeRoutes,
     conv_id: &str,

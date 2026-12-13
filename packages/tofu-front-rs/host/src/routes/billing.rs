@@ -85,7 +85,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -918,7 +917,6 @@ async fn tenant_user_exists(
     Ok(raw.as_object().is_some_and(|o| !o.is_empty()))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_redeem(
     routes: &NativeRoutes,
     method: &Method,
@@ -2102,7 +2100,6 @@ async fn handle_alipay_webhook(
     plain_text_response(method, StatusCode::OK, "success")
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_checkout(
     routes: &NativeRoutes,
     method: &Method,

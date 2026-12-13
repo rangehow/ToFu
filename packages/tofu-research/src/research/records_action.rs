@@ -2214,7 +2214,6 @@ pub fn stamp_experiment_receipts(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn apply_action_result_core(
     action: &str,
     workspace: &Value,

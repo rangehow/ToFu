@@ -432,7 +432,6 @@ pub(crate) async fn validate_public_fetch_url_async(
 }
 
 /// Perform a bounded outbound HTTP/HTTPS request using native async `reqwest`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn request_bytes(
     method: &str,
     raw_url: &str,

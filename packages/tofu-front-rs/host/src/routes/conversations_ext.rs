@@ -155,7 +155,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     !matches!(method, &Method::GET | &Method::HEAD) && match_route(method, path).is_some()
 }
 
-#[allow(clippy::result_large_err)]
 fn require_scope_opt(
     method: &Method,
     path: &str,
@@ -193,7 +192,6 @@ async fn load_conversation_meta(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

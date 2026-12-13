@@ -1357,7 +1357,6 @@ impl VectorIndex {
             .collect())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn exact_scan_filtered<K, F>(
         &self,
         kv: &K,
@@ -1404,7 +1403,6 @@ impl VectorIndex {
             .collect())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn greedy_descend_zerocopy<K: KvRead + ?Sized>(
         &self,
         kv: &K,
@@ -1455,7 +1453,6 @@ impl VectorIndex {
         Ok((curr_id, curr_dist_opt))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn greedy_descend_cached<K: KvRead + ?Sized>(
         &self,
         kv: &K,
@@ -1503,7 +1500,6 @@ impl VectorIndex {
         Ok(curr_id)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn search_layer_zerocopy<K: KvRead + ?Sized>(
         &self,
         kv: &K,
@@ -1565,7 +1561,6 @@ impl VectorIndex {
         Ok(sorted)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn search_layer_cached<K: KvRead + ?Sized>(
         &self,
         kv: &K,
@@ -1629,7 +1624,6 @@ impl VectorIndex {
         Ok(sorted)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn search_layer_filtered_zerocopy<K, F>(
         &self,
         kv: &K,
@@ -1712,7 +1706,6 @@ impl VectorIndex {
     }
 
     /// Malkov & Yashunin Algorithm 4 (`SELECT-NEIGHBORS-HEURISTIC`, `keepPrunedConnections = true`).
-    #[allow(clippy::too_many_arguments)]
     fn select_neighbors_heuristic<K: KvRead + ?Sized>(
         &self,
         kv: &K,
@@ -1771,7 +1764,6 @@ impl VectorIndex {
         Ok(selected.into_iter().map(|(_, id)| id).collect())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn prune_neighbors_for_node<K: KvRead + ?Sized>(
         &self,
         kv: &K,
@@ -1913,7 +1905,6 @@ impl VectorIndex {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn distance_to_node_zerocopy<K: KvRead + ?Sized>(
         &self,
         kv: &K,
@@ -1929,7 +1920,6 @@ impl VectorIndex {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn distance_to_node_cached<K: KvRead + ?Sized>(
         &self,
         kv: &K,

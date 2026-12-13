@@ -201,7 +201,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -2565,7 +2564,6 @@ async fn handle_get_item(
     v4_conditional_read_response(method, headers, &value, request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_create_item(
     routes: &NativeRoutes,
     method: &Method,
@@ -2770,7 +2768,6 @@ async fn handle_create_item(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_patch_item(
     routes: &NativeRoutes,
     method: &Method,

@@ -8,32 +8,32 @@
 
 ## P0 — Real Defects, Red Baseline Tests, Static Warnings & Dead-Code Audit
 
-- [ ] **[TODO] P0-01: Fix `tests/deploy_receipt_reverify.test.cjs` (restore `make test-frontend` to 100% GREEN)**
+- [x] **[DONE] `e7c1d3af9` P0-01: Fix `tests/deploy_receipt_reverify.test.cjs` & `tests/release_server_rollback.test.cjs` (restored `make test-frontend` 24/24 tracks, 550/550 Node tests, 3,661/3,661 Vitest)**
   - **Target**: `tests/deploy_receipt_reverify.test.cjs`
   - **Action**: Update the fixture's `execution-service.json` and stub `DEPLOY_RECEIPT_PROC_ROOT` so live engine identity provides measured `executableSha256` + `executableMeasuredBy: "proc-self-exe"` + matching `processStartTime` ticks required by `d3ac12bf8`; add explicit regression assertion verifying plan-only `binarySha256` without `executableSha256` is refused at gate `engine-identity`.
   - **Verify**: `node --test tests/deploy_receipt_reverify.test.cjs && make test-frontend`
 
-- [ ] **[TODO] P0-02: Eliminate all workspace `cargo clippy --workspace --all-targets` warnings (2 -> 0)**
+- [x] **[DONE] `2db592e50` P0-02: Eliminate all workspace `cargo clippy --workspace --all-targets` warnings (2 -> 0)**
   - **Target**: `packages/tofu-resource-fabric/src/cloud_drive.rs`, `packages/tofu-front-rs/host/src/routes/resources_hub.rs`
   - **Action**: Replace manual no-op `RawWaker` implementation with `std::task::Waker::noop()` in `cloud_drive.rs` tests; remove redundant `.into_iter()` in `resources_hub.rs`.
   - **Verify**: `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` (or verify 0 warnings on `make clippy`)
 
-- [ ] **[TODO] P0-03: Audit all 18 `#[allow(dead_code)]` / `#[allow(unused*)]` sites**
+- [x] **[DONE] `976fa15a8` P0-03: Audit all 18 `#[allow(dead_code)]` / `#[allow(unused*)]` sites (removed 6 provably unreachable/stale sites; audited remaining 12 in `.refactor/NEEDS_HUMAN_REVIEW.md`)**
   - **Target**: `packages/tofu-manager/src/lockstatus.rs`, `packages/tofu-db/src/certification_matrix.rs`, `packages/tofu-front-rs/host/src/routes/{fernet.rs,translate_agents_ext.rs}`, `packages/tofu-core-rs/src/engine/tools/web_evidence.rs`, `packages/tofu-db/src/turn/projection_residency.rs`, `.refactor/NEEDS_HUMAN_REVIEW.md`
   - **Action**: Statically prove reachability for all 18 sites; delete 100%-unreachable private dead code/fields (`listener_pids_procfs`, unused fields/helpers where verified), keep legitimate RAII/shared-include guards, and document any dynamic/serde/uncertain items (such as `projection_residency::forget_prefix` and `MediaPricing.currency`) in `.refactor/NEEDS_HUMAN_REVIEW.md`.
   - **Verify**: `cargo clippy --workspace --all-targets --locked --offline && cargo test --locked --offline -p tofu-manager -p tofu-db -p tofu-front-host`
 
-- [ ] **[TODO] P0-04: Fix baseline Rust test failures in `tofu-db`**
+- [x] **[DONE] `85d9bc34b` P0-04: Fix baseline Rust test failures in `tofu-db` (`online_gc_process`, `server::tests`, `metadata_read_tests`, `turn_projection_segments` all passing)**
   - **Target**: `packages/tofu-db/tests/online_gc_process.rs`, `packages/tofu-db/src/{server,turn,turn_projection_segments,turn_search_projection_recovery,engine_adoption_tests}*`
   - **Action**: Merge latest `main` first; diagnose and resolve every remaining deterministic failure across `online_gc_process` and `tofu-db::lib` (fixing real code defects or stale strict assertions where contracts evolved legitimately, never weakening/skipping assertions).
   - **Verify**: `make test-tofudb`
 
-- [ ] **[TODO] P0-05: Fix baseline Rust test failures in `tofu-front-host` and `tofu-core-rs`**
+- [x] **[DONE] `29b572c8d` P0-05: Fix baseline Rust test failures in `tofu-front-host` and `tofu-core-rs` (`conversation_sse` 8/8, `project_dispatch_dag` 27/27, `resident::tests`, `engine_streaming_and_tools`, `engine_resident_serve` all passing)**
   - **Target**: `packages/tofu-front-rs/host/tests/{conversation_sse.rs,project_dispatch_dag.rs}`, `packages/tofu-core-rs/tests/{engine_streaming_and_tools.rs,engine_resident_serve.rs}`, `packages/tofu-core-rs/src/engine/`
   - **Action**: Merge latest `main` first (incorporating peer auth/resident fixes); diagnose and fix every remaining deterministic failure in `host::conversation_sse`, `host::project_dispatch_dag`, `tofu-core-rs::lib`, `engine_streaming_and_tools`, and `engine_resident_serve`.
   - **Verify**: `make test-api-core && make test-engine`
 
-- [ ] **[TODO] P0-06: Fix baseline Rust test failures in `tofu-server`**
+- [ ] **[IN_PROGRESS] P0-06: Fix baseline Rust test failures in `tofu-server`**
   - **Target**: `packages/tofu-server/src/opencode_install.rs`, `packages/tofu-server/tests/{server_binary.rs,golden_streaming_e2e.rs,storage_backed_route.rs}` and underlying SQL sidecar/route owners
   - **Action**: Merge latest `main` first; fix the `opencode_install.rs` process-spawn boundary failure, `golden_streaming_e2e` drift/regression, `antigravity_verify` host-PATH leakage (`opencode` binary), and `storage_backed_route` SQL sidecar/route failures until `make test-server` passes 100%.
   - **Verify**: `make test-server`
@@ -42,12 +42,12 @@
 
 ## P1 — Bottom-Up AI-Native Structural Refactoring (L0 -> L5, Frontend, Tests & Navigation)
 
-- [ ] **[TODO] P1-01: Consolidate duplicated `constant_time_eq`, `python_float_repr`, `sha256_hex`, and `truncate_chars` into `tofu-bytes-util` (L0)**
+- [x] **[DONE] `a4844f4e5` P1-01: Consolidate duplicated `constant_time_eq`, `python_float_repr`, `sha256_hex`, and `truncate_chars` into `tofu-bytes-util` (L0)**
   - **Target**: `packages/tofu-bytes-util/src/lib.rs` and callers in `tofu-oauth`, `tofu-knowledge-studio`, `tofu-core-utils`, `tofu-paper`, `tofu-research`, `tofu-mcp`, `tofu-sql-authority`, `tofu-core-rs`, `tofu-front-host`, `tofu-resource-fabric`, `tofu-contracts`
   - **Action**: Add audited `constant_time_eq` and `python_float_repr` to `tofu-bytes-util` with thorough characterization tests; replace duplicate crate-local copies across crates already depending on `tofu-bytes-util` (keeping `tofu-contracts` leaf dependency invariant intact per `make architecture-check`).
   - **Verify**: `make architecture-check && cargo test --locked --offline -p tofu-bytes-util -p tofu-oauth -p tofu-knowledge-studio -p tofu-core-utils -p tofu-paper -p tofu-research -p tofu-mcp -p tofu-sql-authority -p tofu-resource-fabric`
 
-- [ ] **[TODO] P1-02: Remove redundant workspace-covered `#[allow(clippy::too_many_arguments / result_large_err / type_complexity)]` clutter**
+- [ ] **[IN_PROGRESS] P1-02: Remove redundant workspace-covered `#[allow(clippy::too_many_arguments / result_large_err / type_complexity)]` clutter**
   - **Target**: `packages/tofu-front-rs/host/src/**` and sibling crates inheriting `[lints] workspace = true`
   - **Action**: Strip redundant per-function `#[allow(clippy::too_many_arguments)]`, `#[allow(clippy::result_large_err)]`, and `#[allow(clippy::type_complexity)]` attributes where `[workspace.lints.clippy]` already covers them, improving code SNR without relaxing any lint.
   - **Verify**: `cargo clippy --workspace --all-targets --locked --offline && make fmt`

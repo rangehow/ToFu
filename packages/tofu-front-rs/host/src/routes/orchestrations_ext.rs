@@ -261,7 +261,6 @@ fn entry_response_with_etag(
     v4_json_response(method, status, &data, request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -511,7 +510,6 @@ pub(crate) async fn handle(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_plan(
     routes: &NativeRoutes,
     method: &Method,
@@ -594,7 +592,6 @@ async fn handle_plan(
     v4_json_response(method, StatusCode::OK, &response, request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_compose(
     routes: &NativeRoutes,
     method: &Method,

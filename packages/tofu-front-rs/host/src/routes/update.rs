@@ -1313,7 +1313,6 @@ fn apply_git_update(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

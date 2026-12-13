@@ -25,7 +25,6 @@ pub(super) fn accepted(method: &Method, task_id: &str, request_id: &str) -> Resp
 
 pub(super) const REPLAY_DIGEST: &str = "_headlessRequestDigest";
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn replay(
     routes: &NativeRoutes,
     ctx: &AuthContext,
@@ -152,7 +151,6 @@ pub(super) fn owner_route<'a>(
     Ok(selection)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn start(
     routes: &NativeRoutes,
     ctx: &AuthContext,

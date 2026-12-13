@@ -310,7 +310,6 @@ pub fn routing_parent_identities(members: &[Value]) -> Vec<Value> {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn summary_build_request_key(
     messages: &[Value],
     owner_user_id: Option<&Value>,
@@ -652,7 +651,6 @@ pub fn faithful_openclaw_plan(ctx_window: i64, reserve: i64, total: i64) -> Valu
     faithful_openclaw_plan_full(ctx_window, reserve, total, None, 20_000, "", 0, false)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn faithful_openclaw_plan_full(
     ctx_window: i64,
     reserve: i64,
@@ -763,7 +761,6 @@ pub fn summary_codex_resolve_full(
     summary_codex_resolve(pinned, &all_candidates, &codex_providers)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn routing_join_buckets(
     profiles: &[Value],
     groups: &[Value],

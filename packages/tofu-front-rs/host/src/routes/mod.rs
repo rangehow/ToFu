@@ -1066,7 +1066,6 @@ impl NativeRoutes {
     /// Returns `None` for any route still owned by the upstream Python
     /// application so [`FrontHost::handle`](crate::FrontHost::handle) proxies
     /// it transparently.
-    #[allow(clippy::too_many_arguments)]
     pub async fn handle(
         &self,
         method: &Method,
@@ -1083,7 +1082,6 @@ impl NativeRoutes {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn handle_with_peer(
         &self,
         method: &Method,
@@ -1110,7 +1108,6 @@ impl NativeRoutes {
     }
 
     /// Dispatch with the timestamp captured before HTTP authentication and body reads.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_with_peer_at(
         &self,
         method: &Method,

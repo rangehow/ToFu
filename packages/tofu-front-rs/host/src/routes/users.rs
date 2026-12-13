@@ -86,7 +86,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     false
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -790,7 +789,6 @@ async fn handle_get_user(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_patch_user(
     routes: &NativeRoutes,
     method: &Method,
@@ -989,7 +987,6 @@ fn parse_py_int_or_default(value: Option<&Value>, default: i64) -> Result<i64, S
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_mint_user_key(
     routes: &NativeRoutes,
     method: &Method,

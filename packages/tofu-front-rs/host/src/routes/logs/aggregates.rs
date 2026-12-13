@@ -78,7 +78,6 @@ pub(super) async fn handle_aggregates(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_digest(
     routes: &NativeRoutes,
     method: &Method,

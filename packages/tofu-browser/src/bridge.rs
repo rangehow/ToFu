@@ -293,7 +293,6 @@ impl BrowserBridge {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn enqueue(
         self: &Arc<Self>,
         device: &Device,

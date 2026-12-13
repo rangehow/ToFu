@@ -12,7 +12,6 @@ use tofu_conversation_sync::command_policy::{
 };
 use tofu_core_utils::turn_contracts::plan_execution_document;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute(
     routes: &NativeRoutes,
     method: &Method,

@@ -2938,7 +2938,6 @@ fn scan_tex_sources_dir_inner(
     let mut used_bytes: usize = 0;
     let mut entries: usize = 0;
 
-    #[allow(clippy::too_many_arguments)]
     fn visit(
         path: &std::path::Path,
         depth: usize,

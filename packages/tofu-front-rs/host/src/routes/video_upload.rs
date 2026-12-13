@@ -638,7 +638,6 @@ async fn finalize_streamed_video(
 
 /// True streaming entry point called directly from `FrontHost::handle` BEFORE
 /// `collect_bounded_body` so large video payloads NEVER accumulate in RAM.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_streaming_video_upload(
     routes: &NativeRoutes,
     method: &Method,
@@ -700,7 +699,6 @@ pub(crate) async fn handle_streaming_video_upload(
 
 /// Direct `NativeRoutes::handle_with_peer` fallback (used by unit tests that
 /// feed `Bytes` directly without a live `hyper::body::Incoming` socket).
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_buffered_video_upload(
     routes: &NativeRoutes,
     method: &Method,

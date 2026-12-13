@@ -801,7 +801,6 @@ pub fn mq_atomic_write(path: &str, payload: &Value) -> ProjectResult<()> {
         .map_err(|e| ProjectError::os(format!("atomic queue write failed: {e}")))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn mq_build_submit_record(
     old: &Value,
     branch: &str,
@@ -1225,7 +1224,6 @@ pub fn sr_replace_file(
 // Checkout / branch landing planning & conflict helpers
 // ============================================================================
 
-#[allow(clippy::too_many_arguments)]
 pub fn cl_entry_of(
     kind: &str,
     data_b64: &str,
@@ -1304,7 +1302,6 @@ pub fn cl_filter_plan_changes(changes: &[Value]) -> Value {
     json!({"kept": kept, "refusals": refusals})
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn cl_finish_generated_steps(
     output_paths: &[String],
     observed_meta: &Map<String, Value>,
@@ -1725,7 +1722,6 @@ pub fn ln_cleanup_guard_entry(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn ln_cleanup_finalize_entry(
     branch: &str,
     checkout: &str,

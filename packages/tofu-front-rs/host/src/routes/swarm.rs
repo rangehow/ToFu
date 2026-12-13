@@ -651,7 +651,6 @@ fn project_live_status(task_id: &str, live: &Value) -> Value {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_status(
     routes: &NativeRoutes,
     method: &Method,

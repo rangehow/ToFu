@@ -997,7 +997,6 @@ pub fn validate_history_query(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_history_page(
     groups: &[String],
     page_size: usize,

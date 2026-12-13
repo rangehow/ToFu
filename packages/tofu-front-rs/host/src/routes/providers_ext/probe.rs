@@ -293,7 +293,6 @@ async fn run_probe_cell(
     cell
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_probe_cells_start(
     routes: &NativeRoutes,
     method: &Method,
@@ -1098,7 +1097,6 @@ pub(super) fn probe_creator_and_model(raw: &str) -> (String, String) {
 /// Probe one OpenAI-compatible `/models` endpoint and compile a secret-free
 /// v2 provider bundle. The placeholder credential lets the caller attach the
 /// probed API key; a keyless caller drops it before create.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn probe_provider_bundle(
     method: &Method,
     path: &str,

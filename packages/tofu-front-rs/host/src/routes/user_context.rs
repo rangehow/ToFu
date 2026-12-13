@@ -133,7 +133,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -1211,7 +1210,6 @@ async fn handle_create_context_item(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_update_context_item(
     routes: &NativeRoutes,
     method: &Method,
@@ -1766,7 +1764,6 @@ fn apply_new_preference_text(body: &str, text: &str, header: &str) -> Result<Opt
     Ok(Some(new_body))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_resolve_profile_pending(
     routes: &NativeRoutes,
     method: &Method,
@@ -2476,7 +2473,6 @@ async fn handle_owner_memory_search(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_owner_memory_explain(
     routes: &NativeRoutes,
     method: &Method,

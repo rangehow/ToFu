@@ -174,7 +174,6 @@ fn enrich_terminal_replay(
     enriched
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_task_events(
     routes: &NativeRoutes,
     method: &Method,

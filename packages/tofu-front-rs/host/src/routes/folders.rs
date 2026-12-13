@@ -93,7 +93,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -511,7 +510,6 @@ async fn handle_create_folder(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_update_folder(
     routes: &NativeRoutes,
     method: &Method,

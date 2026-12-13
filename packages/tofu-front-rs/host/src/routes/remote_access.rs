@@ -216,7 +216,6 @@ impl RemoteAccessSupervisor {
         guard.logs.push_back(line);
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn start_with_config(
         &self,
         routes: &NativeRoutes,
@@ -1032,7 +1031,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -1075,7 +1073,6 @@ fn build_app_deep_link(url: &str, name: &str) -> String {
     format!("tofu://connect?url={}&name={}", pct(url), pct(name))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn serve(
     routes: &NativeRoutes,
     method: &Method,

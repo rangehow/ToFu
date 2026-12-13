@@ -25,7 +25,6 @@ pub(super) fn paper_document_tenant_matches(
         })
 }
 
-#[allow(clippy::result_large_err)]
 pub(super) fn require_tasks_scope(
     method: &Method,
     path: &str,
@@ -954,7 +953,6 @@ pub(super) fn paper_source_binding_key(source: &Value) -> Option<String> {
     Some(sha256_hex(compact.as_bytes()))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_document_overleaf_remove(
     routes: &NativeRoutes,
     method: &Method,
@@ -1070,7 +1068,6 @@ pub(super) async fn handle_document_overleaf_remove(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_document_research_open(
     routes: &NativeRoutes,
     method: &Method,
@@ -1255,7 +1252,6 @@ fn validate_reading_state_v1(val: &Value) -> Result<(), PaperBuildErr> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_document_reading(
     routes: &NativeRoutes,
     document_id: &str,

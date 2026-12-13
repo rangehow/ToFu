@@ -188,7 +188,6 @@ pub(crate) fn guess_mime_type(filename: &str) -> &'static str {
 /// Serve a local file via `static_http::serve_file_result` with conditional
 /// ETag/Last-Modified (`304`) and Range (`206`/`416`) support, attaching extra
 /// response headers and returning RFC 7807 `404`/`500` on failure.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_conditional_file(
     method: &Method,
     request_headers: &HeaderMap,

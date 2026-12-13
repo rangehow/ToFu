@@ -974,7 +974,6 @@ pub(super) fn handle_resolve_settings(
     v4_json_response(method, StatusCode::OK, &Value::Object(resolved), request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_patch_resolved_settings(
     routes: &NativeRoutes,
     conv_id: &str,

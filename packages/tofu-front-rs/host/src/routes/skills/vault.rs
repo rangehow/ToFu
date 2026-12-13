@@ -211,7 +211,6 @@ pub(super) fn clear_skill_vault_env(data_dir: &Path, skill_id: &str, owner_user_
     let _ = delete_vault_entries_for_names(data_dir, &to_remove);
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_env_list(
     routes: &NativeRoutes,
     method: &Method,
@@ -326,7 +325,6 @@ pub(super) async fn handle_env_list(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_env_put(
     routes: &NativeRoutes,
     method: &Method,
@@ -476,7 +474,6 @@ pub(super) async fn handle_env_put(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_env_delete(
     routes: &NativeRoutes,
     method: &Method,

@@ -638,7 +638,6 @@ fn build_stored_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

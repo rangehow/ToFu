@@ -471,7 +471,6 @@ pub(crate) fn video_analysis_enabled() -> bool {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

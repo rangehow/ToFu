@@ -248,7 +248,6 @@ impl SitePacingState {
         Ok(cooldown_s.clamp(0.0, 600.0))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn settle(
         &mut self,
         owner: &str,
@@ -351,7 +350,6 @@ pub fn normalize_credit_hub_quota(snapshot: Option<&Value>) -> Result<Option<Val
     })))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn validate_mark_poll(
     client_id: &str,
     owner_user_id: &str,
@@ -712,7 +710,6 @@ pub fn validate_tool_runtime(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn queue_merge_poll_row(
     existing: Option<&Value>,
     now: f64,

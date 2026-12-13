@@ -167,7 +167,6 @@ pub(super) async fn handle_project_memory_get(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_project_memory_mutate(
     routes: &NativeRoutes,
     method: &Method,
@@ -579,7 +578,6 @@ pub(super) async fn handle_project_memory_mutate(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_project_memory_sync(
     routes: &NativeRoutes,
     method: &Method,
@@ -956,7 +954,6 @@ pub(super) async fn handle_project_memory_export(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_project_memory_import(
     routes: &NativeRoutes,
     method: &Method,

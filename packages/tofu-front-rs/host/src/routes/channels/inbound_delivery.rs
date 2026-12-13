@@ -411,7 +411,6 @@ pub(in crate::routes) async fn update_thread_bot_reply(
 /// Enqueue a canonical outbox item into `channels.v1` (`u{owner}/outbox/{id}` +
 /// `u{owner}/outbox-active/{thread}/{seq:020}-{id}`) with CAS deduplication on
 /// `(owner, thread, idempotency_key)` and wake the outbox drainer.
-#[allow(clippy::too_many_arguments)]
 pub async fn enqueue_outbox_item(
     routes: &NativeRoutes,
     owner: i64,

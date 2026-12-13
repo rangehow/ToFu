@@ -430,7 +430,6 @@ pub(crate) fn append_report_line(dir: &Path, line: &str) -> std::io::Result<usiz
     Ok(bytes.len())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

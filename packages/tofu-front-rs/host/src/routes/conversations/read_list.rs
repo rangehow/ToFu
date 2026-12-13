@@ -342,7 +342,6 @@ pub(super) async fn handle_list_conversations(
 
 // ── GET /api/v4/conversations/{conversationId} ────────────────────────
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_get_conversation(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -699,7 +698,6 @@ pub(super) fn py_truthy_str(value: Option<&Value>) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_conversation_preview(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -732,7 +730,6 @@ pub(super) async fn handle_conversation_preview(
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_message_activity(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -785,7 +782,6 @@ pub(super) async fn handle_message_activity(
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_list_compactions(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -830,7 +826,6 @@ pub(super) async fn handle_list_compactions(
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_get_compaction(
     routes: &NativeRoutes,
     conv_id: &str,

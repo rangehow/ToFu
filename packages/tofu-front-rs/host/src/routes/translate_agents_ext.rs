@@ -689,7 +689,6 @@ async fn persist_translation_usage(
     let _ = routes.command("record.put", payload, Some(cmd_id)).await;
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn translate_chunk(
     routes: &NativeRoutes,
     owner_id: i64,
@@ -1013,7 +1012,6 @@ struct ConvTranslateBinding {
     initial_projection: Map<String, Value>,
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn persist_turn_translation(
     routes: &NativeRoutes,
     owner_id: i64,
@@ -1110,7 +1108,6 @@ fn push_translate_frame(
     push_channel_event(hub, owner_id, "translate", task_id, frame);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn spawn_translate_background_task(
     routes: &NativeRoutes,
     owner_id: i64,
@@ -1495,7 +1492,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     !matches!(method, &Method::GET | &Method::HEAD) && match_route(method, path).is_some()
 }
 
-#[allow(clippy::result_large_err)]
 fn require_scope_opt(
     method: &Method,
     path: &str,
@@ -1529,7 +1525,6 @@ fn raw_json_status(
     json_bytes_response(method, status, bytes, Some("no-store"), &[])
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_poll_batch_inner(
     owner: i64,
     tenant: &str,
@@ -1564,7 +1559,6 @@ fn handle_poll_batch_inner(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

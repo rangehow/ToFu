@@ -43,7 +43,6 @@ fn turn_snapshot_is_native(messages: &[Value]) -> Result<bool, CompactionPayload
 }
 
 /// Validate and build the `turn.compact` commit payload from before/after transcripts.
-#[allow(clippy::too_many_arguments)]
 pub fn build_turn_compaction_payload(
     conv_id: &str,
     current_messages: &[Value],

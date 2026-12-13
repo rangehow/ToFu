@@ -44,6 +44,7 @@ function baseEnv(extra = {}) {
   delete env.STUB_MANAGER_EVIDENCE;
   delete env.STUB_MANAGER_RUNNING_SHA;
   delete env.STUB_SMOKE_RC;
+  delete env.DEPLOY_RECEIPT_PROC_ROOT;
   return { ...env, ...extra };
 }
 
@@ -56,9 +57,18 @@ function fixture() {
   const releaseRoot = path.join(project, 'data', 'releases');
   const scripts = path.join(project, 'scripts');
   const bin = path.join(root, 'bin');
+  const procRoot = path.join(root, 'proc');
   const log = path.join(root, 'stub.log');
+  const enginePid = 4242;
+  const engineStartTicks = 987654;
   fs.mkdirSync(releaseRoot, { recursive: true });
   fs.mkdirSync(bin, { recursive: true });
+  fs.mkdirSync(path.join(procRoot, String(enginePid)), { recursive: true });
+  // Field 22 of /proc/<pid>/stat (index 19 after ') ') carries process start time in clock ticks.
+  fs.writeFileSync(
+    path.join(procRoot, String(enginePid), 'stat'),
+    `${enginePid} (tofu-engine) S ${'0 '.repeat(18)}${engineStartTicks} 0\n`,
+  );
   fs.writeFileSync(log, '');
 
   const serverText = '#!/bin/sh\n# published tofu-server\nexit 0\n';
@@ -91,7 +101,10 @@ function fixture() {
   fs.writeFileSync(executionService, `${JSON.stringify({
     format: 'tofu.execution-service/v1',
     state: 'ready',
-    pid: 4242,
+    pid: enginePid,
+    processStartTime: engineStartTicks,
+    executableSha256: engineSha,
+    executableMeasuredBy: 'proc-self-exe',
     plan: { format: 'tofu.execution-plan/v1', binary: 'tofu-engine', binarySha256: engineSha },
   }, null, 2)}\n`);
 
@@ -155,7 +168,8 @@ printf '{"reason":"%s","active":%s,"evidence":"%s","publishedSha256":"%s","runni
 `);
 
   const fx = {
-    root, project, releaseRoot, scripts, bin, log, slot, serverSha, engineSha, managerSha, executionService,
+    root, project, releaseRoot, scripts, bin, procRoot, log, slot, serverSha, engineSha, managerSha,
+    executionService, enginePid, engineStartTicks,
   };
   buildAbortedReceipt(fx);
   return fx;
@@ -208,6 +222,7 @@ function reverify(fx, args = [], env = {}) {
     env: baseEnv({
       STUB_LOG: fx.log,
       STUB_HEALTH_DIGEST: fx.serverSha,
+      DEPLOY_RECEIPT_PROC_ROOT: fx.procRoot,
       PATH: `${fx.bin}:${process.env.PATH}`,
       ...env,
     }),
@@ -307,7 +322,7 @@ test('a reverified receipt reads as verified from the shell reader', () => {
     assert.match(verdict.summary, /VERIFIED/);
     assert.match(verdict.summary, /reverified .* by re-running every gate/);
     assert.match(verdict.summary, /the original receipt had ended 'failed'/);
-    assert.match(verdict.summary, new RegExp(`manager ${fx.managerSha.slice(0, 12)} executing`));
+    assert.match(verdict.summary, new RegExp(`manager ${fx.managerSha.slice(0, 12)} recorded executing as pid ${fx.enginePid}`));
   } finally {
     cleanup(fx);
   }
@@ -383,19 +398,41 @@ test('reverify refuses a live digest that is not the published server', () => {
   }
 });
 
-// D2: the manager started an engine that is not the published engine.
+// D2: the manager started an engine that is not the published engine, or the
+// engine record carries only a plan digest without a live self-measurement.
 test('reverify refuses a stale executing engine', () => {
   const fx = fixture();
   try {
     const bytesBefore = receiptBytes(fx);
+    const staleSha = sha256('the previously published engine');
     fs.writeFileSync(fx.executionService, `${JSON.stringify({
       format: 'tofu.execution-service/v1',
       state: 'ready',
-      plan: { binarySha256: sha256('the previously published engine') },
+      pid: fx.enginePid,
+      processStartTime: fx.engineStartTicks,
+      executableSha256: staleSha,
+      executableMeasuredBy: 'proc-self-exe',
+      plan: { binarySha256: fx.engineSha },
     }, null, 2)}\n`);
     const result = reverify(fx);
     assert.equal(result.status, 6, result.stdout + result.stderr);
     assert.match(result.stderr, /reverify refused at gate 'engine-identity'/);
+    assert.match(result.stderr, /plan document claims the published digest/);
+    assert.equal(receiptBytes(fx), bytesBefore);
+    assert.equal(receipt(fx).state, 'failed');
+
+    // A plan-only digest with no executableSha256 self-measurement is also refused.
+    fs.writeFileSync(fx.executionService, `${JSON.stringify({
+      format: 'tofu.execution-service/v1',
+      state: 'ready',
+      pid: fx.enginePid,
+      processStartTime: fx.engineStartTicks,
+      plan: { binarySha256: fx.engineSha },
+    }, null, 2)}\n`);
+    const unmeasured = reverify(fx);
+    assert.equal(unmeasured.status, 6, unmeasured.stdout + unmeasured.stderr);
+    assert.match(unmeasured.stderr, /reverify refused at gate 'engine-identity'/);
+    assert.match(unmeasured.stderr, /has no executableSha256/);
     assert.equal(receiptBytes(fx), bytesBefore);
     assert.equal(receipt(fx).state, 'failed');
   } finally {

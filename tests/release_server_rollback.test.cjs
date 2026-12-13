@@ -42,6 +42,10 @@ const routes = {
   '/api/v4/server-config': '{"data":{"presets":{}}}',
   '/api/v4/model-routing': '{"data":{"model_routing":{}}}',
   '/api/v4/auth/mode': '{"mode":"open"}',
+  '/static/vite/manifest.json': JSON.stringify({
+    'frontend/src/main.ts': { file: 'assets/main-abc.js', isEntry: true },
+  }),
+  '/static/vite/assets/main-abc.js': 'export const booted = true;\n// ' + 'x'.repeat(1200) + '\n',
 };
 const server = http.createServer((request, response) => {
   const url = request.url.split('?')[0];
@@ -80,7 +84,9 @@ const server = http.createServer((request, response) => {
     return;
   }
   response.writeHead(200, {
-    'content-type': url === '/' ? 'text/html; charset=utf-8' : 'application/json',
+    'content-type': url === '/'
+      ? 'text/html; charset=utf-8'
+      : (url.endsWith('.js') ? 'application/javascript; charset=utf-8' : 'application/json'),
   });
   response.end(url === '/'
     ? '<script type="module" src="static/vite/assets/main-abc.js"></script>'

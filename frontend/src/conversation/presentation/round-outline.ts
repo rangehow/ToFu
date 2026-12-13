@@ -205,12 +205,19 @@ export function selectProgramBatches(turn: ConversationTurnViewModel): ReadonlyA
   return batches;
 }
 
+const roundOutlineCache = new WeakMap<ConversationTurnViewModel, RoundOutlineSection[]>();
+
 /** Linear scan, O(blocks); keeps every member in the authored segment order. */
 export function selectRoundOutline(
   turn: ConversationTurnViewModel,
   blocks: ReadonlyArray<ConversationBlockViewModel> = turn.blocks,
 ): RoundOutlineSection[] {
   if (turn.role !== 'assistant') return [];
+  const cacheable = blocks === turn.blocks;
+  if (cacheable) {
+    const cached = roundOutlineCache.get(turn);
+    if (cached) return cached;
+  }
 
   const live = turn.status === 'running' || turn.status === 'pending';
   const sections: RoundOutlineSection[] = [];
@@ -255,5 +262,6 @@ export function selectRoundOutline(
     // controlled by this disclosure; active, detached and failed tools stay visible.
     section.defaultExpanded = section.state !== 'returned';
   }
+  if (cacheable) roundOutlineCache.set(turn, sections);
   return sections;
 }

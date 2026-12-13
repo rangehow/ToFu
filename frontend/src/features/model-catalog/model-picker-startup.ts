@@ -41,7 +41,7 @@ export function createModelPickerStartup<Config, Routing>(
   load(): Promise<void>;
   refreshConfig(): Promise<void>;
   adoptRouting(routing: Routing): boolean;
-  recover(): void;
+  recover(options?: { refreshIfLoaded?: boolean }): void;
   destroy(): void;
 } {
   let disposed = false;
@@ -118,11 +118,12 @@ export function createModelPickerStartup<Config, Routing>(
     retryTimer = null;
   }
 
-  function recover(): void {
+  function recover(options?: { refreshIfLoaded?: boolean }): void {
     if (disposed || !isActive()) return;
+    const refreshIfLoaded = options?.refreshIfLoaded !== false;
     if (inFlight) {
-      readyDuringRequest = true;
-    } else if (waitingForRecovery || loaded) {
+      if (waitingForRecovery || refreshIfLoaded) readyDuringRequest = true;
+    } else if (waitingForRecovery || (loaded && refreshIfLoaded)) {
       void load();
     }
   }
@@ -132,11 +133,11 @@ export function createModelPickerStartup<Config, Routing>(
       waitingForBootReady = false;
       waitingForRecovery = true;
     }
-    recover();
+    recover({ refreshIfLoaded: true });
   });
   const offActivity = ports.onActivityChange?.(() => {
     if (!isActive()) cancelScheduledRetry();
-    else recover();
+    else recover({ refreshIfLoaded: false });
   });
 
   function load(resetBudget = true): Promise<void> {

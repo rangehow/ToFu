@@ -179,4 +179,23 @@ describe('frame evidence for a cleared phase', () => {
     expect(liveStatus([thinking('a'), narration], waiting, answer, 'reasoning').value)
       .toMatchObject({ phase: 'waiting_model', detailKey: 'stream.phase.waitingForModel' });
   });
+
+  it('projects live text_tail thinking and content when segments lag behind top-level accumulators', () => {
+    const placeholderText = {
+      type: 'text' as const,
+      blockId: 'text:terminal',
+      text: '',
+      deliverable: true,
+      terminal: true,
+    };
+    // Cold snapshot mid-thinking (no livePhase, no liveContentGrowth, frozen empty text:terminal)
+    const midThinking = liveStatus([placeholderText], null, { thinking: 'Analyzing tmux IME replay...' });
+    expect(midThinking.kinds).toEqual(['thinking']);
+    // Streaming text after thinking without segment rewrite
+    const midAnswer = liveStatus([placeholderText], null, {
+      thinking: 'Analyzing tmux IME replay...',
+      content: 'Root cause is IME re-commit.',
+    });
+    expect(midAnswer.kinds).toEqual(['thinking', 'text']);
+  });
 });

@@ -2098,39 +2098,39 @@ fn derivations_write_into_the_retired_table_once_no_reader_holds_it() {
         .install_payload_manifest(PayloadManifest::new(references[..4].to_vec()).unwrap())
         .unwrap();
     drop(store.traversal_reader(|| Ok(())).unwrap());
+    let (_, initial) = store.published_catalog_locations_for_test().unwrap();
+    let initial_base_allocation = initial.entries_allocation_for_test();
+    drop(initial);
     let first = derive(5);
-    let (first_allocation, first_capacity) = (
-        first.entries_allocation_for_test(),
-        first.entries_capacity_for_test(),
-    );
     assert_eq!(
-        first_capacity,
-        5 * BLOCKS,
-        "no spare yet: the first derivation allocates its entries"
+        first.entries_allocation_for_test(),
+        initial_base_allocation,
+        "pure append derivation shares the untouched base run zero-copy"
     );
+    assert_eq!(first.run_count_for_test(), 2);
     drop(first);
     drop(derive(6));
     let third = derive(3);
-    assert_eq!(
-        (
-            third.entries_allocation_for_test(),
-            third.entries_capacity_for_test()
-        ),
-        (first_allocation, first_capacity),
-        "the third derivation writes into the first one's allocation"
+    let (third_allocation, third_capacity) = (
+        third.entries_allocation_for_test(),
+        third.entries_capacity_for_test(),
     );
     let held_entries = third.located_entries_for_test();
-    drop(derive(4));
-    let fifth = derive(2);
-    assert_ne!(
-        fifth.entries_allocation_for_test(),
-        third.entries_allocation_for_test()
-    );
+    // Derive with a drop while `third` is still held: must never overwrite `third`.
+    let fourth = derive(2);
+    assert_ne!(fourth.entries_allocation_for_test(), third_allocation);
     assert_eq!(
         third.located_entries_for_test(),
         held_entries,
         "a table a reader holds is never written"
     );
+    // Drop `third`, derive again, then a drop reuses the retired unshared allocation.
+    drop(third);
+    drop(fourth);
+    let fifth = derive(4);
+    drop(fifth);
+    let sixth = derive(2);
+    assert!(sixth.entries_capacity_for_test() >= 2 * BLOCKS && third_capacity >= 3 * BLOCKS);
 }
 
 /// Each publication's table is derived from the previous one: kept

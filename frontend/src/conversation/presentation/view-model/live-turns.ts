@@ -304,7 +304,7 @@ export function waitingPlaceholderRedundant(
   if (liveStatus.phase === 'responding') return tail.kind === 'text';
   if (contentGrowth !== undefined || !isBareWaiting(liveStatus)) return false;
   if (tail.kind !== 'thinking' && tail.kind !== 'text') return false;
-  return !tail.terminal;
+  return !tail.terminal || (tail.kind === 'text' && tail.blockId === 'text:terminal');
 }
 
 /**

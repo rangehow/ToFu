@@ -494,9 +494,17 @@ impl ShardBarriers {
                 return;
             }
             if state.requested == state.durable {
-                state = signal
-                    .wait(state)
+                let (next, waited) = signal
+                    .wait_timeout(state, STOP_POLL)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = next;
+                if state.closed || state.failure.is_some() {
+                    return;
+                }
+                if state.requested == state.durable && waited.timed_out() {
+                    state.spawned = false;
+                    return;
+                }
                 continue;
             }
             let target = state.requested;
@@ -1055,6 +1063,10 @@ impl<'a, 'c, G: CopyGraph> Shared<'a, 'c, G> {
                     loop {
                         if schedule.finished() {
                             break None;
+                        }
+                        if !watches_stop && schedule.workers > self.worker_limit() {
+                            schedule.workers -= 1;
+                            return;
                         }
                         if let Some(key) = schedule.publish.pop() {
                             let payload = schedule.active.get_mut(&key).and_then(|active| {

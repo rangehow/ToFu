@@ -38,11 +38,13 @@ export function createMarkdownRenderer(ports: MarkdownRendererPorts) {
     }).catch(reportFailure).finally(() => { mathLoad = null; });
   }
 
-  /* Reusable streaming prefix from the previous streaming frame. Only a
-   * blank-line-aligned, reference-free, math-free stable prefix is recorded,
-   * and only a terminal render clears it — a streaming frame never feeds the
-   * terminal cache, so an approximation can never be frozen as final. */
-  let streamingPrefix: StreamingPrefixSnapshot | null = null;
+  const maxPrefixes = Math.max(2, Math.floor(ports.maximumCacheEntries || 0));
+  const prefixes: StreamingPrefixSnapshot[] = [];
+  const dropMatchingPrefixes = (text: string, escaped: boolean): void => {
+    for (let i = prefixes.length - 1; i >= 0; i -= 1) {
+      if (streamingPrefixApplies(prefixes[i], text, escaped)) prefixes.splice(i, 1);
+    }
+  };
 
   function project(source: string, environment: MarkdownRenderEnvironment,
     streaming: boolean): { html: string; cacheable: boolean } {
@@ -63,7 +65,7 @@ export function createMarkdownRenderer(ports: MarkdownRendererPorts) {
         if (previousEnvironment && previousEnvironment.document !== environment.document) enrichment.clear();
         if (previousEnvironment && !sameRenderEnvironment(previousEnvironment, environment)) {
           cache.clear();
-          streamingPrefix = null;
+          prefixes.length = 0;
         }
         previousEnvironment = environment;
         if (!environment.parser || !environment.sanitizer) return '<pre style="white-space:pre-wrap">' + escapeHtml(text) + '</pre>';
@@ -71,52 +73,53 @@ export function createMarkdownRenderer(ports: MarkdownRendererPorts) {
         const escaped = Boolean(options.escapeRawHtml);
         if (!streaming) {
           const cached = cache.get(text, escaped);
-          if (cached !== undefined) return cached;
+          if (cached !== undefined) { dropMatchingPrefixes(text, escaped); return cached; }
         }
-        let prepared;
-        let html: string;
-        let cacheable: boolean;
-        /* Streaming prefix reuse: keep coordinates in raw source so CJK
-         * normalization, table-pipe repair, inline links/code, and self-contained
-         * math blocks all extend the reusable prefix in O(grown tail) work. */
-        const reuse = streaming
-          && streamingPrefix && streamingPrefixApplies(streamingPrefix, text, escaped)
-          ? streamingPrefix : null;
+        let reuseIndex = -1;
+        if (streaming) {
+          let bestLen = -1;
+          for (let i = 0; i < prefixes.length; i += 1) {
+            if (streamingPrefixApplies(prefixes[i], text, escaped) && prefixes[i].sourcePrefix.length > bestLen) {
+              reuseIndex = i; bestLen = prefixes[i].sourcePrefix.length;
+            }
+          }
+        }
+        const reuse = reuseIndex >= 0 ? prefixes[reuseIndex] : null;
         const rawTail = reuse ? text.slice(reuse.sourcePrefix.length) : text;
-        prepared = prepareMarkdownSource(rawTail, escaped);
+        const prepared = prepareMarkdownSource(rawTail, escaped);
         const tail = project(prepared.source, environment, streaming);
         if (prepared.math.length && !environment.mathRenderer) ensureMath(environment);
         const tailHtml = renderMathFragments(tail.html, prepared.math, environment, streaming, code.owner);
-        html = reuse ? reuse.htmlPrefix + tailHtml : tailHtml;
-        cacheable = tail.cacheable;
+        const html = reuse ? reuse.htmlPrefix + tailHtml : tailHtml;
         if (streaming) {
           const prefixEnd = findStreamingPrefixEnd(rawTail, { escapeRawHtml: escaped });
+          let nextSnap = reuse;
           if (prefixEnd > 0) {
             const grownRaw = rawTail.slice(0, prefixEnd);
             const grownPrepared = prepareMarkdownSource(grownRaw, escaped);
             const grownProjected = project(grownPrepared.source, environment, streaming);
-            const grownHtml = renderMathFragments(
-              grownProjected.html, grownPrepared.math, environment, streaming, code.owner,
-            );
-            streamingPrefix = {
+            nextSnap = {
               escaped,
               sourcePrefix: (reuse?.sourcePrefix ?? '') + grownRaw,
-              htmlPrefix: (reuse?.htmlPrefix ?? '') + grownHtml,
+              htmlPrefix: (reuse?.htmlPrefix ?? '') + renderMathFragments(
+                grownProjected.html, grownPrepared.math, environment, streaming, code.owner,
+              ),
             };
-          } else {
-            streamingPrefix = reuse;
           }
-        } else if (cacheable) {
-          streamingPrefix = null;
-          cache.set(text, escaped, html);
+          if (nextSnap) {
+            if (reuseIndex >= 0) prefixes.splice(reuseIndex, 1);
+            prefixes.unshift(nextSnap);
+            if (prefixes.length > maxPrefixes) prefixes.length = maxPrefixes;
+          }
         } else {
-          streamingPrefix = null;
+          dropMatchingPrefixes(text, escaped);
+          if (tail.cacheable) cache.set(text, escaped, html);
         }
         return html;
       } catch (error) { reportFailure(error); return '<pre>' + escapeHtml(text) + '</pre>'; }
     },
-    clearCache(): void { cache.clear(); streamingPrefix = null; },
+    clearCache(): void { cache.clear(); prefixes.length = 0; },
     cacheStats: () => cache.stats(),
-    dispose(): void { disposed = true; cache.clear(); streamingPrefix = null; previousEnvironment = null; code.dispose(); enrichment.clear(); },
+    dispose(): void { disposed = true; cache.clear(); prefixes.length = 0; previousEnvironment = null; code.dispose(); enrichment.clear(); },
   };
 }

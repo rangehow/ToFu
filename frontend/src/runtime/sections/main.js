@@ -774,30 +774,84 @@ function _applyImageGenUI(enabled) {
   }
 }
 
-const _cinemaDirectorController = createCinemaDirectorController({
-  getConvId: () => (typeof activeConvId === 'string' ? activeConvId : ''),
-  getApi: () => (typeof Api !== 'undefined' && Api?.motion ? Api.motion : null),
-  sendPrompt: (promptText) => {
-    const input = document.getElementById('userInput');
-    if (!input) return;
-    input.value = promptText;
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    if (typeof sendMessage === 'function') sendMessage();
-  },
-  fillPrompt: (promptText) => {
-    const input = document.getElementById('userInput');
-    if (!input) return;
-    input.value = promptText;
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.focus();
-  },
-  showToast: (msg, type) => {
-    if (typeof showToast === 'function') showToast(msg, type);
-  },
-  onVisibilityChange: () => {
-    if (typeof _scheduleReflow === 'function') _scheduleReflow();
-  },
-});
+const _cinemaDirectorController = (() => {
+  let instance = null;
+  let loading = null;
+  let installedDoc = null;
+  const ports = {
+    getConvId: () => (typeof activeConvId === 'string' ? activeConvId : ''),
+    getApi: () => (typeof Api !== 'undefined' && Api?.motion ? Api.motion : null),
+    sendPrompt: (promptText) => {
+      const input = document.getElementById('userInput');
+      if (!input) return;
+      input.value = promptText;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      if (typeof sendMessage === 'function') sendMessage();
+    },
+    fillPrompt: (promptText) => {
+      const input = document.getElementById('userInput');
+      if (!input) return;
+      input.value = promptText;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.focus();
+    },
+    showToast: (msg, type) => {
+      if (typeof showToast === 'function') showToast(msg, type);
+    },
+    onVisibilityChange: () => {
+      if (typeof _scheduleReflow === 'function') _scheduleReflow();
+    },
+  };
+  const ensure = () => {
+    if (instance) return Promise.resolve(instance);
+    if (!loading) {
+      const load = runtimeScope._loadCinemaDirector;
+      if (typeof load !== 'function') return Promise.resolve(null);
+      loading = Promise.resolve(load()).then((mod) => {
+        instance = mod.createCinemaDirectorController(ports);
+        if (installedDoc) instance.install(installedDoc);
+        return instance;
+      }).catch((error) => {
+        loading = null;
+        console.warn('[cinema-director] lazy load failed:', error);
+        return null;
+      });
+    }
+    return loading;
+  };
+  return {
+    install(doc) {
+      if (installedDoc) return;
+      installedDoc = doc;
+      if (instance) { instance.install(doc); return; }
+      doc.addEventListener('click', (ev) => {
+        if (instance) return;
+        const target = ev.target?.closest?.('[data-cinema-action]');
+        if (!target) return;
+        ev.preventDefault();
+        void ensure().then((ctrl) => { if (ctrl) target.click(); });
+      }, true);
+    },
+    refresh(convId) {
+      if (!convId) {
+        if (instance) instance.refresh('');
+        else if (installedDoc) {
+          installedDoc.querySelector('.input-box')?.classList.remove('deliverables-active');
+        }
+        return;
+      }
+      if (instance) { instance.refresh(convId); return; }
+      void ensure().then((ctrl) => ctrl?.refresh(convId));
+    },
+    scheduleRefresh() {
+      if (instance) { instance.scheduleRefresh(); return; }
+      void ensure().then((ctrl) => ctrl?.scheduleRefresh());
+    },
+    closeDrawer() {
+      instance?.closeDrawer();
+    },
+  };
+})();
 if (typeof document !== 'undefined') {
   _cinemaDirectorController.install(document);
 }

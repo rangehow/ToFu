@@ -28,7 +28,6 @@ import { goToWorkspace, installWorkspaceNavigation, showWorkspace, workspaceFrom
 import { createFeatureLoadRecovery, installFeatureLoadRecovery } from './core/feature-load-recovery';
 import { createFeatureModuleCache } from './core/feature-module-cache';
 import type { TurnRuntime } from './core/turn-runtime';
-import { jumpToPage } from './features/ui-nav';
 import { startBootSplash } from './boot-splash';
 
 type DomainModule = {
@@ -269,9 +268,16 @@ try {
   console.warn('[modules] device relay deep link location unavailable', error);
 }
 
-/* Page-jump links (`[label](page:<key>)` in assistant markdown) resolve
- * through the eager registry; every target entry point lazy-loads itself. */
-registerAction('jumpToPage', jumpToPage);
+const lazySingleton = <T>(load: () => Promise<T>): (() => Promise<T>) => {
+  let cached: Promise<T> | null = null;
+  return () => cached ?? (cached = load().catch((error: unknown) => { cached = null; throw error; }));
+};
+/* Page-jump links (`[label](page:<key>)` in assistant markdown) lazy-load their registry on click. */
+registerAction('jumpToPage', (key) => {
+  void import('./features/ui-nav').then(m => m.jumpToPage(key)).catch((error: unknown) => {
+    console.warn('[app] lazy feature load failed:', error);
+  });
+});
 /* The welcome shortcuts share one lazy surface for the life of the shell. */
 const mountStudioLaunchpad = (host: HTMLElement | null) => {
   if (host && !host.dataset.surface) {
@@ -287,17 +293,8 @@ if (document.getElementById('welcome')?.getClientRects().length) {
   mountStudioLaunchpad(document.getElementById('welcomeStudioLaunchpadHost'));
 }
 /* Composer @-mention conversation reference chips lazy-load their lit-html surface only when non-empty. */
-let convRefsPromise: Promise<typeof import('./surfaces/conv-refs')> | null = null;
-const loadConvRefs = () => {
-  if (!convRefsPromise) {
-    const pending = import('./surfaces/conv-refs').catch((error: unknown) => {
-      if (convRefsPromise === pending) convRefsPromise = null;
-      throw error;
-    });
-    convRefsPromise = pending;
-  }
-  return convRefsPromise;
-};
+let convRefsLoaded = false;
+const loadConvRefs = lazySingleton(() => { convRefsLoaded = true; return import('./surfaces/conv-refs'); });
 setRuntimeService('renderConvRefChipsSurface', (
   host: HTMLElement | null,
   items: ReadonlyArray<{ id: string; title: string; subtitle: string }>,
@@ -305,37 +302,22 @@ setRuntimeService('renderConvRefChipsSurface', (
   onRemove: (index: number) => void,
 ) => {
   if (!host) return;
-  if (!items.length && !convRefsPromise) {
-    host.textContent = '';
-    return;
-  }
+  if (!items.length && !convRefsLoaded) { host.textContent = ''; return; }
   void loadConvRefs().then(m => {
     if (host.isConnected) m.renderConvRefChipsInto(host, items, removeLabel, onRemove);
-  }).catch((error: unknown) => {
-    console.warn('[app] lazy feature load failed:', error);
-  });
+  }).catch((error: unknown) => console.warn('[app] lazy feature load failed:', error));
 });
 /* First-run onboarding wizard: synchronous dismissal gate keeps returning users
  * from fetching the lit-html surface chunk. */
 const ONBOARD_DISMISS_KEY = 'tofu_onboarding_v1_done';
-let onboardingPromise: Promise<typeof import('./surfaces/onboarding')> | null = null;
-const loadOnboarding = () => {
-  if (!onboardingPromise) {
-    const pending = import('./surfaces/onboarding').catch((error: unknown) => {
-      if (onboardingPromise === pending) onboardingPromise = null;
-      throw error;
-    });
-    onboardingPromise = pending;
-  }
-  return onboardingPromise;
-};
+let onboardingLoaded = false;
+const loadOnboarding = lazySingleton(() => { onboardingLoaded = true; return import('./surfaces/onboarding'); });
 const closeOnboardingAction = (): void => {
   try { window.localStorage.setItem(ONBOARD_DISMISS_KEY, '1'); } catch { /* private mode */ }
   document.getElementById('onboardingModal')?.remove();
-  if (onboardingPromise) {
-    void onboardingPromise.then(m => m.closeOnboardingSurface()).catch((error: unknown) => {
-      console.warn('[app] lazy feature load failed:', error);
-    });
+  if (onboardingLoaded) {
+    void loadOnboarding().then(m => m.closeOnboardingSurface())
+      .catch((error: unknown) => console.warn('[app] lazy feature load failed:', error));
   }
 };
 setRuntimeService('_obClose', closeOnboardingAction);
@@ -353,19 +335,11 @@ setRuntimeService('maybeShowOnboarding', (opts?: { force?: boolean }): boolean =
 });
 /* Log noise detection & cleaning: short pastes (< 5 lines) and normal clears
  * never fetch the lit-html surface chunk. */
-let logCleanPromise: Promise<ReturnType<typeof import('./surfaces/log-clean').getLogCleanController>> | null = null;
-const ensureLogClean = () => {
-  if (!logCleanPromise) {
-    const pending = import('./surfaces/log-clean')
-      .then(m => m.getLogCleanController())
-      .catch((error: unknown) => {
-        if (logCleanPromise === pending) logCleanPromise = null;
-        throw error;
-      });
-    logCleanPromise = pending;
-  }
-  return logCleanPromise;
-};
+let logCleanLoaded = false;
+const ensureLogClean = lazySingleton(() => {
+  logCleanLoaded = true;
+  return import('./surfaces/log-clean').then(m => m.getLogCleanController());
+});
 setRuntimeService('detectLogNoise', async (text: unknown) => {
   if (!text || typeof text !== 'string' || text.split('\n').length < 5) return null;
   return (await ensureLogClean()).detectLogNoise(text);
@@ -376,43 +350,27 @@ setRuntimeService('showLogCleanBanner', (result: unknown) => {
     if (getRuntimeService('_pendingLogClean') === result) {
       ctrl.showLogCleanBanner(result as Parameters<typeof ctrl.showLogCleanBanner>[0]);
     }
-  }).catch((error: unknown) => {
-    console.warn('[app] lazy feature load failed:', error);
-  });
+  }).catch((error: unknown) => console.warn('[app] lazy feature load failed:', error));
 });
 const hideLogCleanBannerAction = () => {
   const banner = document.getElementById('logCleanBanner');
   if (banner) banner.style.display = 'none';
   setRuntimeService('_pendingLogClean', null);
-  if (logCleanPromise) {
-    void logCleanPromise.then(ctrl => ctrl.hideLogCleanBanner()).catch((error: unknown) => {
-      console.warn('[app] lazy feature load failed:', error);
-    });
+  if (logCleanLoaded) {
+    void ensureLogClean().then(ctrl => ctrl.hideLogCleanBanner())
+      .catch((error: unknown) => console.warn('[app] lazy feature load failed:', error));
   }
 };
 setRuntimeService('hideLogCleanBanner', hideLogCleanBannerAction);
 registerAction('hideLogCleanBanner', hideLogCleanBannerAction);
-registerAction('applyLogClean', () => {
-  if (logCleanPromise) {
-    void logCleanPromise.then(ctrl => ctrl.applyLogClean()).catch((error: unknown) => {
-      console.warn('[app] lazy feature load failed:', error);
-    });
-  }
-});
-registerAction('aiCompressLog', () => {
-  if (logCleanPromise) {
-    void logCleanPromise.then(ctrl => ctrl.aiCompressLog()).catch((error: unknown) => {
-      console.warn('[app] lazy feature load failed:', error);
-    });
-  }
-});
-registerAction('previewLogClean', () => {
-  if (logCleanPromise) {
-    void logCleanPromise.then(ctrl => ctrl.previewLogClean()).catch((error: unknown) => {
-      console.warn('[app] lazy feature load failed:', error);
-    });
-  }
-});
+for (const method of ['applyLogClean', 'aiCompressLog', 'previewLogClean'] as const) {
+  registerAction(method, () => {
+    if (logCleanLoaded) {
+      void ensureLogClean().then(ctrl => ctrl[method]())
+        .catch((error: unknown) => console.warn('[app] lazy feature load failed:', error));
+    }
+  });
+}
 /* Artifacts panel lazy runtime: loaded on demand when a conversation has
  * artifacts or the user opens an artifact/library view. */
 setRuntimeService('_loadArtifactsRuntime', () => import('./runtime/artifacts-runtime.generated.js'));
@@ -422,6 +380,9 @@ setRuntimeService('_loadTranslationRuntime', () => import('./runtime/translation
 /* File upload, image shrink, PDF/VLM, archive & video lazy runtime: loaded on
  * demand when a user attaches/drops/pastes media or restores a pending VLM job. */
 setRuntimeService('_loadUploadRuntime', () => import('./runtime/upload-runtime.generated.js'));
+/* Deliverable Studio / Cinema Director controller: lazy-loaded on demand so
+ * ordinary chat startup pays zero bytes for multimedia studio interactions. */
+setRuntimeService('_loadCinemaDirector', () => import('./conversation/ui/cinema-director/controller'));
 /* The Resource Hub (aliased as Devices for compatibility) is a deep-linkable workspace. */
 registerAction('openResources', () => goToWorkspace('resources'));
 registerAction('openDevices', () => goToWorkspace('resources'));
@@ -431,17 +392,7 @@ const dispatchAppAction = (name: string, ...args: unknown[]): void => {
   const fn = resolveRegisteredAction(name) ?? resolveRuntimeAction(name) ?? getRuntimeService(name);
   if (typeof fn === 'function') (fn as (...a: unknown[]) => unknown)(...args);
 };
-let commandPalettePromise: Promise<typeof import('./surfaces/command-palette')> | null = null;
-const loadCommandPalette = () => {
-  if (!commandPalettePromise) {
-    const pending = import('./surfaces/command-palette').catch((error: unknown) => {
-      if (commandPalettePromise === pending) commandPalettePromise = null;
-      throw error;
-    });
-    commandPalettePromise = pending;
-  }
-  return commandPalettePromise;
-};
+const loadCommandPalette = lazySingleton(() => import('./surfaces/command-palette'));
 const openCommandPaletteAction = (): void => {
   void loadCommandPalette()
     .then((m) => m.openCommandPalette({ lang: () => _i18nLang, invokeAction: dispatchAppAction }))
@@ -450,17 +401,7 @@ const openCommandPaletteAction = (): void => {
 setRuntimeService('openCommandPalette', openCommandPaletteAction);
 registerAction('openCommandPalette', openCommandPaletteAction);
 
-let shortcutsHelpPromise: Promise<typeof import('./surfaces/shortcuts-help')> | null = null;
-const loadShortcutsHelp = () => {
-  if (!shortcutsHelpPromise) {
-    const pending = import('./surfaces/shortcuts-help').catch((error: unknown) => {
-      if (shortcutsHelpPromise === pending) shortcutsHelpPromise = null;
-      throw error;
-    });
-    shortcutsHelpPromise = pending;
-  }
-  return shortcutsHelpPromise;
-};
+const loadShortcutsHelp = lazySingleton(() => import('./surfaces/shortcuts-help'));
 const openShortcutsHelpAction = (): void => {
   void loadShortcutsHelp()
     .then((m) => m.openShortcutsHelp({

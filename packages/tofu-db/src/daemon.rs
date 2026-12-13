@@ -333,8 +333,38 @@ pub(crate) fn run_rotation_driver(
                 Err(_) => return,
             };
             drop(waiting);
-            let _hold = crate::authority_watch::AuthorityHoldTimer::start("rotation.prepare");
-            guard.take_prepared_rotation()
+            if let Some(plan) = guard.rotation_handover_prestage_plan() {
+                // Pre-stage the successor WAL file and pre-wait on the WAL sync
+                // barrier outside the authority mutex so `rotation.prepare`
+                // skips file creation, dir fsync, and bulk WAL waiting while
+                // holding the global writer lock.
+                drop(guard);
+                let prestaged = crate::engine::prestage_rotation_handover(&plan)
+                    .map_err(|error| {
+                        crate::engine_log::warn(
+                            "rotation_checkpoint",
+                            &format!(
+                                "handover WAL pre-stage failed (prepare falls back to in-hold create): {error}"
+                            ),
+                        );
+                        error
+                    })
+                    .ok();
+                let waiting_after_prestage = crate::fsync_stats::StageTimer::diagnostic(
+                    crate::fsync_stats::STAGE_ROTATION_PREPARE_WAIT,
+                );
+                let mut guard =
+                    match crate::authority_admission::lock_authority_notifying(&database) {
+                        Ok(guard) => guard,
+                        Err(_) => return,
+                    };
+                drop(waiting_after_prestage);
+                let _hold = crate::authority_watch::AuthorityHoldTimer::start("rotation.prepare");
+                guard.take_prepared_rotation_with_prestaged(prestaged)
+            } else {
+                let _hold = crate::authority_watch::AuthorityHoldTimer::start("rotation.prepare");
+                guard.take_prepared_rotation()
+            }
         };
         let Ok(Some(work)) = prepared else {
             // Event-driven start: prepare sites signal this barrier, so the

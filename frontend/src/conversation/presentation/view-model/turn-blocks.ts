@@ -80,19 +80,49 @@ export function selectTurnBlocks(
   }
   const segments = selectTerminalPresentationSegments(turn, turn.projection.segments ?? []);
   // Oversized terminal events can settle content while retaining an older
-  // segment checkpoint. Present the durable answer after that checkpoint;
-  // never infer settlement or mutate the authority to repair its display.
+  // segment checkpoint, and live streaming text_tail deltas advance top-level
+  // `projection.thinking` / `projection.content` without rewriting `segments`
+  // until the next structural frame (`packages/tofu-db/src/turn/text_tail.rs`).
+  // Project those live accumulators into the canonical terminal segment slots
+  // without mutating authority so streamed reasoning/prose is visible from the
+  // first delta and after snapshot reloads.
   const settled = ['completed', 'interrupted', 'truncated', 'failed'].includes(turn.status);
-  const content = turn.projection.content;
-  const hasTerminalText = segments.some(segment => segment.type === 'text'
-    && (segment.terminal || segment.deliverable));
-  const displaySegments = settled && !turn.projection.compaction
-    && typeof content === 'string' && content.trim() && !hasTerminalText
-    ? [...segments, {
-      type: 'text' as const, blockId: 'text:terminal', text: content,
-      terminal: true, deliverable: true,
-    }]
-    : segments;
+  const content = typeof turn.projection.content === 'string' ? turn.projection.content : '';
+  const thinking = typeof turn.projection.thinking === 'string' ? turn.projection.thinking : '';
+  let displaySegments = segments;
+  if (!turn.projection.compaction) {
+    if (settled) {
+      if (content.trim() && !segments.some(s => s.type === 'text' && (s.terminal || s.deliverable))) {
+        displaySegments = [...segments, { type: 'text' as const, blockId: 'text:terminal', text: content, terminal: true, deliverable: true }];
+      }
+    } else if (turn.actor !== 'human' && (thinking || content)) {
+      let next: Array<(typeof segments)[number]> | null = null;
+      const mut = () => (next ??= segments.slice());
+      const hasTerminalTextSlot = segments.length === 0
+        || segments.some(s => s.type === 'text' && (s.terminal || s.blockId === 'text:terminal'));
+      const syncTerminal = (type: 'thinking' | 'text', value: string, allowInsert: boolean, beforeText: boolean) => {
+        if (!value) return;
+        const list = next ?? segments;
+        const blockId = `${type}:terminal`;
+        const idx = list.findIndex(s => s.type === type && (s.terminal || s.blockId === blockId));
+        if (idx >= 0) {
+          if (list[idx]!.text !== value) mut()[idx] = { ...list[idx]!, text: value };
+        } else if (allowInsert) {
+          const seg = { type, blockId, text: value, deliverable: type === 'text', terminal: true };
+          const target = mut();
+          const textIdx = beforeText ? target.findIndex(s => s.type === 'text' && (s.terminal || s.blockId === 'text:terminal')) : -1;
+          if (textIdx >= 0) target.splice(textIdx, 0, seg); else target.push(seg);
+        }
+      };
+      // Live text_tail deltas update top-level `thinking`/`content` without
+      // rewriting `segments`. Only materialize missing terminal slots when the
+      // turn has a live terminal slot (or empty segments), never after an older
+      // tool-only checkpoint that deliberately has no terminal text slot.
+      syncTerminal('thinking', thinking, hasTerminalTextSlot, true);
+      syncTerminal('text', content, hasTerminalTextSlot, false);
+      if (next) displaySegments = next;
+    }
+  }
   const claims = new Map<string, number>();
 
   const richRoundsBySegment = richToolRoundsBySegment(turn, displaySegments);

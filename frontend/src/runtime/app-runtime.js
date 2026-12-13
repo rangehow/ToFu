@@ -27,7 +27,6 @@ import { refreshTimerCountdowns, toggleTimerWatcher, toggleTimerInstruction, tog
 // Temporary multimedia receipt port; remove with retained tool dispatch.
 import { renderProjectReceipt } from '../conversation/ui/project-receipt';
 import { renderMotionCard } from '../conversation/ui/motion-card';
-import { createCinemaDirectorController } from '../conversation/ui/cinema-director/controller';
 import { createWorkUnitTracker } from '../conversation/ui/work-unit/tracker';
 import { prefillWorkUnitComposer } from '../conversation/ui/work-unit/composer';
 import { observeBackendUnavailable, observeStorageUnavailable, resolvePath as resolveWorkUnitResourceUrl } from '../api/transport';
@@ -4485,10 +4484,22 @@ function _convGroupRank(c) {
   return r === undefined ? _CONV_GROUP_RANK.older : r;
 }
 
+let _cachedStartTodayMs = 0;
+let _cachedTomorrowStartMs = 0;
+function _startOfTodayMs() {
+  const nowMs = Date.now();
+  if (nowMs >= _cachedStartTodayMs && nowMs < _cachedTomorrowStartMs) {
+    return _cachedStartTodayMs;
+  }
+  const now = new Date(nowMs);
+  _cachedStartTodayMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  _cachedTomorrowStartMs = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
+  return _cachedStartTodayMs;
+}
+
 function _convDateGroupKey(ts) {
   if (!ts) return 'older';
-  const now = new Date();
-  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startToday = _startOfTodayMs();
   const dayMs = 86400000;
   if (ts >= startToday) return 'today';
   if (ts >= startToday - dayMs) return 'yesterday';
@@ -5143,8 +5154,8 @@ function renderConversationList() {
     // Runs on every projected Turn change of any conversation.
     if (statsEl.classList.contains("visible")) statsEl.classList.remove("visible");
     const all = conversations.filter((c) =>
-      (runtimeScope.ConversationTurnRead?.ordered?.(c)?.length || 0) > 0
-      || (c._serverTurnCount || 0) > 0 || c._turnSnapshotRequired || Number.isInteger(c._serverRev));
+      (c._serverTurnCount || 0) > 0 || c._turnSnapshotRequired || Number.isInteger(c._serverRev)
+      || (runtimeScope.ConversationTurnRead?.state?.(c)?.laneOrder?.main?.length || 0) > 0);
 
     const folders = typeof getFolders === 'function' ? getFolders() : [];
     const _activeFolderId = typeof getActiveFolderId === 'function' ? getActiveFolderId() : null;
@@ -5225,8 +5236,13 @@ function renderConversationList() {
     /* ── Fast path: only status changed → patch existing rows in place. ── */
     if (!_structChanged && filtered.length > 0 &&
         listEl.firstElementChild && !listEl.querySelector('.folder-view-empty')) {
+      const rowsById = new Map();
+      for (const item of listEl.querySelectorAll('.conv-item[data-conv-id]')) {
+        const id = item.getAttribute('data-conv-id');
+        if (id) rowsById.set(id, item);
+      }
       for (const c of filtered) {
-        const row = listEl.querySelector(`.conv-item[data-conv-id="${CSS.escape(c.id)}"]`);
+        const row = rowsById.get(c.id);
         /* Windowed rows not yet scrolled into view aren't in the DOM — skip
          * them (they pick up live status when appended) rather than bailing
          * to a full rebuild on every status tick. Struct-hash equality
@@ -5397,18 +5413,20 @@ function convIsBusy(conv) {
 function _convStatusFlags(c) {
   const background = typeof backgroundConversationActivity === 'undefined' ? null
     : sidebarBackgroundActivity(backgroundConversationActivity.get(c.id), (key, _fallback, vars) => t(key, vars));
+  const state = runtimeScope.ConversationTurnRead?.state?.(c);
+  const turns = state ? (runtimeScope.ConversationTurnRead?.ordered?.(c) || []) : [];
   return {
     ...presentConversationActivity({
-      turns: runtimeScope.ConversationTurnRead?.ordered?.(c) || [],
+      turns,
       streaming: convIsBusy(c),
-      livePhase: runtimeScope.ConversationTurnRead?.state?.(c)?.livePhase,
+      livePhase: state?.livePhase,
       syncHealth: c._conversationSyncHealth?.state,
       autopilotSummaries: c.autopilotSummaries,
       catalog: c,
     }),
     background, translating: !!c._translating, memoryPrefetching: !!c._memoryPrefetching,
     needsReview: typeof conversationReview !== 'undefined' && conversationReview.observe(
-      c.id, runtimeScope.ConversationTurnRead?.ordered?.(c) || [],
+      c.id, turns,
     ),
   };
 }
@@ -11714,28 +11732,35 @@ const _conversationSurfaceController = createConversationSurfaceController({
    * appears. The signature makes the fill visible to that compare. Cache
    * misses return null and simply rejoin the already-queued batch — no extra
    * requests. */
-  costSignatureSnapshot(state) {
-    const signatures = new Map();
-    if (typeof calcCostCny !== 'function') return signatures;
-    const turnsById = state?.turnsById || {};
-    for (const turnId of entityRecordKeys(turnsById)) {
-      const turn = turnsById[turnId];
-      if (!turn || turn.actor !== 'assistant') continue;
-      if (!['completed', 'interrupted', 'truncated', 'failed']
-          .includes(turn.status)) continue;
-      const projection = turn.projection || {};
-      if (projection.cost || !projection.usage) continue;
-      const cost = calcCostCny(
-        projection.usage,
-        projection.model || '',
-        projection.providerId || projection.provider_id || '',
-      );
-      if (cost && cost.costCny > 0) {
-        signatures.set(turnId, String(cost.costCny));
+  costSignatureSnapshot: (() => {
+    const SETTLED = new Set(['completed', 'interrupted', 'truncated', 'failed']);
+    const unpriced = new WeakMap();
+    const priced = new WeakMap();
+    return function costSignatureSnapshot(state) {
+      const signatures = new Map();
+      const turnsById = typeof calcCostCny === 'function' ? state?.turnsById : null;
+      if (!turnsById) return signatures;
+      let list = unpriced.get(turnsById);
+      if (!list) {
+        list = entityRecordKeys(turnsById).flatMap((id) => {
+          const turn = turnsById[id];
+          return turn && turn.actor === 'assistant' && SETTLED.has(turn.status)
+            && turn.projection && !turn.projection.cost && turn.projection.usage ? [[id, turn]] : [];
+        });
+        if (isPublishedEntityRecord(turnsById)) unpriced.set(turnsById, list);
       }
-    }
-    return signatures;
-  },
+      for (const [id, turn] of list) {
+        let value = priced.get(turn);
+        if (value === undefined) {
+          const p = turn.projection;
+          const cost = calcCostCny(p.usage, p.model || '', p.providerId || p.provider_id || '');
+          if (cost && cost.costCny > 0) priced.set(turn, value = String(cost.costCny));
+        }
+        if (value !== undefined) signatures.set(id, value);
+      }
+      return signatures;
+    };
+  })(),
   getScrollViewport() {
     return document.getElementById('chatContainer');
   },
@@ -12171,6 +12196,23 @@ runtimeScope.ConversationTurnRead = Object.freeze({
 });
 
 const _backgroundActivityEvidenceChanged = createBackgroundActivityEvidenceObserver();
+let _lastSurfaceComp = null;
+function _bridgeComposedUpdate(conv, state, transientState, presentationState, repaint) {
+  const prev = _lastSurfaceComp;
+  const ids = runtimeScope.ConversationSwarmPresentation?.overlaidTurnIds?.(presentationState) || [];
+  _lastSurfaceComp = conv?.id ? { convId: conv.id, state, presentationState, plain: transientState === state, ids } : null;
+  const u = repaint?.update;
+  if (!u || presentationState === state || !prev || prev.convId !== conv?.id || u.previousState !== prev.state
+      || !u.changes || u.changes.reset || transientState !== state || !prev.plain || ids.length !== prev.ids.length) {
+    return repaint || {};
+  }
+  const dirty = new Set(u.changes.turnIds);
+  const prevSet = new Set(prev.ids);
+  if (!ids.every((id) => prevSet.has(id) && (dirty.has(id) || presentationState.turnsById[id] === prev.presentationState.turnsById[id]))) {
+    return repaint || {};
+  }
+  return { ...repaint, update: { ...u, previousState: prev.presentationState } };
+}
 function _renderConversationSurfaceState(conv, state, repaint) {
   _pageCrashJournal.noteContext();
 
@@ -12187,10 +12229,13 @@ function _renderConversationSurfaceState(conv, state, repaint) {
   const presentationState = runtimeScope.ConversationSwarmPresentation?.compose?.(
     conv, state, transientState,
   ) || transientState;
+  const effectiveRepaint = _bridgeComposedUpdate(
+    conv, state, transientState, presentationState, repaint,
+  );
   return _conversationSurfaceController.render(
     conv,
     presentationState,
-    repaint || {},
+    effectiveRepaint,
   );
 }
 
@@ -12270,6 +12315,27 @@ runtimeScope.requestAuthoritativeConversationRender = function (
 
 (function installConversationTurnStore(global) {
   'use strict';
+  const _mountedTurnNodeById = new Map();
+  let _mountedTurnCacheConvId = '';
+  function _findMountedTurnNode(conversationId, turnId) {
+    if (activeConvId !== conversationId) return null;
+    const chatInner = document.getElementById('chatInner');
+    if (!chatInner) return null;
+    if (_mountedTurnCacheConvId !== conversationId) {
+      _mountedTurnNodeById.clear();
+      _mountedTurnCacheConvId = conversationId;
+    }
+    const cached = _mountedTurnNodeById.get(turnId);
+    if (cached && cached.isConnected
+        && cached.getAttribute('data-turn-id') === turnId
+        && chatInner.contains(cached)) {
+      return cached;
+    }
+    const found = chatInner.querySelector(`[data-turn-id="${CSS.escape(turnId)}"]`) || null;
+    if (found) _mountedTurnNodeById.set(turnId, found);
+    else _mountedTurnNodeById.delete(turnId);
+    return found;
+  }
   runtimeScope.ConversationTurnStore = createConversationTurnRuntime({
     api: conversationSyncApi,
     streamClientId: requiredApiTransport.pageRequestId(),
@@ -12344,14 +12410,11 @@ runtimeScope.requestAuthoritativeConversationRender = function (
     },
     getTurnMountToken: (() => {
       const tracker = createTurnMountTracker({
-        root: typeof document === 'undefined' ? undefined : document,
+        root: typeof document === 'undefined'
+          ? undefined
+          : (document.getElementById('chatContainer') || document),
         observer: typeof MutationObserver === 'function' ? MutationObserver : undefined,
-        findTurn(conversationId, turnId) {
-          return activeConvId === conversationId
-            ? document.getElementById('chatInner')?.querySelector(
-              `[data-turn-id="${CSS.escape(turnId)}"]`,
-            ) || null : null;
-        },
+        findTurn: _findMountedTurnNode,
       });
       if (typeof retainedCompositionLifecycle !== 'undefined') {
         retainedCompositionLifecycle.add(() => tracker.destroy());
@@ -12359,13 +12422,16 @@ runtimeScope.requestAuthoritativeConversationRender = function (
       return tracker.getToken;
     })(),
     isTurnMounted(conversationId, turnId) {
-      const node = activeConvId === conversationId && document.getElementById('chatInner')?.querySelector(
-        `[data-turn-id="${CSS.escape(turnId)}"]`,
-      );
+      const node = _findMountedTurnNode(conversationId, turnId);
       // The office keeps the chat column mounted but hidden: a hidden turn has no paint opportunity.
       return Boolean(node) && node.checkVisibility?.() !== false;
     },
     disposeRenderedState(conversationId) {
+      if (_mountedTurnCacheConvId === conversationId) {
+        _mountedTurnNodeById.clear();
+        _mountedTurnCacheConvId = '';
+      }
+      if (_lastSurfaceComp?.convId === conversationId) _lastSurfaceComp = null;
       _turnReviewPresentation.disposeConversation(conversationId);
       const modelNotice = document.getElementById('composerModelNotice');
       if (modelNotice?.dataset.conversationId === conversationId) {
@@ -12387,6 +12453,10 @@ runtimeScope.requestAuthoritativeConversationRender = function (
       if (typeof showToast === 'function') showToast('停止请求未确认，请重试', 'warning');
     },
     buildNavigation(conv) {
+      // When a Surface paint is already pending, afterConversationCommit will
+      // update the scroll-to-bottom button and turn nav immediately after the
+      // DOM commits — avoiding a duplicate pre-rAF synchronous layout read.
+      if (conv?.id && !_conversationSurfaceController.ownsConversation(conv.id)) return;
       _updateScrollToBottomBtn();
       if (typeof buildTurnNav === 'function') buildTurnNav(conv);
     },
@@ -17393,30 +17463,84 @@ function _applyImageGenUI(enabled) {
   }
 }
 
-const _cinemaDirectorController = createCinemaDirectorController({
-  getConvId: () => (typeof activeConvId === 'string' ? activeConvId : ''),
-  getApi: () => (typeof Api !== 'undefined' && Api?.motion ? Api.motion : null),
-  sendPrompt: (promptText) => {
-    const input = document.getElementById('userInput');
-    if (!input) return;
-    input.value = promptText;
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    if (typeof sendMessage === 'function') sendMessage();
-  },
-  fillPrompt: (promptText) => {
-    const input = document.getElementById('userInput');
-    if (!input) return;
-    input.value = promptText;
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.focus();
-  },
-  showToast: (msg, type) => {
-    if (typeof showToast === 'function') showToast(msg, type);
-  },
-  onVisibilityChange: () => {
-    if (typeof _scheduleReflow === 'function') _scheduleReflow();
-  },
-});
+const _cinemaDirectorController = (() => {
+  let instance = null;
+  let loading = null;
+  let installedDoc = null;
+  const ports = {
+    getConvId: () => (typeof activeConvId === 'string' ? activeConvId : ''),
+    getApi: () => (typeof Api !== 'undefined' && Api?.motion ? Api.motion : null),
+    sendPrompt: (promptText) => {
+      const input = document.getElementById('userInput');
+      if (!input) return;
+      input.value = promptText;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      if (typeof sendMessage === 'function') sendMessage();
+    },
+    fillPrompt: (promptText) => {
+      const input = document.getElementById('userInput');
+      if (!input) return;
+      input.value = promptText;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.focus();
+    },
+    showToast: (msg, type) => {
+      if (typeof showToast === 'function') showToast(msg, type);
+    },
+    onVisibilityChange: () => {
+      if (typeof _scheduleReflow === 'function') _scheduleReflow();
+    },
+  };
+  const ensure = () => {
+    if (instance) return Promise.resolve(instance);
+    if (!loading) {
+      const load = runtimeScope._loadCinemaDirector;
+      if (typeof load !== 'function') return Promise.resolve(null);
+      loading = Promise.resolve(load()).then((mod) => {
+        instance = mod.createCinemaDirectorController(ports);
+        if (installedDoc) instance.install(installedDoc);
+        return instance;
+      }).catch((error) => {
+        loading = null;
+        console.warn('[cinema-director] lazy load failed:', error);
+        return null;
+      });
+    }
+    return loading;
+  };
+  return {
+    install(doc) {
+      if (installedDoc) return;
+      installedDoc = doc;
+      if (instance) { instance.install(doc); return; }
+      doc.addEventListener('click', (ev) => {
+        if (instance) return;
+        const target = ev.target?.closest?.('[data-cinema-action]');
+        if (!target) return;
+        ev.preventDefault();
+        void ensure().then((ctrl) => { if (ctrl) target.click(); });
+      }, true);
+    },
+    refresh(convId) {
+      if (!convId) {
+        if (instance) instance.refresh('');
+        else if (installedDoc) {
+          installedDoc.querySelector('.input-box')?.classList.remove('deliverables-active');
+        }
+        return;
+      }
+      if (instance) { instance.refresh(convId); return; }
+      void ensure().then((ctrl) => ctrl?.refresh(convId));
+    },
+    scheduleRefresh() {
+      if (instance) { instance.scheduleRefresh(); return; }
+      void ensure().then((ctrl) => ctrl?.scheduleRefresh());
+    },
+    closeDrawer() {
+      instance?.closeDrawer();
+    },
+  };
+})();
 if (typeof document !== 'undefined') {
   _cinemaDirectorController.install(document);
 }
@@ -20915,7 +21039,9 @@ function _activeConversationWake() {
 
 function _revalidateOnResume(trigger) {
 
-  _modelPickerStartup.recover();
+  _modelPickerStartup.recover({
+    refreshIfLoaded: trigger !== 'visibilitychange' && trigger !== 'periodic',
+  });
   const refreshCatalog = _acquireBootLoad();
   const identityRefresh = typeof initCurrentUserId === 'function'
     ? initCurrentUserId() : Promise.resolve(null);

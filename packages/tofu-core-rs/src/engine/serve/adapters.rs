@@ -134,10 +134,13 @@ impl StorageProjection for LiveProjection {
                     settlement: Map::new(),
                     error: Value::Null,
                     event_type: "projection_updated".to_owned(),
-                    event_payload: json!({"updateKind": event["type"]})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
+                    event_payload: json!({
+                        "updateKind": event["type"],
+                        "phase": Value::Null,
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
                     sequence: seq,
                     now_ms: now_unix_ms(),
                 });
@@ -827,6 +830,15 @@ impl StorageProjection for LiveProjection {
                 Map::new(),
             )
         };
+        let mut event_payload = json!({"updateKind": event["type"]})
+            .as_object()
+            .unwrap()
+            .clone();
+        if let Some(phase_value) =
+            derive_live_phase_for_event(event_type_str, terminal.is_some(), &guard.tool_rounds)
+        {
+            event_payload.insert("phase".into(), phase_value);
+        }
         guard.projection_initialized = true;
         Ok(PreparedTurnEvent {
             projection,
@@ -837,13 +849,61 @@ impl StorageProjection for LiveProjection {
             settlement,
             error: attempt_error,
             event_type,
-            event_payload: json!({"updateKind": event["type"]})
-                .as_object()
-                .unwrap()
-                .clone(),
+            event_payload,
             sequence: seq,
             now_ms: now_unix_ms(),
         })
+    }
+}
+
+fn active_tool_names_for_phase(tool_rounds: &[Value]) -> Vec<String> {
+    let mut names = Vec::new();
+    for round in tool_rounds {
+        let status = round
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if matches!(
+            status,
+            "done" | "error" | "failed" | "aborted" | "rejected" | "cancelled"
+        ) {
+            continue;
+        }
+        if let Some(name) = round
+            .get("toolName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            if !names.iter().any(|existing: &String| existing == name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names
+}
+
+fn derive_live_phase_for_event(
+    event_type: Option<&str>,
+    is_terminal: bool,
+    tool_rounds: &[Value],
+) -> Option<Value> {
+    if is_terminal {
+        return Some(Value::Null);
+    }
+    match event_type {
+        Some("delta") => Some(Value::Null),
+        Some("round_start") => Some(json!({"phase": "waiting_model"})),
+        Some("retry_reset") => Some(json!({"phase": "retrying"})),
+        Some("tool_start" | "tool_progress" | "tool_result" | "tool_complete") => {
+            let tools = active_tool_names_for_phase(tool_rounds);
+            if tools.is_empty() {
+                Some(Value::Null)
+            } else {
+                Some(json!({"phase": "tool_exec", "tools": tools}))
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1951,12 +2011,25 @@ mod checkpoint_projection_tests {
             .patch_operations
             .expect("second delta should use incremental append_text");
         assert!(second.projection.is_empty());
+        assert_eq!(second.event_payload.get("phase"), Some(&Value::Null));
         assert_eq!(
             ops,
             vec![
                 json!({"op": "append_text", "path": ["content"], "value": " world"}),
                 json!({"op": "append_text", "path": ["thinking"], "value": "step1"}),
             ]
+        );
+
+        let waiting = projection
+            .prepare(
+                &identity,
+                &json!({"type": "round_start", "roundNum": 1}),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            waiting.event_payload.get("phase"),
+            Some(&json!({"phase": "waiting_model"}))
         );
 
         let completed = projection
@@ -1967,6 +2040,7 @@ mod checkpoint_projection_tests {
             )
             .unwrap();
         assert!(completed.patch_operations.is_none());
+        assert_eq!(completed.event_payload.get("phase"), Some(&Value::Null));
         assert_eq!(completed.projection["content"], "Hello world");
         assert_eq!(completed.projection["thinking"], "step1");
     }

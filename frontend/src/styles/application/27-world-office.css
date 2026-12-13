@@ -470,16 +470,494 @@
 
 .w-classic-note { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); padding: var(--space-3) var(--space-4); border: 1px dashed var(--office-line); border-radius: 0.75em; color: var(--office-ink-muted); font-size: var(--font-size-md); }
 .w-classic-note p { flex: 1 1 14em; margin: 0; }
+.w-classic-note-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+
+/* Clickable HUD chips, real payroll ticker, quick session launchers & stage camera controls */
+.w-chip-btn {
+  border: 1px solid transparent;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  transition: transform 0.12s ease, border-color 0.15s ease, filter 0.15s ease;
+}
+.w-chip-btn:hover { border-color: color-mix(in srgb, var(--studio-brass) 60%, transparent); filter: brightness(1.08); }
+.w-chip-btn:active { transform: translateY(1px); }
+
+.w-payroll-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: none;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--studio-brass) 52%, var(--world-hairline));
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--studio-brass) 16%, var(--studio-walnut-raised));
+  color: var(--studio-brass-bright);
+  font: 700 var(--font-size-sm)/1.2 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.w-payroll-pill:hover {
+  background: color-mix(in srgb, var(--studio-brass) 28%, var(--studio-walnut-raised));
+  border-color: var(--studio-brass-bright);
+  color: var(--studio-cream);
+}
+.w-payroll-pill[data-active="true"] {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--studio-brass) 40%, transparent);
+}
+.w-payroll-icon { display: inline-flex; color: var(--studio-brass); }
+
+.w-hud-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: none;
+}
+.w-hud-tools[hidden] { display: none; }
+.w-hud-new-chat {
+  background: var(--studio-brass-bright);
+  border-color: var(--studio-brass);
+  color: var(--studio-ink);
+  font-weight: 700;
+}
+.w-hud-new-chat:hover {
+  background: var(--studio-cream);
+  border-color: var(--studio-brass-bright);
+  color: var(--studio-ink);
+}
+.w-hud-sessions {
+  background: var(--studio-walnut-raised);
+  border-color: var(--world-hairline);
+  color: var(--studio-cream);
+}
+.w-hud-sessions:hover {
+  background: var(--world-glass-strong);
+  border-color: var(--studio-brass);
+  color: var(--studio-brass-bright);
+}
+.w-hud-icon {
+  color: var(--studio-cream-muted);
+  background: transparent;
+  border-color: transparent;
+}
+.w-hud-icon:hover {
+  color: var(--studio-brass-bright);
+  background: var(--studio-walnut-raised);
+  border-color: var(--world-hairline);
+}
+
+/* Floating bottom-left camera & motion controls over the office canvas */
+.w-stage-controls {
+  position: absolute;
+  left: var(--space-4);
+  bottom: var(--space-4);
+  z-index: 8;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-0);
+  padding: var(--space-1);
+  border: 1px solid var(--world-hairline);
+  border-radius: var(--radius-pill);
+  background: var(--studio-walnut-glass);
+  box-shadow: var(--studio-shadow), var(--studio-bevel);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.w-stage-ctrl {
+  min-width: 2.1em;
+  height: 2em;
+  padding: 0 var(--space-2);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--studio-cream-muted);
+  font: 700 var(--font-size-xs)/1 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.w-stage-ctrl:hover { background: var(--studio-walnut-raised); color: var(--studio-brass-bright); }
+.w-stage-ctrl[aria-pressed="true"] { background: var(--studio-brass); color: var(--studio-ink); }
+
+/* Upgraded panel header controls: custom icon, wage pill, segmented [Brief | Session] switch */
+.w-panel-custom-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 2.75em;
+  height: 2.75em;
+  border-radius: 0.7em;
+  background: color-mix(in srgb, var(--c) 24%, var(--office-sunk));
+  color: var(--office-accent);
+  box-shadow: inset 0 0 0 1px var(--office-line);
+  font-size: var(--font-size-lg);
+}
+.w-panel-custom-icon[hidden], .w-portrait[hidden], .w-status[hidden] { display: none; }
+.w-wage-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--space-2);
+  border: 1px solid color-mix(in srgb, var(--office-accent) 45%, var(--office-line));
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--office-accent) 14%, var(--office-sunk));
+  color: var(--office-accent);
+  font: 700 var(--font-size-xs)/1.5 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.w-wage-pill:hover { background: color-mix(in srgb, var(--office-accent) 24%, var(--office-sunk)); }
+.w-wage-pill[hidden] { display: none; }
+
+.w-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0);
+  border: 1px solid var(--office-line);
+  border-radius: var(--radius-pill);
+  background: var(--office-sunk);
+}
+.w-mode-switch[hidden] { display: none; }
+.w-mode-btn {
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--office-ink-muted);
+  font: 700 var(--font-size-xs)/1.2 var(--font-ui);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.w-mode-btn[data-active="true"] {
+  background: var(--office-card);
+  color: var(--office-ink);
+  box-shadow: var(--office-shadow);
+}
+.w-panel-tool[hidden] { display: none; }
+.w-panel-wide[data-active="true"] { color: var(--office-accent); }
+
+/* Brief payroll slip & live harness card */
+.w-slip-card { display: grid; gap: var(--space-2); padding: var(--space-3) var(--space-4); }
+.w-slip-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-2); }
+.w-slip-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); }
+.w-slip-wage { font-size: var(--font-size-2xl); font-weight: 800; color: var(--office-accent); font-variant-numeric: tabular-nums; }
+.w-slip-saved {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--office-good-bg);
+  color: var(--office-good);
+  font-size: var(--font-size-xs);
+  font-weight: 700;
+}
+.w-slip-model {
+  padding: 0 var(--space-2);
+  border-radius: 0.4em;
+  background: var(--office-sunk);
+  color: var(--office-ink-muted);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+}
+.w-slip-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
+.w-slip-harness {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--office-info-bg);
+  color: var(--office-info);
+  font-size: var(--font-size-xs);
+  font-weight: 700;
+}
+
+/* Company Payroll Ledger & Owner Command Desk drawers (grid-area: body) */
+.w-drawer {
+  grid-area: body;
+  z-index: 2;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  padding: var(--space-4) var(--space-5) var(--space-8);
+  border-left: 1px solid var(--office-line);
+  background: var(--office-paper);
+  color: var(--office-ink);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-md);
+  line-height: 1.5;
+}
+.w-drawer[hidden], .w-drawer-pane[hidden] { display: none; }
+.w-drawer:focus-visible { outline: none; }
+.w-drawer :focus-visible { outline: 2px solid var(--office-accent); outline-offset: 2px; }
+
+.w-payroll-nav {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+}
+.w-payroll-date {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--office-line);
+  border-radius: var(--radius-pill);
+  background: var(--office-card);
+  font-variant-numeric: tabular-nums;
+}
+.w-payroll-today {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--office-good-bg);
+  color: var(--office-good);
+  font-size: var(--font-size-xs);
+  font-weight: 700;
+}
+.w-payroll-refresh { margin-left: auto; }
+.w-payroll-partial {
+  margin: 0 0 var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: 0.6em;
+  background: var(--office-warn-bg);
+  color: var(--office-warn);
+  font-size: var(--font-size-sm);
+}
+
+.w-payroll-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-3);
+  margin-bottom: var(--space-5);
+}
+.w-kpi {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-3);
+}
+.w-kpi-label { color: var(--office-ink-muted); font-size: var(--font-size-xs); font-weight: 700; }
+.w-kpi-value { font-size: var(--font-size-2xl); font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.w-kpi-gold .w-kpi-value { color: var(--office-accent); }
+.w-kpi-good .w-kpi-value { color: var(--office-good); }
+.w-kpi-sub { color: var(--office-ink-faint); font-size: var(--font-size-xs); font-variant-numeric: tabular-nums; }
+
+.w-payroll-depts { display: grid; gap: var(--space-3); }
+.w-dept-card {
+  --c: var(--office-accent);
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  box-shadow: inset 0.22em 0 0 var(--c), var(--office-shadow);
+}
+.w-dept-top { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); }
+.w-dept-titles { min-width: 0; flex: 1; }
+.w-dept-name-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.w-dept-dot { width: 0.65em; height: 0.65em; border-radius: 50%; background: var(--c); flex: none; }
+.w-dept-name { font-size: var(--font-size-lg); font-weight: 700; }
+.w-dept-kind {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--office-sunk);
+  color: var(--office-ink-muted);
+  font-size: var(--font-size-xs);
+  font-weight: 650;
+}
+.w-dept-meta { margin-top: var(--space-1); }
+.w-dept-pay { display: grid; justify-items: end; gap: var(--space-1); flex: none; }
+.w-dept-wage { font-size: var(--font-size-xl); font-weight: 800; color: var(--office-accent); font-variant-numeric: tabular-nums; }
+.w-dept-saved {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--office-good-bg);
+  color: var(--office-good);
+  font-size: var(--font-size-xs);
+  font-weight: 700;
+}
+.w-dept-bar {
+  position: relative;
+  height: 0.35em;
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  background: var(--office-sunk);
+}
+.w-dept-bar::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: calc(var(--share, 0) * 100%);
+  border-radius: inherit;
+  background: var(--c, var(--office-accent));
+}
+.w-dept-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+
+.w-staff-slips { display: grid; gap: var(--space-1); margin: var(--space-1) 0 0; padding: 0; list-style: none; }
+.w-staff-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  width: 100%;
+  padding: var(--space-2);
+  border: 0;
+  border-radius: 0.5em;
+  background: var(--office-sunk);
+  color: var(--office-ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.w-staff-btn:hover { background: color-mix(in srgb, var(--office-accent) 14%, var(--office-sunk)); }
+.w-staff-left { display: grid; min-width: 0; flex: 1; }
+.w-staff-left b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-size-sm); font-weight: 650; }
+.w-staff-left small { color: var(--office-ink-muted); font-size: var(--font-size-xs); }
+.w-staff-right { display: grid; justify-items: end; flex: none; font-variant-numeric: tabular-nums; }
+.w-staff-right strong { font-size: var(--font-size-sm); color: var(--office-accent); }
+.w-staff-saved { color: var(--office-good); font-size: var(--font-size-xs); }
+
+.w-model-mix { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+.w-model-row { display: grid; gap: var(--space-1); padding: var(--space-2) var(--space-3); }
+.w-model-top { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-2); }
+.w-model-name { font-family: var(--font-mono); font-size: var(--font-size-sm); color: var(--office-ink); overflow-wrap: anywhere; }
+.w-model-cost { font-weight: 800; color: var(--office-accent); font-variant-numeric: tabular-nums; flex: none; }
+
+/* Owner Command Desk drawer (All Sessions / Harness / Files) */
+.w-drawer-tabs {
+  display: flex;
+  gap: var(--space-1);
+  margin-bottom: var(--space-4);
+  padding: var(--space-1);
+  border: 1px solid var(--office-line);
+  border-radius: 0.7em;
+  background: var(--office-sunk);
+}
+.w-drawer-tab {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border: 0;
+  border-radius: 0.55em;
+  background: transparent;
+  color: var(--office-ink-muted);
+  font: 700 var(--font-size-sm)/1.2 var(--font-ui);
+  cursor: pointer;
+}
+.w-drawer-tab[data-active="true"] {
+  background: var(--office-card);
+  color: var(--office-ink);
+  box-shadow: var(--office-shadow);
+}
+.w-drawer-tab-count { font-style: normal; color: var(--office-accent); font-size: var(--font-size-xs); font-variant-numeric: tabular-nums; }
+
+.w-desk-controls { display: grid; gap: var(--space-2); margin-bottom: var(--space-4); }
+.w-desk-controls[hidden] { display: none; }
+.w-desk-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.w-desk-search {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--office-line);
+  border-radius: 0.65em;
+  background: var(--office-card);
+  color: var(--office-ink-muted);
+}
+.w-desk-search-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--office-ink);
+  font: inherit;
+  outline: none;
+}
+.w-desk-filters { display: flex; flex-wrap: wrap; gap: var(--space-1); }
+.w-filter-chip {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--office-line);
+  border-radius: var(--radius-pill);
+  background: var(--office-card);
+  color: var(--office-ink-muted);
+  font: 650 var(--font-size-xs)/1.2 var(--font-ui);
+  cursor: pointer;
+}
+.w-filter-chip[data-active="true"] {
+  border-color: var(--office-accent);
+  background: color-mix(in srgb, var(--office-accent) 18%, var(--office-card));
+  color: var(--office-ink);
+}
+
+.w-session-list, .w-harness-list { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+.w-session-item { --c: var(--office-accent); }
+.w-session-btn {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  padding: var(--space-3);
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.w-session-btn:hover { background: var(--office-sunk); }
+.w-session-dot {
+  width: 0.65em;
+  height: 0.65em;
+  border-radius: 50%;
+  flex: none;
+  background: var(--office-ink-faint);
+}
+.w-session-dot[data-busy="true"] {
+  background: var(--office-info);
+  box-shadow: 0 0 0 3px var(--office-info-bg);
+}
+.w-session-info { display: grid; min-width: 0; flex: 1; }
+.w-session-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
+.w-session-meta { color: var(--office-ink-muted); font-size: var(--font-size-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.w-session-right { display: inline-flex; align-items: center; gap: var(--space-2); flex: none; }
+.w-session-wage {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--office-accent) 16%, var(--office-sunk));
+  color: var(--office-accent);
+  font-size: var(--font-size-xs);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.w-session-arrow { color: var(--office-ink-faint); }
+
+.w-harness-btn {
+  display: grid;
+  gap: var(--space-1);
+  width: 100%;
+  padding: var(--space-3);
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.w-harness-btn:hover { background: var(--office-sunk); }
+.w-harness-top { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.w-cmd-label { font-family: var(--font-mono); font-size: var(--font-size-sm); overflow-wrap: anywhere; }
+.w-desk-footer { margin-top: var(--space-4); }
 
 /* A narrow column gives the name the width: the conversation switch keeps only its glyph. */
 @media (max-width: 1023px) {
   .w-panel-head { padding: var(--space-2) var(--space-3); gap: var(--space-2); }
-  .w-panel-full-label { display: none; }
-  .w-brief { padding: var(--space-3) var(--space-4) var(--space-8); }
+  .w-panel-full-label, .w-hud-icon { display: none; }
+  .w-brief, .w-drawer { padding: var(--space-3) var(--space-4) var(--space-8); }
+  .w-payroll-kpis { grid-template-columns: 1fr; }
+  .w-stage-controls { left: var(--space-2); bottom: var(--space-2); }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .w-loader { animation: none; }
   .w-loader i::before { transition: none; }
   .w-skeleton i { animation: none; }
+  .w-chip-btn, .w-payroll-pill { transition: none; }
 }

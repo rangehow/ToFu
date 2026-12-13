@@ -711,6 +711,7 @@ async fn audit_mock_lists_router_records_in_the_native_array_shape() {
     for path in [
         "/api/v4/router/projects",
         "/api/v4/router/office",
+        "/api/v4/router/office/payroll",
         "/api/v4/router/instructions",
         "/api/v4/router/portfolio",
     ] {
@@ -1437,6 +1438,7 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
         "/api/v4/devices/fabric",
         "/api/v4/resources",
         "/api/v4/router/office",
+        "/api/v4/router/office/payroll",
         "/api/v4/providers/templates",
         "/api/v4/conversations/pending-resume",
         "/api/v4/oauth/status",

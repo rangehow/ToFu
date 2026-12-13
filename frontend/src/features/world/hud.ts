@@ -1,16 +1,44 @@
-/** Office HUD: one quiet top bar over the floor. The brand with the push connection state, the digest of
- * everything routine (who is at work, reports waiting, people off desk) beside the few emphasized counts
- * (decisions, exceptions, deliverables), the clock, and the always-visible switch to the classic Session UI.
- * Entry point: createHud. Dependencies: i18n, ui button factory. */
+/** Office HUD: one walnut bar across the top of the workspace. Hosts the live sync dot, clickable
+ * status digest chips (decisions, exceptions, deliverables, working, reports, routine), the real
+ * daily company payroll pill (clicking opens the Payroll Ledger), quick launchers for in-office
+ * New Chat, Command Desk / All Sessions, Command Palette, Paper, My Day, Resources, Settings,
+ * edition badge, clock, and the optional classic Session UI switch.
+ * Entry point: createHud. Dependencies: i18n, icons, payroll formatter, ui button factory. */
 import { t } from '../../i18n';
-import { createButton } from '../../ui';
+import { iconHtml } from '../../icons';
+import { createButton, createIconButton } from '../../ui';
+import { formatWageCny } from './payroll';
 
 export type PushState = 'live' | 'connecting' | 'offline';
+export type HudChipKind = 'decisions' | 'exceptions' | 'deliverables' | 'working' | 'reports' | 'routine';
+
 export interface HudView {
   push: PushState; now: number; working: number; routine: number; reports: number;
   decisions: number; exceptions: number; deliverables: number;
   /** The office's first reads have not all answered, so what it shows may still change. */
   loading: boolean;
+  /** Real daily company payroll total in CNY (from GET /api/v4/router/office/payroll). */
+  companyWageCny?: number;
+  /** Real daily prompt-cache rebate savings in CNY. */
+  companyCacheSavingsCny?: number;
+  payrollReady?: boolean;
+  /** Active swarms / background shell commands for tooltip context. */
+  swarms?: number;
+  commands?: number;
+}
+
+export interface HudPorts {
+  classic(): void;
+  openEdition?(): void;
+  openPayroll?(): void;
+  openDesk?(tab?: 'sessions' | 'harness' | 'files'): void;
+  newChat?(): void;
+  focusChip?(kind: HudChipKind): void;
+  openCommandPalette?(): void;
+  openPaper?(): void;
+  openMyDay?(): void;
+  openResources?(): void;
+  openSettings?(): void;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, parent?: HTMLElement): HTMLElementTagNameMap[K] {
@@ -19,26 +47,101 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, pa
   parent?.append(node);
   return node;
 }
+function glyph(name: string): HTMLElement {
+  const holder = document.createElement('span');
+  holder.className = 'w-glyph';
+  holder.setAttribute('aria-hidden', 'true');
+  holder.innerHTML = iconHtml(name);
+  return holder;
+}
 /** The clock speaks the interface language, not the browser's. */
 const clock = (ms: number) => new Date(ms).toLocaleTimeString(document.documentElement.lang || [], { hour: '2-digit', minute: '2-digit' });
 
-export function createHud(ports: { classic(): void; openEdition?(): void }) {
+export function createHud(ports: HudPorts) {
   const bar = el('header', 'w-hud');
   const brand = el('div', 'w-brand', bar);
   const dot = el('i', 'w-live', brand);
   el('b', '', brand).textContent = 'Tofu';
+
   const digest = el('p', 'w-digest', bar);
   digest.setAttribute('aria-live', 'polite');
-  const chips = {
-    loading: el('span', 'w-chip', digest),
-    decisions: el('span', 'w-chip', digest), exceptions: el('span', 'w-chip', digest),
-    deliverables: el('span', 'w-chip', digest), working: el('span', 'w-chip', digest),
-    reports: el('span', 'w-chip', digest), routine: el('span', 'w-chip', digest),
+  const makeChip = (kind: HudChipKind, tone?: string) => {
+    const node = el('button', 'w-chip w-chip-btn', digest);
+    node.type = 'button';
+    node.dataset.chip = kind;
+    if (tone) node.dataset.tone = tone;
+    node.addEventListener('click', () => ports.focusChip?.(kind));
+    return node;
   };
-  chips.loading.dataset.tone = 'loading';
-  chips.decisions.dataset.tone = 'decision';
-  chips.exceptions.dataset.tone = 'exception';
-  chips.deliverables.dataset.tone = 'deliverable';
+  const loadingChip = el('span', 'w-chip', digest);
+  loadingChip.dataset.tone = 'loading';
+  const chips = {
+    loading: loadingChip,
+    decisions: makeChip('decisions', 'decision'),
+    exceptions: makeChip('exceptions', 'exception'),
+    deliverables: makeChip('deliverables', 'deliverable'),
+    working: makeChip('working'),
+    reports: makeChip('reports'),
+    routine: makeChip('routine'),
+  };
+
+  // Real company payroll ticker pill — clicks open the Payroll Ledger drawer
+  let payrollBtn: HTMLButtonElement | null = null;
+  let payrollAmount: HTMLSpanElement | null = null;
+  if (ports.openPayroll) {
+    const openPayroll = ports.openPayroll;
+    payrollBtn = el('button', 'w-payroll-pill', bar);
+    payrollBtn.type = 'button';
+    payrollBtn.dataset.worldPayroll = '';
+    payrollBtn.title = t('world.hud.payrollHint');
+    const icon = el('span', 'w-payroll-icon', payrollBtn);
+    icon.innerHTML = iconHtml('chart');
+    payrollAmount = el('span', 'w-payroll-amount', payrollBtn);
+    payrollAmount.textContent = t('world.hud.payroll', { wage: '¥0.00' });
+    payrollBtn.addEventListener('click', () => openPayroll());
+  }
+
+  // In-office Session & workspace launcher cluster
+  const tools = el('div', 'w-hud-tools', bar);
+  if (ports.newChat) {
+    const newChat = ports.newChat;
+    const btn = createButton({
+      label: t('world.hud.newChat'),
+      size: 'sm',
+      variant: 'primary',
+      onClick: () => newChat(),
+    });
+    btn.classList.add('w-hud-new-chat');
+    btn.dataset.worldNewChat = '';
+    tools.append(btn);
+  }
+  if (ports.openDesk) {
+    const openDesk = ports.openDesk;
+    const btn = createButton({
+      label: t('world.hud.sessions'),
+      size: 'sm',
+      variant: 'secondary',
+      onClick: () => openDesk('sessions'),
+    });
+    btn.classList.add('w-hud-sessions');
+    btn.dataset.worldDesk = '';
+    tools.append(btn);
+  }
+  const addIconTool = (icon: string, label: string, attr: string, handler?: () => void) => {
+    if (!handler) return;
+    const btn = createIconButton({ icon: glyph(icon), label, size: 'sm', onClick: () => handler() });
+    btn.classList.add('w-hud-icon');
+    btn.title = label;
+    btn.dataset[attr] = '';
+    tools.append(btn);
+  };
+  addIconTool('search', t('world.hud.commandPalette'), 'worldCommand', ports.openCommandPalette);
+  addIconTool('file', t('world.hud.paper'), 'worldPaper', ports.openPaper);
+  addIconTool('calendar', t('world.hud.myDay'), 'worldMyday', ports.openMyDay);
+  addIconTool('monitor', t('world.hud.resources'), 'worldResources', ports.openResources);
+  addIconTool('cog', t('world.hud.settings'), 'worldSettings', ports.openSettings);
+  tools.hidden = tools.childElementCount === 0;
+
   const time = el('time', 'w-clock', bar);
   let editionBtn: HTMLButtonElement | null = null;
   if (ports.openEdition) {
@@ -87,6 +190,18 @@ export function createHud(ports: { classic(): void; openEdition?(): void }) {
       set(chips.working, view.working, t('world.hud.working', { count: view.working }));
       set(chips.reports, view.reports, t('world.hud.reports', { count: view.reports }));
       set(chips.routine, view.routine, t('world.hud.routine', { count: view.routine }));
+      if (payrollBtn && payrollAmount) {
+        const wage = view.companyWageCny ?? 0;
+        const saved = view.companyCacheSavingsCny ?? 0;
+        const formatted = formatWageCny(wage);
+        const label = t('world.hud.payroll', { wage: formatted });
+        if (payrollAmount.textContent !== label) payrollAmount.textContent = label;
+        payrollBtn.dataset.wage = formatted;
+        payrollBtn.dataset.active = String(view.working > 0);
+        payrollBtn.title = saved >= 0.01
+          ? t('world.hud.payrollHintSaved', { wage: formatted, saved: formatWageCny(saved) })
+          : t('world.hud.payrollHint');
+      }
       const text = clock(view.now);
       if (time.textContent !== text) time.textContent = text;
       time.dateTime = new Date(view.now).toISOString();

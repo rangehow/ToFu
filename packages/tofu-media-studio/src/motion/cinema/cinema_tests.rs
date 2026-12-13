@@ -818,6 +818,12 @@ fn cutlist_validation_and_diff_catch_structural_violations_and_summarize_edits()
         title_overlay: None,
         credit_overlay: None,
         audio_path: None,
+        narration_path: None,
+        bgm_path: None,
+        bgm_gain_db: -12.0,
+        duck_bgm_db: -10.0,
+        subtitle_path: None,
+        burn_subtitles: false,
         shots: vec![
             CutShot {
                 id: "s1".into(),
@@ -831,6 +837,8 @@ fn cutlist_validation_and_diff_catch_structural_violations_and_summarize_edits()
                 dc_offset: 0.0,
                 moving: false,
                 is_locked_first_frame: false,
+                transition: ShotTransition::Cut,
+                transition_frames: 0,
                 vfx: vec![],
                 tags: vec![],
                 notes: None,
@@ -847,6 +855,8 @@ fn cutlist_validation_and_diff_catch_structural_violations_and_summarize_edits()
                 dc_offset: 0.0,
                 moving: true,
                 is_locked_first_frame: false,
+                transition: ShotTransition::Cut,
+                transition_frames: 0,
                 vfx: vec![],
                 tags: vec![],
                 notes: None,
@@ -881,6 +891,8 @@ fn cutlist_validation_and_diff_catch_structural_violations_and_summarize_edits()
         dc_offset: 0.0,
         moving: false,
         is_locked_first_frame: false,
+        transition: ShotTransition::Cut,
+        transition_frames: 0,
         vfx: vec![],
         tags: vec![],
         notes: None,
@@ -900,6 +912,12 @@ fn cutlist_validation_and_diff_catch_structural_violations_and_summarize_edits()
         title_overlay: None,
         credit_overlay: None,
         audio_path: None,
+        narration_path: None,
+        bgm_path: None,
+        bgm_gain_db: -12.0,
+        duck_bgm_db: -10.0,
+        subtitle_path: None,
+        burn_subtitles: false,
         shots: vec![
             mk_shot("a", 24, ShotModality::Still),
             mk_shot("b", 48, ShotModality::Still),
@@ -1297,5 +1315,5 @@ fn voiceover_sidechain_ducking_narration_stitch_and_transitions_work_pure_rust()
         "expected dip-to-black near midpoint of FadeBlack transition, got {mid_fade_black_luma}"
     );
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
 }

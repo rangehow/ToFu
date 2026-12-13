@@ -867,6 +867,29 @@ the original launch (kernel start time) while the mapped image is the debug
 build. That is why a unit whose `ExecStart` names `target/release/tofu-manager`
 can end up with a debug image under its Main PID.
 
+The re-exec itself is `Command::new(image).arg0(&server.executable).exec()` in
+`packages/tofu-manager/src/main.rs` — an in-place `execve`. What systemd sees at
+that moment is **nothing** (measured on this host with a transient
+`systemd --user` unit, `Type=simple`, `ExecStart` = the first image):
+
+- the pid and the kernel start time survive (`serving: pid=2758214
+  starttime=3097721` → `re-exec: pid=2758214 starttime=3097721`), so `MainPID`,
+  `NRestarts=0` and `ExecMainStartTimestamp` are unchanged and the unit stays
+  `active (running)`. **The unit never re-runs `ExecStart` for a re-exec.**
+- `arg0` is deliberately the original executable path, so `/proc/<pid>/cmdline`
+  — what `ps` and `systemctl status` print — still names the release path after
+  the debug image is mapped (`execv` with `argv[0]=/opt/tofu/target/release/tofu-manager`
+  gives `cmdline=[/opt/tofu/target/release/tofu-manager manager …]`).
+- `ExecStart` runs again **only** if the re-exec'd image exits:
+  `Main process exited, code=exited, status=1/FAILURE` → `Scheduled restart job,
+  restart counter is at 1` → systemd re-runs `ExecStart` (the release path). With
+  `Restart=no` the unit goes `inactive` instead: the manager vanishes and nothing
+  returns.
+
+So a debug image that re-execs cleanly is indistinguishable from the release unit
+it displaced, and a unit file cannot prevent it — the refusal has to be the
+manager's own, which is what the next section is.
+
 ### The ladder may not climb to a dev build (`select_reload_candidate`)
 
 `http::select_reload_candidate()` (the single decision point; the candidate list

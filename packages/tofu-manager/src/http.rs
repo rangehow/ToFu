@@ -2059,6 +2059,11 @@ impl Server {
 /// precedence order: explicit `TOFU_MANAGER_BINARY`, published release
 /// `data/releases/manager-current/tofu-manager`, workspace release build
 /// `target/release/tofu-manager`, and debug build `target/debug/tofu-manager`.
+///
+/// This is what EXISTS on the disk, not what may be selected: the debug rung is
+/// listed (so a refusal can name it) but [`select_reload_candidate`] is the only
+/// function that decides, and it never returns a `target/debug` image to a
+/// serving release host.
 pub fn manager_reload_candidates(source_root: &Path) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     let mut push_unique = |path: PathBuf| {

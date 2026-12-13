@@ -3025,3 +3025,132 @@ fn coordinator_board_write_resolves_its_attempt_from_the_calling_turn() {
          and how to bind it: {surfaced}"
     );
 }
+
+#[test]
+fn worker_settlement_wake_is_idempotent_per_attempt_and_watchdog_flags_idle_queued_leads() {
+    use super::coordination_runtime::settle_delegated_worker_attempt;
+
+    let owner = 119u64;
+    let db = IsolatedTofuDb::start("idem-wdq", owner);
+    let client = db.client();
+    let root = temp_dir("idem-wdq-data");
+    let proj = root.join("repo-idem");
+    init_git_repo(&proj);
+    let proj_str = normalize_project_path(&proj.to_string_lossy());
+    let wd_home = watchdog_home_path(&root, owner);
+    create_conv(
+        &client,
+        owner,
+        "coord-idem",
+        &proj_str,
+        "project_coordinator_l1",
+    );
+    bind_project(&client, owner, &proj_str, "coord-idem");
+    create_conv(&client, owner, "wd-idem", &wd_home, "watchdog");
+
+    let scope = json!({
+        "owner": owner,
+        "assignmentId": "asgn-idem-1",
+        "parentConversationId": "coord-idem",
+        "projectPath": proj_str,
+        "workspace": proj_str,
+        "title": "Idempotency check",
+    });
+
+    // Calling settlement twice for the same (assignment_id, attempt_id, status)
+    // must create ONLY ONE wake turn on the parent Coordinator.
+    for _ in 0..2 {
+        settle_delegated_worker_attempt(
+            &client,
+            owner,
+            "worker-idem-1",
+            Some("att-worker-1"),
+            &scope,
+            "completed",
+            "Verified clean.",
+            None,
+            &root,
+        );
+    }
+    let turns = client
+        .query(
+            "turn.list",
+            json!({
+                "conversation_id": "coord-idem",
+                "user_id": owner,
+                "include_projection": true,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let wake_turns = turns
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| {
+            t.pointer("/projection/content")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.contains("assignment_id=asgn-idem-1"))
+        })
+        .count();
+    assert_eq!(
+        wake_turns, 1,
+        "duplicate settlement for the same attempt_id must deduplicate to 1 wake turn: {turns}"
+    );
+
+    // Enqueue a pending item onto an idle bound lead and verify `watchdog_snapshot`
+    // surfaces `queued_items: 1` and marks `stalled: true`.
+    let proj2 = root.join("repo-queued-lead");
+    init_git_repo(&proj2);
+    let proj2_str = normalize_project_path(&proj2.to_string_lossy());
+    create_conv(
+        &client,
+        owner,
+        "coord-queued-idle",
+        &proj2_str,
+        "project_coordinator_l1",
+    );
+    bind_project(&client, owner, &proj2_str, "coord-queued-idle");
+    client
+        .command(
+            "queue.enqueue",
+            json!({
+                "user_id": owner,
+                "conv_id": "coord-queued-idle",
+                "queue_id": "q-stuck-1",
+                "kind": "peer_msg",
+                "priority": tofu_contracts::turn_steer::QUEUE_PRIORITY_PEER_OR_WAKE,
+                "message": {"role": "user", "content": "Pending notice"},
+                "config": {"model": "test-model"},
+                "created_at_ms": 1_700_000_000_000i64,
+            })
+            .as_object(),
+            Some("seed-wd-queued"),
+            None,
+        )
+        .unwrap();
+
+    let wd_port = make_port(
+        Arc::clone(&client),
+        owner,
+        PathBuf::from(&wd_home),
+        root.clone(),
+        "wd-idem",
+        SessionRole::Watchdog,
+    );
+    let (is_err, snap) = call_tool(&wd_port, "watchdog_snapshot", json!({}));
+    assert!(!is_err, "watchdog_snapshot failed: {snap}");
+    let lead_row = snap["leads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["conversation_id"] == "coord-queued-idle")
+        .expect("coord-queued-idle must appear in watchdog_snapshot leads");
+    assert_eq!(lead_row["queued_items"], 1, "{lead_row}");
+    assert_eq!(
+        lead_row["stalled"], true,
+        "idle lead with pending queued items must be flagged stalled: {lead_row}"
+    );
+}

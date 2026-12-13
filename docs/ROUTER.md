@@ -288,6 +288,53 @@ is `contracts/hope_queue_policy_v1.schema.json`.
     wall-clock age (rejected: risks interrupting legitimately long-running turns and violates
     Standing Principle 5); duplicating settings/delegation checks in HTTP middleware only
     (rejected: leaves direct tool execution from Coordinator/Watchdog turns unguarded).
+- **Checkpoint tool-prefix fidelity, steer-requeue sanitization, single-authority report schema, and Global Router command-chat delivery** (2026-12-13):
+  - *Problem*: Production audit of the Global Router, Watchdog, and ToFu Project Lead uncovered
+    five compounding failures:
+    (1) **Checkpoint resume failures (`checkpoint_tool_prefix_mismatch`)**: gateway/PTC child tool
+    calls (`__gw_*`) emitted `tool_effect` without `parentToolCallId` and entered
+    `summarize_source_task_log`'s top-level `settled_tools` even though `postMessages` only holds
+    outer tool calls; separately, `session.rs::settle_tool` committed Mutating `tool_effect` rows
+    directly without flushing buffered ReadOnly `tool_complete` events from the same multi-tool
+    round, inverting declaration order in `task_events` and failing checkpoint validation on both
+    Global Router turns and review Workers.
+    (2) **Poison-pill queue loop on requeued steers**: `StorageQueueSteerRequeue::requeue` copied
+    the running human Turn's `self.config` verbatim into requeued `virtual_user`/`peer_msg` items
+    and `drain_next_queued_turn` inherited `_coordinatorReportScope` and bound
+    `_conversationExecutionIdentity.capabilityBinding` onto nonhuman drains; `tofu-db`'s
+    `turn.create_pair` rejected `_coordinatorReportScope` on non-human Turns with bare
+    `InvalidPayload` (`turn.create_pair: invalid payload`), and releasing the lease replayed the
+    same failure every ~50 s.
+    (3) **Global Router autonomous reporting silence and alert context blindspot**:
+    `settle_channel_outbox_delivery` routed nonhuman-notice turns to `find_owner_command_chat`
+    only when `terminal_status != "succeeded"`, silently dropping every non-`[SILENT]` autonomous
+    Global Router reply while blasting raw internal English failure notices (including prompt
+    authority disclaimers) to IM without recording them in the Global Router's context.
+    (4) **Schema drift and opaque refusal in `report_to_user`**: `surface.rs` hardcoded fake `kind`
+    values (`milestone`/`completed`/`warning`) contradicting `contracts/project_coordination_v1.schema.json`
+    (`progress`/`decision`/`blocked`/`delivery`), and `coordinator_report.rs` returned a generic
+    refusal without naming the invalid field or allowed enum.
+    (5) **Duplicate Worker settlement wakes and Watchdog queue blindspot**:
+    `settle_delegated_worker_turn` stamped `now_unix_ms()` into `wake_cmd` (defeating
+    idempotency), and `watchdog_snapshot` did not inspect `queue.list` on idle leads.
+  - *Decision*: Stamped `parentToolCallId` on gateway child `tool_effect` events, flushed
+    `pending_events` before `commit_tool_settlement` in `session.rs`, excluded gateway child
+    events from top-level `settled_tools` (while preserving unsettled entered-effect attribution)
+    and normalized each round's `settled_tools` to `tool_start` declaration order in `recovery.rs`;
+    shared `sanitize_queued_turn_config` across steer requeue and queue drain (stripping
+    attended-only keys on nonhuman items, clearing `capabilityBinding` on human items, and
+    fencing Coordinator scope refusals with `validation_fence` in `tofu-db`); routed succeeded
+    non-`[SILENT]` Global Router nonhuman replies to `find_owner_command_chat` with
+    `channel_send` dedup, stripped internal authority boilerplate from notice subjects, and
+    recorded sent command-chat failure alerts in the Global Router's non-waking Layer 4 mailbox;
+    derived `surface.rs`'s `report_to_user` schema directly from `coordinator_report::specification`
+    with field-level `Publication::validation_error()`; keyed Worker settlement wakes
+    deterministically by `(assignment_id, attempt_id, status)`; and added `queued_items` to
+    `watchdog_snapshot` lead stall detection.
+  - *Alternatives considered*: Dropping poisoned queue items automatically on protocol errors
+    (rejected: hides genuine producer bugs and risks dropping owner messages); mirroring
+    `report_to_user` directly into IM from every Project Coordinator (rejected: violates
+    `PROJECT_COORDINATION.md`'s single Global Router notification boundary).
 
 ## Verification
 

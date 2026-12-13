@@ -2316,6 +2316,10 @@ impl Loop<'_> {
         };
         let t_end = super::serve::now_unix_ms() as f64;
         if effect.recovery != RecoveryPolicy::ReadOnly || self.tool_limit.is_some() {
+            // Flush buffered events (e.g., an earlier ReadOnly call's `tool_complete`
+            // in the same multi-tool round) before committing this call's direct
+            // `tool_effect` settlement so the durable task log preserves declaration order.
+            self.flush_events();
             let settlement = json!({
                 "type": "tool_effect",
                 "roundNum": i64::from(tool_round_num),

@@ -88,11 +88,15 @@ pub(super) fn execute(
             reason: "The current Turn has no Coordinator report authority".into(),
         };
     }
-    let Ok(args) = serde_json::from_value::<Arguments>(args.clone()) else {
-        return ToolRun::RefusedBeforeEntry {
-            reason: "Expected a report title, message and optional kind, task titles or file paths"
-                .into(),
-        };
+    let args = match serde_json::from_value::<Arguments>(args.clone()) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return ToolRun::RefusedBeforeEntry {
+                reason: format!(
+                    "Invalid report_to_user arguments ({err}). Required: non-empty single-line `title` (<=120 chars) and `message` (<=4000 chars); optional `kind` (progress|decision|blocked|delivery, default progress), `tasks`, `files`."
+                ),
+            };
+        }
     };
     let mut publication = Publication {
         scope: binding.scope.clone(),
@@ -108,10 +112,8 @@ pub(super) fn execute(
         worker_claim: binding.worker_claim.clone(),
         files: Vec::new(),
     };
-    if !publication.valid() {
-        return ToolRun::RefusedBeforeEntry {
-            reason: "The report does not satisfy the Coordinator report contract".into(),
-        };
+    if let Some(reason) = publication.validation_error() {
+        return ToolRun::RefusedBeforeEntry { reason };
     }
     if !args.files.is_empty() {
         if !binding.accepts_files {

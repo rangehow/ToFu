@@ -3499,6 +3499,18 @@ pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
                     }));
                 }
             }
+            let queued_items = cc
+                .storage
+                .client
+                .query(
+                    "queue.list",
+                    json!({"user_id": owner, "conv_id": conv_id}).as_object(),
+                    None,
+                    None,
+                )
+                .ok()
+                .and_then(|val| val.as_array().map(Vec::len))
+                .unwrap_or(0);
             let stalled_board =
                 running_workers_for_lead == 0 && (board_in_progress > 0 || board_ready > 0);
             Some(json!({
@@ -3507,9 +3519,10 @@ pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
                 "running": running,
                 "running_workers": running_workers_for_lead,
                 "unreviewed_worker_results": pending_workers,
+                "queued_items": queued_items,
                 "board_in_progress_tasks": board_in_progress,
                 "board_ready_tasks": board_ready,
-                "stalled": !running && (pending_workers > 0 || stalled_board),
+                "stalled": !running && (pending_workers > 0 || stalled_board || queued_items > 0),
             }))
         })
         .collect();

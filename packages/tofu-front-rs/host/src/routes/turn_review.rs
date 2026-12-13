@@ -486,30 +486,7 @@ fn py_eq(left: &Value, right: &Value) -> bool {
     }
 }
 
-fn py_float_repr(f: f64) -> String {
-    if !f.is_finite() {
-        return if f.is_nan() {
-            "nan".to_owned()
-        } else if f.is_sign_negative() {
-            "-inf".to_owned()
-        } else {
-            "inf".to_owned()
-        };
-    }
-    if f == 0.0 {
-        return if f.is_sign_negative() {
-            "-0.0".to_owned()
-        } else {
-            "0.0".to_owned()
-        };
-    }
-    let s = format!("{f}");
-    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-        format!("{s}.0")
-    } else {
-        s
-    }
-}
+use tofu_bytes_util::python_float_repr as py_float_repr;
 
 fn py_str_repr(s: &str) -> String {
     let use_double = s.contains('\'') && !s.contains('"');

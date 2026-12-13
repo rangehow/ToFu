@@ -33,16 +33,7 @@ use tokio::sync::{watch, Semaphore};
 const TOKEN_PREFIXES: [&str; 2] = ["tofu_live_", "tofu_admin_"];
 
 /// Compare two secrets without an early exit on the first differing byte.
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut difference = 0u8;
-    for (a, b) in left.iter().zip(right) {
-        difference |= a ^ b;
-    }
-    difference == 0
-}
+use tofu_bytes_util::constant_time_eq;
 const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
 const TOUCH_CACHE_MAX: usize = 2048;
 const MAX_CONCURRENT_TOUCHES: usize = 16;

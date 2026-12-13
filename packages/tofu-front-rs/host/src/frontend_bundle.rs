@@ -42,10 +42,7 @@
 
 use crate::routes::pages::{build_vite_asset_tags_from_manifest, resolve_vite_entry_key};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
 use tofu_bytes_util::sha256_hex;
 
 /// Document schema, so a reader can pin what it parses.
@@ -194,53 +191,22 @@ struct Measured {
     primary_error: String,
 }
 
-fn stat_signature(path: &Path) -> Option<(SystemTime, u64)> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
-}
-
-type MeasurementCache = HashMap<
-    (PathBuf, String),
-    (
-        (Option<(SystemTime, u64)>, Option<(SystemTime, u64)>),
-        Measured,
-    ),
->;
-
-fn measurement_cache() -> &'static Mutex<MeasurementCache> {
-    static CACHE: OnceLock<Mutex<MeasurementCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// Measure the served graph the way the renderer does — through
 /// [`build_vite_asset_tags_from_manifest`] — and report which file it used.
 ///
-/// The answer is memoised on the `(mtime, length)` of both candidate manifests:
-/// `/api/health` is probed every few seconds, and a full graph validation stats
-/// every referenced asset. A rewrite always changes one of those two numbers
-/// (the publisher writes a temp file and renames it), so a stale answer cannot
-/// outlive the bytes it describes.
+/// Deliberately not memoised. The verdict is a function of the manifest bytes AND
+/// of the assets it names existing on disk, so the only safe cache key would be
+/// the whole graph; a cache keyed on the manifest alone answers "unavailable"
+/// for as long as the stale entry lives after an asset appears (a test that
+/// writes the entry chunk last proved it). The work is the same graph walk
+/// `/api/ready` already performs on every probe, and the digest is one hash of a
+/// file the walk already read.
 fn measure(project_root: &Path) -> Measured {
     let vite_dir = project_root.join(STATIC).join(VITE);
     let entry_key = resolve_vite_entry_key(project_root, "main");
     let primary = vite_dir.join(MANIFEST);
     let fallback = vite_dir.join(FALLBACK_MANIFEST);
-    let signature = (stat_signature(&primary), stat_signature(&fallback));
-
-    let cache_key = (vite_dir.clone(), entry_key.clone());
-    if let Ok(cache) = measurement_cache().lock() {
-        if let Some((cached, measured)) = cache.get(&cache_key) {
-            if *cached == signature {
-                return measured.clone();
-            }
-        }
-    }
-
-    let measured = measure_uncached(&vite_dir, &primary, &fallback, &entry_key);
-    if let Ok(mut cache) = measurement_cache().lock() {
-        cache.insert(cache_key, (signature, measured.clone()));
-    }
-    measured
+    measure_uncached(&vite_dir, &primary, &fallback, &entry_key)
 }
 
 fn measure_uncached(vite_dir: &Path, primary: &Path, fallback: &Path, entry_key: &str) -> Measured {

@@ -488,9 +488,12 @@ documents it already publishes.
   function that decides whether a page can render) for the published manifest,
   then for the fallback, and reports which file won — so health and the rendered
   page cannot disagree: the digest reported is the digest of the manifest that
-  produced the tags on the wire. It is memoised on the `(mtime, length)` of both
-  candidate manifests, so a probe costs two stats and a rewrite (copy, then
-  atomic rename) can never be masked.
+  produced the tags on the wire. It is deliberately not memoised: the verdict
+  depends on the manifest bytes AND on the assets it names existing, so a cache
+  keyed on the manifest alone keeps answering "unavailable" after the graph is
+  repaired (`native_routes_wave8` caught exactly that). The walk is the one
+  `/api/ready` already did on every probe, and the digest is one hash of a file
+  the walk already read.
 - `GET /api/health` carries a `frontend` projection next to the existing
   `storage` one: `state` (`ready` | `fallback` | `mismatch` | `unavailable`),
   `ready`, `degraded`, `fallback`, `code`, `manifestPath`, `manifestSha256` (what

@@ -431,6 +431,64 @@ scripts/deploy_local.sh --reuse-build data/releases/build-<rev>-<sha>.json
 `tests/deploy_local_reuse_build.test.sh` drives both against stubbed publish and
 smoke steps, red against the pre-change deploy via `DEPLOY_LOCAL_OVERRIDE`.
 
+#### The receipt names the tree the bytes were compiled from
+
+**Problem (measured, 2026-12-13).** A release build started at 20:28:24 from
+`be80504f6`. At 20:31:23, while cargo was still running, `e1c01141f` landed on
+`main`. The builder wrote its receipt at 20:31 and stamped `sourceRevision` with
+`git rev-parse HEAD` **at write time**, so the receipt named `e1c01141f` while
+every byte in it came from `be80504f6`. Nothing refused it: the deploy gate
+compares the receipt's revision with HEAD, and both said `e1c01141f`. The only
+signal was a literal from the newer commit (`dev-host`) probing `0` in the "new"
+binaries.
+
+**Decision.** The source identity is measured **before the compiler runs**, both
+ends are recorded, and every consumer refuses a receipt that admits movement.
+`scripts/build_release_binaries.sh` now captures `sourceRevision` (the START
+revision) and the tracked-tree status before cargo, measures HEAD again after it,
+and writes `headAtStart`, `headAtFinish` and `sourceMovedDuringBuild` next to
+`sourceRevision`; the receipt file stays keyed by the revision the bytes came
+from (`build-<rev>-<sha>.json`), so a moved build cannot even collide with the
+landing's own build. The move is also said on stderr (`SOURCE MOVED DURING THIS
+BUILD`), because the operator is the one who has to decide.
+
+Consumers, each with the check that refuses it (audited 2026-12-13):
+
+| consumer | what it refuses | where |
+| --- | --- | --- |
+| `deploy_local.sh --reuse-build` | a receipt with no `sourceMovedDuringBuild` (cannot show the tree held still) — exit `22`, naming the rebuild command; `sourceMovedDuringBuild !== false` — exit `32` `build-source-moved`, quoting both revisions; `headAtStart != sourceRevision` — exit `22` as a self-contradiction | `scripts/deploy_local.sh:1006-1018` (completeness), `:1114-1120` (movement) |
+| `deploy_local.sh --reuse-build` | any revision that is not **exactly** this checkout's, including a non-ancestor and any ordinary stale checkout — exit `23` `build-stale-source` | `scripts/deploy_local.sh:1084` (`if (liveRevision !== recordedRevision)`); equality subsumes the ancestor test, so no receipt can name a tree this checkout does not literally hold |
+| `deploy_local.sh` (dirty tree) | a tracked modification outside the plan's generated paths, re-measured **now** — exit `23` | `scripts/deploy_local.sh:1090-1109` |
+| `deploy_local.sh` (publish) | states `--source-revision` from the receipt/an inline build instead of letting the publisher re-read HEAD at publish time | `scripts/deploy_local.sh:1630-1642`; publisher default at `scripts/release_server.sh:124` |
+| `release_server.sh` | writes the slot manifest from that stated revision, never from HEAD when it is given | `scripts/release_server.sh:82` (`--source-revision`), `:124` (default), `:212` (`sourceRevision: revision \|\| null`) |
+| `deploy_receipt.sh provenance` | `sourceMovedDuringBuild === true` — exit `7` `build-source-moved`, naming both revisions; records `headAtStart`/`headAtFinish`/`sourceMovedDuringBuild` in the block | `scripts/deploy_receipt.sh:1478-1486` (refusal), `:1524-1526` (recording) |
+| `deploy_receipt.sh confirm` | a slot manifest whose `sourceRevision` is not the receipt's — exit `7`, so smoke evidence can never attach to another build | `scripts/deploy_receipt.sh:1929` (`publishedRevision !== receiptRevision`) |
+| `tofu-manager` startup | reuses a release only when `manifest.sourceRevision` **equals** the checkout's `git rev-parse HEAD` and `manifest.sourceDirty` is not true; otherwise it compiles from the checkout | `packages/tofu-manager/src/runtime_binaries.rs:137` (`release_source_revision`, `:143` refuses `sourceDirty`), `:150-159` (`release_matches`: `str_of("sourceRevision") != revision`), `:426` (same equality for the canonical release root) |
+
+The manager never reads a build receipt — it reads the slot manifest — so the
+receipt's revision reaches it through `deploy_local.sh` → `release_server.sh` →
+`manifest.sourceRevision`, and the movement flag is refused before any of that
+can happen. `prewarm.rs:224`/`:340`, `spawn.rs:236` and `reconcile.rs:171` only
+**record** the revision of the running generation; they are not admission points.
+
+**Proof.** `tests/build_receipt_source_tree.test.sh` drives the shipped builder in
+a throwaway git project whose stub `cargo` lands a commit mid-compile: red before
+the fix (case 2 `sourceRevision` naming the landing, 14 of 23 assertions),
+green after (25/25), including the receipt filename staying keyed to the start
+revision and `--no-build` still reporting a still tree. In
+`tests/deploy_local_reuse_build.test.sh`, case 14 builds such a receipt, resets
+the checkout back onto the built tree (the one shape where the movement flag is
+the last line of defence) and requires exit `32`; against the pre-change deploy
+the same file publishes it and prints `Deploy complete and verified` (14/185
+red). Case 15 refuses a receipt written before the fields existed (exit `22`),
+case 16 refuses a hand-passed moved block at `provenance` (exit `7`).
+
+The compile-in-the-deploy path had the same hazard and is closed the same way:
+HEAD is read before `guard rust-build build_rust_runtime`
+(`scripts/deploy_local.sh:1610`) and again when the block is written, so
+`provider: deploy-inline-cargo` blocks carry their own two ends and
+`deploy_receipt.sh` refuses a moved one.
+
 ### The frontend bundle is an artifact with a name, not a side effect
 
 **Problem.** `f021ef08c` untracked the manifest under `static/vite`, which was right

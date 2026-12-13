@@ -1,5 +1,21 @@
 {
+  "changed": true,
+  "deps_changed": true,
+  "deps_installed": true,
   "detail": "s",
+  "error": "s",
+  "hot_reloaded": true,
+  "needs_restart": true,
+  "new_commit": "s",
+  "new_version": "s",
+  "ok": true,
+  "old_commit": "s",
+  "old_version": "s",
+  "running_commit": "s",
+  "staged_only": true,
   "status": "s",
-  "type": "update.done"
+  "storage_backup": "s",
+  "strategy": "s",
+  "type": "update.done",
+  "verified_key_id": "s"
 }

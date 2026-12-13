@@ -2,9 +2,10 @@
  *
  * Mounts inside `#devicesPageContainer` (`#/resources` or `#/devices`) via
  * `defineSurface`, preserving focus/scroll across live push refreshes, driving
- * custom cloud-drive/compute/network CRUD + live probes, and delegating native
- * Colab, device drawer, pairing wizard, observation, and Settings jumps through
- * explicit ports.
+ * domestic & global cloud-drive/compute/knowledge/network CRUD + live probes,
+ * unified file browsing, zero-config local discovery, and delegating native
+ * Colab, Google Drive, Remote Access, device drawer, pairing wizard, observation,
+ * and Settings jumps through explicit ports.
  */
 import './surface.css';
 import { t } from '../../i18n';
@@ -13,14 +14,16 @@ import { defineSurface, type SurfaceHandle } from '../runtime';
 import type { DevicesSnapshot, DevicesStore } from '../../features/devices/live';
 import {
   projectHubFromDevicesSnapshot, type CustomResourceCreatePayload, type CustomResourcePatchPayload,
-  type HubCategory, type HubResourceItem, type ResourceCharterPatchPayload, type ResourceOpportunity,
+  type HubResourceItem, type ResourceCharterPatchPayload, type ResourceOpportunity,
 } from '../../features/devices/hub-model';
 import { clockTime } from '../../features/devices/dom';
 import {
   consumePendingResourceHubIntent, RESOURCE_HUB_INTENT_EVENT, type ResourceHubIntent,
 } from '../../features/devices/navigation';
 import type { ResourceCatalogSelection } from '../../features/devices/resource_catalog';
-import { openResourceConnectModal } from './add-modal';
+import { openResourceConnectModal, type ResourceStoreTab } from './add-modal';
+import { openDiscoverResourcesModal } from './discover-modal';
+import { openCloudDriveBrowser } from './drive-browser';
 import { openResourceInspector } from './inspector';
 import {
   renderResourceHubView, type HubFilterCategory, type HubFilterStatus, type ResourceHubViewState,
@@ -46,6 +49,8 @@ interface InternalState {
   query: string;
   probingIds: Set<string>;
   deletingIds: Set<string>;
+  probingAll: boolean;
+  atlasCollapsed: boolean;
   savingCharter: boolean;
   resettingHealth: boolean;
 }
@@ -59,7 +64,7 @@ const resourceHubSurface = defineSurface<ResourceHubViewState, { actions: Parame
 export interface ResourceHubController {
   root: HTMLElement;
   focus(key: string): void;
-  openConnectModal(editing?: HubResourceItem): void;
+  openConnectModal(editing?: HubResourceItem, initialFilter?: ResourceStoreTab): void;
   setCategory(category: HubFilterCategory): void;
   dispose(): void;
 }
@@ -72,6 +77,8 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
     query: '',
     probingIds: new Set(),
     deletingIds: new Set(),
+    probingAll: false,
+    atlasCollapsed: false,
     savingCharter: false,
     resettingHealth: false,
   };
@@ -103,9 +110,13 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
       query: internal.query,
       probingIds: new Set(internal.probingIds),
       deletingIds: new Set(internal.deletingIds),
+      probingAll: internal.probingAll,
+      atlasCollapsed: internal.atlasCollapsed,
       canManage: hub.can_manage || ports.store.client.createHubItem !== undefined,
       hasColabPort: typeof ports.openColab === 'function',
       hasRemoteAccessPort: typeof ports.openRemoteAccess === 'function',
+      hasDiscoverPort: typeof ports.store.client.discoverHubResources === 'function',
+      hasProbeAllPort: typeof ports.store.client.probeAllHubItems === 'function',
       savingCharter: internal.savingCharter,
       resettingHealth: internal.resettingHealth,
     };
@@ -117,13 +128,14 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
     handle.update(buildModel());
   };
 
-  const openConnectModal = (editing?: HubResourceItem) => {
+  const openConnectModal = (editing?: HubResourceItem, initialFilter?: ResourceStoreTab) => {
     if (disposed) return;
     closeModal?.();
     const hub = projectHubFromDevicesSnapshot(internal.snapshot);
     closeModal = openResourceConnectModal({
       presets: hub.presets,
       editing,
+      initialFilter,
       onCreate: async (payload: CustomResourceCreatePayload, probeAfter: boolean) => {
         if (!ports.store.client.createHubItem) {
           throw new Error(t('devicesPage.resources.unavailable'));
@@ -164,10 +176,101 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
     });
   };
 
+  const openDriveBrowser = (item: HubResourceItem) => {
+    if (disposed) return;
+    const customId = customIdOf(item);
+    if (!customId) return;
+    closeModal?.();
+    closeModal = openCloudDriveBrowser({
+      client: ports.store.client,
+      item,
+      customId,
+      onUseInChat: prompt => {
+        ports.askResources?.({
+          id: item.id,
+          name: item.name,
+          customPrompt: prompt,
+        });
+      },
+      onProbe: item.managed ? () => void actions.onProbeItem(item) : undefined,
+      onEdit: item.managed ? () => actions.onEditItem(item) : undefined,
+      onClose: () => { closeModal = null; },
+    });
+  };
+
+  const openDiscoverModal = () => {
+    if (disposed) return;
+    closeModal?.();
+    closeModal = openDiscoverResourcesModal({
+      client: ports.store.client,
+      canManage: buildModel().canManage,
+      onRegister: async (payload: CustomResourceCreatePayload) => {
+        if (!ports.store.client.createHubItem) {
+          throw new Error(t('devicesPage.resources.unavailable'));
+        }
+        const created = await ports.store.client.createHubItem(payload);
+        const createdId = customIdOf(created.item);
+        if (createdId && ports.store.client.probeHubItem) {
+          try {
+            await ports.store.client.probeHubItem(createdId);
+          } catch {
+            // Non-fatal
+          }
+        }
+        await ports.store.refresh();
+      },
+      onOpenConnect: () => openConnectModal(undefined, 'cn'),
+      onClose: () => { closeModal = null; },
+    });
+  };
+
+  const toggleItemEnabled = async (item: HubResourceItem) => {
+    const id = customIdOf(item);
+    if (!id || !ports.store.client.updateHubItem) return;
+    const nextEnabled = item.enabled === false;
+    try {
+      await ports.store.client.updateHubItem(id, {
+        enabled: nextEnabled,
+        expected_version: item.version,
+      });
+      toast(t('devicesPage.hub.toggledToast', {
+        name: item.name,
+        state: nextEnabled ? t('devicesPage.hub.actionEnable') : t('devicesPage.hub.actionPause'),
+      }), { variant: 'info' });
+      await ports.store.refresh();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), { variant: 'error' });
+    }
+  };
+
   const actions: Parameters<typeof renderResourceHubView>[1] = {
     onBack: () => ports.backToChat(),
     onRefresh: () => { void ports.store.refresh(); },
     onOpenConnect: () => openConnectModal(),
+    onOpenDiscover: () => openDiscoverModal(),
+    onProbeAll: async () => {
+      if (!ports.store.client.probeAllHubItems || internal.probingAll) return;
+      internal.probingAll = true;
+      repaint();
+      try {
+        const res = await ports.store.client.probeAllHubItems();
+        toast(t('devicesPage.hub.probeAllToast', {
+          probed: String(res.probed),
+          online: String(res.online),
+          attention: String(res.attention + res.offline),
+        }), { variant: res.attention + res.offline > 0 ? 'warning' : 'success' });
+        await ports.store.refresh();
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), { variant: 'error' });
+      } finally {
+        internal.probingAll = false;
+        repaint();
+      }
+    },
+    onToggleAtlas: () => {
+      internal.atlasCollapsed = !internal.atlasCollapsed;
+      repaint();
+    },
     onOpenRemoteAccess: () => ports.openRemoteAccess?.(),
     onOpenDefaults: () => ports.openSettingsTab?.('devices'),
     onSelectCategory: cat => {
@@ -208,7 +311,9 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
       closeInspector = openResourceInspector({
         item,
         canManage: buildModel().canManage,
+        onBrowseDrive: item.action?.kind === 'browse_drive' ? () => openDriveBrowser(item) : undefined,
         onProbe: item.managed ? () => void actions.onProbeItem(item) : undefined,
+        onToggleEnabled: item.managed ? () => void toggleItemEnabled(item) : undefined,
         onEdit: item.managed ? () => actions.onEditItem(item) : undefined,
         onDelete: item.managed ? () => void actions.onDeleteItem(item) : undefined,
         onAskChat: () => actions.onAskChat(item),
@@ -235,6 +340,10 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
     onPrimaryAction: item => {
       const hint = item.action;
       if (!hint) return;
+      if (hint.kind === 'browse_drive') {
+        openDriveBrowser(item);
+        return;
+      }
       if (hint.kind === 'open_colab') {
         ports.openColab?.();
         return;
@@ -260,6 +369,17 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
       }
     },
     onAskChat: item => {
+      if (item.action?.kind === 'browse_drive') {
+        ports.askResources?.({
+          id: item.id,
+          name: item.name,
+          customPrompt: t('devicesPage.hub.browser.driveChatPrompt', {
+            name: item.name,
+            id: customIdOf(item),
+          }),
+        });
+        return;
+      }
       ports.askResources?.({
         id: item.id,
         name: item.name,
@@ -302,6 +422,8 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
         ports.openColab?.();
       } else if (opp.action_kind === 'open_gdrive') {
         ports.openGdrive?.();
+      } else if (opp.action_kind === 'open_connect') {
+        openConnectModal(undefined, opp.action_target === 'cn_drives' ? 'cn' : 'all');
       } else if (opp.action_kind === 'open_settings_tab' && opp.action_target) {
         ports.openSettingsTab?.(opp.action_target);
       }
@@ -333,8 +455,38 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
   };
   const onLangChange = () => repaint();
 
+  const onKeydown = (event: KeyboardEvent) => {
+    if (disposed || closeModal || closeInspector) return;
+    if (document.querySelector('dialog[open]')) return;
+    const active = document.activeElement;
+    if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (
+        active instanceof HTMLInputElement
+        || active instanceof HTMLTextAreaElement
+        || active instanceof HTMLSelectElement
+        || (active instanceof HTMLElement && active.isContentEditable)
+      ) {
+        return;
+      }
+      const search = host.querySelector<HTMLInputElement>('[data-focus-key="hub-search"]');
+      if (search) {
+        event.preventDefault();
+        search.focus();
+      }
+    } else if (
+      event.key === 'Escape'
+      && active instanceof HTMLInputElement
+      && active.dataset.focusKey === 'hub-search'
+      && internal.query
+    ) {
+      internal.query = '';
+      repaint();
+    }
+  };
+
   window.addEventListener(RESOURCE_HUB_INTENT_EVENT, onIntent);
   window.addEventListener('tofu:language-change', onLangChange);
+  window.addEventListener('keydown', onKeydown);
 
   const pendingIntent = consumePendingResourceHubIntent();
   if (pendingIntent) applyIntent(pendingIntent);
@@ -359,6 +511,7 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
       unsubscribe();
       window.removeEventListener(RESOURCE_HUB_INTENT_EVENT, onIntent);
       window.removeEventListener('tofu:language-change', onLangChange);
+      window.removeEventListener('keydown', onKeydown);
       handle?.dispose();
       handle = null;
     },

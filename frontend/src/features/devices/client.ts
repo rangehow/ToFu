@@ -21,8 +21,9 @@ import type {
   MobileLinkPayload, MobileLinkResult, RemoteAccessConfigPayload, RemoteAccessStartPayload, RemoteAccessStatus,
 } from './remote_access';
 import {
-  isValidHubSnapshot, type CustomResourceCreatePayload, type CustomResourcePatchPayload,
-  type HubProbeSnapshot, type HubResourceItem, type HubSnapshot,
+  isValidHubSnapshot, type CloudDriveListResult, type CloudDriveReadResult, type CloudDriveWriteResult,
+  type CustomResourceCreatePayload, type CustomResourcePatchPayload, type HubDiscoveryCandidate,
+  type HubProbeSnapshot, type HubResourceItem, type HubSnapshot, type ProbeAllResult,
   type ResourceCharter, type ResourceCharterPatchPayload,
 } from './hub-model';
 
@@ -50,6 +51,21 @@ export interface DevicesClient {
   updateHubItem?(id: string, payload: CustomResourcePatchPayload): Promise<{ item: HubResourceItem }>;
   deleteHubItem?(id: string): Promise<{ deleted: boolean; id: string }>;
   probeHubItem?(id: string): Promise<{ item: HubResourceItem; probe: HubProbeSnapshot }>;
+  probeAllHubItems?(): Promise<ProbeAllResult>;
+  discoverHubResources?(signal?: AbortSignal): Promise<{ candidates: HubDiscoveryCandidate[]; scanned_at_ms: number }>;
+  listHubItemFiles?(
+    id: string,
+    params: { path?: string; q?: string; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<CloudDriveListResult>;
+  readHubItemFile?(
+    id: string,
+    payload: { path?: string; file_id?: string; max_bytes?: number },
+  ): Promise<CloudDriveReadResult>;
+  writeHubItemFile?(
+    id: string,
+    payload: { action: 'write' | 'mkdir'; path: string; content?: string },
+  ): Promise<CloudDriveWriteResult>;
   getResourceCharter?(path?: string, signal?: AbortSignal): Promise<{ charter: ResourceCharter; inherited_from_global: boolean }>;
   saveResourceCharter?(payload: ResourceCharterPatchPayload): Promise<{ charter: ResourceCharter; inherited_from_global: boolean }>;
   resetSupplyHealth?(supplyId?: string): Promise<{ cleared: number; remaining: number }>;
@@ -167,6 +183,25 @@ export function createDevicesClient(request: Request = transportRequest): Device
     updateHubItem: (id, payload) => send<{ item: HubResourceItem }>(`/api/v4/resources/hub/items/${path(id)}`, 'PATCH', payload),
     deleteHubItem: id => request<{ deleted: boolean; id: string }>(`/api/v4/resources/hub/items/${path(id)}`, { method: 'DELETE', onError: 'throw' }),
     probeHubItem: id => send<{ item: HubResourceItem; probe: HubProbeSnapshot }>(`/api/v4/resources/hub/items/${path(id)}/probe`, 'POST', {}),
+    probeAllHubItems: () => send<ProbeAllResult>('/api/v4/resources/hub/probe-all', 'POST', {}),
+    discoverHubResources: signal => request<{ candidates: HubDiscoveryCandidate[]; scanned_at_ms: number }>(
+      '/api/v4/resources/hub/discover',
+      { method: 'GET', signal, onError: 'throw' },
+    ),
+    listHubItemFiles: (id, params, signal) => request<CloudDriveListResult>(
+      `/api/v4/resources/hub/items/${path(id)}/files`,
+      { method: 'GET', signal, query: params, onError: 'throw' },
+    ),
+    readHubItemFile: (id, payload) => send<CloudDriveReadResult>(
+      `/api/v4/resources/hub/items/${path(id)}/files/read`,
+      'POST',
+      payload,
+    ),
+    writeHubItemFile: (id, payload) => send<CloudDriveWriteResult>(
+      `/api/v4/resources/hub/items/${path(id)}/files/write`,
+      'POST',
+      payload,
+    ),
     getResourceCharter: (projectPath, signal) => request<{ charter: ResourceCharter; inherited_from_global: boolean }>(
       '/api/v4/resources/charter',
       { method: 'GET', signal, query: projectPath ? { path: projectPath } : undefined, onError: 'throw' },

@@ -1,9 +1,10 @@
 /** User-centric Resource Detail Inspector Drawer for any Hub resource
- * (cloud drives, mounted storage, workspaces, proxies, custom compute, subscriptions).
+ * (domestic & global cloud drives, mounted storage, knowledge bases, workspaces,
+ * proxies, custom compute, channels, subscriptions).
  *
  * Shows what humans care about: real-time availability, capacity/latency metrics,
  * exact mount path / endpoint (1-click copy), read/write mode, how the LLM automatically
- * utilizes this resource in chat, and 1-click Probe / Use in Chat / Edit / Remove controls.
+ * utilizes this resource in chat, and 1-click Browse / Probe / Pause / Edit / Remove controls.
  */
 import { t } from '../../i18n';
 import { createButton, createDrawer, toast } from '../../ui';
@@ -14,7 +15,9 @@ import { categoryLabel, statusLabel } from './view';
 export interface ResourceInspectorPorts {
   item: HubResourceItem;
   canManage: boolean;
+  onBrowseDrive?(): void;
   onProbe?(): void;
+  onToggleEnabled?(): void;
   onEdit?(): void;
   onDelete?(): void;
   onAskChat(): void;
@@ -39,6 +42,15 @@ function agentUsageSummary(item: HubResourceItem): { title: string; detail: stri
     return {
       title: t('devicesPage.hub.inspector.agentReady'),
       detail: t('devicesPage.hub.inspector.agentRemote'),
+    };
+  }
+  if (typeof item.meta?.cloud_driver === 'string' && item.meta.cloud_driver) {
+    const customId = typeof item.meta.custom_id === 'string'
+      ? item.meta.custom_id
+      : item.id.replace(/^custom:/, '');
+    return {
+      title: t('devicesPage.hub.inspector.agentReady'),
+      detail: t('devicesPage.hub.inspector.agentNativeDrive', { name: item.name, id: customId }),
     };
   }
   if (item.mount_path) {
@@ -77,14 +89,25 @@ export function openResourceInspector(ports: ResourceInspectorPorts): () => void
     el('span', `rh-status-dot rh-status-dot--${item.status}`),
     el('strong', '', statusLabel(item.status)),
   );
+  if (item.enabled === false) {
+    statusLine.append(el('span', 'rh-badge-paused', t('devicesPage.hub.badgePaused')));
+  }
   if (subParts.length) statusLine.append(el('span', 'devices-muted', `· ${subParts.join(' · ')}`));
   hero.append(statusLine);
   if (item.summary) hero.append(el('p', 'rh-inspector__summary', item.summary));
 
   const actionRow = el('div', 'rh-inspector__actions');
+  if (item.action?.kind === 'browse_drive' && ports.onBrowseDrive) {
+    actionRow.append(createButton({
+      label: t('devicesPage.hub.actionBrowseDrive'),
+      variant: 'primary',
+      size: 'sm',
+      onClick: () => { drawer.close(); ports.onBrowseDrive?.(); },
+    }));
+  }
   actionRow.append(createButton({
     label: t('devicesPage.resources.openInChat'),
-    variant: 'primary',
+    variant: item.action?.kind === 'browse_drive' && ports.onBrowseDrive ? 'secondary' : 'primary',
     size: 'sm',
     onClick: () => { drawer.close(); ports.onAskChat(); },
   }));
@@ -94,6 +117,14 @@ export function openResourceInspector(ports: ResourceInspectorPorts): () => void
       variant: 'secondary',
       size: 'sm',
       onClick: () => ports.onProbe?.(),
+    }));
+  }
+  if (item.managed && ports.canManage && ports.onToggleEnabled) {
+    actionRow.append(createButton({
+      label: item.enabled === false ? t('devicesPage.hub.actionEnable') : t('devicesPage.hub.actionPause'),
+      variant: 'secondary',
+      size: 'sm',
+      onClick: () => { drawer.close(); ports.onToggleEnabled?.(); },
     }));
   }
   if (item.managed && ports.canManage && ports.onEdit) {
@@ -177,6 +208,9 @@ export function openResourceInspector(ports: ResourceInspectorPorts): () => void
 
   // 4. Connection / Mount Details with 1-click Copy
   const facts: Array<{ label: string; value: string; copyable?: boolean }> = [];
+  if (item.last_probe?.account_label) {
+    facts.push({ label: t('devicesPage.hub.inspector.account'), value: item.last_probe.account_label });
+  }
   if (item.mount_path) facts.push({ label: t('devicesPage.hub.fieldMountPath'), value: item.mount_path, copyable: true });
   if (item.endpoint) facts.push({ label: t('devicesPage.hub.fieldEndpoint'), value: item.endpoint, copyable: true });
   if (item.access_mode) {
@@ -186,6 +220,9 @@ export function openResourceInspector(ports: ResourceInspectorPorts): () => void
     });
   }
   if (item.location) facts.push({ label: t('devicesPage.hub.inspector.location'), value: item.location });
+  if (item.tags?.length) {
+    facts.push({ label: t('devicesPage.hub.inspector.tags'), value: item.tags.join(', ') });
+  }
   if (item.last_probe?.detail) {
     const latency = item.last_probe.latency_ms !== undefined ? ` (${item.last_probe.latency_ms} ms)` : '';
     facts.push({ label: t('devicesPage.hub.inspector.lastProbe'), value: `${item.last_probe.detail}${latency}` });

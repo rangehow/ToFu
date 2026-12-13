@@ -665,12 +665,16 @@ pub fn execute(
     if include("storage") {
         let custom_storage: Vec<Value> = custom_items
             .iter()
-            .filter(|i| i.category.as_str() == "storage")
+            .filter(|i| {
+                matches!(i.category.as_str(), "storage" | "knowledge") && i.supports_file_browser()
+            })
             .map(|i| {
                 json!({
                     "id": i.id,
                     "name": i.name,
+                    "category": i.category.as_str(),
                     "subtype": i.subtype,
+                    "native_driver": i.cloud_driver().map(|d| d.as_str()),
                     "mount_path": i.mount_path,
                     "endpoint": i.endpoint,
                     "access_mode": i.access_mode,

@@ -67,12 +67,12 @@
   - **Action**: Split into cohesive semantic submodules (`mod.rs`, `metrics.rs`, `quantization.rs`, `codec.rs`, `hnsw.rs`, `tests.rs`) preserving zero-unsafe, deterministic replay, SQ8 parity, and SIMD performance.
   - **Verify**: `make test-harness-index && make architecture-check`
 
-- [ ] **[IN_PROGRESS] P1-06: Decompose `packages/tofu-project/src/delete_guard.rs` (5,299 LOC, L1)**
+- [x] **[DONE] `3467fa635` P1-06: Decompose `packages/tofu-project/src/delete_guard.rs` (5,297 LOC -> 12 modules <=734 LOC, L1)**
   - **Target**: `packages/tofu-project/src/delete_guard/`
   - **Action**: Split into cohesive semantic submodules (`mod.rs`, `syntax.rs`, `values.rs`, `expansion.rs`, `shell_state.rs`, `analyzer.rs`, `tests.rs`) preserving every delete-guard invariant.
   - **Verify**: `make test-project && make architecture-check`
 
-- [ ] **[TODO] P1-07: Decompose `packages/tofu-storage-client/src/sql_session.rs` (4,261 LOC) & `policy.rs` inline tests (L1)**
+- [ ] **[IN_PROGRESS] P1-07: Decompose `packages/tofu-storage-client/src/sql_session.rs` (4,261 LOC) & `policy.rs` inline tests (L1)**
   - **Target**: `packages/tofu-storage-client/src/sql_session/`, `packages/tofu-storage-client/src/policy/`
   - **Action**: Split `sql_session.rs` by semantic concern (connection/auth, framing/protocol, query/command dispatch, turn/conversation operations, tests) and move `policy.rs` inline tests (504 LOC) into sibling `tests.rs`.
   - **Verify**: `cargo test --locked --offline -p tofu-storage-client && make architecture-check`

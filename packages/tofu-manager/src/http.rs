@@ -21,6 +21,7 @@ use crate::fingerprint::{self, SUPERVISOR_PROTOCOL_VERSION, SUPERVISOR_VERSION};
 use crate::json::{Object, ObjectExt};
 use crate::manager::LifecycleManager;
 use crate::probe;
+use crate::reload_request::{ReloadJournal, ReloadRecord, ReloadRequester};
 use crate::timing::{now, sleep, Deadline};
 use crate::{resident, slog};
 use serde_json::{json, Value};
@@ -1105,6 +1106,9 @@ fn audit_log(event: &str, details: Value) {
 
 struct PendingReload {
     request: Object,
+    /// Who asked for this re-exec, what it will exec and what it replaces.
+    /// Journaled before the exec, so the image this reload creates can name it.
+    record: ReloadRecord,
     image: std::fs::File,
 }
 
@@ -1126,6 +1130,9 @@ pub struct Server {
     /// The last reload this process REFUSED by name, and when.
     reload_refusal: Mutex<Option<(ReloadRefusal, f64)>>,
     reload_request: Mutex<Option<PendingReload>>,
+    /// Who asked for the last live reload — this process's own queue, or (after
+    /// a re-exec) what the image being replaced wrote down before it exec'd.
+    reload_journal: Mutex<ReloadJournal>,
     deferred: Mutex<BTreeSet<String>>,
     shutdown: AtomicBool,
     pub shutdown_signal: AtomicI32,
@@ -1250,6 +1257,9 @@ impl Server {
         let source_fingerprint = fingerprint::installed_source_fingerprint().to_owned();
         let executable = std::env::current_exe()
             .map_err(|error| format!("Resolve manager executable: {error}"))?;
+        // Read what the image this process replaced wrote down before it exec'd:
+        // a reload's attribution must survive the reload that created us.
+        let reload_journal = ReloadJournal::load(&config.source_root);
         Ok(Arc::new(Server {
             config,
             managers,
@@ -1260,6 +1270,7 @@ impl Server {
             reload_policy: ReloadPolicy::from_environment(),
             reload_refusal: Mutex::new(None),
             reload_request: Mutex::new(None),
+            reload_journal: Mutex::new(reload_journal),
             deferred: Mutex::new(BTreeSet::new()),
             shutdown: AtomicBool::new(false),
             shutdown_signal: AtomicI32::new(0),
@@ -1300,17 +1311,46 @@ impl Server {
             .map(|reload| (reload.request.clone(), reload.executable()))
     }
 
-    /// What this manager will and will not re-exec, and the last refusal.
+    /// Who asked for the re-exec this process is about to perform, if any.
+    ///
+    /// The re-exec's own log line uses this: a line that says
+    /// "Re-executing Supervisor for generation X" while leaving out who asked
+    /// is the defect this exists to remove.
+    pub fn pending_reload_record(&self) -> Option<ReloadRecord> {
+        self.reload_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|reload| reload.record.clone())
+    }
+
+    /// What this manager will and will not re-exec, the last refusal, and the
+    /// last LIVE reload with the requester that names it.
     ///
     /// Carried on `/health` (and `/status`) because a refusal that exists only
     /// in a 409 body is invisible to every prover that asks the manager what it
     /// is: the operator sees "the deploy did not change the serving image", not
     /// "the ladder refused a generation that only a debug build had compiled".
+    ///
+    /// The same rule governs a reload that was ACCEPTED: on 2026-12-13 22:16:03
+    /// pid 3683 re-exec'd onto a release image written 25.8s earlier and
+    /// `/health` answered `lastRefusal: null`, because that reload was never
+    /// this process's refusal and the record of who asked died with the exec.
+    /// `lastRequest` (see [`crate::reload_request`]) is read from the journal the
+    /// re-exec'd image inherits, so this process can name the reload that
+    /// created it.
     pub fn reload_report(&self) -> Value {
         let refusal = self
             .reload_refusal
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let attribution = {
+            let journal = self
+                .reload_journal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            crate::reload_request::request_attribution(&journal)
+        };
         json!({
             "devHost": self.reload_policy.serving_dev_host,
             "allowDevReload": self.reload_policy.allow_dev_reload,
@@ -1318,6 +1358,11 @@ impl Server {
             "devCandidateSelectable": self.reload_policy.may_select_dev(),
             "lastRefusal": refusal.as_ref().map(|(refusal, _)| refusal.to_json()),
             "refusedAt": refusal.as_ref().map(|(_, at)| *at),
+            // `lastRequest` is `null` only when no reload has ever been recorded
+            // here; a reload nobody named is present with `requestedBy: unknown`.
+            "lastRequest": attribution.get("lastRequest").cloned().unwrap_or(Value::Null),
+            "requesters": attribution.get("requesters").cloned().unwrap_or(Value::Null),
+            "journal": attribution.get("journal").cloned().unwrap_or(Value::Null),
         })
     }
 
@@ -1828,11 +1873,82 @@ impl Server {
                 json!({"ok": false, "reloading": false, "sourceFingerprint": expected, "message": "Supervisor reload is already in progress."}),
             );
         }
+        // WHO asked, in a closed set. `source` stays as the caller's own
+        // provenance text but never decides attribution: on 2026-12-13 the only
+        // attribution a re-exec left behind was a free-text `source`, and after
+        // the exec even that was gone. A request that names nothing in the set
+        // is recorded as `unknown` — present, not absent.
+        let requested_by = ReloadRequester::parse(body.get("requestedBy").and_then(Value::as_str));
+        let accepted_at = now();
+        let request_id = body
+            .get("requestId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| ReloadRecord::mint_request_id(requested_by, accepted_at));
+        let candidate_mtime_ms = std::fs::metadata(&candidate_path)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since_epoch| since_epoch.as_millis() as i64);
+        let record = ReloadRecord {
+            request_id: request_id.clone(),
+            requested_by,
+            candidate: candidate_path.to_string_lossy().into_owned(),
+            candidate_sha256: candidate_sha256.clone(),
+            candidate_mtime_ms,
+            // How old the bytes being promoted were when somebody asked: the
+            // measurement that makes "a build promoted bytes 26s after writing
+            // them" checkable instead of deniable.
+            candidate_age_s: candidate_mtime_ms
+                .map(|millis| (accepted_at - (millis as f64) / 1000.0).max(0.0)),
+            prev_path: self.executable.to_string_lossy().into_owned(),
+            prev_sha256: self.binary_sha256.clone(),
+            source: source.to_owned(),
+            at: accepted_at,
+        };
+        // Journal BEFORE the exec: the image this reload creates reads this file
+        // at startup, so `/health` can name the reload that created it even
+        // though `/reload` re-execs in place and in-memory state cannot survive.
+        //
+        // Not a gate: a journal write that fails must not make a reload silent,
+        // and must not block one either. The record is kept in memory for the
+        // window between here and the exec, and the log line below says out loud
+        // that the durable half is missing.
+        {
+            let mut journal = self
+                .reload_journal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Err(error) = journal.record(record.clone()) {
+                slog!(
+                    Warning,
+                    "live reload attribution could not be journaled ({error}); it survives only until this process re-execs"
+                );
+            }
+        }
         let request = json!({"projectPath": realpath(project), "expectedFingerprint": expected,
-            "binarySha256": candidate_sha256, "source": source, "requestedAt": now()});
-        audit_log("supervisor_reload_requested", request.clone());
+            "binarySha256": candidate_sha256, "source": source,
+            "requestedBy": requested_by.as_str(), "requestId": request_id,
+            "requestedAt": accepted_at});
+        audit_log("supervisor_reload_requested", record.to_json());
+        if requested_by == ReloadRequester::Unknown {
+            slog!(
+                Warning,
+                "live reload requested with no requester in the closed set ({}): requestId={request_id} source={source:?} replaces {} with {}; attribution reads `unknown` because the caller named nothing",
+                ReloadRequester::ALL
+                    .iter()
+                    .map(|requester| requester.as_str())
+                    .collect::<Vec<_>>()
+                    .join("|"),
+                record.prev_path,
+                record.candidate
+            );
+        }
         *pending = Some(PendingReload {
             request: request.as_object().unwrap().clone(),
+            record,
             image,
         });
         drop(pending);
@@ -1841,7 +1957,8 @@ impl Server {
         (
             202,
             json!({"ok": true, "reloading": true, "sourceFingerprint": expected,
-                   "binarySha256": candidate_sha256}),
+                   "binarySha256": candidate_sha256,
+                   "requestedBy": requested_by.as_str(), "requestId": request_id}),
         )
     }
 
@@ -2877,5 +2994,140 @@ mod tests {
     fn query_strings_decode_like_parse_qs() {
         assert_eq!(percent_decode("%2Ftmp%2Fa+b"), "/tmp/a b");
         assert_eq!(percent_decode("100%"), "100%");
+    }
+
+    /// The 2026-12-13 22:16:03 shape, in the unit: pid 3683 re-exec'd from
+    /// `77887130` onto a release image written 25.8s earlier, `/health` said
+    /// `lastRefusal: null`, and nothing anywhere named the requester.
+    ///
+    /// Every assertion below is on the WIRE, not on this crate's types, so a
+    /// prover can make the same checks against a live manager.
+    #[test]
+    fn a_live_reload_names_its_requester_and_the_image_it_creates_can_too() {
+        let root = scratch_server("reload-attribution");
+        let serving = root.join("target/debug/tofu-manager");
+        write_candidate(&serving, &"a".repeat(64));
+        let server = server_with(&root, &serving, RELEASE_HOST);
+        let release = root.join("target/release/tofu-manager");
+        write_candidate(&release, &server.source_fingerprint);
+
+        // Before anything is promoted the report must still SAY there is
+        // nothing — an absent key reads as "no reloads here", which is how the
+        // measured defect hid.
+        assert_eq!(health_of(&server)["reload"]["lastRequest"], Value::Null);
+
+        let payload = json!({
+            "expectedFingerprint": server.source_fingerprint,
+            "requestedBy": "ctl_ensure",
+            "requestId": "ctl-ensure-4242-1797171363000",
+        });
+        let (status, accepted) = server.reload("test", payload.as_object().unwrap(), "tofu-ctl");
+        assert_eq!(status, 202, "{accepted}");
+        assert_eq!(accepted["requestedBy"], json!("ctl_ensure"));
+        assert_eq!(
+            accepted["requestId"],
+            json!("ctl-ensure-4242-1797171363000")
+        );
+
+        let release_sha = crate::certification::sha256_file(&release).unwrap();
+        let serving_sha = crate::certification::sha256_file(&serving).unwrap();
+        let health = health_of(&server);
+        let last = &health["reload"]["lastRequest"];
+        assert_eq!(last["requestedBy"], json!("ctl_ensure"), "{health}");
+        assert_eq!(last["requestId"], json!("ctl-ensure-4242-1797171363000"));
+        assert_eq!(last["candidate"], json!(release.to_string_lossy()));
+        assert_eq!(last["candidateSha256"], json!(release_sha));
+        // The two digests the measured incident could not name afterwards.
+        assert_eq!(last["prevPath"], json!(serving.to_string_lossy()));
+        assert_eq!(last["prevSha"], json!(serving_sha));
+        assert!(last["at"].as_f64().unwrap() > 0.0, "{last}");
+        assert!(
+            last["candidateAgeS"].as_f64().unwrap() >= 0.0,
+            "how old the promoted bytes were must be recorded: {last}"
+        );
+
+        // The journal is the durable half, written before the exec, private.
+        let journal = crate::reload_request::ReloadJournal::path_for(&root);
+        assert!(
+            journal.exists(),
+            "a reload must be journaled before it execs"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&journal).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "the reload journal is private");
+        }
+
+        // The image a reload creates starts with empty memory: it can only name
+        // the reload that created it by reading what was written down.
+        drop(server);
+        let reexeced = server_with(&root, &release, RELEASE_HOST);
+        let inherited = &health_of(&reexeced)["reload"]["lastRequest"];
+        assert_eq!(
+            inherited["requestId"],
+            json!("ctl-ensure-4242-1797171363000")
+        );
+        assert_eq!(inherited["requestedBy"], json!("ctl_ensure"));
+        assert_eq!(inherited["prevSha"], json!(serving_sha));
+        assert_eq!(inherited["candidateSha256"], json!(release_sha));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_reload_that_names_no_requester_reports_unknown_never_absent() {
+        for named in [None, Some("deploy-script-7"), Some("  ")] {
+            let root = scratch_server(&format!("reload-unattributed-{named:?}"));
+            let serving = root.join("target/debug/tofu-manager");
+            write_candidate(&serving, &"b".repeat(64));
+            let server = server_with(&root, &serving, RELEASE_HOST);
+            write_candidate(
+                &root.join("target/release/tofu-manager"),
+                &server.source_fingerprint,
+            );
+            let mut payload = json!({"expectedFingerprint": server.source_fingerprint});
+            if let Some(named) = named {
+                payload["requestedBy"] = json!(named);
+            }
+            let (status, accepted) =
+                server.reload("test", payload.as_object().unwrap(), "tofu-ctl");
+            assert_eq!(status, 202, "{accepted}");
+            let health = health_of(&server);
+            let block = &health["reload"];
+            assert!(
+                block.get("lastRequest").is_some(),
+                "a reload happened, so the report may not omit it: {health}"
+            );
+            assert_eq!(
+                block["lastRequest"]["requestedBy"],
+                json!("unknown"),
+                "{named:?} is not a requester in the closed set, and must read as unknown rather than be echoed or dropped"
+            );
+            assert!(!block["lastRequest"]["requestId"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty());
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_reload_report_publishes_the_closed_requester_set() {
+        let root = scratch_server("reload-requesters");
+        let serving = root.join("target/debug/tofu-manager");
+        write_candidate(&serving, &"c".repeat(64));
+        let server = server_with(&root, &serving, RELEASE_HOST);
+        let health = health_of(&server);
+        assert_eq!(
+            health["reload"]["requesters"],
+            json!(["api", "ctl_ensure", "supervisor_watch", "drain", "unknown"]),
+            "{health}"
+        );
+        assert_eq!(health["reload"]["lastRequest"], Value::Null);
+        assert!(health["reload"]["journal"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("manager-reload-journal.json"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

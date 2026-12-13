@@ -253,7 +253,7 @@ fn has_directive_injection(findings: &[String]) -> bool {
 pub struct Bridge {
     owner_user_id: Option<u64>,
     state: Mutex<State>,
-    reconnect: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    reconnect: Mutex<BTreeMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     connector: Arc<dyn Connector>,
     hooks: Arc<dyn Hooks>,
     degraded_timeout_streak: u32,
@@ -847,7 +847,25 @@ impl Bridge {
 
     fn reconnect_lock(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.reconnect.lock().unwrap_or_else(|p| p.into_inner());
-        locks.entry(name.into()).or_default().clone()
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(name).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let fresh = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(name.into(), Arc::downgrade(&fresh));
+        fresh
+    }
+
+    fn prune_reconnect_lock(&self, name: &str) {
+        let mut locks = self.reconnect.lock().unwrap_or_else(|p| p.into_inner());
+        if locks.get(name).is_some_and(|weak| weak.strong_count() == 0) {
+            locks.remove(name);
+        }
+    }
+
+    fn prune_dead_reconnect_locks(&self) {
+        let mut locks = self.reconnect.lock().unwrap_or_else(|p| p.into_inner());
+        locks.retain(|_, weak| weak.strong_count() > 0);
     }
 
     fn reset_timeout_streak(&self, server: &str) {
@@ -1483,3 +1501,45 @@ pub fn protocol_compatibility_notice(version: &str) -> Value {
 mod catalog;
 mod credentials;
 mod lifecycle;
+
+#[cfg(test)]
+mod reconnect_pruning_tests {
+    use super::*;
+
+    struct DummyConnector;
+
+    #[async_trait::async_trait]
+    impl Connector for DummyConnector {
+        async fn connect(
+            &self,
+            _name: &str,
+            _config: &Value,
+            _owner_user_id: Option<u64>,
+        ) -> Result<Connected, String> {
+            Err("unused".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_one_forget_prunes_reconnect_lock_entries() {
+        let bridge = Bridge::new(Some(1), Arc::new(DummyConnector), Arc::new(NoHooks));
+        for i in 0..8 {
+            let name = format!("ephemeral-{i}");
+            bridge.configure(&name, json!({"transport": "stdio"}));
+            {
+                let lock = bridge.reconnect_lock(&name);
+                let _guard = lock.lock().await;
+            }
+            assert!(
+                bridge.reconnect.lock().unwrap().contains_key(&name),
+                "entry present while not yet forgotten"
+            );
+            assert_eq!(bridge.disconnect_one(&name, true, false).await, Ok(true));
+            assert!(
+                !bridge.reconnect.lock().unwrap().contains_key(&name),
+                "disconnect_one(forget=true) must prune reconnect map entry for {name}"
+            );
+        }
+        assert!(bridge.reconnect.lock().unwrap().is_empty());
+    }
+}

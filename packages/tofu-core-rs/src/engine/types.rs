@@ -68,6 +68,13 @@ impl MessageImage {
         })
     }
 
+    pub(crate) fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Reference(_) => None,
+            Self::Verified(image) => Some(&image.bytes),
+        }
+    }
+
     pub(super) fn data_uri(&self) -> Option<String> {
         match self {
             Self::Reference(_) => None,
@@ -117,11 +124,69 @@ impl MessageVideo {
         })
     }
 
+    pub(crate) fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Reference(_) => None,
+            Self::Verified(video) => Some(&video.bytes),
+        }
+    }
+
     pub(super) fn inline_data(&self) -> Option<(&str, String)> {
         match self {
             Self::Reference(_) => None,
             Self::Verified(video) => Some((&video.mime, STANDARD.encode(&video.bytes))),
         }
+    }
+}
+
+/// Process-local memoized token estimate for a [`Message`].
+///
+/// Stores `(structural_fingerprint, estimated_tokens)` so repeated
+/// `estimate_messages_tokens` scans over shared `Arc<Message>` history run in
+/// O(N_msgs) while cloning or in-place field mutations cannot observe stale
+/// estimates and `PartialEq` compares only semantic message fields.
+#[derive(Default)]
+pub(crate) struct TokenEstimateCache(std::sync::OnceLock<(u64, u64)>);
+
+impl TokenEstimateCache {
+    pub(crate) fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    pub(crate) fn get_or_compute(&self, fingerprint: u64, compute: impl FnOnce() -> u64) -> u64 {
+        if let Some(&(cached_fp, cached_tokens)) = self.0.get() {
+            if cached_fp == fingerprint {
+                return cached_tokens;
+            }
+            return compute();
+        }
+        let tokens = compute();
+        let _ = self.0.set((fingerprint, tokens));
+        tokens
+    }
+}
+
+impl Clone for TokenEstimateCache {
+    fn clone(&self) -> Self {
+        // Fresh cache on deep clone so callers that clone-and-mutate (e.g., L1
+        // preview truncation) never read a stale cached token count.
+        Self::new()
+    }
+}
+
+impl PartialEq for TokenEstimateCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for TokenEstimateCache {}
+
+impl std::fmt::Debug for TokenEstimateCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TokenEstimateCache")
+            .field(&self.0.get().map(|(_, tokens)| *tokens))
+            .finish()
     }
 }
 
@@ -145,6 +210,8 @@ pub struct Message {
     pub cache_breakpoint: bool,
     /// Archive/rule/sub-frame projection rendered as a meta user message.
     pub is_meta: bool,
+    /// Memoized result of `context::estimate_message_tokens`.
+    pub(crate) estimated_tokens: TokenEstimateCache,
 }
 
 impl Default for Message {
@@ -186,6 +253,7 @@ impl Message {
             is_meta: false,
             retained_user_history: Vec::new(),
             steer_blocks: Vec::new(),
+            estimated_tokens: TokenEstimateCache::new(),
         }
     }
 
@@ -202,6 +270,7 @@ impl Message {
             is_meta: false,
             retained_user_history: Vec::new(),
             steer_blocks: Vec::new(),
+            estimated_tokens: TokenEstimateCache::new(),
         }
     }
 }
@@ -226,6 +295,11 @@ pub enum ProviderOutcome {
         partial_text: String,
         detail: String,
     },
+    /// The provider rejected the prompt for exceeding its context window
+    /// (HTTP 413, in-stream `PromptTooLongError`, or HTTP 400
+    /// `context_length_exceeded`). The loop handles this reactively by
+    /// compacting context rather than switching to a fallback model.
+    ContextOverflow { detail: String },
     /// An HTTP error before or inside the stream (an in-stream 429 inside a
     /// 200 SSE body is reported here with `status = 429`).
     HttpError {

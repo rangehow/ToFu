@@ -11,6 +11,14 @@
 //! - `DELETE` `/api/v4/resources/hub/items/{item_id}`
 //! - `POST` `/api/v4/resources/hub/items/{item_id}/probe`
 
+#[path = "resources_hub_cloud.rs"]
+mod cloud_ops;
+
+pub use cloud_ops::CloudDriveTransport;
+pub use tofu_resource_fabric::cloud_drive::{
+    HttpReply as CloudDriveHttpReply, HttpRequest as CloudDriveHttpRequest,
+};
+
 use super::fernet::seal_bound_secret;
 use super::{
     browser, colab, devices, gdrive, mcp, now_millis, now_seconds, oauth, oauth_accounts,
@@ -24,17 +32,16 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::time::Instant;
 use tofu_model_routing::subscriptions::{
     classify_provider, known_plan_subscription_ids, ProviderRole,
 };
 use tofu_resource_fabric::hub::{
     builtin_presets, clean_endpoint, clean_mount_path, clean_optional_text, clean_required_text,
-    clean_subtype, clean_tags, filter_hub_items, is_http_probeable, summarize_hub, valid_item_id,
+    clean_subtype, clean_tags, filter_hub_items, summarize_hub, valid_item_id,
     CustomResourceRecord, HubAccessMode, HubActionHint, HubCategory, HubHealthStatus,
-    HubHighlights, HubMetric, HubProbeSnapshot, HubResourceItem, HubSnapshot, HubSourceKind,
-    HUB_CONTRACT, HUB_ITEMS_NAMESPACE, HUB_SECRET_PURPOSE, MAX_CUSTOM_ITEMS_PER_OWNER,
-    MAX_NAME_LEN, MAX_NOTES_LEN, MAX_PROVIDER_LEN, MAX_REGION_LEN, MAX_SUBSCRIPTION_LEN,
+    HubHighlights, HubMetric, HubResourceItem, HubSnapshot, HubSourceKind, HUB_CONTRACT,
+    HUB_ITEMS_NAMESPACE, HUB_SECRET_PURPOSE, MAX_CUSTOM_ITEMS_PER_OWNER, MAX_NAME_LEN,
+    MAX_NOTES_LEN, MAX_PROVIDER_LEN, MAX_REGION_LEN, MAX_SUBSCRIPTION_LEN,
 };
 use tofu_resource_fabric::supply::{
     build_waterfall, is_local_hosted_provider, is_zero_cost_offering, ResourceCharter,
@@ -43,6 +50,8 @@ use tofu_resource_fabric::supply::{
 };
 
 const HUB_PATH: &str = "/api/v4/resources/hub";
+const DISCOVER_PATH: &str = "/api/v4/resources/hub/discover";
+const PROBE_ALL_PATH: &str = "/api/v4/resources/hub/probe-all";
 const ITEMS_PATH: &str = "/api/v4/resources/hub/items";
 const ITEMS_PREFIX: &str = "/api/v4/resources/hub/items/";
 const CHARTER_PATH: &str = "/api/v4/resources/charter";
@@ -87,12 +96,17 @@ const PATCH_FIELDS: &[&str] = &[
 
 enum HubRoute {
     Snapshot,
+    Discover,
+    ProbeAll,
     ListItems,
     CreateItem,
     GetItem(String),
     PatchItem(String),
     DeleteItem(String),
     ProbeItem(String),
+    FilesList(String),
+    FilesRead(String),
+    FilesWrite(String),
     GetCharter,
     PutCharter,
     ResetSupplyHealth,
@@ -101,6 +115,12 @@ enum HubRoute {
 fn match_route(method: &Method, path: &str) -> Option<HubRoute> {
     if path == HUB_PATH {
         return matches!(*method, Method::GET | Method::HEAD).then_some(HubRoute::Snapshot);
+    }
+    if path == DISCOVER_PATH {
+        return matches!(*method, Method::GET | Method::HEAD).then_some(HubRoute::Discover);
+    }
+    if path == PROBE_ALL_PATH {
+        return (*method == Method::POST).then_some(HubRoute::ProbeAll);
     }
     if path == CHARTER_PATH {
         return match *method {
@@ -127,6 +147,30 @@ fn match_route(method: &Method, path: &str) -> Option<HubRoute> {
             }
             return None;
         }
+        if let Some(id_seg) = rest.strip_suffix("/files/read") {
+            if !id_seg.is_empty() && !id_seg.contains('/') && *method == Method::POST {
+                let item_id = percent_decode_segment(id_seg)?;
+                return Some(HubRoute::FilesRead(item_id));
+            }
+            return None;
+        }
+        if let Some(id_seg) = rest.strip_suffix("/files/write") {
+            if !id_seg.is_empty() && !id_seg.contains('/') && *method == Method::POST {
+                let item_id = percent_decode_segment(id_seg)?;
+                return Some(HubRoute::FilesWrite(item_id));
+            }
+            return None;
+        }
+        if let Some(id_seg) = rest.strip_suffix("/files") {
+            if !id_seg.is_empty()
+                && !id_seg.contains('/')
+                && matches!(*method, Method::GET | Method::HEAD)
+            {
+                let item_id = percent_decode_segment(id_seg)?;
+                return Some(HubRoute::FilesList(item_id));
+            }
+            return None;
+        }
         if !rest.is_empty() && !rest.contains('/') {
             let item_id = percent_decode_segment(rest)?;
             return match *method {
@@ -148,6 +192,9 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
                 | HubRoute::PatchItem(_)
                 | HubRoute::DeleteItem(_)
                 | HubRoute::ProbeItem(_)
+                | HubRoute::ProbeAll
+                | HubRoute::FilesRead(_)
+                | HubRoute::FilesWrite(_)
                 | HubRoute::PutCharter
                 | HubRoute::ResetSupplyHealth
         )
@@ -168,6 +215,12 @@ pub(crate) async fn handle(
     match match_route(method, path)? {
         HubRoute::Snapshot => {
             Some(handle_snapshot(routes, method, path, query, headers, principal, request_id).await)
+        }
+        HubRoute::Discover => {
+            Some(handle_discover(routes, method, path, headers, principal, request_id).await)
+        }
+        HubRoute::ProbeAll => {
+            Some(handle_probe_all(routes, method, path, principal, request_id).await)
         }
         HubRoute::ListItems => {
             Some(handle_list_items(routes, method, path, headers, principal, request_id).await)
@@ -193,6 +246,24 @@ pub(crate) async fn handle(
         HubRoute::ProbeItem(item_id) => {
             Some(handle_probe_item(routes, method, path, &item_id, principal, request_id).await)
         }
+        HubRoute::FilesList(item_id) => Some(
+            cloud_ops::handle_files_list(
+                routes, method, path, query, &item_id, headers, principal, request_id,
+            )
+            .await,
+        ),
+        HubRoute::FilesRead(item_id) => Some(
+            cloud_ops::handle_files_read(
+                routes, method, path, &item_id, headers, body, principal, request_id,
+            )
+            .await,
+        ),
+        HubRoute::FilesWrite(item_id) => Some(
+            cloud_ops::handle_files_write(
+                routes, method, path, &item_id, headers, body, principal, request_id,
+            )
+            .await,
+        ),
         HubRoute::GetCharter => Some(
             handle_get_charter(routes, method, path, query, headers, principal, request_id).await,
         ),
@@ -216,6 +287,15 @@ fn require_read_owner(
         return Err(v4_unauthorized(method, path, request_id));
     };
     Ok(owner)
+}
+
+pub(super) fn require_admin_owner_pub(
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Result<i64, Response<BoxBody>> {
+    require_admin_owner(method, path, principal, request_id)
 }
 
 fn require_admin_owner(
@@ -290,6 +370,14 @@ async fn list_custom_records(
     }
     out.sort_by(|a, b| a.0.name.cmp(&b.0.name).then_with(|| a.0.id.cmp(&b.0.id)));
     Ok(out)
+}
+
+pub(super) async fn get_custom_record_pub(
+    routes: &NativeRoutes,
+    owner: i64,
+    item_id: &str,
+) -> Result<Option<(CustomResourceRecord, i64)>, RouteStorageError> {
+    get_custom_record(routes, owner, item_id).await
 }
 
 async fn get_custom_record(
@@ -630,6 +718,8 @@ async fn handle_snapshot(
         routing_res,
         charter_pair,
         health_ledger,
+        knowledge_item,
+        channel_items,
     ) = tokio::join!(
         devices::fabric::hub_resource_center(routes, owner),
         list_custom_records(routes, owner),
@@ -640,6 +730,8 @@ async fn handle_snapshot(
         load_routing_doc(routes, principal, owner),
         load_charter(routes, owner, None),
         load_supply_health_ledger(routes, owner),
+        cloud_ops::collect_knowledge_item(routes, owner),
+        cloud_ops::collect_channel_items(routes, owner),
     );
     let (global_charter, _) = charter_pair;
     let now_ms = now_millis();
@@ -2091,7 +2183,7 @@ async fn handle_snapshot(
         }
     }
 
-    // 8. Owner-registered custom resources (Cloud Drives, S3/OSS, WebDAV, Google Drive, Rclone, Cloud Compute, Custom Network)
+    // 8. Owner-registered custom resources (Baidu/Quark/Aliyun/123Pan/Nutstore/AList/WebDAV/S3/OSS/OneDrive/Dropbox/Cloud GPU/Knowledge/DB/Network)
     match custom_res {
         Ok(records) => {
             sources.insert("cloud_registry".into(), "ok".into());
@@ -2103,6 +2195,19 @@ async fn handle_snapshot(
         Err(_) => {
             sources.insert("cloud_registry".into(), "degraded".into());
         }
+    }
+
+    // 9. Tofu Knowledge Base (local document & paper RAG library)
+    if let Some(kb) = knowledge_item {
+        sources.insert("knowledge".into(), "ok".into());
+        items.push(kb);
+    }
+
+    // 10. Messaging & Collaboration Channels (WeChat / WeCom / QQ / GitHub)
+    if !channel_items.is_empty() {
+        sources.insert("channels".into(), "ok".into());
+        highlights.channels += channel_items.len();
+        items.extend(channel_items);
     }
 
     let active_incidents = health_ledger.active_incidents(now_ms);
@@ -2173,6 +2278,17 @@ async fn handle_snapshot(
 
     // Compute summary on the full unfiltered inventory so pillar counts remain truthful
     let summary = summarize_hub(&items, highlights);
+    if summary.highlights.domestic_drives == 0 && summary.highlights.cloud_drives == 0 {
+        opportunities.push(ResourceOpportunity {
+            id: "storage:connect_cn_drives".into(),
+            kind: "unconfigured_free".into(),
+            title: "Connect Baidu Netdisk, Quark Drive, Aliyun Drive, Nutstore, or AList".into(),
+            detail: "Zero-rclone native cloud-drive integration unlocks live quota bars, in-app file browsing, and direct Agent search/read/write via resource_storage.".into(),
+            tone: "info".into(),
+            action_kind: Some("open_connect".into()),
+            action_target: Some("storage".into()),
+        });
+    }
     let filtered = filter_hub_items(items, category_filter, query_filter.as_deref());
     let can_manage = principal.is_some_and(|p| p.has_scope(ADMIN_SCOPE));
 
@@ -2489,14 +2605,12 @@ async fn handle_create_item(
         .and_then(HubCategory::parse)
     {
         Some(cat) => cat,
-        None => {
-            return v4_bad_request(
-                method,
-                "category must be one of nodes, compute, network, storage, subscriptions.",
-                path,
-                request_id,
-            )
-        }
+        None => return v4_bad_request(
+            method,
+            "category must be one of nodes, compute, storage, knowledge, network, subscriptions.",
+            path,
+            request_id,
+        ),
     };
     let subtype = match clean_subtype(
         payload
@@ -2847,6 +2961,92 @@ async fn handle_delete_item(
     )
 }
 
+async fn handle_discover(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let owner = match require_read_owner(method, path, principal, request_id) {
+        Ok(owner) => owner,
+        Err(resp) => return resp,
+    };
+    let existing = match list_custom_records(routes, owner).await {
+        Ok(records) => records,
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+    let candidates = cloud_ops::discover_local_candidates(&existing).await;
+    let payload = json!({
+        "candidates": candidates,
+        "scanned_at_ms": now_millis(),
+    });
+    v4_conditional_read_response(method, headers, &payload, request_id)
+}
+
+async fn handle_probe_all(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let owner = match require_admin_owner(method, path, principal, request_id) {
+        Ok(owner) => owner,
+        Err(resp) => return resp,
+    };
+    let records = match list_custom_records(routes, owner).await {
+        Ok(list) => list,
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+    let enabled_records: Vec<(CustomResourceRecord, i64)> =
+        records.into_iter().filter(|(rec, _)| rec.enabled).collect();
+    let futures: Vec<_> = enabled_records
+        .iter()
+        .map(|(rec, _)| cloud_ops::probe_custom_record(routes, owner, rec))
+        .collect();
+    let probes = futures_util::future::join_all(futures).await;
+
+    let mut online = 0usize;
+    let mut attention = 0usize;
+    let mut offline = 0usize;
+    let mut results = Vec::with_capacity(enabled_records.len());
+
+    for ((mut rec, version), probe) in enabled_records.into_iter().zip(probes.into_iter()) {
+        if probe.status.is_available() {
+            online += 1;
+        } else if probe.status.needs_attention() {
+            attention += 1;
+        } else {
+            offline += 1;
+        }
+        rec.last_probe = Some(probe.clone());
+        rec.updated_at_ms = now_millis();
+        let new_version = put_custom_record(routes, owner, &rec, version)
+            .await
+            .unwrap_or(version);
+        results.push(json!({
+            "id": rec.id,
+            "name": rec.name,
+            "item": rec.to_hub_item(new_version),
+            "probe": probe,
+        }));
+    }
+    v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "probed": results.len(),
+            "online": online,
+            "attention": attention,
+            "offline": offline,
+            "results": results,
+        }),
+        request_id,
+    )
+}
+
 async fn handle_probe_item(
     routes: &NativeRoutes,
     method: &Method,
@@ -2867,79 +3067,7 @@ async fn handle_probe_item(
         return v4_not_found(method, "Resource item not found.", path, request_id);
     };
 
-    let started = Instant::now();
-    let probe = if let Some(endpoint) = record.endpoint.as_deref().filter(|e| is_http_probeable(e))
-    {
-        if let Some(probe_port) = &routes.resource_endpoint_probe {
-            match probe_port.status(owner as u64, endpoint).await {
-                Ok(code) => {
-                    let status = if code.is_success() || code.is_redirection() {
-                        HubHealthStatus::Online
-                    } else if code == StatusCode::UNAUTHORIZED || code == StatusCode::FORBIDDEN {
-                        HubHealthStatus::Attention
-                    } else {
-                        HubHealthStatus::Degraded
-                    };
-                    HubProbeSnapshot {
-                        status,
-                        probed_at_ms: now_millis(),
-                        latency_ms: Some(started.elapsed().as_millis() as u64),
-                        http_status: Some(code.as_u16()),
-                        detail: Some(format!("HTTP {}", code.as_u16())),
-                    }
-                }
-                Err(_) => HubProbeSnapshot {
-                    status: HubHealthStatus::Offline,
-                    probed_at_ms: now_millis(),
-                    latency_ms: Some(started.elapsed().as_millis() as u64),
-                    http_status: None,
-                    detail: Some("Endpoint unreachable via Home network".into()),
-                },
-            }
-        } else {
-            HubProbeSnapshot {
-                status: HubHealthStatus::Ready,
-                probed_at_ms: now_millis(),
-                latency_ms: None,
-                http_status: None,
-                detail: Some("HTTP endpoint probe port unavailable on this host".into()),
-            }
-        }
-    } else if let Some(mount) = record.mount_path.as_deref() {
-        match tokio::fs::metadata(mount).await {
-            Ok(meta) if meta.is_dir() => HubProbeSnapshot {
-                status: HubHealthStatus::Online,
-                probed_at_ms: now_millis(),
-                latency_ms: Some(started.elapsed().as_millis() as u64),
-                http_status: None,
-                detail: Some("Mounted directory reachable".into()),
-            },
-            Ok(_) => HubProbeSnapshot {
-                status: HubHealthStatus::Degraded,
-                probed_at_ms: now_millis(),
-                latency_ms: Some(started.elapsed().as_millis() as u64),
-                http_status: None,
-                detail: Some("Mount path exists but is not a directory".into()),
-            },
-            Err(_) => HubProbeSnapshot {
-                status: HubHealthStatus::Offline,
-                probed_at_ms: now_millis(),
-                latency_ms: Some(started.elapsed().as_millis() as u64),
-                http_status: None,
-                detail: Some("Mount path not currently mounted or accessible".into()),
-            },
-        }
-    } else {
-        HubProbeSnapshot {
-            status: HubHealthStatus::Ready,
-            probed_at_ms: now_millis(),
-            latency_ms: None,
-            http_status: None,
-            detail: Some(
-                "Registered logical resource (no HTTP endpoint or local mount to probe)".into(),
-            ),
-        }
-    };
+    let probe = cloud_ops::probe_custom_record(routes, owner, &record).await;
 
     record.last_probe = Some(probe.clone());
     record.updated_at_ms = now_millis();
@@ -2989,6 +3117,46 @@ mod tests {
         assert!(matches!(
             match_route(&Method::POST, "/api/v4/resources/hub/items/gdrive-1/probe"),
             Some(HubRoute::ProbeItem(id)) if id == "gdrive-1"
+        ));
+        assert!(matches!(
+            match_route(&Method::GET, "/api/v4/resources/hub/discover"),
+            Some(HubRoute::Discover)
+        ));
+        assert!(matches!(
+            match_route(&Method::POST, "/api/v4/resources/hub/probe-all"),
+            Some(HubRoute::ProbeAll)
+        ));
+        assert!(matches!(
+            match_route(&Method::GET, "/api/v4/resources/hub/items/baidu-1/files"),
+            Some(HubRoute::FilesList(id)) if id == "baidu-1"
+        ));
+        assert!(matches!(
+            match_route(&Method::POST, "/api/v4/resources/hub/items/baidu-1/files/read"),
+            Some(HubRoute::FilesRead(id)) if id == "baidu-1"
+        ));
+        assert!(matches!(
+            match_route(&Method::POST, "/api/v4/resources/hub/items/baidu-1/files/write"),
+            Some(HubRoute::FilesWrite(id)) if id == "baidu-1"
+        ));
+        assert!(claims_mutation(
+            &Method::POST,
+            "/api/v4/resources/hub/probe-all"
+        ));
+        assert!(claims_mutation(
+            &Method::POST,
+            "/api/v4/resources/hub/items/x/files/read"
+        ));
+        assert!(claims_mutation(
+            &Method::POST,
+            "/api/v4/resources/hub/items/x/files/write"
+        ));
+        assert!(!claims_mutation(
+            &Method::GET,
+            "/api/v4/resources/hub/discover"
+        ));
+        assert!(!claims_mutation(
+            &Method::GET,
+            "/api/v4/resources/hub/items/x/files"
         ));
         assert!(match_route(&Method::GET, "/api/v4/resources").is_none());
         assert!(match_route(&Method::GET, "/api/v4/resources/colab").is_none());

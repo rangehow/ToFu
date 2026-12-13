@@ -2037,6 +2037,63 @@ model IDs (rejected: violates `docs/ROUTER.md` R5 — Leads choose `work_class`
 and Rust resolves owner-authorized routes); adding hardcoded numeric score
 weights or retry/cooldown knobs (rejected: violates Standing Principle 5).
 
+## Resource Center 3.0: Native domestic & global cloud drives, 6-pillar catalog, auto-discovery, and unified file browser (2026-12-13)
+
+**Problem.** Users relied on mainstream Chinese and global cloud drives (Baidu
+Netdisk, Quark Drive, Aliyun Drive, 123Pan, Nutstore, AList/OpenList, Aliyun
+OSS / Tencent COS / R2, OneDrive, Dropbox) as well as knowledge bases,
+databases, messaging channels, local LLM servers, and search APIs—yet only
+Google Drive and local POSIX mounts had native browsing and agent storage
+support. Requiring users to install `rclone` or configure FUSE mounts broke
+zero-setup workflows, and custom resources lacked real authenticated quota
+probes, concurrent health sweeps, or zero-config local discovery.
+
+**Decision.**
+- **Pure-Rust native cloud-drive protocol engine (`packages/tofu-resource-fabric/src/cloud_drive.rs`)**:
+  implements 9 native remote drivers under `#![forbid(unsafe_code)]` with zero
+  extra crate dependencies (`BaiduPan` Open API + `BDUSS` web mode, `QuarkPan`,
+  `AliyunDrive`, `Pan123` with `clientID:clientSecret` token exchange, `Alist`
+  aggregating 40+ domestic/global drives, RFC 4918 `WebDav` for Nutstore / NAS /
+  Nextcloud, AWS SigV4 `S3Compat` for OSS/COS/OBS/R2/MinIO/S3, `OneDrive` Graph
+  API, and `Dropbox` API v2). Each driver implements `probe`, `list`, `search`,
+  `stat`, `read`, `write`, and `mkdir` over an abstract `CloudHttpTransport`
+  reused identically by both HTTP routes (`ResourceNetwork`) and resident
+  `tofu-mcp` (`NetworkClient`), obeying `docs/NETWORK.md` proxy/TLS authority.
+- **6-pillar Resource Hub & live subsystem aggregation (`packages/tofu-resource-fabric/src/hub.rs`, `packages/tofu-front-rs/host/src/routes/resources_hub.rs`, `packages/tofu-front-rs/host/src/routes/resources_hub_cloud.rs`)**:
+  expanded `HubCategory` to `nodes`, `compute`, `storage`, `knowledge`,
+  `network`, and `subscriptions`; added 29 curated domestic + global templates
+  with inline setup guides and console links; aggregated Tofu Knowledge Base
+  (`knowledge.catalog`) and Messaging Channels (`channels.v1`) into live hub
+  snapshots.
+- **Five new contracted HTTP APIs (`contracts/api_v1.paths.yaml`)**:
+  `GET /api/v4/resources/hub/discover` (read-only local port/Docker/rclone/sync
+  folder auto-discovery, never auto-registering without owner opt-in),
+  `POST /api/v4/resources/hub/probe-all` (concurrent batch health & quota probe),
+  and `GET /api/v4/resources/hub/items/{item_id}/files`,
+  `POST .../files/read`, `POST .../files/write` (unified native cloud-drive and
+  confined local-mount file APIs).
+- **End-to-end Agent & resident MCP support (`packages/tofu-mcp/src/managed_cloud_drive.rs`, `packages/tofu-core-rs/src/engine/tools/resource_tools/storage.rs`)**:
+  `resource_storage` (`list`, `search`, `read`, `write`, `stat`, `mkdir`)
+  automatically unseals per-owner Fernet credentials (`HUB_SECRET_PURPOSE`) and
+  dispatches native cloud-drive operations through `native_cloud_drive_op` in
+  `tofu-mcp`, while `resource_context.rs` and `resource_brief.rs` expose all
+  connected cloud drives and knowledge resources to every Agent role without
+  leaking credentials or breaking KV cache stability.
+- **Polished Resource Hub UI (`frontend/src/surfaces/resource-hub/`)**:
+  added a searchable, categorized Resource Store (`add-modal.ts`) with inline
+  setup guides, a unified Cloud Drive File Browser (`drive-browser.ts`) with
+  quota bars, breadcrumbs, preview, mkdir/write, and 1-click Chat handoff, a
+  1-click Local Discovery modal (`discover-modal.ts`), Pause/Enable lifecycle
+  controls, batch Probe All, keyboard `/` search shortcut, and collapsible
+  Supply Atlas.
+
+**Alternatives considered.** Shelling out to `rclone` or Python SDKs (rejected:
+violates Rust-only policy and forces external CLI installation); adding separate
+`baidu_pan_*` / `quark_*` agent tools per provider (rejected: violates Standing
+Principle 4 — all cloud drives share one `resource_storage` vocabulary and one
+unified file browser); auto-registering discovered local ports or folders
+silently (rejected: violates "observation is never authorization").
+
 ## Verification and limits
 
 ```sh

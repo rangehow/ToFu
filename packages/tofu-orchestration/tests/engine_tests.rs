@@ -77,7 +77,16 @@ fn control_flow_refuses_effects_and_incomplete_graphs() {
         panic!("expected graph validation diagnostics");
     };
     assert_eq!(inspection["ok"], false);
-    assert!(!inspection["diagnostics"].as_array().unwrap().is_empty());
+    assert!(
+        inspection["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |d| d["code"] == json!("edge.to.unknown_node") && d["path"] == json!("/edges/0/to")
+            ),
+        "expected edge.to.unknown_node diagnostic at /edges/0/to"
+    );
 }
 
 #[test]
@@ -227,12 +236,18 @@ fn linear_role_chain_uses_committed_predecessor_outputs_in_graph_order() {
 
     let mut invalid = definition.clone();
     invalid["nodes"][1]["params"]["tools"] = json!(["write_file"]);
-    assert!(engine_runtime::plan_text_role_chain(&invalid, "").is_err());
+    assert!(matches!(
+        engine_runtime::plan_text_role_chain(&invalid, ""),
+        Err(engine_runtime::ControlFlowRunError::RequiresResidentExecutor)
+    ));
     let mut forward = definition;
     forward["nodes"][3]["params"]["io"] = json!({
         "inputs":[{"name":"review","type":"text","from":"polish.text"}]
     });
-    assert!(engine_runtime::plan_text_role_chain(&forward, "").is_err());
+    assert!(matches!(
+        engine_runtime::plan_text_role_chain(&forward, ""),
+        Err(engine_runtime::ControlFlowRunError::RequiresResidentExecutor)
+    ));
 }
 
 #[test]
@@ -246,7 +261,16 @@ fn builtin_definitions_validate_layout_and_compile_plan() {
 
     let plan = graph::compile_plan(&auto);
     assert_eq!(plan["ok"], json!(true));
-    assert!(plan["steps"].as_array().unwrap().len() >= 4);
+    assert_eq!(
+        plan["steps"],
+        json!([
+            {"node_id": "start", "kind": "start", "action": "start"},
+            {"node_id": "loop", "kind": "loop", "action": "loop"},
+            {"node_id": "worker", "role": "worker", "action": "run-agent"},
+            {"node_id": "vu", "role": "virtual_user", "action": "run-agent"},
+            {"node_id": "loop", "action": "loop-back"},
+        ])
+    );
 
     let fanout = specs::build_fanout_definition("Fan-out", "standard", "standard");
     assert!(graph::has_definition_layout(&fanout));
@@ -408,7 +432,13 @@ fn contracts_precondition_and_endpoint_validation() {
         contracts::parse_definition_write_precondition(Some(&json!("W/\"42\""))).unwrap(),
         42
     );
-    assert!(contracts::parse_definition_write_precondition(Some(&json!("\"abc\""))).is_err());
+    assert_eq!(
+        contracts::parse_definition_write_precondition(Some(&json!("\"abc\""))),
+        Err((
+            "If-Match must be a quoted updatedAt integer".to_string(),
+            "If-Match".to_string(),
+        ))
+    );
     assert_eq!(
         contracts::definition_write_version_token(&json!(42)).unwrap(),
         "\"42\""
@@ -623,16 +653,19 @@ fn chat_flow_adapter_state_machine_and_replay_conflict() {
     // Conflicting replay fails closed
     let mut bad_ev = complete_ev.clone();
     bad_ev["outputProjection"]["content"] = json!("tampered");
-    let conflict = chat_projection::adapter_on_event(
+    let conflict_err = chat_projection::adapter_on_event(
         &r2["state"],
         &bad_ev,
         "2026-12-02T00:00:03",
         "",
         None,
         &["inv-42".to_string()],
+    )
+    .expect_err("conflicting child replay must fail closed");
+    assert_eq!(
+        conflict_err,
+        "Conflicting Flow child accounting/output replay"
     );
-    assert!(conflict.is_err());
-    assert!(conflict.unwrap_err().contains("Conflicting Flow child"));
 }
 
 #[test]
@@ -691,8 +724,15 @@ fn journal_segment_reading_completion_binding_and_frontier_dominance() {
     assert_eq!(segs.len(), 1);
     let parsed = journal::read_journal_segment(&segs[0], &defn, "seed", None).unwrap();
     assert_eq!(parsed["ready"], json!(true));
-    assert!(parsed["records"]["k1"].is_object());
-    assert!(parsed["pending"].as_object().unwrap().is_empty());
+    assert_eq!(
+        parsed["records"]["k1"],
+        json!({
+            "kind": "human",
+            "input_hash": "a".repeat(64),
+            "result": {"context": "ok", "aborted": false},
+        })
+    );
+    assert_eq!(parsed["pending"], json!({}));
 
     let snaps = vec![
         json!({"complete": true, "settled": true, "tokens": 10, "tool_calls": 1, "model_ordinal": 1, "tool_ordinal": 1}),
@@ -702,7 +742,10 @@ fn journal_segment_reading_completion_binding_and_frontier_dominance() {
         journal::select_recovery_account_frontier(&snaps, None, false, true).unwrap(),
         Some(1)
     );
-    assert!(journal::select_recovery_account_frontier(&snaps, Some(0), false, true).is_err());
+    assert_eq!(
+        journal::select_recovery_account_frontier(&snaps, Some(0), false, true),
+        Err("Goal whole-account frontier is older than its completed receipts".to_string())
+    );
 }
 
 #[test]

@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use crate::util::{is_truthy, value_to_py_str};
 
-use super::truncate_ellipsis;
+use super::{short_url, truncate_ellipsis};
 
 const MCP_RESOURCE_KEYS: &[&str] = &[
     "file_path",
@@ -135,6 +135,7 @@ fn render_mcp_arg(key: &str, val: &Value) -> String {
     let mut s = match key {
         "project_id" => short_project_id(trimmed),
         "doc" => short_doc_id(val),
+        "url" => short_url(trimmed, MCP_SEG_MAX),
         "job_id" | "app_id" | "appid" | "pod_name" => short_job_id(trimmed),
         "job_ids" | "ids" => {
             let parts: Vec<String> = trimmed

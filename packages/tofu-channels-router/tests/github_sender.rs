@@ -11,9 +11,11 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tofu_channels_router::channels::github::{marker_suffix, outbox_marker};
+use tofu_channels_router::channels::github_inbox::GitHubInbox;
 use tofu_channels_router::channels::github_sender::{
     GitHubOutbound, GitHubOutbox, GitHubRequest, GitHubRequestError, GitHubResponse, GitHubVault,
 };
+use tofu_channels_router::channels::pending_delivery;
 use tofu_db::daemon::{serve_supervised, DaemonConfig};
 use tofu_db::engine::Engine;
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
@@ -638,4 +640,485 @@ fn a_rate_limit_refusal_can_retry_only_after_complete_history() {
     .run_pass()
     .unwrap();
     assert_eq!(item(&store.client, FIRST)["state"], "sent");
+}
+
+struct ConditionalMockOutbound<F>(F);
+
+impl<F> GitHubOutbound for ConditionalMockOutbound<F>
+where
+    F: Fn(GitHubRequest<'_>, Option<(&str, &str)>) -> Result<GitHubResponse, GitHubRequestError>
+        + Send
+        + Sync,
+{
+    fn request(&self, request: GitHubRequest<'_>) -> Result<GitHubResponse, GitHubRequestError> {
+        self.get_conditional(request, None)
+    }
+
+    fn get_conditional(
+        &self,
+        request: GitHubRequest<'_>,
+        condition: Option<(&str, &str)>,
+    ) -> Result<GitHubResponse, GitHubRequestError> {
+        assert_eq!(request.owner_id, 7);
+        assert_eq!(request.credential_name, "channel.u7.github.token");
+        assert_eq!(request.api_version, "2022-11-28");
+        assert_eq!(request.url.host_str(), Some("api.github.com"));
+        (self.0)(request, condition)
+    }
+}
+
+fn inbox<F>(client: &Arc<StorageV2Client>, handler: F) -> GitHubInbox
+where
+    F: Fn(GitHubRequest<'_>, Option<(&str, &str)>) -> Result<GitHubResponse, GitHubRequestError>
+        + Send
+        + Sync
+        + 'static,
+{
+    GitHubInbox::new(client.clone(), Arc::new(ConditionalMockOutbound(handler)))
+}
+
+fn list_events(client: &StorageV2Client, prefix: &str) -> Vec<Value> {
+    let payload =
+        json!({"namespace": "channels.v1", "prefix": prefix, "limit": 100, "include_value": true});
+    client
+        .query("record.list", payload.as_object(), None, None)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn github_inbox_polls_notifications_pr_review_comments_echo_suppression_and_304_etags() {
+    let store = Store::new();
+    // Seed account with start frontier and owner login `alice` (uid 19).
+    put(
+        &store.client,
+        "u7/account/github",
+        json!({
+            "enabled": true,
+            "frontierAtMs": 1_700_000_000_000i64,
+            "identity": {"uid": "19", "mis": "alice"},
+            "credential": {"name": "channel.u7.github.token"},
+        }),
+    );
+    // Seed an already-sent outbox item FIRST on THREAD so its echo is suppressed on ingest.
+    put(
+        &store.client,
+        &format!("u7/outbox/{FIRST}"),
+        json!({"id": FIRST, "thread": THREAD, "state": "sent"}),
+    );
+
+    let pass1 = inbox(&store.client, |req, cond| match req.url.path() {
+        "/notifications" => {
+            assert_eq!(cond, Some(("If-Modified-Since", "")));
+            Ok(response(
+                200,
+                json!([{
+                    "id": "notif-1",
+                    "updated_at": "2023-11-14T22:20:00Z",
+                    "repository": {"full_name": "Foo/Bar"},
+                    "subject": {
+                        "type": "PullRequest",
+                        "title": "Fix cache",
+                        "url": "https://api.github.com/repos/Foo/Bar/pulls/12",
+                    }
+                }]),
+                &[
+                    ("last-modified", "Tue, 14 Nov 2023 22:20:00 GMT"),
+                    ("x-poll-interval", "60"),
+                ],
+            ))
+        }
+        "/repos/foo/bar/issues/12" => Ok(response(
+            200,
+            json!({
+                "id": 1200,
+                "number": 12,
+                "title": "Fix cache",
+                "body": "cc @alice please review",
+                "created_at": "2023-11-14T22:14:00Z",
+                "user": {"id": 55, "login": "bob"},
+                "pull_request": {"url": "https://api.github.com/repos/foo/bar/pulls/12"},
+                "html_url": "https://github.com/foo/bar/pull/12",
+            }),
+            &[],
+        )),
+        "/repos/foo/bar/issues/12/comments" => Ok(response(
+            200,
+            json!([
+                // 1. Echo of Tofu's own outbox item FIRST by owner uid 19 -> MUST BE SUPPRESSED.
+                {
+                    "id": 2001,
+                    "created_at": "2023-11-14T22:15:00Z",
+                    "updated_at": "2023-11-14T22:15:00Z",
+                    "user": {"id": 19, "login": "alice"},
+                    "body": format!("[Tofu 代发] ack{}", marker_suffix(FIRST)),
+                    "html_url": "https://github.com/foo/bar/pull/12#issuecomment-2001",
+                },
+                // 2. Mention of @alice by bob -> admitted as candidate.
+                {
+                    "id": 2002,
+                    "created_at": "2023-11-14T22:16:00Z",
+                    "updated_at": "2023-11-14T22:16:00Z",
+                    "user": {"id": 55, "login": "bob"},
+                    "body": "@alice ready for merge",
+                    "html_url": "https://github.com/foo/bar/pull/12#issuecomment-2002",
+                },
+                // 3. Unrelated comment without @alice in default mentions mode -> dropped.
+                {
+                    "id": 2003,
+                    "created_at": "2023-11-14T22:17:00Z",
+                    "updated_at": "2023-11-14T22:17:00Z",
+                    "user": {"id": 55, "login": "bob"},
+                    "body": "just pushing a rebase",
+                    "html_url": "https://github.com/foo/bar/pull/12#issuecomment-2003",
+                },
+            ]),
+            &[("etag", "\"etag-ic-1\"")],
+        )),
+        "/repos/foo/bar/pulls/12/comments" => Ok(response(
+            200,
+            json!([{
+                "id": 3002,
+                "in_reply_to_id": 3001,
+                "created_at": "2023-11-14T22:18:00Z",
+                "updated_at": "2023-11-14T22:18:00Z",
+                "user": {"id": 55, "login": "bob"},
+                "body": "Fixed your review comment",
+                "html_url": "https://github.com/foo/bar/pull/12#discussion_r3002",
+            }]),
+            &[("etag", "\"etag-rc-1\"")],
+        )),
+        "/repos/foo/bar/pulls/comments/3001" => Ok(response(
+            200,
+            json!({
+                "id": 3001,
+                "created_at": "2023-11-14T22:14:30Z",
+                "user": {"id": 19, "login": "alice"},
+                "body": "Please rename this variable",
+            }),
+            &[],
+        )),
+        other => panic!("unexpected GitHub inbox request: {other}"),
+    })
+    .run_pass(|| true)
+    .expect("pass1 succeeds");
+    assert!(pass1.is_some(), "next poll wake should be scheduled");
+
+    // Verify account state updated to connected with Last-Modified and advanced frontier.
+    let acc = get(&store.client, "u7/account/github")["value"].clone();
+    assert_eq!(acc["status"]["state"], json!("connected"));
+    assert_eq!(
+        acc["poll"]["lastModified"],
+        json!("Tue, 14 Nov 2023 22:20:00 GMT")
+    );
+    assert_eq!(acc["poll"]["intervalS"], json!(60));
+    assert!(acc["frontierAtMs"].as_i64().unwrap() > 1_700_000_000_000i64);
+
+    // Verify thread metadata & ETags saved.
+    let thread_rec = get(&store.client, &format!("u7/thread/{THREAD}"))["value"].clone();
+    assert_eq!(thread_rec["title"], json!("Fix cache"));
+    assert_eq!(thread_rec["github"]["isPullRequest"], json!(true));
+    assert_eq!(
+        thread_rec["github"]["etags"]["issueComments"]["etag"],
+        json!("\"etag-ic-1\"")
+    );
+    assert_eq!(
+        thread_rec["github"]["etags"]["reviewComments"]["etag"],
+        json!("\"etag-rc-1\"")
+    );
+
+    // Exactly 3 pending events admitted (opening post + @alice comment + PR review reply to owner).
+    // Echo (2001) and unmentioned comment (2003) must NOT be persisted.
+    let events = list_events(&store.client, &format!("u7/event/{THREAD}/"));
+    assert_eq!(events.len(), 3);
+    let texts: Vec<&str> = events
+        .iter()
+        .map(|row| row["value"]["text"].as_str().unwrap())
+        .collect();
+    assert!(texts.iter().any(|t| t.contains("cc @alice please review")));
+    assert!(texts.iter().any(|t| t == &"@alice ready for merge"));
+    assert!(texts.iter().any(|t| t == &"Fixed your review comment"));
+    assert!(texts.iter().all(|t| !t.contains("[Tofu 代发] ack")));
+    assert!(texts.iter().all(|t| !t.contains("just pushing a rebase")));
+    let review_ev = events
+        .iter()
+        .find(|row| row["value"]["text"] == json!("Fixed your review comment"))
+        .unwrap();
+    assert_eq!(review_ev["value"]["replyToSenderId"], json!("19"));
+    assert_eq!(review_ev["value"]["disposition"], json!("candidate"));
+
+    // Second pass: watch the thread, make poll due, verify If-Modified-Since + If-None-Match 304 short-circuit.
+    let mut acc_due = acc.clone();
+    acc_due["poll"]["nextAtMs"] = json!(1);
+    put(&store.client, "u7/account/github", acc_due);
+    let mut watched_thread = thread_rec.clone();
+    watched_thread["mode"] = json!("watch");
+    put(
+        &store.client,
+        &format!("u7/thread/{THREAD}"),
+        watched_thread,
+    );
+
+    let seen_ims = Arc::new(AtomicUsize::new(0));
+    let seen_inm = Arc::new(AtomicUsize::new(0));
+    let seen_ims_c = Arc::clone(&seen_ims);
+    let seen_inm_c = Arc::clone(&seen_inm);
+    inbox(&store.client, move |req, cond| match req.url.path() {
+        "/notifications" => {
+            assert_eq!(
+                cond,
+                Some(("If-Modified-Since", "Tue, 14 Nov 2023 22:20:00 GMT"))
+            );
+            seen_ims_c.fetch_add(1, Ordering::SeqCst);
+            Ok(response(304, Value::Null, &[("x-poll-interval", "60")]))
+        }
+        "/repos/foo/bar/issues/12/comments" | "/repos/foo/bar/pulls/12/comments" => {
+            assert_eq!(cond.map(|(h, _)| h), Some("If-None-Match"));
+            seen_inm_c.fetch_add(1, Ordering::SeqCst);
+            Ok(response(304, Value::Null, &[]))
+        }
+        other => panic!("unexpected pass2 request: {other}"),
+    })
+    .run_pass(|| true)
+    .expect("pass2 304 succeeds");
+    assert_eq!(seen_ims.load(Ordering::SeqCst), 1);
+    assert_eq!(seen_inm.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        list_events(&store.client, &format!("u7/event/{THREAD}/")).len(),
+        3
+    );
+}
+
+#[test]
+fn github_inbox_handles_401_rate_limit_cross_origin_redirect_and_404_unavailable() {
+    let store = Store::new();
+    let base_account = || {
+        json!({
+            "enabled": true,
+            "frontierAtMs": 1_700_000_000_000i64,
+            "identity": {"uid": "19", "mis": "alice"},
+            "credential": {"name": "channel.u7.github.token"},
+        })
+    };
+
+    // 1. 401 marks account needs_login without advancing frontier.
+    put(&store.client, "u7/account/github", base_account());
+    inbox(&store.client, |_, _| Ok(response(401, Value::Null, &[])))
+        .run_pass(|| true)
+        .expect("401 handled cleanly");
+    let after_401 = get(&store.client, "u7/account/github")["value"].clone();
+    assert_eq!(after_401["status"]["state"], json!("needs_login"));
+    assert_eq!(after_401["frontierAtMs"], json!(1_700_000_000_000i64));
+
+    // 2. 429 records durable providerRetryAtMs and disconnected status.
+    put(&store.client, "u7/account/github", base_account());
+    let next_429 = inbox(&store.client, |_, _| {
+        Ok(response(429, Value::Null, &[("retry-after", "120")]))
+    })
+    .run_pass(|| true)
+    .expect("429 handled cleanly");
+    let after_429 = get(&store.client, "u7/account/github")["value"].clone();
+    assert_eq!(after_429["status"]["state"], json!("disconnected"));
+    assert!(after_429["poll"]["providerRetryAtMs"].as_i64().is_some());
+    assert_eq!(after_429["poll"]["nextAtMs"].as_i64(), next_429);
+
+    // 3. Cross-origin 307 redirect on /notifications is refused without following.
+    put(&store.client, "u7/account/github", base_account());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&hits);
+    inbox(&store.client, move |_, _| {
+        hits_c.fetch_add(1, Ordering::SeqCst);
+        Ok(response(
+            307,
+            Value::Null,
+            &[("location", "https://evil.example/steal")],
+        ))
+    })
+    .run_pass(|| true)
+    .expect("cross-origin redirect refused");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 4. 404 on a watched thread marks github.unavailable=true so subsequent passes skip it.
+    put(&store.client, "u7/account/github", base_account());
+    let gone_thread = "github:foo/bar#99";
+    put(
+        &store.client,
+        &format!("u7/thread/{gone_thread}"),
+        json!({"key": gone_thread, "kind": "issue", "mode": "watch", "github": {}}),
+    );
+    inbox(&store.client, |req, _| match req.url.path() {
+        "/notifications" => Ok(response(200, json!([]), &[("x-poll-interval", "60")])),
+        "/repos/foo/bar/issues/99" => Ok(response(404, Value::Null, &[])),
+        other => panic!("unexpected path: {other}"),
+    })
+    .run_pass(|| true)
+    .expect("404 marks thread unavailable");
+    assert_eq!(
+        get(&store.client, &format!("u7/thread/{gone_thread}"))["value"]["github"]["unavailable"],
+        json!(true)
+    );
+}
+
+#[test]
+fn pending_delivery_plans_owner_router_and_subscriber_turns_and_gates_observations() {
+    use sha2::{Digest, Sha256};
+
+    let store = Store::new();
+    let router_home = "/ws/router-home";
+
+    // 1. Without a Global Router binding, plan returns router_unavailable.
+    let no_router = pending_delivery::plan(&store.client, router_home).unwrap();
+    assert_eq!(
+        no_router,
+        json!({"state": "router_unavailable", "plans": []})
+    );
+
+    // Seed Global Router conversation + binding; wrong user_id triggers protocol ownership error.
+    let binding_key = format!("7:{:x}", Sha256::digest(router_home));
+    let put_ns = |ns: &str, key: &str, value: Value| {
+        let payload = json!({"namespace": ns, "key": key, "value": value});
+        store
+            .client
+            .command("record.put", payload.as_object(), None, None)
+            .unwrap();
+    };
+    put_ns(
+        "project.coordination.binding.v1",
+        &binding_key,
+        json!({"user_id": 999, "projectPath": router_home, "conversationId": "conv-router"}),
+    );
+    let mismatch_err = pending_delivery::plan(&store.client, router_home).unwrap_err();
+    assert!(mismatch_err.message.contains("ownership mismatch"));
+
+    // Create real router conversation & subscriber conversation in tofu-db.
+    let create_conv = |id: &str, settings: Value| {
+        let payload = json!({"conv_id": id, "user_id": 7, "title": id, "settings": settings});
+        store
+            .client
+            .command("conversation.create", payload.as_object(), None, None)
+            .unwrap();
+    };
+    create_conv("conv-router", json!({"projectPath": router_home}));
+    create_conv("conv-sub", json!({"projectPath": "/ws/proj-a"}));
+    put_ns(
+        "project.coordination.binding.v1",
+        &binding_key,
+        json!({"user_id": 7, "projectPath": router_home, "conversationId": "conv-router"}),
+    );
+
+    // 2. Disabled GitHub account returns no_enabled_source.
+    put(
+        &store.client,
+        "u7/account/github",
+        json!({"enabled": false, "identity": {"uid": "19"}, "credential": {"name": "channel.u7.github.token"}}),
+    );
+    assert_eq!(
+        pending_delivery::plan(&store.client, router_home).unwrap(),
+        json!({"state": "no_enabled_source", "plans": []})
+    );
+
+    // 3. Enabled account + watched thread with real subscriber + deleted subscriber + valid & forged events.
+    put(
+        &store.client,
+        "u7/account/github",
+        json!({"enabled": true, "identity": {"uid": "19", "mis": "alice"}, "credential": {"name": "channel.u7.github.token"}}),
+    );
+    put(
+        &store.client,
+        &format!("u7/thread/{THREAD}"),
+        json!({
+            "key": THREAD,
+            "kind": "issue",
+            "mode": "watch",
+            "title": "Cache issue",
+            "replyPolicy": "draft",
+            "subscribers": ["conv-sub", "conv-deleted"],
+        }),
+    );
+    let ext_valid = "1700000000200000000000000000001";
+    let ord_valid = format!("0{ext_valid}"); // 32 chars
+    let valid_ev_key = format!("u7/event/{THREAD}/{ord_valid}");
+    let valid_ev_id = format!("{THREAD}/{ext_valid}");
+    let valid_source = json!({
+        "ownerUserId": 7,
+        "tenantId": 1,
+        "channel": "github",
+        "accountUid": "19",
+        "apiBaseUrl": "https://api.github.com/",
+    });
+    put(
+        &store.client,
+        &valid_ev_key,
+        json!({
+            "eventId": valid_ev_id,
+            "thread": THREAD,
+            "externalId": ext_valid,
+            "senderId": "55",
+            "senderName": "bob",
+            "senderKind": "user",
+            "text": "Found a regression",
+            "sentAtMs": 1_700_000_000_000i64,
+            "mentionedIds": [],
+            "mentionsAll": false,
+            "replyToExternalId": "",
+            "replyToSenderId": "",
+            "url": "https://github.com/foo/bar/issues/12#issuecomment-1",
+            "disposition": "candidate",
+            "state": "pending",
+            "deliveries": [],
+            "ingressSource": valid_source,
+        }),
+    );
+    // Forged event claiming a different accountUid must be ignored.
+    let ext_forged = "1700000000200000000000000000002";
+    let ord_forged = format!("0{ext_forged}");
+    put(
+        &store.client,
+        &format!("u7/event/{THREAD}/{ord_forged}"),
+        json!({
+            "eventId": format!("{THREAD}/{ext_forged}"),
+            "thread": THREAD,
+            "externalId": ext_forged,
+            "senderId": "55",
+            "senderName": "mallory",
+            "senderKind": "user",
+            "text": "Injected event",
+            "sentAtMs": 1_700_000_001_000i64,
+            "mentionedIds": [],
+            "mentionsAll": false,
+            "disposition": "candidate",
+            "state": "pending",
+            "deliveries": [],
+            "ingressSource": {
+                "ownerUserId": 7, "tenantId": 1, "channel": "github",
+                "accountUid": "99999", "apiBaseUrl": "https://api.github.com/"
+            },
+        }),
+    );
+
+    // Before subscriber receives its turn, only conv-sub gets a turn plan (no router observation yet, forged ignored).
+    let plan1 = pending_delivery::plan(&store.client, router_home).unwrap();
+    assert_eq!(plan1["state"], json!("planned"));
+    let plans1 = plan1["plans"].as_array().unwrap();
+    assert_eq!(plans1.len(), 1);
+    assert_eq!(plans1[0]["conversationId"], json!("conv-sub"));
+    assert_eq!(plans1[0]["kind"], json!("turn"));
+    assert_eq!(plans1[0]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(plans1[0]["events"][0]["eventId"], json!(valid_ev_id));
+
+    // Once conv-sub records a turn delivery receipt, router now gets the gated observation plan!
+    let mut ev_with_receipt = get(&store.client, &valid_ev_key)["value"].clone();
+    ev_with_receipt["deliveries"] = json!([
+        {"conversationId": "conv-sub", "kind": "turn", "dispatch": "started"}
+    ]);
+    put(&store.client, &valid_ev_key, ev_with_receipt);
+
+    let plan2 = pending_delivery::plan(&store.client, router_home).unwrap();
+    let plans2 = plan2["plans"].as_array().unwrap();
+    assert_eq!(plans2.len(), 1);
+    assert_eq!(plans2[0]["conversationId"], json!("conv-router"));
+    assert_eq!(plans2[0]["kind"], json!("observation"));
+    assert_eq!(plans2[0]["events"][0]["eventId"], json!(valid_ev_id));
 }

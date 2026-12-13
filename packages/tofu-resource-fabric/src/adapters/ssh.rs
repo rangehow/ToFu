@@ -1206,10 +1206,15 @@ mod tests {
     #[test]
     fn a_path_outside_the_registered_root_is_refused() {
         let root = RootPath::parse("/projects/backend").unwrap();
-        assert!(checked_path(&root, "/projects/backend/src/main.py").is_ok());
-        assert!(checked_path(&root, "/projects/frontend/src/main.ts").is_err());
-        assert!(checked_path(&root, "/projects/backend-evil/main.py").is_err());
-        assert!(checked_path(&root, "/projects/backend/../etc/passwd").is_err());
+        assert_eq!(checked_path(&root, "/projects/backend/src/main.py"), Ok(()));
+        for bad in [
+            "/projects/frontend/src/main.ts",
+            "/projects/backend-evil/main.py",
+            "/projects/backend/../etc/passwd",
+        ] {
+            let err = checked_path(&root, bad).expect_err(&format!("{bad} must be refused"));
+            assert_eq!(err.code, codes::PATH_ESCAPE, "{bad}");
+        }
     }
 
     #[cfg(unix)]

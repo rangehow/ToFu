@@ -271,6 +271,7 @@ pub struct NativeRoutes {
     knowledge_enrichment_wake: Option<(i64, Arc<tokio::sync::Notify>)>,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
     gdrive_transport: Option<Arc<dyn gdrive::GdriveTransport>>,
+    cloud_drive_transport: Option<Arc<dyn resources_hub::CloudDriveTransport>>,
     remote_access_supervisor: Option<Arc<remote_access::RemoteAccessSupervisor>>,
     cloudflared_installer: Option<Arc<remote_access::CloudflaredInstaller>>,
     oauth_reachability: Option<Arc<dyn oauth_reachability::OAuthReachability>>,
@@ -352,6 +353,7 @@ impl NativeRoutes {
             knowledge_enrichment_wake: None,
             colab_transport: None,
             gdrive_transport: None,
+            cloud_drive_transport: None,
             remote_access_supervisor: None,
             cloudflared_installer: None,
             oauth_reachability: None,
@@ -567,6 +569,20 @@ impl NativeRoutes {
 
     pub fn gdrive_transport(&self) -> Option<Arc<dyn gdrive::GdriveTransport>> {
         self.gdrive_transport.clone()
+    }
+
+    pub fn with_cloud_drive_transport(
+        mut self: Arc<Self>,
+        transport: Arc<dyn resources_hub::CloudDriveTransport>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("Cloud drive transport attaches before routes are shared")
+            .cloud_drive_transport = Some(transport);
+        self
+    }
+
+    pub fn cloud_drive_transport(&self) -> Option<Arc<dyn resources_hub::CloudDriveTransport>> {
+        self.cloud_drive_transport.clone()
     }
 
     pub fn with_remote_access_supervisor(

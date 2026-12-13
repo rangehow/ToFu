@@ -37,6 +37,65 @@ pub fn build_verified_tool_image(mime: &'static str, bytes: Vec<u8>) -> MessageI
     MessageImage::verified(reference, mime, bytes)
 }
 
+/// Normalize a vision-supported image MIME type into its canonical static slice.
+pub(crate) fn canonical_vision_image_mime(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "image/png" | "png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" | "jpeg" | "jpg" => Some("image/jpeg"),
+        "image/webp" | "webp" => Some("image/webp"),
+        "image/gif" | "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+/// Decode base64 image bytes of any size into a verified [`MessageImage`] for
+/// staging into `ProductionToolPort::stage_tool_image`.
+pub(crate) fn decode_staged_image(mime: &str, base64_data: &str) -> Option<(MessageImage, usize)> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let static_mime = canonical_vision_image_mime(mime)?;
+    let trimmed = base64_data.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let decoded = STANDARD.decode(trimmed).or_else(|_| {
+        let compact: String = trimmed
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        STANDARD.decode(compact)
+    });
+    let bytes = decoded.ok().filter(|b| !b.is_empty())?;
+    let byte_len = bytes.len();
+    Some((build_verified_tool_image(static_mime, bytes), byte_len))
+}
+
+/// Decode a `data:<mime>;base64,<payload>` URL (or raw base64 payload with a
+/// fallback format hint such as `"png"`/`"jpeg"`/`"webp"`) into a verified
+/// [`MessageImage`].
+pub(crate) fn decode_data_url_image(
+    data_url: &str,
+    fallback_format: &str,
+) -> Option<(MessageImage, &'static str, usize)> {
+    let trimmed = data_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (mime_hint, b64) = if let Some(rest) = trimmed
+        .strip_prefix("data:")
+        .or_else(|| trimmed.strip_prefix("DATA:"))
+    {
+        let (meta, payload) = rest.split_once(',')?;
+        let mime = meta.split(';').next().unwrap_or(fallback_format).trim();
+        (mime, payload)
+    } else {
+        (fallback_format, trimmed)
+    };
+    let static_mime = canonical_vision_image_mime(mime_hint)
+        .or_else(|| canonical_vision_image_mime(fallback_format))?;
+    let (image, byte_len) = decode_staged_image(static_mime, b64)?;
+    Some((image, static_mime, byte_len))
+}
+
 fn resolve_read_path(
     workspace: &Path,
     extra_roots: &[PathBuf],

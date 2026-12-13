@@ -119,6 +119,268 @@ pub trait ScheduledSummarySource: Send + Sync {
     fn end_reply_retry(&self) {}
 }
 
+/// Streaming zero-allocation calibrated token estimator shared by
+/// [`estimate_text_tokens`] and [`estimate_tool_schemas_tokens`].
+///
+/// Scans raw UTF-8 bytes directly using a single `u128` bitmask to track
+/// distinct ASCII characters inside dense base64-like runs (`run_len >= 40`
+/// and `>= 16` distinct characters).
+#[derive(Default)]
+struct TextTokenEstimator {
+    ascii_chars: u64,
+    non_ascii_chars: u64,
+    dense_chars: u64,
+    run_len: u64,
+    seen_mask: u128,
+}
+
+impl TextTokenEstimator {
+    #[inline]
+    fn flush_run(&mut self) {
+        if self.run_len >= 40 && self.seen_mask.count_ones() >= 16 {
+            self.dense_chars += self.run_len;
+        }
+        self.run_len = 0;
+        self.seen_mask = 0;
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if b < 0x80 {
+                self.ascii_chars += 1;
+                if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=') {
+                    self.seen_mask |= 1u128 << b;
+                    self.run_len += 1;
+                } else if self.run_len > 0 {
+                    self.flush_run();
+                }
+            } else {
+                // In valid UTF-8, continuation bytes match `0b10xx_xxxx`; every
+                // non-ASCII scalar has exactly one lead byte `(b & 0xC0) != 0x80`.
+                if (b & 0xC0) != 0x80 {
+                    self.non_ascii_chars += 1;
+                }
+                if self.run_len > 0 {
+                    self.flush_run();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn finish(mut self) -> u64 {
+        if self.ascii_chars == 0 && self.non_ascii_chars == 0 {
+            return 0;
+        }
+        if self.run_len > 0 {
+            self.flush_run();
+        }
+        let plain_ascii = self.ascii_chars.saturating_sub(self.dense_chars);
+        let ascii_tok = plain_ascii.div_ceil(4);
+        let non_ascii_tok = (self.non_ascii_chars * 3).div_ceil(2);
+        (ascii_tok + non_ascii_tok + self.dense_chars).max(1)
+    }
+}
+
+impl std::io::Write for TextTokenEstimator {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.push_bytes(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Official OpenAI high-detail vision tile pricing parameters (2048px box,
+/// 768px shortest side, 512px tiles, 85 base + 170 per tile).
+const OPENAI_VISION_MAX_BOX_PX: f64 = 2048.0;
+const OPENAI_VISION_SHORT_SIDE_PX: f64 = 768.0;
+const OPENAI_VISION_TILE_PX: f64 = 512.0;
+const OPENAI_VISION_BASE_TOKENS: u64 = tofu_compaction::common::IMAGE_TOKENS_LOW as u64;
+const OPENAI_VISION_TILE_TOKENS: u64 = 170;
+/// Official Google Gemini 1fps video+audio token rate (~263 tokens/sec).
+const GEMINI_VIDEO_TOKENS_PER_SEC: u64 = 263;
+
+fn image_dimensions_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    let size = if bytes.len() >= 24
+        && &bytes[..8] == b"\x89PNG\r\n\x1a\n"
+        && &bytes[12..16] == b"IHDR"
+    {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        Some((w, h))
+    } else if bytes.len() >= 10 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        Some((w, h))
+    } else if bytes.len() >= 30 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        match &bytes[12..16] {
+            b"VP8X" => {
+                let w =
+                    1 + (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
+                let h =
+                    1 + (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+                Some((w, h))
+            }
+            b"VP8L" => {
+                let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+                Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+            }
+            b"VP8 " => {
+                let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+                let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+                Some((w, h))
+            }
+            _ => None,
+        }
+    } else if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut offset = 2usize;
+        let mut found = None;
+        while offset + 4 <= bytes.len() {
+            if bytes[offset] != 0xFF {
+                break;
+            }
+            let marker = bytes[offset + 1];
+            if marker == 0xFF {
+                offset += 1;
+                continue;
+            }
+            if (0xC0..0xD0).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+                if offset + 9 <= bytes.len() {
+                    let h = u16::from_be_bytes([bytes[offset + 5], bytes[offset + 6]]) as u32;
+                    let w = u16::from_be_bytes([bytes[offset + 7], bytes[offset + 8]]) as u32;
+                    found = Some((w, h));
+                }
+                break;
+            }
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            let length = u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]) as usize;
+            if length < 2 {
+                break;
+            }
+            offset = match offset.checked_add(2 + length) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        found
+    } else {
+        None
+    };
+    size.filter(|&(w, h)| w > 0 && h > 0)
+}
+
+fn estimate_image_tokens(img: &super::types::MessageImage) -> u64 {
+    let Some(bytes) = img.bytes() else {
+        return tofu_compaction::common::IMAGE_TOKENS_DEFAULT as u64;
+    };
+    let Some((w, h)) = image_dimensions_from_bytes(bytes) else {
+        return tofu_compaction::common::IMAGE_TOKENS_DEFAULT as u64;
+    };
+    let mut wf = w as f64;
+    let mut hf = h as f64;
+    let max_edge = wf.max(hf);
+    if max_edge > OPENAI_VISION_MAX_BOX_PX {
+        let scale = OPENAI_VISION_MAX_BOX_PX / max_edge;
+        wf *= scale;
+        hf *= scale;
+    }
+    let min_edge = wf.min(hf);
+    if min_edge > OPENAI_VISION_SHORT_SIDE_PX {
+        let scale = OPENAI_VISION_SHORT_SIDE_PX / min_edge;
+        wf *= scale;
+        hf *= scale;
+    }
+    let tiles_x = (wf / OPENAI_VISION_TILE_PX).ceil().max(1.0) as u64;
+    let tiles_y = (hf / OPENAI_VISION_TILE_PX).ceil().max(1.0) as u64;
+    OPENAI_VISION_BASE_TOKENS
+        .saturating_add(OPENAI_VISION_TILE_TOKENS.saturating_mul(tiles_x.saturating_mul(tiles_y)))
+}
+
+fn mp4_mvhd_duration_secs(bytes: &[u8]) -> Option<u64> {
+    let pos = bytes.windows(4).position(|w| w == b"mvhd")?;
+    let body = bytes.get(pos + 4..)?;
+    let version = *body.first()?;
+    match version {
+        0 => {
+            // version(1)+flags(3)+ctime(4)+mtime(4)+timescale(4)+duration(4) = 20 bytes
+            if body.len() < 20 {
+                return None;
+            }
+            let timescale = u32::from_be_bytes([body[12], body[13], body[14], body[15]]) as u64;
+            let duration = u32::from_be_bytes([body[16], body[17], body[18], body[19]]) as u64;
+            (timescale > 0 && duration > 0).then(|| duration.div_ceil(timescale))
+        }
+        1 => {
+            // version(1)+flags(3)+ctime(8)+mtime(8)+timescale(4)+duration(8) = 32 bytes
+            if body.len() < 32 {
+                return None;
+            }
+            let timescale = u32::from_be_bytes([body[20], body[21], body[22], body[23]]) as u64;
+            let duration = u64::from_be_bytes([
+                body[24], body[25], body[26], body[27], body[28], body[29], body[30], body[31],
+            ]);
+            (timescale > 0 && duration > 0).then(|| duration.div_ceil(timescale))
+        }
+        _ => None,
+    }
+}
+
+fn estimate_video_tokens(video: &super::types::MessageVideo) -> u64 {
+    if let Some(bytes) = video.bytes() {
+        if let Some(secs) = mp4_mvhd_duration_secs(bytes) {
+            return secs.max(1).saturating_mul(GEMINI_VIDEO_TOKENS_PER_SEC);
+        }
+    }
+    tofu_compaction::common::IMAGE_TOKENS_DEFAULT as u64
+}
+
+fn message_token_fingerprint(msg: &Message) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    msg.content.len().hash(&mut h);
+    msg.content.as_ptr().hash(&mut h);
+    msg.images.len().hash(&mut h);
+    for img in &msg.images {
+        img.bytes().map_or(0usize, <[u8]>::len).hash(&mut h);
+    }
+    msg.videos.len().hash(&mut h);
+    for vid in &msg.videos {
+        vid.bytes().map_or(0usize, <[u8]>::len).hash(&mut h);
+    }
+    msg.tool_calls.len().hash(&mut h);
+    for call in &msg.tool_calls {
+        call.name.len().hash(&mut h);
+        call.arguments.len().hash(&mut h);
+    }
+    msg.tool_call_id
+        .as_ref()
+        .map_or(0usize, String::len)
+        .hash(&mut h);
+    msg.reasoning_blocks.len().hash(&mut h);
+    for block in &msg.reasoning_blocks {
+        block.text.as_ref().map_or(0usize, String::len).hash(&mut h);
+        block
+            .signature
+            .as_ref()
+            .map_or(0usize, String::len)
+            .hash(&mut h);
+        block
+            .redacted_data
+            .as_ref()
+            .map_or(0usize, String::len)
+            .hash(&mut h);
+    }
+    h.finish()
+}
+
 /// Calibrated fast token estimator for engine admission: ASCII prose at
 /// roughly chars/4, non-ASCII (CJK) at 1.5 tokens/char, and dense
 /// base64-like runs (long high-entropy alphanumeric runs) at full length
@@ -134,57 +396,49 @@ pub fn estimate_text_tokens(text: &str) -> u64 {
     if text.is_empty() {
         return 0;
     }
-    let mut ascii_chars: u64 = 0;
-    let mut non_ascii_chars: u64 = 0;
-    let mut dense_chars: u64 = 0;
-    let mut run_len: u64 = 0;
-    let mut seen = [false; 128];
-    let mut touched: Vec<u8> = Vec::new();
-    let mut flush_run = |run_len: u64, touched: &mut Vec<u8>, seen: &mut [bool; 128]| {
-        if run_len >= 40 && touched.len() >= 16 {
-            dense_chars += run_len;
-        }
-        for byte in touched.drain(..) {
-            seen[byte as usize] = false;
-        }
-    };
-    for ch in text.chars() {
-        if ch.is_ascii() {
-            ascii_chars += 1;
-        } else {
-            non_ascii_chars += 1;
-        }
-        if ch.is_ascii_alphanumeric() || ch == '+' || ch == '/' || ch == '=' {
-            let byte = ch as u8;
-            if !seen[byte as usize] {
-                seen[byte as usize] = true;
-                touched.push(byte);
-            }
-            run_len += 1;
-        } else if run_len > 0 {
-            flush_run(run_len, &mut touched, &mut seen);
-            run_len = 0;
-        }
-    }
-    if run_len > 0 {
-        flush_run(run_len, &mut touched, &mut seen);
-    }
-    let plain_ascii = ascii_chars.saturating_sub(dense_chars);
-    let ascii_tok = plain_ascii.div_ceil(4);
-    let non_ascii_tok = (non_ascii_chars * 3).div_ceil(2);
-    (ascii_tok + non_ascii_tok + dense_chars).max(1)
+    let mut est = TextTokenEstimator::default();
+    est.push_bytes(text.as_bytes());
+    est.finish()
 }
 
-/// Estimate tokens of one engine [`Message`] including role & tool-call framing overhead.
+/// Estimate tokens of one engine [`Message`] including role, multimodal media
+/// (`images`, `videos`), `reasoning_blocks`, and tool-call framing overhead.
+/// Memoized on [`Message`] so repeated history scans run in O(N_msgs).
 pub fn estimate_message_tokens(msg: &Message) -> u64 {
-    let mut total = 4 + estimate_text_tokens(&msg.content);
-    for call in &msg.tool_calls {
-        total += 8 + estimate_text_tokens(&call.name) + estimate_text_tokens(&call.arguments);
-    }
-    if let Some(ref id) = msg.tool_call_id {
-        total += 2 + estimate_text_tokens(id);
-    }
-    total
+    let fp = message_token_fingerprint(msg);
+    msg.estimated_tokens.get_or_compute(fp, || {
+        let mut total = 4 + estimate_text_tokens(&msg.content);
+        for img in &msg.images {
+            total = total.saturating_add(estimate_image_tokens(img));
+        }
+        for video in &msg.videos {
+            total = total.saturating_add(estimate_video_tokens(video));
+        }
+        for block in &msg.reasoning_blocks {
+            total = total.saturating_add(4);
+            if let Some(ref text) = block.text {
+                total = total.saturating_add(estimate_text_tokens(text));
+            }
+            if let Some(ref sig) = block.signature {
+                total = total.saturating_add((sig.len() as u64).div_ceil(4));
+            }
+            if let Some(ref redacted) = block.redacted_data {
+                total = total.saturating_add((redacted.len() as u64).div_ceil(4));
+            }
+        }
+        for call in &msg.tool_calls {
+            total = total
+                .saturating_add(8)
+                .saturating_add(estimate_text_tokens(&call.name))
+                .saturating_add(estimate_text_tokens(&call.arguments));
+        }
+        if let Some(ref id) = msg.tool_call_id {
+            total = total
+                .saturating_add(2)
+                .saturating_add(estimate_text_tokens(id));
+        }
+        total
+    })
 }
 
 /// Estimate total tokens across a message history.
@@ -196,14 +450,19 @@ pub fn estimate_messages_tokens<M: std::borrow::Borrow<Message>>(messages: &[M])
         + 3
 }
 
-/// Estimate tokens consumed by provider tool schemas.
+/// Estimate tokens consumed by provider tool schemas via a zero-allocation
+/// streaming JSON byte-counting sink.
 pub fn estimate_tool_schemas_tokens(tools: Option<&[Value]>) -> u64 {
     let Some(tools) = tools else {
         return 0;
     };
     tools
         .iter()
-        .map(|t| estimate_text_tokens(&t.to_string()) + 6)
+        .map(|t| {
+            let mut est = TextTokenEstimator::default();
+            let _ = serde_json::to_writer(&mut est, t);
+            est.finish() + 6
+        })
         .sum()
 }
 
@@ -788,6 +1047,186 @@ pub fn enforce_context_before_round(
     }
 }
 
+/// Outcome of one synchronous reactive compaction after the provider rejected
+/// a prompt with [`ProviderOutcome::ContextOverflow`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum OverflowCompaction {
+    /// Compaction durably archived and strictly reduced estimated prompt tokens
+    /// (`tokens_after < tokens_before`), authorizing a single re-dispatch.
+    Shrank {
+        tokens_before: u64,
+        tokens_after: u64,
+        events: Vec<(&'static str, Value)>,
+    },
+    /// Prompt could not be shrunk strictly below `tokens_before` (too few
+    /// protocol units, summary failure, or compacted view was not smaller).
+    Unshrinkable {
+        events: Vec<(&'static str, Value)>,
+    },
+    Cancelled,
+}
+
+/// Perform one synchronous L2 summary compaction in direct response to a
+/// provider `ContextOverflow`, enforcing the strict progress invariant
+/// (`tokens_after < tokens_before`) so the caller never loops without progress.
+#[allow(clippy::too_many_arguments)]
+pub fn compact_after_context_overflow(
+    conversation_id: &str,
+    checklist: Option<&ChecklistSnapshot>,
+    tool_schema_tokens: u64,
+    model: &str,
+    round_num: u32,
+    messages: &mut Vec<std::sync::Arc<Message>>,
+    provider: &dyn ProviderPort,
+    store: &dyn DurableStore,
+    cancel: &CancelToken,
+    summary_usage: &mut Option<Value>,
+) -> OverflowCompaction {
+    if cancel.is_cancelled() {
+        return OverflowCompaction::Cancelled;
+    }
+    restore_checklist(messages, checklist);
+    let tokens_before = estimate_messages_tokens(messages) + tool_schema_tokens;
+    let msg_tokens_before = estimate_messages_tokens(messages);
+    // Keep only a minimal recent tail so at least the oldest unit(s) summarize.
+    let preserve = (msg_tokens_before / 4).max(1);
+    let Some(candidate) = plan_compaction_candidate(messages, preserve, preserve) else {
+        return OverflowCompaction::Unshrinkable { events: Vec::new() };
+    };
+    // Bound the summary prompt strictly below the overflowing prompt size.
+    let summary_input_window = msg_tokens_before.saturating_sub(1).max(64);
+    let prompt = build_summary_prompt(candidate.summary_input(), summary_input_window);
+    if estimate_messages_tokens(&prompt) >= msg_tokens_before {
+        return OverflowCompaction::Unshrinkable { events: Vec::new() };
+    }
+    let summary_req = ProviderRequest::new(model.to_owned(), prompt, round_num, false);
+    let msgs_before = messages.len() as i64;
+    let archive_id = compaction_archive_id(
+        &format!("{conversation_id}:overflow"),
+        round_num,
+        tokens_before,
+    );
+    let ts_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(1_700_000_000);
+    let mut events: Vec<(&'static str, Value)> = vec![(
+        "compaction",
+        json!({
+            "archiveId": archive_id,
+            "convId": conversation_id,
+            "trigger": "context_overflow",
+            "roundNum": i64::from(round_num.saturating_sub(1)),
+            "tokensBefore": tokens_before as i64,
+            "tokensAfter": 0,
+            "tokenCountKind": "estimated",
+            "msgsBefore": msgs_before,
+            "msgsAfter": 0,
+            "model": model,
+            "reason": format!(
+                "provider reported context overflow at estimated {tokens_before} tokens; running reactive L2 compaction"
+            ),
+            "snapshotKind": "pre_compaction_transcript",
+            "ts": ts_secs,
+        }),
+    )];
+
+    let outcome = provider.stream(&summary_req, &mut |_| {}, cancel);
+    if let ProviderOutcome::Completed { usage, .. } = &outcome {
+        if usage.as_object().is_some_and(|fields| !fields.is_empty()) {
+            *summary_usage = Some(usage.clone());
+        }
+    }
+    if cancel.is_cancelled() {
+        return OverflowCompaction::Cancelled;
+    }
+    let verdict = summary_verdict(&outcome);
+    let summary_text = match &verdict {
+        Ok(text) => text.clone(),
+        Err(_) => String::new(),
+    };
+    let mut receipt_obj = serde_json::Map::new();
+    let adoption_res = match candidate.adoption(verdict, checklist) {
+        Ok(pending) => {
+            let candidate_tokens = estimate_messages_tokens(&pending.view) + tool_schema_tokens;
+            let strictly_smaller = candidate_tokens < tokens_before;
+            receipt_obj.insert("format".into(), json!("tofu.compaction-receipt/v1"));
+            receipt_obj.insert("status".into(), json!("completed"));
+            receipt_obj.insert("trigger".into(), json!("context_overflow"));
+            receipt_obj.insert("model".into(), json!(model));
+            receipt_obj.insert("tokensBefore".into(), json!(tokens_before as i64));
+            receipt_obj.insert("tokensAfter".into(), json!(candidate_tokens as i64));
+            receipt_obj.insert("msgsBefore".into(), json!(msgs_before));
+            receipt_obj.insert("msgsAfter".into(), json!(pending.view.len() as i64));
+            let mut archive_doc = pending.archive.clone();
+            if let Some(obj) = archive_doc.as_object_mut() {
+                obj.insert("archiveId".into(), json!(archive_id));
+                obj.insert("trigger".into(), json!("context_overflow"));
+                obj.insert("messages".into(), json!([]));
+                obj.insert("msgsBefore".into(), json!(msgs_before));
+                obj.insert("postMessages".into(), serialize_messages(&pending.view));
+                obj.insert("summary".into(), json!(summary_text));
+                obj.insert("tokensBefore".into(), json!(tokens_before as i64));
+                obj.insert("tokensAfter".into(), json!(candidate_tokens as i64));
+                obj.insert("receipt".into(), Value::Object(receipt_obj.clone()));
+            }
+            let archived = store.save_compaction_archive(&archive_doc);
+            pending.commit(archived, strictly_smaller, messages)
+        }
+        Err(failure) => {
+            let mut failed = super::compaction::failed_attempt_receipt("context_overflow", failure)
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            failed.insert(
+                "schemaVersion".into(),
+                json!(tofu_compaction::receipt::COMPACTION_RECEIPT_SCHEMA_VERSION),
+            );
+            failed.insert("format".into(), json!("tofu.compaction-receipt/v1"));
+            failed.insert("model".into(), json!(model));
+            failed.insert("tokensBefore".into(), json!(tokens_before as i64));
+            failed.insert("tokensAfter".into(), json!(tokens_before as i64));
+            failed.insert("msgsBefore".into(), json!(msgs_before));
+            failed.insert("msgsAfter".into(), json!(msgs_before));
+            receipt_obj = failed;
+            CompactionResult::Kept {
+                failure: Some(failure.code().to_owned()),
+            }
+        }
+    };
+
+    restore_checklist(messages, checklist);
+    let tokens_after = estimate_messages_tokens(messages) + tool_schema_tokens;
+    let reduction_pct =
+        tofu_compaction::common::reduction_pct(tokens_before as i64, tokens_after as i64);
+    events.push((
+        "compaction_done",
+        json!({
+            "archiveId": archive_id,
+            "convId": conversation_id,
+            "trigger": "context_overflow",
+            "tokensBefore": tokens_before as i64,
+            "tokensAfter": tokens_after as i64,
+            "tokenCountKind": "estimated",
+            "msgsBefore": msgs_before,
+            "msgsAfter": messages.len() as i64,
+            "reductionPct": reduction_pct,
+            "roundNum": i64::from(round_num.saturating_sub(1)),
+            "receipt": Value::Object(receipt_obj),
+        }),
+    ));
+
+    if adoption_res == CompactionResult::Adopted && tokens_after < tokens_before {
+        OverflowCompaction::Shrank {
+            tokens_before,
+            tokens_after,
+            events,
+        }
+    } else {
+        OverflowCompaction::Unshrinkable { events }
+    }
+}
+
 fn scheduled_summary_prompt<M: std::borrow::Borrow<Message>>(
     messages: &[M],
     budget: &AdmissionBudget,
@@ -1130,5 +1569,172 @@ mod tests {
             }
             other => panic!("expected admitted compaction, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bitmask_text_estimator_and_zero_alloc_schema_estimator_match_reference() {
+        // Reference implementation mirroring the original `[bool; 128] + Vec<u8>` scanner.
+        fn reference_estimate_text_tokens(text: &str) -> u64 {
+            if text.is_empty() {
+                return 0;
+            }
+            let mut ascii_chars: u64 = 0;
+            let mut non_ascii_chars: u64 = 0;
+            let mut dense_chars: u64 = 0;
+            let mut run_len: u64 = 0;
+            let mut seen = [false; 128];
+            let mut touched: Vec<u8> = Vec::new();
+            let mut flush_run = |run_len: u64, touched: &mut Vec<u8>, seen: &mut [bool; 128]| {
+                if run_len >= 40 && touched.len() >= 16 {
+                    dense_chars += run_len;
+                }
+                for byte in touched.drain(..) {
+                    seen[byte as usize] = false;
+                }
+            };
+            for ch in text.chars() {
+                if ch.is_ascii() {
+                    ascii_chars += 1;
+                } else {
+                    non_ascii_chars += 1;
+                }
+                if ch.is_ascii_alphanumeric() || ch == '+' || ch == '/' || ch == '=' {
+                    let byte = ch as u8;
+                    if !seen[byte as usize] {
+                        seen[byte as usize] = true;
+                        touched.push(byte);
+                    }
+                    run_len += 1;
+                } else if run_len > 0 {
+                    flush_run(run_len, &mut touched, &mut seen);
+                    run_len = 0;
+                }
+            }
+            if run_len > 0 {
+                flush_run(run_len, &mut touched, &mut seen);
+            }
+            let plain_ascii = ascii_chars.saturating_sub(dense_chars);
+            let ascii_tok = plain_ascii.div_ceil(4);
+            let non_ascii_tok = (non_ascii_chars * 3).div_ceil(2);
+            (ascii_tok + non_ascii_tok + dense_chars).max(1)
+        }
+
+        let low_entropy = "a".repeat(120);
+        let borderline_39 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklm"; // 39 chars
+        let borderline_40 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn"; // 40 chars, 40 distinct
+        let dense_b64 =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/==".repeat(3);
+        let mixed_cjk_code = format!(
+            "fn handle_request(req: &str) -> Result<String, Err> {{\n  // 中文注释与标识符混合 🚀✨\n  let tok = \"{dense_b64}\";\n  Ok(tok.into())\n}}"
+        );
+        for sample in [
+            "",
+            "a",
+            "hello world",
+            "你好世界这是一段中文文本用于估算",
+            "🚀🎉🦀",
+            low_entropy.as_str(),
+            borderline_39,
+            borderline_40,
+            dense_b64.as_str(),
+            mixed_cjk_code.as_str(),
+        ] {
+            assert_eq!(
+                estimate_text_tokens(sample),
+                reference_estimate_text_tokens(sample),
+                "mismatch on sample: {sample:?}"
+            );
+        }
+
+        let schemas = vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "description": "Write UTF-8 text or 中文内容 to workspace",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string", "example": dense_b64}
+                        },
+                        "required": ["path", "content"]
+                    }
+                }
+            }),
+            json!({"type": "object", "properties": {"flag": {"type": "boolean"}}}),
+        ];
+        let expected_schema_tokens: u64 = schemas
+            .iter()
+            .map(|t| reference_estimate_text_tokens(&t.to_string()) + 6)
+            .sum();
+        assert_eq!(
+            estimate_tool_schemas_tokens(Some(&schemas)),
+            expected_schema_tokens
+        );
+    }
+
+    #[test]
+    fn multimodal_and_reasoning_tokens_exceed_text_only_and_memoize_safely() {
+        use crate::engine::tools::media_inspect::build_verified_tool_image;
+        use crate::engine::types::{MessageVideo, ReasoningBlock};
+        use tofu_contracts::video_attachments::VideoReference;
+
+        let text_only = Message::text(Role::User, "Describe this scene");
+        let base_tokens = estimate_message_tokens(&text_only);
+        // Repeated call hits memoized cache with identical result.
+        assert_eq!(estimate_message_tokens(&text_only), base_tokens);
+
+        // Minimal 1024x1024 PNG IHDR header bytes.
+        let mut png_hdr = Vec::new();
+        png_hdr.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png_hdr.extend_from_slice(&13u32.to_be_bytes());
+        png_hdr.extend_from_slice(b"IHDR");
+        png_hdr.extend_from_slice(&1024u32.to_be_bytes());
+        png_hdr.extend_from_slice(&1024u32.to_be_bytes());
+        png_hdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let mut with_image = text_only.clone();
+        with_image
+            .images
+            .push(build_verified_tool_image("image/png", png_hdr));
+        let img_tokens = estimate_message_tokens(&with_image);
+        // 1024x1024 scales shortest side to 768 -> 2x2 tiles -> 85 + 170*4 = 765 tokens.
+        assert_eq!(img_tokens - base_tokens, 765);
+
+        // Minimal MP4 mvhd v0 box (timescale=1000, duration=5000 => 5s => 5*263 = 1315 tokens).
+        let mut mp4 = vec![0u8; 32];
+        mp4[0..4].copy_from_slice(b"mvhd");
+        mp4[4] = 0; // version 0
+        mp4[16..20].copy_from_slice(&1000u32.to_be_bytes());
+        mp4[20..24].copy_from_slice(&5000u32.to_be_bytes());
+        let vref = VideoReference::from_projection(&json!({
+            "kind": "video",
+            "attachmentId": "vid_1",
+            "videoDigest": "a".repeat(64),
+        }))
+        .unwrap();
+        let mut with_video = text_only.clone();
+        with_video
+            .videos
+            .push(MessageVideo::verified(vref, "video/mp4".into(), mp4));
+        let vid_tokens = estimate_message_tokens(&with_video);
+        assert_eq!(vid_tokens - base_tokens, 5 * 263);
+
+        let mut with_reasoning = text_only.clone();
+        with_reasoning.reasoning_blocks.push(ReasoningBlock {
+            text: Some("Let me carefully analyze the memory layout and invariants.".into()),
+            signature: Some("sig".repeat(40)),
+            redacted_data: Some("red".repeat(40)),
+            provider_hint: None,
+        });
+        assert!(estimate_message_tokens(&with_reasoning) > base_tokens);
+
+        // Mutating a previously estimated message invalidates the cache accurately.
+        let mut mutable = Message::text(Role::User, "short");
+        let t1 = estimate_message_tokens(&mutable);
+        mutable.content =
+            "a much longer message body that definitely requires more tokens".repeat(4);
+        let t2 = estimate_message_tokens(&mutable);
+        assert!(t2 > t1);
     }
 }

@@ -810,22 +810,16 @@ pub(in crate::routes) async fn handle_task_stream(
                     break;
                 }
             }
-            let tid_q = task_id_owned.clone();
-            let store_q = Arc::clone(&store);
-            let after_seq = cursor - 1;
-            let page = tokio::task::spawn_blocking(move || {
-                let mut p = Map::new();
-                p.insert("task_id".to_owned(), Value::String(tid_q));
-                p.insert("after_sequence".to_owned(), Value::from(after_seq));
-                p.insert("limit".to_owned(), Value::from(64));
-                store_q.query("event.list", &p)
-            })
-            .await;
+            let mut p = Map::new();
+            p.insert("task_id".to_owned(), Value::String(task_id_owned.clone()));
+            p.insert("after_sequence".to_owned(), Value::from(cursor - 1));
+            p.insert("limit".to_owned(), Value::from(64));
+            let page = crate::routes::storage_port::port_query_async(&store, "event.list", p).await;
 
-            let read_succeeded = matches!(&page, Ok(Ok(Value::Array(_) | Value::Object(_))));
+            let read_succeeded = matches!(&page, Ok(Value::Array(_) | Value::Object(_)));
             let mut saw_any = false;
             let mut saw_terminal = false;
-            if let Ok(Ok(raw)) = page {
+            if let Ok(raw) = page {
                 let rows: Vec<Value> = match raw {
                     Value::Array(arr) => arr,
                     Value::Object(obj) => obj
@@ -900,19 +894,16 @@ pub(in crate::routes) async fn handle_task_stream(
             }
 
             // Check whether durable task record has settled to a terminal status.
-            let tid_s = task_id_owned.clone();
-            let store_s = Arc::clone(&store);
-            let rec_res = tokio::task::spawn_blocking(move || {
-                let mut p = Map::new();
-                p.insert("key".to_owned(), Value::String(tid_s));
-                p.insert("user_id".to_owned(), Value::from(owner));
-                p.insert("include_terminal_payload".to_owned(), Value::Bool(true));
-                p.insert("include_metadata".to_owned(), Value::Bool(true));
-                store_s.query("task_results.replay_get", &p)
-            })
-            .await;
+            let mut p = Map::new();
+            p.insert("key".to_owned(), Value::String(task_id_owned.clone()));
+            p.insert("user_id".to_owned(), Value::from(owner));
+            p.insert("include_terminal_payload".to_owned(), Value::Bool(true));
+            p.insert("include_metadata".to_owned(), Value::Bool(true));
+            let rec_res =
+                crate::routes::storage_port::port_query_async(&store, "task_results.replay_get", p)
+                    .await;
 
-            if let Ok(Ok(Value::Object(wrapper))) = rec_res {
+            if let Ok(Value::Object(wrapper)) = rec_res {
                 let rec = wrapper
                     .get("record")
                     .and_then(Value::as_object)

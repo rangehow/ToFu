@@ -1390,7 +1390,7 @@ mod forwarding_tests {
         assert_eq!(report["wake_router_turn"], json!(false));
 
         // A question that bypassed the decision gate has no place in `decisions`.
-        assert!(dispatch_forwarding(
+        let missing_dec = dispatch_forwarding(
             "writeback_plan",
             &json!({
                 "kind": "question",
@@ -1398,16 +1398,34 @@ mod forwarding_tests {
                 "turn_id": "turn-9",
             }),
         )
-        .is_err());
+        .unwrap_err();
+        assert_eq!(missing_dec.error_type, "ValueError");
+        assert!(missing_dec
+            .message
+            .contains("routed through the decision gate and carry its dec: id"));
 
         // Any caller that still asks for a steer/new router turn is refused.
-        assert!(
-            dispatch_forwarding("guard_no_router_wake", &json!({"inject_mode": "steer"}),).is_err()
+        let steer_err =
+            dispatch_forwarding("guard_no_router_wake", &json!({"inject_mode": "steer"}))
+                .unwrap_err();
+        assert_eq!(steer_err.error_type, "PermissionError");
+        assert!(steer_err
+            .message
+            .contains("Project relays cannot wake the Global Router session"));
+
+        let turn_err =
+            dispatch_forwarding("guard_no_router_wake", &json!({"start_turn": true})).unwrap_err();
+        assert_eq!(turn_err.error_type, "PermissionError");
+        assert!(turn_err
+            .message
+            .contains("Project relays cannot wake the Global Router session"));
+
+        let ok = dispatch_forwarding("guard_no_router_wake", &json!({}))
+            .expect("passive relay without wake flags allowed");
+        assert_eq!(
+            ok,
+            json!({"wake_router_turn": false, "router_steer": Value::Null})
         );
-        assert!(
-            dispatch_forwarding("guard_no_router_wake", &json!({"start_turn": true}),).is_err()
-        );
-        assert!(dispatch_forwarding("guard_no_router_wake", &json!({})).is_ok());
     }
 
     #[test]

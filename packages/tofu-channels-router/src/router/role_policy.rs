@@ -79,17 +79,222 @@ reply or tool call.";
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use serde_json::{json, Value};
+
+    use crate::channels;
+    use crate::router;
 
     #[test]
-    fn router_and_watchdog_role_prompts_carry_core_invariants() {
-        assert!(ROUTER_ROLE_ADDENDUM.contains("Global Router"));
-        assert!(ROUTER_ROLE_ADDENDUM.contains("route_to_project"));
-        assert!(ROUTER_ROLE_ADDENDUM.contains("delegate_project_work"));
-        assert!(ROUTER_ROLE_ADDENDUM.contains("router_project"));
-        assert!(ROUTER_ROLE_ADDENDUM.contains("[SILENT]"));
-        assert!(WATCHDOG_ROLE.contains("watchdog_snapshot"));
-        assert!(WATCHDOG_ROLE.contains("resume_stalled_continuation"));
-        assert!(WATCHDOG_ROLE.contains("watchdog_notify_router"));
+    fn router_and_watchdog_role_boundaries_enforce_authority_and_target_isolation() {
+        // Project routing refuses targeting either the Global Router home or the Watchdog home.
+        let router_home_err = router::dispatch(
+            "forwarding.target_project",
+            &json!({
+                "project": "/home/router",
+                "is_abs": true,
+                "is_dir": true,
+                "is_router_home": true,
+                "is_watchdog": false,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(router_home_err.error_type, "ValueError");
+        assert!(router_home_err
+            .message
+            .contains("router home is not a project"));
+
+        let watchdog_home_err = router::dispatch(
+            "forwarding.target_project",
+            &json!({
+                "project": "/home/watchdog",
+                "is_abs": true,
+                "is_dir": true,
+                "is_router_home": false,
+                "is_watchdog": true,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(watchdog_home_err.error_type, "ValueError");
+        assert!(watchdog_home_err
+            .message
+            .contains("Watchdog is not a project"));
+
+        // Nonhuman triggers (reports/notices/watchdog alerts) cannot claim owner delegation authority.
+        let trigger_plan = router::dispatch(
+            "owner_delegation.trigger_plan",
+            &json!({
+                "arguments": {"source_turn_id": "notice-turn"},
+                "source_error": "turn originated from a nonhuman watchdog notice",
+            }),
+        )
+        .expect("trigger_plan returns structured refusal");
+        assert_eq!(trigger_plan["trigger"], Value::Null);
+        assert_eq!(
+            trigger_plan["refused"]["code"],
+            json!("owner_delegation_trigger_invalid")
+        );
+        assert!(trigger_plan["refused"]["message"]
+            .as_str()
+            .expect("refusal message")
+            .contains("No owner request authorizes this"));
+
+        // Project relays can never wake or steer the Global Router session.
+        let steer_err = router::dispatch(
+            "forwarding.guard_no_router_wake",
+            &json!({"inject_mode": "steer"}),
+        )
+        .unwrap_err();
+        assert_eq!(steer_err.error_type, "PermissionError");
+        assert!(steer_err
+            .message
+            .contains("Project relays cannot wake the Global Router session"));
+    }
+
+    #[test]
+    fn forbidden_actions_are_refused_across_broadcast_worker_settings_and_review_confinement() {
+        // 1. Legacy multi-project / worker broadcast surfaces are physically retired.
+        let broadcast_err = router::dispatch("broadcast.emit", &json!({})).unwrap_err();
+        assert_eq!(broadcast_err.error_type, "ValueError");
+        assert!(broadcast_err.message.contains("retired"));
+
+        let misc_broadcast_err =
+            router::dispatch("misc.broadcast.lead_worker_reports", &json!({})).unwrap_err();
+        assert_eq!(misc_broadcast_err.error_type, "ValueError");
+        assert!(misc_broadcast_err.message.contains("retired"));
+
+        // 2. Workers are forbidden from opening human questions through the decision gate.
+        let worker_q_err = router::dispatch(
+            "decision.evaluate",
+            &json!({
+                "owner_id": 1,
+                "caller_role": "task_worker_l2",
+                "proposal": {
+                    "tier": "tier3_redline",
+                    "project_path": "/workspace/p1",
+                    "coordinator_conv_id": "conv-c1",
+                    "task_node_id": "n1",
+                    "category": "destructive_data_delete",
+                    "redline_evidence": "DROP TABLE legacy",
+                    "question_title": "Approve destructive drop?",
+                    "options": [
+                        {"optionId": "keep", "label": "Keep", "impactSummary": "Safe"},
+                        {"optionId": "drop", "label": "Drop", "impactSummary": "Destructive"}
+                    ],
+                    "ttl_ms": 60_000,
+                    "timeout_fallback": {"mode": "skip_as_safe_noop", "fallback_note": "Keep"},
+                    "expected_dag_revision": 1,
+                    "context_sha256": "ctx-1"
+                },
+                "now_ms": 1_700_000_000_000i64,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(worker_q_err.error_type, "ValueError");
+        assert!(worker_q_err.message.contains("TaskWorkerL2 is forbidden"));
+
+        // 3. Owner settings refuses secrets, human-only sections, and external destructive actions.
+        let secret_cls = router::dispatch(
+            "owner_settings.classify",
+            &json!({"path": "providers.openai.api_key"}),
+        )
+        .expect("classify secret");
+        assert_eq!(secret_cls["refusal"]["code"], json!("needs_owner_action"));
+        assert_eq!(secret_cls["refusal"]["execution_started"], json!(false));
+
+        let external_cls = router::dispatch(
+            "owner_settings.classify",
+            &json!({"path": "channels.send_webhook"}),
+        )
+        .expect("classify external");
+        assert_eq!(
+            external_cls["refusal"]["code"],
+            json!("owner_settings_not_delegated")
+        );
+        assert_eq!(external_cls["refusal"]["execution_started"], json!(false));
+
+        // 4. Third-party review confinement refuses non-review tools, out-of-scope threads, and attachments.
+        let tool_err = channels::dispatch(
+            "channels.tools.confine_review",
+            &json!({
+                "name": "run_command",
+                "args": {},
+                "authority_threads": ["dx:uid:100"],
+                "command_chat_threads": ["dx:uid:999"],
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(tool_err.error_type, "ChannelError");
+        assert_eq!(tool_err.code, "outside_review");
+
+        let att_err = channels::dispatch(
+            "channels.tools.confine_review",
+            &json!({
+                "name": "channel_send",
+                "args": {"thread": "dx:uid:100", "attachments": ["/tmp/secret.txt"]},
+                "authority_threads": ["dx:uid:100"],
+                "command_chat_threads": ["dx:uid:999"],
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(att_err.error_type, "ChannelError");
+        assert_eq!(att_err.code, "attachments_not_allowed");
+    }
+
+    #[test]
+    fn silent_suppression_rules_suppress_empty_digests_clean_watchdog_snapshots_and_bot_echoes() {
+        // Empty digest produces null text (silent suppression).
+        let empty_digest = router::dispatch(
+            "digest.render",
+            &json!({
+                "language": "en",
+                "questions": [],
+                "overdue": [],
+                "faults": [],
+                "deliveries": [],
+                "silent": [],
+            }),
+        )
+        .expect("render empty digest");
+        assert_eq!(empty_digest["text"], Value::Null);
+
+        // Clean watchdog snapshot reports zero attention counts across every category.
+        let clean_wd = router::dispatch(
+            "watchdog.snapshot.needs_review",
+            &json!({
+                "snapshot": {
+                    "global_router": {"stalled": false},
+                    "projects": [{"stalled": false}],
+                    "open_signals": [],
+                    "outbox": [],
+                    "channels": [{"enabled": true, "state": "connected", "bridge_scope": "owner", "bridge": "running"}],
+                }
+            }),
+        )
+        .expect("clean watchdog needs_review");
+        assert_eq!(
+            clean_wd["counts"],
+            json!({
+                "stalled_leads": 0,
+                "open_signals": 0,
+                "outbox_attention": 0,
+                "unhealthy_channels": 0,
+                "unreadable_routers": 0,
+            })
+        );
+
+        // Bot/system inbound messages are demoted to context (never triggering active replies).
+        let bot_event = channels::dispatch(
+            "channels.policy.classify",
+            &json!({
+                "channel": "dx",
+                "is_private": true,
+                "sender_id": "bot-1",
+                "sender_kind": "bot",
+                "mode": "watch",
+                "owner": "owner-1",
+            }),
+        )
+        .expect("classify bot event");
+        assert_eq!(bot_event["disposition"], json!("context"));
     }
 }

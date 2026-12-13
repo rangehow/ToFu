@@ -1025,20 +1025,13 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
             "required": ["message_id", "decision"]
         }),
     );
+    let report_spec = super::coordinator_report::specification(true);
     add(
-        "report_to_user",
-        "Publish a concise project report to the owner in this Coordinator conversation.",
-        json!({
-            "type": "object",
-            "properties": {
-                "kind": {"type": "string", "enum": ["milestone", "completed", "blocked", "warning", "decision"]},
-                "title": {"type": "string"},
-                "message": {"type": "string"},
-                "tasks": {"type": "array", "items": {"type": "string"}},
-                "files": {"type": "array", "items": {"type": "string"}}
-            },
-            "required": ["title", "message"]
-        }),
+        super::coordinator_report::NAME,
+        report_spec["function"]["description"].as_str().unwrap_or(
+            "Publish a concise project report to the owner in this Coordinator conversation.",
+        ),
+        report_spec["function"]["parameters"].clone(),
     );
     add(
         "update_task_progress",
@@ -3020,5 +3013,37 @@ mod tests {
         assert!(w_names.contains("slides_plan"));
         assert!(w_names.contains("cinema_cost_quote"));
         assert!(w_names.contains("produce_report"));
+    }
+
+    #[test]
+    fn report_to_user_surface_schema_matches_coordinator_report_contract() {
+        let cfg = Map::new();
+        let mut specs = Vec::new();
+        advertise_role_tools(
+            &mut specs,
+            &ToolSurfaceOptions {
+                role: SessionRole::ProjectCoordinatorL1,
+                config: &cfg,
+                ledger_active: false,
+                can_write_worker: false,
+                has_git_workspace: false,
+                conversation_input_allowed: true,
+                has_project_workspace: true,
+                mcp_tools: &[],
+            },
+        );
+        let rtu = specs
+            .iter()
+            .find(|s| s["function"]["name"] == "report_to_user")
+            .expect("Coordinator surface must include report_to_user");
+        let kind_enum = rtu["function"]["parameters"]["properties"]["kind"]["enum"]
+            .as_array()
+            .expect("report_to_user kind enum");
+        let actual: Vec<&str> = kind_enum.iter().filter_map(Value::as_str).collect();
+        assert_eq!(
+            actual,
+            vec!["progress", "decision", "blocked", "delivery"],
+            "surface schema must match contracts/project_coordination_v1.schema.json verbatim"
+        );
     }
 }

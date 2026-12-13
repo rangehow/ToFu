@@ -302,11 +302,19 @@ idempotency key = the Turn ID, followed by an explicit completed, failed,
 interrupted or aborted receipt from the existing task terminal-listener seam.
 A successfully reviewed nonhuman notice may instead declare deliberate
 silence (ROUTER.md R3): its audit note stays in Tofu, with no empty reply or
-misleading completion receipt. A failed review or system-fault interruption
+misleading completion receipt. When the Global Router chooses not to stay
+silent on a nonhuman notice and writes a substantive final answer without
+already sending to the owner's command chat via `channel_send` in that same
+Turn, `settle_channel_outbox_delivery` delivers that answer to the owner's
+command chat with idempotency key = the Turn ID so autonomous Worker-settlement
+and project-report updates reach the owner instead of being silently dropped.
+A failed review or system-fault interruption
 (`AbortInitiator::StorageFence`, `DispatchAuthority`, `StuckTaskReaper`,
-`TofuGuard`) sends a command-chat warning naming the concrete reason and notice
-subject (never duplicating `(status): status`) even when that notice had no
-reply origin. Expected non-error pauses and owner stops on a background notice
+`TofuGuard`) sends a command-chat warning naming the concrete reason and clean
+notice subject (stripping internal prompt-authority boilerplate and never
+duplicating `(status): status`) even when that notice had no reply origin, and
+records a non-waking reference note in the Global Router's Layer 4 project
+mailbox so the Global Router sees the exact alert on its next Turn. Expected non-error pauses and owner stops on a background notice
 (`AbortInitiator::ServerRestart`, `LeadHold`, `Person` in
 `packages/tofu-core-rs/src/engine/abort.rs`) are suppressed from command-chat
 alerts while keeping the interrupted Turn in Tofu and stderr logs. Problem:

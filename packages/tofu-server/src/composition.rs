@@ -462,10 +462,11 @@ pub fn compose_with_resident(
                             "aborted" => "cancelled",
                             _ => "failed",
                         };
-                        tofu_core_rs::engine::tools::coordination_runtime::settle_delegated_worker_turn(
+                        tofu_core_rs::engine::tools::coordination_runtime::settle_delegated_worker_attempt(
                             client,
                             task.identity.owner_user_id,
                             &task.identity.conversation_id,
+                            Some(&task.identity.attempt_id),
                             worker_scope,
                             worker_terminal,
                             &report.content,

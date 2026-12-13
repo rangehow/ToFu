@@ -1197,23 +1197,28 @@ impl Protocol {
 /// projection (tool-name budget, preflight), cache breakpoints, protocol
 /// translation, declared gateway shape and headers, then sealing.
 pub fn prepare(body: Msg, protocol: Protocol, route: &RouteSpec<'_>) -> Result<SealedRequest> {
-    prepare_scoped(body, protocol, route, false)
+    prepare_scoped_with_hook(body, protocol, route, false, |_| {})
 }
 
-/// The resident supplies only image payloads it resolved under the current owner.
-pub(crate) fn prepare_with_owned_media(
+/// Prepare and seal a wire request, applying `finalize_payload` to the owned
+/// wire object in place right before the single JSON serialization pass (avoiding
+/// post-seal deserialize + re-serialize round trips).
+pub(crate) fn prepare_with_payload_hook(
     body: Msg,
     protocol: Protocol,
     route: &RouteSpec<'_>,
+    owned_media: bool,
+    finalize_payload: impl FnOnce(&mut Value),
 ) -> Result<SealedRequest> {
-    prepare_scoped(body, protocol, route, true)
+    prepare_scoped_with_hook(body, protocol, route, owned_media, finalize_payload)
 }
 
-fn prepare_scoped(
+fn prepare_scoped_with_hook(
     mut body: Msg,
     protocol: Protocol,
     route: &RouteSpec<'_>,
     owned_media: bool,
+    finalize_payload: impl FnOnce(&mut Value),
 ) -> Result<SealedRequest> {
     crate::route::check_profile(route.inference_profile)?;
     let model = body
@@ -1249,7 +1254,7 @@ fn prepare_scoped(
     }
     let api_key = route.api_key;
     let base = route.base_url.trim_end_matches('/');
-    let (payload, url, mut headers) = match protocol {
+    let (mut payload, url, mut headers) = match protocol {
         Protocol::OpenAi => {
             let mut headers = vec![
                 ("Content-Type".to_owned(), "application/json".to_owned()),
@@ -1326,12 +1331,14 @@ fn prepare_scoped(
         protocol.name(),
         route.lineage,
     );
-    let payload = public_fields(&payload);
+    payload.retain(|name, _| !name.starts_with('_'));
     let tool_names = sent_tool_names(&payload);
+    let mut root = Value::Object(payload);
+    finalize_payload(&mut root);
     Ok(SealedRequest {
         url,
         headers,
-        payload: compact(&Value::Object(payload)),
+        payload: compact(&root),
         tool_names,
     })
 }

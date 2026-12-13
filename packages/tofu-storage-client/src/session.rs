@@ -419,6 +419,10 @@ pub struct Session {
     tenant_id: Option<u64>,
     schema_id: u32,
     counter: u32,
+    /// Last applied socket read/write timeout in nanoseconds (`0` = unset).
+    /// Avoids two `setsockopt` syscalls per pooled RPC when consecutive calls
+    /// share the same timeout.
+    last_timeout_nanos: std::sync::atomic::AtomicU64,
 }
 
 impl Session {
@@ -497,6 +501,7 @@ impl Session {
             _ => None,
         };
         let reader = BufReader::new(stream.try_clone()?);
+        let initial_nanos = u64::try_from(timeout.as_nanos()).unwrap_or(0);
         let mut session = Self {
             stream,
             reader,
@@ -504,6 +509,7 @@ impl Session {
             tenant_id,
             schema_id: 0,
             counter: 1,
+            last_timeout_nanos: std::sync::atomic::AtomicU64::new(initial_nanos),
         };
         let correlation_id = session.next_correlation();
         let hello = Message::Hello(Hello {
@@ -546,9 +552,16 @@ impl Session {
 
     /// The socket's per-operation transport bound for the next exchange.
     pub fn set_timeout(&self, timeout: Duration) -> io::Result<()> {
+        use std::sync::atomic::Ordering;
         let timeout = timeout.max(Duration::from_millis(1));
+        let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(0);
+        if nanos != 0 && self.last_timeout_nanos.load(Ordering::Relaxed) == nanos {
+            return Ok(());
+        }
         self.stream.set_read_timeout(Some(timeout))?;
-        self.stream.set_write_timeout(Some(timeout))
+        self.stream.set_write_timeout(Some(timeout))?;
+        self.last_timeout_nanos.store(nanos, Ordering::Relaxed);
+        Ok(())
     }
 
     /// A clone of the socket that `shutdown` wakes an in-flight exchange with.

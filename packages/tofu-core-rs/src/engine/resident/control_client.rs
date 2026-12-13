@@ -23,26 +23,32 @@ pub(super) fn reply_work_budget(method: &str) -> Duration {
         | "mcp_disconnect_configured"
         | "mcp_replace_tool_filter"
         | "mcp_remove_configured" => {
-            let contract: Value = serde_json::from_str(include_str!(
-                "../../../../../contracts/command_control_v1.json"
-            ))
-            .expect("valid command control contract");
-            Duration::from_millis(
-                contract["mcpConnectWorkMilliseconds"]
-                    .as_u64()
-                    .expect("MCP connect confirmation budget"),
-            )
+            static MCP_BUDGET: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+            *MCP_BUDGET.get_or_init(|| {
+                let contract: Value = serde_json::from_str(include_str!(
+                    "../../../../../contracts/command_control_v1.json"
+                ))
+                .expect("valid command control contract");
+                Duration::from_millis(
+                    contract["mcpConnectWorkMilliseconds"]
+                        .as_u64()
+                        .expect("MCP connect confirmation budget"),
+                )
+            })
         }
         "channel_github_account_probe" => {
-            let schema: Value = serde_json::from_str(include_str!(
-                "../../../../../contracts/channels_v1.schema.json"
-            ))
-            .expect("valid channel contract");
-            Duration::from_millis(
-                schema["x-github"]["accountProbeRequestTimeoutMs"]
-                    .as_u64()
-                    .expect("GitHub account probe timeout"),
-            ) * 2
+            static GITHUB_BUDGET: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+            *GITHUB_BUDGET.get_or_init(|| {
+                let schema: Value = serde_json::from_str(include_str!(
+                    "../../../../../contracts/channels_v1.schema.json"
+                ))
+                .expect("valid channel contract");
+                Duration::from_millis(
+                    schema["x-github"]["accountProbeRequestTimeoutMs"]
+                        .as_u64()
+                        .expect("GitHub account probe timeout"),
+                ) * 2
+            })
         }
         _ => Duration::ZERO,
     }

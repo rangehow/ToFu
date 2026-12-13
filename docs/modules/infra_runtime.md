@@ -1157,6 +1157,35 @@ be evicted; durable user state under the data root is not. The manager's
 `bytecode_cache.rs` still leases/sweeps caches for installed Python toolchains,
 but no Python application process runs from this repository.
 
+## Transport and hot-path invariants
+
+- **HTTP gzip compression (`packages/tofu-front-rs/host/src/static_http.rs`)**:
+  `accepts_gzip` (`q > 0`, RFC 9110 §12.5.3) and `gzip_if_smaller` form the
+  single compression authority across static assets (cached in-memory per
+  `(dev, ino)` with exact `(size, mtime)` invalidation and distinct `-gz`
+  strong ETags), rendered HTML shells (`packages/tofu-front-rs/host/src/routes/pages.rs`),
+  conditional v4 read responses (`packages/tofu-front-rs/host/src/routes/envelopes.rs`),
+  and conversation list responses (`packages/tofu-front-rs/host/src/routes/conversations/read_list.rs`).
+  SSE (`text/event-stream`), `Range`/`206`, `204`/`304`, and already-compressed
+  binary/font assets are never compressed; `Vary: Accept-Encoding` is emitted
+  and `HEAD` reports exact compressed `Content-Length`.
+- **Exact-invalidation caches & zero-clone wire encoding**: shell HTML/manifest
+  parsing (`packages/tofu-front-rs/host/src/routes/pages.rs`, still verifying live
+  asset existence on disk), static ETag validators (`packages/tofu-front-rs/host/src/static_http.rs`,
+  keyed by `(dev, ino)`), vault Fernet keys (`packages/tofu-front-rs/host/src/routes/fernet.rs`),
+  and resident endpoint state (`packages/tofu-core-rs/src/engine/resident/endpoint_auth.rs`)
+  cache by exact file identity witness `(dev, ino, size, mtime)`. API v4 envelopes stream
+  sorted JSON directly into SHA-256 / byte buffers without deep-cloning `Value`
+  trees, authorization uses a pre-parsed segment radix trie
+  (`packages/tofu-front-rs/host/src/authz.rs`), and cached credentials short-circuit
+  inline before `spawn_blocking` (`packages/tofu-front-rs/host/src/storage_auth.rs`).
+- **Rust execution-plan recovery & procfs port probes (`packages/tofu-manager/`)**:
+  `packages/tofu-manager/src/execution_plan.rs` (`source_only_change`) recognizes
+  both the 7-field Rust plan (`binarySha256`) and legacy 6-field schema for
+  `SOURCE_CHANGED_BEFORE_BOOT` recovery. On Linux,
+  `packages/tofu-manager/src/lockstatus.rs` inspects `/proc/net/tcp{,6}` and
+  `/proc/<pid>/fd` natively before falling back to `ss`.
+
 ## Change rules
 
 - Add process-wide work through a named lifecycle handler with an idempotent

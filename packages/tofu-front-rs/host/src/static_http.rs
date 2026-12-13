@@ -40,25 +40,38 @@ const HASH_CHUNK_BYTES: usize = 64 * 1024;
 /// a cache hit proves the bytes — and therefore the checksum — are unchanged.
 /// Entries for retired generations simply never match again (retention only;
 /// no admission limit is derived from this cache).
+/// Keyed by `(dev, ino)` with exact `(size, modified)` stamp comparison so
+/// in-place file rewrites overwrite their prior entry instead of leaking old
+/// generations in memory.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct ValidatorKey {
+struct InodeKey {
     dev: u64,
     ino: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileStamp {
     size: u64,
     modified: SystemTime,
 }
 
-fn validator_cache() -> &'static Mutex<HashMap<ValidatorKey, u32>> {
-    static CACHE: OnceLock<Mutex<HashMap<ValidatorKey, u32>>> = OnceLock::new();
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ValidatorKey {
+    inode: InodeKey,
+    stamp: FileStamp,
+}
+
+fn validator_cache() -> &'static Mutex<HashMap<InodeKey, (FileStamp, u32)>> {
+    static CACHE: OnceLock<Mutex<HashMap<InodeKey, (FileStamp, u32)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Exact-invalidation cache for gzip-compressed static representations keyed
-/// by `(dev, ino, size, modified)`. Stores `Some(bytes)` only when gzip
-/// strictly shrinks the payload, and `None` when raw bytes are already smaller
-/// or equal (zero arbitrary size thresholds).
-fn gzip_cache() -> &'static Mutex<HashMap<ValidatorKey, Option<Bytes>>> {
-    static CACHE: OnceLock<Mutex<HashMap<ValidatorKey, Option<Bytes>>>> = OnceLock::new();
+/// by `(dev, ino)` with `(size, modified)` stamp verification. Stores
+/// `Some(bytes)` only when gzip strictly shrinks the payload, and `None` when
+/// raw bytes are already smaller or equal (zero arbitrary size thresholds).
+fn gzip_cache() -> &'static Mutex<HashMap<InodeKey, (FileStamp, Option<Bytes>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<InodeKey, (FileStamp, Option<Bytes>)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -67,7 +80,10 @@ fn cached_gzip(key: Option<ValidatorKey>) -> Option<Option<Bytes>> {
     let guard = gzip_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.get(&key).cloned()
+    guard
+        .get(&key.inode)
+        .filter(|(stamp, _)| *stamp == key.stamp)
+        .map(|(_, bytes)| bytes.clone())
 }
 
 fn store_gzip(key: Option<ValidatorKey>, compressed: Option<Bytes>) {
@@ -75,7 +91,7 @@ fn store_gzip(key: Option<ValidatorKey>, compressed: Option<Bytes>) {
     let mut guard = gzip_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.insert(key, compressed);
+    guard.insert(key.inode, (key.stamp, compressed));
 }
 
 /// RFC 9110 §12.5.3 `Accept-Encoding` negotiation for `gzip` / `x-gzip`.
@@ -159,10 +175,14 @@ pub fn format_gzip_etag(mtime_secs: i64, size: u64, checksum: u32) -> String {
 fn validator_key(meta: &std::fs::Metadata) -> Option<ValidatorKey> {
     use std::os::unix::fs::MetadataExt;
     Some(ValidatorKey {
-        dev: meta.dev(),
-        ino: meta.ino(),
-        size: meta.len(),
-        modified: meta.modified().ok()?,
+        inode: InodeKey {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+        stamp: FileStamp {
+            size: meta.len(),
+            modified: meta.modified().ok()?,
+        },
     })
 }
 
@@ -176,7 +196,10 @@ fn cached_checksum(key: Option<ValidatorKey>) -> Option<u32> {
     let guard = validator_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.get(&key).copied()
+    guard
+        .get(&key.inode)
+        .filter(|(stamp, _)| *stamp == key.stamp)
+        .map(|(_, checksum)| *checksum)
 }
 
 fn store_checksum(key: Option<ValidatorKey>, checksum: u32) {
@@ -184,7 +207,7 @@ fn store_checksum(key: Option<ValidatorKey>, checksum: u32) {
     let mut guard = validator_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.insert(key, checksum);
+    guard.insert(key.inode, (key.stamp, checksum));
 }
 
 /// Streaming `hyper` body over a file slice: emits at most `remaining` bytes
@@ -621,6 +644,11 @@ pub(crate) async fn serve_open_file_result(
     let has_conditional = request_headers.contains_key(IF_NONE_MATCH)
         || request_headers.contains_key(IF_MODIFIED_SINCE);
     let has_range = request_headers.contains_key(RANGE);
+    let compressible = options
+        .content_type
+        .as_ref()
+        .is_some_and(is_compressible_content_type);
+    let want_gzip = !has_range && compressible && accepts_gzip(request_headers);
 
     // The strong validator was already computed for this exact file identity
     // (device + inode + size + mtime): identity proves the bytes unchanged,
@@ -629,11 +657,22 @@ pub(crate) async fn serve_open_file_result(
     let key = validator_key(&meta);
     let cached = cached_checksum(key);
 
-    // For HEAD, conditional checks, or range requests, stream-hash the file in
-    // fixed 64 KiB chunks so 304/416/HEAD/small-206 never allocate the whole file.
+    // Stream-hash in fixed 64 KiB chunks for non-gzipped files (so large
+    // binary/video downloads never buffer whole files in RAM on cold GET) as
+    // well as HEAD/conditional/range requests; only preload when we actually
+    // need the raw bytes immediately to build an uncached gzip representation.
     let (checksum, preloaded_body) = if let Some(checksum) = cached {
         (checksum, None)
-    } else if *method == Method::HEAD || has_conditional || has_range {
+    } else if want_gzip && *method != Method::HEAD && !has_conditional && cached_gzip(key).is_none()
+    {
+        let mut data = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
+        if handle.read_to_end(&mut data).await.is_err() {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        let checksum = adler32(&data);
+        store_checksum(key, checksum);
+        (checksum, Some(Bytes::from(data)))
+    } else {
         let mut state = (1u32, 0u32);
         let mut buf = vec![0u8; HASH_CHUNK_BYTES];
         loop {
@@ -649,22 +688,9 @@ pub(crate) async fn serve_open_file_result(
         let checksum = adler32_finish(state);
         store_checksum(key, checksum);
         (checksum, None)
-    } else {
-        let mut data = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
-        if handle.read_to_end(&mut data).await.is_err() {
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-        let checksum = adler32(&data);
-        store_checksum(key, checksum);
-        (checksum, Some(Bytes::from(data)))
     };
 
     let etag = format_etag(mtime_secs, total, checksum);
-    let compressible = options
-        .content_type
-        .as_ref()
-        .is_some_and(is_compressible_content_type);
-    let want_gzip = !has_range && compressible && accepts_gzip(request_headers);
     let gz_etag = if want_gzip {
         Some(format_gzip_etag(mtime_secs, total, checksum))
     } else {

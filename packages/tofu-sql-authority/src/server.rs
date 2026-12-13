@@ -162,12 +162,12 @@ fn closed_mid_frame() -> StorageError {
     StorageError::retryable("database_unavailable", "Storage connection closed mid-frame", 100)
 }
 
-/// Read one frame; `Ok(None)` is a clean EOF before any byte.
-fn recv_frame(stream: &mut TcpStream) -> Result<Option<Value>, (StorageError, bool)> {
+/// Read one frame from a buffered reader; `Ok(None)` is a clean EOF before any byte.
+fn recv_frame<R: Read>(reader: &mut R) -> Result<Option<Value>, (StorageError, bool)> {
     let mut header = [0u8; 4];
     let mut read = 0;
     while read < 4 {
-        match stream.read(&mut header[read..]) {
+        match reader.read(&mut header[read..]) {
             Ok(0) if read == 0 => return Ok(None),
             Ok(0) => return Err((closed_mid_frame(), false)),
             Ok(count) => read += count,
@@ -185,7 +185,7 @@ fn recv_frame(stream: &mut TcpStream) -> Result<Option<Value>, (StorageError, bo
     let mut body = vec![0u8; size];
     let mut offset = 0;
     while offset < size {
-        match stream.read(&mut body[offset..]) {
+        match reader.read(&mut body[offset..]) {
             Ok(0) => return Err((closed_mid_frame(), false)),
             Ok(count) => offset += count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -312,26 +312,29 @@ impl Server {
         }
     }
 
-    fn handle(&self, mut stream: TcpStream) {
+    fn handle(&self, stream: TcpStream) {
+        use std::io::BufRead;
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak_active.fetch_max(active, Ordering::SeqCst);
         let _ = stream.set_read_timeout(Some(FRAME_TIMEOUT));
         let _ = stream.set_nodelay(true);
-        while let Some(true) = self.handle_one(&mut stream) {
-            let mut probe = [0u8; 1];
-            if !matches!(stream.peek(&mut probe), Ok(count) if count > 0) {
-                break;
+        let mut reader = io::BufReader::new(&stream);
+        let mut writer = &stream;
+        while let Some(true) = self.handle_one(&mut reader, &mut writer) {
+            match reader.fill_buf() {
+                Ok(buf) if !buf.is_empty() => continue,
+                _ => break,
             }
         }
         self.active.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// Serve one frame; `Some(true)` keeps the socket for another.
-    fn handle_one(&self, stream: &mut TcpStream) -> Option<bool> {
+    fn handle_one<R: Read>(&self, reader: &mut R, stream: &mut &TcpStream) -> Option<bool> {
         let mut request_id = String::new();
         let mut keep_alive_requested = false;
         let mut authenticated = false;
-        let response = match recv_frame(stream) {
+        let response = match recv_frame(reader) {
             Ok(None) => return None,
             Err((error, _)) => failure_response("", error),
             Ok(Some(request)) => {

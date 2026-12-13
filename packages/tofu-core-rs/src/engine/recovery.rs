@@ -49,7 +49,7 @@ use super::storage_v2::{
     worker_cancellation_requested, StorageIdentity, WorkerClaim,
 };
 use super::types::{Message, Role, ToolCall};
-use crate::pyjson::dumps_spaced;
+use crate::pyjson::byte_len_spaced;
 
 /// Machine-readable fail-closed refusal codes for recovery validation and adoption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -561,7 +561,7 @@ pub fn parse_checkpoint_messages(raw: &Value) -> Result<Vec<Message>, RecoveryEr
             ),
         ));
     }
-    if dumps_spaced(raw).len() > MAX_CHECKPOINT_VIEW_BYTES {
+    if byte_len_spaced(raw) > MAX_CHECKPOINT_VIEW_BYTES {
         return Err(RecoveryError::new(
             RecoveryRefusalCode::CheckpointBoundaryInvalid,
             "checkpoint postMessages exceeds continuation byte bound",

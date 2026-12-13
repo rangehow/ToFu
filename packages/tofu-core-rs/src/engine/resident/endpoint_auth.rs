@@ -61,6 +61,15 @@ pub struct ControlEndpoint {
     pub port: u16,
 }
 
+#[derive(Clone)]
+struct ParsedServiceState {
+    endpoint: ControlEndpoint,
+    pid: Option<u32>,
+    #[cfg(target_os = "linux")]
+    process_start_time: Option<u64>,
+    capabilities: Vec<String>,
+}
+
 impl ControlEndpoint {
     pub fn to_json(&self) -> Value {
         json!({
@@ -162,6 +171,91 @@ impl ControlEndpoint {
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] verify_incarnation: bool,
         required_capability: Option<&str>,
     ) -> Result<Option<(Self, Option<u32>)>, String> {
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        struct StateFileStamp {
+            #[cfg(unix)]
+            dev: u64,
+            #[cfg(unix)]
+            ino: u64,
+            size: u64,
+            modified: std::time::SystemTime,
+        }
+        fn state_file_stamp(path: &Path) -> Option<StateFileStamp> {
+            let meta = std::fs::metadata(path).ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                Some(StateFileStamp {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    size: meta.len(),
+                    modified: meta.modified().ok()?,
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                Some(StateFileStamp {
+                    size: meta.len(),
+                    modified: meta.modified().ok()?,
+                })
+            }
+        }
+        type StateCache =
+            std::collections::HashMap<std::path::PathBuf, (StateFileStamp, ParsedServiceState)>;
+        static CACHE: std::sync::OnceLock<Mutex<StateCache>> = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+
+        let stamp = state_file_stamp(path);
+        let state = if let Some(stamp) = stamp {
+            let hit = cache.lock().ok().and_then(|guard| {
+                guard
+                    .get(path)
+                    .filter(|(cached_stamp, _)| *cached_stamp == stamp)
+                    .map(|(_, parsed)| parsed.clone())
+            });
+            if let Some(parsed) = hit {
+                parsed
+            } else {
+                let parsed = Self::parse_service_state_file(path)?;
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(path.to_path_buf(), (stamp, parsed.clone()));
+                }
+                parsed
+            }
+        } else {
+            Self::parse_service_state_file(path)?
+        };
+
+        if required_capability
+            .is_some_and(|capability| !state.capabilities.iter().any(|c| c == capability))
+        {
+            return Ok(None);
+        }
+        #[cfg(target_os = "linux")]
+        if verify_incarnation {
+            let pid = state
+                .pid
+                .ok_or_else(|| "state file requires a positive execution PID".to_owned())?;
+            let expected = state
+                .process_start_time
+                .ok_or_else(|| "state file requires an execution start time".to_owned())?;
+            let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => stat,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(format!("execution process identity unavailable: {error}"))
+                }
+            };
+            let actual = super::super::serve::proc_start_ticks(&stat)
+                .ok_or_else(|| "execution process identity is malformed".to_owned())?;
+            if actual != expected {
+                return Ok(None);
+            }
+        }
+        Ok(Some((state.endpoint, state.pid)))
+    }
+
+    fn parse_service_state_file(path: &Path) -> Result<ParsedServiceState, String> {
         let raw = std::fs::read_to_string(path)
             .map_err(|err| format!("failed reading state file {}: {err}", path.display()))?;
         let parsed: Value = serde_json::from_str(&raw)
@@ -175,17 +269,17 @@ impl ControlEndpoint {
         if obj.get("state").and_then(Value::as_str) != Some("ready") {
             return Err("execution service state is not ready".into());
         }
-        if required_capability.is_some_and(|capability| {
-            !obj.get("nativeCapabilities")
-                .and_then(Value::as_array)
-                .is_some_and(|values| {
-                    values
-                        .iter()
-                        .any(|value| value.as_str() == Some(capability))
-                })
-        }) {
-            return Ok(None);
-        }
+        let capabilities = obj
+            .get("nativeCapabilities")
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         let service_id = obj
             .get("serviceId")
             .and_then(Value::as_str)
@@ -204,28 +298,17 @@ impl ControlEndpoint {
             .and_then(|pid| u32::try_from(pid).ok())
             .filter(|&pid| pid > 0);
         #[cfg(target_os = "linux")]
-        if verify_incarnation {
-            let pid =
-                pid.ok_or_else(|| "state file requires a positive execution PID".to_owned())?;
-            let expected = obj
-                .get("processStartTime")
-                .and_then(Value::as_u64)
-                .filter(|ticks| *ticks > 0)
-                .ok_or_else(|| "state file requires an execution start time".to_owned())?;
-            let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                Ok(stat) => stat,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => {
-                    return Err(format!("execution process identity unavailable: {error}"))
-                }
-            };
-            let actual = super::super::serve::proc_start_ticks(&stat)
-                .ok_or_else(|| "execution process identity is malformed".to_owned())?;
-            if actual != expected {
-                return Ok(None);
-            }
-        }
-        Ok(Some((endpoint, pid)))
+        let process_start_time = obj
+            .get("processStartTime")
+            .and_then(Value::as_u64)
+            .filter(|ticks| *ticks > 0);
+        Ok(ParsedServiceState {
+            endpoint,
+            pid,
+            #[cfg(target_os = "linux")]
+            process_start_time,
+            capabilities,
+        })
     }
 }
 

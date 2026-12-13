@@ -246,8 +246,109 @@ pub fn read_storage_lease_status(data_dir: &Path) -> Object {
     result
 }
 
-/// `listener_pids` through `ss -ltnp`; `[]` also means unavailable.
+/// Resolve listening socket inodes for `port` directly from Linux
+/// `/proc/net/tcp` and `/proc/net/tcp6` (state `0A` = `TCP_LISTEN`), then map
+/// those inodes to owning PIDs via `/proc/<pid>/fd` — zero subprocess forks.
+#[cfg(target_os = "linux")]
+fn listener_pids_procfs(port: u16) -> Option<Vec<i64>> {
+    use std::collections::{BTreeSet, HashSet};
+
+    let target_hex = format!("{port:04X}");
+    let mut inodes: HashSet<u64> = HashSet::new();
+    let mut parsed_any = false;
+
+    for proc_net in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(content) = std::fs::read_to_string(proc_net) else {
+            continue;
+        };
+        parsed_any = true;
+        for line in content.lines().skip(1) {
+            let mut cols = line.split_whitespace();
+            let _sl = cols.next();
+            let Some(local_addr) = cols.next() else {
+                continue;
+            };
+            let _rem_addr = cols.next();
+            let Some(state) = cols.next() else {
+                continue;
+            };
+            if state != "0A" {
+                continue;
+            }
+            let Some((_, hex_port)) = local_addr.rsplit_once(':') else {
+                continue;
+            };
+            if !hex_port.eq_ignore_ascii_case(&target_hex) {
+                continue;
+            }
+            // Columns 4..8: tx/rx_queue, tr/tm, retrnsmt, uid, timeout; column 9: inode.
+            if let Some(inode_str) = cols.nth(5) {
+                if let Ok(inode) = inode_str.parse::<u64>() {
+                    if inode > 0 {
+                        inodes.insert(inode);
+                    }
+                }
+            }
+        }
+    }
+
+    if !parsed_any {
+        return None;
+    }
+    if inodes.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let mut found = BTreeSet::new();
+    let Ok(proc_entries) = std::fs::read_dir("/proc") else {
+        return None;
+    };
+    for entry in proc_entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = pid_str.parse::<i64>() else {
+            continue;
+        };
+        let fd_dir = entry.path().join("fd");
+        let Ok(fds) = std::fs::read_dir(fd_dir) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(link) = std::fs::read_link(fd.path()) else {
+                continue;
+            };
+            let Some(link_str) = link.to_str() else {
+                continue;
+            };
+            if let Some(rest) = link_str
+                .strip_prefix("socket:[")
+                .and_then(|s| s.strip_suffix(']'))
+            {
+                if let Ok(inode) = rest.parse::<u64>() {
+                    if inodes.contains(&inode) {
+                        found.insert(pid);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Some(found.into_iter().collect())
+}
+
+/// Resolve PIDs listening on TCP `port`. On Linux, reads `/proc/net/tcp{,6}`
+/// and `/proc/<pid>/fd` directly (avoiding ~17,280 `ss -ltnp` forks/day on the
+/// 5s reconcile tick); falls back to `ss -ltnp` if procfs is unavailable.
 pub fn listener_pids(port: u16) -> Vec<i64> {
+    #[cfg(target_os = "linux")]
+    if let Some(pids) = listener_pids_procfs(port) {
+        return pids;
+    }
     let Ok(output) = std::process::Command::new("ss").arg("-ltnp").output() else {
         return Vec::new();
     };
@@ -331,5 +432,19 @@ mod tests {
         std::fs::write(directory.join(".storage-sidecar.lock"), b"").unwrap();
         assert_eq!(read_storage_lease_status(&directory)["held"], json!(false));
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn procfs_listener_pids_finds_bound_loopback_socket_without_spawning_ss() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let pids = listener_pids_procfs(port).expect("procfs readable on Linux");
+        let self_pid = std::process::id() as i64;
+        assert!(
+            pids.contains(&self_pid),
+            "expected procfs listener_pids({port}) to contain {self_pid}, got {pids:?}"
+        );
+        drop(listener);
     }
 }

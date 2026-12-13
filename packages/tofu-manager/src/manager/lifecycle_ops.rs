@@ -800,8 +800,10 @@ impl LifecycleManager {
         if let Err(error) = runtime.verify() {
             return self.refuse_restart(&mut s, "server preparation", &error, Object::new());
         }
-        if let Err(error) = server.verify() {
-            return self.refuse_restart(&mut s, "server preparation", &error, Object::new());
+        if runtime.server.binary != server.binary || runtime.server.sha256 != server.sha256 {
+            if let Err(error) = server.verify() {
+                return self.refuse_restart(&mut s, "server preparation", &error, Object::new());
+            }
         }
         let verified = Instant::now();
         // Stop and replacement must persist this state file; a volume refusing

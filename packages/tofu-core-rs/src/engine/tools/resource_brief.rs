@@ -1,0 +1,824 @@
+//! Unified read-only `resource_brief` tool and shared owner-scoped Resource
+//! Charter / Supply Health storage helpers.
+//!
+//! Single engine authority so Global Router (L0), Project Coordinators (L1),
+//! Attended Coordinators, Delegated Workers (L2), and ordinary chats can all
+//! inspect live intelligence supply (free quotas, OpenCode free models,
+//! expiring subscriptions, companion API credits, local GPU LLMs, BYO APIs,
+//! active circuit-breaker cooldowns), compute/GPU, cloud storage, network exits,
+//! controllable computers/browsers, and charter grants — with zero secrets.
+
+use super::storage_tools::StorageToolContext;
+use super::tool_role_policy::SessionRole;
+use crate::engine::types::ToolRun;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tofu_model_routing::subscriptions::{
+    classify_provider, known_plan_subscription_ids, ProviderRole,
+};
+use tofu_resource_fabric::colab::{
+    Authorization as ColabAuth, AUTHORIZATION_NAMESPACE as COLAB_NS,
+};
+use tofu_resource_fabric::gdrive::{
+    Authorization as GdriveAuth, AUTHORIZATION_NAMESPACE as GDRIVE_NS,
+};
+use tofu_resource_fabric::hub::{CustomResourceRecord, HUB_ITEMS_NAMESPACE};
+use tofu_resource_fabric::supply::{
+    build_waterfall, is_local_hosted_provider, is_zero_cost_offering, plan_supply, ResourceCharter,
+    ResourceOpportunity, SupplyFailureClass, SupplyHealthLedger, SupplyTier, SupplyUnit, WorkClass,
+    CHARTER_NAMESPACE, FREE_TIER_PROVIDER_IDS, SUPPLY_HEALTH_NAMESPACE,
+};
+use tofu_storage_client::StorageV2Client;
+
+pub const NAME: &str = "resource_brief";
+
+pub fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn specification() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": NAME,
+            "description": "Inspect live available resources across all 6 domains: intelligence supply waterfall (OpenCode free models, :free API tiers, local GPU models, subscriptions, companion API credits, paid BYO, plus active circuit-breaker cooldowns), compute/GPUs (Google Colab & paired nodes), mounted cloud storage (Google Drive, S3/R2/OSS, WebDAV, NAS), network exits/proxies, controllable computers/browsers, active Resource Charter grants, and actionable free-resource opportunities. Optionally pass `work_class` to get a deterministic placement recommendation with automatic failover chain.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "domain": {
+                        "type": "string",
+                        "enum": ["all", "supply", "compute", "storage", "network", "interaction", "opportunities"],
+                        "description": "Resource domain focus. Defaults to 'all'."
+                    },
+                    "work_class": {
+                        "type": "string",
+                        "enum": ["bulk_free", "standard_coding", "deep_reasoning", "independent_review", "local_private"],
+                        "description": "Optional intent class to compute a deterministic recommended supply and failover chain."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+fn record_get(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    namespace: &str,
+    key: &str,
+) -> Option<Value> {
+    let req = json!({
+        "namespace": namespace,
+        "key": key,
+        "user_id": owner_user_id,
+    });
+    client
+        .query("record.get", req.as_object(), None, None)
+        .ok()
+        .filter(|v| !v.is_null())
+        .map(|row| row["value"].clone())
+}
+
+fn list_records(
+    client: &StorageV2Client,
+    namespace: &str,
+    prefix: &str,
+    limit: usize,
+) -> Vec<Value> {
+    let req = json!({
+        "namespace": namespace,
+        "prefix": prefix,
+        "after_key": "",
+        "limit": limit,
+    });
+    match client.query("record.list", req.as_object(), None, None) {
+        Ok(Value::Array(rows)) => rows,
+        _ => Vec::new(),
+    }
+}
+
+fn record_put_best_effort(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    namespace: &str,
+    key: &str,
+    value: Value,
+    cmd_id: &str,
+) {
+    let req = json!({
+        "namespace": namespace,
+        "key": key,
+        "value": value,
+        "user_id": owner_user_id,
+    });
+    let _ = client.command("record.put", req.as_object(), Some(cmd_id), None);
+}
+
+/// Resolve the effective Resource Charter for `(owner, project_path)`.
+/// Project-scoped charter overrides global charter when present; absent records
+/// default to `ResourceCharter::global_default` (`free_first`, automatic failover on).
+pub fn load_effective_charter(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    project_path: Option<&str>,
+    now_ms: i64,
+) -> ResourceCharter {
+    if let Some(raw_path) = project_path.map(str::trim).filter(|p| !p.is_empty()) {
+        let canonical = Path::new(raw_path)
+            .canonicalize()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned))
+            .unwrap_or_else(|| raw_path.to_owned());
+        let pkey = ResourceCharter::project_storage_key(owner_user_id, &canonical);
+        if let Some(val) = record_get(client, owner_user_id, CHARTER_NAMESPACE, &pkey) {
+            if let Ok(charter) = serde_json::from_value::<ResourceCharter>(val) {
+                return charter;
+            }
+        }
+    }
+    let gkey = ResourceCharter::global_storage_key(owner_user_id);
+    if let Some(val) = record_get(client, owner_user_id, CHARTER_NAMESPACE, &gkey) {
+        if let Ok(charter) = serde_json::from_value::<ResourceCharter>(val) {
+            return charter;
+        }
+    }
+    ResourceCharter::global_default(now_ms)
+}
+
+pub fn load_supply_health(client: &StorageV2Client, owner_user_id: u64) -> SupplyHealthLedger {
+    let key = SupplyHealthLedger::storage_key(owner_user_id);
+    record_get(client, owner_user_id, SUPPLY_HEALTH_NAMESPACE, &key)
+        .and_then(|val| serde_json::from_value::<SupplyHealthLedger>(val).ok())
+        .unwrap_or_default()
+}
+
+pub fn record_supply_failure(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    supply_id: &str,
+    class: SupplyFailureClass,
+    detail: &str,
+    retry_after_ms: Option<i64>,
+    now_ms: i64,
+) {
+    let mut ledger = load_supply_health(client, owner_user_id);
+    ledger.record_failure(supply_id, class, detail, retry_after_ms, now_ms);
+    if let Ok(val) = serde_json::to_value(&ledger) {
+        let key = SupplyHealthLedger::storage_key(owner_user_id);
+        let cmd = format!("supply-health-fail:{owner_user_id}:{supply_id}:{now_ms}");
+        record_put_best_effort(
+            client,
+            owner_user_id,
+            SUPPLY_HEALTH_NAMESPACE,
+            &key,
+            val,
+            &cmd,
+        );
+    }
+}
+
+pub fn record_supply_success(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    supply_id: &str,
+    now_ms: i64,
+) {
+    let mut ledger = load_supply_health(client, owner_user_id);
+    let was_unhealthy = !ledger.is_admissible(supply_id, now_ms)
+        || ledger
+            .entries
+            .get(supply_id)
+            .is_some_and(|e| e.consecutive_failures > 0);
+    if !was_unhealthy {
+        return;
+    }
+    ledger.record_success(supply_id, now_ms);
+    if let Ok(val) = serde_json::to_value(&ledger) {
+        let key = SupplyHealthLedger::storage_key(owner_user_id);
+        let cmd = format!("supply-health-ok:{owner_user_id}:{supply_id}:{now_ms}");
+        record_put_best_effort(
+            client,
+            owner_user_id,
+            SUPPLY_HEALTH_NAMESPACE,
+            &key,
+            val,
+            &cmd,
+        );
+    }
+}
+
+/// Read all cached OpenCode free model IDs (`free == true`) for `owner_user_id`.
+pub fn read_opencode_free_models(data_root: &Path, owner_user_id: u64) -> Vec<String> {
+    let path = data_root
+        .join("runtime-catalog-cache")
+        .join(format!("opencode_u{owner_user_id}.json"));
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    if let Some(models) = doc.get("models").and_then(Value::as_array) {
+        for row in models {
+            if row["free"].as_bool() != Some(true) {
+                continue;
+            }
+            if let Some(id) = row["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if seen.insert(id.to_owned()) {
+                    out.push(id.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn filter_healthy_opencode_candidates(
+    cached_free: Vec<String>,
+    ledger: &SupplyHealthLedger,
+    explicit_model: Option<&str>,
+    now_ms: i64,
+) -> (Vec<String>, Vec<String>) {
+    let mut ordered_candidates = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some(exp) = explicit_model.map(str::trim).filter(|s| !s.is_empty()) {
+        seen.insert(exp.to_owned());
+        ordered_candidates.push(exp.to_owned());
+    }
+    for id in cached_free {
+        if seen.insert(id.clone()) {
+            ordered_candidates.push(id);
+        }
+    }
+    let mut healthy = Vec::new();
+    let mut skipped = Vec::new();
+    for id in ordered_candidates {
+        let supply_id = format!("opencode:{id}");
+        if ledger.is_admissible(&supply_id, now_ms) {
+            healthy.push(id);
+        } else {
+            skipped.push(id);
+        }
+    }
+    (healthy, skipped)
+}
+
+/// Return `(healthy_ordered_models, skipped_cooled_models)` for OpenCode free workers.
+/// If `explicit_model` is provided and admissible, it is placed first while keeping
+/// remaining healthy free models in the rotation tail for automatic failover.
+pub fn select_healthy_opencode_models(
+    data_root: &Path,
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    explicit_model: Option<&str>,
+    now_ms: i64,
+) -> (Vec<String>, Vec<String>) {
+    let ledger = load_supply_health(client, owner_user_id);
+    let cached_free = read_opencode_free_models(data_root, owner_user_id);
+    filter_healthy_opencode_candidates(cached_free, &ledger, explicit_model, now_ms)
+}
+
+/// Collect normalized intelligence supply units across OpenCode free CLI,
+/// Antigravity CLI, OAuth subscriptions, companion API credits, zero-cost API
+/// offerings, local-hosted models, and paid BYO providers.
+pub fn collect_owner_supply_units(
+    client: &StorageV2Client,
+    data_root: Option<&Path>,
+    owner_user_id: u64,
+) -> Vec<SupplyUnit> {
+    let mut units = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    // 1. OpenCode free CLI pool
+    if let Some(root) = data_root {
+        let cli_present = tofu_oauth::opencode::find_cli().is_some();
+        for model_id in read_opencode_free_models(root, owner_user_id) {
+            let sid = format!("opencode:{model_id}");
+            if seen_ids.insert(sid.clone()) {
+                units.push(SupplyUnit {
+                    id: sid,
+                    label: format!("OpenCode Free · {model_id}"),
+                    provider: "OpenCode CLI".into(),
+                    tier: SupplyTier::Free,
+                    runtime: Some("opencode_acp".into()),
+                    model_id: Some(model_id),
+                    family: Some("opencode".into()),
+                    local_only: false,
+                    enabled: cli_present,
+                    resets_at_ms: None,
+                    expires_at_ms: None,
+                    used_percent: None,
+                    unit_cost_usd_per_mtok: Some(0.0),
+                });
+            }
+        }
+    }
+
+    // 2. Owner's model-routing v2 authority (subscriptions, companion credits,
+    //    local-hosted GPU models, :free API models, paid BYO).
+    let routing_req = json!({
+        "owner_user_id": owner_user_id,
+        "tenant_id": "",
+    });
+    if let Ok(authority) = client.query("model_routing.get", routing_req.as_object(), None, None) {
+        let doc = authority.get("document").unwrap_or(&authority);
+        let plan_ids = known_plan_subscription_ids();
+
+        let mut provider_urls: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(conns) = doc.get("connections").and_then(Value::as_array) {
+            for conn in conns {
+                if let (Some(pid), Some(url)) = (
+                    conn.get("provider_id").and_then(Value::as_str),
+                    conn.get("base_url").and_then(Value::as_str),
+                ) {
+                    provider_urls
+                        .entry(pid.to_owned())
+                        .or_insert_with(|| url.to_owned());
+                }
+            }
+        }
+
+        // Count offerings & zero-cost offerings per provider
+        let mut free_offerings_by_provider: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if let Some(offerings) = doc.get("offerings").and_then(Value::as_array) {
+            for off in offerings {
+                if off.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
+                let pid = off
+                    .get("provider_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let mid = off
+                    .get("model")
+                    .and_then(|m| m.get("model_id").and_then(Value::as_str))
+                    .or_else(|| off.get("wire_model_id").and_then(Value::as_str))
+                    .unwrap_or_default();
+                if pid.is_empty() || mid.is_empty() {
+                    continue;
+                }
+                let inp = off
+                    .get("pricing")
+                    .and_then(|p| p.get("input_per_million").and_then(Value::as_f64));
+                let out = off
+                    .get("pricing")
+                    .and_then(|p| p.get("output_per_million").and_then(Value::as_f64));
+                if is_zero_cost_offering(pid, mid, inp, out) {
+                    free_offerings_by_provider
+                        .entry(pid.to_owned())
+                        .or_default()
+                        .push(mid.to_owned());
+                }
+            }
+        }
+
+        // Providers array or map
+        let mut provider_rows: Vec<(String, String, bool, Option<String>)> = Vec::new();
+        if let Some(arr) = doc.get("providers").and_then(Value::as_array) {
+            for row in arr {
+                let Some(pid) = row.get("provider_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let enabled = row.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let label = row
+                    .get("name")
+                    .or_else(|| row.get("display_name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(pid);
+                let url = provider_urls.get(pid).cloned().or_else(|| {
+                    row.get("base_url")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+                provider_rows.push((pid.to_owned(), label.to_owned(), enabled, url));
+            }
+        } else if let Some(map) = doc.get("providers").and_then(Value::as_object) {
+            for (pid, row) in map {
+                let enabled = row.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let label = row
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(pid.as_str());
+                let url = provider_urls.get(pid).cloned().or_else(|| {
+                    row.get("base_url")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+                provider_rows.push((pid.clone(), label.to_owned(), enabled, url));
+            }
+        }
+
+        for (pid, label, enabled, url) in provider_rows {
+            if !enabled {
+                continue;
+            }
+            let (role, linked_sub) = classify_provider(&pid, &plan_ids);
+            let local = is_local_hosted_provider(&pid, url.as_deref());
+            let tier = if local {
+                SupplyTier::LocalHosted
+            } else {
+                match role {
+                    ProviderRole::SubscriptionPrimary => SupplyTier::Subscription,
+                    ProviderRole::SubscriptionApiCredit => SupplyTier::CompanionCredit,
+                    ProviderRole::Standalone => SupplyTier::PaidByo,
+                }
+            };
+            let sid = format!("provider:{pid}");
+            if seen_ids.insert(sid.clone()) {
+                units.push(SupplyUnit {
+                    id: sid,
+                    label: label.clone(),
+                    provider: label.clone(),
+                    tier,
+                    runtime: Some("tofu_native".into()),
+                    model_id: None,
+                    family: linked_sub.or_else(|| Some(pid.clone())),
+                    local_only: local,
+                    enabled: true,
+                    resets_at_ms: None,
+                    expires_at_ms: None,
+                    used_percent: None,
+                    unit_cost_usd_per_mtok: if local { Some(0.0) } else { None },
+                });
+            }
+            if let Some(free_models) = free_offerings_by_provider.get(&pid) {
+                for mid in free_models.iter().take(12) {
+                    let fsid = format!("free_api:{pid}:{mid}");
+                    if seen_ids.insert(fsid.clone()) {
+                        units.push(SupplyUnit {
+                            id: fsid,
+                            label: format!("{label} (Free) · {mid}"),
+                            provider: label.clone(),
+                            tier: SupplyTier::Free,
+                            runtime: Some("tofu_native".into()),
+                            model_id: Some(mid.clone()),
+                            family: Some(pid.clone()),
+                            local_only: false,
+                            enabled: true,
+                            resets_at_ms: None,
+                            expires_at_ms: None,
+                            used_percent: None,
+                            unit_cost_usd_per_mtok: Some(0.0),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    units
+}
+
+pub fn execute(
+    ctx: &StorageToolContext<'_>,
+    data_root: Option<&Path>,
+    project_path: Option<&str>,
+    role: SessionRole,
+    args: &Value,
+) -> ToolRun {
+    let now_ms = now_unix_ms();
+    let domain = args
+        .get("domain")
+        .and_then(Value::as_str)
+        .unwrap_or("all")
+        .trim()
+        .to_ascii_lowercase();
+    let requested_class = args
+        .get("work_class")
+        .and_then(Value::as_str)
+        .and_then(WorkClass::parse);
+
+    let charter = load_effective_charter(ctx.client, ctx.owner_user_id, project_path, now_ms);
+    let ledger = load_supply_health(ctx.client, ctx.owner_user_id);
+    let supply_units = collect_owner_supply_units(ctx.client, data_root, ctx.owner_user_id);
+    let waterfall = build_waterfall(&supply_units, &ledger, now_ms);
+    let active_incidents = ledger.active_incidents(now_ms);
+
+    let prefix = format!("{}:", ctx.owner_user_id);
+    let custom_items: Vec<CustomResourceRecord> =
+        list_records(ctx.client, HUB_ITEMS_NAMESPACE, &prefix, 200)
+            .into_iter()
+            .filter_map(|row| {
+                serde_json::from_value::<CustomResourceRecord>(row["value"].clone()).ok()
+            })
+            .filter(|item| item.enabled)
+            .collect();
+
+    let colab_connected = data_root
+        .is_some_and(|r| r.join("config").join("colab-oauth.json").is_file())
+        && record_get(
+            ctx.client,
+            ctx.owner_user_id,
+            COLAB_NS,
+            &ctx.owner_user_id.to_string(),
+        )
+        .and_then(|v| serde_json::from_value::<ColabAuth>(v).ok())
+        .and_then(|a| a.grant)
+        .is_some();
+
+    let gdrive_grant = data_root
+        .is_some_and(|r| r.join("config").join("gdrive-oauth.json").is_file())
+        .then(|| {
+            record_get(
+                ctx.client,
+                ctx.owner_user_id,
+                GDRIVE_NS,
+                &ctx.owner_user_id.to_string(),
+            )
+            .and_then(|v| serde_json::from_value::<GdriveAuth>(v).ok())
+            .and_then(|a| a.grant)
+        })
+        .flatten();
+
+    let mut paired_nodes = Vec::new();
+    for row in list_records(ctx.client, "desktop.node.v1", &prefix, 64) {
+        let node = &row["value"];
+        if node["owner"].as_u64() != Some(ctx.owner_user_id) || node["state"] != "active" {
+            continue;
+        }
+        paired_nodes.push(json!({
+            "node_id": node["nodeId"],
+            "name": node["name"].as_str().or_else(|| node["nodeId"].as_str()).unwrap_or("node"),
+            "kind": node["kind"].as_str().unwrap_or("node"),
+        }));
+    }
+
+    let opencode_cli_installed = tofu_oauth::opencode::find_cli().is_some();
+    let (opencode_healthy, opencode_cooled) = match data_root {
+        Some(root) => {
+            select_healthy_opencode_models(root, ctx.client, ctx.owner_user_id, None, now_ms)
+        }
+        None => (Vec::new(), Vec::new()),
+    };
+
+    let mut opportunities: Vec<ResourceOpportunity> = Vec::new();
+    if !opencode_healthy.is_empty() {
+        opportunities.push(ResourceOpportunity {
+            id: "free:opencode_ready".into(),
+            kind: "free_ready".into(),
+            title: format!("{} OpenCode free model(s) ready", opencode_healthy.len()),
+            detail: "Pass work_class='bulk_free' on delegate_project_work to run zero-cost workers with automatic failover.".into(),
+            tone: "accent".into(),
+            action_kind: None,
+            action_target: None,
+        });
+    } else if !opencode_cli_installed {
+        opportunities.push(ResourceOpportunity {
+            id: "free:opencode_unconfigured".into(),
+            kind: "unconfigured_free".into(),
+            title: "OpenCode Free CLI not installed".into(),
+            detail: "Owner can install OpenCode in Settings -> Subscription Login -> OpenCode for free coding worker quotas.".into(),
+            tone: "info".into(),
+            action_kind: Some("open_settings_tab".into()),
+            action_target: Some("subscriptions".into()),
+        });
+    }
+    if !active_incidents.is_empty() {
+        opportunities.push(ResourceOpportunity {
+            id: "resilience:active_failover".into(),
+            kind: "failover_active".into(),
+            title: format!(
+                "{} free/external supply route(s) currently cooling",
+                active_incidents.len()
+            ),
+            detail:
+                "Automatic circuit breaker is routing around cooled entries until reset/recovery."
+                    .into(),
+            tone: "warn".into(),
+            action_kind: None,
+            action_target: None,
+        });
+    }
+    if !colab_connected {
+        opportunities.push(ResourceOpportunity {
+            id: "free:colab_unconfigured".into(),
+            kind: "unconfigured_free".into(),
+            title: "Google Colab free GPU not connected".into(),
+            detail: "Connect Google Colab in Resource Hub to give Leads & Workers free T4/L4/A100 GPU execution via resource_execute.".into(),
+            tone: "info".into(),
+            action_kind: Some("open_colab".into()),
+            action_target: None,
+        });
+    }
+
+    let mut out = serde_json::Map::new();
+    out.insert("role".into(), json!(role.as_str()));
+    out.insert(
+        "charter".into(),
+        serde_json::to_value(&charter).unwrap_or(Value::Null),
+    );
+
+    let include = |target: &str| domain == "all" || domain == target;
+    if include("supply") {
+        let mut supply_obj = json!({
+            "waterfall": waterfall,
+            "opencode_free": {
+                "cli_installed": opencode_cli_installed,
+                "healthy_models": opencode_healthy,
+                "cooled_models": opencode_cooled,
+            },
+            "known_free_api_providers": FREE_TIER_PROVIDER_IDS,
+            "active_cooldowns": active_incidents,
+            "auto_failover_policy": "Free pool rotates through healthy candidates; if all free candidates fail or are cooled, delegated workers automatically fall back to owner subscription -> companion API credit -> BYO native route without dropping worktree state.",
+        });
+        if let Some(wc) = requested_class {
+            let plan = plan_supply(&supply_units, wc, charter.strategy, None, &ledger, now_ms);
+            supply_obj["recommended_plan"] = serde_json::to_value(plan).unwrap_or(Value::Null);
+        }
+        out.insert("intelligence_supply".into(), supply_obj);
+    }
+    if include("compute") {
+        let custom_compute: Vec<Value> = custom_items
+            .iter()
+            .filter(|i| i.category.as_str() == "compute")
+            .map(|i| {
+                json!({
+                    "id": i.id,
+                    "name": i.name,
+                    "subtype": i.subtype,
+                    "endpoint": i.endpoint,
+                    "notes": i.notes,
+                })
+            })
+            .collect();
+        out.insert(
+            "compute".into(),
+            json!({
+                "colab_gpu": {
+                    "connected": colab_connected,
+                    "worker_granted": charter.worker_grants.compute,
+                    "tool": "resource_execute",
+                },
+                "paired_nodes": paired_nodes,
+                "custom_compute": custom_compute,
+            }),
+        );
+    }
+    if include("storage") {
+        let custom_storage: Vec<Value> = custom_items
+            .iter()
+            .filter(|i| i.category.as_str() == "storage")
+            .map(|i| {
+                json!({
+                    "id": i.id,
+                    "name": i.name,
+                    "subtype": i.subtype,
+                    "mount_path": i.mount_path,
+                    "endpoint": i.endpoint,
+                    "access_mode": i.access_mode,
+                    "tool": "resource_storage",
+                })
+            })
+            .collect();
+        out.insert(
+            "storage".into(),
+            json!({
+                "google_drive": {
+                    "connected": gdrive_grant.is_some(),
+                    "access": gdrive_grant.as_ref().map(|g| g.access_scope.as_str()),
+                    "worker_granted": charter.worker_grants.storage,
+                    "tool": "resource_storage (resource_id='google_drive')",
+                },
+                "mounted_drives": custom_storage,
+            }),
+        );
+    }
+    if include("network") {
+        let custom_net: Vec<Value> = custom_items
+            .iter()
+            .filter(|i| i.category.as_str() == "network")
+            .map(|i| {
+                json!({
+                    "id": i.id,
+                    "name": i.name,
+                    "subtype": i.subtype,
+                    "endpoint": i.endpoint,
+                })
+            })
+            .collect();
+        out.insert(
+            "network".into(),
+            json!({
+                "worker_egress_granted": charter.worker_grants.network,
+                "custom_endpoints": custom_net,
+                "usage": "Use web_fetch/download_file or tofu://service/<id> — Resource Fabric automatically handles authorized single-hop paired-node relays on direct DNS/TCP failure.",
+            }),
+        );
+    }
+    if include("interaction") {
+        out.insert(
+            "interaction".into(),
+            json!({
+                "paired_computers": paired_nodes,
+                "granted_desktop_nodes": charter.worker_grants.desktop_nodes,
+                "isolated_browser_granted": charter.worker_grants.isolated_browser,
+                "personal_browser_domains": charter.worker_grants.personal_browser_domains,
+                "policy": "Owner personal logged-in browser is guarded for attended turns unless explicitly domain-leased; Workers needing ungranted GUI/personal browser should report a concrete resource_request to their Coordinator.",
+            }),
+        );
+    }
+    if include("opportunities") {
+        out.insert(
+            "opportunities".into(),
+            serde_json::to_value(&opportunities).unwrap_or(Value::Array(Vec::new())),
+        );
+    }
+
+    ToolRun::Finished {
+        output: Value::Object(out).to_string(),
+        is_error: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_opencode_free_models_filters_only_free_and_dedups() {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu_resource_brief_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let cache_dir = dir.join("runtime-catalog-cache");
+        std::fs::create_dir_all(&cache_dir).expect("mkdir");
+        std::fs::write(
+            cache_dir.join("opencode_u1.json"),
+            serde_json::to_vec(&json!({
+                "models": [
+                    {"id": "opencode/minimax-m2.5-free", "free": true},
+                    {"id": "opencode/paid-pro", "free": false},
+                    {"id": "opencode/minimax-m2.5-free", "free": true},
+                    {"id": "opencode/nemotron-3-super-free", "free": true},
+                    {"id": "  ", "free": true}
+                ]
+            }))
+            .unwrap(),
+        )
+        .expect("write");
+
+        let models = read_opencode_free_models(&dir, 1);
+        assert_eq!(
+            models,
+            vec![
+                "opencode/minimax-m2.5-free".to_owned(),
+                "opencode/nemotron-3-super-free".to_owned(),
+            ]
+        );
+        assert!(read_opencode_free_models(&dir, 99).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_healthy_opencode_candidates_skips_cooled_and_self_heals_on_expiry() {
+        let now = 1_700_000_000_000i64;
+        let mut ledger = SupplyHealthLedger::default();
+        ledger.record_failure(
+            "opencode:opencode/minimax-m2.5-free",
+            SupplyFailureClass::RateLimited,
+            "HTTP 429",
+            Some(30_000),
+            now,
+        );
+        let cached = vec![
+            "opencode/minimax-m2.5-free".to_owned(),
+            "opencode/nemotron-3-super-free".to_owned(),
+            "opencode/gpt-5-nano".to_owned(),
+        ];
+
+        // While minimax is cooled, nemotron promotes to head while minimax is skipped.
+        let (healthy, skipped) = filter_healthy_opencode_candidates(
+            cached.clone(),
+            &ledger,
+            Some("opencode/minimax-m2.5-free"),
+            now + 10_000,
+        );
+        assert_eq!(
+            healthy,
+            vec![
+                "opencode/nemotron-3-super-free".to_owned(),
+                "opencode/gpt-5-nano".to_owned(),
+            ]
+        );
+        assert_eq!(skipped, vec!["opencode/minimax-m2.5-free".to_owned()]);
+
+        // Once cooldown elapses, minimax self-heals back to the head of the pool.
+        let (healed, skipped_after) = filter_healthy_opencode_candidates(
+            cached,
+            &ledger,
+            Some("opencode/minimax-m2.5-free"),
+            now + 31_000,
+        );
+        assert_eq!(healed[0], "opencode/minimax-m2.5-free");
+        assert!(skipped_after.is_empty());
+    }
+}

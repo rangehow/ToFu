@@ -170,6 +170,28 @@ function fakeStore(hub: HubSnapshot) {
       item: hub.items[2],
       probe: { status: 'online' as const, probed_at_ms: Date.now(), latency_ms: 19, detail: 'Mounted directory reachable' },
     })),
+    saveResourceCharter: vi.fn(async (payload: Record<string, unknown>) => ({
+      charter: {
+        schema: 'tofu.resource-charter/v1',
+        scope: 'global',
+        strategy: (payload.strategy as 'free_first') || hub.charter?.strategy || 'free_first',
+        allow_free_external_workers: (payload.allow_free_external_workers as boolean | undefined) ?? true,
+        auto_fallback_on_free_failure: (payload.auto_fallback_on_free_failure as boolean | undefined) ?? true,
+        worker_grants: {
+          compute: true,
+          storage: true,
+          network: true,
+          isolated_browser: true,
+          desktop_nodes: [],
+          personal_browser_domains: [],
+          ...(hub.charter?.worker_grants || {}),
+          ...((payload.worker_grants as Record<string, unknown>) || {}),
+        },
+        updated_at_ms: Date.now(),
+      },
+      inherited_from_global: false,
+    })),
+    resetSupplyHealth: vi.fn(async () => ({ cleared: 1, entries: [] })),
   };
   const store = {
     client,
@@ -608,6 +630,123 @@ describe('resource-hub surface', () => {
       });
     } finally {
       close();
+    }
+  });
+
+  it('renders Supply Waterfall, Charter policy controls, Opportunities radar, and resets cooled supplies', async () => {
+    const hub = sampleHub();
+    hub.summary.highlights.free_models = 5;
+    hub.summary.highlights.companion_credits = 1;
+    hub.summary.highlights.cooled_supplies = 1;
+    hub.items[0].supply_tier = 'free';
+    hub.items[0].free_quota = true;
+    hub.supply_waterfall = [
+      { tier: 'free', total: 5, healthy: 4, cooled: 1, sources: ['OpenCode Free'] },
+      { tier: 'companion_credit', total: 1, healthy: 1, cooled: 0, sources: ['Bonus Credit'] },
+      { tier: 'paid_byo', total: 2, healthy: 2, cooled: 0, sources: ['OpenAI'] },
+    ];
+    hub.charter = {
+      schema: 'tofu.resource-charter/v1',
+      scope: 'global',
+      strategy: 'free_first',
+      allow_free_external_workers: true,
+      auto_fallback_on_free_failure: true,
+      worker_grants: {
+        compute: true,
+        storage: true,
+        network: true,
+        isolated_browser: true,
+        desktop_nodes: [],
+        personal_browser_domains: [],
+      },
+      updated_at_ms: Date.now(),
+    };
+    hub.resilience = [
+      {
+        supply_id: 'opencode:opencode/minimax-m2.5-free',
+        status: 'cooled',
+        failure_class: 'rate_limit',
+        detail: 'HTTP 429',
+        consecutive_failures: 2,
+        last_failure_at_ms: Date.now() - 5_000,
+        cooled_until_ms: Date.now() + 60_000,
+        updated_at_ms: Date.now(),
+      },
+    ];
+    hub.opportunities = [
+      {
+        id: 'opp:cooled_supplies',
+        kind: 'failover_active',
+        tone: 'warn',
+        title: '1 free supply cooling down',
+        detail: 'Auto failover active.',
+        action_kind: 'reset_supply_health',
+      },
+      {
+        id: 'opp:free_api_hub',
+        kind: 'unconfigured_free',
+        tone: 'info',
+        title: 'Connect OpenRouter :free models',
+        detail: 'Add zero-cost API backup.',
+        action_kind: 'open_settings_tab',
+        action_target: 'api',
+      },
+    ];
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const { store, client, refresh } = fakeStore(hub);
+    const openSettingsTab = vi.fn();
+
+    const ctrl = mountResourceHubSurface(host, {
+      store,
+      backToChat: vi.fn(),
+      openDevice: vi.fn(),
+      openColab: vi.fn(),
+      openWizard: vi.fn(),
+      openSettingsTab,
+      askResources: vi.fn(),
+    });
+
+    try {
+      expect(host.querySelector('[data-hub-waterfall="true"]')).not.toBeNull();
+      expect(host.querySelectorAll('[data-supply-tier]')).toHaveLength(3);
+      expect(host.querySelector('.rh-tier-tag--free')).not.toBeNull();
+      expect(host.querySelectorAll('[data-opportunity-id]')).toHaveLength(2);
+
+      // Change strategy pill to balanced
+      host.querySelector<HTMLButtonElement>('[data-charter-strategy="balanced"]')!.click();
+      await vi.waitFor(() => {
+        expect(client.saveResourceCharter).toHaveBeenCalledWith({ strategy: 'balanced' });
+        expect(refresh).toHaveBeenCalled();
+      });
+
+      // Toggle compute worker grant off
+      host.querySelector<HTMLButtonElement>('[data-charter-toggle="compute"]')!.click();
+      await vi.waitFor(() => {
+        expect(client.saveResourceCharter).toHaveBeenCalledWith({
+          worker_grants: {
+            compute: false,
+            storage: true,
+            network: true,
+            isolated_browser: true,
+            desktop_nodes: [],
+            personal_browser_domains: [],
+          },
+        });
+      });
+
+      // Click opportunity to reset cooled supplies
+      host.querySelector<HTMLButtonElement>('[data-opportunity-id="opp:cooled_supplies"] button')!.click();
+      await vi.waitFor(() => {
+        expect(client.resetSupplyHealth).toHaveBeenCalledOnce();
+      });
+
+      // Click opportunity to open API settings tab
+      host.querySelector<HTMLButtonElement>('[data-opportunity-id="opp:free_api_hub"] button')!.click();
+      expect(openSettingsTab).toHaveBeenCalledWith('api');
+    } finally {
+      ctrl.dispose();
     }
   });
 });

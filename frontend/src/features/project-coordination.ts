@@ -23,6 +23,7 @@ import { createProjectSharedFiles, type ProjectSharedFilesPorts } from './projec
 import { createProjectMemoryPanel, type ProjectMemoryPorts } from './project-memory';
 import { createCoordinatorBudget, type CoordinatorBudgetPorts } from './coordinator-budget';
 import type { RouterWorkerModelPorts } from './router-worker-model';
+import type { RouterResourceCharterPorts } from './router-resource-charter';
 
 export interface CoordinationWork {
   id: string; conversationId?: string; title?: string;
@@ -51,6 +52,7 @@ export interface ProjectCoordinationPorts {
     markRead(request: CoordinatorReportReadRequest): Promise<CoordinatorReportState> };
   budget?: CoordinatorBudgetPorts;
   workerModel?: RouterWorkerModelPorts;
+  resourceCharter?: RouterResourceCharterPorts;
   progress?: { read(path: string, signal?: AbortSignal): Promise<CoordinatorProgressState> };
   /** A lead conversation's deliverables, the task board expands each task to (Lead deliverables). */
   deliverables?: {

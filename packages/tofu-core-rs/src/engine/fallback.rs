@@ -108,6 +108,9 @@ pub enum FailureKind {
     GatewayContentFilter,
     /// An exhausted same-model empty stop surfaces honestly, never as a filter.
     AbnormalStop,
+    /// Prompt exceeded the model's context window: never switches to a fallback
+    /// model because sending the same oversized prompt fails identically.
+    ContextLimit,
     /// Both models failed, or a non-retryable error: the typed provider error
     /// the loop settles as `DONE(error)`.
     ProviderError { kind: String },
@@ -414,6 +417,12 @@ impl FallbackState {
                     )),
                     billing_label: refused_tag(round),
                     discard_partial: true,
+                }
+            }
+            ProviderOutcome::ContextOverflow { .. } => {
+                self.empty_stop_retries = 0;
+                FallbackDecision::Fail {
+                    kind: FailureKind::ContextLimit,
                 }
             }
             ProviderOutcome::HttpError { status, detail, .. } => {
@@ -1187,6 +1196,27 @@ mod tests {
         assert_eq!(auto_turn_backoff_seconds(10), AUTO_TURN_BACKOFF_MAX_S);
         assert_eq!(AUTO_TURN_BACKOFF_JITTER_S, 1.0);
         assert_eq!(AUTO_RETRY_KINDS.len(), 10);
+    }
+
+    #[test]
+    fn context_overflow_never_switches_to_fallback_model() {
+        let mut state = new_state();
+        assert_eq!(state.begin_request(false), PRIMARY);
+        let decision = state.on_outcome(
+            0,
+            &ProviderOutcome::ContextOverflow {
+                detail: "maximum context length exceeded".into(),
+            },
+        );
+        assert_eq!(
+            decision,
+            FallbackDecision::Fail {
+                kind: FailureKind::ContextLimit,
+            }
+        );
+        // Active model remains primary; sending the same oversized prompt to fallback is useless.
+        assert_eq!(state.model_for_request(false), PRIMARY);
+        assert_eq!(auto_retry_turn("context_limit", 0, false, false), None);
     }
 }
 

@@ -19,6 +19,9 @@ use tofu_front_host::routes::oauth_reachability::{
 use tofu_front_host::routes::resource_endpoint_probe::{
     ModelCatalogProbe, ResourceEndpointNetworkError, ResourceEndpointProbe,
 };
+use tofu_front_host::routes::resources_hub::{
+    CloudDriveHttpReply, CloudDriveHttpRequest, CloudDriveTransport,
+};
 use tofu_mcp::network::{native::NativeNetworkBinding, NetworkClient};
 use tokio::runtime::Handle;
 
@@ -155,6 +158,65 @@ impl GdriveTransport for ResourceNetwork {
                 bytes.extend_from_slice(&chunk);
             }
             Ok(GdriveReply { status, bytes })
+        })
+    }
+}
+
+impl CloudDriveTransport for ResourceNetwork {
+    fn send<'a>(
+        &'a self,
+        owner: u64,
+        request: CloudDriveHttpRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<CloudDriveHttpReply, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let client = self
+                .client(owner)
+                .ok_or_else(|| "Owner network client unavailable".to_owned())?;
+            let method = reqwest::Method::from_bytes(request.method.as_bytes())
+                .map_err(|_| format!("Invalid HTTP method '{}'", request.method))?;
+            let url = request.url.as_str();
+            let req_headers = request.headers;
+            let req_body = request.body;
+            let mut response = client
+                .send(url, |http| {
+                    let mut builder = http.request(method.clone(), url);
+                    for (k, v) in &req_headers {
+                        builder = builder.header(k.as_str(), v.as_str());
+                    }
+                    if !req_body.is_empty() {
+                        builder = builder.body(req_body.clone());
+                    }
+                    builder
+                })
+                .await
+                .map_err(|e| format!("Network request failed: {e}"))?;
+            let status = response.status().as_u16();
+            let headers = response
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|val| (k.as_str().to_owned(), val.to_owned()))
+                })
+                .collect();
+            let mut body = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| format!("Failed reading response stream: {e}"))?
+            {
+                if body.len().saturating_add(chunk.len()) > GDRIVE_MAX_RESPONSE_BYTES {
+                    body.extend_from_slice(&chunk[..GDRIVE_MAX_RESPONSE_BYTES - body.len()]);
+                    break;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(CloudDriveHttpReply {
+                status,
+                headers,
+                body,
+            })
         })
     }
 }

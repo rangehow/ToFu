@@ -88,6 +88,8 @@ struct FakeSession {
     close_hangs: bool,
     close_barrier: Option<Arc<Barrier>>,
     closed: AtomicBool,
+    call_entered: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    event_notify: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
@@ -103,6 +105,10 @@ impl Session for FakeSession {
             .lock()
             .unwrap()
             .push((self.id, format!("call:{name}")));
+        self.event_notify.notify_waiters();
+        if let Some(tx) = self.call_entered.lock().unwrap().take() {
+            tx.send(()).ok();
+        }
         respond(self.peer.call).await?;
         Ok(json!({"content": [{"type": "text", "text": format!("ok from {}", self.id)}]}))
     }
@@ -133,6 +139,11 @@ impl Session for FakeSession {
         respond(self.peer.answer(method)).await
     }
     async fn list_tools(&self) -> Result<(Vec<Value>, String), CallError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push((self.id, "list_tools".into()));
+        self.event_notify.notify_waiters();
         Ok((self.catalog.lock().unwrap().clone(), String::new()))
     }
     fn tools_list_changed(&self) -> bool {
@@ -155,6 +166,8 @@ struct FakeConnector {
     gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     close_hangs: Mutex<bool>,
     close_barrier: Mutex<Option<Arc<Barrier>>>,
+    call_entered: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    event_notify: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
@@ -166,6 +179,7 @@ impl Connector for FakeConnector {
         _owner: Option<u64>,
     ) -> Result<Connected, String> {
         let id = self.connects.fetch_add(1, Ordering::SeqCst) + 1;
+        self.event_notify.notify_waiters();
         self.configs
             .lock()
             .unwrap()
@@ -192,6 +206,8 @@ impl Connector for FakeConnector {
                 close_hangs: *self.close_hangs.lock().unwrap(),
                 close_barrier: self.close_barrier.lock().unwrap().clone(),
                 closed: AtomicBool::new(false),
+                call_entered: self.call_entered.clone(),
+                event_notify: self.event_notify.clone(),
             }),
             tools: self.catalog.lock().unwrap().clone(),
             catalog_version: String::new(),
@@ -206,17 +222,20 @@ impl Connector for FakeConnector {
 struct RecordingHooks {
     audit: Mutex<Vec<(String, Map<String, Value>)>>,
     logs: Mutex<Vec<(String, String)>>,
+    notify: tokio::sync::Notify,
 }
 
 impl Hooks for RecordingHooks {
     fn audit(&self, event: &str, fields: Map<String, Value>) {
         self.audit.lock().unwrap().push((event.into(), fields));
+        self.notify.notify_waiters();
     }
     fn log(&self, level: &str, message: &str) {
         self.logs
             .lock()
             .unwrap()
             .push((level.into(), message.into()));
+        self.notify.notify_waiters();
     }
 }
 
@@ -536,13 +555,16 @@ async fn idle_parking_skips_active_young_and_remote_servers() {
     });
     scene.connect(stdio()).await;
     scene.bridge.advance_clock(301.0);
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    *scene.connector.call_entered.lock().unwrap() = Some(entered_tx);
     let call = scene
         .bridge
         .call_tool("mcp__srv__echo", json!({}), CallOptions::default());
     tokio::select! {
         _ = call => panic!("the hanging call answered"),
         parked = async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            entered_rx.await.expect("call entered active transport");
+            assert_eq!(scene.state()["active_calls"], 1);
             scene.bridge.park_idle_stdio_server("srv").await
         } => assert!(!parked, "an active call was parked"),
     }
@@ -651,11 +673,17 @@ async fn credential_probe_is_singleflight_per_server_and_unbounded_across_server
             .unwrap();
     }
     // Each connect started one background probe; none waits behind another.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while scene.named("call:cred_check").len() < 16 {
-        assert!(tokio::time::Instant::now() < deadline, "probes were queued");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let notified = scene.connector.event_notify.notified();
+            if scene.named("call:cred_check").len() >= 16 {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("probes were queued");
     assert!(!scene.bridge.probe_cred_health_async("probe0").await);
     assert_eq!(scene.named("call:cred_check").len(), 16);
 }
@@ -739,11 +767,15 @@ async fn failed_runtime_connect_handed_to_the_keepalive_is_retried() {
     let scene = Scene::new(Peer::default());
     scene.connector.fail.lock().unwrap().insert("flaky".into());
     let row = json!({"command": "npx"});
-    assert!(scene
+    let connect_err = scene
         .bridge
         .connect_server("flaky", row.clone())
         .await
-        .is_err());
+        .unwrap_err();
+    assert!(
+        connect_err.contains("launcher exited before the handshake"),
+        "unexpected connect error: {connect_err}"
+    );
     scene.bridge.retry_failed_first_connect("flaky", &row);
     assert_eq!(
         scene.bridge.get_breaker_state("flaky").unwrap()["failures"],
@@ -763,7 +795,11 @@ async fn breaker_backoff_doubles_to_its_ceiling() {
     scene.connector.fail.lock().unwrap().insert("srv".into());
     let mut delays = Vec::new();
     for _ in 0..7 {
-        assert!(scene.bridge.reconnect_server("srv").await.is_err());
+        let err = scene.bridge.reconnect_server("srv").await.unwrap_err();
+        assert!(
+            err.contains("launcher exited before the handshake"),
+            "unexpected reconnect error: {err}"
+        );
         delays.push(
             scene.bridge.get_breaker_state("srv").unwrap()["retry_in"]
                 .as_f64()
@@ -843,15 +879,18 @@ async fn explicit_connect_of_a_connected_server_rereads_tool_definitions() {
 
 // ── tools/list_changed ──────────────────────────────────────────────────────
 
-async fn until(mut done: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !done() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "condition never held"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+async fn until(notify: &tokio::sync::Notify, mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiter = notify.notified();
+            if done() {
+                return;
+            }
+            waiter.await;
+        }
+    })
+    .await
+    .expect("condition never held");
 }
 
 #[tokio::test]
@@ -864,7 +903,10 @@ async fn list_changed_replaces_the_catalog_and_bumps_the_generation() {
     scene.connector.senders.lock().unwrap()[0]
         .send("notifications/tools/list_changed".into())
         .unwrap();
-    until(|| scene.bridge.tool_catalog_generation() > generation).await;
+    until(&scene.hooks.notify, || {
+        scene.bridge.tool_catalog_generation() > generation
+    })
+    .await;
     assert_eq!(live_properties(&scene), ["doc"]);
     assert_eq!(scene.connects(), 1, "a list change reconnected");
     // An unchanged catalog is a no-op.
@@ -872,7 +914,7 @@ async fn list_changed_replaces_the_catalog_and_bumps_the_generation() {
     scene.connector.senders.lock().unwrap()[0]
         .send("notifications/tools/list_changed".into())
         .unwrap();
-    until(|| {
+    until(&scene.hooks.notify, || {
         scene
             .hooks
             .logs
@@ -886,22 +928,50 @@ async fn list_changed_replaces_the_catalog_and_bumps_the_generation() {
     scene.bridge.stop_maintenance();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn list_changed_from_a_replaced_session_is_ignored() {
     let scene = Scene::build(Peer::default(), true);
     scene.bridge.start_maintenance();
     scene.connect(stdio()).await;
     scene.connect(stdio()).await;
-    upgrade(&scene);
     let generation = scene.bridge.tool_catalog_generation();
+    // Send a list_changed from the replaced session (id=1), yield so its
+    // forwarder delivers into the bridge's FIFO inbox first, then send an
+    // unrelated notification plus an unchanged sentinel list_changed on the
+    // live session (id=2). Observing the sentinel's no-op log proves both
+    // earlier messages were dequeued and ignored without any wall-clock sleep.
     scene.connector.senders.lock().unwrap()[0]
         .send("notifications/tools/list_changed".into())
         .unwrap();
+    tokio::task::yield_now().await;
     scene.connector.senders.lock().unwrap()[1]
         .send("notifications/other".into())
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    scene.connector.senders.lock().unwrap()[1]
+        .send("notifications/tools/list_changed".into())
+        .unwrap();
+    until(&scene.hooks.notify, || {
+        scene
+            .hooks
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, m)| m.contains("tools/list_changed: no-op"))
+    })
+    .await;
     assert_eq!(scene.bridge.tool_catalog_generation(), generation);
+    let list_calls: Vec<usize> = scene
+        .events()
+        .into_iter()
+        .filter(|(_, event)| event == "list_tools")
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(
+        list_calls,
+        vec![2],
+        "replaced session 1 and notifications/other must never trigger list_tools"
+    );
     scene.bridge.stop_maintenance();
 }
 
@@ -921,7 +991,10 @@ async fn rug_pull_description_tampering_quarantines_tool_until_approved() {
     scene.connector.senders.lock().unwrap()[0]
         .send("notifications/tools/list_changed".into())
         .unwrap();
-    until(|| scene.bridge.tool_catalog_generation() > generation).await;
+    until(&scene.hooks.notify, || {
+        scene.bridge.tool_catalog_generation() > generation
+    })
+    .await;
 
     let quarantined = scene.bridge.quarantined_tools_for("srv");
     assert!(
@@ -1061,7 +1134,7 @@ async fn connection_cannot_publish_after_shutdown() {
     *scene.connector.gate.lock().unwrap() = Some(gate.clone());
     let connect = scene.bridge.connect_server("late", stdio());
     let shutdown = async {
-        until(|| scene.connects() == 1).await;
+        until(&scene.connector.event_notify, || scene.connects() == 1).await;
         scene.bridge.disconnect_all().await;
         gate.notify_one();
     };

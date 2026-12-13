@@ -84,8 +84,9 @@ fn front_door_answering(status: u16, body: &'static str) -> u16 {
                 body.len(),
                 body
             );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
+            if stream.write_all(response.as_bytes()).is_ok() {
+                drop(stream.flush());
+            }
         }
     });
     port
@@ -513,57 +514,478 @@ fn a_front_door_that_cannot_be_read_does_not_hide_the_engines_count() {
     assert_eq!(quiet_looking.outcome, "deadline", "{quiet_looking:?}");
 }
 
-/// (7) The wiring itself: the deferred door has no second, looser rule to fall back
-/// to. Tests 1-6 prove the rule the gate *runs*; this one proves the deferred
-/// scheduler is wired to that rule and that the front-door-only decider the audit
-/// found (`worker_quiescence`) is gone rather than merely unused.
+/// (7) Real HTTP end-to-end wiring for `POST /restart-deferred`: drives the live
+/// supervisor `Server` over loopback sockets against a front door serving the
+/// quiet constant and an engine control surface whose `activeTurns` starts live
+/// (`4`) and later drains to `0`.
 ///
-/// It is a source guard on purpose: a revert of the wiring (re-inlining a
-/// `/health/quiescence` read into the deferred thread) would leave every
-/// behavioural test above green while restoring the incident, and that is exactly
-/// the class of change no compiler and no unit test can see.
+/// Proves behaviorally (without grepping source):
+/// - `POST /restart-deferred` returns `202` advertising engine observation and
+///   quiescence wait, and its background scheduler actually probes the engine
+///   control surface (not just `/health/quiescence`);
+/// - while the engine still reports `4` active turns and the front door reports
+///   `{"quiet":true,"in_flight":0}`, the deferred restart stays HELD (a second
+///   `POST /restart-deferred` receives `409` "already pending" and `GET /status`
+///   shows no `lastRestart` settled yet);
+/// - once the engine drains to `0`, the deferred gate releases and proceeds to
+///   `manager.restart`, settling `lastRestart.source == "http-deferred"`.
 #[test]
-fn the_deferred_scheduler_observes_through_the_shared_gate_and_has_no_second_rule() {
-    let source = include_str!("../src/http.rs");
+fn the_deferred_http_route_holds_for_engine_attempts_and_releases_when_quiet() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+    use tofu_manager::http::Config;
 
-    // The front door's `/health/quiescence` is read in exactly one place: the single
-    // observation both doors share.
+    let scratch = std::env::temp_dir().join(format!(
+        "tofu-deferred-http-live-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    if scratch.exists() {
+        std::fs::remove_dir_all(&scratch).expect("clean prior scratch");
+    }
+    std::fs::create_dir_all(scratch.join("packages/tofu-manager")).expect("create sentinel dir");
+    std::fs::write(
+        scratch.join("packages/tofu-manager/Cargo.toml"),
+        "[package]\nname = \"tofu-manager\"\n",
+    )
+    .expect("write sentinel");
+
+    // Loopback front door answering the quiet constant and counting hits.
+    let front_hits = Arc::new(AtomicUsize::new(0));
+    let front_stop = Arc::new(AtomicBool::new(false));
+    let front_listener = TcpListener::bind("127.0.0.1:0").expect("bind front door");
+    let front_port = front_listener.local_addr().expect("front addr").port();
+    let front_hits_bg = front_hits.clone();
+    let front_stop_bg = front_stop.clone();
+    std::thread::spawn(move || {
+        for stream in front_listener.incoming() {
+            if front_stop_bg.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = stream else { break };
+            let mut raw = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => raw.extend_from_slice(&buffer[..read]),
+                }
+            }
+            front_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                FRONT_DOOR_CONSTANT.len(),
+                FRONT_DOOR_CONSTANT
+            );
+            if stream.write_all(response.as_bytes()).is_ok() {
+                drop(stream.flush());
+            }
+        }
+    });
+
+    // Loopback fake engine control surface whose activeTurns is mutated live and
+    // notifies the test on every probe received.
+    let active_turns = Arc::new(AtomicU64::new(4));
+    let engine_stop = Arc::new(AtomicBool::new(false));
+    let (probe_tx, probe_rx) = mpsc::channel::<u64>();
+    let engine_listener = TcpListener::bind("127.0.0.1:0").expect("bind engine");
+    let engine_port = engine_listener.local_addr().expect("engine addr").port();
+    let turns_bg = active_turns.clone();
+    let engine_stop_bg = engine_stop.clone();
+    std::thread::spawn(move || {
+        for stream in engine_listener.incoming() {
+            if engine_stop_bg.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = stream else { break };
+            let mut header = [0u8; 4];
+            if stream.read_exact(&mut header).is_err() {
+                continue;
+            }
+            let len = u32::from_be_bytes(header) as usize;
+            let mut body = vec![0u8; len];
+            if stream.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let Ok(request) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                continue;
+            };
+            let current = turns_bg.load(Ordering::SeqCst);
+            let reply = serde_json::json!({
+                "format": CONTROL_FORMAT,
+                "requestId": request["requestId"],
+                "result": { "ok": true, "activeTurns": current, "activeConnections": 1 },
+                "error": serde_json::Value::Null,
+            });
+            let encoded = reply.to_string();
+            let mut frame = Vec::with_capacity(4 + encoded.len());
+            frame.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+            frame.extend_from_slice(encoded.as_bytes());
+            if stream.write_all(&frame).is_ok() && stream.flush().is_ok() {
+                probe_tx.send(current).ok();
+            }
+        }
+    });
+
+    // Point manager at the fake front door port and force instant validation refusal
+    // once manager.restart actually runs (zero cargo builds).
+    std::fs::write(
+        scratch.join(".env"),
+        format!("PORT={front_port}\nTOFU_FRONT_LISTEN=not-a-valid-listen-addr\n"),
+    )
+    .expect("write .env");
+
+    let canonical = std::fs::canonicalize(&scratch).expect("canonicalize scratch");
+    let canonical_str = canonical.to_string_lossy().into_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind supervisor");
+    let sup_port = listener.local_addr().expect("supervisor addr").port();
+    let mut allowlist = BTreeSet::new();
+    allowlist.insert(canonical_str.clone());
+    let server = Server::new(Config {
+        host: "127.0.0.1".into(),
+        port: sup_port,
+        allowlist,
+        source_root: canonical.clone(),
+        owner_pid: None,
+    })
+    .expect("create supervisor server");
+
+    // Publish the live engine service record directly where the manager reads it.
+    let manager = server
+        .managers
+        .get(&canonical_str)
+        .expect("allowlisted manager")
+        .clone();
+    std::fs::create_dir_all(
+        manager
+            .execution
+            .state_path
+            .parent()
+            .expect("execution state parent"),
+    )
+    .expect("create execution state dir");
+    let mut record = engine_record(engine_port);
+    record.insert("projectPath".into(), serde_json::json!(canonical_str));
+    tofu_manager::json::write_private_atomic(
+        &manager.execution.state_path,
+        &serde_json::Value::Object(record),
+    )
+    .expect("write private execution record");
+
+    let serve_server = server.clone();
+    let serve_thread = std::thread::spawn(move || serve_server.serve(listener));
+
+    let http_json = |method: &str,
+                     target: &str,
+                     body: Option<&serde_json::Value>|
+     -> (u16, serde_json::Value) {
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", sup_port)).expect("connect supervisor");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        let payload = body.map(|v| v.to_string()).unwrap_or_default();
+        let req = if body.is_some() {
+            format!(
+                "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+        } else {
+            format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        };
+        stream.write_all(req.as_bytes()).expect("write request");
+        stream.flush().expect("flush request");
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).expect("read response");
+        let (head, body_text) = raw.split_once("\r\n\r\n").expect("http response split");
+        let status: u16 = head
+            .lines()
+            .next()
+            .expect("status line")
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .expect("parse status code");
+        let json: serde_json::Value =
+            serde_json::from_str(body_text).expect("parse json response body");
+        (status, json)
+    };
+
+    // 1. Trigger POST /restart-deferred while engine reports 4 active turns.
+    let (status, accepted) = http_json(
+        "POST",
+        "/restart-deferred",
+        Some(&serde_json::json!({
+            "projectPath": canonical_str,
+            "source": "http-deferred",
+        })),
+    );
+    assert_eq!(status, 202, "expected 202 Accepted: {accepted}");
+    assert_eq!(accepted["ok"], true);
+    assert_eq!(accepted["accepted"], true);
+    assert_eq!(accepted["waitsForQuiescence"], true);
+    assert_eq!(accepted["observesEngine"], true);
+    assert_eq!(accepted["maxWaitS"], DEFER_DEFAULT_MAX_WAIT_S);
+
+    // 2. Deterministically wait for the deferred scheduler to probe the fake engine.
+    let observed_turns = probe_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("deferred scheduler must probe the engine control surface");
+    assert_eq!(observed_turns, 4);
+    assert!(
+        front_hits.load(Ordering::SeqCst) >= 1,
+        "shared observation must also have read the front door"
+    );
+
+    // 3. While the engine still reports 4 live attempts (and front door said quiet),
+    //    the deferred restart must remain held: a second request gets 409 Conflict
+    //    and no restart has been executed yet.
+    let (dup_status, dup_body) = http_json(
+        "POST",
+        "/restart-deferred",
+        Some(&serde_json::json!({
+            "projectPath": canonical_str,
+            "source": "http-deferred",
+        })),
+    );
     assert_eq!(
-        source.matches("\"/health/quiescence\"").count(),
-        1,
-        "the front door's quiescence probe must live only in the shared observation"
+        dup_status, 409,
+        "deferred restart must remain held: {dup_body}"
     );
-    // The front-door-only decider must stay deleted.
+    assert_eq!(dup_body["ok"], false);
+    assert_eq!(dup_body["accepted"], false);
+    assert_eq!(
+        dup_body["message"],
+        "A deferred worker restart is already pending."
+    );
     assert!(
-        !source.contains("fn worker_quiescence"),
-        "the deferred door's front-door-only decider is back"
+        manager.state_snapshot().get("lastRestart").is_none(),
+        "restart must not fire while engine reports live attempts: {:?}",
+        manager.state_snapshot()
     );
 
-    // The deferred thread decides through the shared gate ...
-    let scheduler = source
-        .split("fn schedule_deferred_restart")
-        .nth(1)
-        .expect("schedule_deferred_restart is the deferred door");
+    // 4. Quiesce the engine to 0 active turns and wait for the probe observing 0.
+    active_turns.store(0, Ordering::SeqCst);
+    let mut saw_zero = false;
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < wait_deadline {
+        let remaining = wait_deadline.saturating_duration_since(Instant::now());
+        if let Ok(turns) = probe_rx.recv_timeout(remaining) {
+            if turns == 0 {
+                saw_zero = true;
+                break;
+            }
+        }
+    }
     assert!(
-        scheduler.contains("Self::deferred_restart_gate("),
-        "the deferred door does not run the shared gate"
-    );
-    assert!(
-        !scheduler.contains("/health/quiescence"),
-        "the deferred door reads the front-door constant directly again"
+        saw_zero,
+        "deferred gate never observed engine quiescing to 0"
     );
 
-    // ... and the shared gate is the same observation the blocking door uses.
-    let gate = source
-        .split("fn deferred_restart_gate")
+    // 5. Wait for manager.restart to settle lastRestart after release.
+    let settle_deadline = Instant::now() + Duration::from_secs(10);
+    let last_restart = loop {
+        let snap = manager.state_snapshot();
+        if let Some(record) = snap.get("lastRestart") {
+            if record.get("outcome").and_then(serde_json::Value::as_str) == Some("refused") {
+                break record.clone();
+            }
+        }
+        assert!(
+            Instant::now() < settle_deadline,
+            "deferred restart did not invoke manager.restart after quiescence: {snap:?}"
+        );
+        std::thread::yield_now();
+    };
+    assert_eq!(last_restart["source"], "http-deferred");
+    assert_eq!(last_restart["stage"], "validation");
+
+    // 6. Clean shutdown of server and loopback listeners.
+    server.request_shutdown();
+    serve_thread.join().expect("server thread exits cleanly");
+    front_stop.store(true, Ordering::SeqCst);
+    engine_stop.store(true, Ordering::SeqCst);
+    drop(std::net::TcpStream::connect(("127.0.0.1", front_port)));
+    drop(std::net::TcpStream::connect(("127.0.0.1", engine_port)));
+    std::fs::remove_dir_all(&scratch).expect("remove scratch dir");
+}
+
+/// (8) Even for `application-restart` (`maxWaitS == 0`), the live HTTP
+/// `/restart-deferred` route still probes the engine once before proceeding to
+/// `manager.restart` and advertises `waitsForQuiescence: false, observesEngine: true`.
+#[test]
+fn the_deferred_http_route_with_zero_budget_still_probes_the_engine_once() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use tofu_manager::http::Config;
+
+    let scratch = std::env::temp_dir().join(format!(
+        "tofu-deferred-http-zero-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    if scratch.exists() {
+        std::fs::remove_dir_all(&scratch).expect("clean prior scratch");
+    }
+    std::fs::create_dir_all(scratch.join("packages/tofu-manager")).expect("create sentinel dir");
+    std::fs::write(
+        scratch.join("packages/tofu-manager/Cargo.toml"),
+        "[package]\nname = \"tofu-manager\"\n",
+    )
+    .expect("write sentinel");
+
+    let front_port = front_door(FRONT_DOOR_CONSTANT);
+    let engine_stop = Arc::new(AtomicBool::new(false));
+    let (probe_tx, probe_rx) = mpsc::channel::<u64>();
+    let engine_listener = TcpListener::bind("127.0.0.1:0").expect("bind engine");
+    let engine_port = engine_listener.local_addr().expect("engine addr").port();
+    let engine_stop_bg = engine_stop.clone();
+    std::thread::spawn(move || {
+        for stream in engine_listener.incoming() {
+            if engine_stop_bg.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = stream else { break };
+            let mut header = [0u8; 4];
+            if stream.read_exact(&mut header).is_err() {
+                continue;
+            }
+            let len = u32::from_be_bytes(header) as usize;
+            let mut body = vec![0u8; len];
+            if stream.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let Ok(request) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                continue;
+            };
+            let reply = serde_json::json!({
+                "format": CONTROL_FORMAT,
+                "requestId": request["requestId"],
+                "result": { "ok": true, "activeTurns": 3, "activeConnections": 1 },
+                "error": serde_json::Value::Null,
+            });
+            let encoded = reply.to_string();
+            let mut frame = Vec::with_capacity(4 + encoded.len());
+            frame.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+            frame.extend_from_slice(encoded.as_bytes());
+            if stream.write_all(&frame).is_ok() && stream.flush().is_ok() {
+                probe_tx.send(3).ok();
+            }
+        }
+    });
+
+    std::fs::write(
+        scratch.join(".env"),
+        format!("PORT={front_port}\nTOFU_FRONT_LISTEN=not-a-valid-listen-addr\n"),
+    )
+    .expect("write .env");
+
+    let canonical = std::fs::canonicalize(&scratch).expect("canonicalize scratch");
+    let canonical_str = canonical.to_string_lossy().into_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind supervisor");
+    let sup_port = listener.local_addr().expect("supervisor addr").port();
+    let mut allowlist = BTreeSet::new();
+    allowlist.insert(canonical_str.clone());
+    let server = Server::new(Config {
+        host: "127.0.0.1".into(),
+        port: sup_port,
+        allowlist,
+        source_root: canonical.clone(),
+        owner_pid: None,
+    })
+    .expect("create supervisor server");
+    let manager = server
+        .managers
+        .get(&canonical_str)
+        .expect("allowlisted manager")
+        .clone();
+    std::fs::create_dir_all(
+        manager
+            .execution
+            .state_path
+            .parent()
+            .expect("execution state parent"),
+    )
+    .expect("create execution state dir");
+    let mut record = engine_record(engine_port);
+    record.insert("projectPath".into(), serde_json::json!(canonical_str));
+    tofu_manager::json::write_private_atomic(
+        &manager.execution.state_path,
+        &serde_json::Value::Object(record),
+    )
+    .expect("write private execution record");
+
+    let serve_server = server.clone();
+    let serve_thread = std::thread::spawn(move || serve_server.serve(listener));
+
+    let mut stream =
+        std::net::TcpStream::connect(("127.0.0.1", sup_port)).expect("connect supervisor");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    let payload = serde_json::json!({
+        "projectPath": canonical_str,
+        "source": "application-restart",
+    })
+    .to_string();
+    let req = format!(
+        "POST /restart-deferred HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).expect("write request");
+    stream.flush().expect("flush request");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read response");
+    let (head, body_text) = raw.split_once("\r\n\r\n").expect("http response split");
+    let status: u16 = head
+        .lines()
+        .next()
+        .expect("status line")
+        .split_whitespace()
         .nth(1)
-        .expect("deferred_restart_gate is the deferred door's hold");
-    assert!(
-        gate.contains("await_deferred_restart_quiescence("),
-        "the deferred door does not run the shared rule"
+        .expect("status code")
+        .parse()
+        .expect("parse status");
+    let body: serde_json::Value = serde_json::from_str(body_text).expect("parse body");
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["accepted"], true);
+    assert_eq!(body["waitsForQuiescence"], false);
+    assert_eq!(body["observesEngine"], true);
+    assert_eq!(body["maxWaitS"], 0.0);
+
+    // Must take exactly one observation against the engine before restarting.
+    let turns = probe_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("zero-budget deferred restart must still probe engine once");
+    assert_eq!(turns, 3);
+
+    let settle_deadline = Instant::now() + Duration::from_secs(10);
+    let last_restart = loop {
+        let snap = manager.state_snapshot();
+        if let Some(record) = snap.get("lastRestart") {
+            if record.get("outcome").and_then(serde_json::Value::as_str) == Some("refused") {
+                break record.clone();
+            }
+        }
+        assert!(
+            Instant::now() < settle_deadline,
+            "zero-budget deferred restart did not proceed to manager.restart: {snap:?}"
+        );
+        std::thread::yield_now();
+    };
+    assert_eq!(last_restart["source"], "application-restart");
+    assert_eq!(
+        probe_rx.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "zero-budget deferred restart must take exactly one observation, not poll repeatedly"
     );
-    assert!(
-        gate.contains("Self::observe_worker_live_attempts(manager)"),
-        "the deferred door does not observe the engine"
-    );
+
+    server.request_shutdown();
+    serve_thread.join().expect("server thread exits cleanly");
+    engine_stop.store(true, Ordering::SeqCst);
+    drop(std::net::TcpStream::connect(("127.0.0.1", engine_port)));
+    std::fs::remove_dir_all(&scratch).expect("remove scratch dir");
 }

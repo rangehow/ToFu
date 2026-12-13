@@ -25,7 +25,9 @@ export function pillStatus(snapshot: DevicesSnapshot): { text: string; tone: 'ok
     if (highlights.remote_access_active) parts.push(t('devicesPage.remote.pillShort'));
     if (highlights.gdrive_connected) parts.push('Drive');
     if (highlights.colab_connected) parts.push('Colab');
-    if (highlights.cloud_drives > 0) {
+    if ((highlights.domestic_drives ?? 0) > 0) {
+      parts.push(t('devicesPage.hub.domesticDrivesShort', { count: String(highlights.domestic_drives) }));
+    } else if (highlights.cloud_drives > 0) {
       parts.push(t('devicesPage.dock.drivesShort', { count: String(highlights.cloud_drives) }));
     }
     if (attention > 0) parts.push(t('devicesPage.pill.attention', { count: String(attention) }));
@@ -52,13 +54,15 @@ const PEEK_ROWS: ReadonlyArray<{
   labelKey:
     | 'devicesPage.hub.cat.nodes'
     | 'devicesPage.hub.cat.compute'
-    | 'devicesPage.hub.cat.network'
     | 'devicesPage.hub.cat.storage'
+    | 'devicesPage.hub.cat.knowledge'
+    | 'devicesPage.hub.cat.network'
     | 'devicesPage.hub.cat.subscriptions';
 }> = [
   { key: 'nodes', labelKey: 'devicesPage.hub.cat.nodes' },
   { key: 'compute', labelKey: 'devicesPage.hub.cat.compute' },
   { key: 'storage', labelKey: 'devicesPage.hub.cat.storage' },
+  { key: 'knowledge', labelKey: 'devicesPage.hub.cat.knowledge' },
   { key: 'network', labelKey: 'devicesPage.hub.cat.network' },
   { key: 'subscriptions', labelKey: 'devicesPage.hub.cat.subscriptions' },
 ];

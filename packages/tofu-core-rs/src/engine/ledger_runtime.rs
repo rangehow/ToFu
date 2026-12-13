@@ -421,6 +421,19 @@ impl ContextLedgerPort for StorageLedgerPort {
             .map(|_| ())
             .map_err(store_error)
     }
+
+    fn emergency_compact_context(
+        &self,
+        frame: &LedgerFrame,
+        system_prompt: &str,
+        compact_token: &str,
+    ) -> Result<Option<Vec<Value>>, StoreError> {
+        // Align watermarks & collapse live L0 spans into L1 skeletons, then
+        // recompile the four-layer view synchronously.
+        self.settle_cold_resume(frame, compact_token)?;
+        let compiled = self.compile_round_context(frame, system_prompt)?;
+        Ok((!compiled.is_empty()).then_some(compiled))
+    }
 }
 
 fn group_command_id(frame: &LedgerFrame, group_token: &str, spans: &[Value]) -> String {

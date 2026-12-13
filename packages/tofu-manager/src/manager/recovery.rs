@@ -446,3 +446,302 @@ impl LifecycleManager {
         Self::reap_retired_worker(s, &retired);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+
+    struct ScratchManager {
+        dir: PathBuf,
+        mgr: Arc<LifecycleManager>,
+    }
+
+    impl ScratchManager {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tofu-recovery-{label}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).expect("clean prior scratch");
+            }
+            std::fs::create_dir_all(dir.join("data")).expect("create data dir");
+            std::fs::write(dir.join("data/.keep"), "")
+                .expect("populate data dir for intree layout");
+            std::fs::write(dir.join(".env"), "TOFU_DATA_LAYOUT=intree\n").expect("write .env");
+            let mgr = LifecycleManager::new(&dir, dir.clone()).expect("construct manager");
+            Self { dir, mgr }
+        }
+    }
+
+    impl Drop for ScratchManager {
+        fn drop(&mut self) {
+            if self.dir.exists() {
+                std::fs::remove_dir_all(&self.dir).expect("cleanup scratch");
+            }
+        }
+    }
+
+    #[test]
+    fn record_failure_escalates_backoff_and_pauses_at_max_failures_and_resets_cleanly() {
+        let fx = ScratchManager::new("backoff-escalation");
+        let mut s = fx.mgr.lock();
+        let max = fx.mgr.max_failures;
+
+        let mut observed_delays = Vec::new();
+        for step in 1..max {
+            s.state.insert("nextRetryAt".into(), json!(0.0));
+            let before = now();
+            fx.mgr
+                .record_failure(&mut s, "unexpected_exit", "boom", Some(before));
+            assert_eq!(s.state.str_of("observed"), "starting");
+            assert_eq!(s.state.i64_of("consecutiveFailures"), Some(step));
+            let retry_at = s.state.f64_of("nextRetryAt");
+            let expected_delay = LifecycleManager::failure_retry_delay(step, step);
+            observed_delays.push(expected_delay);
+            assert!(
+                retry_at >= before + expected_delay - 0.5,
+                "step {step}: retry_at={retry_at}, before={before}, expected_delay={expected_delay}"
+            );
+            assert!(s
+                .state
+                .str_of("lastError")
+                .contains(&format!("retrying in {expected_delay:.0}s")));
+        }
+        assert!(observed_delays.windows(2).all(|w| w[1] >= w[0]));
+
+        // While nextRetryAt is still in the future, record_failure does not double-count.
+        let count_before_wait = s.state.i64_of("workerFailureCount").unwrap_or(0);
+        fx.mgr
+            .record_failure(&mut s, "unexpected_exit", "ignored-while-waiting", None);
+        assert_eq!(
+            s.state.i64_of("workerFailureCount"),
+            Some(count_before_wait)
+        );
+
+        // The max_failures-th crash transitions into crashloop and pauses automatic recovery.
+        s.state.insert("nextRetryAt".into(), json!(0.0));
+        fx.mgr
+            .record_failure(&mut s, "unexpected_exit", "final crash", None);
+        assert_eq!(s.state.str_of("observed"), "crashloop");
+        assert_eq!(s.state.f64_of("nextRetryAt"), 0.0);
+        assert_eq!(s.state.i64_of("consecutiveFailures"), Some(max));
+        assert!(s.state.str_of("lastError").contains("recovery paused"));
+
+        // Further record_failure calls in crashloop are no-ops.
+        fx.mgr
+            .record_failure(&mut s, "unexpected_exit", "after crashloop", None);
+        assert_eq!(s.state.i64_of("consecutiveFailures"), Some(max));
+
+        // Explicit budget reset clears crashloop counters and retry state.
+        LifecycleManager::clear_failure_budget(&mut s);
+        assert_eq!(s.state.i64_of("consecutiveFailures"), Some(0));
+        assert_eq!(s.state.f64_of("nextRetryAt"), 0.0);
+        assert_eq!(s.state.f64_of("activeFailureAt"), 0.0);
+        assert!(s.state["failureHistory"]
+            .as_array()
+            .expect("array")
+            .is_empty());
+        assert!(s.state.obj_of("executionRecovery").is_empty());
+        assert!(s.state.obj_of("replacementRetry").is_empty());
+    }
+
+    #[test]
+    fn recover_execution_service_tracks_live_ready_starting_and_exited_crashloop() {
+        let fx = ScratchManager::new("exec-recovery");
+        let mut s = fx.mgr.lock();
+
+        // Empty execution record -> healthy no-op.
+        assert!(fx.mgr.recover_execution_service(&mut s));
+
+        // Spawn a real process whose argv matches host_matches_kind for Execution
+        // (`sh -c "read _"` blocks inside sh itself without spawning an orphan grandchild).
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "read _",
+                "_",
+                "serve",
+                "--state-file",
+                "/tmp/s.json",
+                "--service-id",
+                "svc-live-1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn fake execution host");
+        let pid = i64::from(child.id());
+        let ticks = procfs::start_ticks(pid).expect("child start ticks");
+
+        let write_exec_record =
+            |state: &str, service_id: &str, rec_pid: i64, error: Option<&str>| {
+                let mut rec = json!({
+                    "format": fx.mgr.execution.record_format(),
+                    "projectPath": fx.mgr.project.to_string_lossy(),
+                    "host": hostname(),
+                    "pid": rec_pid,
+                    "processStartTime": ticks,
+                    "serviceId": service_id,
+                    "state": state,
+                });
+                if let Some(msg) = error {
+                    rec["error"] = json!(msg);
+                }
+                json::write_private_atomic(&fx.mgr.execution.state_path, &rec)
+                    .expect("write private execution record");
+            };
+
+        // Live ready host clears prior executionRecovery and returns true.
+        s.state
+            .insert("executionRecovery".into(), json!({"serviceId": "old"}));
+        write_exec_record("ready", "svc-live-1", pid, None);
+        assert!(fx.mgr.recover_execution_service(&mut s));
+        assert!(s.state.obj_of("executionRecovery").is_empty());
+
+        // Live starting host with error degrades state and returns false.
+        write_exec_record("starting", "svc-live-1", pid, Some("loading index"));
+        assert!(!fx.mgr.recover_execution_service(&mut s));
+        assert_eq!(s.state.str_of("observed"), "degraded");
+        assert_eq!(s.state.str_of("lastError"), "loading index");
+
+        child.kill().expect("kill fake execution host");
+        let _status = child.wait().expect("reap fake execution host");
+
+        // Dead host accounts failure into shared budget and schedules retry backoff.
+        write_exec_record("ready", "svc-dead-1", 999_999_999, None);
+        assert!(!fx.mgr.recover_execution_service(&mut s));
+        assert_eq!(s.state.str_of("observed"), "degraded");
+        assert_eq!(s.state.str_of("lastExitCause"), "execution_exit");
+        assert_eq!(s.state["executionRecovery"]["serviceId"], "svc-dead-1");
+        assert_eq!(
+            s.state["executionRecovery"]["requiresRestart"],
+            json!(false)
+        );
+
+        // Exhausting failure budget transitions execution recovery to crashloop + requiresRestart.
+        let t = now();
+        let prior: Vec<Value> = (0..(fx.mgr.max_failures - 1))
+            .map(|i| json!(t - 5.0 + i as f64))
+            .collect();
+        s.state.insert("failureHistory".into(), Value::Array(prior));
+        write_exec_record("ready", "svc-dead-2", 999_999_999, None);
+        assert!(!fx.mgr.recover_execution_service(&mut s));
+        assert_eq!(s.state.str_of("observed"), "crashloop");
+        assert_eq!(s.state["executionRecovery"]["requiresRestart"], json!(true));
+        assert_eq!(
+            s.state.str_of("lastError"),
+            "execution recovery paused; explicit restart required"
+        );
+    }
+
+    #[test]
+    fn recover_native_storage_service_handles_empty_failed_and_owned_exits() {
+        let fx = ScratchManager::new("storage-recovery");
+        let mut s = fx.mgr.lock();
+        let me = i64::from(std::process::id());
+        let my_ticks = procfs::start_ticks(me).expect("self start ticks");
+
+        // Empty storage record -> Ok(true).
+        assert_eq!(fx.mgr.recover_native_storage_service(&mut s, me), Ok(true));
+
+        // Failed storage record returns its recorded error.
+        let write_storage = |extra: Value| {
+            let mut base = json!({
+                "format": fx.mgr.storage.record_format(),
+                "projectPath": fx.mgr.project.to_string_lossy(),
+                "connectionFile": fx.mgr.storage.connection_path().to_string_lossy(),
+                "host": hostname(),
+                "pid": 999_999_999,
+                "processStartTime": 1,
+                "managerPid": me,
+                "managerStartTime": my_ticks,
+            });
+            for (k, v) in extra.as_object().expect("extra object") {
+                base[k] = v.clone();
+            }
+            json::write_private_atomic(&fx.mgr.storage.state_path, &base)
+                .expect("write private storage record");
+        };
+
+        write_storage(json!({"state": "failed", "error": "disk corrupt"}));
+        assert_eq!(
+            fx.mgr.recover_native_storage_service(&mut s, me),
+            Err("disk corrupt".into())
+        );
+
+        // Owned dead Rust storage resident returns Ok(false) so reconcile drains the worker.
+        write_storage(json!({"state": "ready", "implementation": "rust"}));
+        assert_eq!(fx.mgr.recover_native_storage_service(&mut s, me), Ok(false));
+
+        // Owned dead non-Rust storage resident marks state failed on disk and returns Err.
+        write_storage(json!({"state": "ready", "implementation": "legacy"}));
+        let err = fx
+            .mgr
+            .recover_native_storage_service(&mut s, me)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "native storage host exited unexpectedly; explicit restart required"
+        );
+        assert_eq!(fx.mgr.storage.record().str_of("state"), "failed");
+    }
+
+    #[test]
+    fn recover_generation_that_never_served_guards_ready_adopted_and_exhaustion_and_remembers_restored(
+    ) {
+        let fx = ScratchManager::new("never-served");
+        let mut s = fx.mgr.lock();
+
+        // Skips when launchSource is empty or "adopted" or worker already served.
+        assert!(!fx.mgr.recover_generation_that_never_served(&mut s, 100));
+        s.state.insert("launchSource".into(), json!("adopted"));
+        assert!(!fx.mgr.recover_generation_that_never_served(&mut s, 100));
+        s.state.insert("launchSource".into(), json!("restart"));
+        s.state.insert("workerReadyLoggedAt".into(), json!(123.0));
+        assert!(!fx.mgr.recover_generation_that_never_served(&mut s, 100));
+
+        // Exhausted storageRecoveries pauses with explicit error and degraded state.
+        s.state.insert("workerReadyLoggedAt".into(), json!(0.0));
+        let exhausted: Vec<Value> = (0..fx.mgr.max_failures).map(|i| json!(i as f64)).collect();
+        s.state
+            .insert("storageRecoveries".into(), Value::Array(exhausted));
+        json::write_private_atomic(
+            &fx.mgr.storage.state_path,
+            &json!({
+                "format": fx.mgr.storage.record_format(),
+                "projectPath": fx.mgr.project.to_string_lossy(),
+                "connectionFile": fx.mgr.storage.connection_path().to_string_lossy(),
+                "state": "failed",
+                "error": "engine crash",
+            }),
+        )
+        .expect("write failed storage record");
+
+        assert!(fx.mgr.recover_generation_that_never_served(&mut s, 100));
+        assert_eq!(s.state.str_of("observed"), "degraded");
+        assert!(s
+            .state
+            .str_of("lastError")
+            .starts_with("automatic storage recovery exhausted after"));
+        assert!(s.state.str_of("lastError").contains("engine crash"));
+
+        // remember_known_good populates restoredAt on an active lastRestart.recovery entry.
+        s.state.insert(
+            "lastRestart".into(),
+            json!({
+                "source": "automatic",
+                "recovery": {"at": now() - 2.0, "action": "rolled back storage engine"}
+            }),
+        );
+        fx.mgr.remember_known_good(&mut s);
+        assert!(s.state["lastRestart"]["recovery"]["restoredAt"]
+            .as_f64()
+            .is_some_and(|ts| ts > 0.0));
+    }
+}

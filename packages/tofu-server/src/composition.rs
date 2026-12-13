@@ -372,6 +372,7 @@ pub fn compose_with_resident(
     let routes = routes
         .with_colab_transport(resource_network.clone())
         .with_gdrive_transport(resource_network.clone())
+        .with_cloud_drive_transport(resource_network.clone())
         .with_remote_access_supervisor(remote_access_supervisor)
         .with_oauth_reachability(resource_network.clone())
         .with_plan_quota_network(resource_network.clone())

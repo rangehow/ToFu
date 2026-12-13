@@ -94,7 +94,7 @@ pub(super) fn admitted(
         let scope = &config["_delegatedWorkerScope"];
         let read_only = scope["readOnly"].as_bool().unwrap_or(false)
             || config["workerReadOnly"].as_bool().unwrap_or(false);
-        return !read_only
+        return (!read_only || subscription == "opencode")
             && scope["assignmentId"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
@@ -370,10 +370,19 @@ fn execute(
         return Ok((TurnStatus::Cancelled, None));
     }
     let runtime_cancel = cancel.clone();
-    // Delegated workers run unattended inside their scoped worktree with the
-    // same OS authority as native workers, so vendor permission prompts are
-    // allowed for the attempt. Interactive turns keep the deny default.
-    let options = if worker {
+    // Delegated writable workers run unattended inside their scoped worktree with
+    // the same OS authority as native workers, so vendor permission prompts are
+    // allowed. Read-only workers and interactive turns keep the strict deny default.
+    let worker_read_only = config
+        .get("_delegatedWorkerScope")
+        .and_then(|s| s.get("readOnly"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || config
+            .get("workerReadOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let options = if worker && !worker_read_only {
         BTreeMap::from([("approval_mode".to_owned(), json!("allow"))])
     } else {
         BTreeMap::new()
@@ -441,13 +450,44 @@ fn execute(
     Ok((outcome.status, outcome.usage))
 }
 
+/// Outcome of executing an external runtime attempt (`antigravity` or `opencode_acp`).
+/// When a free OpenCode worker fails operationally (429 / quota / crash / empty output)
+/// and `autoFallbackOnFreeFailure` is enabled with a `nativeFallbackModel`, returns
+/// `FallbackToNative` WITHOUT settling a terminal error so `execute_job.rs` seamlessly
+/// continues the SAME attempt on ToFu's native subscription/credit/BYO loop.
+pub(super) enum ExternalRunOutcome {
+    Settled(&'static str, Value, String),
+    FallbackToNative {
+        native_model: String,
+        trail: Vec<Value>,
+        worktree_status: String,
+    },
+}
+
+fn worktree_porcelain_status(cwd: &str) -> String {
+    if cwd.trim().is_empty() || !Path::new(cwd).is_dir() {
+        return String::new();
+    }
+    let Ok(output) = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(cwd)
+        .output()
+    else {
+        return String::new();
+    };
+    if !output.status.success() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
 pub(super) fn run(
     ctx: &ServeContext,
     identity: &StorageIdentity,
     claim: &WorkerClaim,
     config: &Map<String, Value>,
     cancel: &CancelToken,
-) -> Result<(&'static str, Value, String), StoreError> {
+) -> Result<ExternalRunOutcome, StoreError> {
     let turn = read_turn_record(
         &ctx.client,
         identity.owner_user_id,
@@ -500,53 +540,208 @@ pub(super) fn run(
         sink.publish(&event);
         Ok(())
     };
-    emit("round_start", json!({"roundNum":1}))?;
-    let mut content = String::new();
-    let mut event_error = None;
-    let result = execute(ctx, identity, config, &turn, cancel, &mut |event| {
-        if cancel.is_cancelled() || event_error.is_some() {
-            return;
-        }
-        // Runtime-native tool activity is projected as progress rows with
-        // title/status only — never raw arguments or output.
-        if matches!(event.kind, EventKind::ToolCall | EventKind::Plan) {
-            let fields = json!({
-                "toolCallId": event.payload["tool_call_id"].as_str().unwrap_or_default(),
-                "title": event.payload["title"].as_str().unwrap_or("plan"),
-                "status": event.payload["status"].as_str().unwrap_or("running"),
-            });
-            if let Err(error) = emit("tool_progress", fields) {
-                event_error = Some(error);
-                cancel.cancel("storage_failed");
-            }
-            return;
-        }
-        let Some(text) = event.payload["text"]
-            .as_str()
-            .filter(|text| !text.is_empty())
-        else {
-            return;
-        };
-        let fields = match event.kind {
-            EventKind::AgentMessageDelta => json!({"content":text}),
-            EventKind::Reasoning => json!({"thinking":text}),
-            _ => return,
-        };
-        if let Err(error) = emit("delta", fields) {
-            event_error = Some(error);
-            cancel.cancel("storage_failed");
-        } else if event.kind == EventKind::AgentMessageDelta {
-            content.push_str(text);
-        }
-    });
-    if let Some(error) = event_error {
-        return Err(error);
-    }
-    let model = config
+
+    let (driver, subscription) =
+        selection(&Value::Object(config.clone())).unwrap_or(("acp", "antigravity"));
+    let worker = is_worker(&Value::Object(config.clone()));
+    let auto_fallback_enabled = subscription == "opencode"
+        && worker
+        && config
+            .get("autoFallbackOnFreeFailure")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+    let native_fallback_model = config
+        .get("nativeFallbackModel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let primary_model = config
         .get("model")
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    let usage = match &result {
+        .unwrap_or_default()
+        .to_owned();
+    let mut candidates = vec![primary_model.clone()];
+    if subscription == "opencode" {
+        if let Some(arr) = config
+            .get("opencodeFallbackModels")
+            .and_then(Value::as_array)
+        {
+            for item in arr {
+                if let Some(m) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !candidates.iter().any(|c| c == m) {
+                        candidates.push(m.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut trail: Vec<Value> = Vec::new();
+    let mut round_num: u32 = 0;
+    let mut last_result: Result<(TurnStatus, Option<RuntimeUsage>), StoreError> = Err(failure(
+        "external_runtime_turn_failed",
+        "The external runtime did not complete the Turn",
+    ));
+    let mut last_model = primary_model.clone();
+    let mut content = String::new();
+
+    for (idx, candidate_model) in candidates.iter().enumerate() {
+        round_num = round_num.saturating_add(1);
+        last_model = candidate_model.clone();
+        content.clear();
+        emit("round_start", json!({"roundNum": round_num}))?;
+
+        let mut candidate_cfg = config.clone();
+        candidate_cfg.insert("model".into(), json!(candidate_model));
+
+        let mut event_error = None;
+        let result = execute(ctx, identity, &candidate_cfg, &turn, cancel, &mut |event| {
+            if cancel.is_cancelled() || event_error.is_some() {
+                return;
+            }
+            if matches!(event.kind, EventKind::ToolCall | EventKind::Plan) {
+                let fields = json!({
+                    "toolCallId": event.payload["tool_call_id"].as_str().unwrap_or_default(),
+                    "title": event.payload["title"].as_str().unwrap_or("plan"),
+                    "status": event.payload["status"].as_str().unwrap_or("running"),
+                });
+                if let Err(error) = emit("tool_progress", fields) {
+                    event_error = Some(error);
+                    cancel.cancel("storage_failed");
+                }
+                return;
+            }
+            let Some(text) = event.payload["text"]
+                .as_str()
+                .filter(|text| !text.is_empty())
+            else {
+                return;
+            };
+            let fields = match event.kind {
+                EventKind::AgentMessageDelta => json!({"content":text}),
+                EventKind::Reasoning => json!({"thinking":text}),
+                _ => return,
+            };
+            if let Err(error) = emit("delta", fields) {
+                event_error = Some(error);
+                cancel.cancel("storage_failed");
+            } else if event.kind == EventKind::AgentMessageDelta {
+                content.push_str(text);
+            }
+        });
+        if let Some(error) = event_error {
+            return Err(error);
+        }
+
+        // User cancellation: stop immediately, NEVER failover!
+        if cancel.is_cancelled() || matches!(result, Ok((TurnStatus::Cancelled, _))) {
+            last_result = result;
+            break;
+        }
+
+        // Healthy non-empty completion: mark free supply healthy (self-healing!) and settle.
+        let empty_output = matches!(result, Ok((TurnStatus::Completed, _)))
+            && content.trim().is_empty()
+            && subscription == "opencode"
+            && worker;
+        if matches!(result, Ok((TurnStatus::Completed, _))) && !empty_output {
+            if subscription == "opencode" {
+                super::super::tools::resource_brief::record_supply_success(
+                    &ctx.client,
+                    identity.owner_user_id,
+                    &format!("opencode:{candidate_model}"),
+                    now_unix_ms() as i64,
+                );
+            }
+            last_result = result;
+            break;
+        }
+
+        // Failure or empty output on free supply: classify and trip circuit breaker!
+        let err = if empty_output {
+            failure(
+                "external_runtime_empty_output",
+                "OpenCode free model completed with empty output",
+            )
+        } else {
+            result.err().unwrap_or_else(|| {
+                failure(
+                    "external_runtime_turn_failed",
+                    "The external runtime did not complete the Turn",
+                )
+            })
+        };
+        let failure_class =
+            tofu_resource_fabric::supply::classify_supply_failure(&err.code, &err.message, None);
+        if subscription == "opencode" {
+            super::super::tools::resource_brief::record_supply_failure(
+                &ctx.client,
+                identity.owner_user_id,
+                &format!("opencode:{candidate_model}"),
+                failure_class,
+                &err.message,
+                None,
+                now_unix_ms() as i64,
+            );
+        }
+        trail.push(json!({
+            "runtime": driver,
+            "model": candidate_model,
+            "failure_class": failure_class.as_str(),
+            "code": err.code,
+            "detail": err.message,
+        }));
+
+        if auto_fallback_enabled && failure_class.allows_automatic_failover() {
+            let worktree_cwd = resolve_workspace_for_handoff(config).unwrap_or("");
+            let wt_status = worktree_porcelain_status(worktree_cwd);
+            let next_free = candidates.get(idx + 1);
+            if wt_status.is_empty() {
+                if let Some(next_model) = next_free {
+                    let _ = emit(
+                        "model_fallback",
+                        json!({
+                            "fromModel": candidate_model,
+                            "toModel": next_model,
+                            "reason": format!("free_rotation:{}", failure_class.as_str()),
+                        }),
+                    );
+                    let _ = emit(
+                        "round_end",
+                        json!({"roundNum": round_num, "reason": "fallback"}),
+                    );
+                    continue;
+                }
+            }
+            if let Some(native_model) = native_fallback_model {
+                let _ = emit(
+                    "model_fallback",
+                    json!({
+                        "fromModel": candidate_model,
+                        "toModel": native_model,
+                        "reason": format!("free_supply_failover:{}", failure_class.as_str()),
+                    }),
+                );
+                let _ = emit(
+                    "round_end",
+                    json!({"roundNum": round_num, "reason": "fallback"}),
+                );
+                return Ok(ExternalRunOutcome::FallbackToNative {
+                    native_model,
+                    trail,
+                    worktree_status: wt_status,
+                });
+            }
+        }
+
+        last_result = Err(err);
+        break;
+    }
+
+    let model = last_model.as_str();
+    let usage = match &last_result {
         Ok((_, usage)) => usage.clone(),
         Err(_) => None,
     };
@@ -560,8 +755,8 @@ pub(super) fn run(
             });
         }
     };
-    let (terminal, status, settlement_status, reason, error) = match result {
-        _ if cancel.is_cancelled() || matches!(result, Ok((TurnStatus::Cancelled, _))) => {
+    let (terminal, status, settlement_status, reason, error) = match last_result {
+        _ if cancel.is_cancelled() || matches!(last_result, Ok((TurnStatus::Cancelled, _))) => {
             let done = settlement::stop_done_event(
                 &cancel.reason().unwrap_or_default(),
                 "user",
@@ -578,7 +773,7 @@ pub(super) fn run(
             (terminal, "succeeded", "done", "complete", json!({}))
         }
         Ok(_) | Err(_) => {
-            let error = result.err().unwrap_or_else(|| {
+            let error = last_result.err().unwrap_or_else(|| {
                 failure(
                     "external_runtime_turn_failed",
                     "The external runtime did not complete the Turn",
@@ -593,7 +788,10 @@ pub(super) fn run(
             )
         }
     };
-    emit("round_end", json!({"roundNum":1,"reason":reason}))?;
+    emit(
+        "round_end",
+        json!({"roundNum": round_num, "reason": reason}),
+    )?;
     let event = emitter.emit("done", terminal).map_err(|_| {
         failure(
             "external_runtime_protocol_error",
@@ -627,7 +825,7 @@ pub(super) fn run(
             }
         }
     }
-    Ok((status, error, content))
+    Ok(ExternalRunOutcome::Settled(status, error, content))
 }
 
 #[cfg(test)]
@@ -657,5 +855,28 @@ mod tests {
             resolve_workspace_for_handoff(&worker_cfg),
             Some("/tmp/worker-tree")
         );
+    }
+
+    #[test]
+    fn selection_recognizes_opencode_and_antigravity_runtimes() {
+        let oc = json!({
+            "externalRuntime": {
+                "runtime": "opencode_acp",
+                "subscription": "opencode",
+                "candidateModels": ["opencode/minimax-m2.5-free", "opencode/nemotron-3-super-free"],
+                "nativeFallbackModel": "gpt-5.4",
+                "autoFallbackOnFreeFailure": true
+            }
+        });
+        assert_eq!(selection(&oc), Some(("opencode_acp", "opencode")));
+
+        let ag = json!({
+            "externalRuntime": {
+                "runtime": "acp",
+                "subscription": "antigravity"
+            }
+        });
+        assert_eq!(selection(&ag), Some(("acp", "antigravity")));
+        assert_eq!(selection(&json!({})), None);
     }
 }

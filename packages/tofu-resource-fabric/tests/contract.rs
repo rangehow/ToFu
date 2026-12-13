@@ -43,6 +43,7 @@ impl Validator {
             "resource_capability_v1.schema.json",
             "network_observation_v1.schema.json",
             "network_service_export_v1.schema.json",
+            "resource_supply_v1.schema.json",
         ] {
             let path = dir.join(name);
             let text = std::fs::read_to_string(&path)
@@ -883,4 +884,72 @@ fn v2_manifest_network_export_capability_and_graph_contracts_validate() {
         "resourceCenter",
         &serde_json::to_value(&center).unwrap(),
     );
+}
+
+#[test]
+fn resource_supply_charter_and_health_validate_against_schema() {
+    use tofu_resource_fabric::supply::{
+        build_waterfall, ResourceCharter, ResourceOpportunity, SupplyFailureClass,
+        SupplyHealthLedger, SupplyTier, SupplyUnit,
+    };
+
+    let now = 1_700_000_000_000;
+    let charter = ResourceCharter::global_default(now);
+    let mut ledger = SupplyHealthLedger::default();
+    let health_rec = ledger.record_failure(
+        "opencode:model-a",
+        SupplyFailureClass::RateLimited,
+        "429 upstream throttle",
+        None,
+        now,
+    );
+    let units = vec![
+        SupplyUnit {
+            id: "opencode:model-a".into(),
+            label: "OpenCode Free A".into(),
+            provider: "OpenCode".into(),
+            tier: SupplyTier::Free,
+            runtime: Some("opencode_acp".into()),
+            model_id: Some("opencode/model-a".into()),
+            family: Some("opencode".into()),
+            local_only: false,
+            enabled: true,
+            resets_at_ms: None,
+            expires_at_ms: None,
+            used_percent: None,
+            unit_cost_usd_per_mtok: Some(0.0),
+        },
+        SupplyUnit {
+            id: "sub:codex".into(),
+            label: "Codex Subscription".into(),
+            provider: "Codex".into(),
+            tier: SupplyTier::ExpiringQuota,
+            runtime: None,
+            model_id: Some("gpt-5.4".into()),
+            family: Some("openai".into()),
+            local_only: false,
+            enabled: true,
+            resets_at_ms: Some(now + 3_600_000),
+            expires_at_ms: None,
+            used_percent: Some(32.0),
+            unit_cost_usd_per_mtok: None,
+        },
+    ];
+    let waterfall = build_waterfall(&units, &ledger, now);
+    let opportunities = vec![ResourceOpportunity {
+        id: "opp-1".into(),
+        kind: "expiring_quota".into(),
+        title: "Codex window resets soon".into(),
+        detail: "68% remaining before reset".into(),
+        tone: "accent".into(),
+        action_kind: Some("open_settings_tab".into()),
+        action_target: Some("subscriptions".into()),
+    }];
+    let doc = json!({
+        "charter": charter,
+        "waterfall": waterfall,
+        "health": [health_rec],
+        "opportunities": opportunities,
+    });
+    assert_valid("resource_supply_v1.schema.json", &doc);
 }

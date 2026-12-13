@@ -23,6 +23,7 @@ import type {
 import {
   isValidHubSnapshot, type CustomResourceCreatePayload, type CustomResourcePatchPayload,
   type HubProbeSnapshot, type HubResourceItem, type HubSnapshot,
+  type ResourceCharter, type ResourceCharterPatchPayload,
 } from './hub-model';
 
 export type Request = <T = unknown>(path: string, options?: RequestOptions) => Promise<T>;
@@ -49,6 +50,9 @@ export interface DevicesClient {
   updateHubItem?(id: string, payload: CustomResourcePatchPayload): Promise<{ item: HubResourceItem }>;
   deleteHubItem?(id: string): Promise<{ deleted: boolean; id: string }>;
   probeHubItem?(id: string): Promise<{ item: HubResourceItem; probe: HubProbeSnapshot }>;
+  getResourceCharter?(path?: string, signal?: AbortSignal): Promise<{ charter: ResourceCharter; inherited_from_global: boolean }>;
+  saveResourceCharter?(payload: ResourceCharterPatchPayload): Promise<{ charter: ResourceCharter; inherited_from_global: boolean }>;
+  resetSupplyHealth?(supplyId?: string): Promise<{ cleared: number; remaining: number }>;
   resourceNetworkRoute?(scope: ResourceNetworkRouteScope, signal: AbortSignal): Promise<ResourceNetworkRouteAdvice>;
   resourceWorkspaceMove?(scope: ResourceWorkspaceMoveScope, signal: AbortSignal): Promise<ResourceWorkspaceMoveAdvice>;
   recheckWorkspaceMove?(scope: WorkspaceMoveRecheck, signal: AbortSignal): Promise<ResourceWorkspaceMoveAdvice>;
@@ -163,6 +167,20 @@ export function createDevicesClient(request: Request = transportRequest): Device
     updateHubItem: (id, payload) => send<{ item: HubResourceItem }>(`/api/v4/resources/hub/items/${path(id)}`, 'PATCH', payload),
     deleteHubItem: id => request<{ deleted: boolean; id: string }>(`/api/v4/resources/hub/items/${path(id)}`, { method: 'DELETE', onError: 'throw' }),
     probeHubItem: id => send<{ item: HubResourceItem; probe: HubProbeSnapshot }>(`/api/v4/resources/hub/items/${path(id)}/probe`, 'POST', {}),
+    getResourceCharter: (projectPath, signal) => request<{ charter: ResourceCharter; inherited_from_global: boolean }>(
+      '/api/v4/resources/charter',
+      { method: 'GET', signal, query: projectPath ? { path: projectPath } : undefined, onError: 'throw' },
+    ),
+    saveResourceCharter: payload => send<{ charter: ResourceCharter; inherited_from_global: boolean }>(
+      '/api/v4/resources/charter',
+      'PUT',
+      payload,
+    ),
+    resetSupplyHealth: supplyId => send<{ cleared: number; remaining: number }>(
+      '/api/v4/resources/supply/reset-health',
+      'POST',
+      supplyId ? { supply_id: supplyId } : {},
+    ),
     resourceObservations: (scope, signal) => get('/api/v4/resources/observations', signal, scope),
     resourceNetworkRoute: (scope, signal) => get('/api/v4/resources/network-route', signal, { ...scope }),
     resourceWorkspaceMove: (scope, signal) => get('/api/v4/resources/workspace-move', signal, { ...scope }),

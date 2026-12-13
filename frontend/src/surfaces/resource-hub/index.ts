@@ -13,7 +13,7 @@ import { defineSurface, type SurfaceHandle } from '../runtime';
 import type { DevicesSnapshot, DevicesStore } from '../../features/devices/live';
 import {
   projectHubFromDevicesSnapshot, type CustomResourceCreatePayload, type CustomResourcePatchPayload,
-  type HubCategory, type HubResourceItem,
+  type HubCategory, type HubResourceItem, type ResourceCharterPatchPayload, type ResourceOpportunity,
 } from '../../features/devices/hub-model';
 import { clockTime } from '../../features/devices/dom';
 import {
@@ -46,6 +46,8 @@ interface InternalState {
   query: string;
   probingIds: Set<string>;
   deletingIds: Set<string>;
+  savingCharter: boolean;
+  resettingHealth: boolean;
 }
 
 const resourceHubSurface = defineSurface<ResourceHubViewState, { actions: Parameters<typeof renderResourceHubView>[1] }>({
@@ -70,6 +72,8 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
     query: '',
     probingIds: new Set(),
     deletingIds: new Set(),
+    savingCharter: false,
+    resettingHealth: false,
   };
 
   let closeModal: (() => void) | null = null;
@@ -102,6 +106,8 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
       canManage: hub.can_manage || ports.store.client.createHubItem !== undefined,
       hasColabPort: typeof ports.openColab === 'function',
       hasRemoteAccessPort: typeof ports.openRemoteAccess === 'function',
+      savingCharter: internal.savingCharter,
+      resettingHealth: internal.resettingHealth,
     };
   };
 
@@ -152,6 +158,7 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
       onOpenRemoteAccess: ports.openRemoteAccess,
       onOpenPairWizard: () => ports.openWizard(undefined, 'add'),
       onOpenNetworkSettings: () => ports.openSettingsTab?.('network'),
+      onOpenSettingsTab: tab => ports.openSettingsTab?.(tab),
       onAskAgent: () => ports.askResources?.(),
       onClose: () => { closeModal = null; },
     });
@@ -258,6 +265,46 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
         name: item.name,
         ...(item.endpoint ? { address: item.endpoint } : item.mount_path ? { address: item.mount_path } : {}),
       });
+    },
+    onSaveCharter: async (patch: ResourceCharterPatchPayload) => {
+      if (!ports.store.client.saveResourceCharter || internal.savingCharter) return;
+      internal.savingCharter = true;
+      repaint();
+      try {
+        await ports.store.client.saveResourceCharter(patch);
+        await ports.store.refresh();
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), { variant: 'error' });
+      } finally {
+        internal.savingCharter = false;
+        repaint();
+      }
+    },
+    onResetSupplyHealth: async (supplyId?: string) => {
+      if (!ports.store.client.resetSupplyHealth || internal.resettingHealth) return;
+      internal.resettingHealth = true;
+      repaint();
+      try {
+        const res = await ports.store.client.resetSupplyHealth(supplyId);
+        toast(t('devicesPage.hub.resetCooldownsToast', { count: String(res.cleared) }), { variant: 'success' });
+        await ports.store.refresh();
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), { variant: 'error' });
+      } finally {
+        internal.resettingHealth = false;
+        repaint();
+      }
+    },
+    onOpportunityAction: (opp: ResourceOpportunity) => {
+      if (opp.action_kind === 'reset_supply_health') {
+        void actions.onResetSupplyHealth?.();
+      } else if (opp.action_kind === 'open_colab') {
+        ports.openColab?.();
+      } else if (opp.action_kind === 'open_gdrive') {
+        ports.openGdrive?.();
+      } else if (opp.action_kind === 'open_settings_tab' && opp.action_target) {
+        ports.openSettingsTab?.(opp.action_target);
+      }
     },
   };
 

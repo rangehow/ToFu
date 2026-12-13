@@ -1891,6 +1891,14 @@ fn resilient_provider_retries_without_tools_and_geo_heals_on_location_block() {
                     status: 400,
                     retry_after_secs: None,
                     reader: Box::new(Cursor::new(
+                        br#"[{"error":{"code":400,"message":"Developer instruction is not enabled for models/antigravity-preview-latest","status":"INVALID_ARGUMENT"}}]"#
+                            .to_vec(),
+                    )),
+                }),
+                2 => Ok(StreamingHttpBody {
+                    status: 400,
+                    retry_after_secs: None,
+                    reader: Box::new(Cursor::new(
                         br#"[{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}]"#
                             .to_vec(),
                     )),
@@ -1953,22 +1961,48 @@ fn resilient_provider_retries_without_tools_and_geo_heals_on_location_block() {
     };
     let req = ProviderRequest::new(
         "models/antigravity-preview-latest".into(),
-        vec![Message::text(Role::User, "Reply OK")],
+        vec![
+            Message::text(Role::System, "Be concise."),
+            Message::text(Role::User, "Reply OK"),
+        ],
         0,
         true,
     );
     let (outcome, _) = provider.stream_with_stats(&req, &mut |_| {}, &CancelToken::new());
     match outcome {
         ProviderOutcome::Completed { text, .. } => assert_eq!(text, "OK"),
-        other => panic!("expected Completed OK after tool-less + geo-heal retries, got {other:?}"),
+        other => panic!(
+            "expected Completed OK after tool-less + system-fold + geo-heal retries, got {other:?}"
+        ),
     }
     assert!(transport.healed.load(Ordering::SeqCst));
     let bodies = transport.bodies.lock().unwrap();
-    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies.len(), 4);
     assert!(bodies[0].get("tools").is_some(), "attempt 0 sent tools");
     assert!(bodies[1].get("tools").is_none(), "attempt 1 omitted tools");
     assert!(
-        bodies[2].get("tools").is_none(),
-        "attempt 2 kept tools omitted after geo-heal"
+        bodies[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "system"),
+        "attempt 1 kept system role before developer instruction error"
+    );
+    assert!(
+        bodies[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["role"] != "system"),
+        "attempt 2 folded system role into user message"
+    );
+    assert!(
+        bodies[3].get("tools").is_none()
+            && bodies[3]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["role"] != "system"),
+        "attempt 3 kept both tools omitted and system folded after geo-heal"
     );
 }

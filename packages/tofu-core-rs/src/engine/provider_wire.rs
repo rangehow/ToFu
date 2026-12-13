@@ -2409,6 +2409,7 @@ pub struct HttpStreamingTransport {
     tls: Arc<rustls::ClientConfig>,
     proxy: Option<ParsedProxy>,
     route_service: Option<EngineRouteBinding>,
+    healed_proxies: Arc<Mutex<HashMap<String, ParsedProxy>>>,
     pool: Arc<Mutex<KeepAlivePool>>,
 }
 
@@ -2447,6 +2448,7 @@ impl HttpStreamingTransport {
             tls: Self::default_tls_config()?,
             proxy: None,
             route_service: None,
+            healed_proxies: Arc::new(Mutex::new(HashMap::new())),
             pool: Arc::new(Mutex::new(KeepAlivePool::default())),
         })
     }
@@ -2457,6 +2459,7 @@ impl HttpStreamingTransport {
             tls: Self::build_tls_config(roots)?,
             proxy: None,
             route_service: None,
+            healed_proxies: Arc::new(Mutex::new(HashMap::new())),
             pool: Arc::new(Mutex::new(KeepAlivePool::default())),
         })
     }
@@ -2467,6 +2470,7 @@ impl HttpStreamingTransport {
             tls,
             proxy: None,
             route_service: None,
+            healed_proxies: Arc::new(Mutex::new(HashMap::new())),
             pool: Arc::new(Mutex::new(KeepAlivePool::default())),
         }
     }
@@ -2708,15 +2712,35 @@ impl StreamingTransportPort for HttpStreamingTransport {
         }
         let outcome =
             tofu_core_utils::network_auth::mihomo_healer::heal_geo_blocked_controller_for_url(url);
-        let rotated = matches!(
-            outcome,
-            tofu_core_utils::network_auth::mihomo_healer::HealOutcome::NodeRotated { .. }
-                | tofu_core_utils::network_auth::mihomo_healer::HealOutcome::EgressBypassInjected { .. }
-        );
-        if rotated {
-            eprintln!("tofu-engine geo-block auto-heal ({url}): {outcome:?}");
+        match &outcome {
+            tofu_core_utils::network_auth::mihomo_healer::HealOutcome::EgressBypassInjected {
+                listener_url,
+                ..
+            } => {
+                if let (Ok(target), Ok(parsed_proxy)) =
+                    (ParsedHttpUrl::parse(url), ParsedProxy::parse(listener_url))
+                {
+                    let origin = format!(
+                        "{}://{}",
+                        match target.scheme {
+                            HttpScheme::Http => "http",
+                            HttpScheme::Https => "https",
+                        },
+                        target.host_header()
+                    );
+                    if let Ok(mut guard) = self.healed_proxies.lock() {
+                        guard.insert(origin, parsed_proxy);
+                    }
+                }
+                eprintln!("tofu-engine geo-block auto-heal ({url}): {outcome:?}");
+                true
+            }
+            tofu_core_utils::network_auth::mihomo_healer::HealOutcome::NodeRotated { .. } => {
+                eprintln!("tofu-engine geo-block auto-heal ({url}): {outcome:?}");
+                true
+            }
+            _ => false,
         }
-        rotated
     }
 
     fn open_stream(
@@ -2731,6 +2755,37 @@ impl StreamingTransportPort for HttpStreamingTransport {
         let target = ParsedHttpUrl::parse(&request.url)?;
         if let Some(ref proxy) = self.proxy {
             return self.open_stream_with_proxy(&target, request, trace_id, cancel, Some(proxy));
+        }
+        let origin_key = format!(
+            "{}://{}",
+            match target.scheme {
+                HttpScheme::Http => "http",
+                HttpScheme::Https => "https",
+            },
+            target.host_header()
+        );
+        if let Some(healed_proxy) = self
+            .healed_proxies
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&origin_key).cloned())
+        {
+            match self.open_stream_with_proxy(
+                &target,
+                request,
+                trace_id,
+                cancel,
+                Some(&healed_proxy),
+            ) {
+                Ok(body) => return Ok(body),
+                Err(TransportFailure::Cancelled) => return Err(TransportFailure::Cancelled),
+                Err(_) => {
+                    // Evict stale healed listener and fall through to route authority.
+                    if let Ok(mut guard) = self.healed_proxies.lock() {
+                        guard.remove(&origin_key);
+                    }
+                }
+            }
         }
         let Some(ref binding) = self.route_service else {
             return self.open_stream_with_proxy(&target, request, trace_id, cancel, None);
@@ -3758,11 +3813,17 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         metered_protocol: Option<Protocol>,
         output_cap: Option<u64>,
         omit_tools: bool,
+        fold_system: bool,
     ) -> Result<PreparedRequest, String> {
+        let messages = if fold_system {
+            fold_system_messages(&request.messages)
+        } else {
+            request.messages.clone()
+        };
         let wire_request = ProviderRequest {
             allow_tools: request.allow_tools && !omit_tools,
             model: target.wire_model_id.clone(),
-            messages: request.messages.clone(),
+            messages,
             round: request.round,
         };
         let extended_cache_ttl = std::env::var("CACHE_EXTENDED_TTL").ok().is_some_and(|raw| {
@@ -4051,6 +4112,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 total_attempts += 1;
 
                 let mut omit_tools = false;
+                let mut fold_system = false;
                 let mut geo_healed = false;
                 loop {
                     if cancel.is_cancelled() {
@@ -4067,6 +4129,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         metered_protocol,
                         output_cap,
                         omit_tools,
+                        fold_system,
                     ) {
                         Ok(p) => p,
                         Err(detail) => {
@@ -4087,6 +4150,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 metered_protocol,
                                 output_cap,
                                 omit_tools,
+                                fold_system,
                             ) {
                                 Ok(p) => p,
                                 Err(detail) => {
@@ -4096,17 +4160,19 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         }
                     }
 
-                    let attempt_trace = if total_attempts == 1 && !omit_tools && !geo_healed {
-                        self.trace_id.clone()
-                    } else {
-                        format!(
-                            "{}-a{}{}{}",
-                            self.trace_id,
-                            total_attempts,
-                            if omit_tools { "-notools" } else { "" },
-                            if geo_healed { "-geo" } else { "" }
-                        )
-                    };
+                    let attempt_trace =
+                        if total_attempts == 1 && !omit_tools && !fold_system && !geo_healed {
+                            self.trace_id.clone()
+                        } else {
+                            format!(
+                                "{}-a{}{}{}{}",
+                                self.trace_id,
+                                total_attempts,
+                                if omit_tools { "-notools" } else { "" },
+                                if fold_system { "-nosys" } else { "" },
+                                if geo_healed { "-geo" } else { "" }
+                            )
+                        };
                     let ep_key = target.endpoint_key();
                     if let Some(dispatch) = dispatch.as_mut() {
                         if let Some(authorize) = dispatch.authorize.as_mut() {
@@ -4224,6 +4290,25 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     && self.transport.allows_response_retry()
                                     && !emitted_any
                                     && partial_text.is_empty()
+                                    && *status == 400
+                                    && !fold_system
+                                    && request
+                                        .messages
+                                        .iter()
+                                        .any(|m| m.role == super::types::Role::System)
+                                    && is_developer_instruction_unsupported_error(detail) =>
+                                {
+                                    fold_system = true;
+                                    continue;
+                                }
+                                ProviderOutcome::HttpError {
+                                    status,
+                                    partial_text,
+                                    detail,
+                                } if metered_protocol.is_none()
+                                    && self.transport.allows_response_retry()
+                                    && !emitted_any
+                                    && partial_text.is_empty()
                                     && !geo_healed
                                     && is_geo_blocked_http_error(*status, detail) =>
                                 {
@@ -4301,6 +4386,45 @@ fn is_function_calling_unsupported_error(detail: &str) -> bool {
         || lower.contains("tool use is not supported")
         || lower.contains("tools is not supported")
         || lower.contains("tools are not supported")
+}
+
+fn is_developer_instruction_unsupported_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("developer instruction is not enabled")
+        || lower.contains("system instruction is not enabled")
+        || lower.contains("system role is not supported")
+        || lower.contains("system messages are not supported")
+}
+
+fn fold_system_messages(messages: &[Arc<Message>]) -> Vec<Arc<Message>> {
+    let mut sys_parts: Vec<&str> = Vec::new();
+    let mut rest: Vec<Arc<Message>> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        if msg.role == super::types::Role::System {
+            let trimmed = msg.content.trim();
+            if !trimmed.is_empty() {
+                sys_parts.push(trimmed);
+            }
+        } else {
+            rest.push(Arc::clone(msg));
+        }
+    }
+    if sys_parts.is_empty() {
+        return rest;
+    }
+    let joined = sys_parts.join("\n\n");
+    if let Some(pos) = rest.iter().position(|m| m.role == super::types::Role::User) {
+        let mut first_user = (*rest[pos]).clone();
+        first_user.content = if first_user.content.is_empty() {
+            joined
+        } else {
+            format!("[Instructions]\n{joined}\n\n{}", first_user.content)
+        };
+        rest[pos] = Arc::new(first_user);
+    } else {
+        rest.insert(0, Arc::new(Message::text(super::types::Role::User, joined)));
+    }
+    rest
 }
 
 fn is_geo_blocked_http_error(status: u16, detail: &str) -> bool {

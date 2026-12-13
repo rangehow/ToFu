@@ -3724,7 +3724,6 @@ export const CONVERSATION_SYNC_SCHEMAS = {
   },
   "TurnEvidenceLedger": {
     "additionalProperties": false,
-    "description": "Turn-scoped grounded evidence handles (S1.., M1..) emitted by tool execution for streaming citations and side-by-side media presentation without inflating model prose.",
     "properties": {
       "media": {
         "items": {

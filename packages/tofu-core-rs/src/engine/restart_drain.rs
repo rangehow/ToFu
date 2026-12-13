@@ -589,6 +589,82 @@ mod tests {
         assert_eq!(durable["stillRunning"], json!(0));
     }
 
+    /// The identity a supervisor passed down reaches the attempt the drain
+    /// force-settles: the attempt's own stamp carries the drain's cause, the
+    /// restart that asked for it, and `forced: true`. Without the identity the
+    /// same stamp says `restart=not-passed` — the cause is never lost, and the
+    /// restart is never invented.
+    #[test]
+    fn the_restart_identity_reaches_the_attempt_the_drain_force_settles() {
+        let supervisor_record = json!({
+            "managerPid": 4242u64,
+            "lastRestart": {
+                "restartId": "restart-7",
+                "source": "restart",
+                "cause": "restart",
+            },
+        });
+        let identity = RestartIdentity::from_supervisor_record(&supervisor_record, Some(4242))
+            .expect("the supervising manager named this restart");
+
+        let registry = ActiveTurnRegistry::new();
+        let (cancel, attempt) = spawn_running_attempt(&registry, "task-stamped");
+        let budget = DrainBudget::with_max_wait_s(0.1)
+            .with_poll_s(0.01)
+            .with_settle_grace_s(1.0);
+        let report = drain_for_stop_with(
+            &registry,
+            budget,
+            StopKind::PlannedRestart,
+            Some(identity.clone()),
+        );
+        assert_eq!(report.force_settled, 1, "{report:?}");
+        assert_eq!(report.restart.as_ref(), Some(&identity), "{report:?}");
+        attempt.join().unwrap();
+
+        // Read back the way `execute_job` settles a delegated Worker: by task and
+        // by the reason on its own token.
+        let stamped = registry
+            .stop_attribution_for("task-stamped", PLANNED_RESTART)
+            .expect("the drain stamped this attempt");
+        assert_eq!(stamped.cause, PLANNED_RESTART);
+        assert!(stamped.forced, "the drain force-settled it at its deadline");
+        assert_eq!(stamped.restart.as_ref(), Some(&identity));
+        assert_eq!(
+            stamped.render(),
+            "cancelled (planned_restart) by restart=restart-7 actor=restart cause=restart \
+             passed-by=supervisor_record forced=true"
+        );
+        assert_eq!(cancel.reason().as_deref(), Some(PLANNED_RESTART));
+
+        // A token cancelled by something else never borrows the stop's identity.
+        assert_eq!(
+            registry.stop_attribution_for("task-stamped", "coordinator_cancel"),
+            None
+        );
+
+        // With no identity passed down the cause survives and the missing restart
+        // is stated, not guessed.
+        let registry = ActiveTurnRegistry::new();
+        let (_, attempt) = spawn_running_attempt(&registry, "task-unnamed");
+        let report = drain_for_planned_restart(
+            &registry,
+            DrainBudget::with_max_wait_s(0.1)
+                .with_poll_s(0.01)
+                .with_settle_grace_s(1.0),
+        );
+        assert_eq!(report.force_settled, 1, "{report:?}");
+        assert_eq!(report.restart, None, "{report:?}");
+        attempt.join().unwrap();
+        let unnamed = registry
+            .stop_attribution_for("task-unnamed", PLANNED_RESTART)
+            .expect("the drain still names the cause");
+        assert_eq!(
+            unnamed.render(),
+            "cancelled (planned_restart) by restart=not-passed forced=true"
+        );
+    }
+
     /// An attempt that settles inside the budget is drained, not killed.
     #[test]
     fn an_attempt_that_settles_inside_the_budget_is_not_force_settled() {

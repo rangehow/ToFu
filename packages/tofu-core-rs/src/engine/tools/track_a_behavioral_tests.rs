@@ -21,9 +21,9 @@ use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client
 use super::coordination_runtime::{
     binding_key, drain_pending_project_mailbox, find_assignment, normalize_project_path,
     project_dispatch_get, record_get, record_list, record_put, router_home_path,
-    settle_delegated_worker_turn, watchdog_home_path, COORDINATION_BINDING_NAMESPACE,
-    PROJECT_MAILBOX_NAMESPACE, QUESTIONS_NAMESPACE, ROUTER_AUDIT_NAMESPACE,
-    WORKER_ASSIGNMENT_NAMESPACE,
+    settle_delegated_worker_attempt, settle_delegated_worker_turn, watchdog_home_path,
+    COORDINATION_BINDING_NAMESPACE, PROJECT_MAILBOX_NAMESPACE, QUESTIONS_NAMESPACE,
+    ROUTER_AUDIT_NAMESPACE, WORKER_ASSIGNMENT_NAMESPACE,
 };
 use super::router_channel_watchdog::drain_pending_watchdog_messages;
 use super::surface::{advertise_role_tools, all_tool_specifications, ToolSurfaceOptions};
@@ -2752,6 +2752,153 @@ fn deliverable_9_cancellation_records_cause_and_actor_and_the_settlement_renders
     assert!(
         !notice.contains("Cancellation: cancelled (coordinator_cancel) by conversation=coord-cancel turn=task-coord-cancel tool=cancel_project_work note="),
         "the settlement reports the cause, not the caller's prose, got {turns}"
+    );
+}
+
+/// A Worker a **planned restart** settled names that restart. A process stop is
+/// not a tool call, so no `cancel_project_work` actor exists to record: the cause
+/// is the drain's own word (`planned_restart`) and the actor is the restart its
+/// supervisor passed down. Without the stop's attribution the attempt settled as
+/// a bare `cancelled` — the exact loss this pins.
+#[test]
+fn a_planned_restart_settles_a_worker_with_its_cause_and_the_restart_identity() {
+    use crate::engine::stop_attribution::{RestartIdentity, StopAttribution};
+
+    let owner = 110u64;
+    let db = IsolatedTofuDb::start("d9b", owner);
+    let client = db.client();
+    let root = temp_dir("d9b-data");
+    let proj = root.join("repo-restart");
+    init_git_repo(&proj);
+    let proj_str = normalize_project_path(&proj.to_string_lossy());
+    create_conv(
+        &client,
+        owner,
+        "coord-restart",
+        &proj_str,
+        "project_coordinator_l1",
+    );
+    bind_project(&client, owner, &proj_str, "coord-restart");
+
+    let port = make_port(
+        Arc::clone(&client),
+        owner,
+        proj.clone(),
+        root.clone(),
+        "coord-restart",
+        SessionRole::ProjectCoordinatorL1,
+    );
+    let (del_err, del_out) = call_tool(
+        &port,
+        "delegate_project_work",
+        json!({
+            "objective": "Rewrite the parser",
+            "title": "Parser rewrite",
+            "project_path": proj_str,
+            "idempotency_key": "idem-restart-1",
+        }),
+    );
+    assert!(!del_err, "delegate_project_work failed: {del_out}");
+    let asgn_id = del_out["assignment_id"].as_str().unwrap().to_owned();
+    let worker_conv = del_out["worker_conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // The identity the supervisor published for this process, read exactly the
+    // way `engine::serve` reads it — never derived from process evidence.
+    let supervisor_record = json!({
+        "managerPid": 4242u64,
+        "managerStartTime": 99u64,
+        "lastRestart": {
+            "restartId": "restart-7",
+            "source": "restart",
+            "cause": "restart",
+            "outcome": "started",
+        },
+    });
+    let identity = RestartIdentity::from_supervisor_record(&supervisor_record, Some(4242))
+        .expect("the supervising manager named this restart");
+    let stop = StopAttribution::new(crate::engine::abort::PLANNED_RESTART, Some(identity), true)
+        .expect("planned_restart is a member of the closed stop-cause set");
+
+    let scope = json!({
+        "owner": owner,
+        "assignmentId": asgn_id,
+        "parentConversationId": "coord-restart",
+        "projectPath": proj_str,
+        "workspace": del_out["workspace"],
+        "branch": del_out["branch"],
+        "title": "Parser rewrite",
+    });
+    settle_delegated_worker_attempt(
+        &client,
+        owner,
+        &worker_conv,
+        None,
+        &scope,
+        "cancelled",
+        "",
+        Some("attempt stopped"),
+        &root,
+        Some(&stop),
+    );
+
+    // (a) the Worker's own record names the cause, the restart and the fact that
+    //     the drain force-settled it.
+    let (_, doc, _) = find_assignment(&client, owner, &asgn_id).unwrap().unwrap();
+    assert_eq!(doc["status"], json!("cancelled"));
+    assert_eq!(doc["cancel_stop"]["cause"], json!("planned_restart"));
+    assert_eq!(doc["cancel_stop"]["forced"], json!(true));
+    assert_eq!(
+        doc["cancel_stop"]["restart"]["id"],
+        json!("restart-7"),
+        "the record must name which restart ended the attempt: {doc}"
+    );
+    assert_eq!(doc["cancel_stop"]["restart"]["actor"], json!("restart"));
+    assert_eq!(
+        doc["cancel_stop"]["line"],
+        json!(
+            "cancelled (planned_restart) by restart=restart-7 actor=restart cause=restart \
+             passed-by=supervisor_record forced=true"
+        ),
+        "one machine-readable line carries everything a Coordinator needs: {doc}"
+    );
+
+    // (b) the Coordinator settlement renders that same line.
+    let turns = client
+        .query(
+            "turn.list",
+            json!({
+                "conversation_id": "coord-restart",
+                "user_id": owner,
+                "include_projection": true,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let notice = turns.to_string();
+    assert!(
+        notice.contains("Cancellation: cancelled (planned_restart) by restart=restart-7"),
+        "the settlement must name the cause and the restart, got {turns}"
+    );
+    assert!(
+        notice.contains("forced=true"),
+        "the settlement must say the attempt was force-settled, got {turns}"
+    );
+
+    // (c) the negative: a stop whose supervisor named no restart says so instead
+    //     of borrowing one, and a generic word is never a stop cause.
+    let unnamed = StopAttribution::new(crate::engine::abort::PLANNED_RESTART, None, false).unwrap();
+    assert_eq!(
+        unnamed.render(),
+        "cancelled (planned_restart) by restart=not-passed forced=false"
+    );
+    assert!(
+        !crate::engine::stop_attribution::is_stop_cause("cancelled"),
+        "a generic word must never pass as a stop cause"
     );
 }
 

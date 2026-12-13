@@ -16,6 +16,16 @@ use crate::timing::{now, sleep, Deadline};
 use serde_json::{json, Value};
 use std::time::Instant;
 
+/// The identity of a restart this manager is performing.
+///
+/// It is published in the state record the engine reads (`lastRestart.restartId`),
+/// so an attempt the restart settles names the restart that settled it instead of
+/// leaving the settlement to be inferred from process evidence. Unique per
+/// restart: the wall clock at request time plus this process.
+fn restart_identity(requested_at: f64) -> String {
+    format!("restart:{requested_at:.6}:{}", std::process::id())
+}
+
 impl LifecycleManager {
     // ── public lifecycle operations ────────────────────────────────────
 
@@ -499,7 +509,7 @@ impl LifecycleManager {
                        // and names it in every attempt the stop settles, so a
                        // Worker's record says which restart ended it instead of
                        // leaving the settlement to be guessed from process evidence.
-                       "restartId": format!("restart:{:.6}:{}", now(), std::process::id()),
+                       "restartId": restart_identity(now()),
                        "cause": "restart", "startedAt": now(),
                        "requestedAt": requested_at.unwrap_or_else(now), "uncleanCloses": [],
                        "preparation": {"phase": "checking", "elapsedSeconds": 0, "updatedAt": now()}}),
@@ -1264,5 +1274,25 @@ impl LifecycleManager {
             out.insert("readinessError".into(), json!(front_door_error));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod restart_identity_tests {
+    use super::restart_identity;
+
+    /// The identity a restart publishes is unique per restart and stable for one,
+    /// so the engine that this restart stops can name it.
+    #[test]
+    fn each_restart_carries_its_own_identity() {
+        let first = restart_identity(1_700_000_000.25);
+        let second = restart_identity(1_700_000_001.25);
+        assert!(first.starts_with("restart:"), "{first}");
+        assert_ne!(first, second);
+        assert_eq!(
+            first,
+            restart_identity(1_700_000_000.25),
+            "one restart keeps one identity"
+        );
     }
 }

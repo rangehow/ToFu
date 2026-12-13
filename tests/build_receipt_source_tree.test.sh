@@ -140,6 +140,7 @@ new_fixture() { # name -> fixture directory
     cp "$REPO_SCRIPTS/deploy_local.sh" "$dir/project/scripts/deploy_local.sh"
     cp "$BUILD_RELEASE_SRC" "$dir/project/scripts/build_release_binaries.sh"
     cp "$REPO_SCRIPTS/frontend_bundle_digest.mjs" "$dir/project/scripts/frontend_bundle_digest.mjs"
+    cp "$REPO_SCRIPTS/release_build_verify.cjs" "$dir/project/scripts/release_build_verify.cjs"
     chmod +x "$dir/project/scripts/deploy_local.sh" "$dir/project/scripts/build_release_binaries.sh"
 
     # The concurrent-landing hook: `STUB_CARGO_LAND` makes the "compiler" land a

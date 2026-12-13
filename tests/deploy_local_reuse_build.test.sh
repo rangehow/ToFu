@@ -179,25 +179,12 @@ json_status() { # stdin json -> .status
 # PROJECT is derived by the scripts from their own path (`$dir/project`), the
 # ports are 1/2, and cargo/curl resolve to stubs on PATH, so nothing here can
 # reach the real project, a real server or the real toolchain.
-new_fixture() { # name -> prints the fixture directory
-    local name="$1" dir
-    dir="$ROOT/$name"
-    mkdir -p "$dir/bin" "$dir/tmp" "$dir/project/scripts" "$dir/project/data/releases" \
-        "$dir/project/target/release"
-    cp "$DEPLOY_LOCAL_SRC" "$dir/project/scripts/deploy_local.sh"
-    cp "$REPO_SCRIPTS/deploy_receipt.sh" "$dir/project/scripts/deploy_receipt.sh"
-    cp "$BUILD_RELEASE_SRC" "$dir/project/scripts/build_release_binaries.sh"
-    cp "$REPO_SCRIPTS/frontend_bundle_digest.mjs" "$dir/project/scripts/frontend_bundle_digest.mjs"
-    # Executable, because case 1d runs the printed `./scripts/deploy_local.sh` path
-    # through a shell the way an operator does — and an override fed in from
-    # `git show <rev>:scripts/deploy_local.sh` arrives with no mode to carry.
-    chmod +x "$dir/project/scripts/deploy_local.sh" "$dir/project/scripts/build_release_binaries.sh"
-
-    # cargo: the build only has to produce the artifacts the receipt describes.
-    # `STUB_CARGO_LOG` records an invocation, so a reuse run can prove it never
-    # compiled anything (a compile is therefore a test failure, not a slow test).
-    # `STUB_CARGO_LAND` is the concurrent-landing hook: while this "compiler" runs,
-    # a commit lands — the 2026-12-13 event that renamed a receipt mid-build.
+# The "compiler": writes the four artifacts on first use (so a second build in
+# the same fixture changes nothing), records every invocation, and can land a
+# commit while it runs. Extracted so case 11b can install it on a clone whose
+# cargo has been replaced by the "a reuse deploy must not compile" stub.
+install_building_cargo() { # fixture-dir
+    local dir="$1"
     cat > "$dir/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -218,6 +205,33 @@ if [ -n "${STUB_CARGO_LAND:-}" ]; then
         -c commit.gpgsign=false commit -q -m "${STUB_CARGO_LAND}"
 fi
 STUB
+    chmod +x "$dir/bin/cargo"
+}
+
+new_fixture() { # name -> prints the fixture directory
+    local name="$1" dir
+    dir="$ROOT/$name"
+    mkdir -p "$dir/bin" "$dir/tmp" "$dir/project/scripts" "$dir/project/data/releases" \
+        "$dir/project/target/release"
+    cp "$DEPLOY_LOCAL_SRC" "$dir/project/scripts/deploy_local.sh"
+    cp "$REPO_SCRIPTS/deploy_receipt.sh" "$dir/project/scripts/deploy_receipt.sh"
+    cp "$BUILD_RELEASE_SRC" "$dir/project/scripts/build_release_binaries.sh"
+    cp "$REPO_SCRIPTS/frontend_bundle_digest.mjs" "$dir/project/scripts/frontend_bundle_digest.mjs"
+    # The byte-binding implementation: the builder writes its measurement into the
+    # receipt and the publish gate re-runs it against the bytes it is about to
+    # publish, so both sides load one file.
+    cp "$REPO_SCRIPTS/release_build_verify.cjs" "$dir/project/scripts/release_build_verify.cjs"
+    # Executable, because case 1d runs the printed `./scripts/deploy_local.sh` path
+    # through a shell the way an operator does — and an override fed in from
+    # `git show <rev>:scripts/deploy_local.sh` arrives with no mode to carry.
+    chmod +x "$dir/project/scripts/deploy_local.sh" "$dir/project/scripts/build_release_binaries.sh"
+
+    # cargo: the build only has to produce the artifacts the receipt describes.
+    # `STUB_CARGO_LOG` records an invocation, so a reuse run can prove it never
+    # compiled anything (a compile is therefore a test failure, not a slow test).
+    # `STUB_CARGO_LAND` is the concurrent-landing hook: while this "compiler" runs,
+    # a commit lands — the 2026-12-13 event that renamed a receipt mid-build.
+    install_building_cargo "$dir"
 
     # npm: a fixture deploy must NEVER build the frontend. The fixture project has
     # no package.json, and npm walks up to the nearest one — which, because the
@@ -868,22 +882,41 @@ SHOW11="$(bash "$CASE11/project/scripts/deploy_receipt.sh" show --release-dir "$
 assert_contains "$SHOW11" "bytes built in this deploy by deploy-inline-cargo" \
     "case 11: 'show' cannot be mistaken for an audited build"
 
-printf '\n== case 11b: --no-build publishes the disk bytes and says so ==\n'
+printf '\n== case 11b: --no-build publishes the disk bytes a verified receipt covers ==\n'
 CASE11B="$(clone_fixture "$CASE1" case11b)"
+# The audit rule: `--no-build` may only publish bytes a VERIFIED receipt covers.
+# So the fixture mints one the way an operator does — the shipped builder, in the
+# clone's own tree — and the case then checks that the deploy published exactly
+# those bytes and said where they came from. (Case 11d checks the refusal when
+# that receipt is absent, which is the half the audit was about.)
+install_building_cargo "$CASE11B"
+build_receipt "$CASE11B" case11b >/dev/null || exit 1
 run_deploy "$CASE11B" --no-build --skip-frontend
 assert_equals "$DEPLOY_RC" "0" "case 11b: --no-build succeeds"
 assert_contains "$DEPLOY_OUT" "PREBUILT (--no-build)" "case 11b: it says it published what was on disk"
+assert_contains "$DEPLOY_OUT" "Byte binding verified" "case 11b: it reports the byte binding the receipt carries"
 assert_file_absent "$CASE11B/cargo.log" "case 11b: it did not compile"
 SLOT11B="$(current_slot "$CASE11B")"
 assert_equals "$(receipt_field "$SLOT11B" build.provider)" "prebuilt-on-disk" \
     "case 11b: the receipt records the on-disk provider"
 assert_equals "$(receipt_field "$SLOT11B" build.reused)" "false" \
     "case 11b: an on-disk publish is not an audited reuse"
+assert_equals "$(receipt_field "$SLOT11B" build.verified)" "true" \
+    "case 11b: the receipt records that the bytes were bound to the tree"
 assert_equals "$(receipt_field "$SLOT11B" build.artifacts.1.sha256)" "$AUDITED_ENGINE_SHA" \
     "case 11b: it published the engine that was on disk"
 SHOW11B="$(bash "$CASE11B/project/scripts/deploy_receipt.sh" show --release-dir "$SLOT11B" 2>&1)"
 assert_contains "$SHOW11B" "bytes taken from target/release with no build receipt" \
     "case 11b: 'show' cannot present an on-disk publish as an audited build"
+
+printf '\n== case 11d: --no-build refuses bytes no verified receipt covers ==\n'
+# The 2026-12-13 shape: `target/release` held binaries whose digests appeared in
+# no receipt, and the deploy published them anyway. Publishes nothing now.
+CASE11D="$(clone_fixture "$CASE1" case11d)"
+run_deploy "$CASE11D" --no-build --skip-frontend
+assert_refused "$CASE11D" "33" "artifact-unreceipted" "case 11d"
+assert_contains "$DEPLOY_OUT" "no build receipt in" "case 11d: it says no receipt covers those bytes"
+assert_contains "$DEPLOY_OUT" "sha256" "case 11d: the refusal names the digest it could not account for"
 
 printf '\n== case 11c: --no-build with nothing on disk refuses ==\n'
 CASE11C="$(clone_fixture "$CASE1" case11c)"
@@ -918,6 +951,80 @@ fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
 run_deploy "$CASE12" --reuse-build "$RECEIPT12" --skip-frontend
 assert_refused "$CASE12" "24" "build-artifact-mismatch" "case 12"
 assert_contains "$DEPLOY_OUT" "the audited bytes are not these bytes" "case 12: it says why the claim fails"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 12b: THE AUDIT'S GATE — a receipt that never bound its bytes to a tree
+#
+# Every document in the 2026-12-13 receipts agreed with every other document, so
+# no gate could see that `target/release` held two tree states. The receipt now
+# carries the measurement (`verified`), and a receipt without it is not
+# publishable — the deploy must not fall back on "the digests line up".
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 12b: a receipt that did not bind its bytes is not publishable ==\n'
+CASE12B="$(clone_fixture "$CASE1" case12b)"
+RECEIPT12B="$RECEIPTS/case12b.json"
+cp "$RECEIPT1" "$RECEIPT12B"
+node -e '
+const fs = require("node:fs");
+const file = process.argv[1];
+const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+doc.verified = false;
+doc.verification.failures = [{
+  reason: "literal-absent",
+  role: "server",
+  literal: "the audited bytes are not these bytes",
+  detail: "a stale binary that kept every digest",
+}];
+fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
+' "$RECEIPT12B"
+run_deploy "$CASE12B" --reuse-build "$RECEIPT12B" --skip-frontend
+assert_refused "$CASE12B" "34" "build-literals-unverified" "case 12b"
+assert_contains "$DEPLOY_OUT" "literal-absent" "case 12b: it names the recorded reason"
+assert_contains "$DEPLOY_OUT" "a stale binary that kept every digest" \
+    "case 12b: it repeats what the audited build measured"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 12c: the receipt CLAIMS verified=true, and the gate re-checks the claim
+#           against the bytes it is about to publish
+#
+# The claim is not taken on trust: the recorded literal is looked for in the file
+# that is about to be published. Editing one into place (or publishing other
+# bytes than the ones the receipt described) is caught here by name.
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 12c: a verified receipt is re-checked against the bytes ==\n'
+CASE12C="$(clone_fixture "$CASE1" case12c)"
+RECEIPT12C="$RECEIPTS/case12c.json"
+cp "$RECEIPT1" "$RECEIPT12C"
+node -e '
+const fs = require("node:fs");
+const file = process.argv[1];
+const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+doc.verified = true;
+doc.verification.workspacePresent = true;
+doc.verification.failures = [];
+doc.verification.binaries = doc.artifacts
+  .filter((entry) => (entry.kind || "file") === "file")
+  .map((entry) => ({
+    role: entry.role,
+    path: entry.path,
+    sha256: entry.sha256,
+    literalStatus: "present",
+    literalScope: "own",
+    literals: [{
+      literal: "the audited bytes are not these bytes",
+      revision: doc.sourceRevision,
+      file: "packages/tofu-manager/src/http.rs",
+      present: true,
+    }],
+  }));
+fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
+' "$RECEIPT12C"
+run_deploy "$CASE12C" --reuse-build "$RECEIPT12C" --skip-frontend
+assert_refused "$CASE12C" "34" "build-literals-unverified" "case 12c"
+assert_contains "$DEPLOY_OUT" "the audited bytes are not these bytes" \
+    "case 12c: the refusal names the literal that is not in the bytes"
+assert_contains "$DEPLOY_OUT" "packages/tofu-manager/src/http.rs" \
+    "case 12c: it names the file the receipt attributed it to"
 
 # ════════════════════════════════════════════════════════════════════════════
 # case 13: a deploy receipt cannot be confirmed while its own provenance names

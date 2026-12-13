@@ -53,21 +53,62 @@
 #  bytes come from (`frontend.source`, `checkout`), so `--reuse-build` can refuse
 #  a bundle that is not the audited one, by name.
 #
-#  Exit codes: 0 receipt written; 2 usage/build-plan problem; 3 the source
-#  revision cannot be measured (no receipt is written without it); 4 an artifact
-#  the build was supposed to produce is missing (including a frontend bundle that
-#  is absent or does not describe a servable bundle); 5 the receipt could not be
-#  written.
+#  A RECEIPT ALONE CANNOT PROVE THE OBJECT CODE. Every claim above is about the
+#  tree and about the file's sha256, and both can be true of bytes compiled from a
+#  different tree — which is exactly what the 2026-12-13 audit found in the
+#  canonical `target/release`: `tofu-engine` on disk was `555a43d7` (55502208
+#  bytes, written at 22:38, covered by NO receipt) while the newest receipt named
+#  `23d7f2f4` (55273464 bytes), with `[profile.release] incremental = true` and a
+#  shared 373-session `target/release/incremental/` in which `tofu-core-rs` had
+#  been compiled at 22:15 AND 22:35. So this script now also MEASURES the binding
+#  and writes what it measured:
+#
+#   * `CARGO_INCREMENTAL=0` is exported for the compile, and any incremental
+#     session that appears in the target dir meanwhile makes the build REFUSE
+#     (exit 6): an incremental release build can assemble one binary from two
+#     trees' object code, and no receipt can see that afterwards.
+#   * `scripts/release_build_verify.cjs` derives, from git history, the string
+#     literals the tree's own recent commits introduce in the package that BUILDS
+#     each binary, and requires every one of them to appear in the bytes. The
+#     scope is the binary's own crate, not its dependency closure: measured on the
+#     real workspace, a literal from `tofu-contracts` was absent from
+#     `tofu-sql-authority` because that crate never reaches that item, and a check
+#     that cannot rule that out would refuse honest builds. Comments, `#[...]`
+#     attributes and `#[cfg(test)]` modules are skipped for the same reason (a
+#     `///` sentence is documentation, not object code).
+#     It also asks `tofu-manager source-fingerprint --project .` whether the
+#     fingerprint the manager EMBEDDED equals the one this tree hashes to — the
+#     one binary that can answer for itself.
+#   * The receipt records `verified: true|false` and the measurement under
+#     `verification`, and a mismatch exits 7 with the offending literal named.
+#     `deploy_local.sh` refuses a binary whose sha256 no verified receipt covers
+#     (`artifact-unreceipted`, exit 33) and one whose recorded literals are not in
+#     its bytes (`build-literals-unverified`, exit 34).
+#
+#  `--source-revision <sha>` pins the tree the bytes came from. Only `--no-build`
+#  accepts it, and only because that is how `deploy_local.sh` attests bytes its own
+#  in-deploy compile just produced: the deploy measured HEAD before it started
+#  cargo, so the receipt must name THAT revision, not the HEAD of attestation time.
+#
+#  Exit codes: 0 receipt written and the bytes verified; 2 usage/build-plan
+#  problem; 3 the source revision cannot be measured (no receipt is written
+#  without it); 4 an artifact the build was supposed to produce is missing
+#  (including a frontend bundle that is absent or does not describe a servable
+#  bundle); 5 the receipt could not be written; 6 the build used an incremental
+#  session, so its bytes cannot be said to come from one tree; 7 the receipt was
+#  written with `verified: false` and names the literal that is missing.
 #
 #  Output: the receipt path is the LAST line on stdout, so a caller can capture
 #  it with `receipt="$(scripts/build_release_binaries.sh | tail -1)"`.
 #
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 PROJECT="$(cd "$(dirname "$0")/.." && pwd -P)"
 RELEASE_ROOT=""
 RUN_BUILD=1
 QUIET=0
+SOURCE_REVISION_PINNED=""
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -78,6 +119,9 @@ while [ "$#" -gt 0 ]; do
             [ "$#" -ge 2 ] || { echo "--release-root needs a directory" >&2; exit 2; }
             RELEASE_ROOT="$2"; shift 2 ;;
         --no-build) RUN_BUILD=0; shift ;;
+        --source-revision)
+            [ "$#" -ge 2 ] || { echo "--source-revision needs a 40-hex commit" >&2; exit 2; }
+            SOURCE_REVISION_PINNED="$2"; shift 2 ;;
         --quiet) QUIET=1; shift ;;
         -h|--help)
             awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
@@ -90,9 +134,29 @@ done
 PROJECT="$(cd "$PROJECT" && pwd -P)"
 RELEASE_ROOT="${RELEASE_ROOT:-$PROJECT/data/releases}"
 DEPLOY="$PROJECT/scripts/deploy_local.sh"
+# The verifier ships beside this script and implements the whole "are these bytes
+# the compilation of that tree?" measurement (see its header). Without it a
+# receipt would be the same unbacked claim as before, so its absence REFUSES
+# rather than silently skipping the check.
+VERIFY_TOOL="$SCRIPT_DIR/release_build_verify.cjs"
+
+if [ -n "$SOURCE_REVISION_PINNED" ]; then
+    if ! printf '%s' "$SOURCE_REVISION_PINNED" | grep -Eqx '[0-9a-f]{40}'; then
+        echo "build_release_binaries: --source-revision '$SOURCE_REVISION_PINNED' is not a full 40-hex commit" >&2
+        exit 2
+    fi
+    if [ "$RUN_BUILD" -eq 1 ]; then
+        echo "build_release_binaries: --source-revision is only for --no-build (a compile measures its own start, before cargo runs)" >&2
+        exit 2
+    fi
+fi
 
 say() { printf '[build %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 
+[ -r "$VERIFY_TOOL" ] || {
+    echo "build_release_binaries: $VERIFY_TOOL is missing, so the bytes could not be bound to the tree; refusing to write a receipt that proves nothing" >&2
+    exit 2
+}
 [ -r "$DEPLOY" ] || { echo "build_release_binaries: $DEPLOY is missing, so the build plan cannot be read" >&2; exit 2; }
 PLAN="$(bash "$DEPLOY" --print-build-plan)" || {
     echo "build_release_binaries: '$DEPLOY --print-build-plan' failed; refusing to build without a plan" >&2
@@ -143,6 +207,13 @@ source_status() {
 }
 
 SOURCE_REVISION="$(source_head)"
+if [ -n "$SOURCE_REVISION_PINNED" ]; then
+    # Bytes that were compiled by somebody else (the deploy's in-build compile)
+    # belong to the revision measured BEFORE that compile, not to whatever HEAD
+    # is now.
+    SOURCE_REVISION="$SOURCE_REVISION_PINNED"
+    say "Attesting bytes compiled from the pinned revision ${SOURCE_REVISION:0:12}"
+fi
 if ! printf '%s' "$SOURCE_REVISION" | grep -Eqx '[0-9a-f]{40}'; then
     echo "build_release_binaries: cannot measure the source revision ('git rev-parse HEAD' in $PROJECT returned '$SOURCE_REVISION'); a receipt that cannot name its source is not written" >&2
     exit 3
@@ -153,6 +224,44 @@ if [ -n "$SOURCE_STATUS_AT_START" ]; then
 else
     say "Source ${SOURCE_REVISION}"
 fi
+
+# ── Incremental sessions: the mixed-artefact vector, measured ───────────────
+# `CARGO_INCREMENTAL=0` is belt AND braces: `[profile.release]` no longer sets
+# `incremental` (see the Cargo.toml comment), and the environment variable
+# overrides a profile that tries to set it again. The measurement below is what
+# makes a silent re-arming impossible: a session directory that appears in the
+# target dir during THIS build means cargo reused object code across tree states,
+# and then no receipt can claim these bytes belong to one tree.
+INCREMENTAL_DIR="$PROJECT/target/release/incremental"
+incremental_sessions() { # -> "<count> <latest-session-name>"
+    [ -d "$INCREMENTAL_DIR" ] || { printf '0 none\n'; return 0; }
+    local count latest
+    count="$(ls -1 "$INCREMENTAL_DIR" 2>/dev/null | grep -c '^s-' || true)"
+    latest="$(ls -1t "$INCREMENTAL_DIR" 2>/dev/null | head -1 || true)"
+    printf '%s %s\n' "${count:-0}" "${latest:-none}"
+}
+# A session written DURING the build is the proof; the count alone misses a cargo
+# that reuses an existing session directory. `ls -1t` on 373 entries is one readdir.
+incremental_touched_since() { # epoch -> yes|no
+    node -e '
+const fs = require("node:fs");
+const dir = process.argv[1];
+const since = Number(process.argv[2]) * 1000;
+let touched = false;
+try {
+  for (const entry of fs.readdirSync(dir)) {
+    if (!entry.startsWith("s-")) continue;
+    try {
+      if (fs.statSync(`${dir}/${entry}`).mtimeMs >= since) { touched = true; break; }
+    } catch { /* a session removed mid-scan is not evidence */ }
+  }
+} catch { /* no incremental dir: nothing to report */ }
+process.stdout.write(touched ? "yes" : "no");
+' "$INCREMENTAL_DIR" "$1" 2>/dev/null || printf 'no'
+}
+read -r INCREMENTAL_BEFORE INCREMENTAL_LATEST_BEFORE <<<"$(incremental_sessions)"
+BUILD_STARTED_EPOCH="$(date +%s)"
+export CARGO_INCREMENTAL=0
 
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 if [ "$RUN_BUILD" -eq 1 ]; then
@@ -173,6 +282,25 @@ if [ "$SOURCE_HEAD_AT_FINISH" != "$SOURCE_REVISION" ]; then
     say "  the receipt names the tree the bytes came from (${SOURCE_REVISION:0:12}) and records sourceMovedDuringBuild; --reuse-build refuses such a receipt"
 fi
 
+# ── Did this build actually stay non-incremental? ───────────────────────────
+read -r INCREMENTAL_AFTER INCREMENTAL_LATEST_AFTER <<<"$(incremental_sessions)"
+INCREMENTAL_USED=0
+if [ "$RUN_BUILD" -eq 1 ] && [ -d "$INCREMENTAL_DIR" ]; then
+    if [ "${INCREMENTAL_AFTER:-0}" -gt "${INCREMENTAL_BEFORE:-0}" ]; then
+        INCREMENTAL_USED=1
+    elif [ "$(incremental_touched_since "$BUILD_STARTED_EPOCH")" = "yes" ]; then
+        INCREMENTAL_USED=1
+    fi
+fi
+if [ "$INCREMENTAL_USED" -eq 1 ]; then
+    echo "build_release_binaries: REFUSED — this build used an incremental session in $INCREMENTAL_DIR" >&2
+    echo "  before: $INCREMENTAL_BEFORE session(s) (latest ${INCREMENTAL_LATEST_BEFORE})" >&2
+    echo "  after:  $INCREMENTAL_AFTER session(s) (latest ${INCREMENTAL_LATEST_AFTER})" >&2
+    echo "  an incremental release build can assemble one binary from two trees' object code, and a receipt cannot see that" >&2
+    echo "  afterwards. No receipt is written. Keep 'incremental' out of [profile.release] and CARGO_INCREMENTAL=0." >&2
+    exit 6
+fi
+
 mkdir -p -- "$RELEASE_ROOT" || { echo "build_release_binaries: cannot create $RELEASE_ROOT" >&2; exit 5; }
 
 # One program decides everything the receipt claims, because every claim is a
@@ -181,6 +309,8 @@ mkdir -p -- "$RELEASE_ROOT" || { echo "build_release_binaries: cannot create $RE
 RECEIPT_PATH="$(
     DEPLOY_BUILD_PLAN="$PLAN" \
     DEPLOY_BUILD_PROJECT="$PROJECT" \
+    DEPLOY_BUILD_VERIFY_TOOL="$VERIFY_TOOL" \
+    DEPLOY_BUILD_INCREMENTAL="${INCREMENTAL_USED}:${INCREMENTAL_BEFORE}:${INCREMENTAL_AFTER}" \
     DEPLOY_BUILD_FRONTEND_TOOL="$PROJECT/scripts/frontend_bundle_digest.mjs" \
     DEPLOY_BUILD_RELEASE_ROOT="$RELEASE_ROOT" \
     DEPLOY_BUILD_STARTED_AT="$STARTED_AT" \
@@ -199,6 +329,17 @@ const project = String(process.env.DEPLOY_BUILD_PROJECT || "");
 const frontendTool = String(process.env.DEPLOY_BUILD_FRONTEND_TOOL || "");
 const releaseRoot = String(process.env.DEPLOY_BUILD_RELEASE_ROOT || "");
 const startedAt = String(process.env.DEPLOY_BUILD_STARTED_AT || "");
+// The verifier is the ONLY implementation of "are these bytes the compilation of
+// that tree?": the deploy's publish gate reads the same block back out of this
+// receipt, so there is no second opinion to drift from.
+const verifyTool = String(process.env.DEPLOY_BUILD_VERIFY_TOOL || "");
+let verifier = null;
+try {
+  verifier = require(verifyTool);
+} catch (error) {
+  fail(`cannot load the byte-binding verifier '${verifyTool}' (${error.message}); refusing to write a receipt that proves nothing`, 2);
+}
+const incrementalState = String(process.env.DEPLOY_BUILD_INCREMENTAL || "0:0:0").split(":");
 // The source identity comes from the SHELL, measured before (and after) the
 // compiler ran. This program must not read HEAD itself: by the time it runs,
 // HEAD may belong to a tree the build never saw.
@@ -314,6 +455,13 @@ const frontendBlock = frontend
     }
   : null;
 
+// ── Bind the bytes to the tree, and record the measurement ──────────────────
+// The literal and fingerprint checks run against the artifacts that are on disk
+// now, for the revision the shell measured BEFORE cargo started — the one tree
+// these bytes are supposed to be the compilation of.
+const verification = verifier.verifyArtifacts({ project, plan, revision });
+const verified = verification.verified === true;
+
 const receipt = {
   schema: "tofu.build-receipt/v1",
   // The tree the bytes were COMPILED FROM: HEAD before the compiler ran, never
@@ -345,6 +493,24 @@ const receipt = {
   finishedAt: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
   artifacts,
   ...(frontendBlock ? { frontend: frontendBlock } : {}),
+  // `verified` is the answer to the question the rest of this receipt could not
+  // ask: are these BYTES the compilation of this tree? It is `true` only when
+  // every derived literal is in every binary's bytes and the manager's embedded
+  // source fingerprint equals the one this tree hashes to.
+  verified,
+  verification: {
+    ...verification,
+    incremental: {
+      // An incremental session during THIS build refuses before we get here
+      // (exit 6 in the shell); recording the reading keeps the receipt able to
+      // show that the check ran at all.
+      used: incrementalState[0] === "1",
+      sessionsBefore: Number(incrementalState[1]) || 0,
+      sessionsAfter: Number(incrementalState[2]) || 0,
+      cargoIncrementalEnv: String(process.env.CARGO_INCREMENTAL || ""),
+      profileIncremental: false,
+    },
+  },
 };
 
 // Keyed by source revision AND the server digest: two builds of the same commit
@@ -395,8 +561,38 @@ for (const artifact of artifacts) {
   );
 }
 process.stdout.write(`${target}\n`);
+if (!verified) {
+  // The receipt is already on disk with `verified: false` — the record of a build
+  // that could not prove its bytes — so the operator can read WHY, and the deploy
+  // refuses it by name instead of publishing it.
+  for (const failure of verification.failures) {
+    process.stderr.write(`[build] VERIFICATION FAILED (${failure.reason}) ${failure.role}: ${failure.detail}\n`);
+  }
+  process.stderr.write(
+    `[build] ${verification.failures.length} check(s) failed: the receipt '${target}' records verified=false and the deploy will refuse it\n`,
+  );
+  process.exit(7);
+}
+for (const binary of verification.binaries) {
+  const literals = binary.literals || [];
+  process.stderr.write(
+    `[build] verified     ${String(binary.role).padEnd(13)} ${binary.sha256.slice(0, 12)} ${binary.literalStatus}`
+    + `${literals.length ? `, ${literals.length}/${literals.length} literal(s) present` : ""}`
+    + `${binary.sourceFingerprint && binary.sourceFingerprint.status === "match" ? ", source fingerprint matches this tree" : ""}\n`,
+  );
+}
 NODE
-)" || exit $?
+)" || VERIFICATION_RC=$?
+
+# The receipt is written either way: a build whose bytes cannot be bound to its
+# tree is worth inspecting, and `verified: false` is the record of that. What it
+# is NOT worth is publishing, so the path is printed last and the exit is 7 — the
+# deploy's publish gate reads `verified` and refuses by name.
+if [ "${VERIFICATION_RC:-0}" -ne 0 ]; then
+    [ "$QUIET" -eq 1 ] || say "Build receipt records verified=false: $RECEIPT_PATH"
+    printf '%s\n' "$RECEIPT_PATH"
+    exit "$VERIFICATION_RC"
+fi
 
 [ "$QUIET" -eq 1 ] || say "Build receipt: $RECEIPT_PATH"
 say "Publish it with: ./scripts/deploy_local.sh --reuse-build $RECEIPT_PATH"

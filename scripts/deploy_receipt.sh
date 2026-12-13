@@ -1483,6 +1483,19 @@ if (command === "provenance") {
       7,
     );
   }
+  // The byte binding, the same way: a block that does not say its bytes were
+  // proved to be this tree's compilation is not recorded as a release's
+  // provenance. The 2026-12-13 receipts were internally consistent and still
+  // described a `target/release` holding two tree states, so "the provider, the
+  // revision and the digests agree" stopped being enough.
+  if (supplied.verified !== true) {
+    fail(
+      "build-literals-unverified: this build block does not record that its bytes were bound to its source tree "
+      + "(verified=true with the literal/fingerprint measurement), so it cannot be stored as the provenance of these bytes; "
+      + "build with ./scripts/build_release_binaries.sh (or a deploy that compiles), which writes the measurement",
+      7,
+    );
+  }
   // The bundle the release serves, kept as a block of its own next to the
   // artifacts: `source` is the declaration that used to be missing entirely
   // (`checkout` — a release slot holds binaries, so the checkout's `static/vite`
@@ -1524,6 +1537,12 @@ if (command === "provenance") {
     headAtStart: str(supplied.headAtStart).trim().toLowerCase(),
     headAtFinish: str(supplied.headAtFinish).trim().toLowerCase(),
     sourceMovedDuringBuild: supplied.sourceMovedDuringBuild === true,
+    // How the bytes were bound to the tree: the measurement's verdict, how many
+    // literals carried it, and (when the binding came from a named receipt) which.
+    verified: supplied.verified === true,
+    literalsChecked: Number(supplied.literalsChecked) || 0,
+    verificationScope: str(supplied.verificationScope).trim(),
+    buildReceipt: str(supplied.buildReceipt).trim(),
     reused,
     receipt: reused ? path.resolve(process.env.DEPLOY_RECEIPT_PROJECT || ".", receiptPath) : "",
     receiptSha256: reused ? receiptSha256 : "",

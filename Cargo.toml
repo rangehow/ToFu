@@ -91,9 +91,25 @@ result_large_err = "allow"
 # release builds on tofu-project). Symbol stripping removes ~11 MiB of
 # unstripped debug symbol tables per release binary. Shipping distribution
 # builds can opt into --profile dist.
+#
+# `incremental` is deliberately ABSENT and must stay absent: it was `true` until
+# the 2026-12-13 audit found `target/release` holding binaries from at least two
+# tree states — `tofu-engine` on disk was `555a43d7` (55502208 bytes, written at
+# 22:38, covered by no receipt at all) while the newest receipt named `23d7f2f4`
+# (55273464 bytes) — with 373 session directories in a shared
+# `target/release/incremental/` that deploy builds, tests and benches reused
+# across trees (`tofu-core-rs` compiled at 22:15 AND 22:35). An incremental
+# release build is precisely the mechanism that lets one binary be assembled
+# from two trees' object code, and a receipt cannot see it: the receipt names a
+# tree and a file sha256, never where the object code came from. Local release
+# builds stay fast at 256 CGUs; `scripts/build_release_binaries.sh` and
+# `scripts/deploy_local.sh` also export `CARGO_INCREMENTAL=0`, so a future
+# `incremental` line here cannot silently re-arm the vector, and
+# `scripts/release_build_verify.cjs` binds the bytes to the tree by measurement
+# (the literals the tree's own commits introduce, plus the manager's embedded
+# source fingerprint).
 lto = false
 codegen-units = 256
-incremental = true
 strip = "symbols"
 
 [profile.dist]

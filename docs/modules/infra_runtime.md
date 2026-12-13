@@ -574,6 +574,89 @@ HEAD is read before `guard rust-build build_rust_runtime`
 `provider: deploy-inline-cargo` blocks carry their own two ends and
 `deploy_receipt.sh` refuses a moved one.
 
+### The bytes must prove they came from the tree
+
+**Problem.** Every check above compares DOCUMENTS — a revision, a sha256, a
+command line — and all of them can agree while the object code came from another
+tree. The 2026-12-13 audit of the 22:15 release found exactly that: `tofu-engine`
+on disk was `555a43d7` (no receipt covered it), the newest receipt named
+`23d7f2f4`, `[profile.release] incremental = true`, and a shared 373-session
+`target/release/incremental/` in which `tofu-core-rs` had been compiled at both
+22:15 and 22:35. `tofu-server` lacked the literals `e1c01141f` introduced (stale),
+`tofu-manager` carried code from a later tree, and `engine`, `sql-authority` and
+`dist/static` came from a third. "Built from this tree" was an assertion.
+
+**Decision.** The binding is measured, recorded, and re-checked at the publish
+gate; a binary without a verified receipt is not publishable.
+
+- `scripts/release_build_verify.cjs` is the ONE implementation of the question
+  and the only module both sides load (`verify`, `coverage`, `derive`). It reads
+  `-p <package> --bin <name>` out of the build plan's own argv, so the mapping
+  binary → package is the one the compiler was given, then walks that package's
+  first-parent history and takes one prose literal per file per commit (newest
+  first, up to three). Every chosen literal must appear in the bytes.
+- The scope is the binary's **own** package (`--scope closure` exists and is not
+  the default). Measured on a real release build: `"Clear tripped circuit-breaker
+  cooldowns on free or external intelligence supply entries"` is real code in
+  `tofu-contracts/src/route_registry/devices_and_mcp.rs`, and it is NOT in
+  `tofu-sql-authority`, because that binary never reaches the item. A
+  closure-scoped check would have refused an honest build; own-package scoping
+  keeps every literal in code the binary's crate actually links.
+- Comments, attributes and `#[cfg(test)]` modules are skipped: `"executing as pid
+  3683"` occurs only in `///` prose and a test assertion in
+  `packages/tofu-manager/src/deploy_receipt.rs`, so deriving it would have
+  produced a false refusal. A literal in a test module is not in the release
+  binary by construction.
+- The manager also answers for itself: `tofu-manager source-fingerprint
+  --project <dir>` prints the `source_fingerprint()` its `build.rs` embedded, and
+  the verifier compares it with the fingerprint of the checkout. That is the only
+  per-binary binding that does not depend on history at all.
+- `CARGO_INCREMENTAL=0` is exported for the compile and `[profile.release]` no
+  longer sets `incremental = true` (the 2026-11-27 profile change assumed Cargo
+  reuses fingerprints across tree states; it does not, and the shared session dir
+  is what let one binary assemble two trees). Belt and braces: any incremental
+  session that appears in the target dir during the build makes the builder exit
+  `6` and write no receipt.
+- The builder writes `verified: true|false` plus the whole measurement under
+  `verification` (per binary: digests, `literalStatus`, the literals with their
+  introducing revision and file, scanned revisions, source fingerprint;
+  workspace-wide: `workspacePresent`). A mismatch exits `7` with the offending
+  literal, file and revision named, and still writes the receipt — the record of
+  a build that could not prove itself is worth reading, and `verified: false` is
+  what the gate refuses.
+
+Consumers, each with the check that refuses it:
+
+| consumer | what it refuses | where |
+| --- | --- | --- |
+| `deploy_local.sh --reuse-build` | a receipt with `verified !== true` — exit `34` `build-literals-unverified`, repeating the audited failure (reason + detail) | `scripts/deploy_local.sh` gate step 6 |
+| `deploy_local.sh --reuse-build` | a recorded literal that is not in the bytes it is about to publish — exit `34`, naming the literal, the file and the binary's sha256 | gate step 6 |
+| `deploy_local.sh --reuse-build` | a `verification` block that names no literal for a binary while `workspacePresent` is true (a mapping hole reading as a pass) — exit `34` | gate step 6 |
+| `deploy_local.sh` (publish, any mode) | binary bytes whose sha256 no receipt covers — exit `33` `artifact-unreceipted`, naming the sha and the near miss (a receipt that describes that sha but is unverified, or names another revision) | `release_build_verify.cjs coverage`, called by `attest_release_bytes` |
+| `deploy_local.sh` (in-deploy compile) | publishing its own `cargo` output without an attestation: after the compile the deploy runs the shipped builder in `--no-build` mode, pinned to the HEAD it measured BEFORE cargo started, then requires coverage | `attest_release_bytes inline` |
+| `deploy_local.sh --no-build` | publishing whatever is on disk with no covering receipt — exit `33` | `attest_release_bytes prebuilt` |
+| `deploy_receipt.sh provenance` | a build block without `verified === true` — exit `7` `build-literals-unverified`, so a slot receipt can never describe unproven bytes | `scripts/deploy_receipt.sh` (`supplied.verified !== true`) |
+
+`verified` is a measurement, not a policy switch: the gate re-checks the recorded
+literals against the bytes on disk instead of trusting the claim, so a receipt
+edited into agreement (or a swapped file) still refuses.
+
+**Proof.** `tests/release_build_binding.test.sh` drives the shipped builder and
+module against a throwaway git workspace whose stub `cargo` "compiles" by writing
+the prose literals of a chosen tree, so a build can be honest or stale with every
+digest, revision and command line still agreeing: case A (`verified: true`, three
+literals from three introducing commits), case B (the audit's stale shape, exit
+`7`, receipt `verified: false` naming the literal, file and revision — while the
+honest sibling binary still passes, so the refusal is precise), case C (an
+incremental session, exit `6`, no receipt), case D (derivation determinism,
+26/26). `tests/deploy_local_reuse_build.test.sh` case 12b refuses an unverified
+receipt (`34`) and case 12c refuses a `verified: true` receipt whose recorded
+literal is not in the bytes (`34`, naming literal and file), 208/208. On the real
+workspace, a fresh `cargo build --release -p tofu-manager -p tofu-sql-authority`
+was measured against the derived literals: all six present, and the manager's
+embedded fingerprint reported `mismatch` while the tree was being edited
+mid-compile — the check catching a real tree move, not a fixture.
+
 ### The frontend bundle is an artifact with a name, not a side effect
 
 **Problem.** `f021ef08c` untracked the manifest under `static/vite`, which was right

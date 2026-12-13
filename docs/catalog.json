@@ -257,9 +257,6 @@
       "path": "contracts/project_file_receipts_v1.schema.json"
     },
     {
-      "path": "contracts/tofusql_catalog_v1.json"
-    },
-    {
       "path": "contracts/project_undo_postimage_v1.schema.json"
     },
     {

@@ -1435,38 +1435,43 @@ async function fetchJson(url) {
   console.log("=== Tofu Local Deployment Status ===");
   console.log(`Git HEAD:           ${shortHead}${dirtySource ? " (uncommitted source edits)" : " (clean)"}`);
   console.log(`Server (${serverUrl}): ${health?.ok ? `UP (pid=${health.pid}, bootId=${(health.bootId || "").slice(0, 12)})` : `DOWN (${health._error || health._httpStatus})`}`);
-  console.log(`Running revision:   ${String(runningRev).slice(0, 12)} ${runningRev === head ? "[MATCHES HEAD]" : "[DRIFTED — run make deploy]"}`);
+  console.log(`Running revision:   ${String(runningRev).slice(0, 12)} ${runningRev === head ? "[MATCHES HEAD]" : "[DRIFTED — run make ship]"}`);
   console.log(`Running binary:     ${String(runningDigest).slice(0, 12)} (release current: ${String(releaseDigest).slice(0, 12)})`);
   console.log(`Manager (${supervisorUrl}): ${sup?.ok ? `UP (pid=${sup.managerPid}, observed=${sup.observed})` : `DOWN (${sup._error || sup._httpStatus})`}`);
-  console.log(`Frontend bundle:    ${mainBundle} (built ${viteBuiltAt})`);
+  console.log(`Frontend bundle:    ${mainBundle} (built ${viteBuiltAt})${health?.frontend?.state ? ` [live: ${health.frontend.state}]` : ""}`);
   if (runningRev !== head || runningDigest !== releaseDigest) {
-    console.log("\nAction: run `make deploy` to sync Rust binaries + frontend and restart cleanly.");
+    console.log("\nAction: run `make ship` (minimal delta build + safe restart + live verify) or `make deploy`.");
+  } else if (health?.frontend?.degraded) {
+    console.log("\nAction: run `make deploy-frontend` (or `make ship`) to verify and attest the current frontend bundle.");
   } else {
-    console.log("\nAll binaries match HEAD. For frontend-only edits, run `make deploy-frontend`.");
+    console.log("\nAll binaries match HEAD. For frontend-only edits, run `make deploy-frontend` or `make ship`.");
   }
 })();
 NODE
     if [ -x "$RECEIPT" ]; then
-        local trust
+        local trust head_rev slot_rev
+        head_rev="$(git -C "$PROJECT" rev-parse HEAD 2>/dev/null || true)"
+        slot_rev="$(node -e 'try{const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(String(m.sourceRevision||""));}catch{}' "$PROJECT/data/releases/current/manifest.json" 2>/dev/null || true)"
         if trust="$("$RECEIPT" show --release-root "$PROJECT/data/releases" 2>/dev/null)"; then
             printf 'Release trust:      %s\n' "$trust"
         else
             printf 'Release trust:      %s\n' "${trust:-unavailable (receipt writer failed)}"
-            printf '\nWarning: the current release is LIVE but has no completed deploy receipt\n'
-            printf '         (a deploy was killed, or failed, between publishing and verification).\n'
-            # The next action is the receipt's answer, not a fixed sentence: a
-            # publish that already restarted is NOT retried into another restart.
-            local rule="" rule_rc=0
-            rule="$("$RECEIPT" retry --release-root "$PROJECT/data/releases" 2>/dev/null)" || rule_rc=$?
-            case "$rule_rc" in
-                0) printf '         %s\n' "${rule:-re-running the deploy is safe: nothing it published is serving}" ;;
-                4)
-                    printf '         %s\n' "${rule:-DO NOT re-run `make deploy`: the published bytes may already be live}"
-                    ;;
-                5) printf '         %s\n' "${rule:-the release is already verified: nothing to retry}" ;;
-                *) printf '         Re-run `make deploy` only if nothing was published; otherwise re-derive the verdict\n'
-                   printf '         with `scripts/deploy_receipt.sh reverify --release-dir <slot>` (never restarts).\n' ;;
-            esac
+            if [ -n "$head_rev" ] && [ -n "$slot_rev" ] && [ "$head_rev" != "$slot_rev" ]; then
+                printf '\nNote: the previous release (%s) was left unverified, and HEAD has moved to %s.\n' "${slot_rev:0:12}" "${head_rev:0:12}"
+                printf '      Run `make ship` to build the new revision, restart, and verify cleanly.\n'
+            else
+                printf '\nWarning: the current release is LIVE but has no completed deploy receipt\n'
+                printf '         (a deploy was killed, or failed, between publishing and verification).\n'
+                local rule="" rule_rc=0
+                rule="$("$RECEIPT" retry --release-root "$PROJECT/data/releases" 2>/dev/null)" || rule_rc=$?
+                case "$rule_rc" in
+                    0) printf '         %s\n' "${rule:-re-running the deploy is safe: nothing it published is serving}" ;;
+                    4) printf '         %s\n' "${rule:-run `make ship` (auto-reverifies in place without restarting) or `scripts/deploy_receipt.sh reverify`}" ;;
+                    5) printf '         %s\n' "${rule:-the release is already verified: nothing to retry}" ;;
+                    *) printf '         Run `make ship` (reverifies without restarting when binaries already match) or\n'
+                       printf '         `scripts/deploy_receipt.sh reverify --release-dir <slot>`.\n' ;;
+                esac
+            fi
         fi
     else
         printf 'Release trust:      unknown (missing %s)\n' "$RECEIPT"
@@ -1560,6 +1565,25 @@ prepare_run_environment
 
 if [ "$MODE" = "frontend" ]; then
     build_frontend
+    NEW_FRONTEND_JSON="$(node "$PROJECT/scripts/frontend_bundle_digest.mjs" --project "$PROJECT" --path static/vite)" \
+        || die "frontend bundle measurement failed after build" 29
+    NEW_MANIFEST_SHA="$(json_field "$NEW_FRONTEND_JSON" manifestSha256)"
+    if curl -fsS -m 3 "$SERVER/api/health" >/dev/null 2>&1; then
+        say "Verifying live server $SERVER serves refreshed frontend manifest ${NEW_MANIFEST_SHA:0:12}..."
+        TOFU_SMOKE_FRONTEND_MANIFEST_SHA256="$NEW_MANIFEST_SHA" \
+            guard smoke "$PROJECT/scripts/smoke_server.sh" "$SERVER" \
+            || die "smoke verification failed after frontend refresh"
+        CURRENT_SLOT="$(readlink -f "$PROJECT/data/releases/current" 2>/dev/null || true)"
+        if [ -n "$CURRENT_SLOT" ] && [ -f "$CURRENT_SLOT/deploy-receipt.json" ] && [ -x "$RECEIPT" ]; then
+            DEPLOY_RECEIPT_FRONTEND="$NEW_FRONTEND_JSON" "$RECEIPT" frontend \
+                --release-dir "$CURRENT_SLOT" \
+                --live-frontend-manifest-sha "$NEW_MANIFEST_SHA" \
+                --detail "zero-downtime frontend-only refresh (${NEW_MANIFEST_SHA:0:12}); smoke_server.sh passed" \
+                >/dev/null \
+                || say "warning: could not update frontend attestation in $CURRENT_SLOT/deploy-receipt.json"
+            say "Updated release slot frontend attestation (${NEW_MANIFEST_SHA:0:12}); /api/health stays green."
+        fi
+    fi
     say "Done! Open browser tabs will detect the new bundle automatically (no server restart needed)."
     exit 0
 fi

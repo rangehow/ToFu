@@ -1036,6 +1036,35 @@ pub struct BusSpec {
     pub lowpass_hz: Option<f32>,
     #[serde(default)]
     pub reverb_send: f32,
+    /// Optional trigger bus name (e.g. `"voice"`) that sidechain-ducks this bus
+    /// smoothly whenever speech/signal is active on the trigger bus.
+    #[serde(default)]
+    pub duck_by_bus: Option<String>,
+    /// Attenuation depth in dB when the trigger bus is active (negative, default `-10.0`).
+    #[serde(default = "default_duck_db")]
+    pub duck_db: f32,
+    /// Smooth ducking attack time in seconds (default `0.08`).
+    #[serde(default = "default_duck_attack_s")]
+    pub duck_attack_s: f64,
+    /// Smooth ducking release time in seconds (default `0.35`).
+    #[serde(default = "default_duck_release_s")]
+    pub duck_release_s: f64,
+}
+
+fn default_duck_db() -> f32 {
+    -10.0
+}
+fn default_duck_attack_s() -> f64 {
+    0.08
+}
+fn default_duck_release_s() -> f64 {
+    0.35
+}
+fn default_voice_bus() -> String {
+    "voice".to_string()
+}
+fn default_voice_fade_s() -> f64 {
+    0.015
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1104,6 +1133,18 @@ pub enum ScoreEvent {
         end_hz: f64,
         #[serde(default)]
         gain_db: f32,
+    },
+    /// Spoken narration / voiceover segment placed at an exact timeline timestamp
+    /// with gentle de-click fades and center pan (pairs with `duck_by_bus` on BGM).
+    Voiceover {
+        #[serde(default = "default_voice_bus")]
+        bus: String,
+        source_path: String,
+        at_s: f64,
+        #[serde(default)]
+        gain_db: f32,
+        #[serde(default = "default_voice_fade_s")]
+        fade_s: f64,
     },
 }
 
@@ -1602,14 +1643,33 @@ pub fn render_score_buffer(
                     buf[d * 2 + 1] += val;
                 }
             }
+            ScoreEvent::Voiceover {
+                bus,
+                source_path,
+                at_s,
+                gain_db,
+                fade_s,
+            } => {
+                let resolved = resolve_path(base_dir, source_path);
+                let key = resolved.to_string_lossy().into_owned();
+                if !stem_cache.contains_key(&key) {
+                    let loaded = load_audio_file(&resolved, ffmpeg, Some(sr))?;
+                    stem_cache.insert(key.clone(), loaded);
+                }
+                let src = &stem_cache[&key];
+                let buf = bus_buffers
+                    .entry(bus.clone())
+                    .or_insert_with(|| vec![0.0; total_frames * 2]);
+                mix_slice_into_bus(
+                    buf, sr, src, *at_s, 0.0, None, false, 0.0, *gain_db, 0.0, *fade_s, *fade_s,
+                );
+            }
         }
     }
 
-    // Apply per-bus EQ/gain/pan, accumulate master & reverb send
-    let mut master = vec![0.0f32; total_frames * 2];
-    let mut reverb_send = vec![0.0f32; total_frames * 2];
-    let mut stems_out = BTreeMap::new();
-
+    // Pass 1: apply per-bus EQ/gain/pan into processed bus buffers so sidechain triggers
+    // reflect post-EQ speech energy before ducking dependent buses.
+    let mut processed_buses: BTreeMap<String, Vec<f32>> = BTreeMap::new();
     for (name, mut buf) in bus_buffers {
         if let Some(cfg) = bus_configs.get(&name) {
             if let Some(hp) = cfg.highpass_hz {
@@ -1620,22 +1680,64 @@ pub fn render_score_buffer(
             }
             let gain = db_to_lin(cfg.gain_db);
             let (gl, gr) = pan_gains(cfg.pan);
-            let rev = cfg.reverb_send.clamp(0.0, 1.0);
             for i in 0..total_frames {
-                let l = buf[i * 2] * gain * gl;
-                let r = buf[i * 2 + 1] * gain * gr;
-                buf[i * 2] = l;
-                buf[i * 2 + 1] = r;
-                master[i * 2] += l;
-                master[i * 2 + 1] += r;
-                if rev > 1e-4 {
-                    reverb_send[i * 2] += l * rev;
-                    reverb_send[i * 2 + 1] += r * rev;
-                }
+                buf[i * 2] *= gain * gl;
+                buf[i * 2 + 1] *= gain * gr;
             }
-        } else {
-            for i in 0..master.len() {
-                master[i] += buf[i];
+        }
+        processed_buses.insert(name, buf);
+    }
+
+    // Pass 2: compute smooth speech-activity sidechain envelopes and duck target buses.
+    let mut duck_envelopes: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    let mut ducked_buses: Vec<String> = Vec::new();
+    for (name, cfg) in &bus_configs {
+        let Some(trigger_name) = cfg.duck_by_bus.as_deref().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        if trigger_name == name {
+            continue;
+        }
+        if let Some(trigger_buf) = processed_buses.get(trigger_name) {
+            let env =
+                compute_sidechain_envelope(trigger_buf, sr, cfg.duck_attack_s, cfg.duck_release_s);
+            duck_envelopes.insert(name.clone(), env);
+            ducked_buses.push(format!("{name}<-{trigger_name}({:.1}dB)", cfg.duck_db));
+        }
+    }
+    for (name, env) in &duck_envelopes {
+        if let (Some(buf), Some(cfg)) = (processed_buses.get_mut(name), bus_configs.get(name)) {
+            let depth_db = cfg.duck_db.min(0.0).clamp(-36.0, 0.0);
+            for i in 0..total_frames {
+                let atten = db_to_lin(depth_db * env[i]);
+                buf[i * 2] *= atten;
+                buf[i * 2 + 1] *= atten;
+            }
+        }
+    }
+
+    // Pass 3: accumulate master & reverb send, retaining final per-bus stems.
+    let mut master = vec![0.0f32; total_frames * 2];
+    let mut reverb_send = vec![0.0f32; total_frames * 2];
+    let mut stems_out = BTreeMap::new();
+    let voice_presence_ratio = processed_buses
+        .get("voice")
+        .or_else(|| processed_buses.get("narration"))
+        .map(|buf| compute_activity_ratio(buf, sr));
+
+    for (name, buf) in processed_buses {
+        let rev = bus_configs
+            .get(&name)
+            .map(|c| c.reverb_send.clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        for i in 0..total_frames {
+            let l = buf[i * 2];
+            let r = buf[i * 2 + 1];
+            master[i * 2] += l;
+            master[i * 2 + 1] += r;
+            if rev > 1e-4 {
+                reverb_send[i * 2] += l * rev;
+                reverb_send[i * 2 + 1] += r * rev;
             }
         }
         stems_out.insert(
@@ -1692,6 +1794,7 @@ pub fn render_score_buffer(
         spec.fps,
         spec.title_drop_s,
     );
+    let audio_qa = compute_audio_qa(&master_buf, &ducked_buses, voice_presence_ratio);
     let receipt = json!({
         "ok": true,
         "contract_version": spec.contract_version,
@@ -1700,12 +1803,373 @@ pub fn render_score_buffer(
         "target_lufs": spec.target_lufs,
         "true_peak_db": spec.true_peak_db,
         "buses": stems_out.keys().cloned().collect::<Vec<_>>(),
+        "ducked_buses": ducked_buses,
         "rms_db": (rms_db(&master_buf.samples) * 10.0).round() / 10.0,
+        "audio_qa": audio_qa,
         "cuts_verification": cuts_report,
         "arc_verification": arc_report,
     });
 
     Ok((master_buf, stems_out, receipt))
+}
+
+/// Compute a smooth `[0.0, 1.0]` speech-activity envelope from a stereo trigger bus
+/// using a 20 ms short-term RMS detector and exponential attack/release smoothing
+/// (ITU/EBU speech gate at `-38 dBFS`).
+fn compute_sidechain_envelope(stereo: &[f32], sr: u32, attack_s: f64, release_s: f64) -> Vec<f32> {
+    let frames = stereo.len() / 2;
+    if frames == 0 {
+        return Vec::new();
+    }
+    let win = ((sr as f64 * 0.020).round() as usize).max(1);
+    let mut sq = vec![0.0f64; frames];
+    for i in 0..frames {
+        let l = stereo[i * 2] as f64;
+        let r = stereo[i * 2 + 1] as f64;
+        sq[i] = 0.5 * (l * l + r * r);
+    }
+    let mut prefix = vec![0.0f64; frames + 1];
+    for i in 0..frames {
+        prefix[i + 1] = prefix[i] + sq[i];
+    }
+
+    let attack_coeff = (-1.0 / (attack_s.max(0.005) * sr as f64)).exp() as f32;
+    let release_coeff = (-1.0 / (release_s.max(0.02) * sr as f64)).exp() as f32;
+    // Speech activity ramps linearly between -42 dBFS (0.0) and -24 dBFS (1.0).
+    let low_db = -42.0f32;
+    let span_db = 18.0f32;
+
+    let mut env = vec![0.0f32; frames];
+    let mut cur = 0.0f32;
+    for (i, slot) in env.iter_mut().enumerate() {
+        let lo = i.saturating_sub(win / 2);
+        let hi = (i + win / 2 + 1).min(frames);
+        let mean_sq = (prefix[hi] - prefix[lo]) / (hi - lo).max(1) as f64;
+        let rms = mean_sq.sqrt().max(1e-8) as f32;
+        let db = 20.0 * rms.log10();
+        let target = ((db - low_db) / span_db).clamp(0.0, 1.0);
+        let coeff = if target > cur {
+            attack_coeff
+        } else {
+            release_coeff
+        };
+        cur = target + coeff * (cur - target);
+        *slot = cur.clamp(0.0, 1.0);
+    }
+    env
+}
+
+fn compute_activity_ratio(stereo: &[f32], sr: u32) -> f64 {
+    let frames = stereo.len() / 2;
+    if frames == 0 {
+        return 0.0;
+    }
+    let hop = ((sr as f64 * 0.05).round() as usize).max(1);
+    let mut active = 0usize;
+    let mut blocks = 0usize;
+    let thresh_sq = (db_to_lin(-40.0) as f64).powi(2);
+    for start in (0..frames).step_by(hop) {
+        let end = (start + hop).min(frames);
+        let mut acc = 0.0f64;
+        for i in start..end {
+            let l = stereo[i * 2] as f64;
+            let r = stereo[i * 2 + 1] as f64;
+            acc += 0.5 * (l * l + r * r);
+        }
+        if acc / (end - start).max(1) as f64 > thresh_sq {
+            active += 1;
+        }
+        blocks += 1;
+    }
+    ((active as f64 / blocks.max(1) as f64) * 1000.0).round() / 1000.0
+}
+
+pub fn compute_audio_qa(
+    buf: &AudioBuffer,
+    ducked_buses: &[String],
+    voice_presence_ratio: Option<f64>,
+) -> Value {
+    let stereo = buf.to_stereo();
+    let peak = stereo
+        .samples
+        .iter()
+        .map(|s| s.abs())
+        .fold(0.0f32, f32::max);
+    let peak_dbfs = if peak > 1e-8 {
+        ((20.0 * peak.log10() as f64) * 10.0).round() / 10.0
+    } else {
+        -96.0
+    };
+    let rms = (rms_db(&stereo.samples) * 10.0).round() / 10.0;
+    let active_ratio = compute_activity_ratio(&stereo.samples, stereo.sample_rate);
+    let silence_ratio = ((1.0 - active_ratio).max(0.0) * 1000.0).round() / 1000.0;
+    let is_silent = peak < 1e-4 || rms < -60.0;
+    json!({
+        "ok": !is_silent,
+        "duration_s": (buf.duration_s() * 1000.0).round() / 1000.0,
+        "sample_rate": buf.sample_rate,
+        "channels": buf.channels,
+        "rms_dbfs": rms,
+        "peak_dbfs": peak_dbfs,
+        "silence_ratio": silence_ratio,
+        "is_silent": is_silent,
+        "ducked_buses": ducked_buses,
+        "voice_presence_ratio": voice_presence_ratio,
+    })
+}
+
+/// Pure-Rust broadcast mixer for a voiceover narration track and/or looping background music
+/// track with smooth sidechain ducking and EBU R128 loudness normalization.
+#[allow(clippy::too_many_arguments)]
+pub fn mix_narration_with_bgm(
+    narration_path: Option<&Path>,
+    bgm_path: Option<&Path>,
+    duration_s: f64,
+    bgm_gain_db: f32,
+    duck_bgm_db: f32,
+    out_wav: &Path,
+    base_dir: &Path,
+    ffmpeg: Option<&Path>,
+) -> io::Result<Value> {
+    if narration_path.is_none() && bgm_path.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "mix_narration_with_bgm requires narration_path and/or bgm_path",
+        ));
+    }
+    let mut buses = Vec::new();
+    let mut events = Vec::new();
+    let mut effective_dur = duration_s.max(0.1);
+
+    if let Some(narr) = narration_path {
+        if let Ok(loaded) = load_audio_file(narr, ffmpeg, Some(48000)) {
+            effective_dur = effective_dur.max(loaded.duration_s());
+        }
+        buses.push(BusSpec {
+            name: "voice".into(),
+            gain_db: 0.0,
+            pan: 0.0,
+            highpass_hz: Some(80.0),
+            lowpass_hz: None,
+            reverb_send: 0.0,
+            duck_by_bus: None,
+            duck_db: 0.0,
+            duck_attack_s: 0.08,
+            duck_release_s: 0.35,
+        });
+        events.push(ScoreEvent::Voiceover {
+            bus: "voice".into(),
+            source_path: narr.to_string_lossy().into_owned(),
+            at_s: 0.0,
+            gain_db: 0.0,
+            fade_s: 0.015,
+        });
+    }
+
+    if let Some(bgm) = bgm_path {
+        buses.push(BusSpec {
+            name: "bgm".into(),
+            gain_db: bgm_gain_db,
+            pan: 0.0,
+            highpass_hz: Some(30.0),
+            lowpass_hz: None,
+            reverb_send: 0.0,
+            duck_by_bus: narration_path.map(|_| "voice".to_string()),
+            duck_db: duck_bgm_db.min(0.0),
+            duck_attack_s: 0.08,
+            duck_release_s: 0.35,
+        });
+        events.push(ScoreEvent::LoopBed {
+            bus: "bgm".into(),
+            source_path: bgm.to_string_lossy().into_owned(),
+            start_s: 0.0,
+            end_s: effective_dur,
+            src_start_s: 0.0,
+            src_end_s: None,
+            crossfade_s: 0.35,
+            gain_db: 0.0,
+        });
+    }
+
+    let spec = ScoreSpec {
+        contract_version: SCORE_CONTRACT_VERSION.to_string(),
+        sample_rate: 48000,
+        duration_s: effective_dur,
+        target_lufs: -14.0,
+        true_peak_db: -1.0,
+        soft_clip_drive: 1.05,
+        reverb_decay_s: 0.0,
+        bpm_ramp: Vec::new(),
+        buses,
+        events,
+        cut_timestamps_s: Vec::new(),
+        fps: 24.0,
+        title_drop_s: None,
+    };
+    render_score_to_file(&spec, base_dir, out_wav, None, ffmpeg)
+}
+
+/// Format seconds as a WebVTT timestamp (`HH:MM:SS.mmm`).
+pub fn format_vtt_timestamp(seconds: f64) -> String {
+    let clamped = seconds.max(0.0);
+    let total_ms = (clamped * 1000.0).round() as u64;
+    let h = total_ms / 3_600_000;
+    let rem = total_ms % 3_600_000;
+    let m = rem / 60_000;
+    let rem = rem % 60_000;
+    let s = rem / 1000;
+    let ms = rem % 1000;
+    format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
+
+/// Convert SRT text (or cue tuples) into valid WebVTT text for native browser `<track>` playback.
+pub fn srt_to_vtt(srt_text: &str) -> String {
+    let (entries, _) = crate::motion::srt::parse_srt(srt_text);
+    let mut out = String::from("WEBVTT\n\n");
+    for (idx, e) in entries.iter().enumerate() {
+        out.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            idx + 1,
+            format_vtt_timestamp(e.start),
+            format_vtt_timestamp(e.end),
+            e.text.trim()
+        ));
+    }
+    out
+}
+
+/// Input segment for `stitch_narration_segments`.
+#[derive(Clone, Debug)]
+pub struct NarrationSegmentInput {
+    pub id: String,
+    pub text: String,
+    pub audio_path: std::path::PathBuf,
+    pub pause_after_s: f64,
+}
+
+/// Stitch synthesized speech segments into a single 48 kHz stereo WAV track, emit
+/// frame-aligned `.srt` and `.vtt` subtitle files, and return exact per-segment
+/// durations and recommended 24fps/30fps frame counts so video shots lock to voice.
+pub fn stitch_narration_segments(
+    segments: &[NarrationSegmentInput],
+    out_wav: &Path,
+    srt_out: Option<&Path>,
+    vtt_out: Option<&Path>,
+    ffmpeg: Option<&Path>,
+) -> io::Result<Value> {
+    if segments.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "stitch_narration_segments requires at least one segment",
+        ));
+    }
+    const TARGET_SR: u32 = 48000;
+    let mut loaded_segs: Vec<(AudioBuffer, &NarrationSegmentInput)> =
+        Vec::with_capacity(segments.len());
+    let mut total_frames: usize = 0;
+
+    for seg in segments {
+        let buf = load_audio_file(&seg.audio_path, ffmpeg, Some(TARGET_SR))?.to_stereo();
+        let pause_frames = (seg.pause_after_s.max(0.0) * TARGET_SR as f64).round() as usize;
+        total_frames += buf.num_frames() + pause_frames;
+        loaded_segs.push((buf, seg));
+    }
+    total_frames = total_frames.max(1);
+
+    let mut stitched = vec![0.0f32; total_frames * 2];
+    let mut cursor_frames: usize = 0;
+    let mut cues: Vec<Value> = Vec::with_capacity(loaded_segs.len());
+    let mut srt_buf = String::new();
+    let mut vtt_buf = String::from("WEBVTT\n\n");
+
+    for (idx, (buf, seg)) in loaded_segs.iter().enumerate() {
+        let seg_frames = buf.num_frames();
+        let start_s = cursor_frames as f64 / TARGET_SR as f64;
+        let fade = ((0.008 * TARGET_SR as f64).round() as usize).min(seg_frames / 4);
+        for k in 0..seg_frames {
+            let mut env = 1.0f32;
+            if fade > 0 && k < fade {
+                env *= k as f32 / fade as f32;
+            }
+            if fade > 0 && k + fade >= seg_frames {
+                env *= (seg_frames - 1 - k) as f32 / fade as f32;
+            }
+            let dst = cursor_frames + k;
+            if dst < total_frames {
+                stitched[dst * 2] = buf.samples[k * 2] * env;
+                stitched[dst * 2 + 1] = buf.samples[k * 2 + 1] * env;
+            }
+        }
+        let dur_s = seg_frames as f64 / TARGET_SR as f64;
+        let end_s = start_s + dur_s;
+        let pause_s = seg.pause_after_s.max(0.0);
+        let slot_dur_s = dur_s + pause_s;
+        cursor_frames += seg_frames + (pause_s * TARGET_SR as f64).round() as usize;
+
+        let clean_text = seg.text.trim();
+        srt_buf.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            idx + 1,
+            crate::motion::srt::format_timestamp(start_s),
+            crate::motion::srt::format_timestamp(end_s),
+            clean_text
+        ));
+        vtt_buf.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            idx + 1,
+            format_vtt_timestamp(start_s),
+            format_vtt_timestamp(end_s),
+            clean_text
+        ));
+
+        cues.push(json!({
+            "id": seg.id,
+            "index": idx + 1,
+            "text": clean_text,
+            "start_s": (start_s * 1000.0).round() / 1000.0,
+            "end_s": (end_s * 1000.0).round() / 1000.0,
+            "duration_s": (dur_s * 1000.0).round() / 1000.0,
+            "slot_duration_s": (slot_dur_s * 1000.0).round() / 1000.0,
+            "pause_after_s": (pause_s * 1000.0).round() / 1000.0,
+            "recommended_frames_24fps": (slot_dur_s * 24.0).ceil().max(1.0) as usize,
+            "recommended_frames_30fps": (slot_dur_s * 30.0).ceil().max(1.0) as usize,
+            "segment_path": seg.audio_path.to_string_lossy(),
+        }));
+    }
+
+    let master_buf = AudioBuffer {
+        sample_rate: TARGET_SR,
+        channels: 2,
+        samples: stitched,
+    };
+    write_wav_file(&master_buf, out_wav)?;
+
+    if let Some(sp) = srt_out {
+        if let Some(parent) = sp.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(sp, &srt_buf)?;
+    }
+    if let Some(vp) = vtt_out {
+        if let Some(parent) = vp.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(vp, &vtt_buf)?;
+    }
+
+    let qa = compute_audio_qa(&master_buf, &[], Some(1.0));
+    Ok(json!({
+        "ok": qa["ok"],
+        "output_path": out_wav.to_string_lossy(),
+        "srt_path": srt_out.map(|p| p.to_string_lossy().into_owned()),
+        "vtt_path": vtt_out.map(|p| p.to_string_lossy().into_owned()),
+        "segment_count": cues.len(),
+        "total_duration_s": (master_buf.duration_s() * 1000.0).round() / 1000.0,
+        "recommended_total_frames_24fps": (master_buf.duration_s() * 24.0).ceil().max(1.0) as usize,
+        "recommended_total_frames_30fps": (master_buf.duration_s() * 30.0).ceil().max(1.0) as usize,
+        "timeline_cues": cues,
+        "audio_qa": qa,
+    }))
 }
 
 /// Render a declarative `ScoreSpec` to WAV on disk, optionally export per-bus stem WAVs,

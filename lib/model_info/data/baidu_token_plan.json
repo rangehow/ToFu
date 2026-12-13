@@ -1,0 +1,24 @@
+{
+  "brand": "baiducloud",
+  "recipe_version": "tofu.provider-offering-recipe/v1",
+  "key": "baidu_token_plan",
+  "category": "subscription",
+  "name": "Baidu Qianfan Token Plan",
+  "base_url": "https://qianfan.baidubce.com/v2/tokenplan/personal",
+  "catalog_mode": "curated",
+  "catalog_source": {
+    "url": "https://cloud.baidu.com/doc/qianfan-api/index.html",
+    "checked_at": "2026-12-13"
+  },
+  "subscription": {
+    "key_console_url": "https://console.bce.baidu.com/iam/#/iam/apikey/list"
+  },
+  "_plan_note": "Baidu Qianfan Personal Token Plan (Mini/Lite/Pro/Max) uses the dedicated /v2/tokenplan/personal endpoint; pay-as-you-go /v2 bills separately.",
+  "offering_recipes": [
+    {"model_id": "ernie-5.1", "capabilities": ["text"]},
+    {"model_id": "ernie-5.0", "capabilities": ["text", "vision", "thinking"]},
+    {"model_id": "deepseek-v4.1-flash", "capabilities": ["text", "vision", "thinking"], "context_window": 1024000},
+    {"model_id": "glm-5.3", "capabilities": ["text", "thinking"], "context_window": 1000000},
+    {"model_id": "kimi-k3", "capabilities": ["text", "vision", "thinking"], "context_window": 1024000}
+  ]
+}

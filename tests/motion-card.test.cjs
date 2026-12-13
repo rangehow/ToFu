@@ -284,4 +284,106 @@ test('unified slides and report cards render download links, QA status, revision
   assert.ok(handoffs.some((t) => t.includes('PPT')));
   assert.ok(handoffs.some((t) => t.includes('短片')));
   rDom.window.close();
+
+  // 5. Editable PPTX card renders Slide Deck Studio triggers, slide outline mini-cards, palette swatches, and PPT-to-Video handoff
+  const studioDeckHtml = renderDeliv('produce_slides', {
+    ok: true,
+    editable: true,
+    out_path: 'slides/launch.pptx',
+    page_count: 3,
+    theme_preset: 'midnight_tech',
+    theme_colors: { bg: '#0b1020', surface: '#151c33', accent: '#38bdf8', ink: '#f8fafc' },
+    total_editable_elements: 14,
+    native_charts: 1,
+    native_tables: 1,
+    motion_enabled_pages: 2,
+    pages_outline: [
+      { page: 1, title: 'Cover Title', layout: 'cover', element_count: 3, has_notes: true },
+      { page: 2, title: 'KPI Metrics', layout: 'kpi_grid', element_count: 6, has_notes: true },
+    ],
+    pptx_qa: { ok: true, slide_count: 3, issues: [] },
+  });
+  const sDom = new JSDOM(studioDeckHtml);
+  const studioBtn = sDom.window.document.querySelector('[data-cinema-action="open-slide-studio"][data-slide-page="1"]');
+  assert.ok(studioBtn);
+  assert.equal(studioBtn.dataset.deckPath, 'slides/launch.pptx');
+  assert.ok(sDom.window.document.querySelector('[data-cinema-action="open-slide-studio"][data-slide-page="2"]'));
+  assert.ok(sDom.window.document.querySelectorAll('.slides-swatch-dot').length >= 3);
+  assert.match(sDom.window.document.body.textContent, /14 可编辑元素/);
+  assert.match(sDom.window.document.body.textContent, /1 原生图表/);
+  assert.match(sDom.window.document.body.textContent, /转为配音视频/);
+  sDom.window.close();
+
+  // 6. slides_plan renders curated theme preset selector chips
+  const richPlanHtml = renderDeliv('slides_plan', {
+    ok: true,
+    topic: 'Product Launch',
+    page_count: 6,
+    theme_presets: [
+      { id: 'editorial_ink', name: 'Editorial Ink', colors: { bg: '#faf9f5', accent: '#d97706', ink: '#18181b' } },
+      { id: 'midnight_tech', name: 'Midnight Tech', colors: { bg: '#0b1020', accent: '#38bdf8', ink: '#f8fafc' } },
+    ],
+  });
+  const rpDom = new JSDOM(richPlanHtml);
+  const presetChips = rpDom.window.document.querySelectorAll('.slides-theme-chip');
+  assert.equal(presetChips.length, 2);
+  assert.match(presetChips[1].dataset.cinemaPrompt, /midnight_tech/);
+  rpDom.window.close();
+
+  // 7. generate_speech renders inline audio player, timestamped cue list, subtitle download links, and A/V synthesis actions
+  const speechHtml = renderDeliv('generate_speech', {
+    ok: true,
+    provider: 'openai',
+    model: 'gpt-4o-mini-tts',
+    voice: 'nova',
+    segment_count: 2,
+    total_duration_s: 6.4,
+    recommended_total_frames_24fps: 154,
+    cache_hits: 1,
+    output_path: 'audio/narration.wav',
+    vtt_path: 'audio/narration.vtt',
+    srt_path: 'audio/narration.srt',
+    audio_qa: { ok: true, rms_dbfs: -15.2, is_silent: false },
+    timeline_cues: [
+      { id: 's01', start_s: 0.0, end_s: 3.1, text: '欢迎来到产品发布会。' },
+      { id: 's02', start_s: 3.4, end_s: 6.4, text: '全新架构提速三倍。' },
+    ],
+  });
+  const spDom = new JSDOM(speechHtml);
+  assert.match(spDom.window.document.querySelector('audio').getAttribute('src'), /narration\.wav/);
+  assert.equal(spDom.window.document.querySelectorAll('.speech-cue-row').length, 2);
+  assert.ok(spDom.window.document.querySelector('a[download="narration.vtt"]'));
+  assert.ok(spDom.window.document.querySelector('a[download="narration.srt"]'));
+  assert.match(spDom.window.document.body.textContent, /154f@24fps/);
+  assert.match(spDom.window.document.body.textContent, /命中缓存/);
+  spDom.window.close();
+
+  // 8. cinema_mux_av renders <video><track kind="subtitles"> + Theater button + A/V QA pills + ducked buses
+  const muxHtml = renderDeliv('cinema_mux_av', {
+    ok: true,
+    output_path: 'renders/final_av.mp4',
+    subtitle_vtt_path: 'renders/final_av.vtt',
+    av_qa: { ok: true, has_audio: true, audio_codec: 'aac', audio_sample_rate: 48000, sync_delta_s: 0.015 },
+    audio_qa: { ok: true, rms_dbfs: -14.0, is_silent: false, ducked_buses: ['bgm<-voice(-10.0dB)'] },
+  });
+  const mDom = new JSDOM(muxHtml);
+  const track = mDom.window.document.querySelector('video track[kind="subtitles"]');
+  assert.ok(track);
+  assert.match(track.getAttribute('src'), /final_av\.vtt/);
+  assert.ok(mDom.window.document.querySelector('[data-cinema-action="zoom-video"]'));
+  assert.match(mDom.window.document.body.textContent, /含音轨 AAC · 48kHz/);
+  assert.match(mDom.window.document.body.textContent, /自动闪避/);
+  mDom.window.close();
+
+  // 9. Silent cut-list video surfaces one-click narration+BGM prompt
+  const silentHtml = renderDeliv('cinema_render_cutlist', {
+    ok: true,
+    version: 1,
+    output_path: 'renders/silent.mp4',
+    av_qa: { ok: true, has_audio: false },
+  });
+  const siDom = new JSDOM(silentHtml);
+  assert.match(siDom.window.document.body.textContent, /无音轨/);
+  assert.match(siDom.window.document.body.textContent, /添加旁白配音与闪避配乐/);
+  siDom.window.close();
 });

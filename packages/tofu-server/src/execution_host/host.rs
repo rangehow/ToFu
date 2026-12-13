@@ -6,7 +6,7 @@
 //! live control planes and compact settled receipts; durable task state and
 //! events remain with the composed `DurableStore`/`EventSink` owners.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -46,6 +46,113 @@ struct SettledTask {
     last_activity_at_ms: u64,
 }
 
+trait OwnedConversationTask {
+    fn owner_user_id(&self) -> u64;
+    fn conversation_id(&self) -> &str;
+}
+
+impl OwnedConversationTask for ActiveTask {
+    fn owner_user_id(&self) -> u64 {
+        self.owner_user_id
+    }
+
+    fn conversation_id(&self) -> &str {
+        &self.conversation_id
+    }
+}
+
+impl OwnedConversationTask for SettledTask {
+    fn owner_user_id(&self) -> u64 {
+        self.owner_user_id
+    }
+
+    fn conversation_id(&self) -> &str {
+        &self.conversation_id
+    }
+}
+
+/// Task map with a secondary `(owner_user_id, conversation_id) -> BTreeSet<task_id>`
+/// index kept in lockstep with `by_id` so owner snapshots and conversation aborts
+/// never scan across foreign owners or unrelated conversations.
+struct TaskTable<T> {
+    by_id: HashMap<String, T>,
+    by_owner_conv: HashMap<u64, HashMap<String, BTreeSet<String>>>,
+}
+
+impl<T: OwnedConversationTask> TaskTable<T> {
+    fn new() -> Self {
+        Self {
+            by_id: HashMap::new(),
+            by_owner_conv: HashMap::new(),
+        }
+    }
+
+    fn get(&self, task_id: &str) -> Option<&T> {
+        self.by_id.get(task_id)
+    }
+
+    fn get_mut(&mut self, task_id: &str) -> Option<&mut T> {
+        self.by_id.get_mut(task_id)
+    }
+
+    fn values_mut(&mut self) -> std::collections::hash_map::ValuesMut<'_, String, T> {
+        self.by_id.values_mut()
+    }
+
+    fn insert(&mut self, task_id: String, entry: T) {
+        let owner = entry.owner_user_id();
+        let conv = entry.conversation_id().to_owned();
+        if let Some(prev) = self.by_id.insert(task_id.clone(), entry) {
+            self.remove_index_entry(prev.owner_user_id(), prev.conversation_id(), &task_id);
+        }
+        self.by_owner_conv
+            .entry(owner)
+            .or_default()
+            .entry(conv)
+            .or_default()
+            .insert(task_id);
+    }
+
+    fn remove(&mut self, task_id: &str) -> Option<T> {
+        let prev = self.by_id.remove(task_id)?;
+        self.remove_index_entry(prev.owner_user_id(), prev.conversation_id(), task_id);
+        Some(prev)
+    }
+
+    fn remove_index_entry(&mut self, owner: u64, conversation_id: &str, task_id: &str) {
+        let Some(convs) = self.by_owner_conv.get_mut(&owner) else {
+            return;
+        };
+        if let Some(ids) = convs.get_mut(conversation_id) {
+            ids.remove(task_id);
+            if ids.is_empty() {
+                convs.remove(conversation_id);
+            }
+        }
+        if convs.is_empty() {
+            self.by_owner_conv.remove(&owner);
+        }
+    }
+
+    fn owner_task_ids(&self, owner_user_id: u64) -> impl Iterator<Item = &str> {
+        self.by_owner_conv
+            .get(&owner_user_id)
+            .into_iter()
+            .flat_map(|convs| convs.values())
+            .flat_map(|ids| ids.iter().map(String::as_str))
+    }
+
+    fn conversation_task_ids(
+        &self,
+        owner_user_id: u64,
+        conversation_id: &str,
+    ) -> Option<&BTreeSet<String>> {
+        self.by_owner_conv
+            .get(&owner_user_id)
+            .and_then(|convs| convs.get(conversation_id))
+    }
+}
+
 type SettlementObserver = dyn Fn(&StartRequest, &SessionReport) + Send + Sync;
 
 struct HostInner {
@@ -53,15 +160,16 @@ struct HostInner {
     settlement: OnceLock<Arc<SettlementObserver>>,
     sink: Arc<dyn EventSink>,
     admission: Mutex<()>,
-    active: Mutex<HashMap<String, ActiveTask>>,
-    settled: Mutex<HashMap<String, SettledTask>>,
+    active: Mutex<TaskTable<ActiveTask>>,
+    settled: Mutex<TaskTable<SettledTask>>,
     shutting_down: AtomicBool,
+    compact_settled_reports: AtomicBool,
 }
 
 impl HostInner {
     fn find_active<'a>(
         &self,
-        active: &'a HashMap<String, ActiveTask>,
+        active: &'a TaskTable<ActiveTask>,
         owner_user_id: u64,
         task_id: &str,
     ) -> Result<&'a ActiveTask, HostError> {
@@ -130,14 +238,13 @@ impl NativeExecutionHost {
         stop_at: SystemTime,
     ) -> usize {
         let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
-        active
-            .values()
-            .filter(|entry| {
-                entry.owner_user_id == owner_user_id
-                    && entry.control.identity().conversation_id == conversation_id
-                    && entry.registered_at <= stop_at
-                    && entry.control.cancel("user_abort")
-            })
+        let Some(task_ids) = active.conversation_task_ids(owner_user_id, conversation_id) else {
+            return 0;
+        };
+        task_ids
+            .iter()
+            .filter_map(|task_id| active.get(task_id))
+            .filter(|entry| entry.registered_at <= stop_at && entry.control.cancel("user_abort"))
             .count()
     }
 
@@ -148,11 +255,48 @@ impl NativeExecutionHost {
                 settlement: OnceLock::new(),
                 sink,
                 admission: Mutex::new(()),
-                active: Mutex::new(HashMap::new()),
-                settled: Mutex::new(HashMap::new()),
+                active: Mutex::new(TaskTable::new()),
+                settled: Mutex::new(TaskTable::new()),
                 shutting_down: AtomicBool::new(false),
+                compact_settled_reports: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Strip heavy `content` and `tools` payloads from retained in-memory
+    /// settled receipts once `report.terminal_committed == true` (when durable
+    /// storage already owns the full turn result). Settlement observers still
+    /// receive the complete report before compaction.
+    pub fn with_compact_settled_reports(self, compact: bool) -> Self {
+        self.inner
+            .compact_settled_reports
+            .store(compact, Ordering::Relaxed);
+        self
+    }
+
+    /// Mark the host as shutting down and cancel every active task token up
+    /// front without blocking on thread joins (safe on async executors).
+    pub fn cancel_active(&self, reason: &str) -> usize {
+        let controls: Vec<Arc<TaskControl>> = {
+            let _admission = self
+                .inner
+                .admission
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.inner.shutting_down.store(true, Ordering::SeqCst);
+            let mut active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+            active
+                .values_mut()
+                .map(|entry| Arc::clone(&entry.control))
+                .collect()
+        };
+        let mut cancelled = 0;
+        for control in &controls {
+            if !control.status().is_terminal() && control.cancel(reason) {
+                cancelled += 1;
+            }
+        }
+        cancelled
     }
 
     pub fn observe_settlements(&self, observer: Arc<SettlementObserver>) {
@@ -191,10 +335,10 @@ impl NativeExecutionHost {
         let mut rows = Vec::new();
         {
             let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
-            for (task_id, entry) in active.iter() {
-                if entry.owner_user_id != owner_user_id {
+            for task_id in active.owner_task_ids(owner_user_id) {
+                let Some(entry) = active.get(task_id) else {
                     continue;
-                }
+                };
                 rows.push(json!({
                     "id": task_id,
                     "task_id": task_id,
@@ -211,10 +355,10 @@ impl NativeExecutionHost {
         }
         {
             let settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
-            for (task_id, entry) in settled.iter() {
-                if entry.owner_user_id != owner_user_id {
+            for task_id in settled.owner_task_ids(owner_user_id) {
+                let Some(entry) = settled.get(task_id) else {
                     continue;
-                }
+                };
                 rows.push(json!({
                     "id": task_id,
                     "task_id": task_id,
@@ -246,17 +390,17 @@ impl NativeExecutionHost {
         if owner_user_id == 0 {
             return Err(HostError::UnauthorizedOwner);
         }
-        let mut found: Option<(String, Arc<TaskControl>)> = None;
-        {
+        let found: Option<(String, Arc<TaskControl>)> = {
             let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
-            for (task_id, entry) in active.iter() {
-                if entry.owner_user_id == owner_user_id && entry.conversation_id == conversation_id
-                {
-                    found = Some((task_id.clone(), Arc::clone(&entry.control)));
-                    break;
-                }
-            }
-        }
+            active
+                .conversation_task_ids(owner_user_id, conversation_id)
+                .and_then(|ids| ids.iter().next())
+                .and_then(|task_id| {
+                    active
+                        .get(task_id)
+                        .map(|entry| (task_id.clone(), Arc::clone(&entry.control)))
+                })
+        };
         if let Some((task_id, control)) = found {
             if control.status().is_terminal() {
                 return Ok(AbortReceipt {
@@ -278,9 +422,10 @@ impl NativeExecutionHost {
             });
         }
         let settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((task_id, _)) = settled.iter().find(|(_, entry)| {
-            entry.owner_user_id == owner_user_id && entry.conversation_id == conversation_id
-        }) {
+        if let Some(task_id) = settled
+            .conversation_task_ids(owner_user_id, conversation_id)
+            .and_then(|ids| ids.iter().next())
+        {
             return Ok(AbortReceipt {
                 task_id: task_id.clone(),
                 accepted: false,
@@ -310,6 +455,54 @@ impl ExecutionHostPort for NativeExecutionHost {
         let key = request.identity.task_id.clone();
         let attempt_id = request.identity.attempt_id.clone();
         let owner_user_id = request.identity.owner_user_id;
+
+        // Fast pre-check before running expensive unlocked `launcher.prepare`:
+        // return immediate foreign-owner, duplicate, or already-running
+        // outcomes without touching provider/storage setup.
+        {
+            let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = active.get(&key) {
+                if entry.owner_user_id != owner_user_id {
+                    return Err(HostError::TaskNotFound { task_id: key });
+                }
+                if entry.attempt_id == attempt_id {
+                    return Ok(StartReceipt {
+                        task_id: key,
+                        attempt_id,
+                        accepted: true,
+                        duplicate: true,
+                    });
+                }
+                if !entry.control.status().is_terminal() {
+                    return Err(HostError::TaskAlreadyRunning {
+                        task_id: key,
+                        running_attempt_id: entry.attempt_id.clone(),
+                    });
+                }
+            }
+        }
+        {
+            let settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = settled.get(&key) {
+                if entry.owner_user_id != owner_user_id {
+                    return Err(HostError::TaskNotFound { task_id: key });
+                }
+                if entry.attempt_id == attempt_id {
+                    return Ok(StartReceipt {
+                        task_id: key,
+                        attempt_id,
+                        accepted: true,
+                        duplicate: true,
+                    });
+                }
+            }
+        }
+
+        // Validate and construct provider/tool/storage ports completely
+        // unlocked so slow route resolution or OAuth refreshes never serialize
+        // other users or conversations, and never run twice on the worker.
+        request.validate()?;
+        let prepared = self.inner.launcher.prepare(&request)?;
 
         let mut joined_attempt: Option<String> = None;
         let _admission = loop {
@@ -400,8 +593,6 @@ impl ExecutionHostPort for NativeExecutionHost {
             }
         }
 
-        request.validate()?;
-        self.inner.launcher.validate(&request)?;
         let control = TaskControl::new(request.identity.clone());
         let cancel = control.cancel_token();
         let sink = Arc::new(TeeSink::new(vec![
@@ -435,7 +626,13 @@ impl ExecutionHostPort for NativeExecutionHost {
             .name(format!("tofu-exec-{}", short_name(&key)))
             .spawn(move || {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
-                    launcher.launch(&thread_request, Arc::clone(&thread_control), cancel, sink)
+                    launcher.launch_prepared(
+                        &thread_request,
+                        prepared,
+                        Arc::clone(&thread_control),
+                        cancel,
+                        sink,
+                    )
                 }));
                 let report = match outcome {
                     Ok(Ok(report)) => report,
@@ -451,6 +648,16 @@ impl ExecutionHostPort for NativeExecutionHost {
                     if let Some(observer) = inner.settlement.get() {
                         observer(&thread_request, &report);
                     }
+                    let status = report.status();
+                    let mut stored_report = report;
+                    if stored_report.terminal_committed
+                        && inner.compact_settled_reports.load(Ordering::Relaxed)
+                    {
+                        stored_report.content.clear();
+                        stored_report.content.shrink_to_fit();
+                        stored_report.tools.clear();
+                        stored_report.tools.shrink_to_fit();
+                    }
                     let mut settled = inner.settled.lock().unwrap_or_else(|e| e.into_inner());
                     let mut active = inner.active.lock().unwrap_or_else(|e| e.into_inner());
                     if active
@@ -465,8 +672,8 @@ impl ExecutionHostPort for NativeExecutionHost {
                             owner_user_id: thread_owner,
                             conversation_id: thread_conversation,
                             attempt_id: thread_attempt,
-                            status: report.status(),
-                            report,
+                            status,
+                            report: stored_report,
                             last_activity_at_ms: thread_control.last_activity_at_ms(),
                         },
                     );
@@ -656,15 +863,15 @@ impl ExecutionHostPort for NativeExecutionHost {
     }
 
     fn shutdown(&self, reason: &str) -> usize {
-        let _admission = self
-            .inner
-            .admission
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.inner.shutting_down.store(true, Ordering::SeqCst);
         let mut handles = Vec::new();
         let mut controls = Vec::new();
         {
+            let _admission = self
+                .inner
+                .admission
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.inner.shutting_down.store(true, Ordering::SeqCst);
             let mut active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
             for entry in active.values_mut() {
                 controls.push(Arc::clone(&entry.control));
@@ -911,5 +1118,250 @@ mod conversation_abort_tests {
         assert!(retry_receipt.accepted);
         assert!(!retry_receipt.duplicate);
         assert_eq!(retry_receipt.attempt_id, "attempt-2");
+    }
+
+    #[test]
+    fn prepare_runs_unlocked_and_passes_payload_without_double_setup() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::Barrier;
+
+        struct PreparedToken(usize);
+
+        struct BarrierLauncher {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+            prepare_calls: Arc<AtomicUsize>,
+            launch_calls: Arc<AtomicUsize>,
+            prepared_hits: Arc<AtomicUsize>,
+        }
+
+        impl SessionLauncher for BarrierLauncher {
+            fn prepare(
+                &self,
+                task: &StartRequest,
+            ) -> Result<crate::execution_host::engine::PreparedLaunch, HostError> {
+                let n = self.prepare_calls.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                if task.identity.conversation_id == "conv-slow-prepare" {
+                    self.entered.wait();
+                    self.release.wait();
+                }
+                Ok(Box::new(PreparedToken(n)))
+            }
+
+            fn launch(
+                &self,
+                _task: &StartRequest,
+                _control: Arc<TaskControl>,
+                _cancel: CancelToken,
+                _sink: Arc<dyn EventSink>,
+            ) -> Result<SessionReport, HostError> {
+                self.launch_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                panic!("launch_prepared must be invoked instead of launch");
+            }
+
+            fn launch_prepared(
+                &self,
+                task: &StartRequest,
+                prepared: crate::execution_host::engine::PreparedLaunch,
+                _control: Arc<TaskControl>,
+                _cancel: CancelToken,
+                _sink: Arc<dyn EventSink>,
+            ) -> Result<SessionReport, HostError> {
+                let token = prepared
+                    .downcast::<PreparedToken>()
+                    .expect("prepared payload must reach worker thread");
+                assert!(token.0 > 0);
+                self.prepared_hits.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(SessionReport {
+                    task_id: task.identity.task_id.clone(),
+                    attempt_id: task.identity.attempt_id.clone(),
+                    terminal: "done",
+                    terminal_committed: true,
+                    finish_reason: Some("stop".to_owned()),
+                    content: String::new(),
+                    error_kind: None,
+                    error_detail: None,
+                    requests: 1,
+                    tools: Vec::new(),
+                    published_events: 0,
+                })
+            }
+        }
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let launch_calls = Arc::new(AtomicUsize::new(0));
+        let prepared_hits = Arc::new(AtomicUsize::new(0));
+        let host = Arc::new(NativeExecutionHost::with_event_sink(
+            Arc::new(BarrierLauncher {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                prepare_calls: Arc::clone(&prepare_calls),
+                launch_calls: Arc::clone(&launch_calls),
+                prepared_hits: Arc::clone(&prepared_hits),
+            }),
+            Arc::new(NullEventSink),
+        ));
+
+        let slow_host = Arc::clone(&host);
+        let slow_thread = std::thread::spawn(move || slow_host.start(request("conv-slow-prepare")));
+        entered.wait();
+
+        // While conv-slow-prepare is blocked inside prepare(), another
+        // conversation must admit and complete without waiting on any lock.
+        let fast = host
+            .start(request("conv-fast"))
+            .expect("fast start must not block on slow prepare");
+        assert!(fast.accepted);
+        let fast_report =
+            wait_for_terminal(host.as_ref(), 7, "dag-conv-fast", Duration::from_secs(5))
+                .unwrap()
+                .expect("fast task settled");
+        assert_eq!(fast_report.terminal, "done");
+
+        release.wait();
+        let slow = slow_thread.join().unwrap().expect("slow start succeeds");
+        assert!(slow.accepted);
+        let slow_report = wait_for_terminal(
+            host.as_ref(),
+            7,
+            "dag-conv-slow-prepare",
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .expect("slow task settled");
+        assert_eq!(slow_report.terminal, "done");
+
+        assert_eq!(prepare_calls.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(launch_calls.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(prepared_hits.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[test]
+    fn compact_settled_reports_strips_committed_payloads_after_observer() {
+        use crate::execution_host::task::ToolCallReport;
+
+        struct HeavyLauncher {
+            committed: bool,
+        }
+
+        impl SessionLauncher for HeavyLauncher {
+            fn launch(
+                &self,
+                task: &StartRequest,
+                _control: Arc<TaskControl>,
+                _cancel: CancelToken,
+                _sink: Arc<dyn EventSink>,
+            ) -> Result<SessionReport, HostError> {
+                Ok(SessionReport {
+                    task_id: task.identity.task_id.clone(),
+                    attempt_id: task.identity.attempt_id.clone(),
+                    terminal: "done",
+                    terminal_committed: self.committed,
+                    finish_reason: Some("stop".to_owned()),
+                    content: "large assistant body".to_owned(),
+                    error_kind: None,
+                    error_detail: None,
+                    requests: 2,
+                    tools: vec![ToolCallReport {
+                        round: 1,
+                        call_id: "c1".to_owned(),
+                        name: "read_file".to_owned(),
+                        effect_state: Some("returned".to_owned()),
+                        is_error: false,
+                        result_chars: 100,
+                        result_preview: "preview".to_owned(),
+                    }],
+                    published_events: 5,
+                })
+            }
+        }
+
+        let observed_content = Arc::new(Mutex::new(String::new()));
+        let observed_clone = Arc::clone(&observed_content);
+        let committed_host = NativeExecutionHost::with_event_sink(
+            Arc::new(HeavyLauncher { committed: true }),
+            Arc::new(NullEventSink),
+        )
+        .with_compact_settled_reports(true);
+        committed_host.observe_settlements(Arc::new(move |_, report| {
+            *observed_clone.lock().unwrap() = report.content.clone();
+        }));
+        committed_host.start(request("conv-compact")).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while committed_host
+            .inner
+            .settled
+            .lock()
+            .unwrap()
+            .get("dag-conv-compact")
+            .is_none()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*observed_content.lock().unwrap(), "large assistant body");
+        let snap = committed_host.status(7, "dag-conv-compact").unwrap();
+        let report = snap.terminal.expect("settled report");
+        assert!(report.terminal_committed);
+        assert!(report.content.is_empty());
+        assert!(report.tools.is_empty());
+        assert_eq!(report.requests, 2);
+        assert_eq!(report.published_events, 5);
+
+        // Uncommitted reports retain their payload so diagnostics are preserved.
+        let uncommitted_host = NativeExecutionHost::with_event_sink(
+            Arc::new(HeavyLauncher { committed: false }),
+            Arc::new(NullEventSink),
+        )
+        .with_compact_settled_reports(true);
+        uncommitted_host.start(request("conv-uncommitted")).unwrap();
+        let report = wait_for_terminal(
+            &uncommitted_host,
+            7,
+            "dag-conv-uncommitted",
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .expect("uncommitted report");
+        assert!(!report.terminal_committed);
+        assert_eq!(report.content, "large assistant body");
+        assert_eq!(report.tools.len(), 1);
+    }
+
+    #[test]
+    fn owner_snapshot_and_secondary_index_stay_isolated_across_owners() {
+        let host = NativeExecutionHost::with_event_sink(
+            Arc::new(BlockingLauncher),
+            Arc::new(NullEventSink),
+        );
+        let mut r1 = request("conv-a");
+        r1.identity.owner_user_id = 7;
+        r1.identity.task_id = "task-owner7".into();
+        let mut r2 = request("conv-a");
+        r2.identity.owner_user_id = 8;
+        r2.identity.task_id = "task-owner8".into();
+
+        host.start(r1).unwrap();
+        host.start(r2).unwrap();
+
+        let snap7 = host.snapshot_owned(7);
+        let rows7 = snap7.as_array().unwrap();
+        assert_eq!(rows7.len(), 1);
+        assert_eq!(rows7[0]["task_id"], "task-owner7");
+
+        let snap8 = host.snapshot_owned(8);
+        let rows8 = snap8.as_array().unwrap();
+        assert_eq!(rows8.len(), 1);
+        assert_eq!(rows8[0]["task_id"], "task-owner8");
+
+        let aborted = host.abort_conversation(7, "conv-a", "stop").unwrap();
+        assert_eq!(aborted.task_id, "task-owner7");
+        assert!(aborted.accepted);
+
+        // Owner 8's task on the same conversation id remains running.
+        assert_eq!(host.status(8, "task-owner8").unwrap().status, "running");
+        let _ = host.shutdown("test_done");
     }
 }

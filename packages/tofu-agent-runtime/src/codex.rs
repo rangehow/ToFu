@@ -4,7 +4,10 @@
 //! adapter never reads, copies or refreshes OAuth token files; `initialize`,
 //! `thread/*` and `turn/*` are served by the installed Codex process.
 
-use crate::approval::{ApprovalMode, ApprovalSpec, ServerReply};
+use crate::approval::{
+    ApprovalMode, ApprovalSpec, ExternalInteractionKind, ExternalInteractionRequest,
+    ExternalRuntimeInteractionBridge, ServerReply,
+};
 use crate::contracts::{
     ContextAuthority, EventKind, RuntimeBinding, RuntimeCapabilities, RuntimeError, RuntimeEvent,
     RuntimeModel, RuntimeProbe, RuntimeSession, RuntimeTurnResult, RuntimeUsage, TurnRequest,
@@ -12,9 +15,10 @@ use crate::contracts::{
 };
 use crate::process::{CancelHandle, Incoming, JsonLineProcess};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub const DRIVER: &str = "codex_app_server";
 const PROTOCOL: &str = "codex-app-server-v2";
@@ -66,12 +70,32 @@ pub fn capabilities(mcp: bool) -> RuntimeCapabilities {
     }
 }
 
+type SharedBridge = Arc<dyn ExternalRuntimeInteractionBridge>;
+type DefaultBridgeSlot = Arc<RwLock<Option<SharedBridge>>>;
+type ThreadBridgeMap = Arc<RwLock<HashMap<String, SharedBridge>>>;
+
+struct ThreadBridgeGuard {
+    thread_id: String,
+    bridges: ThreadBridgeMap,
+}
+
+impl Drop for ThreadBridgeGuard {
+    fn drop(&mut self) {
+        self.bridges
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.thread_id);
+    }
+}
+
 pub struct CodexRuntime {
     binding: RuntimeBinding,
-    process: Option<JsonLineProcess>,
-    initialized: bool,
-    sessions: BTreeMap<String, RuntimeSession>,
-    sequence: u64,
+    process: RwLock<Option<Arc<JsonLineProcess>>>,
+    init_lock: Mutex<()>,
+    initialized: AtomicBool,
+    sessions: Mutex<BTreeMap<String, RuntimeSession>>,
+    default_bridge: DefaultBridgeSlot,
+    thread_bridges: ThreadBridgeMap,
 }
 
 impl CodexRuntime {
@@ -82,11 +106,28 @@ impl CodexRuntime {
         binding.validate()?;
         Ok(Self {
             binding,
-            process: None,
-            initialized: false,
-            sessions: BTreeMap::new(),
-            sequence: 0,
+            process: RwLock::new(None),
+            init_lock: Mutex::new(()),
+            initialized: AtomicBool::new(false),
+            sessions: Mutex::new(BTreeMap::new()),
+            default_bridge: Arc::new(RwLock::new(None)),
+            thread_bridges: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    pub fn with_interaction_bridge(self, bridge: SharedBridge) -> Self {
+        *self
+            .default_bridge
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(bridge);
+        self
+    }
+
+    pub fn set_interaction_bridge(&self, bridge: Option<SharedBridge>) {
+        *self
+            .default_bridge
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = bridge;
     }
 
     pub fn binding(&self) -> &RuntimeBinding {
@@ -94,7 +135,11 @@ impl CodexRuntime {
     }
 
     pub fn is_process_running(&self) -> bool {
-        self.process.as_ref().is_some_and(JsonLineProcess::running)
+        self.process
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|process| process.running())
     }
 
     pub fn capabilities(&self) -> RuntimeCapabilities {
@@ -102,16 +147,25 @@ impl CodexRuntime {
     }
 
     pub fn request_cancel(&self) {
-        if let Some(process) = &self.process {
+        if let Some(process) = self
+            .process
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             process.request_cancel();
         }
     }
 
     pub fn cancel_handle(&self) -> Option<CancelHandle> {
-        self.process.as_ref().map(JsonLineProcess::cancel_handle)
+        self.process
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|process| process.cancel_handle())
     }
 
-    pub fn probe(&mut self) -> RuntimeProbe {
+    pub fn probe(&self) -> RuntimeProbe {
         let environment = self.child_environment();
         let executable = match resolve_executable(&self.binding, &environment) {
             Some(path) => path,
@@ -190,17 +244,35 @@ impl CodexRuntime {
     }
 
     fn ensure_ready(
-        &mut self,
+        &self,
         executable: &Path,
         environment: &BTreeMap<String, String>,
-    ) -> Result<(), RuntimeError> {
-        if let Some(process) = &self.process {
-            if process.running() {
-                if !self.initialized {
-                    self.initialize()?;
-                }
-                return Ok(());
+    ) -> Result<Arc<JsonLineProcess>, RuntimeError> {
+        if let Some(process) = self
+            .process
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|p| p.running())
+            .cloned()
+        {
+            if self.initialized.load(Ordering::SeqCst) {
+                return Ok(process);
             }
+        }
+        let _init_guard = self.init_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(process) = self
+            .process
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|p| p.running())
+            .cloned()
+        {
+            if !self.initialized.load(Ordering::SeqCst) {
+                self.initialize_process(&process)?;
+            }
+            return Ok(process);
         }
         let cwd = if self.binding.cwd.trim().is_empty() {
             std::env::current_dir()
@@ -213,30 +285,45 @@ impl CodexRuntime {
                 "runtime cwd must be an existing absolute path",
             ));
         }
+        let default_bridge = Arc::clone(&self.default_bridge);
+        let thread_bridges = Arc::clone(&self.thread_bridges);
         let handler = Arc::new(move |method: &str, params: &Value| {
+            let thread_id = params
+                .get("threadId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let turn_id = params
+                .get("turnId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let item_id = params
+                .get("itemId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
             let summary = BTreeMap::from([
-                (
-                    "thread_id".to_string(),
-                    json!(params
-                        .get("threadId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()),
-                ),
-                (
-                    "turn_id".to_string(),
-                    json!(params
-                        .get("turnId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()),
-                ),
-                (
-                    "item_id".to_string(),
-                    json!(params
-                        .get("itemId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()),
-                ),
+                ("thread_id".to_string(), json!(thread_id)),
+                ("turn_id".to_string(), json!(turn_id)),
+                ("item_id".to_string(), json!(item_id)),
             ]);
+            let bridge_for = |tid: &str| -> Option<SharedBridge> {
+                if !tid.is_empty() {
+                    if let Some(bridge) = thread_bridges
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(tid)
+                        .cloned()
+                    {
+                        return Some(bridge);
+                    }
+                }
+                default_bridge
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            };
             match method {
                 "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
                     Ok(ServerReply::Approval(Box::new(
@@ -262,18 +349,46 @@ impl CodexRuntime {
                         .with_summary(summary),
                     )))
                 }
-                // These requests need a permission-profile or tool-result
-                // bridge; keep the safe immediate denial until one exists.
-                "item/permissions/requestApproval" => {
-                    Ok(ServerReply::Immediate(json!({"permissions": {}})))
+                "item/permissions/requestApproval"
+                | "item/tool/requestUserInput"
+                | "mcpServer/elicitation/request"
+                | "item/tool/call" => {
+                    let (kind, safe_default) = match method {
+                        "item/permissions/requestApproval" => (
+                            ExternalInteractionKind::PermissionsApproval,
+                            json!({"permissions": {}}),
+                        ),
+                        "item/tool/requestUserInput" => {
+                            (ExternalInteractionKind::UserInput, json!({"answers": {}}))
+                        }
+                        "mcpServer/elicitation/request" => (
+                            ExternalInteractionKind::McpElicitation,
+                            json!({"action": "decline"}),
+                        ),
+                        _ => (
+                            ExternalInteractionKind::DynamicToolCall,
+                            json!({"success": false, "contentItems": []}),
+                        ),
+                    };
+                    let Some(bridge) = bridge_for(&thread_id) else {
+                        return Ok(ServerReply::Immediate(safe_default));
+                    };
+                    let req = ExternalInteractionRequest {
+                        driver: DRIVER.to_string(),
+                        kind,
+                        method: method.to_string(),
+                        session_id: thread_id,
+                        turn_id,
+                        item_id,
+                        params: params.clone(),
+                    };
+                    Ok(ServerReply::Deferred(Box::new(move || {
+                        match bridge.handle_interaction(&req)? {
+                            Some(reply) => Ok(reply),
+                            None => Ok(safe_default),
+                        }
+                    })))
                 }
-                "item/tool/requestUserInput" => Ok(ServerReply::Immediate(json!({"answers": {}}))),
-                "mcpServer/elicitation/request" => {
-                    Ok(ServerReply::Immediate(json!({"action": "decline"})))
-                }
-                "item/tool/call" => Ok(ServerReply::Immediate(
-                    json!({"success": false, "contentItems": []}),
-                )),
                 _ => Err(RuntimeError::protocol("unsupported Codex server request")),
             }
         });
@@ -281,7 +396,7 @@ impl CodexRuntime {
             .iter()
             .map(|arg| (*arg).to_string())
             .collect();
-        let process = JsonLineProcess::spawn(
+        let process = Arc::new(JsonLineProcess::spawn(
             executable.to_str().unwrap_or_default(),
             &arguments,
             cwd.to_str().unwrap_or_default(),
@@ -289,23 +404,24 @@ impl CodexRuntime {
             None,
             Some(handler),
             ApprovalMode::from_option(self.binding.option_string("approval_mode").as_deref()),
-        )?;
-        self.process = Some(process);
-        self.initialized = false;
-        if let Err(error) = self.initialize() {
-            if let Some(mut process) = self.process.take() {
-                process.close();
-            }
+        )?);
+        self.initialized.store(false, Ordering::SeqCst);
+        if let Err(error) = self.initialize_process(&process) {
+            process.shutdown();
             return Err(error);
         }
-        Ok(())
+        let previous = self
+            .process
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(Arc::clone(&process));
+        if let Some(old) = previous {
+            old.shutdown();
+        }
+        Ok(process)
     }
 
-    fn initialize(&mut self) -> Result<(), RuntimeError> {
-        let process = self
-            .process
-            .as_ref()
-            .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?;
+    fn initialize_process(&self, process: &JsonLineProcess) -> Result<(), RuntimeError> {
         process
             .request(
                 "initialize",
@@ -318,17 +434,13 @@ impl CodexRuntime {
                 other => other,
             })?;
         process.notify("initialized", None)?;
-        self.initialized = true;
+        self.initialized.store(true, Ordering::SeqCst);
         Ok(())
     }
 
-    pub fn list_models(&mut self) -> Result<Vec<RuntimeModel>, RuntimeError> {
-        self.require_process()?;
-        let result = self
-            .process
-            .as_ref()
-            .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?
-            .request("model/list", json!({}))?;
+    pub fn list_models(&self) -> Result<Vec<RuntimeModel>, RuntimeError> {
+        let process = self.active_process()?;
+        let result = process.request("model/list", json!({}))?;
         let rows = result
             .get("data")
             .and_then(Value::as_array)
@@ -365,7 +477,7 @@ impl CodexRuntime {
     }
 
     pub fn open_session(
-        &mut self,
+        &self,
         conversation_id: &str,
         workspace: &str,
         metadata: &BTreeMap<String, Value>,
@@ -373,7 +485,7 @@ impl CodexRuntime {
         let environment = self.child_environment();
         let executable = resolve_executable(&self.binding, &environment)
             .ok_or_else(|| RuntimeError::unavailable("codex_command_missing"))?;
-        self.ensure_ready(&executable, &environment)?;
+        let process = self.ensure_ready(&executable, &environment)?;
         let cwd = if !workspace.trim().is_empty() {
             workspace.to_string()
         } else {
@@ -402,7 +514,7 @@ impl CodexRuntime {
         if let Some(mcp) = self.binding.option_value("mcp_servers") {
             params["config"] = json!({"mcp_servers": mcp});
         }
-        let result = self.request("thread/start", params)?;
+        let result = process.request("thread/start", params)?;
         let thread_id = thread_id(&result)?;
         let session = RuntimeSession {
             runtime_instance_id: self.binding.runtime_instance_id.clone(),
@@ -429,14 +541,27 @@ impl CodexRuntime {
                 ("cwd".to_string(), Value::String(cwd)),
             ]),
         };
-        self.sessions.insert(thread_id, session.clone());
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(thread_id, session.clone());
         Ok(session)
     }
 
     pub fn run_turn(
-        &mut self,
+        &self,
         session: &RuntimeSession,
         request: &TurnRequest,
+        events: &mut dyn FnMut(&RuntimeEvent),
+    ) -> Result<RuntimeTurnResult, RuntimeError> {
+        self.run_turn_with_bridge(session, request, None, events)
+    }
+
+    pub fn run_turn_with_bridge(
+        &self,
+        session: &RuntimeSession,
+        request: &TurnRequest,
+        bridge: Option<SharedBridge>,
         events: &mut dyn FnMut(&RuntimeEvent),
     ) -> Result<RuntimeTurnResult, RuntimeError> {
         session.validate()?;
@@ -446,12 +571,22 @@ impl CodexRuntime {
                 "session belongs to another runtime instance",
             ));
         }
-        self.require_process()?;
-        self.process
-            .as_ref()
-            .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?
-            .clear_cancel();
-        self.sequence = 0;
+        let process = self.active_process()?;
+        let _bridge_guard = bridge.map(|b| {
+            self.thread_bridges
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session.external_session_id.clone(), b);
+            ThreadBridgeGuard {
+                thread_id: session.external_session_id.clone(),
+                bridges: Arc::clone(&self.thread_bridges),
+            }
+        });
+        // Subscribe to this thread BEFORE sending `turn/start` so early
+        // notifications emitted concurrently with the response are never lost
+        // and sibling multiplexed turns never steal or drop each other's frames.
+        let subscription = process.subscribe_thread(&session.external_session_id);
+        let mut sequence = 0u64;
         let mut params = json!({
             "threadId": session.external_session_id,
             "input": [{"type": "text", "text": request.text}],
@@ -460,7 +595,7 @@ impl CodexRuntime {
         if !request.model.is_empty() {
             params["model"] = Value::String(request.model.clone());
         }
-        let started = match self.request("turn/start", params) {
+        let started = match process.request("turn/start", params) {
             Ok(value) => value,
             Err(RuntimeError::Cancelled) => {
                 return Ok(cancelled_result(session));
@@ -477,23 +612,18 @@ impl CodexRuntime {
         let mut usage: Option<RuntimeUsage> = None;
         let mut error_code = String::new();
         loop {
-            let message = match self
-                .process
-                .as_ref()
-                .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?
-                .next_message()
-            {
+            let message = match subscription.recv() {
                 Ok(Incoming::Notification(value)) => value,
                 Ok(Incoming::Approval(approval)) => {
-                    self.sequence += 1;
+                    sequence += 1;
                     events(
-                        &RuntimeEvent::new(EventKind::ApprovalRequested, &turn_id, self.sequence)
+                        &RuntimeEvent::new(EventKind::ApprovalRequested, &turn_id, sequence)
                             .with_payload(approval.payload()),
                     );
                     continue;
                 }
                 Ok(Incoming::Cancelled) => {
-                    let _ = self.request(
+                    let _ = process.request(
                         "turn/interrupt",
                         json!({"threadId": session.external_session_id, "turnId": turn_id}),
                     );
@@ -512,13 +642,16 @@ impl CodexRuntime {
                     continue;
                 }
             }
-            if let Some(turn) = params.get("turnId").and_then(Value::as_str) {
+            if let Some(turn) = params
+                .get("turnId")
+                .and_then(Value::as_str)
+                .or_else(|| params.pointer("/turn/id").and_then(Value::as_str))
+            {
                 if turn != turn_id {
                     continue;
                 }
             }
-            self.sequence += 1;
-            let sequence = self.sequence;
+            sequence += 1;
             match method {
                 "turn/started" => {
                     events(&RuntimeEvent::new(
@@ -659,29 +792,52 @@ impl CodexRuntime {
         }
     }
 
-    fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
+    fn active_process(&self) -> Result<Arc<JsonLineProcess>, RuntimeError> {
         self.process
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?
-            .request(method, params)
+            .filter(|process| process.running())
+            .cloned()
+            .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))
     }
 
-    fn require_process(&self) -> Result<(), RuntimeError> {
-        if self.process.is_none() {
-            return Err(RuntimeError::unavailable("agent_cli_closed"));
+    fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
+        self.active_process()?.request(method, params)
+    }
+
+    pub fn steer(
+        &self,
+        session: &RuntimeSession,
+        turn_id: &str,
+        text: &str,
+    ) -> Result<Value, RuntimeError> {
+        session.validate()?;
+        if text.trim().is_empty() {
+            return Err(RuntimeError::invalid("steer text must be non-empty"));
         }
-        Ok(())
-    }
-
-    pub fn cancel(&mut self, session: &RuntimeSession, turn_id: &str) -> Result<(), RuntimeError> {
         self.request(
-            "turn/interrupt",
-            json!({"threadId": session.external_session_id, "turnId": turn_id}),
+            "turn/steer",
+            json!({
+                "threadId": session.external_session_id,
+                "turnId": turn_id,
+                "input": [{"type": "text", "text": text}],
+            }),
         )
-        .map(|_| ())
     }
 
-    pub fn read_session(&mut self, thread_id: &str) -> Result<Value, RuntimeError> {
+    pub fn cancel(&self, session: &RuntimeSession, turn_id: &str) -> Result<(), RuntimeError> {
+        let process = self.active_process()?;
+        let _ = process.cancel_thread(&session.external_session_id);
+        process
+            .request(
+                "turn/interrupt",
+                json!({"threadId": session.external_session_id, "turnId": turn_id}),
+            )
+            .map(|_| ())
+    }
+
+    pub fn read_session(&self, thread_id: &str) -> Result<Value, RuntimeError> {
         self.request(
             "thread/read",
             json!({"threadId": thread_id, "includeTurns": false}),
@@ -692,11 +848,11 @@ impl CodexRuntime {
         })
     }
 
-    pub fn list_sessions(&mut self, params: Value) -> Result<Value, RuntimeError> {
+    pub fn list_sessions(&self, params: Value) -> Result<Value, RuntimeError> {
         self.request("thread/list", params)
     }
 
-    pub fn resume(&mut self, session: &RuntimeSession) -> Result<RuntimeSession, RuntimeError> {
+    pub fn resume(&self, session: &RuntimeSession) -> Result<RuntimeSession, RuntimeError> {
         self.capabilities().require("supports_native_resume")?;
         // Prove the native thread still exists before claiming a resume. A
         // missing thread must flow back as a handoff-triggering failure, not a
@@ -720,11 +876,14 @@ impl CodexRuntime {
             generation: session.generation,
             metadata: session.metadata.clone(),
         };
-        self.sessions.insert(thread_id, resumed.clone());
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(thread_id, resumed.clone());
         Ok(resumed)
     }
 
-    pub fn fork(&mut self, session: &RuntimeSession) -> Result<RuntimeSession, RuntimeError> {
+    pub fn fork(&self, session: &RuntimeSession) -> Result<RuntimeSession, RuntimeError> {
         self.capabilities().require("supports_native_fork")?;
         let result = self.request(
             "thread/fork",
@@ -740,11 +899,14 @@ impl CodexRuntime {
             generation: session.generation + 1,
             metadata: session.metadata.clone(),
         };
-        self.sessions.insert(thread_id, forked.clone());
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(thread_id, forked.clone());
         Ok(forked)
     }
 
-    pub fn compact(&mut self, session: &RuntimeSession) -> Result<bool, RuntimeError> {
+    pub fn compact(&self, session: &RuntimeSession) -> Result<bool, RuntimeError> {
         self.capabilities().require("supports_native_compaction")?;
         self.request(
             "thread/compact/start",
@@ -753,23 +915,34 @@ impl CodexRuntime {
         .map(|_| true)
     }
 
-    pub fn close_session(&mut self, session: &RuntimeSession) -> Result<(), RuntimeError> {
-        self.sessions.remove(&session.external_session_id);
-        if self.process.is_none() {
+    pub fn close_session(&self, session: &RuntimeSession) -> Result<(), RuntimeError> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session.external_session_id);
+        let Ok(process) = self.active_process() else {
             return Ok(());
-        }
-        let _ = self.request(
+        };
+        let _ = process.request(
             "thread/unsubscribe",
             json!({"threadId": session.external_session_id}),
         );
         Ok(())
     }
 
-    pub fn close(&mut self) {
-        self.sessions.clear();
-        self.initialized = false;
-        if let Some(mut process) = self.process.take() {
-            process.close();
+    pub fn close(&self) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.initialized.store(false, Ordering::SeqCst);
+        let process = self
+            .process
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(process) = process {
+            process.shutdown();
         }
     }
 }

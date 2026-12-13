@@ -313,3 +313,42 @@ fn truncate_log(log: &Path, limit: Option<u64>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interpret_maps_signals_exit_codes_and_output_limits_to_typed_faults() {
+        assert_eq!(interpret(0, Some(100), 100), Ok(0));
+        assert_eq!(interpret(1, Some(100), 50), Ok(1));
+        assert_eq!(
+            interpret(124, None, 0).unwrap_err().code(),
+            Some("compile_timeout")
+        );
+        assert_eq!(
+            interpret(-SIGKILL, None, 0).unwrap_err().code(),
+            Some("compile_timeout")
+        );
+        assert_eq!(
+            interpret(125, None, 0).unwrap_err().code(),
+            Some("compile_unavailable")
+        );
+        assert_eq!(
+            interpret(1, Some(100), 100).unwrap_err().code(),
+            Some("output_limit")
+        );
+        assert_eq!(
+            interpret(128 + SIGXFSZ, None, 0).unwrap_err().code(),
+            Some("output_limit")
+        );
+        assert_eq!(
+            interpret(128 + SIGXCPU, None, 0).unwrap_err().code(),
+            Some("compile_limit")
+        );
+        assert_eq!(
+            interpret(128 + SIGKILL, None, 0).unwrap_err().code(),
+            Some("compile_limit")
+        );
+    }
+}

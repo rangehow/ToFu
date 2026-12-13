@@ -532,7 +532,10 @@ mod tests {
         source = json!({"version":2,"value":write.value});
         let mut tampered = source.clone();
         tampered["value"]["original"]["assignments"][0]["id"] = json!("changed");
-        assert!(advance(&head, &tampered).is_err());
+        assert_eq!(
+            advance(&head, &tampered).err(),
+            Some("Invalid frozen project dispatch receipt")
+        );
 
         for (index, id) in ["one", "two", "three"].iter().enumerate() {
             let copied = advance(&head, &source).unwrap();

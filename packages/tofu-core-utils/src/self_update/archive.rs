@@ -431,10 +431,34 @@ mod tests {
 
     #[test]
     fn rejects_symlink_escape_and_parent_traversal() {
-        assert!(sanitize_relative_path(Path::new("../escape")).is_err());
-        assert!(sanitize_relative_path(Path::new("/etc/passwd")).is_err());
-        assert!(validate_link_target(Path::new("bin/x"), Path::new("../../outside")).is_err());
-        assert!(validate_link_target(Path::new("bin/x"), Path::new("/etc/passwd")).is_err());
-        assert!(validate_link_target(Path::new("bin/x"), Path::new("../VERSION")).is_ok());
+        match sanitize_relative_path(Path::new("../escape")) {
+            Err(ReleaseError::Archive(msg)) => {
+                assert!(msg.contains("unsafe archive entry path"), "msg={msg}");
+                assert!(msg.contains("../escape"), "msg={msg}");
+            }
+            other => panic!("expected ReleaseError::Archive for ../escape, got {other:?}"),
+        }
+        match sanitize_relative_path(Path::new("/etc/passwd")) {
+            Err(ReleaseError::Archive(msg)) => {
+                assert!(msg.contains("unsafe archive entry path"), "msg={msg}");
+                assert!(msg.contains("/etc/passwd"), "msg={msg}");
+            }
+            other => panic!("expected ReleaseError::Archive for /etc/passwd, got {other:?}"),
+        }
+        match validate_link_target(Path::new("bin/x"), Path::new("../../outside")) {
+            Err(ReleaseError::Archive(msg)) => {
+                assert!(msg.contains("escapes extraction root"), "msg={msg}");
+            }
+            other => panic!("expected ReleaseError::Archive for escape link, got {other:?}"),
+        }
+        match validate_link_target(Path::new("bin/x"), Path::new("/etc/passwd")) {
+            Err(ReleaseError::Archive(msg)) => {
+                assert!(msg.contains("points to absolute path"), "msg={msg}");
+            }
+            other => panic!("expected ReleaseError::Archive for absolute link, got {other:?}"),
+        }
+        let resolved =
+            validate_link_target(Path::new("bin/x"), Path::new("../VERSION")).expect("valid link");
+        assert_eq!(resolved, PathBuf::from("VERSION"));
     }
 }

@@ -860,3 +860,386 @@ pub fn binding_version(row: &Value, owner: u64, id: &str, node: &str) -> Option<
         .then(|| row["version"].as_u64())
         .flatten()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn hex(ch: char, len: usize) -> String {
+        std::iter::repeat_n(ch, len).collect()
+    }
+
+    fn sample_redemption() -> Redemption {
+        Redemption {
+            kind: "code".into(),
+            digest: hex('a', 64),
+            node_id: "mac-studio-1".into(),
+            name: "Work Mac".into(),
+            platform: "darwin".into(),
+            node_kind: "computer".into(),
+            previous_node_id: None,
+            credential_id: format!("k_{}", hex('b', 16)),
+            secret_hash: hex('c', 64),
+            prefix: "tofu_live_abc123".into(),
+        }
+    }
+
+    #[test]
+    fn redemption_validation_consume_and_pending_node_transitions() {
+        let mut r = sample_redemption();
+        assert!(r.valid());
+        assert_eq!(r.index_key(), format!("code:{}", hex('a', 64)));
+        assert_eq!(r.credential_name(), "Work Mac");
+        assert_eq!(r.metadata()["node_id"], "mac-studio-1");
+
+        r.kind = "qr".into();
+        assert!(!r.valid());
+        r.kind = "code".into();
+        r.previous_node_id = Some("mac-studio-1".into());
+        assert!(!r.valid(), "previous_node_id equal to node_id rejected");
+        r.previous_node_id = None;
+        r.prefix = "bad_prefix".into();
+        assert!(!r.valid());
+        r = sample_redemption();
+
+        let pairing_id = format!("pr-{}", hex('d', 32));
+        let key = format!("7:{pairing_id}");
+        assert!(pairing_key(7, &key));
+        assert!(!pairing_key(8, &key));
+        assert!(digest_key(&r.index_key()));
+        assert!(!digest_key("bad:123"));
+
+        let index = json!({"value": {"version": 1, "pairingKey": key}});
+        assert_eq!(r.indexed_pairing(7, &index), Some(key.as_str()));
+        assert_eq!(r.indexed_pairing(8, &index), None);
+
+        let open_row = json!({
+            "version": 3,
+            "value": {
+                "version": 1,
+                "owner": 7,
+                "pairingId": pairing_id,
+                "codeDigest": r.digest,
+                "tenantId": null,
+                "accountUserId": "acct-7",
+                "state": "open",
+                "expiresAt": 2000.0,
+            }
+        });
+        let consumed = r
+            .consume(&open_row, 7, &key, 1000.0)
+            .expect("open unexpired pairing consumes");
+        assert_eq!(consumed.version, 3);
+        assert_eq!(consumed.value["state"], "redeemed");
+        assert_eq!(consumed.value["redeemedBy"], "mac-studio-1");
+        assert_eq!(consumed.account, "acct-7");
+        assert_eq!(consumed.tenant, "");
+
+        assert!(r.consume(&open_row, 7, &key, 2000.0).is_none());
+        let redeemed_row = json!({"version": 4, "value": consumed.value});
+        assert!(r.consume(&redeemed_row, 7, &key, 1000.0).is_none());
+
+        r.previous_node_id = Some("old-mac".into());
+        let predecessor = json!({
+            "version": 2,
+            "value": {"owner": 7, "nodeId": "old-mac", "credentialId": "k_old"}
+        });
+        let fresh = r
+            .pending_node(7, &Value::Null, &predecessor, "fp-1", 1500.0)
+            .expect("pending node created");
+        assert_eq!(fresh.version, 0);
+        assert_eq!(fresh.value["state"], "pending");
+        assert_eq!(fresh.value["predecessor"], "old-mac");
+        assert_eq!(fresh.value["predecessorCredentialId"], "k_old");
+        assert_eq!(fresh.superseded, None);
+
+        let active_row = json!({
+            "version": 5,
+            "value": {
+                "owner": 7,
+                "nodeId": "mac-studio-1",
+                "state": "active",
+                "credentialId": "k_primary",
+                "replacement": {"credentialId": "k_stale_pending"}
+            }
+        });
+        let replaced = r
+            .pending_node(7, &active_row, &Value::Null, "fp-2", 1600.0)
+            .expect("active node accepts replacement");
+        assert_eq!(replaced.version, 5);
+        assert_eq!(replaced.superseded.as_deref(), Some("k_stale_pending"));
+        assert_eq!(
+            replaced.value["replacement"]["credentialId"],
+            r.credential_id
+        );
+    }
+
+    #[test]
+    fn sqlite_record_confirmation_rename_ceiling_defaults_and_replacement_rules() {
+        let pkey = format!("7:pr-{}", hex('e', 32));
+        let put_payload = json!({
+            "namespace": RECORDS,
+            "user_id": 7,
+            "key": pkey,
+            "expected_version": 0,
+            "value": {"owner": 7, "tenantId": null, "pairingId": format!("pr-{}", hex('e', 32))}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(sqlite_record(7, "record.put", &put_payload));
+        assert!(!sqlite_record(8, "record.put", &put_payload));
+
+        let pending_row = json!({
+            "version": 2,
+            "value": {
+                "version": 1,
+                "owner": 7,
+                "nodeId": "node-1",
+                "state": "pending",
+                "credentialId": "k_cred1",
+                "origin": "pairing",
+                "name": "Initial",
+                "confirmedAt": null,
+                "predecessor": "node-0",
+                "predecessorCredentialId": "k_old",
+                "replacement": null,
+                "conflict": null,
+            }
+        });
+        let confirmed_next = json!({
+            "version": 1,
+            "owner": 7,
+            "nodeId": "node-1",
+            "state": "active",
+            "credentialId": "k_cred1",
+            "origin": "pairing",
+            "name": "My Mac",
+            "confirmedAt": 1700.0,
+            "predecessor": null,
+            "replacement": null,
+            "conflict": null,
+        });
+        let confirm_payload = json!({
+            "owner": 7,
+            "namespace": DEVICE_POLICY,
+            "key": "7",
+            "expected_version": 0,
+            "check_only": false,
+            "value": {"owner": 7},
+            "nodes": [{
+                "id": "node-1",
+                "credential": "k_cred1",
+                "version": 2,
+                "active": false,
+                "next": confirmed_next,
+            }]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let witness = sqlite_confirmation(7, &confirm_payload).expect("valid confirmation");
+        assert!(confirms_current_node(&pending_row, witness));
+
+        let active_row = json!({"version": 3, "value": confirmed_next});
+        let mut renamed_next = confirmed_next.clone();
+        renamed_next["name"] = json!("Renamed Mac");
+        let rename_payload = json!({
+            "owner": 7,
+            "namespace": DEVICE_POLICY,
+            "key": "7",
+            "expected_version": 1,
+            "check_only": true,
+            "value": {"owner": 7},
+            "nodes": [{
+                "id": "node-1",
+                "credential": "k_cred1",
+                "version": 3,
+                "active": true,
+                "next": renamed_next,
+            }]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let rename_witness = sqlite_rename(7, &rename_payload).expect("valid rename");
+        assert!(renames_current_node(&active_row, rename_witness));
+
+        let ceiling_payload = json!({
+            "owner": 7,
+            "namespace": DEVICE_POLICY,
+            "key": "7",
+            "expected_version": 1,
+            "check_only": false,
+            "value": {
+                "owner": 7,
+                "version": 1,
+                "last_ceiling_write": "node-1",
+                "ceilings": {
+                    "node-1": {"write": true, "exec": false, "gui": false, "egress": true, "codex_login": false}
+                }
+            },
+            "nodes": [{"id": "node-1", "credential": "k_cred1", "version": 3, "active": true}]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert_eq!(sqlite_ceiling(7, &ceiling_payload), Some("node-1"));
+
+        let defaults_payload = json!({
+            "namespace": DEVICE_POLICY,
+            "key": "7",
+            "expected_version": 1,
+            "value": {
+                "owner": 7,
+                "version": 1,
+                "defaults": {"computer": "node-1", "server": null, "browser": null}
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(sqlite_defaults(7, "record.put", &defaults_payload));
+
+        let rep = Replacement {
+            node_id: "node-1".into(),
+            node_version: 3,
+            old_credential: "k_cred1".into(),
+            pending_credential: "k_cred2".into(),
+            tenant: String::new(),
+            name: Some("Fresh Name".into()),
+        };
+        assert!(rep.valid());
+        let mut replaceable = active_row.clone();
+        replaceable["value"]["replacement"] = json!({
+            "credentialId": "k_cred2",
+            "fingerprint": "fp-2",
+            "platform": "linux",
+            "kind": "server",
+            "pairedAt": 1800.0,
+            "name": "Ignored"
+        });
+        let activated = rep.activate(7, &replaceable, 1900.0).expect("activates");
+        assert_eq!(activated["credentialId"], "k_cred2");
+        assert_eq!(activated["name"], "Fresh Name");
+        assert!(activated["replacement"].is_null());
+
+        let policy_row = json!({
+            "version": 4,
+            "value": {
+                "version": 1,
+                "owner": 7,
+                "ceilings": {"node-1": {"write": true}, "node-2": {"write": false}},
+                "defaults": {"computer": "node-1", "server": "node-2", "browser": null},
+                "last_ceiling_write": "node-1"
+            }
+        });
+        let (pver, reset_pol) = rep.next_policy(7, &policy_row).expect("policy reset");
+        assert_eq!(pver, 4);
+        assert!(reset_pol["ceilings"].get("node-1").is_none());
+        assert!(reset_pol["ceilings"].get("node-2").is_some());
+        assert!(reset_pol["defaults"]["computer"].is_null());
+        assert_eq!(reset_pol["defaults"]["server"], "node-2");
+        assert!(reset_pol.get("last_ceiling_write").is_none());
+    }
+
+    #[test]
+    fn token_detach_transaction_revokes_primary_replacement_and_resets_policy() {
+        let mut records: BTreeMap<(String, String), Value> = BTreeMap::new();
+        records.insert(
+            (NODE_CREDENTIALS.into(), "7:k_primary".into()),
+            json!({"version": 1, "value": {"version": 1, "owner": 7, "credentialId": "k_primary", "nodeId": "node-1"}}),
+        );
+        records.insert(
+            (NODE_CREDENTIALS.into(), "7:k_pending".into()),
+            json!({"version": 2, "value": {"version": 1, "owner": 7, "credentialId": "k_pending", "nodeId": "node-1"}}),
+        );
+        records.insert(
+            (NODES.into(), "7:node-1".into()),
+            json!({
+                "version": 5,
+                "value": {
+                    "owner": 7,
+                    "nodeId": "node-1",
+                    "state": "active",
+                    "credentialId": "k_primary",
+                    "replacement": {"credentialId": "k_pending"}
+                }
+            }),
+        );
+        records.insert(
+            (DEVICE_POLICY.into(), "7".into()),
+            json!({
+                "version": 3,
+                "value": {
+                    "version": 1,
+                    "owner": 7,
+                    "ceilings": {"node-1": {"write": true}},
+                    "defaults": {"computer": "node-1", "server": null, "browser": null},
+                }
+            }),
+        );
+
+        let detach = TokenDetach {
+            credential_id: "k_primary".into(),
+            tenant: String::new(),
+            removal: Some(NodeRemovalWitness {
+                node_id: "node-1".into(),
+                version: 5,
+                slot: NodeCredentialSlot::Primary,
+            }),
+        };
+        assert!(detach.valid());
+
+        let mut revoked_ids = Vec::new();
+        let outcome = detach
+            .apply(
+                7,
+                |op| match op {
+                    DetachOperation::Credential(_id) => Ok(json!({"scopes": ["agents:bridge"]})),
+                    DetachOperation::Revoke(id) => {
+                        revoked_ids.push(id.to_owned());
+                        Ok(json!({"revoked": true}))
+                    }
+                    DetachOperation::Record(ns, key) => Ok(records
+                        .get(&(ns.to_owned(), key.to_owned()))
+                        .cloned()
+                        .unwrap_or(Value::Null)),
+                    DetachOperation::Put(ns, key, val, expected_ver) => {
+                        let entry = records.get_mut(&(ns.to_owned(), key.to_owned())).unwrap();
+                        assert_eq!(entry["version"], expected_ver);
+                        entry["value"] = val.clone();
+                        entry["version"] = json!(expected_ver + 1);
+                        Ok(json!({"ok": true}))
+                    }
+                    DetachOperation::Delete(ns, key, expected_ver) => {
+                        let removed = records.remove(&(ns.to_owned(), key.to_owned())).unwrap();
+                        assert_eq!(removed["version"], expected_ver);
+                        Ok(json!({"deleted": true}))
+                    }
+                },
+                || "conflict",
+            )
+            .expect("detach succeeds");
+
+        assert_eq!(outcome["revoked"], true);
+        assert_eq!(
+            outcome["revoked_credentials"],
+            json!(["k_pending", "k_primary"])
+        );
+        assert_eq!(revoked_ids, vec!["k_primary", "k_pending"]);
+        assert!(!records.contains_key(&(NODES.into(), "7:node-1".into())));
+        assert!(
+            records[&(DEVICE_POLICY.into(), "7".into())]["value"]["ceilings"]
+                .get("node-1")
+                .is_none()
+        );
+
+        let non_bridge = detach
+            .apply(7, |_| Ok(json!({"scopes": ["chat:read"]})), || "conflict")
+            .expect("non-bridge returns false");
+        assert_eq!(non_bridge["revoked"], false);
+    }
+}

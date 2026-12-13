@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 use std::fs::File;
 use std::path::Path;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpSettingsError {
     Missing,
     Changed,
@@ -136,5 +136,161 @@ fn open_error(error: rustix::io::Errno) -> McpSettingsError {
     match error {
         rustix::io::Errno::NOENT => McpSettingsError::Missing,
         _ => McpSettingsError::Unavailable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn mcp_settings_error_codes_match_contract() {
+        assert_eq!(McpSettingsError::Missing.code(), "mcp_server_not_found");
+        assert_eq!(
+            McpSettingsError::Changed.code(),
+            "mcp_connect_config_changed"
+        );
+        assert_eq!(
+            McpSettingsError::Unavailable.code(),
+            "mcp_config_unavailable"
+        );
+    }
+
+    #[test]
+    fn open_rejects_missing_corrupt_locked_and_symlinked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+
+        // Missing file -> Missing
+        assert!(matches!(
+            McpSettingsFile::open(&path),
+            Err(McpSettingsError::Missing)
+        ));
+
+        // Corrupt JSON -> Unavailable
+        fs::write(&path, "{bad-json").unwrap();
+        assert!(matches!(
+            McpSettingsFile::open(&path),
+            Err(McpSettingsError::Unavailable)
+        ));
+
+        // Valid file: second concurrent open while lock is held -> Unavailable
+        fs::write(&path, r#"{"srv":{"enabled":false}}"#).unwrap();
+        let held = McpSettingsFile::open(&path).unwrap();
+        assert!(matches!(
+            McpSettingsFile::open(&path),
+            Err(McpSettingsError::Unavailable)
+        ));
+        drop(held);
+
+        // Symlinked settings path rejected via O_NOFOLLOW -> Unavailable
+        let real = dir.path().join("real.json");
+        let link = dir.path().join("link.json");
+        fs::write(&real, r#"{"srv":{"enabled":true}}"#).unwrap();
+        symlink(&real, &link).unwrap();
+        assert!(matches!(
+            McpSettingsFile::open(&link),
+            Err(McpSettingsError::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn confirm_enable_disabled_tools_and_remove_enforce_cas_and_atomic_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        let initial = json!({"enabled": false, "command": "npx"});
+        let enabled = json!({"enabled": true, "command": "npx"});
+        fs::write(
+            &path,
+            serde_json::to_string(&json!({"srv": initial, "other": "not-an-object"})).unwrap(),
+        )
+        .unwrap();
+
+        // confirm: mismatch -> Changed, match -> Ok
+        assert!(matches!(
+            McpSettingsFile::open(&path)
+                .unwrap()
+                .confirm("srv", &enabled),
+            Err(McpSettingsError::Changed)
+        ));
+        let confirmed = McpSettingsFile::open(&path)
+            .unwrap()
+            .confirm("srv", &initial)
+            .unwrap();
+        assert_eq!(confirmed.server("srv"), Some(&initial));
+        drop(confirmed);
+
+        // enable: wrong expected -> Changed; matching expected transitions and persists
+        assert!(matches!(
+            McpSettingsFile::open(&path).unwrap().enable(
+                "srv",
+                &json!({"enabled": "wrong"}),
+                &enabled
+            ),
+            Err(McpSettingsError::Changed)
+        ));
+        let transitioned = McpSettingsFile::open(&path)
+            .unwrap()
+            .enable("srv", &initial, &enabled)
+            .unwrap();
+        assert_eq!(transitioned.server("srv"), Some(&enabled));
+        drop(transitioned);
+
+        // enable is idempotent when already equal to target enabled value
+        let idem = McpSettingsFile::open(&path)
+            .unwrap()
+            .enable("srv", &initial, &enabled)
+            .unwrap();
+        assert_eq!(idem.server("srv"), Some(&enabled));
+        drop(idem);
+
+        // replace_disabled_tools: missing -> Missing, non-object -> Unavailable, update persists
+        assert!(matches!(
+            McpSettingsFile::open(&path)
+                .unwrap()
+                .replace_disabled_tools("absent", &["t1".into()]),
+            Err(McpSettingsError::Missing)
+        ));
+        assert!(matches!(
+            McpSettingsFile::open(&path)
+                .unwrap()
+                .replace_disabled_tools("other", &["t1".into()]),
+            Err(McpSettingsError::Unavailable)
+        ));
+        let updated = McpSettingsFile::open(&path)
+            .unwrap()
+            .replace_disabled_tools("srv", &["tool_a".into(), "tool_b".into()])
+            .unwrap();
+        assert_eq!(
+            updated.server("srv").unwrap()["disabled_tools"],
+            json!(["tool_a", "tool_b"])
+        );
+        // Idempotent second call with identical list
+        let updated2 = updated
+            .replace_disabled_tools("srv", &["tool_a".into(), "tool_b".into()])
+            .unwrap();
+        let expected_after_tools = updated2.server("srv").unwrap().clone();
+        drop(updated2);
+
+        // remove: stale expected -> Changed, matching expected removes and persists
+        assert!(matches!(
+            McpSettingsFile::open(&path)
+                .unwrap()
+                .remove("srv", Some(&initial)),
+            Err(McpSettingsError::Changed)
+        ));
+        McpSettingsFile::open(&path)
+            .unwrap()
+            .remove("srv", Some(&expected_after_tools))
+            .unwrap();
+        assert_eq!(McpSettingsFile::open(&path).unwrap().server("srv"), None);
+
+        // remove_offline succeeds on missing file and removes existing entries
+        let missing_path = dir.path().join("nonexistent.json");
+        McpSettingsFile::remove_offline(&missing_path, "srv").unwrap();
+        McpSettingsFile::remove_offline(&path, "other").unwrap();
+        assert_eq!(McpSettingsFile::open(&path).unwrap().server("other"), None);
     }
 }

@@ -1018,3 +1018,493 @@ pub fn specification() -> Value {
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::direct_model_pricing::{DirectModelPriceTerms, DirectModelPriceWitness};
+
+    fn sample_price() -> (DirectModelPriceWitness, DirectModelPriceTerms) {
+        let witness = DirectModelPriceWitness {
+            revision: 1,
+            offering: "off-1".into(),
+            deployment: "dep-1".into(),
+            model: "gpt-5".into(),
+            provider: "openai".into(),
+            tenant_label: String::new(),
+            output_tokens: 256,
+            margin: 1.0,
+        };
+        let rates = [1.0, 2.0, 0.5, 0.0];
+        let context_tokens = 1_000;
+        let held_micro =
+            crate::direct_model_pricing::hold_micro(rates, context_tokens, 256, 1.0).unwrap();
+        let terms = DirectModelPriceTerms {
+            rates,
+            context_tokens,
+            held_micro,
+        };
+        (witness, terms)
+    }
+
+    fn valid_managed_config(owner: u64, conv: &str, tenant: Option<&str>) -> Value {
+        json!({
+            "chatMode": "chat",
+            "schedulerEnabled": true,
+            "_turnPrincipalTenantId": tenant.unwrap_or(""),
+            "_conversationExecutionIdentity": {
+                "version": 1,
+                "attended": true,
+                "principal": {
+                    "kind": "user",
+                    "owner_user_id": owner,
+                    "subject_id": "sub-1",
+                    "tenant_id": tenant,
+                }
+            },
+            "_conversationWorkspace": {
+                "version": 1,
+                "kind": "managed",
+                "ownerUserId": owner,
+                "conversationId": conv,
+                "path": "/managed/ws"
+            },
+            "projectPath": "/managed/ws",
+            "projectPaths": ["/managed/ws"],
+            "readOnlyPaths": []
+        })
+    }
+
+    #[test]
+    fn literal_timer_arguments_creation_and_creator_evidence_enforce_boundaries() {
+        let args = LiteralTimerArguments {
+            condition_command: "test -f reports/done.txt".into(),
+            continuation_message: "Continue processing".into(),
+            max_polls: Some(10),
+        };
+        assert!(args.valid());
+        assert!(LiteralTimerArguments {
+            condition_command: "true".into(),
+            continuation_message: "go".into(),
+            max_polls: None,
+        }
+        .valid());
+        assert!(!LiteralTimerArguments {
+            condition_command: "test -f ../escape.txt".into(),
+            continuation_message: "go".into(),
+            max_polls: Some(1),
+        }
+        .valid());
+        assert!(!LiteralTimerArguments {
+            condition_command: "echo hi".into(),
+            continuation_message: "go".into(),
+            max_polls: Some(1),
+        }
+        .valid());
+        assert!(!LiteralTimerArguments {
+            condition_command: "true".into(),
+            continuation_message: "   ".into(),
+            max_polls: Some(1),
+        }
+        .valid());
+        assert!(!LiteralTimerArguments {
+            condition_command: "true".into(),
+            continuation_message: "go".into(),
+            max_polls: Some(-1),
+        }
+        .valid());
+
+        let creation = LiteralTimerCreation {
+            timer_id: "tm-1".into(),
+            conversation_id: "conv-1".into(),
+            turn_id: "turn-1".into(),
+            attempt_id: "att-1".into(),
+            worker_claim: json!({"worker_id": "w1"}),
+            arguments: args,
+        };
+        assert!(creation.valid());
+        assert_eq!(creation.task_id(), "conversation-attempt:att-1");
+
+        let stored = creation.storage_fields(7, "2026-12-01T00:00:00Z");
+        assert_eq!(stored["timer_id"], "tm-1");
+        assert_eq!(stored["user_id"], 7);
+        assert_eq!(stored["max_polls"], 10);
+        assert_eq!(stored["source_task_id"], "conversation-attempt:att-1");
+
+        let cfg = valid_managed_config(7, "conv-1", Some("t-1"));
+        let evidence = creation
+            .creator_evidence(7, Some("t-1"), &cfg)
+            .expect("valid managed config produces creator evidence");
+        assert!(matches_timer_creator_evidence(
+            stored.as_object().unwrap(),
+            &evidence
+        ));
+        assert!(creation.creator_evidence(8, Some("t-1"), &cfg).is_none());
+        assert!(creation.creator_evidence(7, None, &cfg).is_none());
+
+        let mut bad_evidence = evidence.clone();
+        bad_evidence["attempt_id"] = json!("wrong-attempt");
+        assert!(!matches_timer_creator_evidence(
+            stored.as_object().unwrap(),
+            &bad_evidence
+        ));
+    }
+
+    #[test]
+    fn conversation_and_creation_permissions_reject_reserved_roles_and_paths() {
+        assert!(permits_literal_creation(&json!({"schedulerEnabled": true})));
+        assert!(!permits_literal_creation(
+            &json!({"schedulerEnabled": false})
+        ));
+        assert!(!permits_literal_creation(
+            &json!({"schedulerEnabled": true, "planMode": true})
+        ));
+        assert!(!permits_literal_creation(
+            &json!({"schedulerEnabled": true, "dagNodeId": "n1"})
+        ));
+        assert!(!permits_literal_creation(
+            &json!({"schedulerEnabled": true, "sessionRole": "worker"})
+        ));
+        assert!(permits_literal_creation(
+            &json!({"schedulerEnabled": true, "sessionRole": "Unspecified"})
+        ));
+        assert!(!permits_literal_creation(
+            &json!({"schedulerEnabled": true, "project_remote": {}})
+        ));
+
+        assert!(permits_literal_conversation("conv-1", &json!({})));
+        assert!(!permits_literal_conversation("worker-1", &json!({})));
+        assert!(!permits_literal_conversation("coordinator-1", &json!({})));
+        assert!(!permits_literal_conversation(
+            "conv-1",
+            &json!({"workerId": "w1"})
+        ));
+
+        assert!(permits_timer_creator_evidence(
+            "conv-1",
+            &json!({"schedulerEnabled": true, "projectPath": "", "projectPaths": [], "readOnlyPaths": []})
+        ));
+        assert!(!permits_timer_creator_evidence(
+            "conv-1",
+            &json!({"schedulerEnabled": true, "projectPath": "/some/dir"})
+        ));
+    }
+
+    #[test]
+    fn workspace_file_literal_due_and_evaluation_refusal_semantics() {
+        assert_eq!(
+            workspace_file_path("test -f a/b_1-2.txt"),
+            Some("a/b_1-2.txt")
+        );
+        assert_eq!(workspace_file_path("test -f /abs/path"), None);
+        assert_eq!(workspace_file_path("test -f a/../b"), None);
+        assert_eq!(workspace_file_path("test -f a/$HOME"), None);
+        assert_eq!(workspace_file_path("test -d a"), None);
+
+        assert_eq!(workspace_file_result(true).0, "ready");
+        assert_eq!(workspace_file_result(false).0, "wait");
+        assert_eq!(literal_result(true).0, "ready");
+        assert_eq!(literal_result(false).0, "wait");
+
+        let timer = json!({
+            "id": "tm-1",
+            "status": "active",
+            "condition_kind": "code",
+            "condition_command": "true",
+            "condition_regex": null,
+            "poll_count": 2,
+            "max_polls": 5,
+            "poll_interval": 30,
+            "created_at": "2026-12-01T00:00:00Z",
+            "last_poll_at": "2026-12-01T00:01:00Z",
+            "last_poll_decision": "wait",
+        });
+        assert_eq!(literal_condition(&timer), Some(true));
+        assert_eq!(timer_interval_ms(&timer), Some(30_000));
+        assert_eq!(evaluation_refusal(&timer, 2), None);
+        assert_eq!(evaluation_refusal(&timer, 1), Some("stale_poll"));
+        let due_at = literal_due_at(&timer).expect("active literal timer has due_at");
+        assert_eq!(
+            due_at,
+            crate::utc::parse_timestamp_millis("2026-12-01T00:01:30Z").unwrap()
+        );
+        let proj = recovery_projection(&timer);
+        assert_eq!(proj["due_at_ms"], due_at);
+        assert_eq!(proj["interval_ms"], 30_000);
+
+        // Exhausted, inactive, ready, and invalid_timer refusals.
+        let mut ready = timer.clone();
+        ready["last_poll_decision"] = json!("ready");
+        assert_eq!(evaluation_refusal(&ready, 2), Some("ready"));
+        assert_eq!(literal_due_at(&ready), None);
+
+        let mut exhausted = timer.clone();
+        exhausted["max_polls"] = json!(2);
+        assert_eq!(evaluation_refusal(&exhausted, 2), Some("exhausted"));
+
+        let mut unlimited = timer.clone();
+        unlimited["max_polls"] = json!(0);
+        assert_eq!(evaluation_refusal(&unlimited, 2), None);
+
+        let mut inactive = timer.clone();
+        inactive["status"] = json!("cancelled");
+        assert_eq!(evaluation_refusal(&inactive, 2), Some("inactive"));
+
+        let mut invalid = timer.clone();
+        invalid["max_polls"] = json!(-5);
+        assert_eq!(evaluation_refusal(&invalid, 2), Some("invalid_timer"));
+
+        let file_timer = json!({
+            "condition_kind": "code",
+            "condition_command": "test -f out/ready.flag",
+            "condition_regex": ""
+        });
+        assert_eq!(
+            workspace_file_condition(&file_timer),
+            Some("out/ready.flag")
+        );
+        assert_eq!(literal_condition(&file_timer), None);
+
+        // Poll ID respects 80-char cap.
+        assert_eq!(evaluation_poll_id("tm-1", 4).as_deref(), Some("tm-1.p5"));
+        let long_id = "t".repeat(80);
+        assert_eq!(evaluation_poll_id(&long_id, 4).as_deref(), Some("p5"));
+        assert_eq!(evaluation_poll_id("tm-1", i64::MAX), None);
+
+        // Evaluation job identity roundtrip.
+        let jid = evaluation_job_id(7, "tm-1", 3);
+        assert_eq!(
+            evaluation_job_identity(7, &jid, &json!({"timerId": "tm-1", "pollCount": 3})),
+            Some(("tm-1", 3))
+        );
+        assert_eq!(
+            evaluation_job_identity(8, &jid, &json!({"timerId": "tm-1", "pollCount": 3})),
+            None
+        );
+    }
+
+    #[test]
+    fn paid_model_transport_wallet_hold_observation_quote_and_recovery_roundtrip() {
+        let (witness, terms) = sample_price();
+        let req_id = model_check_request_id(7, 2, "tm-9");
+        assert_eq!(model_check_request_owner(&req_id), Some(7));
+        assert_eq!(
+            model_check_request_owner("timer-model-check:0:2:tm-9"),
+            None
+        );
+        assert_eq!(
+            model_check_request_owner("timer-model-check:07:2:tm-9"),
+            None
+        );
+        assert_eq!(model_check_request_owner("wrong:7:2:tm-9"), None);
+
+        let payer = ModelCheckPayer {
+            wallet: "wallet-u7".into(),
+            request_id: req_id.clone(),
+            price: Some(witness),
+        };
+        assert!(payer.matches(7, "tm-9", 2));
+        assert!(!payer.matches(7, "tm-9", 3));
+
+        let claim = EvaluationClaim {
+            worker_id: "timer-check:w1".into(),
+            fencing_token: 5,
+        };
+        let entries = payer
+            .wallet_entries(&claim, &terms, 1_700_000_000)
+            .expect("wallet reserve + admission entries");
+        let hold = payer
+            .transport_hold(&claim, &entries[0], &entries[1])
+            .expect("transport_hold validates wallet entries");
+        assert_eq!(hold.held_micro, terms.held_micro);
+        assert!(hold.gated);
+        assert!(hold.terms.is_some());
+
+        // Tampered claim fails transport_hold.
+        let bad_claim = EvaluationClaim {
+            worker_id: "timer-check:w1".into(),
+            fencing_token: 6,
+        };
+        assert!(payer
+            .transport_hold(&bad_claim, &entries[0], &entries[1])
+            .is_none());
+
+        let obs = TimerModelObservation {
+            text: json!({"ready": true, "reason": "Build green"}).to_string(),
+            finish_reason: "stop".into(),
+            usage: json!({
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "total_tokens": 120,
+                "prompt_tokens_details": {"cached_tokens": 10},
+                "completion_tokens_details": {"reasoning_tokens": 5},
+            }),
+        };
+        let observe_req = ModelTransportRequest {
+            action: ModelTransportAction::Observe,
+            evaluation: EvaluationAdmission {
+                poll_count: 2,
+                worker_claim: claim.clone(),
+                payer: Some(payer.clone()),
+            },
+            observation: Some(obs.clone()),
+        };
+        assert!(observe_req.valid(7, "tm-9"));
+
+        let quote = payer
+            .observed_quote(&hold, &json!(obs))
+            .expect("observed quote within held micro");
+        let invoice = payer
+            .invoice(7, hold.held_micro, Some(quote.clone()))
+            .expect("invoice builds");
+        assert_eq!(invoice["cost_micro"], quote["cost_micro"]);
+        assert_eq!(invoice["reserved_micro"], hold.held_micro);
+
+        // Over-context observation is refused by observed_quote.
+        let over_context = json!({
+            "text": "{\"ready\":true,\"reason\":\"ok\"}",
+            "finish_reason": "stop",
+            "usage": {"prompt_tokens": 99999, "completion_tokens": 10, "total_tokens": 100009}
+        });
+        assert!(payer.observed_quote(&hold, &over_context).is_none());
+
+        // Paid poll verdict derived cleanly, while invalid JSON text returns None.
+        let poll = paid_model_poll(
+            &json!(obs),
+            "tm-9",
+            &observe_req.evaluation,
+            "2026-12-01T00:05:00Z".into(),
+        )
+        .expect("valid paid poll");
+        assert_eq!(poll["decision"], "ready");
+        assert_eq!(poll["tokens_used"], 120);
+        assert_eq!(poll["model"], "gpt-5");
+
+        let bad_verdict = json!({
+            "text": "not json verdict",
+            "finish_reason": "stop",
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        });
+        assert!(paid_model_poll(
+            &bad_verdict,
+            "tm-9",
+            &observe_req.evaluation,
+            "2026-12-01T00:05:00Z".into(),
+        )
+        .is_none());
+
+        // Recovery publication derives matching PublishObservation request from immutable receipt.
+        let receipt = observe_req.observation_record(&payer);
+        let recovery = PaidTimerRecovery {
+            poll_count: 2,
+            wallet: "wallet-u7".into(),
+        };
+        assert!(recovery.valid());
+        assert_eq!(
+            recovery.observation_key(7, "tm-9"),
+            observe_req.observation_key(&payer)
+        );
+        let publish = recovery
+            .publication(7, "tm-9", &receipt)
+            .expect("recovery publication builds");
+        assert_eq!(publish.action, ModelTransportAction::PublishObservation);
+        assert!(publish.observation.is_none());
+
+        let wrong_wallet = PaidTimerRecovery {
+            poll_count: 2,
+            wallet: "wallet-other".into(),
+        };
+        assert!(wrong_wallet.publication(7, "tm-9", &receipt).is_none());
+
+        // LLM instruction detection refuses code commands.
+        assert_eq!(
+            model_check_instruction(&json!({
+                "condition_kind": "llm",
+                "check_instruction": "Is PR merged?"
+            })),
+            Some("Is PR merged?")
+        );
+        assert_eq!(
+            model_check_instruction(&json!({
+                "condition_kind": "llm",
+                "condition_command": "true",
+                "check_instruction": "Is PR merged?"
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn tool_validation_and_formatting_cover_all_actions_and_errors() {
+        assert_eq!(create_specification()["function"]["name"], CREATE_NAME);
+        assert_eq!(specification()["function"]["name"], "timer_manage");
+
+        assert_eq!(
+            validate_manage_tool(&json!({"action": "list"}))["ok"],
+            false
+        );
+        assert_eq!(
+            validate_manage_tool(&json!({"_user_id": 0, "action": "list"}))["ok"],
+            false
+        );
+        assert_eq!(
+            validate_manage_tool(&json!({"_user_id": "7", "action": "list"}))["owner_id"],
+            7
+        );
+        assert_eq!(
+            validate_manage_tool(&json!({"_user_id": 7, "action": "cancel"}))["error_text"],
+            "Error: timer_id is required for this action."
+        );
+        let unknown =
+            validate_manage_tool(&json!({"_user_id": 7, "action": "pause", "timer_id": "t1"}));
+        assert_eq!(unknown["ok"], false);
+        assert!(unknown["error_text"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown timer_manage action"));
+
+        assert_eq!(
+            format_manage_outcome("list", "", &json!([])),
+            "No timers found. Use timer_create to create one."
+        );
+        assert_eq!(
+            format_manage_outcome("cancel", "t1", &json!(true)),
+            "Timer t1 cancelled."
+        );
+        assert_eq!(
+            format_manage_outcome("cancel", "t1", &json!(false)),
+            "Error: Active timer t1 not found."
+        );
+        assert_eq!(
+            format_manage_outcome("status", "t1", &Value::Null),
+            "Error: Timer t1 not found."
+        );
+        let status_out = format_manage_outcome(
+            "status",
+            "t1",
+            &json!({
+                "status": "triggered",
+                "conv_id": "conv-1234567890",
+                "poll_count": 3,
+                "max_polls": 10,
+                "poll_interval": 30,
+                "triggered_at": "2026-12-01T00:05:00Z",
+                "execution_task_id": "exec-9",
+            }),
+        );
+        assert!(status_out.contains("Timer t1"));
+        assert!(status_out.contains("Triggered: 2026-12-01T00:05:00Z"));
+        assert!(status_out.contains("Exec task: exec-9"));
+
+        assert_eq!(
+            format_manage_outcome("log", "t1", &json!([])),
+            "No poll log entries for timer t1."
+        );
+        let log_out = format_manage_outcome(
+            "log",
+            "t1",
+            &json!([{"decision": "wait", "poll_time": "12:00", "reason": "pending", "tokens_used": 40}]),
+        );
+        assert!(log_out.contains("[WAIT] 12:00 -- pending (tokens: 40)"));
+    }
+}

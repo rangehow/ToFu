@@ -1156,9 +1156,11 @@ pub async fn handle(
         if let Some(rest) = path.strip_prefix("/api/v4/auth-sources/") {
             if let Some(raw_dom) = rest.strip_suffix("/login") {
                 if !raw_dom.is_empty() && !raw_dom.contains('/') {
-                    if require_owner_id(principal).is_none() {
+                    let Some(owner) =
+                        require_owner_id(principal).and_then(|id| u64::try_from(id).ok())
+                    else {
                         return Some(v4_unauthorized(method, path, request_id));
-                    }
+                    };
                     let decoded = percent_decode_segment(raw_dom).unwrap_or_default();
                     let domain = normalize_domain(&decoded);
                     if domain.is_empty() {
@@ -1192,6 +1194,241 @@ pub async fn handle(
                             ));
                         }
                     }
+                    let requested_client = obj
+                        .get("clientId")
+                        .or_else(|| obj.get("client_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            crate::routes::query_param(query, "clientId")
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                        });
+                    let catalog = pack_auth_catalog(routes);
+                    let rows = read_merged_rows(routes, &catalog);
+                    let spec = find_spec(&domain, &catalog, &rows);
+                    let login_url = obj
+                        .get("login_url")
+                        .or_else(|| obj.get("url"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            spec.get("login_url")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("https://{domain}/"));
+                    let fields: Vec<(String, bool)> = spec
+                        .get("fields")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|field| {
+                            let importance = field["importance"].as_str()?;
+                            let name = field["name"].as_str()?;
+                            matches!(importance, "required" | "recommended")
+                                .then_some((name.to_owned(), importance == "required"))
+                        })
+                        .collect();
+
+                    if let Some(bridge) = routes.browser_bridge().cloned() {
+                        let bridge_for_status = std::sync::Arc::clone(&bridge);
+                        let live_status =
+                            tokio::task::spawn_blocking(move || bridge_for_status.status(owner))
+                                .await
+                                .ok()
+                                .and_then(Result::ok);
+                        if let Some(status) = live_status {
+                            let clients = status["clients"].as_array().cloned().unwrap_or_default();
+                            if !clients.is_empty() {
+                                let selected = if let Some(ref cid) = requested_client {
+                                    match clients.iter().find(|c| {
+                                        c.get("client_id").and_then(Value::as_str)
+                                            == Some(cid.as_str())
+                                    }) {
+                                        Some(c) => c,
+                                        None => {
+                                            return Some(v4_bad_request(
+                                                method,
+                                                "clientId is not connected for this user",
+                                                path,
+                                                request_id,
+                                            ));
+                                        }
+                                    }
+                                } else {
+                                    clients
+                                        .iter()
+                                        .max_by(|left, right| {
+                                            left["lastPoll"].as_f64().unwrap_or(0.0).total_cmp(
+                                                &right["lastPoll"].as_f64().unwrap_or(0.0),
+                                            )
+                                        })
+                                        .expect("clients is non-empty")
+                                };
+                                let client_id = selected
+                                    .get("client_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let profile = selected
+                                    .get("profile")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let probe_req = tofu_browser::bridge::CookiePresenceRequest {
+                                    domain: domain.clone(),
+                                    names: fields.iter().map(|(n, _)| n.clone()).collect(),
+                                    client_id: (!client_id.is_empty()).then_some(client_id.clone()),
+                                };
+                                let probe_res = tokio::task::spawn_blocking(move || {
+                                    bridge.cookie_presence(owner, probe_req)
+                                })
+                                .await;
+                                let presence = match probe_res {
+                                    Ok(Ok(p)) => {
+                                        crate::routes::browser::record_browser_command(owner, 1);
+                                        p
+                                    }
+                                    Ok(Err(tofu_browser::bridge::PollError::Invalid)) => {
+                                        return Some(v4_bad_request(
+                                            method,
+                                            "Invalid browser login session probe",
+                                            path,
+                                            request_id,
+                                        ));
+                                    }
+                                    _ => {
+                                        crate::routes::browser::record_browser_fallback(
+                                            owner,
+                                            &domain,
+                                            false,
+                                            "browser_bridge_unavailable",
+                                        );
+                                        return Some(crate::routes::v4_problem_with_code(
+                                            method,
+                                            StatusCode::SERVICE_UNAVAILABLE,
+                                            "unavailable",
+                                            &format!(
+                                                "Browser extension session probe failed for {domain}"
+                                            ),
+                                            path,
+                                            request_id,
+                                        ));
+                                    }
+                                };
+                                let mut matched = Vec::new();
+                                let mut missing = Vec::new();
+                                for (name, required) in &fields {
+                                    if presence.matched.iter().any(|m| m == name) {
+                                        matched.push(name.clone());
+                                    } else if *required {
+                                        missing.push(name.clone());
+                                    }
+                                }
+                                let live_session = if fields.is_empty() {
+                                    presence.has_cookies
+                                } else {
+                                    !matched.is_empty() && missing.is_empty()
+                                };
+                                if live_session {
+                                    let file = store_path(routes);
+                                    let dom_save = domain.clone();
+                                    let login_save = login_url.clone();
+                                    let now = now_seconds();
+                                    let _ = update_json_file_atomic(
+                                        &file,
+                                        json!({ "version": STORE_VERSION, "sources": [] }),
+                                        true,
+                                        |current| -> Result<(Option<Value>, ()), String> {
+                                            let mut root = match current {
+                                                Value::Object(m) => m,
+                                                _ => Map::new(),
+                                            };
+                                            root.insert(
+                                                "version".to_owned(),
+                                                Value::from(STORE_VERSION),
+                                            );
+                                            let mut sources = root
+                                                .get("sources")
+                                                .and_then(Value::as_array)
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            let mut found = false;
+                                            for item in &mut sources {
+                                                if item
+                                                    .get("domain")
+                                                    .and_then(Value::as_str)
+                                                    .is_some_and(|d| d == dom_save)
+                                                {
+                                                    if let Some(m) = item.as_object_mut() {
+                                                        m.insert(
+                                                            "enabled".to_owned(),
+                                                            Value::Bool(true),
+                                                        );
+                                                        m.entry("access_strategy".to_owned())
+                                                            .or_insert_with(|| {
+                                                                Value::String(
+                                                                    "browser_first".to_owned(),
+                                                                )
+                                                            });
+                                                        m.insert(
+                                                            "updated_at".to_owned(),
+                                                            json!(now),
+                                                        );
+                                                    }
+                                                    found = true;
+                                                    break;
+                                                }
+                                            }
+                                            if !found {
+                                                sources.push(json!({
+                                                    "domain": dom_save,
+                                                    "label": dom_save,
+                                                    "aliases": [],
+                                                    "enabled": true,
+                                                    "access_strategy": "browser_first",
+                                                    "login_url": login_save,
+                                                    "cookies": [],
+                                                    "proxy": "",
+                                                    "updated_at": now,
+                                                }));
+                                            }
+                                            root.insert(
+                                                "sources".to_owned(),
+                                                Value::Array(sources),
+                                            );
+                                            Ok((Some(Value::Object(root)), ()))
+                                        },
+                                    );
+                                }
+                                return Some(v4_json_response(
+                                    method,
+                                    StatusCode::OK,
+                                    &json!({
+                                        "ok": true,
+                                        "domain": domain,
+                                        "login_url": login_url,
+                                        "client_id": client_id,
+                                        "profile": profile,
+                                        "extension": presence.extension,
+                                        "live_session": live_session,
+                                        "matched": matched,
+                                        "missing_required": missing,
+                                        "status": if live_session { "authenticated" } else { "awaiting_login" },
+                                        "mode": "browser_extension",
+                                    }),
+                                    request_id,
+                                ));
+                            }
+                        }
+                    }
+
                     let has_display = std::env::var("DISPLAY")
                         .ok()
                         .is_some_and(|s| !s.trim().is_empty())
@@ -1207,6 +1444,7 @@ pub async fn handle(
                             "Headless server cannot open interactive browser login for {domain}; use the ToFu Browser Extension or paste cookies"
                         )
                     };
+                    crate::routes::browser::record_browser_fallback(owner, &domain, false, &detail);
                     return Some(crate::routes::v4_problem_with_code(
                         method,
                         StatusCode::SERVICE_UNAVAILABLE,

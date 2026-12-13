@@ -209,19 +209,24 @@ mod tests {
             .unwrap(),
             Value::Bool(true)
         );
-        assert!(op_verify_snapshot_stats(&json!({
+        let size_err = op_verify_snapshot_stats(&json!({
             "size": 11,
             "before": s,
             "after": s,
             "edges": []
         }))
-        .is_err());
-        assert!(op_verify_snapshot_stats(&json!({
+        .unwrap_err();
+        assert_eq!(size_err.error_type, "ValueError");
+        assert_eq!(size_err.message, "File changed while publishing");
+
+        let edge_err = op_verify_snapshot_stats(&json!({
             "size": 10,
             "before": s,
             "after": s,
             "edges": [[[1, 2, 33188], [1, 3, 33188]]]
         }))
-        .is_err());
+        .unwrap_err();
+        assert_eq!(edge_err.error_type, "ValueError");
+        assert_eq!(edge_err.message, "File path changed while publishing");
     }
 }

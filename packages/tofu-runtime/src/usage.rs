@@ -208,3 +208,170 @@ pub(crate) fn observed_totals(usage: &Value) -> Result<Observation, Error> {
         complete: input.complete && output.known(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn observed_totals_handles_openai_anthropic_and_impossible_cache_guard() {
+        // Non-object returns zero, incomplete
+        assert_eq!(
+            observed_totals(&json!(null)),
+            Ok(Observation {
+                tokens: 0,
+                complete: false
+            })
+        );
+        assert_eq!(
+            observed_totals(&json!([])),
+            Ok(Observation {
+                tokens: 0,
+                complete: false
+            })
+        );
+
+        // OpenAI inclusive convention with nested prompt_tokens_details & completion_tokens_details
+        let openai = json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 250,
+            "prompt_tokens_details": {"cached_tokens": 600},
+            "completion_tokens_details": {"reasoning_tokens": 80},
+        });
+        assert_eq!(
+            observed_totals(&openai),
+            Ok(Observation {
+                tokens: 1250,
+                complete: true
+            })
+        );
+
+        // Anthropic residual convention adds cache read/write on top of input_tokens
+        let anthropic = json!({
+            "input_tokens": 200,
+            "output_tokens": 50,
+            "cache_creation_input_tokens": 300,
+            "cache_read_input_tokens": 1500,
+        });
+        assert_eq!(
+            observed_totals(&anthropic),
+            Ok(Observation {
+                tokens: 2050,
+                complete: true
+            })
+        );
+
+        // Impossible cache guard on OpenAI keys (cache_read + cache_write > prompt_tokens) switches to residual
+        let impossible = json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 40,
+            "cache_read_tokens": 500,
+            "cache_write_tokens": 200,
+        });
+        assert_eq!(
+            observed_totals(&impossible),
+            Ok(Observation {
+                tokens: 840,
+                complete: true
+            })
+        );
+
+        // Cache fallback when input is 0 but cache > 0 marks complete=false
+        let fallback = json!({
+            "prompt_tokens": 0,
+            "completion_tokens": 25,
+            "cache_read_tokens": 400,
+        });
+        assert_eq!(
+            observed_totals(&fallback),
+            Ok(Observation {
+                tokens: 425,
+                complete: false
+            })
+        );
+
+        // Invalid cache under Anthropic makes observation incomplete, whereas OpenAI stays complete
+        let bad_anth_cache = json!({
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "cache_read_input_tokens": -5,
+        });
+        assert_eq!(
+            observed_totals(&bad_anth_cache),
+            Ok(Observation {
+                tokens: 120,
+                complete: false
+            })
+        );
+    }
+
+    #[test]
+    fn observed_totals_parses_numeric_strings_and_rejects_overflow_and_non_ascii_digits() {
+        // Underscored positive strings, "+0", "-0", integral floats
+        let parsed = json!({
+            "prompt_tokens": " +1_000 ",
+            "completion_tokens": "2_50",
+            "cache_read_tokens": "-0",
+            "reasoning_tokens": 40.0,
+        });
+        assert_eq!(
+            observed_totals(&parsed),
+            Ok(Observation {
+                tokens: 1250,
+                complete: true
+            })
+        );
+
+        // Negative or fractional counters mark field invalid -> incomplete
+        assert_eq!(
+            observed_totals(&json!({"prompt_tokens": -1, "completion_tokens": 10})),
+            Ok(Observation {
+                tokens: 10,
+                complete: false
+            })
+        );
+        assert_eq!(
+            observed_totals(&json!({"prompt_tokens": 1.5, "completion_tokens": 10})),
+            Ok(Observation {
+                tokens: 10,
+                complete: false
+            })
+        );
+        assert_eq!(
+            observed_totals(&json!({"prompt_tokens": "1__0", "completion_tokens": 10})),
+            Ok(Observation {
+                tokens: 10,
+                complete: false
+            })
+        );
+
+        // CounterOverflow from u64 addition, float >= 2^64, and >u64::MAX string
+        assert_eq!(
+            observed_totals(&json!({"prompt_tokens": u64::MAX, "completion_tokens": 1})),
+            Err(Error::CounterOverflow)
+        );
+        assert_eq!(
+            observed_totals(&json!({"prompt_tokens": 1e20, "completion_tokens": 1})),
+            Err(Error::CounterOverflow)
+        );
+        assert_eq!(
+            observed_totals(
+                &json!({"prompt_tokens": "99999999999999999999999", "completion_tokens": 1})
+            ),
+            Err(Error::CounterOverflow)
+        );
+
+        // Non-ASCII numeric text (Arabic-Indic digits) rejected explicitly, including in thinking field
+        assert_eq!(
+            observed_totals(&json!({"prompt_tokens": "١٢٣", "completion_tokens": 1})),
+            Err(Error::UnsupportedNumericText)
+        );
+        assert_eq!(
+            observed_totals(
+                &json!({"prompt_tokens": 10, "completion_tokens": 5, "reasoning_tokens": "٢"})
+            ),
+            Err(Error::UnsupportedNumericText)
+        );
+    }
+}

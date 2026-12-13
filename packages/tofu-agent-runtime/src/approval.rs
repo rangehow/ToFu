@@ -7,8 +7,10 @@
 //! `resolve_approval`; when forwarding is not enabled the adapter denies
 //! without waiting, preserving the previous safe default.
 
+use crate::contracts::RuntimeError;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Mutex;
@@ -119,10 +121,59 @@ impl ApprovalEvent {
     }
 }
 
-#[derive(Clone, Debug)]
+/// Classification of an interactive server-initiated request from a vendor runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalInteractionKind {
+    UserInput,
+    McpElicitation,
+    PermissionsApproval,
+    DynamicToolCall,
+    Custom,
+}
+
+/// Typed interactive request emitted by an external runtime (Codex or ACP)
+/// that requires a host-supplied response rather than a binary approval.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternalInteractionRequest {
+    pub driver: String,
+    pub kind: ExternalInteractionKind,
+    pub method: String,
+    pub session_id: String,
+    pub turn_id: String,
+    pub item_id: String,
+    pub params: Value,
+}
+
+/// Optional host bridge port for interactive runtime server requests
+/// (user input, MCP elicitation, permission profiles, dynamic tool calls, or
+/// ACP client callbacks).
+///
+/// Returning `Ok(Some(value))` sends `value` as the JSON-RPC result.
+/// Returning `Ok(None)` falls back to the adapter's safe default refusal.
+/// Returning `Err(_)` replies with a JSON-RPC unsupported/error response.
+pub trait ExternalRuntimeInteractionBridge: Send + Sync + 'static {
+    fn handle_interaction(
+        &self,
+        request: &ExternalInteractionRequest,
+    ) -> Result<Option<Value>, RuntimeError>;
+}
+
 pub enum ServerReply {
     Immediate(Value),
     Approval(Box<ApprovalSpec>),
+    /// Deferred response computed off the stdout reader thread so sibling
+    /// multiplexed sessions never stall behind an interactive bridge callback.
+    Deferred(Box<dyn FnOnce() -> Result<Value, RuntimeError> + Send + 'static>),
+}
+
+impl fmt::Debug for ServerReply {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Immediate(value) => formatter.debug_tuple("Immediate").field(value).finish(),
+            Self::Approval(spec) => formatter.debug_tuple("Approval").field(spec).finish(),
+            Self::Deferred(_) => formatter.write_str("Deferred(<callback>)"),
+        }
+    }
 }
 
 #[derive(Default)]

@@ -517,3 +517,224 @@ pub(crate) fn normalize_activity_timeline(raw: &Value) -> Option<Value> {
     }
     Some(Value::Object(out))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn valid_entry(id: &str, kind: &str, status: &str, severity: &str) -> Value {
+        json!({
+            "id": id,
+            "spanId": format!("span-{id}"),
+            "kind": kind,
+            "status": status,
+            "severity": severity,
+            "occurredAt": 1_700_000_000_000_i64,
+            "summary": format!("  event   {id}\n\tline  "),
+        })
+    }
+
+    #[test]
+    fn normalizes_entries_redacts_secrets_and_filters_summary_calls_and_args() {
+        let mut entry = valid_entry("e1", "system", "succeeded", "info");
+        let obj = entry.as_object_mut().unwrap();
+        obj.insert("taskId".into(), json!("task-1"));
+        obj.insert("attemptId".into(), json!("att-1"));
+        obj.insert("anchorBlockId".into(), json!("tool:call-1"));
+        obj.insert("anchorPosition".into(), json!("before"));
+        obj.insert("anchorToolRoundNum".into(), json!("3"));
+        obj.insert("llmRound".into(), json!(2));
+        obj.insert("reductionPercent".into(), json!(150)); // clamped to 100
+        obj.insert("count".into(), json!(0)); // clamped to 1
+        obj.insert("archiveId".into(), json!("summary-failed:abc")); // failure bridge dropped
+        obj.insert(
+            "summaryModel".into(),
+            json!("Authorization: Bearer sk-secret-123"),
+        );
+        obj.insert(
+            "taskModel".into(),
+            json!("https://alice:hunter2@proxy.internal/v1"),
+        );
+        obj.insert("summaryProviderId".into(), json!("openai"));
+        obj.insert(
+            "detail".into(),
+            json!({"message": "  first\n  second  ", "ignored": "x"}),
+        );
+        obj.insert(
+            "summaryArgs".into(),
+            json!({
+                "ok": true,
+                "n": 42,
+                "arr": [1, "a", {"nested": "dropped"}, null],
+                "obj": {"reason": "timeout"},
+                "long": "x".repeat(300),
+            }),
+        );
+        obj.insert(
+            "summaryCalls".into(),
+            json!([
+                {
+                    "model": "gpt-4o",
+                    "providerId": "openai",
+                    "secretField": "must-not-appear",
+                    "reason": "api_key=sk-1234",
+                    "costUsd": 0.012,
+                    "pricingSnapshot": {
+                        "source": "model_table",
+                        "rates": {"input": 2.5, "output": 10.0, "deep": {"ignored": 1}},
+                        "evil": "dropped"
+                    }
+                },
+                {"model": 123, "known": true}
+            ]),
+        );
+
+        let doc = normalize_activity_timeline(&json!({
+            "entries": [entry],
+            "droppedCount": 2,
+        }))
+        .expect("normalized timeline");
+        assert_eq!(doc["blockId"], "activity-timeline");
+        assert_eq!(doc["version"], 1);
+        assert_eq!(doc["droppedCount"], 2);
+
+        let entries = doc["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert_eq!(e["summary"], "event e1 line");
+        assert_eq!(e["detail"], "first second");
+        assert_eq!(e["reductionPercent"], 100);
+        assert_eq!(e["count"], 1);
+        assert_eq!(e["anchorToolRoundNum"], 3);
+        assert_eq!(e["llmRound"], 2);
+        assert!(e.get("archiveId").is_none());
+        assert_eq!(e["summaryModel"], "<redacted>");
+        assert_eq!(e["taskModel"], "<redacted>");
+        assert_eq!(e["summaryProviderId"], "openai");
+
+        // summaryArgs strips object items from arrays and caps string length
+        assert_eq!(e["summaryArgs"]["arr"], json!([1, "a", null]));
+        assert_eq!(e["summaryArgs"]["obj"], json!("timeout"));
+        assert_eq!(
+            e["summaryArgs"]["long"].as_str().unwrap().chars().count(),
+            ARG_STRING_MAX_CHARS
+        );
+
+        // summaryCalls whitelists fields, redacts secrets, drops non-string model
+        let calls = e["summaryCalls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].get("secretField").is_none());
+        assert_eq!(calls[0]["reason"], "<redacted>");
+        assert_eq!(calls[0]["pricingSnapshot"]["rates"]["input"], 2.5);
+        assert!(calls[0]["pricingSnapshot"].get("evil").is_none());
+        assert!(calls[0]["pricingSnapshot"]["rates"].get("deep").is_none());
+        assert!(calls[1].get("model").is_none());
+        assert_eq!(calls[1]["known"], true);
+    }
+
+    #[test]
+    fn rejects_malformed_entries_and_returns_none_when_empty() {
+        assert_eq!(normalize_activity_timeline(&json!("not-an-object")), None);
+        assert_eq!(normalize_activity_timeline(&json!({"entries": []})), None);
+
+        let bad_cases = vec![
+            json!("not-obj"),
+            json!({"id": "e1", "spanId": "s1", "kind": "unknown", "status": "started", "severity": "info", "occurredAt": 1}),
+            json!({"id": "e1", "spanId": "s1", "kind": "tool", "status": "bogus", "severity": "info", "occurredAt": 1}),
+            json!({"id": "e1", "spanId": "s1", "kind": "tool", "status": "started", "severity": "fatal", "occurredAt": 1}),
+            json!({"id": "e1", "spanId": "s1", "kind": "tool", "status": "started", "severity": "info"}), // missing occurredAt
+            json!({"id": "", "spanId": "s1", "kind": "tool", "status": "started", "severity": "info", "occurredAt": 1}),
+            json!({"id": "e1", "spanId": "s1", "kind": "tool", "status": "started", "severity": "info", "occurredAt": 1, "taskId": "   "}),
+            json!({"id": "e1", "spanId": "s1", "kind": "tool", "status": "started", "severity": "info", "occurredAt": 1, "anchorPosition": "middle"}),
+            json!({"id": "e1", "spanId": "s1", "kind": "tool", "status": "started", "severity": "info", "occurredAt": 1, "anchorToolRoundNum": "not-int"}),
+        ];
+        assert_eq!(
+            normalize_activity_timeline(&json!({"entries": bad_cases})),
+            None
+        );
+    }
+
+    #[test]
+    fn eviction_preserves_compaction_and_error_entries_over_routine_status_events() {
+        let mut entries = Vec::new();
+        // Add 120 routine status/info entries (rank 0)
+        for i in 0..120 {
+            entries.push(valid_entry(
+                &format!("status-{i}"),
+                "status",
+                "running",
+                "info",
+            ));
+        }
+        // Add 10 high-value entries: compaction (rank 4) and errors/switches (rank 3)
+        for i in 0..5 {
+            let mut comp = valid_entry(&format!("comp-{i}"), "system", "succeeded", "info");
+            comp["reasonCode"] = json!("context_compaction");
+            entries.push(comp);
+        }
+        for i in 0..5 {
+            entries.push(valid_entry(&format!("err-{i}"), "model", "failed", "error"));
+        }
+        // Total = 130 > ACTIVITY_TIMELINE_MAX_ENTRIES (128), so 2 rank-0 status entries evicted.
+        let doc = normalize_activity_timeline(&json!({"entries": entries})).expect("trimmed");
+        let kept = doc["entries"].as_array().unwrap();
+        assert_eq!(kept.len(), ACTIVITY_TIMELINE_MAX_ENTRIES);
+        assert_eq!(doc["droppedCount"], 2);
+        let kept_ids: Vec<&str> = kept.iter().filter_map(|e| e["id"].as_str()).collect();
+        for i in 0..5 {
+            assert!(kept_ids.contains(&format!("comp-{i}").as_str()));
+            assert!(kept_ids.contains(&format!("err-{i}").as_str()));
+        }
+        assert!(!kept_ids.contains(&"status-0"));
+        assert!(!kept_ids.contains(&"status-1"));
+        assert!(kept_ids.contains(&"status-2"));
+    }
+
+    #[test]
+    fn byte_budget_eviction_trims_oversized_timeline_and_tracks_dropped_count() {
+        // 120 entries each ~1KB exceeds 96 KiB JSON ceiling and triggers byte-budget eviction.
+        let mut entries = Vec::new();
+        let big_detail = "d".repeat(380);
+        let big_summary = "s".repeat(170);
+        for i in 0..120 {
+            let mut e = valid_entry(
+                &format!("big-{i}"),
+                if i < 5 { "system" } else { "tool" },
+                "succeeded",
+                if i < 5 { "warning" } else { "info" },
+            );
+            e["summary"] = json!(big_summary);
+            e["detail"] = json!(big_detail);
+            let mut args = Map::new();
+            for k in 0..10 {
+                args.insert(format!("arg_{k}"), json!("a".repeat(120)));
+            }
+            e["detailArgs"] = Value::Object(args);
+            entries.push(e);
+        }
+        let doc = normalize_activity_timeline(&json!({"entries": entries})).expect("byte trimmed");
+        let encoded = py_json_dumps(&doc, false, false, true);
+        assert!(
+            encoded.len() <= ACTIVITY_TIMELINE_MAX_JSON_BYTES + 256,
+            "encoded len={} should fit near budget",
+            encoded.len()
+        );
+        let dropped = doc["droppedCount"].as_i64().unwrap();
+        assert!(dropped > 0);
+        assert_eq!(
+            doc["entries"].as_array().unwrap().len() as i64 + dropped,
+            120
+        );
+        // Higher-rank warning entries must survive before info tool entries.
+        let kept_ids: Vec<&str> = doc["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["id"].as_str())
+            .collect();
+        for i in 0..5 {
+            assert!(kept_ids.contains(&format!("big-{i}").as_str()));
+        }
+    }
+}

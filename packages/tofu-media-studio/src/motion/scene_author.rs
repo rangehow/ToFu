@@ -491,3 +491,48 @@ composition)\n{bullets}\n"
     }
     prompt
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aspect_ratio_draft_duration_and_transient_fault_classification_behave_deterministically() {
+        assert_eq!(aspect_ratio_for(1920, 1080), "16:9");
+        assert_eq!(aspect_ratio_for(1080, 1920), "9:16");
+        assert_eq!(aspect_ratio_for(1080, 1440), "3:4");
+        assert_eq!(aspect_ratio_for(1080, 0), "1:1");
+
+        assert!(check_draft_duration(
+            r#"<div data-duration="4.50"></div>"#,
+            4.5
+        ));
+        assert!(!check_draft_duration(
+            r#"<div data-duration="4.80"></div>"#,
+            4.5
+        ));
+        assert!(!check_draft_duration("<div>no duration</div>", 4.5));
+
+        assert!(is_transient_fault("TimeoutError", &[], "request timed out"));
+        assert!(is_transient_fault(
+            "RuntimeError",
+            &[],
+            "HTTP 503 Service Unavailable"
+        ));
+        assert!(!is_transient_fault(
+            "ValueError",
+            &[],
+            "invalid JSON schema"
+        ));
+
+        let tools = scene_author_tools();
+        let names: Vec<&str> = tools
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(names.contains(&"write_composition"), "{names:?}");
+        assert!(names.contains(&"composition_check"), "{names:?}");
+    }
+}

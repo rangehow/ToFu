@@ -114,29 +114,144 @@ pub fn protected(conversation_id: &str, settings: &Map<String, Value>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
-    /// The wire value is shared by the engine producers and the `tofu-db`
-    /// admission check; both sides read this one constant so they cannot drift
-    /// back into the state that refused every delegated Worker birth.
     #[test]
-    fn conversation_executor_dispatch_mode_is_the_documented_wire_value() {
-        assert_eq!(CONVERSATION_EXECUTOR_DISPATCH_MODE, "conversation_executor");
-        assert_ne!(CONVERSATION_EXECUTOR_DISPATCH_MODE, PLANNER_DISPATCH_MODE);
-    }
-
-    #[test]
-    fn a_dispatching_turn_without_a_stated_mode_resolves_to_executor_dispatch() {
+    fn dispatch_mode_resolution_promotes_only_empty_dispatching_turns_and_preserves_stated_modes() {
+        // Unspecified mode with dispatch_worker=true resolves to executor dispatch.
         assert_eq!(
             resolved_dispatch_mode("", true),
             CONVERSATION_EXECUTOR_DISPATCH_MODE
         );
-        // A stated mode always wins, so a foreign contract is still refused.
+        // Non-dispatching Turn with unspecified mode remains empty.
         assert_eq!(resolved_dispatch_mode("", false), "");
+        // Explicit executor mode is preserved for both dispatch flags.
+        assert_eq!(
+            resolved_dispatch_mode(CONVERSATION_EXECUTOR_DISPATCH_MODE, true),
+            CONVERSATION_EXECUTOR_DISPATCH_MODE
+        );
+        assert_eq!(
+            resolved_dispatch_mode(CONVERSATION_EXECUTOR_DISPATCH_MODE, false),
+            CONVERSATION_EXECUTOR_DISPATCH_MODE
+        );
+        // Explicit planner or foreign modes are never silently rewritten so admission rejects them.
         assert_eq!(
             resolved_dispatch_mode(PLANNER_DISPATCH_MODE, true),
             PLANNER_DISPATCH_MODE
         );
         assert_eq!(resolved_dispatch_mode("worker_queue", true), "worker_queue");
+        assert_eq!(
+            resolved_dispatch_mode("  ", true),
+            "  ",
+            "whitespace-only stated mode is preserved for explicit admission refusal"
+        );
+    }
+
+    #[test]
+    fn planner_and_conversation_job_classification_tracks_actor_and_kind() {
+        assert!(managed_planner(&json!(true), "planner", "plan"));
+        assert!(!managed_planner(&json!(false), "planner", "plan"));
+        assert!(!managed_planner(&json!("true"), "planner", "plan"));
+        assert!(!managed_planner(&json!(true), "assistant", "plan"));
+        assert!(!managed_planner(&json!(true), "planner", "chat"));
+
+        assert_eq!(
+            attempt_job_kind("planner"),
+            (PLANNER_JOB_KIND, PLANNER_JOB_CONTRACT)
+        );
+        for other_actor in ["", "assistant", "human", "worker"] {
+            assert_eq!(
+                attempt_job_kind(other_actor),
+                (CONVERSATION_JOB_KIND, CONVERSATION_JOB_CONTRACT),
+                "actor {other_actor:?}"
+            );
+        }
+
+        assert!(is_conversation_job(CONVERSATION_JOB_KIND));
+        assert!(is_conversation_job(PLANNER_JOB_KIND));
+        assert!(!is_conversation_job("timer-poll"));
+        assert!(!is_conversation_job(""));
+    }
+
+    #[test]
+    fn meaningful_and_protected_identify_reserved_conversations_accurately() {
+        assert!(!meaningful(&json!(null)));
+        assert!(!meaningful(&json!(false)));
+        assert!(!meaningful(&json!("")));
+        assert!(!meaningful(&json!("   \t\n")));
+        assert!(!meaningful(&json!({})));
+        assert!(!meaningful(&json!([])));
+        assert!(meaningful(&json!(true)));
+        assert!(meaningful(&json!(0)));
+        assert!(meaningful(&json!("x")));
+        assert!(meaningful(&json!({"k": 1})));
+        assert!(meaningful(&json!([1])));
+
+        let empty = Map::new();
+        assert!(!protected("conv-plain", &empty));
+        assert!(protected("coordinator-abc", &empty));
+        assert!(protected("worker-123", &empty));
+
+        // Empty/false/blank reserved keys do not falsely mark a plain conversation protected.
+        let benign = json!({
+            "projectPath": "   ",
+            "projectPaths": [],
+            "autopilot": false,
+            "planMode": null,
+            "workerBinding": {},
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(!protected("conv-plain", &benign));
+
+        // Each meaningful reserved key or private prefix marks the conversation protected.
+        for (key, value) in [
+            ("projectPath", json!("/repo")),
+            ("planMode", json!(true)),
+            ("activeFlow", json!("flow-1")),
+            ("_projectBinding", json!(null)),
+            ("_workerLease", json!(false)),
+            ("_coordinatorScope", json!("")),
+        ] {
+            let mut settings = Map::new();
+            settings.insert(key.into(), value);
+            assert!(
+                protected("conv-plain", &settings),
+                "key {key} should protect conversation"
+            );
+        }
+    }
+
+    #[test]
+    fn retain_usage_recovery_confirmation_preserves_or_strips_the_committed_marker() {
+        let prev_with = json!({
+            USAGE_RECOVERY_CONFIRMATION_FIELD: {"confirmed": true, "tokens": 42}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let mut updated = json!({
+            USAGE_RECOVERY_CONFIRMATION_FIELD: {"tampered": true},
+            "content": "edited"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        retain_usage_recovery_confirmation(&prev_with, &mut updated);
+        assert_eq!(
+            updated[USAGE_RECOVERY_CONFIRMATION_FIELD],
+            json!({"confirmed": true, "tokens": 42})
+        );
+        assert_eq!(updated["content"], "edited");
+
+        let prev_without = Map::new();
+        retain_usage_recovery_confirmation(&prev_without, &mut updated);
+        assert!(
+            !updated.contains_key(USAGE_RECOVERY_CONFIRMATION_FIELD),
+            "forged marker must be stripped when absent in previous projection"
+        );
     }
 }

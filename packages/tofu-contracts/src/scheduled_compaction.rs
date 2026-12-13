@@ -117,3 +117,120 @@ impl<'a> MarkerClaim<'a> {
         claimed
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unclaimed_marker() -> Value {
+        json!({
+            "owner": 5,
+            "conversationId": "conv-5",
+            "requestId": "req_01-ok"
+        })
+    }
+
+    fn sample_payload() -> Map<String, Value> {
+        json!({
+            "namespace": NAMESPACE,
+            "user_id": 5,
+            "tenant_id": "",
+            "conversation_id": "conv-5",
+            "expected_version": 3,
+            "expected_value": unclaimed_marker(),
+            CLAIM: {
+                "turn_id": "turn-1",
+                "attempt_id": "att-1",
+                "worker_claim": {
+                    "worker_id": "worker-a",
+                    "fencing_token": 7
+                }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    #[test]
+    fn marker_claim_parse_produces_claimed_value_round_tripping_through_live_claim() {
+        assert!(LiveClaim::from_marker(&unclaimed_marker())
+            .unwrap()
+            .is_none());
+
+        let payload = sample_payload();
+        let claim = MarkerClaim::parse(&payload).unwrap();
+        assert_eq!(claim.owner, 5);
+        assert_eq!(claim.version, 3);
+        assert_eq!(claim.conversation, "conv-5");
+        assert_eq!(claim.turn, "turn-1");
+        assert_eq!(claim.attempt, "att-1");
+
+        let claimed = claim.claimed_value();
+        let live = LiveClaim::from_marker(&claimed).unwrap().unwrap();
+        assert_eq!(live.owner, 5);
+        assert_eq!(live.conversation, "conv-5");
+        assert_eq!(live.turn, "turn-1");
+        assert_eq!(live.attempt, "att-1");
+        assert_eq!(live.worker, "worker-a");
+        assert_eq!(live.token, 7);
+    }
+
+    #[test]
+    fn live_claim_and_marker_claim_reject_malformed_scopes_fences_and_extra_fields() {
+        let mut bad_claim_fields = unclaimed_marker();
+        bad_claim_fields["claim"] = json!({
+            "turnId": "t",
+            "attemptId": "a",
+            "workerId": "w",
+            "fencingToken": 1,
+            "extra": true
+        });
+        assert_eq!(
+            LiveClaim::from_marker(&bad_claim_fields).err(),
+            Some("Invalid recorded scheduled compaction claim")
+        );
+
+        let mut zero_token = unclaimed_marker();
+        zero_token["claim"] = json!({
+            "turnId": "t",
+            "attemptId": "a",
+            "workerId": "w",
+            "fencingToken": 0
+        });
+        assert_eq!(
+            LiveClaim::from_marker(&zero_token).err(),
+            Some("Invalid recorded scheduled compaction claim")
+        );
+
+        let base = sample_payload();
+
+        let mut with_value = base.clone();
+        with_value.insert("value".into(), json!({}));
+        assert!(MarkerClaim::parse(&with_value).is_none());
+
+        let mut bad_request_id = base.clone();
+        bad_request_id["expected_value"]["requestId"] = json!("bad/id");
+        assert!(MarkerClaim::parse(&bad_request_id).is_none());
+
+        let mut wrong_owner = base.clone();
+        wrong_owner["expected_value"]["owner"] = json!(6);
+        assert!(MarkerClaim::parse(&wrong_owner).is_none());
+
+        let mut bad_existing_claim = base.clone();
+        bad_existing_claim["expected_value"] = bad_claim_fields;
+        assert!(MarkerClaim::parse(&bad_existing_claim).is_none());
+
+        let mut extra_worker_field = base.clone();
+        extra_worker_field[CLAIM]["worker_claim"]["extra"] = json!(1);
+        assert!(MarkerClaim::parse(&extra_worker_field).is_none());
+
+        let mut non_empty_tenant = base.clone();
+        non_empty_tenant.insert("tenant_id".into(), json!("tenant-1"));
+        assert!(MarkerClaim::parse(&non_empty_tenant).is_none());
+
+        let mut zero_version = base;
+        zero_version.insert("expected_version".into(), json!(0));
+        assert!(MarkerClaim::parse(&zero_version).is_none());
+    }
+}

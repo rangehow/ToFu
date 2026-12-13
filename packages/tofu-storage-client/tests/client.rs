@@ -28,13 +28,31 @@ fn object(value: Value) -> Map<String, Value> {
 
 #[test]
 fn constructor_validation_matches_the_python_client() {
-    for config in [
-        ClientConfig::new("10.0.0.1", 1, SECRET, 7, None),
-        ClientConfig::new("127.0.0.1", 1, b"short", 7, None),
-        ClientConfig::new("127.0.0.1", 1, SECRET, 0, None),
-        ClientConfig::new("127.0.0.1", 1, SECRET, 7, Some(0)),
-    ] {
-        assert!(StorageV2Client::new(config).is_err());
+    let cases = [
+        (
+            ClientConfig::new("10.0.0.1", 1, SECRET, 7, None),
+            "storage.v2 is loopback-only",
+        ),
+        (
+            ClientConfig::new("127.0.0.1", 1, b"short", 7, None),
+            "storage.v2 secret must contain 32..256 bytes",
+        ),
+        (
+            ClientConfig::new("127.0.0.1", 1, SECRET, 0, None),
+            "storage.v2 owner/tenant IDs must be positive",
+        ),
+        (
+            ClientConfig::new("127.0.0.1", 1, SECRET, 7, Some(0)),
+            "storage.v2 owner/tenant IDs must be positive",
+        ),
+    ];
+    for (config, expected_message) in cases {
+        let error = StorageV2Client::new(config)
+            .err()
+            .expect("invalid client config must be rejected");
+        assert_eq!(error.code, "database_protocol_error");
+        assert_eq!(error.message, expected_message);
+        assert!(!error.retryable);
     }
 }
 
@@ -451,39 +469,50 @@ fn a_cancelled_call_is_not_replayed() {
     let storage = client(&daemon);
     let cancellation = Cancellation::new();
     cancellation.cancel();
-    assert!(storage
-        .query("conversation.count", None, None, Some(&cancellation))
-        .is_err());
-    // A binding made after cancellation interrupts at once: at most one dispatch.
-    assert!(daemon.seen().len() <= 1);
-}
-
-#[test]
-fn a_cold_hello_is_cancellable() {
-    // A peer that accepts TCP but never answers Hello must not hold a caller
-    // for the whole socket timeout: the supervisor's Stop has to release it.
-    use std::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let peer = std::thread::spawn(move || {
-        let (_stream, _) = listener.accept().unwrap();
-        std::thread::sleep(Duration::from_secs(3));
-    });
-    let mut config = ClientConfig::new("127.0.0.1", port, SECRET, 7, Some(1));
-    config.timeout = Duration::from_secs(30);
-    let storage = StorageV2Client::new(config).unwrap();
-    let cancellation = Arc::new(Cancellation::new());
-    let cancel = cancellation.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
-        cancel.cancel();
-    });
-    let started = Instant::now();
     let error = storage
         .query("conversation.count", None, None, Some(&cancellation))
         .unwrap_err();
     assert_eq!(error.code, "database_unavailable");
+    assert_eq!(error.message, "storage.v2 authority is unavailable");
+    assert!(error.retryable);
+    // A binding made after cancellation shuts down the socket before Hello: zero dispatches.
+    assert_eq!(daemon.seen().len(), 0);
+}
+
+#[test]
+fn a_cold_hello_is_cancellable() {
+    // A peer that accepts TCP and reads Hello without answering must not hold
+    // a caller for the whole socket timeout: cancelling wakes the blocked read
+    // immediately via socket shutdown.
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cancellation = Arc::new(Cancellation::new());
+    let cancel = cancellation.clone();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // Wait until the client has written Hello so we know it is blocked
+        // waiting on the Hello acknowledgement, then cancel deterministically.
+        let mut first_byte = [0u8; 1];
+        stream.read_exact(&mut first_byte).unwrap();
+        cancel.cancel();
+        // Keep the socket open until the client returns so cancellation, not
+        // peer EOF, is what releases the call.
+        done_rx.recv().expect("client returns after cancellation");
+    });
+    let mut config = ClientConfig::new("127.0.0.1", port, SECRET, 7, Some(1));
+    config.timeout = Duration::from_secs(30);
+    let storage = StorageV2Client::new(config).unwrap();
+    let started = Instant::now();
+    let error = storage
+        .query("conversation.count", None, None, Some(&cancellation))
+        .unwrap_err();
+    done_tx.send(()).unwrap();
+    assert_eq!(error.code, "database_unavailable");
+    assert!(error.retryable);
     assert!(started.elapsed() < Duration::from_secs(2));
     peer.join().unwrap();
 }
@@ -598,9 +627,12 @@ fn successful_calls_feed_the_observed_service_deadline() {
 fn failed_calls_do_not_feed_the_service_window() {
     let daemon = FakeDaemon::start(|_, _| Action::Error("database_conflict", "lost race", false));
     let storage = client(&daemon);
-    assert!(storage
+    let error = storage
         .query("conversation.count", None, None, None)
-        .is_err());
+        .unwrap_err();
+    assert_eq!(error.code, "database_conflict");
+    assert_eq!(error.message, "lost race");
+    assert!(!error.retryable);
     assert_eq!(
         storage.storage_service_estimate("query", "conversation.count"),
         None

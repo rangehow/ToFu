@@ -548,20 +548,58 @@ mod tests {
     fn rejects_invalid_streaming_and_duplicate_keys() {
         let root = repo_root();
         let text = fs::read_to_string(root.join(CONTRACT)).expect("read api_v4.yaml");
+        let base = load(&text).expect("committed api_v4.yaml loads");
 
-        let bad_budget = text.replace("overflowStatus: 413", "overflowStatus: 503");
-        assert!(load(&bad_budget).is_err());
+        let mut bad_budget = base.clone();
+        bad_budget["x-tofu-sdk-streaming"]["overflowStatus"] = serde_json::json!(503);
+        let err = load(&serde_json::to_string(&bad_budget).unwrap()).unwrap_err();
+        assert_eq!(
+            err,
+            "SDK streaming overflow must be a non-retryable typed failure"
+        );
 
-        let bad_order = text.replace("readChunkBytes: 512", "readChunkBytes: 33554432");
-        assert!(load(&bad_order).is_err());
+        let mut bad_order = base.clone();
+        bad_order["x-tofu-sdk-streaming"]["readChunkBytes"] = serde_json::json!(33_554_432);
+        let err = load(&serde_json::to_string(&bad_order).unwrap()).unwrap_err();
+        assert_eq!(
+            err,
+            "SDK streaming chunk/line/event budgets must be ordered"
+        );
 
         let dup = format!("{text}\nopenapi: 3.1.0\n");
-        assert!(load(&dup).is_err());
+        let err = load(&dup).unwrap_err();
+        assert!(
+            err.contains("duplicate entry with key \"openapi\""),
+            "unexpected duplicate-key error: {err}"
+        );
 
-        let bad_desktop = text.replace("desktop: \"0.16.0\"", "desktop: \"latest\"");
-        assert!(load(&bad_desktop).is_err());
+        let mut bad_desktop = base.clone();
+        bad_desktop["x-tofu-minimum-builds"]["desktop"] = serde_json::json!("latest");
+        let err = load(&serde_json::to_string(&bad_desktop).unwrap()).unwrap_err();
+        assert_eq!(
+            err,
+            "desktop minimum build must be dotted numeric components"
+        );
 
-        let bad_upgrade = text.replace("status: 426", "status: 400");
-        assert!(load(&bad_upgrade).is_err());
+        let mut bad_upgrade = base.clone();
+        bad_upgrade["x-tofu-legacy-upgrade"]["status"] = serde_json::json!(400);
+        let err = load(&serde_json::to_string(&bad_upgrade).unwrap()).unwrap_err();
+        assert_eq!(err, "legacy clients must receive 426 and the v4 meta URL");
+
+        let mut bad_stage = base.clone();
+        bad_stage["x-tofu-release-stage"] = serde_json::json!("preview");
+        let err = load(&serde_json::to_string(&bad_stage).unwrap()).unwrap_err();
+        assert!(
+            err.contains("API v4 must be in cutover stage"),
+            "unexpected release-stage error: {err}"
+        );
+
+        let mut missing_schema = base;
+        missing_schema["components"]["schemas"]
+            .as_object_mut()
+            .unwrap()
+            .remove("Problem");
+        let err = load(&serde_json::to_string(&missing_schema).unwrap()).unwrap_err();
+        assert_eq!(err, "API v4 contract is missing required schemas");
     }
 }

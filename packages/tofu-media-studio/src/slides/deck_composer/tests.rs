@@ -228,5 +228,5 @@ fn semantic_multi_layout_deck_exports_editable_pptx_sidecar_and_passes_qa() {
     assert_eq!(segs[0]["speaker"], "Host");
     assert_eq!(segs[0]["text"], "Updated welcome narration.");
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
 }

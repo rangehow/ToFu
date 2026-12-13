@@ -2819,8 +2819,12 @@ fn a_planned_restart_settles_a_worker_with_its_cause_and_the_restart_identity() 
     });
     let identity = RestartIdentity::from_supervisor_record(&supervisor_record, Some(4242))
         .expect("the supervising manager named this restart");
-    let stop = StopAttribution::new(crate::engine::abort::PLANNED_RESTART, Some(identity), true)
-        .expect("planned_restart is a member of the closed stop-cause set");
+    let stop = StopAttribution::new(
+        crate::engine::abort::PLANNED_RESTART,
+        crate::engine::stop_attribution::RestartLookup::Named(identity),
+        true,
+    )
+    .expect("planned_restart is a member of the closed stop-cause set");
 
     let scope = json!({
         "owner": owner,
@@ -2891,10 +2895,15 @@ fn a_planned_restart_settles_a_worker_with_its_cause_and_the_restart_identity() 
 
     // (c) the negative: a stop whose supervisor named no restart says so instead
     //     of borrowing one, and a generic word is never a stop cause.
-    let unnamed = StopAttribution::new(crate::engine::abort::PLANNED_RESTART, None, false).unwrap();
+    let unnamed = StopAttribution::new(
+        crate::engine::abort::PLANNED_RESTART,
+        crate::engine::stop_attribution::RestartLookup::RecordMissing,
+        false,
+    )
+    .unwrap();
     assert_eq!(
         unnamed.render(),
-        "cancelled (planned_restart) by restart=not-passed forced=false"
+        "cancelled (planned_restart) by restart=record-missing forced=false"
     );
     assert!(
         !crate::engine::stop_attribution::is_stop_cause("cancelled"),

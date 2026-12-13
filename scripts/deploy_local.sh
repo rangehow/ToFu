@@ -723,6 +723,7 @@ build_provenance() { # gate|inline|prebuilt [receipt-path]
     DEPLOY_PROJECT="$PROJECT" \
     DEPLOY_FRONTEND_TOOL="$FRONTEND_DIGEST_TOOL" \
     DEPLOY_BUILD_RECEIPT="${2:-}" \
+    DEPLOY_LOCAL_HEAD_AT_START="${LOCAL_BUILD_HEAD_AT_START:-}" \
         node - <<'NODE'
 const childProcess = require("node:child_process");
 const crypto = require("node:crypto");
@@ -923,7 +924,14 @@ if (mode === "inline" || mode === "prebuilt") {
     locked: plan.locked === true,
     offline: plan.offline === true,
     profile: plan.profile,
-    sourceRevision: head(),
+    // A compile-in-the-deploy names the tree it STARTED from (the shell above
+    // read HEAD before cargo ran) and says whether that tree survived the build;
+    // 'head()' here is the END reading, never the claim.
+    sourceRevision: text(process.env.DEPLOY_LOCAL_HEAD_AT_START).trim().toLowerCase() || head(),
+    headAtStart: text(process.env.DEPLOY_LOCAL_HEAD_AT_START).trim().toLowerCase() || head(),
+    headAtFinish: head(),
+    sourceMovedDuringBuild: Boolean(text(process.env.DEPLOY_LOCAL_HEAD_AT_START).trim())
+      && text(process.env.DEPLOY_LOCAL_HEAD_AT_START).trim().toLowerCase() !== head().trim().toLowerCase(),
     reused: false,
     receipt: "",
     receiptSha256: "",
@@ -1170,6 +1178,13 @@ emit({
   offline: document.offline === true,
   profile: plan.profile,
   sourceRevision: recordedRevision,
+  // Carry the two ends of the audited build into the deploy receipt as well, so
+  // the slot's own evidence can say "this build held one tree" without a reader
+  // having to find the build receipt again — and so `deploy_receipt.sh` can
+  // refuse a moved build block on its own (a hand-passed `--build` too).
+  headAtStart: text(document.headAtStart).trim().toLowerCase(),
+  headAtFinish: text(document.headAtFinish).trim().toLowerCase(),
+  sourceMovedDuringBuild: document.sourceMovedDuringBuild,
   reused: true,
   receipt: receiptPath,
   receiptSha256,
@@ -1586,6 +1601,12 @@ else
         MANAGER_BIN="$PROJECT/target/release/tofu-manager"
         measure_local_artifacts prebuilt
     else
+        # The deploy's OWN compile has the same hazard the build receipt just
+        # stopped making: HEAD is read after cargo returns, so a landing during
+        # the compile would stamp this provenance block with a tree its bytes
+        # never came from. Read it first, again afterwards, and let the block
+        # carry both.
+        LOCAL_BUILD_HEAD_AT_START="$(git -C "$PROJECT" rev-parse HEAD 2>/dev/null || true)"
         guard rust-build build_rust_runtime
 
         SERVER_BIN="$PROJECT/target/release/tofu-server"

@@ -569,6 +569,13 @@ assert_equals "$(node -e 'process.stdout.write(String(require(process.argv[1]).s
     "$SLOT1/manifest.json" 2>/dev/null)" "$(git -C "$CASE1/project" rev-parse HEAD)" \
     "case 1: the published slot manifest names that revision"
 assert_equals "$(receipt_field "$SLOT1" build.locked)" "true" "case 1: the receipt records --locked"
+# Both ends of the audited build travel into the deploy receipt, so the slot's own
+# evidence says "this build held one tree" without the reader finding the build
+# receipt again.
+assert_equals "$(receipt_field "$SLOT1" build.sourceMovedDuringBuild)" "false" \
+    "case 1: the receipt records that the audited build held one tree"
+assert_equals "$(receipt_field "$SLOT1" build.headAtFinish)" "$(git -C "$CASE1/project" rev-parse HEAD)" \
+    "case 1: the receipt records where that build ended"
 assert_equals "$(receipt_field "$SLOT1" build.artifacts.0.role)" "server" \
     "case 1: the receipt lists the artifacts it published"
 assert_equals "$(receipt_field "$SLOT1" build.artifacts.1.sha256)" "$AUDITED_ENGINE_SHA" \
@@ -1001,6 +1008,34 @@ assert_refused "$CASE15" "22" "build-receipt-incomplete" "case 15"
 assert_contains "$DEPLOY_OUT" "sourceMovedDuringBuild" "case 15: it names the field it cannot reason without"
 assert_contains "$DEPLOY_OUT" "./scripts/build_release_binaries.sh" \
     "case 15: it says which command writes the field"
+
+# ════════════════════════════════════════════════════════
+# case 16: provenance refuses a build block that admits the tree moved
+#
+# `deploy_local.sh` refuses such a receipt before it publishes (case 14), but
+# `deploy_receipt.sh provenance` also takes a block from wherever the caller got
+# it. The same statement must be refused there, or a future caller that forgets
+# the gate can still attach a two-tree build to a release.
+# ════════════════════════════════════════════════════════
+printf '\n== case 16: provenance refuses a build block that says the tree moved ==\n'
+SLOT1="$(current_slot "$CASE1")"
+MOVED16="$(node -e '
+const fs = require("node:fs");
+const doc = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const build = { ...doc.build };
+build.sourceMovedDuringBuild = true;
+build.headAtStart = "be80504f6a1b2c3d4e5f60718293a4b5c6d7e8f9";
+build.headAtFinish = build.sourceRevision || "e1c01141f6ecac6e19204458d10ad601b059156a";
+process.stdout.write(JSON.stringify(build));
+' "$SLOT1/deploy-receipt.json")"
+PROV16_RC=0
+PROV16="$(DEPLOY_RECEIPT_BUILD="$MOVED16" bash "$CASE1/project/scripts/deploy_receipt.sh" provenance \
+    --release-dir "$SLOT1" 2>&1)" || PROV16_RC=$?
+assert_equals "$PROV16_RC" "7" "case 16: provenance refuses a moved build block with exit 7"
+assert_contains "$PROV16" "build-source-moved" "case 16: it names the movement"
+assert_contains "$PROV16" "belong to no single tree" "case 16: it says why those bytes cannot be attributed"
+assert_equals "$(receipt_field "$SLOT1" build.sourceMovedDuringBuild)" "false" \
+    "case 16: the refusal recorded nothing"
 
 printf '\n== summary ==\n'
 printf '%s passed, %s failed\n' "$PASSED" "$FAILED"

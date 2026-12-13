@@ -15,10 +15,23 @@
 //!    `engineAtStart=unknown`, `settlement=planned_restart_engine_unobserved`),
 //!    because the front door's `quiet` is a hardcoded constant and never
 //!    evidence that the engine settled,
-//! 4. a worker that is not serving costs one probe and no wait, and
+//! 4. a worker that is not serving costs one probe and no wait,
 //! 5. every outcome and settlement is derived from what was observed: cause,
 //!    actor, per-source counts, waited time and the settlement label are never a
-//!    constant and never silent.
+//!    constant and never silent,
+//! 6. the hold fits inside the caller's patience: a budget past
+//!    `RESTART_QUIESCE_CEILING_MAX_WAIT_S` is clamped *and reported*
+//!    (`maxWaitS` is the number spent, `maxWaitClampedFromS` the number asked
+//!    for), so no override can make the gate outlive the `curl -m 600` that
+//!    requested the restart,
+//! 7. a **booting** engine is not an unreadable one: its own record says
+//!    `starting`, so it has published nothing to discard, and the gate pays one
+//!    short grace and releases as `engine-not-ready`
+//!    (`settlement=engine_booting_nothing_to_settle`) instead of burning the
+//!    budget and calling it `deadline-unobserved` — or worse, claiming `quiet`,
+//!    which the engine never said, and
+//! 8. neither of those shortcuts may ever shorten a hold over work some source
+//!    can see: a front-door count above zero outranks a pre-serving record.
 //!
 //! ### Replaced contract (named, not silently re-widened)
 //!
@@ -38,9 +51,11 @@ use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
-use tofu_manager::engine_control::{CONTROL_FORMAT, EXECUTION_SERVICE_FORMAT};
+use tofu_manager::engine_control::{EngineRecordState, CONTROL_FORMAT, EXECUTION_SERVICE_FORMAT};
 use tofu_manager::http::{
-    await_restart_quiescence, RestartProbe, RestartTriggerObservation, Server,
+    await_restart_quiescence, restart_quiesce_budget, restart_quiesce_max_wait_s, RestartProbe,
+    RestartQuiesceBudget, RestartTriggerObservation, Server, RESTART_QUIESCE_BOOTING_GRACE_S,
+    RESTART_QUIESCE_CALLER_PATIENCE_S, RESTART_QUIESCE_CEILING_MAX_WAIT_S,
     RESTART_QUIESCE_MAX_WAIT_ENV,
 };
 use tofu_manager::json::Object;
@@ -544,6 +559,7 @@ fn a_serving_worker_with_a_silent_engine_is_never_released_as_quiet() {
             in_flight: Some(2),
             front_door_in_flight: Some(0),
             engine_in_flight: Some(2),
+            engine_record: Some(EngineRecordState::Serving),
         })
     );
 }
@@ -577,5 +593,256 @@ fn the_hold_budget_is_owner_overridable_by_name() {
     assert_eq!(
         RESTART_QUIESCE_MAX_WAIT_ENV,
         "TOFU_SUPERVISOR_RESTART_QUIESCE_MAX_WAIT_S"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The hold must fit inside the patience of whoever asked for the restart.
+// ---------------------------------------------------------------------------
+
+/// A `tofu.execution-service/v1` record in the state the manager publishes at
+/// spawn, before the engine binds its port
+/// (`packages/tofu-manager/src/resident.rs`: `"state": "starting"`, no
+/// `commandControl` yet). The `pid`/`processStartTime` pair is this test process,
+/// so the record describes a live incarnation — the only kind the gate may read.
+fn booting_engine_record() -> Object {
+    let pid = i64::from(std::process::id());
+    let ticks = procfs::start_ticks(pid).expect("this test process has /proc start ticks");
+    object(serde_json::json!({
+        "format": EXECUTION_SERVICE_FORMAT,
+        "state": "starting",
+        "serviceId": "svc-booting",
+        "pid": u64::try_from(pid).expect("pid fits"),
+        "processStartTime": u64::try_from(ticks).expect("ticks fit"),
+    }))
+}
+
+/// (9) The ceiling is a name, and it sits below the callers' patience: a hold
+/// longer than `curl -m 600` is a hold the caller never saw — it dies with
+/// "the restart is unconfirmed" while the restart happens anyway. Raising the
+/// ceiling is only honest together with raising the callers' patience, so the
+/// numbers are pinned here.
+#[test]
+fn the_hold_budget_ceiling_stays_below_the_callers_patience() {
+    assert_eq!(RESTART_QUIESCE_CALLER_PATIENCE_S, 600.0);
+    assert_eq!(RESTART_QUIESCE_CEILING_MAX_WAIT_S, 300.0);
+    // The property, over every request a caller could name and over the largest
+    // one possible: nothing the gate is ever handed reaches the caller's patience.
+    for request in [0.0, 1.0, 120.0, 300.0, 599.0, 600.0, 3600.0, f64::MAX] {
+        let budget = RestartQuiesceBudget::for_request(request);
+        assert!(
+            budget.effective_s < RESTART_QUIESCE_CALLER_PATIENCE_S,
+            "request {request} must stay inside the callers' patience, got {}",
+            budget.effective_s
+        );
+    }
+    // The booting grace is shorter than the budget it shortens, so it can never
+    // become a second, hidden deadline.
+    assert_eq!(
+        RESTART_QUIESCE_BOOTING_GRACE_S.min(RESTART_QUIESCE_CEILING_MAX_WAIT_S),
+        RESTART_QUIESCE_BOOTING_GRACE_S,
+    );
+
+    // A request under the ceiling is honoured exactly, and `0` still disables the
+    // hold: the ceiling only ever shortens, it never invents a budget.
+    let honoured = RestartQuiesceBudget::for_request(120.0);
+    assert_eq!(honoured.requested_s, 120.0);
+    assert_eq!(honoured.effective_s, 120.0);
+    assert!(!honoured.clamped());
+    let disabled = RestartQuiesceBudget::for_request(0.0);
+    assert_eq!(disabled.effective_s, 0.0);
+    assert!(!disabled.clamped());
+
+    // An absurd request keeps its provenance and is clamped to the ceiling.
+    let clamped = RestartQuiesceBudget::for_request(3600.0);
+    assert_eq!(clamped.requested_s, 3600.0);
+    assert_eq!(clamped.effective_s, RESTART_QUIESCE_CEILING_MAX_WAIT_S);
+    assert!(clamped.clamped());
+}
+
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// (10) `TOFU_SUPERVISOR_RESTART_QUIESCE_MAX_WAIT_S=3600` is neither obeyed nor
+/// ignored: the budget spent is the ceiling, and the record and the log carry the
+/// number the owner asked for beside the number the gate used. Delete the clamp in
+/// `RestartQuiesceBudget::for_request` and `maxWaitS` reports 3600 while the
+/// caller times out at 600 — the failure this test exists to catch.
+#[test]
+fn an_absurd_override_is_clamped_and_the_record_says_so() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    std::env::set_var(RESTART_QUIESCE_MAX_WAIT_ENV, "3600");
+    let budget = restart_quiesce_budget();
+    let effective = restart_quiesce_max_wait_s();
+    std::env::remove_var(RESTART_QUIESCE_MAX_WAIT_ENV);
+
+    assert_eq!(budget.requested_s, 3600.0);
+    assert_eq!(
+        effective, RESTART_QUIESCE_CEILING_MAX_WAIT_S,
+        "the environment cannot buy a hold the callers cannot wait for"
+    );
+    assert!(budget.clamped());
+
+    // The gate applies the ceiling to whatever budget it is handed, so no caller
+    // (and no future env plumbing) can route around it. An idle engine releases at
+    // once, so the clamped budget itself is never spent.
+    let started = Instant::now();
+    let decision = await_restart_quiescence(
+        "release-server",
+        "release-server",
+        3600.0,
+        Duration::from_millis(10),
+        || RestartProbe::Observed(engine_count(0)),
+    );
+    assert!(started.elapsed() < Duration::from_secs(2), "no hold");
+    assert_eq!(decision.outcome, "quiet-now", "{decision:?}");
+    assert_eq!(decision.max_wait_s, RESTART_QUIESCE_CEILING_MAX_WAIT_S);
+    assert_eq!(decision.max_wait_clamped_from, Some(3600.0));
+
+    let record = decision.to_json();
+    assert_eq!(record["maxWaitS"], 300.0);
+    assert_eq!(record["maxWaitClampedFromS"], 3600.0);
+    assert_eq!(record["maxWaitCeilingS"], 300.0);
+    assert_eq!(record["callerPatienceS"], 600.0);
+    let line = decision.log_line();
+    assert!(line.contains("maxWaitS=300.0"), "{line}");
+    assert!(line.contains("maxWaitClampedFromS=3600.0"), "{line}");
+    assert!(line.contains("maxWaitCeilingS=300.0"), "{line}");
+
+    // A request under the ceiling reports no clamp at all.
+    let honoured = await_restart_quiescence(
+        "release-server",
+        "release-server",
+        60.0,
+        Duration::from_millis(10),
+        || RestartProbe::Observed(engine_count(0)),
+    );
+    assert_eq!(honoured.max_wait_s, 60.0, "{honoured:?}");
+    assert_eq!(honoured.max_wait_clamped_from, None, "{honoured:?}");
+    assert_eq!(
+        honoured.to_json()["maxWaitClampedFromS"],
+        serde_json::Value::Null
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A booting engine is not an unreadable one.
+// ---------------------------------------------------------------------------
+
+/// (11) The worker writes its lock before it binds, so a restart that arrives
+/// while it boots sees `worker_running` with an engine that has published
+/// nothing. Its record says `state == "starting"`: no attempt exists to discard,
+/// so paying the whole budget is a hold nobody needed, and releasing it as
+/// `deadline-unobserved` (or as `quiet-now`) is a record that does not admit what
+/// happened. The gate pays one short grace and names the record instead.
+///
+/// Sensitivity: delete the `engine-not-ready` arm of `await_restart_quiescence`
+/// and this release becomes `deadline-unobserved` after the whole budget — the
+/// assertions on the outcome and on the elapsed time both fail.
+#[test]
+fn a_booting_engine_is_released_under_a_name_that_says_nothing_could_be_settled() {
+    let record = booting_engine_record();
+    // The worker lock says running (it is written before `bind`) and nothing
+    // listens on port 0: this is what a restart during a boot sees.
+    let RestartProbe::Observed(observation) = Server::observe_sources(true, 0, &record) else {
+        panic!("a running worker is observed, even while it boots");
+    };
+    assert_eq!(
+        observation.engine_record,
+        Some(EngineRecordState::Starting),
+        "the record's own word, read through the real observation"
+    );
+    assert_eq!(
+        observation.engine_in_flight, None,
+        "a pre-serving record answers no count, and None is not zero"
+    );
+    assert_eq!(observation.front_door_in_flight, None);
+    assert!(
+        !observation.quiet,
+        "a booting engine said nothing: not quiet"
+    );
+
+    let started = Instant::now();
+    let decision = await_restart_quiescence(
+        "release-server",
+        "release-server",
+        0.4,
+        Duration::from_millis(20),
+        || Server::observe_sources(true, 0, &record),
+    );
+    let elapsed = started.elapsed();
+
+    assert_eq!(decision.outcome, "engine-not-ready", "{decision:?}");
+    assert_ne!(decision.outcome, "quiet-now", "{decision:?}");
+    assert_ne!(decision.outcome, "deadline-unobserved", "{decision:?}");
+    assert!(
+        decision.proceeds(),
+        "the restart still happens: {decision:?}"
+    );
+    assert!(
+        decision.probes >= 2,
+        "the grace is one poll, paid before the release: {decision:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(10),
+        "the grace is real: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "a booting engine must not pay the 400ms budget: {elapsed:?}"
+    );
+    // Nothing is invented: the engine published no count, so no count is claimed.
+    assert_eq!(decision.in_flight_at_start, None, "{decision:?}");
+    assert_eq!(decision.engine_at_start, None, "{decision:?}");
+    assert_eq!(decision.engine_at_release, None, "{decision:?}");
+
+    let record_json = decision.to_json();
+    assert_eq!(record_json["engineAtStart"], "not-ready");
+    assert_eq!(record_json["engineAtRelease"], "not-ready");
+    assert_eq!(record_json["engineRecordState"], "starting");
+    assert_eq!(
+        record_json["settlement"],
+        "engine_booting_nothing_to_settle"
+    );
+    let line = decision.log_line();
+    assert!(line.contains("outcome=engine-not-ready"), "{line}");
+    assert!(line.contains("engine=not-ready"), "{line}");
+    assert!(line.contains("engineRecordState=starting"), "{line}");
+    assert!(
+        line.contains("settlement=engine_booting_nothing_to_settle"),
+        "{line}"
+    );
+    assert!(!line.contains("outcome=quiet"), "{line}");
+}
+
+/// (11a) A pre-serving record never shortens a hold over attempts another source
+/// can see. Drop the `front_door_in_flight` guard in
+/// `RestartTriggerObservation::engine_booting_with_nothing_to_settle` and this
+/// release lands on three front-door attempts' worth of nothing.
+#[test]
+fn a_booting_record_never_shortens_a_hold_over_attempts_a_source_can_see() {
+    let front = front_door(r#"{"quiet": false, "quiescent": false, "in_flight": 3}"#);
+    let record = booting_engine_record();
+
+    let RestartProbe::Observed(observation) = Server::observe_sources(true, front, &record) else {
+        panic!("a running worker is observed");
+    };
+    assert_eq!(observation.engine_record, Some(EngineRecordState::Starting));
+    assert_eq!(observation.front_door_in_flight, Some(3));
+
+    let decision = await_restart_quiescence(
+        "release-server",
+        "release-server",
+        0.2,
+        Duration::from_millis(20),
+        || Server::observe_sources(true, front, &record),
+    );
+    assert_ne!(
+        decision.outcome, "engine-not-ready",
+        "work a source can see outranks a pre-serving record: {decision:?}"
+    );
+    assert_eq!(decision.outcome, "deadline-unobserved", "{decision:?}");
+    assert_eq!(
+        decision.to_json()["settlement"],
+        "planned_restart_engine_unobserved"
     );
 }

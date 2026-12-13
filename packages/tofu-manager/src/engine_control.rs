@@ -81,6 +81,82 @@ fn request_owner_id() -> u64 {
         .unwrap_or(1)
 }
 
+/// What the engine's published record says about its own lifecycle.
+///
+/// This is the record's *own* word, not a count: a record in a pre-serving state
+/// is proof that this engine incarnation has published zero attempts, which is
+/// exactly the fact a restart gate needs to know before it holds for attempts
+/// that cannot exist yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineRecordState {
+    /// `state == "ready"`: the engine published a control endpoint and is
+    /// serving attempts.
+    Serving,
+    /// `state == "starting"`: the manager published the record at spawn, before
+    /// the engine binds its port (`packages/tofu-manager/src/resident.rs`).
+    Starting,
+    /// `state == "booting"`: a second spelling of the same pre-serving fact.
+    Booting,
+}
+
+impl EngineRecordState {
+    /// The state this record names, when the record describes the incarnation
+    /// that is still alive and names a state the gate can act on.
+    ///
+    /// `None` is "the record says nothing this gate may act on": absent, another
+    /// format, a dead incarnation (`pid`/`processStartTime` disagree with
+    /// `/proc`), or a state outside this enum (`draining`, `stopped`, `failed`).
+    /// None of those is evidence that zero attempts were published, so the caller
+    /// keeps its other sources instead of shortening a hold on a guess.
+    pub fn from_record(record: &Object) -> Option<Self> {
+        live_incarnation(record)?;
+        match record.str_of("state") {
+            "ready" => Some(Self::Serving),
+            "starting" => Some(Self::Starting),
+            "booting" => Some(Self::Booting),
+            _ => None,
+        }
+    }
+
+    /// The record's literal `state` string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Serving => "ready",
+            Self::Starting => "starting",
+            Self::Booting => "booting",
+        }
+    }
+
+    /// This incarnation has not begun serving: it has published no attempt, so a
+    /// restart has nothing to discard and nothing to settle.
+    pub fn not_serving_yet(self) -> bool {
+        matches!(self, Self::Starting | Self::Booting)
+    }
+}
+
+/// The `pid` of the engine incarnation a record describes, proven alive: the same
+/// `pid` + `processStartTime` pair the engine's own client verifies (a recycled
+/// pid must not answer for a dead engine).
+fn live_incarnation(record: &Object) -> Option<i64> {
+    if record.str_of("format") != EXECUTION_SERVICE_FORMAT {
+        return None;
+    }
+    let pid = record
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|pid| i64::try_from(pid).ok())
+        .filter(|pid| *pid > 0)?;
+    let published = record
+        .get("processStartTime")
+        .and_then(Value::as_u64)
+        .and_then(|ticks| i64::try_from(ticks).ok())
+        .filter(|ticks| *ticks > 0)?;
+    if procfs::start_ticks(pid) != Some(published) {
+        return None;
+    }
+    Some(pid)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Endpoint {
     service_id: String,
@@ -93,12 +169,11 @@ impl Endpoint {
     /// The endpoint the *current* incarnation published, exactly as
     /// `ControlEndpoint::probe_current_service_state` reads it.
     fn from_record(record: &Object) -> Option<Self> {
-        if record.str_of("format") != EXECUTION_SERVICE_FORMAT {
-            return None;
-        }
         // Not ready (booting, draining, stopped, failed) is not an observation of
-        // live work: the caller keeps whatever other source it has.
-        if record.str_of("state") != "ready" {
+        // live work: the caller keeps whatever other source it has. The
+        // pre-serving states are reported instead by
+        // [`EngineRecordState::from_record`], which says *which* state it is.
+        if EngineRecordState::from_record(record) != Some(EngineRecordState::Serving) {
             return None;
         }
         let service_id = record.str_of("serviceId");
@@ -124,21 +199,8 @@ impl Endpoint {
         if control.str_of("serviceId") != service_id {
             return None;
         }
-        // Prove the record describes the process that is still alive: the same
-        // `pid` + `processStartTime` pair the engine's own client verifies.
-        let pid = record
-            .get("pid")
-            .and_then(Value::as_u64)
-            .and_then(|pid| i64::try_from(pid).ok())
-            .filter(|pid| *pid > 0)?;
-        let published = record
-            .get("processStartTime")
-            .and_then(Value::as_u64)
-            .and_then(|ticks| i64::try_from(ticks).ok())
-            .filter(|ticks| *ticks > 0)?;
-        if procfs::start_ticks(pid) != Some(published) {
-            return None;
-        }
+        // The record already proved it describes a live incarnation (the `pid` +
+        // `processStartTime` pair, above).
         Some(Self {
             service_id: service_id.to_owned(),
             token: token.to_owned(),
@@ -364,5 +426,48 @@ mod tests {
             None
         );
         assert_eq!(live_attempts(&Object::new(), PROBE_TIMEOUT), None);
+    }
+
+    /// The record's own lifecycle word, and the pre-serving states that prove an
+    /// incarnation has published zero attempts. A stale record (a `pid` /
+    /// `processStartTime` pair that no longer matches `/proc`) proves nothing and
+    /// says nothing.
+    #[test]
+    fn the_record_state_names_a_booting_engine_as_not_serving_yet() {
+        let (pid, ticks) = own_identity();
+        assert_eq!(
+            EngineRecordState::from_record(&record(pid, ticks, 1, "starting")),
+            Some(EngineRecordState::Starting),
+            "the manager publishes `starting` before the engine binds (resident.rs), \
+             so this record is proof the incarnation has published no attempt"
+        );
+        assert_eq!(
+            EngineRecordState::from_record(&record(pid, ticks, 1, "booting")),
+            Some(EngineRecordState::Booting)
+        );
+        assert_eq!(
+            EngineRecordState::from_record(&record(pid, ticks, 1, "ready")),
+            Some(EngineRecordState::Serving)
+        );
+        assert!(EngineRecordState::Starting.not_serving_yet());
+        assert!(EngineRecordState::Booting.not_serving_yet());
+        assert!(!EngineRecordState::Serving.not_serving_yet());
+        assert_eq!(EngineRecordState::Starting.as_str(), "starting");
+
+        // A record that says nothing the gate may act on: settled states, a stale
+        // incarnation, another format, no record at all.
+        for settled in ["draining", "stopped", "failed"] {
+            assert_eq!(
+                EngineRecordState::from_record(&record(pid, ticks, 1, settled)),
+                None,
+                "{settled} is not evidence of a pre-serving incarnation"
+            );
+        }
+        assert_eq!(
+            EngineRecordState::from_record(&record(pid, ticks + 1, 1, "starting")),
+            None,
+            "a stale record describes no engine, so it is not evidence of anything"
+        );
+        assert_eq!(EngineRecordState::from_record(&Object::new()), None);
     }
 }

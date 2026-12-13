@@ -314,22 +314,26 @@ pub fn deliver_assignment_delta(
                 .map(encode_b64)
                 .unwrap_or_default(),
             steps: steps.clone(),
+            state: LandingState::AbortedBeforeMutation,
             input_snapshot: false,
             managed_admin: Vec::new(),
             delivery_ref: Some(reference),
             delivery_mode: mode,
         };
-        write_atomic(
-            &record_path,
-            &serde_json::to_vec(&record).map_err(|error| landing_err(error.to_string()))?,
-            0o600,
-        )?;
-        return finish_fresh(
+        write_record(&record_path, &record)?;
+        return settle_attempt(
             &top,
             &index,
             &record_path,
             &record,
-            prepared_index.as_deref(),
+            finish_fresh(
+                &top,
+                &index,
+                &record_path,
+                &record,
+                prepared_index.as_deref(),
+                env,
+            ),
             env,
         );
     }

@@ -15,6 +15,7 @@
 //! restart drain (`tofu_core_rs::engine::restart_drain`), which stays the last
 //! line of defence.
 
+use crate::engine_control::EngineRecordState;
 use crate::envpolicy::path_is_pytest_owned;
 use crate::fingerprint::{self, SUPERVISOR_PROTOCOL_VERSION, SUPERVISOR_VERSION};
 use crate::json::{Object, ObjectExt};
@@ -41,7 +42,31 @@ const APPLICATION_RESTART_SOURCES: [&str; 2] = ["application-update", "applicati
 const RESTART_QUIESCE_DEFAULT_MAX_WAIT_S: f64 = 120.0;
 /// Default poll interval while holding the restart.
 const RESTART_QUIESCE_DEFAULT_POLL_S: f64 = 1.0;
+/// How long the callers of `POST /restart` actually wait for the answer:
+/// `scripts/supervisor_restart.sh:131` and `scripts/release_server.sh:249` both
+/// use `curl -m 600`, and `supervisor_restart.sh` treats a curl timeout as "the
+/// restart is unconfirmed" and dies. A hold at or past this point is not a hold
+/// the caller ever saw: the caller gives up, the restart happens anyway, and the
+/// gate's record would claim a quiescence nobody waited for.
+pub const RESTART_QUIESCE_CALLER_PATIENCE_S: f64 = 600.0;
+/// The ceiling every hold budget is clamped to, deliberately below
+/// [`RESTART_QUIESCE_CALLER_PATIENCE_S`]: half the callers' patience, so the stop,
+/// the start and the answer still fit inside `curl -m 600`.
+///
+/// Not configurable on purpose — the callers' patience is not configurable
+/// either, so a longer hold would have to raise both in the same change instead
+/// of being smuggled in through an environment variable.
+pub const RESTART_QUIESCE_CEILING_MAX_WAIT_S: f64 = 300.0;
+/// How long a booting engine may postpone a restart before the gate releases it:
+/// one hold poll, never more than this. Bounded because the record in that state
+/// (`state == "starting"`) is proof the incarnation has published zero attempts,
+/// so there is nothing to wait for beyond giving the engine one poll to say
+/// otherwise.
+pub const RESTART_QUIESCE_BOOTING_GRACE_S: f64 = 5.0;
 /// Owner override of the hold budget; `0` restores the unconditional restart.
+/// Values above [`RESTART_QUIESCE_CEILING_MAX_WAIT_S`] are clamped, and the clamp
+/// is reported in the restart record and the log — never obeyed silently and
+/// never ignored silently.
 pub const RESTART_QUIESCE_MAX_WAIT_ENV: &str = "TOFU_SUPERVISOR_RESTART_QUIESCE_MAX_WAIT_S";
 /// Owner override of the hold poll interval.
 pub const RESTART_QUIESCE_POLL_ENV: &str = "TOFU_SUPERVISOR_RESTART_QUIESCE_POLL_S";
@@ -183,16 +208,65 @@ pub fn deferred_quiesce_max_wait_s(source: &str) -> f64 {
     DEFER_QUIESCE_DEFAULT_MAX_WAIT_S
 }
 
-/// How long a `POST /restart` may be held while the worker still reports live
-/// attempts. `TOFU_SUPERVISOR_RESTART_QUIESCE_MAX_WAIT_S=0` disables the hold.
-pub fn restart_quiesce_max_wait_s() -> f64 {
-    match std::env::var(RESTART_QUIESCE_MAX_WAIT_ENV)
+/// The hold budget as the owner asked for it and as the gate may spend it.
+///
+/// The two differ only when the ceiling cut the request down, and when they do
+/// the gate says so ([`RestartTriggerDecision::max_wait_clamped_from`], the
+/// `maxWaitClampedFromS` field of the restart record, and a warning line): an
+/// owner who asked for more than the callers can wait for must see the number the
+/// gate actually used, not the number they typed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RestartQuiesceBudget {
+    /// What the owner asked for (the override, or the default when unset).
+    pub requested_s: f64,
+    /// What the gate may spend: `requested_s` clamped to
+    /// [`RESTART_QUIESCE_CEILING_MAX_WAIT_S`], which stays below
+    /// [`RESTART_QUIESCE_CALLER_PATIENCE_S`].
+    pub effective_s: f64,
+}
+
+impl RestartQuiesceBudget {
+    /// The budget for a requested hold, with the ceiling applied.
+    ///
+    /// A non-finite or negative request is `0` (the hold is disabled), exactly as
+    /// before: the ceiling only ever shortens a budget, it never invents one.
+    pub fn for_request(requested_s: f64) -> Self {
+        let requested_s = if requested_s.is_finite() {
+            requested_s.max(0.0)
+        } else {
+            0.0
+        };
+        Self {
+            requested_s,
+            effective_s: requested_s.min(RESTART_QUIESCE_CEILING_MAX_WAIT_S),
+        }
+    }
+
+    /// The ceiling shortened the owner's request, so the record must say so.
+    pub fn clamped(&self) -> bool {
+        self.effective_s < self.requested_s
+    }
+}
+
+/// The hold budget: the owner override, clamped to the ceiling below the
+/// callers' patience. `TOFU_SUPERVISOR_RESTART_QUIESCE_MAX_WAIT_S=0` disables the
+/// hold.
+pub fn restart_quiesce_budget() -> RestartQuiesceBudget {
+    let requested = match std::env::var(RESTART_QUIESCE_MAX_WAIT_ENV)
         .ok()
         .and_then(|raw| raw.trim().parse::<f64>().ok())
     {
         Some(value) if value.is_finite() && value >= 0.0 => value,
         _ => RESTART_QUIESCE_DEFAULT_MAX_WAIT_S,
-    }
+    };
+    RestartQuiesceBudget::for_request(requested)
+}
+
+/// How long a `POST /restart` may be held while the worker still reports live
+/// attempts — the *effective* budget, after the ceiling
+/// ([`restart_quiesce_budget`] carries the request the owner made).
+pub fn restart_quiesce_max_wait_s() -> f64 {
+    restart_quiesce_budget().effective_s
 }
 
 /// Poll interval used while holding a restart for the worker to go quiet.
@@ -212,46 +286,104 @@ pub struct RestartTriggerObservation {
     /// Attempts the engine itself reported (`activeTurns` on its resident control
     /// surface).
     pub engine_in_flight: Option<usize>,
+    /// What the engine record says about its own lifecycle
+    /// ([`crate::engine_control::EngineRecordState`]).
+    ///
+    /// This is the one fact that separates "the engine did not answer" from "the
+    /// engine is not serving yet". `None` — no record, a stale one, or a settled
+    /// state (`draining`/`stopped`/`failed`) — leaves the gate with the fail-closed
+    /// hold it already had.
+    pub engine_record: Option<EngineRecordState>,
 }
 
 impl RestartTriggerObservation {
     /// Combine the front door's answer with the engine's own count.
     ///
-    /// Fail closed: the front door's `quiet` is not the truth when the engine
-    /// still holds attempts. Until now the gate read only the front door, whose
-    /// `/health/quiescence` answers a constant `quiet`/`inFlight=0` and never
-    /// sees the engine's registry, so the restart was released after one 0.1 s
-    /// poll (`outcome=quiet-now inFlightAtStart=0 inFlightAtRelease=0
-    /// waitedS=0.1`) while the engine logged `runningAtStart=8`. A source that
-    /// reports attempts therefore outranks a source that reports none:
+    /// The engine owns the attempts, so the engine is the only source that may
+    /// hold or release the restart. The front door is kept as evidence, never as
+    /// the decision:
     ///
-    /// * engine > 0 → not quiet, whatever the front door says;
-    /// * engine unavailable → the front door's answer still stands (never held on
-    ///   a guess);
-    /// * no source at all → the caller reports `None`, never a guessed zero.
+    /// * **engine reports `0` → quiet**, whatever the front door says. A front
+    ///   door answering `quiet:false` must not veto an idle engine for the whole
+    ///   budget: the engine's zero is a measurement, the front door's answer is a
+    ///   second opinion about a registry it cannot see.
+    /// * **engine reports `> 0` → not quiet**, whatever the front door says. This
+    ///   is the incident: the front door answered its constant
+    ///   `{"quiet":true,"in_flight":0}` while the engine held 8 attempts, and the
+    ///   restart was released after one 0.1 s poll (`outcome=quiet-now
+    ///   inFlightAtStart=0 inFlightAtRelease=0 waitedS=0.1`) next to the engine's
+    ///   `runningAtStart=8`.
+    /// * **engine unobservable → not quiet.** Fail closed. The front door's
+    ///   `quiet` is a hardcoded constant (`GET /health/quiescence` in
+    ///   `packages/tofu-front-rs/host/src/routes/non_v4.rs` answers
+    ///   `{"quiet":true,"quiescent":true,"in_flight":0}`), so it is not evidence
+    ///   that anything settled. Treating it as evidence is what made every `None`
+    ///   return of [`crate::engine_control::live_attempts`] release the restart at
+    ///   probe 1. The caller's budget bounds the hold, so failing closed costs
+    ///   time, never work.
+    /// * **no source at all** — the caller reports [`RestartProbe::NotServing`] for a
+    ///   worker that is not running, never a guessed zero.
     pub fn combine(front_door: Option<(bool, Option<usize>)>, engine: Option<usize>) -> Self {
+        Self::combine_with_record(front_door, engine, None)
+    }
+
+    /// [`Self::combine`], plus the engine record's own lifecycle word.
+    ///
+    /// The record adds a fact the counts cannot carry: an engine whose record says
+    /// `starting`/`booting` has published zero attempts, so its silence is not the
+    /// "unreadable engine" that must fail closed — it is an engine that has
+    /// nothing to settle yet.
+    pub fn combine_with_record(
+        front_door: Option<(bool, Option<usize>)>,
+        engine: Option<usize>,
+        engine_record: Option<EngineRecordState>,
+    ) -> Self {
         let front_door_in_flight = front_door.and_then(|(_, count)| count);
-        let front_door_quiet = front_door.map(|(quiet, count)| quiet || count == Some(0));
-        let engine_quiet = engine.map(|count| count == 0);
-        let quiet = match (front_door_quiet, engine_quiet) {
-            (Some(front), Some(engine)) => front && engine,
-            (None, Some(engine)) => engine,
-            (Some(front), None) => front,
-            (None, None) => false,
-        };
-        let in_flight = match (front_door_in_flight, engine) {
-            (Some(front), Some(engine)) => Some(front.max(engine)),
-            (Some(front), None) => Some(front),
-            (None, Some(engine)) => Some(engine),
-            (None, None) => None,
-        };
         Self {
-            quiet,
-            in_flight,
+            // Only the engine can say zero. `None` is unknown, and unknown is
+            // never quiet.
+            quiet: engine == Some(0),
+            // Unknown while the engine is unobservable: the front door's count is
+            // the constant that never measured the registry, so it is reported as
+            // `front_door_in_flight` (forensics only) and never as the attempt
+            // count the restart is released on.
+            in_flight: engine,
             front_door_in_flight,
             engine_in_flight: engine,
+            engine_record,
         }
     }
+
+    /// The engine's record says this incarnation has not begun serving, and no
+    /// source can see an attempt: nothing a restart could discard or settle.
+    ///
+    /// Fail closed where it matters: any front-door count above zero outranks the
+    /// record, so a pre-serving record can never shorten a hold over work some
+    /// source can see.
+    fn is_booting_with_nothing_to_settle(&self) -> bool {
+        if !self
+            .engine_record
+            .is_some_and(EngineRecordState::not_serving_yet)
+        {
+            return false;
+        }
+        self.engine_in_flight.is_none() && self.front_door_in_flight.unwrap_or(0) == 0
+    }
+}
+
+/// What one probe of the serving worker found.
+///
+/// These are two different facts and the gate treats them differently: a worker
+/// that is not running has no attempt the restart could discard (a cold start, a
+/// stop, and a restart of a stopped worker must not wait), while a *serving*
+/// worker whose engine cannot be read is exactly the case the gate must fail
+/// closed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartProbe {
+    /// No worker process is serving: nothing this restart could discard.
+    NotServing,
+    /// The worker is serving; these are the counts its sources reported.
+    Observed(RestartTriggerObservation),
 }
 
 /// What holding a restart for the worker did, and why. Every field is reported:
@@ -264,14 +396,34 @@ pub struct RestartTriggerDecision {
     pub cause: String,
     /// Who requested it (the same `source` string the restart record carries).
     pub actor: String,
-    /// `disabled` | `cannot-observe` | `quiet-now` | `quiet` | `deadline`.
+    /// `disabled` | `not-serving` | `quiet-now` | `quiet` | `deadline` |
+    /// `deadline-unobserved` | `engine-not-ready`.
+    ///
+    /// `deadline-unobserved` is the failing-closed release: the gate held for its
+    /// whole budget without ever reading the engine, so it proceeded on the
+    /// admission that the worker was never *observed* quiet — never as
+    /// `quiet-now`.
+    ///
+    /// `engine-not-ready` is the shortening release for an engine whose own record
+    /// says it has not begun serving (`state == "starting"`/`"booting"`, published
+    /// before `bind`). It is neither `quiet` nor `quiet-now` (the engine never said
+    /// zero) and it is not `deadline-unobserved` (the gate did observe something:
+    /// the record). Its settlement says exactly what was owed: nothing.
     pub outcome: String,
-    /// The restart was held for live work (`outcome == "quiet"`).
+    /// The restart was held because an attempt was observed in flight (it waited at
+    /// least one poll). `false` for the `engine-not-ready` release, which spent only
+    /// its booting grace and held for nothing: `probes`, `waited_s` and the outcome
+    /// carry that wait.
     pub deferred: bool,
     /// Wall clock spent holding the restart.
     pub waited_s: f64,
-    /// The configured (or overridden) hold budget.
+    /// The hold budget the gate was allowed to spend (after the ceiling).
     pub max_wait_s: f64,
+    /// The budget the owner asked for, when the ceiling
+    /// ([`RESTART_QUIESCE_CEILING_MAX_WAIT_S`]) cut it down. `None` when the
+    /// request was honoured as asked — and reported either way, never a silent
+    /// clamp and never a silent obedience.
+    pub max_wait_clamped_from: Option<f64>,
     /// Attempts in flight when the hold began, when the worker reported them.
     pub in_flight_at_start: Option<usize>,
     /// Attempts in flight at the last observation.
@@ -284,6 +436,9 @@ pub struct RestartTriggerDecision {
     pub front_door_at_release: Option<usize>,
     /// The engine's own count at the last observation.
     pub engine_at_release: Option<usize>,
+    /// The engine record's own lifecycle word at the last observation, when it said
+    /// anything this gate may act on.
+    pub engine_record_at_release: Option<EngineRecordState>,
     /// Worker observations made.
     pub probes: usize,
 }
@@ -292,6 +447,47 @@ impl RestartTriggerDecision {
     /// The restart proceeds in every outcome: the hold is bounded, never fatal.
     pub fn proceeds(&self) -> bool {
         true
+    }
+
+    /// The settlement this restart settles with, derived from what the gate
+    /// actually observed — never a constant.
+    ///
+    /// * `planned_restart_engine_unobserved` — held to the deadline and never saw
+    ///   the engine, so nothing about this release is evidence of quiescence;
+    /// * `nothing_to_settle` — no worker was serving, so no attempt was discarded;
+    /// * `engine_booting_nothing_to_settle` — the engine's own record said it had
+    ///   not begun serving (`starting`/`booting`), so it had published no attempt
+    ///   for the restart to discard or for the drain to settle;
+    /// * `hold_disabled` — the owner set the hold budget to `0`;
+    /// * `planned_restart` — the engine was read: it reported zero (the restart
+    ///   had nothing to wait for) or a count the drain will force-settle.
+    pub fn settlement(&self) -> &'static str {
+        match self.outcome.as_str() {
+            "not-serving" => "nothing_to_settle",
+            "engine-not-ready" => "engine_booting_nothing_to_settle",
+            "disabled" => "hold_disabled",
+            "deadline-unobserved" => "planned_restart_engine_unobserved",
+            _ => "planned_restart",
+        }
+    }
+
+    /// How the restart record names the engine count.
+    ///
+    /// A count is a measurement and is never invented: when the engine published
+    /// no count but its own record said it had not begun serving, the record says
+    /// `"not-ready"` instead of the `unknown` it would otherwise print, and
+    /// `engineRecordState` carries the record's literal state next to it.
+    fn engine_repr(&self, at_release: bool) -> Value {
+        let count = if at_release {
+            self.engine_at_release
+        } else {
+            self.engine_at_start
+        };
+        match count {
+            Some(count) => json!(count),
+            None if self.outcome == "engine-not-ready" => json!("not-ready"),
+            None => Value::Null,
+        }
     }
 
     /// The JSON record attached to the restart result (`triggerQuiesce`).
@@ -303,14 +499,18 @@ impl RestartTriggerDecision {
             "deferred": self.deferred,
             "waitedS": (self.waited_s * 1000.0).round() / 1000.0,
             "maxWaitS": self.max_wait_s,
+            "maxWaitCeilingS": RESTART_QUIESCE_CEILING_MAX_WAIT_S,
+            "maxWaitClampedFromS": self.max_wait_clamped_from,
+            "callerPatienceS": RESTART_QUIESCE_CALLER_PATIENCE_S,
             "inFlightAtStart": self.in_flight_at_start,
             "inFlightAtRelease": self.in_flight_at_release,
             "frontDoorAtStart": self.front_door_at_start,
-            "engineAtStart": self.engine_at_start,
+            "engineAtStart": self.engine_repr(false),
             "frontDoorAtRelease": self.front_door_at_release,
-            "engineAtRelease": self.engine_at_release,
+            "engineAtRelease": self.engine_repr(true),
+            "engineRecordState": self.engine_record_at_release.map(EngineRecordState::as_str),
             "probes": self.probes,
-            "settlement": "planned_restart",
+            "settlement": self.settlement(),
         })
     }
 
@@ -320,19 +520,33 @@ impl RestartTriggerDecision {
             Some(count) => count.to_string(),
             None => "unknown".to_owned(),
         };
+        let engine = |value: Option<usize>| match value {
+            Some(count) => count.to_string(),
+            None if self.outcome == "engine-not-ready" => "not-ready".to_owned(),
+            None => "unknown".to_owned(),
+        };
         format!(
-            "cause={} actor={} outcome={} frontDoor={} engine={} engineAtRelease={} inFlightAtStart={} inFlightAtRelease={} waitedS={:.1} heldForS={:.1} maxWaitS={:.1} settlement=planned_restart",
+            "cause={} actor={} outcome={} frontDoor={} engine={} engineAtRelease={} engineRecordState={} inFlightAtStart={} inFlightAtRelease={} waitedS={:.1} heldForS={:.1} maxWaitS={:.1} maxWaitClampedFromS={} maxWaitCeilingS={:.1} settlement={}",
             self.cause,
             self.actor,
             self.outcome,
             count(self.front_door_at_start),
-            count(self.engine_at_start),
-            count(self.engine_at_release),
+            engine(self.engine_at_start),
+            engine(self.engine_at_release),
+            self.engine_record_at_release
+                .map(EngineRecordState::as_str)
+                .unwrap_or("unknown"),
             count(self.in_flight_at_start),
             count(self.in_flight_at_release),
             self.waited_s,
             self.waited_s,
-            self.max_wait_s
+            self.max_wait_s,
+            match self.max_wait_clamped_from {
+                Some(requested) => format!("{requested:.1}"),
+                None => "none".to_owned(),
+            },
+            RESTART_QUIESCE_CEILING_MAX_WAIT_S,
+            self.settlement()
         )
     }
 }
@@ -340,13 +554,32 @@ impl RestartTriggerDecision {
 /// Hold a restart while the serving worker still has live attempts, bounded by
 /// `max_wait_s`.
 ///
-/// The observation is a closure so the decision is testable without a worker:
-/// `Some(observation)` is a worker answer, `None` is a worker that cannot be
-/// observed (not serving, probing failed, an older build without the endpoint).
-/// A restart is never held on an unobservable worker and never held past the
-/// budget: at the deadline the restart proceeds and the drain
-/// (`tofu_core_rs::engine::restart_drain`) force-settles the remainder with the
-/// explicit `planned_restart` cause.
+/// The observation is a closure so the decision is testable without a worker.
+/// It returns [`RestartProbe`], which keeps two different facts apart:
+///
+/// * [`RestartProbe::NotServing`] — no worker process is serving. There is no
+///   attempt to lose, so the restart proceeds after one probe. This is the *only*
+///   release that does not rest on an observation of the engine, and it rests on the
+///   worker lock, not on a `quiet` answer.
+/// * [`RestartProbe::Observed`] — the worker is serving. The gate reads the engine
+///   (see [`RestartTriggerObservation::combine`]): `0` releases it, `> 0` holds it,
+///   and an unreadable engine holds it to the deadline because the front door's
+///   `quiet` is a constant. A restart is therefore never released on the strength of
+///   a source that cannot see the attempts, and never held past its budget: at the
+///   deadline it proceeds and the drain
+///   (`tofu_core_rs::engine::restart_drain`) settles the remainder under the name of
+///   the stop it observed.
+///
+/// Two bounds keep that hold inside what the caller can actually wait for:
+///
+/// * `max_wait_s` is clamped to [`RESTART_QUIESCE_CEILING_MAX_WAIT_S`], which stays
+///   below the callers' patience, so no override can make the gate outlive the
+///   `curl -m 600` that asked for the restart (and the clamp is reported, see
+///   [`RestartTriggerDecision::max_wait_clamped_from`]);
+/// * an engine whose own record says `starting`/`booting` has published zero
+///   attempts, so the gate pays one short grace instead of the whole budget and
+///   releases as `engine-not-ready` — a different name from `quiet` (the engine
+///   never said zero) and from `deadline-unobserved` (the gate did read something).
 pub fn await_restart_quiescence<F>(
     cause: &str,
     actor: &str,
@@ -355,26 +588,27 @@ pub fn await_restart_quiescence<F>(
     mut observe: F,
 ) -> RestartTriggerDecision
 where
-    F: FnMut() -> Option<RestartTriggerObservation>,
+    F: FnMut() -> RestartProbe,
 {
     let started = std::time::Instant::now();
+    // The ceiling is enforced here and not only where the environment is read: a
+    // caller hand-feeding a budget cannot buy a hold the callers cannot wait for.
+    let budget = RestartQuiesceBudget::for_request(max_wait_s);
     let mut decision = RestartTriggerDecision {
         cause: cause.to_owned(),
         actor: actor.to_owned(),
         outcome: "disabled".into(),
         deferred: false,
         waited_s: 0.0,
-        max_wait_s: if max_wait_s.is_finite() {
-            max_wait_s.max(0.0)
-        } else {
-            0.0
-        },
+        max_wait_s: budget.effective_s,
+        max_wait_clamped_from: budget.clamped().then_some(budget.requested_s),
         in_flight_at_start: None,
         in_flight_at_release: None,
         front_door_at_start: None,
         engine_at_start: None,
         front_door_at_release: None,
         engine_at_release: None,
+        engine_record_at_release: None,
         probes: 0,
     };
     if decision.max_wait_s <= 0.0 {
@@ -386,17 +620,29 @@ where
     } else {
         poll.as_secs_f64()
     };
+    // One poll of grace for the engine to say it is something else after all,
+    // bounded by the booting ceiling and by the hold budget itself.
+    let booting_grace = Deadline::after(
+        poll_s
+            .min(RESTART_QUIESCE_BOOTING_GRACE_S)
+            .min(decision.max_wait_s)
+            .max(0.001),
+    );
     loop {
         decision.probes += 1;
         match observe() {
-            None => {
-                // Not serving, the probe failed, or an older worker without the
-                // endpoint: nothing to hold for, and never a reason to hang.
-                decision.outcome = "cannot-observe".into();
+            RestartProbe::NotServing => {
+                // No worker process at all: nothing to hold for, and never a
+                // reason to hang a cold start, a stop or a restart of a stopped
+                // worker. This is not "cannot observe" — it is "nothing to lose".
+                decision.outcome = "not-serving".into();
                 break;
             }
-            Some(observation) => {
-                if decision.in_flight_at_start.is_none() {
+            RestartProbe::Observed(observation) => {
+                // First sample, not "first attempt that had a count": an
+                // unobservable engine leaves `in_flight_at_start` at `None` and
+                // must stay the *start* sample, never the latest one.
+                if decision.probes == 1 {
                     decision.in_flight_at_start = observation.in_flight;
                     decision.front_door_at_start = observation.front_door_in_flight;
                     decision.engine_at_start = observation.engine_in_flight;
@@ -404,6 +650,21 @@ where
                 decision.in_flight_at_release = observation.in_flight;
                 decision.front_door_at_release = observation.front_door_in_flight;
                 decision.engine_at_release = observation.engine_in_flight;
+                decision.engine_record_at_release = observation.engine_record;
+                // A booting engine is not an unobserved one. The record published
+                // before `bind` says this incarnation has accepted no attempt, so
+                // the restart cannot discard anything and the drain has nothing to
+                // settle: paying the full budget for it would be a hold nobody
+                // needed, reported under a name (`deadline-unobserved`) that is not
+                // what happened. The grace is short and the outcome says exactly
+                // what the record said — never `quiet`, because the engine never
+                // said zero.
+                if observation.is_booting_with_nothing_to_settle()
+                    && (booting_grace.expired() || deadline.expired())
+                {
+                    decision.outcome = "engine-not-ready".into();
+                    break;
+                }
                 if observation.quiet {
                     decision.outcome = if decision.probes == 1 {
                         "quiet-now".into()
@@ -414,7 +675,16 @@ where
                     break;
                 }
                 if deadline.expired() {
-                    decision.outcome = "deadline".into();
+                    // Only a count that was actually read may be released as
+                    // `deadline`: the gate watched attempts until its budget ran
+                    // out. A hold that never saw the engine is a different fact
+                    // and says so — it proceeded on the admission that it could
+                    // not observe the worker, never as evidence of quiescence.
+                    decision.outcome = if decision.engine_at_release.is_some() {
+                        "deadline".into()
+                    } else {
+                        "deadline-unobserved".into()
+                    };
                     break;
                 }
                 sleep(deadline.remaining().min(poll_s).max(0.001));
@@ -427,6 +697,21 @@ where
 
 /// Write the hold decision where an operator can find it.
 fn log_restart_trigger(decision: &RestartTriggerDecision) {
+    // A clamped budget is announced before the outcome: an owner who raised the
+    // override past the callers' patience must learn that the gate did not obey
+    // the number they set, instead of inferring it from a shorter hold.
+    if let Some(requested) = decision.max_wait_clamped_from {
+        slog!(
+            Warning,
+            "{}={requested:.1} exceeds the {:.1}s ceiling (the callers wait {:.1}s: scripts/supervisor_restart.sh, scripts/release_server.sh use `curl -m 600`); the restart hold is clamped to {:.1}s, not obeyed and not ignored: cause={} actor={}",
+            RESTART_QUIESCE_MAX_WAIT_ENV,
+            RESTART_QUIESCE_CEILING_MAX_WAIT_S,
+            RESTART_QUIESCE_CALLER_PATIENCE_S,
+            decision.max_wait_s,
+            decision.cause,
+            decision.actor
+        );
+    }
     match decision.outcome.as_str() {
         "quiet" => slog!(
             Info,
@@ -439,9 +724,19 @@ fn log_restart_trigger(decision: &RestartTriggerDecision) {
             "restart trigger released at its deadline with attempts still in flight; proceeding to the planned-restart drain: {}",
             decision.log_line()
         ),
-        "cannot-observe" => slog!(
+        "deadline-unobserved" => slog!(
             Warning,
-            "restart trigger could not observe worker quiescence; proceeding without holding: {}",
+            "restart trigger held for its whole budget without ever observing the engine (engineAtStart=unknown); proceeding on the admission that the worker was never observed quiet: {}",
+            decision.log_line()
+        ),
+        "not-serving" => slog!(
+            Info,
+            "restart trigger found no serving worker (nothing to hold for): {}",
+            decision.log_line()
+        ),
+        "engine-not-ready" => slog!(
+            Warning,
+            "restart trigger released without waiting out its budget: the engine record says this incarnation has not begun serving, so it published no attempt to discard or settle; the restart proceeds and the record names not-ready: {}",
             decision.log_line()
         ),
         _ => slog!(
@@ -886,19 +1181,36 @@ impl Server {
     /// the engine's registry and answers a constant. The engine itself is asked
     /// over its resident control surface ([`crate::engine_control`]), and
     /// [`RestartTriggerObservation::combine`] fails closed on the engine's count.
-    fn observe_worker_live_attempts(
-        manager: &Arc<LifecycleManager>,
-    ) -> Option<RestartTriggerObservation> {
+    fn observe_worker_live_attempts(manager: &Arc<LifecycleManager>) -> RestartProbe {
         let status = manager.status(false);
         let port = status
             .get("port")
             .and_then(Value::as_u64)
             .and_then(|port| u16::try_from(port).ok())
             .unwrap_or(0);
-        let front_door = if port == 0 {
+        Self::observe_sources(status.truthy("running"), port, &manager.execution.record())
+    }
+
+    /// The gate's one observation, given the two facts the manager can reach.
+    ///
+    /// `worker_running` is the worker lock's answer (`status["running"]`): a
+    /// worker that is not running has no attempt to lose, so the gate must not
+    /// hold. Everything else is observed: the front door over loopback and the
+    /// engine over its control surface. Nothing here guesses — an unobservable
+    /// engine is not quiet (see [`RestartTriggerObservation::combine`]).
+    ///
+    /// Public so a test can drive the real probes (real sockets, the real engine
+    /// control client) instead of hand-feeding `combine`: the wiring that used to
+    /// be deleted without any test noticing is the `live_attempts` call below.
+    pub fn observe_sources(
+        worker_running: bool,
+        front_door_port: u16,
+        engine_record: &Object,
+    ) -> RestartProbe {
+        let front_door = if front_door_port == 0 {
             None
         } else {
-            probe::get_json(port, "/health/quiescence", 2.0)
+            probe::get_json(front_door_port, "/health/quiescence", 2.0)
                 .ok()
                 .filter(|(code, _)| *code == 200)
                 .map(|(_, payload)| {
@@ -913,16 +1225,26 @@ impl Server {
                     (quiet, in_flight)
                 })
         };
+        // The record's own lifecycle word, beside the count it may or may not
+        // answer with: `starting`/`booting` is the manager's pre-`bind` record and
+        // proves this incarnation has published no attempt, while `ready` is an
+        // engine that must be asked (and whose silence fails closed).
+        let engine_state = EngineRecordState::from_record(engine_record);
         let engine = crate::engine_control::live_attempts(
-            &manager.execution.record(),
+            engine_record,
             crate::engine_control::PROBE_TIMEOUT,
         );
-        if front_door.is_none() && engine.is_none() {
-            // Nothing can be observed: the caller reports `cannot-observe` and
-            // releases, never a guessed quiet.
-            return None;
+        if !worker_running && engine.is_none() {
+            // No worker process and no engine record: nothing this restart could
+            // discard. This is the only release that does not rest on a hold, and
+            // it rests on the worker lock, not on a quiet answer.
+            return RestartProbe::NotServing;
         }
-        Some(RestartTriggerObservation::combine(front_door, engine))
+        RestartProbe::Observed(RestartTriggerObservation::combine_with_record(
+            front_door,
+            engine,
+            engine_state,
+        ))
     }
 
     fn reload_candidate_executable(&self, expected_fingerprint: Option<&str>) -> PathBuf {

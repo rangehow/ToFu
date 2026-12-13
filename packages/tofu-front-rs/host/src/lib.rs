@@ -20,6 +20,8 @@ mod control_rpc;
 pub mod conversation_sse;
 pub mod credential;
 pub mod desktop_domain;
+/// What frontend the process is *serving*, projected into health/readiness.
+pub mod frontend_bundle;
 pub mod licensing;
 pub mod llm_wire;
 pub mod project_dispatch_service;

@@ -206,6 +206,7 @@ pub(crate) fn record_working_input(
         index_after: hash(&index_bytes),
         prepared_index: encode_b64(&index_bytes),
         steps: Vec::new(),
+        state: LandingState::AbortedBeforeMutation,
         input_snapshot: true,
         managed_admin: admin,
         delivery_ref: None,
@@ -221,12 +222,15 @@ pub(crate) fn record_working_input(
         &record.managed_admin,
     )?);
     before_publish()?;
-    write_atomic(
+    write_record(&journal, &record)?;
+    settle_attempt(
+        &top,
+        &index,
         &journal,
-        &serde_json::to_vec(&record).map_err(|error| landing_err(error.to_string()))?,
-        0o600,
-    )?;
-    finish_snapshot(&top, &index, &journal, &record, env)
+        &record,
+        finish_snapshot(&top, &index, &journal, &record, env),
+        env,
+    )
 }
 
 fn prepare_index(

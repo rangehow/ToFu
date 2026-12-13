@@ -1079,12 +1079,52 @@ readable on `/health` (`reload.lastRefusal`, plus `reload.devHost`,
 on `/status` (`supervisorReload`). An operator who only sees "the deploy did not
 change the serving image" can now read why.
 
+### Every live reload names its requester (`reload_request`)
+
+A refusal is not the only reload that has to explain itself. On 2026-12-13
+22:16:03 pid 3683 re-exec'd off a debug image (`77887130…`) onto
+`target/release/tofu-manager` written 25.8s earlier, and `/health` answered
+`reload.lastRefusal: null` — truthfully, because that reload was never a
+refusal, and the only record of who asked was a free-text `source` in the log of
+the process being replaced. `POST /reload` therefore carries a **closed**
+requester set and journals it before the exec:
+
+| `requestedBy` | producer |
+| --- | --- |
+| `api` | an explicit HTTP client: `tofu ctl reload`, `scripts/manager_activation.sh` |
+| `ctl_ensure` | `ensure_manager_ready()` — the implicit convergence an incidental `tofu` command performs when the serving generation is behind the checkout's |
+| `supervisor_watch` | reserved: no producer (this process has no file watcher or watch loop) |
+| `drain` | reserved: no producer (a drain-triggered restart restarts the WORKER under `POST /restart`) |
+| `unknown` | absent, unrecognised, or prose — recorded, never omitted |
+
+The free-text `source` stays for provenance and never decides attribution. The
+request is written to private `data/manager-reload-journal.json` (bounded
+history, `0600`, atomic) with `requestId`, `candidate`+`candidateSha256`,
+`candidateMtimeMs`/`candidateAgeS` and `prevPath`/`prevSha` — how old the
+promoted bytes were, and what they replaced. `Server::new` reads that journal, so
+the re-exec'd image can name the reload that created it: `/health` and `/status`
+`reload.lastRequest` carries the record, `reload.lastRequest` is `null` only when
+no reload was ever recorded, and `reload.requesters` publishes the closed set so
+a prover can validate it. `reload_request::recorded(<source_root>)` is the same
+reader for the receipt.
+
+**Can a plain build promote bytes?** Not by itself: nothing watches the
+candidate paths (the accept loop polls the listener and the ownership sentinel
+only), so the sole producer of a live reload is `POST /reload`, and every
+in-repo poster is a `tofu` command or `manager_activation.sh`. What can promote
+a fresh build is an incidental `tofu` command whose `ensure_manager_ready`
+finds the serving generation behind the checkout's — which is why that path is
+`ctl_ensure` in the journal, with its own `requestId`, announced on the
+operator's terminal and refused by nothing. Refusing it instead would strand
+every manager whose checkout moved ahead of it, since convergence after a
+landing is exactly that path (`ctl_ensure_skips_reload_without_matching_candidate_and_reloads_once_built`).
+
 So the manager reports on itself, and every reader compares that:
 
 | surface | field | says |
 | --- | --- | --- |
 | `/health` | `executable` | `path`, `sha256` (of `/proc/self/exe`), `profile` (`debug`/`release`), `flavour` (`dev-host`/`published-release`), `pathClass`, `published`, `mtime`, `size`, `pid` — measured once at startup and cached (`self_image::SelfImage::current`), so it describes the image that is executing, not the file that now sits at its path |
-| `/health` | `reload` | `devHost`, `allowDevReload`, `optIn` (`TOFU_ALLOW_DEV_RELOAD`), `devCandidateSelectable`, `lastRefusal` (the `reload-refused:` sentence, its `generation` and the `rejected[]` candidates) and `refusedAt` — what this manager would select and the last image it refused |
+| `/health` | `reload` | `devHost`, `allowDevReload`, `optIn` (`TOFU_ALLOW_DEV_RELOAD`), `devCandidateSelectable`, `lastRefusal` (the `reload-refused:` sentence, its `generation` and the `rejected[]` candidates) and `refusedAt` — what this manager would select and the last image it refused — plus `lastRequest` (the journaled `requestedBy`, `requestId`, `candidate`, `prevSha`, `candidateAgeS` of the last reload, including one that created this process) and `requesters` (the closed set) |
 | `/status` | `supervisorReload` | the same object |
 | `/status` | `releaseVerification.serving` | the same `executable` object; `servingRelation`, `servingPathSwap`, `publishedManagerPath` and `trust` (see below) |
 | `deploy_receipt.sh show` | `serving`, `servingRelation` | the same, re-measured by asking `${SUPERVISOR_URL}/health` — the one component that can name the image it executes |

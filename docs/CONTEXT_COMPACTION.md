@@ -38,13 +38,22 @@ path for the native engine and the SQL/native authorities.
   `turn.compaction.load_slice`, `turn.compaction.seal_episode`,
   `turn.compaction.seal_era`, `turn.rule_board.mutate`,
   `turn.ledger.recall_span` and `turn.frame.fold`.
-- **SQL sidecar:** the eight operations are declared native-only in
-  `tofu_sql_authority::ops::NATIVE_ONLY_OPERATIONS`; the SQL catalog gate keeps
-  the declaration exact (a new unported operation still fails, and implementing
-  one requires deleting its declaration). They are owned by the native ledger,
-  not by a second SQL implementation.
-- **Storage:** `packages/tofu-db/src/turn/ledger_ops.rs` implements them over
-  versioned documents plus an inline span-metadata projection. The append
+- **SQL sidecar:** the eight operations now run through the shared
+  `tofu-compaction::context_ledger` pure-Rust engine on both native TofuDB
+  (`packages/tofu-db/src/turn/ledger_ops.rs`) and the SQL authority
+  (`packages/tofu-sql-authority/src/ops/turns/ledger.rs`, supporting both
+  SQLite and PostgreSQL via `storage_records` + `storage_compaction_archives`
+  with binary key collation and zero schema-version bump).
+  `NATIVE_ONLY_STORAGE_OPERATIONS` is now empty, giving 100% catalog parity
+  across TofuDB, SQLite, and PostgreSQL.
+- **Storage:** the pure context-ledger core (`span_ledger`, `l1_skeleton`,
+  `reconcile_watermarks`, `context_compiler`, `fallback_seal`, and
+  `ops::LedgerOp::execute_on(&mut impl LedgerStore)`) lives once in
+  `packages/tofu-compaction/src/context_ledger/` and is shared by both
+  `packages/tofu-db/src/turn/ledger_ops.rs` (versioned documents + inline
+  span-metadata projection) and `packages/tofu-sql-authority/src/ops/turns/ledger.rs`
+  (owner-prefixed `storage_records` + `storage_compaction_archives` mirrors).
+  The append
   transaction derives lineage/L1 fields, writes the ledger's own inverted
   index, binds passive recall, reconciles watermarks and persists any
   synchronous deterministic archive before commit. Compilation is a pure read
@@ -157,8 +166,8 @@ and session correctness:
   `ResidentCompactionWorker` live once in
   `packages/tofu-core-rs/src/engine/ledger_runtime.rs` (re-exported by
   `tofu-server/src/execution_host/compaction_worker`) and are wired into both
-  `NativeEnginePortsFactory` and `tofu-engine serve` strictly when
-  `client.backend() == StorageBackend::TofuDb`. One lazily initialized 2-thread
+  `NativeEnginePortsFactory` and `tofu-engine serve` for every storage backend
+  (TofuDB, SQLite, and PostgreSQL). One lazily initialized 2-thread
   pool per process serves all tasks via non-blocking `ScopedCompactionHandle`s,
   chains follow-up `soft_seal_ticket`/`era_rollup_ticket` responses, routes
   summarization to the owner's declared `"cheap"` model tier (or fallback route)
@@ -171,8 +180,9 @@ and session correctness:
 **Alternatives rejected:** adding a separate read-time cache layer or tuning
 knobs (violates write/read separation and Design Principle 5), keeping two
 independent compaction workers in `tofu-server/src/execution_host/` and `tofu-core-rs`
-(violates Design Principle 4), or porting the ledger to SQLite (SQLite remains
-explicitly native-only declared in `NATIVE_ONLY_OPERATIONS`).
+(violates Design Principle 4), or duplicating the 3,500-line context-ledger state
+machine inside `tofu-sql-authority` instead of extracting a shared
+`tofu-compaction::context_ledger` core parameterized over `LedgerStore`.
 
 #### Compaction snapshot retirement and Cold-Horizon span reclamation (2026-12-08)
 

@@ -29,26 +29,13 @@ pub const EVENT_FORMAT_VERSION: u32 = 1;
 /// (`contracts/tofudb_ir_v1.json` `logicalTables[turns].maximumTurnProjectionTextAppendBytes`).
 pub const MAX_TURN_PROJECTION_TEXT_APPEND_BYTES: usize = 65536;
 
-/// Catalog operations owned end-to-end by the native TofuDB authority. The
-/// unified context ledger (`docs/CONTEXT_COMPACTION.md`) writes versioned
-/// native documents and an in-transaction inverted index; the SQL sidecar owns
-/// no table or transaction for it, so it never shared these semantics.
-pub const NATIVE_ONLY_STORAGE_OPERATIONS: &[(&str, &str)] = &[
-    (
-        "turn.compaction.load_slice",
-        "unified native context ledger",
-    ),
-    (
-        "turn.compaction.seal_episode",
-        "unified native context ledger",
-    ),
-    ("turn.compaction.seal_era", "unified native context ledger"),
-    ("turn.frame.fold", "unified native context ledger"),
-    ("turn.ledger.append_group", "unified native context ledger"),
-    ("turn.ledger.compile_view", "unified native context ledger"),
-    ("turn.ledger.recall_span", "unified native context ledger"),
-    ("turn.rule_board.mutate", "unified native context ledger"),
-];
+/// Catalog operations that are only implemented by the native TofuDB authority.
+///
+/// The unified context ledger (`docs/CONTEXT_COMPACTION.md`) now runs through
+/// the shared `tofu-compaction::context_ledger` engine on both native TofuDB
+/// and the SQL authority (SQLite + PostgreSQL), leaving zero native-only
+/// operations in the catalog.
+pub const NATIVE_ONLY_STORAGE_OPERATIONS: &[(&str, &str)] = &[];
 
 pub fn native_only_storage_operation(name: &str) -> Option<&'static str> {
     NATIVE_ONLY_STORAGE_OPERATIONS

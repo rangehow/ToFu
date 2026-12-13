@@ -1138,5 +1138,169 @@ mod tests {
         let from_hash = parse_callback_input("code123#state456");
         assert_eq!(from_hash["code"], "code123");
         assert_eq!(from_hash["state"], "state456");
+
+        // Callback URL carrying an OAuth error captures error + error_description cleanly.
+        let err_cb = parse_callback_input(
+            "http://localhost:1455/auth/callback?error=access_denied&error_description=declined",
+        );
+        assert_eq!(err_cb["error"], "access_denied");
+        assert_eq!(err_cb["error_description"], "declined");
+        assert_eq!(err_cb["code"], "");
+
+        // Raw code and blank input.
+        assert_eq!(
+            parse_callback_input("  raw_code_only  ")["code"],
+            "raw_code_only"
+        );
+        assert_eq!(parse_callback_input("   ")["code"], "");
+    }
+
+    #[test]
+    fn token_exchange_and_device_flows_classify_terminal_transient_and_malformed_responses() {
+        // Exchange error explanations across 400/401/0/500 for both Claude and Codex.
+        assert!(
+            explain_exchange_failure(400, r#"{"error":"invalid_grant"}"#, "claude")
+                .contains("expired or already been used")
+        );
+        assert!(explain_exchange_failure(0, "", "claude").contains("Could not reach Anthropic"));
+        assert!(explain_exchange_failure(502, "bad gateway", "codex").contains("HTTP 502"));
+
+        // Terminal vs non-terminal Codex refresh error extraction.
+        assert_eq!(
+            codex_refresh_error_code(Some(&json!({"error": {"code": "INVALID_GRANT"}}))),
+            "invalid_grant"
+        );
+        assert!(is_terminal_codex_refresh_error("refresh_token_reused"));
+        assert!(!is_terminal_codex_refresh_error("temporarily_unavailable"));
+
+        // Claude & Codex token builders reject missing access_token or non-object payloads.
+        let claude_no_tok =
+            build_claude_token_data(&json!({"expires_in": 100}), 1000.0, false, 200).unwrap_err();
+        assert_eq!(claude_no_tok.error_type(), "OAuthExchangeError");
+        assert_eq!(
+            claude_no_tok.message(),
+            "Anthropic returned no access_token"
+        );
+
+        let codex_non_obj = build_codex_token_data(&json!("bad"), 1000.0, true, 200).unwrap_err();
+        assert_eq!(codex_non_obj.error_type(), "OAuthExchangeError");
+        assert!(codex_non_obj.message().contains("not an object"));
+
+        let claude_ok = build_claude_token_data(
+            &json!({"access_token": "at_1", "refresh_token": "rt_1", "expires_in": 600}),
+            1000.0,
+            false,
+            200,
+        )
+        .unwrap();
+        assert_eq!(claude_ok["expire"], 1600.0);
+
+        // Kimi device poll: pending, slow_down, expired_token, access_denied, 5xx, and token success.
+        assert_eq!(
+            kimi_parse_device_poll_response(
+                400,
+                json!({"error": "authorization_pending"})
+                    .as_object()
+                    .unwrap(),
+                "dev-1",
+                1000.0,
+            )
+            .unwrap()["outcome"],
+            "pending"
+        );
+        assert_eq!(
+            kimi_parse_device_poll_response(
+                400,
+                json!({"error": "slow_down"}).as_object().unwrap(),
+                "dev-1",
+                1000.0,
+            )
+            .unwrap()["outcome"],
+            "slow_down"
+        );
+        let expired_dev = kimi_parse_device_poll_response(
+            400,
+            json!({"error": "expired_token"}).as_object().unwrap(),
+            "dev-1",
+            1000.0,
+        )
+        .unwrap_err();
+        assert!(expired_dev.message().contains("expired"));
+        let denied_dev = kimi_parse_device_poll_response(
+            400,
+            json!({"error": "access_denied"}).as_object().unwrap(),
+            "dev-1",
+            1000.0,
+        )
+        .unwrap_err();
+        assert!(denied_dev.message().contains("denied"));
+
+        // Kimi refresh classification: 401/invalid_grant -> terminal; 503 -> retry; 200 -> ok.
+        let term = kimi_classify_refresh_response(
+            400,
+            json!({"error": "invalid_grant"}).as_object().unwrap(),
+            "rt_old",
+            "dev-1",
+            1000.0,
+        );
+        assert_eq!(term["outcome"], "terminal");
+        assert_eq!(term["reason"], "invalid_grant");
+        let retry = kimi_classify_refresh_response(503, &Map::new(), "rt_old", "dev-1", 1000.0);
+        assert_eq!(retry["outcome"], "retry");
+        let ok_ref = kimi_classify_refresh_response(
+            200,
+            json!({"access_token": "at_new", "expires_in": 300})
+                .as_object()
+                .unwrap(),
+            "rt_old",
+            "dev-1",
+            1000.0,
+        );
+        assert_eq!(ok_ref["outcome"], "ok");
+        assert_eq!(ok_ref["updates"]["refresh_token"], "rt_old");
+
+        // Codex device poll: 403/404 -> pending, 200 missing code -> error, 200 complete -> ok.
+        assert_eq!(codex_parse_device_poll(404, "").unwrap()["pending"], true);
+        let missing_code =
+            codex_parse_device_poll(200, r#"{"authorization_code":""}"#).unwrap_err();
+        assert!(missing_code
+            .message()
+            .contains("did not return an authorization code"));
+        let dev_ok = codex_parse_device_poll(
+            200,
+            r#"{"authorization_code":"ac-1","code_verifier":"cv-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(dev_ok["pending"], false);
+        assert_eq!(dev_ok["authorization_code"], "ac-1");
+
+        // Invalidate refresh token only when stored token matches the rejected refresh token.
+        let stored = json!({"access_token": "at", "refresh_token": "rt_cur", "expire": 1200.0})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            invalidate_refresh_token_record(Some(&stored), "rt_other", "invalid_grant", 1000.0)
+                ["changed"],
+            false
+        );
+        let inv = invalidate_refresh_token_record(Some(&stored), "rt_cur", "invalid_grant", 1000.0);
+        assert_eq!(inv["changed"], true);
+        assert_eq!(inv["stored"]["refresh_token"], "");
+        assert_eq!(inv["stored"]["refresh_invalidated_reason"], "invalid_grant");
+
+        // Proactive token expiry evaluation respects buffer window.
+        let eval_buf = evaluate_token_expiry(Some(&stored), 1000.0, 300.0);
+        assert_eq!(eval_buf["needs_refresh"], true);
+        assert_eq!(eval_buf["expired"], false);
+        let eval_exp = evaluate_token_expiry(Some(&stored), 1200.0, 300.0);
+        assert_eq!(eval_exp["expired"], true);
+
+        // Kimi identity headers sanitize non-ASCII/control characters and supply fallbacks.
+        let headers = kimi_identity_headers("1.0\r\nX-Evil: 1", "   ", "Linux\x00Box", "6.1", "");
+        assert_eq!(headers["User-Agent"], "Tofu/1.0X-Evil: 1");
+        assert_eq!(headers["X-Msh-Device-Name"], "unknown");
+        assert_eq!(headers["X-Msh-Device-Model"], "LinuxBox");
+        assert_eq!(headers["X-Msh-Device-Id"], "unknown");
     }
 }

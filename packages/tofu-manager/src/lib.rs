@@ -42,6 +42,7 @@ pub mod preparation;
 pub mod probe;
 pub mod process_owner;
 pub mod procfs;
+pub mod reload_request;
 pub mod resident;
 pub mod resource_policy;
 pub mod restart_preparation;

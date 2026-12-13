@@ -159,14 +159,34 @@ pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
     slog!(Info, "Supervisor stopped.");
 
     if let Some(request) = server.reload_request() {
+        // The exec's own line names the requester: a line that only says which
+        // generation is about to run cannot answer "who asked for this?" after
+        // the re-exec, which is exactly the 2026-12-13 defect.
+        let record = server.pending_reload_record();
         slog!(
             Warning,
-            "Re-executing Supervisor for source generation {} (source={}).",
+            "Re-executing Supervisor for source generation {} (source={}, requestedBy={}, requestId={}, {} -> {}).",
             request
                 .get("expectedFingerprint")
                 .and_then(|v| v.as_str())
                 .unwrap_or(""),
-            request.get("source").and_then(|v| v.as_str()).unwrap_or("")
+            request.get("source").and_then(|v| v.as_str()).unwrap_or(""),
+            record
+                .as_ref()
+                .map(|record| record.requested_by.as_str())
+                .unwrap_or("unknown"),
+            record
+                .as_ref()
+                .map(|record| record.request_id.as_str())
+                .unwrap_or(""),
+            record
+                .as_ref()
+                .map(|record| record.prev_sha256.as_str())
+                .unwrap_or(""),
+            record
+                .as_ref()
+                .map(|record| record.candidate_sha256.as_str())
+                .unwrap_or(""),
         );
         server.prepare_exec();
         let executable = std::env::current_exe().unwrap_or_else(|_| {

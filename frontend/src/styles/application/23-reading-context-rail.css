@@ -100,11 +100,6 @@
   pointer-events: auto;
 }
 
-/* The track extends beyond its host's border box, so rail hosts drop
- * content-visibility's paint containment and keep layout+style; layout
- * containment also keeps that overflow out of the transcript's scroll
- * extent. */
-.message:has(> .turn-ctx) { content-visibility: visible; contain: layout style; }
 /* Populated rail hosts sit above later transparent Turn boxes so real
  * pointer clicks reach the rail's controls. */
 .message:has(> .turn-ctx:not([hidden])) { z-index: var(--z-turn-context); }
@@ -113,6 +108,13 @@
  * under the message header instead. */
 .turn-ctx { display: none; }
 @container chatpane (min-width: 1056px) {
+  /* The track extends beyond its host's border box only when a rail is visible
+   * at wide widths; off-screen turns without a visible rail retain
+   * content-visibility: auto from 01-message-surfaces.css. */
+  .message:has(> .turn-ctx:not([hidden])) {
+    content-visibility: visible;
+    contain: layout style;
+  }
   .turn-ctx {
     /* A column, so the card shrinks into a track shorter than itself. */
     display: flex;

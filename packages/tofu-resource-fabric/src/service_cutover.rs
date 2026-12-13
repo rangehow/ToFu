@@ -157,3 +157,131 @@ impl ServiceCutover {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_config() -> Map<String, Value> {
+        json!({
+            "service_nodes": [{
+                "node_id": "svc-node-1",
+                "name": "API Host",
+                "health": "degraded",
+                "services": [{
+                    "service_id": "payments-api",
+                    "name": "Payments",
+                    "endpoint_ref": "http://old.internal:8080/api",
+                    "protocol": "http",
+                    "health": "degraded"
+                }],
+                "model_services": []
+            }],
+            "services": [{
+                "id": "payments-api",
+                "node_id": "svc-node-1",
+                "protocol": "http",
+                "environment": "production",
+                "health": "degraded",
+                "endpoint_ref": "http://old.internal:8080/api"
+            }]
+        })
+        .as_object()
+        .cloned()
+        .unwrap()
+    }
+
+    #[test]
+    fn endpoint_and_readiness_urls_enforce_scheme_origin_and_no_credentials() {
+        let ep = service_endpoint("https://api.internal:8443/v1").unwrap();
+        assert_eq!(ep.as_str(), "https://api.internal:8443/v1");
+        let ready = readiness_url(
+            "https://api.internal:8443/v1",
+            Some("https://api.internal:8443/healthz"),
+        )
+        .unwrap();
+        assert_eq!(ready.as_str(), "https://api.internal:8443/healthz");
+
+        for bad in [
+            "ftp://api.internal/v1",
+            "https://user:pass@api.internal/v1",
+            "https://api.internal/v1?token=1",
+            "https://api.internal/v1#frag",
+        ] {
+            assert!(
+                service_endpoint(bad)
+                    .unwrap_err()
+                    .contains("without credentials, query parameters or a fragment"),
+                "expected refusal for {bad}"
+            );
+        }
+
+        let cross_origin = readiness_url(
+            "https://api.internal:8443/v1",
+            Some("https://other.internal:8443/healthz"),
+        )
+        .unwrap_err();
+        assert!(cross_origin.contains("destination's scheme, host, and port"));
+    }
+
+    #[test]
+    fn service_cutover_plan_apply_reverse_and_conflict_guards() {
+        let mut config = sample_config();
+        let service = ServiceId::parse("payments-api").unwrap();
+
+        // Same endpoint refused.
+        let same = ServiceTarget::new("http://old.internal:8080/api", None).unwrap();
+        assert_eq!(
+            ServiceCutover::plan(&config, &service, same).unwrap_err(),
+            "The selected endpoint is already active for this service."
+        );
+
+        // Plan move to HTTPS endpoint with same-origin readiness path.
+        let target = ServiceTarget::new(
+            "https://new.internal:8443/api",
+            Some("https://new.internal:8443/ready"),
+        )
+        .unwrap();
+        let cutover = ServiceCutover::plan(&config, &service, target.clone()).unwrap();
+        assert_eq!(cutover.node.as_str(), "svc-node-1");
+        assert_eq!(cutover.before.endpoint, "http://old.internal:8080/api");
+        assert_eq!(cutover.after, target);
+
+        // Apply updates both service_nodes (including singleton node health) and services topology.
+        cutover.apply(&mut config).unwrap();
+        assert_eq!(
+            config["service_nodes"][0]["services"][0]["endpoint_ref"],
+            json!("https://new.internal:8443/api")
+        );
+        assert_eq!(
+            config["service_nodes"][0]["services"][0]["protocol"],
+            json!("https")
+        );
+        assert_eq!(config["service_nodes"][0]["health"], json!("healthy"));
+        assert_eq!(
+            config["services"][0]["endpoint_ref"],
+            json!("https://new.internal:8443/api")
+        );
+
+        // Re-applying the already-applied cutover fails CAS conflict check!
+        let stale_err = cutover.apply(&mut config).unwrap_err();
+        assert!(stale_err.contains("later change moved the service endpoint"));
+
+        // Reverse rolls cleanly back to the original endpoint.
+        cutover.reverse().apply(&mut config).unwrap();
+        assert_eq!(
+            config["service_nodes"][0]["services"][0]["endpoint_ref"],
+            json!("http://old.internal:8080/api")
+        );
+        assert_eq!(
+            config["services"][0]["endpoint_ref"],
+            json!("http://old.internal:8080/api")
+        );
+
+        // Non-HTTP protocol service is refused for cutover.
+        config["service_nodes"][0]["services"][0]["protocol"] = json!("tcp");
+        assert!(ServiceCutover::plan(&config, &service, target)
+            .unwrap_err()
+            .contains("needs an HTTP or HTTPS registration"));
+    }
+}

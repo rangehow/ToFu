@@ -189,14 +189,15 @@ mod tests {
 
     #[test]
     fn refuses_traversal_and_absolute_paths() {
-        for bad in [
-            "../etc/passwd",
-            "a/../../b",
-            "/etc/passwd",
-            "C:/Windows",
-            "a\0b",
+        for (bad, expected_code) in [
+            ("../etc/passwd", codes::PATH_ESCAPE),
+            ("a/../../b", codes::PATH_ESCAPE),
+            ("/etc/passwd", codes::PATH_INVALID),
+            ("C:/Windows", codes::PATH_INVALID),
+            ("a\0b", codes::PATH_INVALID),
         ] {
-            assert!(normalize_relative(bad).is_err(), "{bad:?} must be refused");
+            let err = normalize_relative(bad).expect_err(&format!("{bad:?} must be refused"));
+            assert_eq!(err.code, expected_code, "{bad:?}");
         }
     }
 

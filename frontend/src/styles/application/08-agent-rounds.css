@@ -1,8 +1,7 @@
 /* ── Agent rounds: live result preview and prerequisites ──
-   Shared keyframes (fadeIn, blink) are consumed beyond the swarm panel. */
+   fadeIn is owned by 01-message-surfaces.css; blink stays shared here. */
 @keyframes agentPulse { 0%, 100% { opacity: 0.6; transform: scale(0.9); } 50% { opacity: 1; transform: scale(1.1); } }
 @keyframes blink { 50% { opacity: 0; } }
-@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
 
 /* A result still streaming in: accent hairline and a blinking cursor. */
 .sw-a-preview.sw-a-preview-live { position: relative; border-color: color-mix(in srgb, var(--accent) 35%, transparent); }

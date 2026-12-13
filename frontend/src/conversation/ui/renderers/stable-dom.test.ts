@@ -1,0 +1,151 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it } from 'vitest';
+import { setCompletedMarkdownHtml, setStreamingMarkdownHtml } from './stable-dom';
+
+function makeHost(): HTMLDivElement {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  return host;
+}
+
+afterEach(() => {
+  document.body.replaceChildren();
+});
+
+describe('setStreamingMarkdownHtml O(delta) fast paths', () => {
+  it('appends into the existing <pre><code> Text node, preserves scrollLeft, and syncs code-long & line counts in place', () => {
+    const host = makeHost();
+    const header = (label: string, long = false) =>
+      `<div class="code-header"><span>${label}</span>${
+        long ? '<button class="code-collapse-btn" data-tofu-action="toggleCodeBlock(this)">Expand</button>' : ''
+      }<button class="copy-btn" data-tofu-action="copyCode(this)">Copy</button></div>`;
+
+    const lines1 = Array.from({ length: 14 }, (_, i) => `const line${i + 1} = ${i + 1};`).join('\n');
+    const html1 = `<p>Intro</p><pre>${header('ts')}<code class="language-ts">${lines1}</code></pre>`;
+    expect(setStreamingMarkdownHtml(host, html1)).toBe(true);
+
+    const introP = host.querySelector('p')!;
+    const pre = host.querySelector('pre')!;
+    const code = pre.querySelector('code')!;
+    const textNode = code.firstChild as Text;
+    expect(textNode.nodeType).toBe(3);
+    code.scrollLeft = 148;
+
+    // Frame 2: grows to 15 lines (still short) — appends directly into the same Text node.
+    const lines2 = `${lines1}\nconst line15 = 15;`;
+    const html2 = `<p>Intro</p><pre>${header('ts')}<code class="language-ts">${lines2}</code></pre>`;
+    expect(setStreamingMarkdownHtml(host, html2)).toBe(true);
+    expect(host.querySelector('p')).toBe(introP);
+    expect(host.querySelector('pre')).toBe(pre);
+    expect(pre.querySelector('code')).toBe(code);
+    expect(code.firstChild).toBe(textNode);
+    expect(code.scrollLeft).toBe(148);
+    expect(code.textContent).toBe(lines2);
+
+    // Frame 3: crosses 16 lines -> code-long class, data-collapsed, header line count & Expand button sync in place.
+    const lines3 = `${lines2}\nconst line16 = 16;`;
+    const html3 = `<p>Intro</p><pre class="code-long" data-collapsed="true">${header('ts · 16 lines', true)}<code class="language-ts">${lines3}</code></pre>`;
+    expect(setStreamingMarkdownHtml(host, html3)).toBe(true);
+    expect(host.querySelector('pre')).toBe(pre);
+    expect(pre.querySelector('code')).toBe(code);
+    expect(code.firstChild).toBe(textNode);
+    expect(code.scrollLeft).toBe(148);
+    expect(pre.classList.contains('code-long')).toBe(true);
+    expect(pre.dataset.collapsed).toBe('true');
+    expect(pre.querySelector('.code-header span')?.textContent).toBe('ts · 16 lines');
+    expect(pre.querySelector('.code-collapse-btn')).not.toBeNull();
+
+    // Frame 4: grows to 17 lines -> preserves header element, code element, Text node, and scrollLeft.
+    const headerBefore = pre.querySelector('.code-header')!;
+    const lines4 = `${lines3}\nconst line17 = 17;`;
+    const html4 = `<p>Intro</p><pre class="code-long" data-collapsed="true">${header('ts · 17 lines', true)}<code class="language-ts">${lines4}</code></pre><p>After</p>`;
+    expect(setStreamingMarkdownHtml(host, html4)).toBe(true);
+    expect(pre.querySelector('.code-header')).toBe(headerBefore);
+    expect(pre.querySelector('.code-header span')?.textContent).toBe('ts · 17 lines');
+    expect(code.firstChild).toBe(textNode);
+    expect(code.scrollLeft).toBe(148);
+    expect(host.lastElementChild?.tagName).toBe('P');
+    expect(host.lastElementChild?.textContent).toBe('After');
+  });
+
+  it('creates a Text node when an initially empty <pre><code> begins receiving tokens', () => {
+    const host = makeHost();
+    const html1 = '<pre><div class="code-header"><span>rs</span><button class="copy-btn">Copy</button></div><code class="language-rs"></code></pre>';
+    setStreamingMarkdownHtml(host, html1);
+    const pre = host.querySelector('pre')!;
+    const code = pre.querySelector('code')!;
+    code.scrollLeft = 42;
+
+    const html2 = '<pre><div class="code-header"><span>rs</span><button class="copy-btn">Copy</button></div><code class="language-rs">fn main() {</code></pre>';
+    setStreamingMarkdownHtml(host, html2);
+    expect(host.querySelector('pre')).toBe(pre);
+    expect(pre.querySelector('code')).toBe(code);
+    expect(code.scrollLeft).toBe(42);
+    const createdText = code.firstChild as Text;
+    expect(createdText.data).toBe('fn main() {');
+
+    const html3 = '<pre><div class="code-header"><span>rs</span><button class="copy-btn">Copy</button></div><code class="language-rs">fn main() {}</code></pre>';
+    setStreamingMarkdownHtml(host, html3);
+    expect(code.firstChild).toBe(createdText);
+    expect(createdText.data).toBe('fn main() {}');
+  });
+
+  it('falls back cleanly when hljs syntax spans arrive on completion or language changes', () => {
+    const host = makeHost();
+    setStreamingMarkdownHtml(
+      host,
+      '<pre><div class="code-header"><span>js</span><button class="copy-btn">Copy</button></div><code class="language-js">const x = 1;</code></pre>',
+    );
+    const highlighted = '<pre><div class="code-header"><span>js</span><button class="copy-btn">Copy</button></div><code class="language-js hljs"><span class="hljs-keyword">const</span> x = 1;</code></pre>';
+    expect(setCompletedMarkdownHtml(host, highlighted)).toBe(true);
+    expect(host.querySelector('.hljs-keyword')?.textContent).toBe('const');
+  });
+
+  it('preserves unchanged leading <li> nodes and patches growing <ul>/<ol> items in place', () => {
+    const host = makeHost();
+    const html1 = '<p>Steps</p><ul>\n<li>Alpha</li>\n<li>Beta</li>\n<li>Gam</li>\n</ul>\n';
+    expect(setStreamingMarkdownHtml(host, html1)).toBe(true);
+
+    const ul = host.querySelector('ul')!;
+    const [li0, li1, li2] = Array.from(ul.querySelectorAll('li'));
+    const li2Text = li2.firstChild as Text;
+
+    // Frame 2: third item grows and a fourth item arrives; leading items & third item's Text node survive.
+    const html2 = '<p>Steps</p><ul>\n<li>Alpha</li>\n<li>Beta</li>\n<li>Gamma</li>\n<li>Delta</li>\n</ul>\n';
+    expect(setStreamingMarkdownHtml(host, html2)).toBe(true);
+    const itemsAfter2 = Array.from(ul.querySelectorAll('li'));
+    expect(host.querySelector('ul')).toBe(ul);
+    expect(itemsAfter2).toHaveLength(4);
+    expect(itemsAfter2[0]).toBe(li0);
+    expect(itemsAfter2[1]).toBe(li1);
+    expect(itemsAfter2[2]).toBe(li2);
+    expect(li2.firstChild).toBe(li2Text);
+    expect(li2.textContent).toBe('Gamma');
+    expect(itemsAfter2[3].textContent).toBe('Delta');
+
+    // Frame 3: fourth item transitions to rich inline markup (<strong>) while leading 3 <li> nodes still survive.
+    const li3Before = itemsAfter2[3];
+    const html3 = '<p>Steps</p><ul>\n<li>Alpha</li>\n<li>Beta</li>\n<li>Gamma</li>\n<li><strong>Delta</strong> done</li>\n</ul>\n';
+    expect(setStreamingMarkdownHtml(host, html3)).toBe(true);
+    const itemsAfter3 = Array.from(ul.querySelectorAll('li'));
+    expect(itemsAfter3[0]).toBe(li0);
+    expect(itemsAfter3[1]).toBe(li1);
+    expect(itemsAfter3[2]).toBe(li2);
+    expect(itemsAfter3[3]).not.toBe(li3Before);
+    expect(itemsAfter3[3].querySelector('strong')?.textContent).toBe('Delta');
+  });
+
+  it('supports ordered <ol> list streaming with trailing block arrival', () => {
+    const host = makeHost();
+    setStreamingMarkdownHtml(host, '<ol>\n<li>One</li>\n<li>Tw</li>\n</ol>\n');
+    const ol = host.querySelector('ol')!;
+    const [first, second] = Array.from(ol.querySelectorAll('li'));
+
+    setStreamingMarkdownHtml(host, '<ol>\n<li>One</li>\n<li>Two</li>\n</ol>\n<p>Summary</p>');
+    expect(host.querySelector('ol')).toBe(ol);
+    expect(ol.children[0]).toBe(first);
+    expect(ol.children[1]).toBe(second);
+    expect(second.textContent).toBe('Two');
+    expect(host.lastElementChild?.textContent).toBe('Summary');
+  });
+});

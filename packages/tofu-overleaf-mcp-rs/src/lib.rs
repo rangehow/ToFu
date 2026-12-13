@@ -671,7 +671,7 @@ mod tests {
         assert_eq!(released_result["released"], true);
         released.store(true, Ordering::SeqCst);
 
-        let missing = client
+        let missing_err = client
             .call_tool(
                 CallToolRequestParams::new(READ_TOOL).with_arguments(
                     json!({
@@ -688,8 +688,14 @@ mod tests {
                     .unwrap(),
                 ),
             )
-            .await;
-        assert!(missing.is_err());
+            .await
+            .expect_err("reading a released lease must fail");
+        assert!(
+            missing_err
+                .to_string()
+                .contains("paper build lease is unavailable"),
+            "unexpected error after release: {missing_err}"
+        );
 
         client.cancel().await.ok();
         server_handle.abort();

@@ -570,12 +570,14 @@ mod tests {
         assert_eq!(s.netloc, "User@Example.COM:8443");
         assert_eq!(hostname(&s.netloc).as_deref(), Some("example.com"));
         assert_eq!(port(&s.netloc), Ok(Some(8443)));
-        assert!(port("h:99999").is_err());
-        assert!(port("h:٣").is_err());
-        assert!(urlsplit("http://[::1/x", "").is_err());
-        assert!(urlsplit("http://[1.2.3.4]/", "").is_err());
-        assert!(urlsplit("http://[::ffff:1.2.3.4]:80/", "").is_ok());
-        assert!(urlsplit("http://\u{2100}.com/", "").is_err());
+        assert_eq!(port("h:99999"), Err(ValueError));
+        assert_eq!(port("h:٣"), Err(ValueError));
+        assert_eq!(urlsplit("http://[::1/x", ""), Err(ValueError));
+        assert_eq!(urlsplit("http://[1.2.3.4]/", ""), Err(ValueError));
+        let mapped = urlsplit("http://[::ffff:1.2.3.4]:80/", "").unwrap();
+        assert_eq!(mapped.scheme, "http");
+        assert_eq!(mapped.netloc, "[::ffff:1.2.3.4]:80");
+        assert_eq!(urlsplit("http://\u{2100}.com/", ""), Err(ValueError));
     }
 
     #[test]

@@ -350,3 +350,188 @@ pub fn bound_receipt_evidence(run: &Value, protocol: Option<&Value>) -> Option<V
     }
     Some(evidence)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
+
+    #[test]
+    fn reducer_accepts_consistent_observations_and_rejects_mismatched_outcomes() {
+        let (protocol, _obs, receipt) =
+            sample_protocol_and_observation(&[0.90, 0.92, 0.91], &[0.80, 0.81, 0.82], "art-1");
+        let summary = reduce_scientific_receipts(
+            std::slice::from_ref(&receipt),
+            "supported",
+            protocol.clone(),
+            vec!["art-1".into()],
+            None,
+        );
+        assert_eq!(summary["scientific_outcome"], "supported");
+        assert_eq!(summary["outcome_consistent"], true);
+        assert_eq!(summary["observed_receipts"], 1);
+        assert_eq!(
+            summary["verification_basis"],
+            "reported_observation_consistency/v1"
+        );
+        for key in CHECKS {
+            assert_eq!(summary["checks"][key], true, "check {key}");
+        }
+
+        // Claiming "refuted" when receipts measured "supported" is inconsistent
+        let mismatch = reduce_scientific_receipts(
+            std::slice::from_ref(&receipt),
+            "refuted",
+            protocol.clone(),
+            vec!["art-1".into()],
+            None,
+        );
+        assert_eq!(mismatch["outcome_consistent"], false);
+        for key in CHECKS {
+            assert_eq!(mismatch["checks"][key], false);
+        }
+
+        // Conflicting receipts (one supported, one refuted) yield inconclusive and inconsistent
+        let (_p2, _o2, refuted_receipt) =
+            sample_protocol_and_observation(&[0.70, 0.71, 0.69], &[0.85, 0.86, 0.84], "art-2");
+        let conflict = reduce_scientific_receipts(
+            &[receipt, refuted_receipt],
+            "supported",
+            protocol,
+            vec!["art-1".into(), "art-2".into()],
+            None,
+        );
+        assert_eq!(conflict["scientific_outcome"], "inconclusive");
+        assert_eq!(conflict["outcome_consistent"], false);
+        assert_eq!(conflict["observed_receipts"], 2);
+    }
+
+    #[test]
+    fn reducer_handles_incomplete_observations_corrupt_marked_excerpts_and_receipt_refs() {
+        let (protocol, obs, mut receipt) =
+            sample_protocol_and_observation(&[0.91, 0.93, 0.92], &[0.80, 0.81, 0.80], "art-inline");
+        receipt["observation_incomplete"] = json!(true);
+        receipt["result_excerpt"] = json!("truncated");
+
+        // Missing loaded original for incomplete observation invalidates reducer
+        let mut r_missing =
+            ScientificReceiptReducer::new(protocol.clone(), vec!["art-inline".into()], false);
+        r_missing.observe(&receipt, None);
+        assert!(!r_missing.outcome_valid());
+        assert_eq!(r_missing.reported_outcome(), "inconclusive");
+        assert!(!r_missing.consistent_with("supported"));
+
+        // Supplying loaded original with receipt_refs=true verifies audit via receipt.artifact_ref
+        let mut r_loaded = ScientificReceiptReducer::new(protocol.clone(), vec![], true);
+        r_loaded.observe(&receipt, Some(&obs));
+        assert!(r_loaded.outcome_valid());
+        assert!(r_loaded.verified_audit);
+        let snap = r_loaded.state_snapshot();
+        assert_eq!(snap["reported_outcome"], "supported");
+        assert_eq!(snap["observed_receipts"], 1);
+        assert_eq!(snap["outcomes"], json!(["supported"]));
+
+        // Corrupt JSON that contains the `"scientific_outcome"` marker must fail closed
+        let corrupt = json!({
+            "status": "done",
+            "result_digest": "c".repeat(64),
+            "result_excerpt": "{\"scientific_outcome\": \"supported\" broken"
+        });
+        let mut r_corrupt = ScientificReceiptReducer::new(protocol, vec![], false);
+        r_corrupt.observe(&corrupt, None);
+        assert!(!r_corrupt.valid_outcomes);
+        assert!(!r_corrupt.valid_numeric);
+        assert!(!r_corrupt.outcome_valid());
+    }
+
+    #[test]
+    fn receipt_evidence_normalization_digest_determinism_and_binding() {
+        let (protocol, _obs, receipt) =
+            sample_protocol_and_observation(&[0.90, 0.92, 0.91], &[0.80, 0.81, 0.82], "art-1");
+        let deps = dependency_digests(&json!({"protocol": protocol})).unwrap();
+        let mut run = json!({
+            "id": "run-1",
+            "task_id": "exp-task-1",
+            "execution_status": "completed",
+            "scientific_outcome": "supported",
+            "validity": "current",
+            "protocol_digest": deps.protocol_digest,
+            "artifact_ref": "art-1",
+            "artifact_refs": ["art-1"],
+            "tool_receipts": [receipt],
+        });
+        let dig1 = receipt_evidence_digest(&run).unwrap();
+        let dig2 = receipt_evidence_digest(&run).unwrap();
+        assert_eq!(dig1, dig2);
+        assert!(is_hex64(&dig1));
+
+        let evidence = json!({
+            "version": 1,
+            "run_digest": dig1,
+            "scientific_outcome": "supported",
+            "outcome_consistent": true,
+            "observed_receipts": 1,
+            "checks": {
+                "validation_split": true,
+                "baseline_fairness": true,
+                "seeds": true,
+                "uncertainty": true,
+            },
+            "verification_basis": "reported_observation_consistency/v1",
+        });
+        assert_eq!(normalize_receipt_evidence(&evidence).unwrap(), evidence);
+
+        // Attaching receipt_evidence does not change receipt_evidence_digest
+        run["receipt_evidence"] = evidence.clone();
+        assert_eq!(receipt_evidence_digest(&run).unwrap(), dig1);
+        assert_eq!(
+            bound_receipt_evidence(&run, Some(&protocol)),
+            Some(evidence.clone())
+        );
+
+        // Mutating run invalidates digest binding
+        let mut tampered_run = run.clone();
+        tampered_run["scientific_outcome"] = json!("refuted");
+        assert_eq!(bound_receipt_evidence(&tampered_run, Some(&protocol)), None);
+
+        // Mismatched protocol invalidates binding
+        let mut other_proto = protocol.clone();
+        other_proto["baseline"] = json!("OtherBaseline");
+        assert_eq!(bound_receipt_evidence(&run, Some(&other_proto)), None);
+
+        // Malformed receipt evidence variants rejected
+        for bad in [
+            json!({}),
+            json!({
+                "version": 2,
+                "run_digest": dig1,
+                "scientific_outcome": "supported",
+                "outcome_consistent": true,
+                "observed_receipts": 1,
+                "checks": {"validation_split": true, "baseline_fairness": true, "seeds": true, "uncertainty": true},
+                "verification_basis": "reported_observation_consistency/v1",
+            }),
+            json!({
+                "version": 1,
+                "run_digest": "short",
+                "scientific_outcome": "supported",
+                "outcome_consistent": true,
+                "observed_receipts": 1,
+                "checks": {"validation_split": true, "baseline_fairness": true, "seeds": true, "uncertainty": true},
+                "verification_basis": "reported_observation_consistency/v1",
+            }),
+            json!({
+                "version": 1,
+                "run_digest": dig1,
+                "scientific_outcome": "supported",
+                "outcome_consistent": true,
+                "observed_receipts": -1,
+                "checks": {"validation_split": true, "baseline_fairness": true, "seeds": true, "uncertainty": true},
+                "verification_basis": "reported_observation_consistency/v1",
+            }),
+        ] {
+            let err = normalize_receipt_evidence(&bad).unwrap_err();
+            assert_eq!(err.message, "Invalid Research complete receipt evidence");
+        }
+    }
+}

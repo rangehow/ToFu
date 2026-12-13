@@ -312,3 +312,180 @@ impl HealthTable {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_failure_and_target_map_each_fault_to_its_narrowest_scope() {
+        assert_eq!(
+            classify_failure(Some(429), "subscription_quota_exhausted"),
+            "subscription_account"
+        );
+        assert_eq!(classify_failure(Some(404), "unknown"), "deployment");
+        assert_eq!(classify_failure(None, "MODEL_NOT_FOUND"), "deployment");
+        assert_eq!(classify_failure(Some(401), "anything"), "credential");
+        assert_eq!(classify_failure(Some(402), ""), "credential");
+        assert_eq!(
+            classify_failure(None, CREDENTIAL_SOURCE_UNAVAILABLE),
+            "credential"
+        );
+        assert_eq!(
+            classify_failure(Some(403), "forbidden"),
+            "credential_deployment"
+        );
+        assert_eq!(
+            classify_failure(None, "model_entitlement_denied"),
+            "credential_deployment"
+        );
+        assert_eq!(classify_failure(None, "tls_error"), "connection");
+        assert_eq!(classify_failure(None, "stream_idle_timeout"), "connection");
+        assert_eq!(classify_failure(Some(500), "upstream_500"), "deployment");
+
+        // Subscription failure with account_id scopes to subscription_account; without falls back to credential.
+        assert_eq!(
+            target_for_failure(
+                "openai_codex",
+                "dep-1",
+                "conn-1",
+                "cred-1",
+                "acct-1",
+                Some(429),
+                "subscription_quota_exhausted"
+            ),
+            HealthTarget::new("subscription_account", "acct-1", "openai_codex")
+        );
+        assert_eq!(
+            target_for_failure(
+                "openai_codex",
+                "dep-1",
+                "conn-1",
+                "cred-1",
+                "",
+                Some(429),
+                "subscription_quota_exhausted"
+            ),
+            HealthTarget::new("credential", "cred-1", "")
+        );
+        assert_eq!(
+            target_for_failure("p", "dep-1", "conn-1", "cred-1", "", Some(403), ""),
+            HealthTarget::new("credential_deployment", "cred-1", "dep-1")
+        );
+        assert_eq!(
+            target_for_failure(
+                "p",
+                "dep-1",
+                "conn-1",
+                "cred-1",
+                "",
+                None,
+                "connect_timeout"
+            ),
+            HealthTarget::new("connection", "conn-1", "")
+        );
+    }
+
+    #[test]
+    fn health_table_backoff_active_cooldown_dedup_pruning_and_recovery_are_deterministic() {
+        // Bounds clamp max_entries to [64, 16384] and ttl_seconds to [60, 86400].
+        let clamped_low = HealthTable::new(1, 5.0);
+        assert_eq!(clamped_low.max_entries, 64);
+        assert_eq!(clamped_low.ttl_seconds, 60.0);
+        let clamped_high = HealthTable::new(999_999, 999_999.0);
+        assert_eq!(clamped_high.max_entries, 16_384);
+        assert_eq!(clamped_high.ttl_seconds, 86_400.0);
+
+        let mut table = HealthTable::new(64, 1800.0);
+        let dep = HealthTarget::new("deployment", "dep-1", "");
+        let conn = HealthTarget::new("connection", "conn-1", "");
+
+        // First deployment failure sets 60s cooldown (1000..1060).
+        table.record_failure(dep.clone(), "upstream_502", None, 1000.0);
+        assert!(table.target_unavailable(&dep, 1000.0));
+        assert!(table.target_unavailable(&dep, 1059.9));
+        assert!(!table.target_unavailable(&dep, 1060.0));
+
+        // Repeat failure while still inside active cooldown (without explicit override) does NOT double-increment failures.
+        table.record_failure(dep.clone(), "ignored_duplicate", None, 1020.0);
+        let snap1 = table.snapshot(10, 1020.0);
+        assert_eq!(snap1["entries"][0]["failures"], 1);
+        assert_eq!(snap1["entries"][0]["reason"], "upstream_502");
+        assert_eq!(snap1["entries"][0]["cooldown_remaining"], 40.0);
+
+        // Once cooldown has elapsed, a second failure increments failures to 2 and doubles backoff to 120s.
+        table.record_failure(dep.clone(), "upstream_503", None, 1070.0);
+        let snap2 = table.snapshot(10, 1070.0);
+        assert_eq!(snap2["entries"][0]["failures"], 2);
+        assert_eq!(snap2["entries"][0]["reason"], "upstream_503");
+        assert_eq!(snap2["entries"][0]["cooldown_remaining"], 120.0);
+
+        // Explicit cooldown overrides backoff even while currently unavailable, capped at ttl_seconds.
+        table.record_failure(dep.clone(), "retry_after", Some(9999.0), 1080.0);
+        let snap3 = table.snapshot(10, 1080.0);
+        assert_eq!(snap3["entries"][0]["failures"], 3);
+        assert_eq!(snap3["entries"][0]["cooldown_remaining"], 1800.0);
+
+        // Connection failure + deployment failure combine penalty and reasons in candidate_state.
+        table.record_failure(conn.clone(), "connect_timeout", None, 1080.0);
+        let (unavail, penalty, reasons) =
+            table.candidate_state("prov", "dep-1", "conn-1", "cred-1", "acct-1", 1090.0);
+        assert!(unavail);
+        assert_eq!(penalty, 4.0);
+        assert_eq!(
+            reasons,
+            vec![
+                "deployment:retry_after".to_owned(),
+                "connection:connect_timeout".to_owned()
+            ]
+        );
+
+        // clear_failure respects reason_prefix.
+        assert!(!table.clear_failure(&conn, "tls_"));
+        assert!(table.clear_failure(&conn, "connect_"));
+        assert!(!table.target_unavailable(&conn, 1090.0));
+
+        // record_success clears all scopes for the candidate (including subscription_account).
+        let sub = HealthTarget::new("subscription_account", "acct-1", "prov");
+        table.record_failure(sub.clone(), "quota", Some(300.0), 1090.0);
+        table.record_success("prov", "dep-1", "conn-1", "cred-1", "acct-1");
+        let (unavail_after, penalty_after, reasons_after) =
+            table.candidate_state("prov", "dep-1", "conn-1", "cred-1", "acct-1", 1095.0);
+        assert!(!unavail_after);
+        assert_eq!(penalty_after, 0.0);
+        assert!(reasons_after.is_empty());
+        assert!(!table.target_unavailable(&sub, 1095.0));
+    }
+
+    #[test]
+    fn health_table_evicts_lru_over_capacity_and_prunes_expired_entries() {
+        let mut table = HealthTable::new(64, 100.0);
+        // Insert 70 distinct deployments at t=100..170; oldest 6 (dep-0..dep-5) must be evicted.
+        for i in 0..70 {
+            table.record_failure(
+                HealthTarget::new("deployment", format!("dep-{i}"), ""),
+                "",
+                Some(10.0),
+                100.0 + i as f64,
+            );
+        }
+        let snap = table.snapshot(256, 169.0);
+        assert_eq!(snap["count"], 64);
+        assert_eq!(snap["capacity"], 64);
+        // Empty reason normalized to "failure".
+        assert_eq!(snap["entries"][0]["entity_id"], "dep-6");
+        assert_eq!(snap["entries"][0]["reason"], "failure");
+
+        // Snapshot limit returns the newest N entries.
+        let tail = table.snapshot(2, 169.0);
+        let tail_rows = tail["entries"].as_array().unwrap();
+        assert_eq!(tail_rows.len(), 2);
+        assert_eq!(tail_rows[0]["entity_id"], "dep-68");
+        assert_eq!(tail_rows[1]["entity_id"], "dep-69");
+
+        // Advancing time past expires_at (100 + 69 + 100 = 269) prunes everything.
+        let expired_snap = table.snapshot(10, 300.0);
+        assert_eq!(expired_snap["count"], 0);
+        assert_eq!(expired_snap["pruned"], 64);
+    }
+}

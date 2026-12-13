@@ -605,9 +605,15 @@ fn acceptance_13_results_are_traceable() {
 /// 14. The deployed project protocol, local tools and model location still line up.
 #[test]
 fn acceptance_14_existing_owners_still_match() {
-    // The Rust native adapter must use the deployed node command names.
-    let node_commands = std::fs::read_to_string("../tofu-node/src/commands/mod.rs")
-        .expect("tofu-node command dispatcher must exist");
+    // The Rust native adapter command names and permission tiers must match the
+    // authoritative desktop_node_v1 contract table (never grep raw `.rs` source).
+    let contract: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../contracts/desktop_node_v1.schema.json"
+    ))
+    .expect("desktop_node_v1.schema.json must be valid JSON");
+    let command_tiers = contract["x-command-tiers"]
+        .as_object()
+        .expect("desktop_node_v1 contract must declare x-command-tiers");
     for operation in [
         WorkspaceOperation::ListDir,
         WorkspaceOperation::ReadFiles,
@@ -619,9 +625,14 @@ fn acceptance_14_existing_owners_still_match() {
         WorkspaceOperation::RunCommand,
     ] {
         let name = command_name(operation);
-        assert!(
-            node_commands.contains(name),
-            "deployed node command dispatcher no longer mentions {name}"
+        let contract_tier = command_tiers
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| panic!("desktop_node_v1 x-command-tiers missing command {name}"));
+        assert_eq!(
+            contract_tier,
+            required_tier(operation),
+            "tier mismatch between desktop_node_v1 contract and native adapter for {name}"
         );
     }
 

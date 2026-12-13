@@ -13,7 +13,7 @@ import type { ProjectDispatchRequest, ProjectDispatchRetry, ProjectDispatchRevok
   ProjectDispatchReviewRequest, ProjectDispatchPublishRequest, ProjectDispatchView,
   ProjectDispatchPage, ProjectDispatchListQuery,
   CoordinatorUsageState } from '../project-dispatch.generated';
-import type { RouterOfficeFacts, RouterOwnerQuestionConfirmation, RouterOwnerQuestionConfirmRequest } from '../router.generated';
+import type { RouterOfficeFacts, RouterOfficePayroll, RouterOwnerQuestionConfirmation, RouterOwnerQuestionConfirmRequest } from '../router.generated';
 import type { ResourceCharter, ResourceCharterPatchPayload } from '../../features/devices/hub-model';
 // Bound read-only navigation demand; writes keep their own acknowledgement policy.
 const COORDINATION_READ_TIMEOUT_MS = 12_000;
@@ -345,6 +345,13 @@ export function createProjectEndpoints(ports: EndpointPorts) {
     // 2026-11-13), and abandoning it discards that work; the caller's signal cancels it.
     routerOffice: (signal?: AbortSignal) =>
       get<RouterOfficeFacts>('/api/v4/router/office', { signal, onError: 'throw' }),
+    // Owner-scoped daily project & staff spend priced through the shared cost engine.
+    routerOfficePayroll: (date?: string, signal?: AbortSignal) =>
+      get<RouterOfficePayroll>('/api/v4/router/office/payroll', {
+        query: date ? { date } : {},
+        signal,
+        onError: 'throw',
+      }),
     // The owner settles a non-blocking owner question on its stated default (docs/ROUTER.md R10);
     // nothing reaches the lead.
     confirmOwnerQuestionDefault: (body: RouterOwnerQuestionConfirmRequest) =>

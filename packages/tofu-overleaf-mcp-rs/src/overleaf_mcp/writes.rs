@@ -381,12 +381,39 @@ pub fn server_format_error(payload: &Value) -> RpcResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct ScopedDir(PathBuf);
+
+    impl ScopedDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tofu-overleaf-writes-{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir).expect("create tempdir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScopedDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).ok();
+        }
+    }
 
     #[test]
-    fn write_path_blocks_traversal_git_and_drive_letters() {
+    fn write_path_blocks_traversal_git_control_chars_and_drive_letters() {
         assert_eq!(
-            validate_write_path_str("chapters/a.tex").unwrap(),
+            validate_write_path_str("chapters/./a.tex").unwrap(),
             "chapters/a.tex"
+        );
+        assert_eq!(
+            writes_validate_path(&json!({"value": "sections/intro.tex"})).unwrap(),
+            json!("sections/intro.tex")
         );
         for bad in [
             "../main.tex",
@@ -395,14 +422,103 @@ mod tests {
             "a/.GIT/config",
             "a\\main.tex",
             "C:foo.tex",
+            "a\nb.tex",
             ".",
             "",
+            &"a".repeat(1025),
         ] {
-            assert!(
-                validate_write_path_str(bad).is_err(),
-                "expected err for {bad}"
-            );
+            let err = validate_write_path_str(bad).unwrap_err();
+            assert_eq!(err.error_type, "WriteError", "bad path {bad}");
+            assert_eq!(err.message, "write_path_invalid", "bad path {bad}");
         }
+    }
+
+    #[test]
+    fn validates_write_invocations_augments_tools_and_builds_server_descriptors() {
+        let proj = "a".repeat(24);
+        let req_id = "b".repeat(32);
+
+        // Valid rewrite_file invocation strips control field and normalizes path.
+        let invoked = writes_validate_invoke(&json!({
+            "name": "rewrite_file",
+            "arguments": {
+                "project_id": proj,
+                "file_path": "./chapters/sec1.tex",
+                "content": "\\section{Intro}",
+                "tofu_write_receipt": {"owner_user_id": 7, "request_id": req_id}
+            }
+        }))
+        .unwrap();
+        assert_eq!(invoked["path"], "chapters/sec1.tex");
+        assert_eq!(invoked["action"], "written");
+        assert_eq!(invoked["owner_user_id"], 7);
+        assert_eq!(invoked["request_id"], req_id);
+        assert!(invoked["args"].get("tofu_write_receipt").is_none());
+
+        // Unknown write tool fails with git_tool_invalid.
+        let unknown_tool = writes_validate_invoke(&json!({
+            "name": "delete_everything",
+            "arguments": {"project_id": proj, "file_path": "main.tex"}
+        }))
+        .unwrap_err();
+        assert_eq!(unknown_tool.message, "git_tool_invalid");
+
+        // upload_file validates source file existence & size.
+        let dir = ScopedDir::new("upload");
+        let fig = dir.0.join("fig.png");
+        fs::write(&fig, b"png-bytes").unwrap();
+        let uploaded = writes_validate_invoke(&json!({
+            "name": "upload_file",
+            "cwd": dir.0.to_string_lossy(),
+            "arguments": {
+                "project_id": proj,
+                "file_path": "figures/fig.png",
+                "source_path": "fig.png"
+            }
+        }))
+        .unwrap();
+        assert_eq!(uploaded["path"], "figures/fig.png");
+
+        let missing_src = writes_validate_invoke(&json!({
+            "name": "upload_file",
+            "cwd": dir.0.to_string_lossy(),
+            "arguments": {
+                "project_id": proj,
+                "file_path": "figures/missing.png",
+                "source_path": "missing.png"
+            }
+        }))
+        .unwrap_err();
+        assert_eq!(missing_src.message, "write_file_limit");
+
+        // Tool augmentation only mutates declared write tools.
+        let aug_write = writes_augment_tool(&json!({
+            "name": "rewrite_file",
+            "input_schema": {"type": "object", "properties": {"project_id": {"type": "string"}}},
+            "meta": {}
+        }))
+        .unwrap();
+        assert_eq!(aug_write["augmented"], json!(true));
+        assert!(aug_write["input_schema"]["properties"]
+            .get("tofu_write_receipt")
+            .is_some());
+        assert_eq!(
+            aug_write["meta"]["tofu/project-file-receipts"]["source"],
+            json!("overleaf")
+        );
+
+        let aug_read = writes_augment_tool(&json!({"name": "read_file"})).unwrap();
+        assert_eq!(aug_read, json!({"augmented": false}));
+
+        // Server helpers.
+        let specs = server_export_tool_specs(&json!({})).unwrap();
+        assert_eq!(specs.as_array().unwrap().len(), 3);
+        assert_eq!(
+            server_parse_origins(&json!({"raw": " https://a.test , , https://b.test "})).unwrap(),
+            json!(["https://a.test", "https://b.test"])
+        );
+        let def = writes_definition(&json!({"name": "OverleafWriteControlV1"})).unwrap();
+        assert_eq!(def["type"], json!("object"));
     }
 
     #[test]
@@ -417,6 +533,7 @@ mod tests {
         .unwrap();
         assert_eq!(entry["changeId"].as_str().unwrap().len(), 32);
 
+        let long_output = "x".repeat(5000);
         let receipt = writes_finalize_receipt(&json!({
             "proof": {
                 "file_receipts_version": 1,
@@ -427,10 +544,21 @@ mod tests {
                 "source_revision": "f".repeat(40),
                 "file_changes": [entry]
             },
-            "output": "ok"
+            "output": long_output
         }))
         .unwrap();
-        assert_eq!(receipt["output"], "ok");
+        assert_eq!(receipt["output"].as_str().unwrap().len(), 4096);
+
+        assert_eq!(
+            writes_finalize_receipt(&json!({})).unwrap_err().message,
+            "write_push_unconfirmed"
+        );
+        assert_eq!(
+            writes_finalize_receipt(&json!({"proof": {"invalid": true}}))
+                .unwrap_err()
+                .message,
+            "write_receipt_invalid"
+        );
     }
 
     #[test]
@@ -453,5 +581,14 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(read_out["text"], "Error: git_timeout");
+
+        let export_out = server_format_error(&json!({
+            "kind": "unexpected",
+            "file_write": false,
+            "git_operation": false
+        }))
+        .unwrap();
+        assert_eq!(export_out["code"], "export_unavailable");
+        assert_eq!(export_out["log_kind"], "export");
     }
 }

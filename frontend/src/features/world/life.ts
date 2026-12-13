@@ -8,9 +8,10 @@
  * Every motion is a pure function of time and a per-person phase, so reduced motion simply draws time zero.
  * Pure drawing plus a small particle list; entry points: STATUS_COLOR, glow, nameTag, tagBox, tagLabels, packLines,
  * thinking, alarmRing, steam, createParticles. */
-import { POD_COLUMNS, SEAT_PITCH, TAG_FONT, TAG_GAP, TAG_LEAD_PILL, TAG_MIN_PX, TAG_PILL } from './layout';
+import { POD_COLUMNS, SEAT_PITCH, TAG_FONT, TAG_GAP, TAG_LEAD_PILL, TAG_MIN_PX, TAG_PILL, type Rect } from './layout';
 import { rr, type Ctx } from './paint';
 import { fitLabel } from './label-fit';
+import type { WageTier } from './payroll';
 
 export type Status = 'working' | 'waiting' | 'idle' | 'decision' | 'exception' | 'delivering';
 /** Status lights. Decision amber, exception red and deliverable gold are the art's reserved signal hues. */
@@ -223,11 +224,184 @@ export function steam(ctx: Ctx, x: number, y: number, t: number) {
 }
 
 interface Particle { x: number; y: number; vx: number; vy: number; spin: number; turn: number; color: string; age: number; life: number }
+interface FloatPop { x: number; y: number; text: string; age: number; life: number }
 const CONFETTI = ['#E8B04A', '#5fd37a', '#7cc4ff', '#ff8fb1', '#fbf1da', '#b48cff'];
 
-/** Confetti bursts when a delivery lands; stepped with the scene. */
+/** Real daily salary envelope / gold coin stack placed on a Lead's desk corner. */
+export function drawWageStack(ctx: Ctx, x: number, y: number, tier: WageTier, light: boolean) {
+  if (tier <= 0) return;
+  const base = ctx.globalAlpha;
+  ctx.fillStyle = light ? 'rgba(58, 34, 14, 0.22)' : 'rgba(0, 0, 0, 0.35)';
+  ctx.beginPath(); ctx.ellipse(x + 6, y + 6.5, 7.5, 2.4, 0, 0, Math.PI * 2); ctx.fill();
+  // Tier 1: crisp cream salary envelope with brass wax seal.
+  if (tier === 1) {
+    rr(ctx, x, y, 12, 8, 1.5);
+    ctx.fillStyle = '#f8efd8'; ctx.fill();
+    ctx.strokeStyle = INK; ctx.lineWidth = 0.8; ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x + 0.8, y + 0.8); ctx.lineTo(x + 6, y + 4.4); ctx.lineTo(x + 11.2, y + 0.8);
+    ctx.strokeStyle = '#b9935a'; ctx.lineWidth = 0.7; ctx.stroke();
+    ctx.fillStyle = '#e8b04a'; ctx.beginPath(); ctx.arc(x + 6, y + 4.4, 1.6, 0, Math.PI * 2); ctx.fill();
+    ctx.globalAlpha = base;
+    return;
+  }
+  const drawCoinColumn = (cx: number, cy: number, coins: number) => {
+    for (let i = 0; i < coins; i += 1) {
+      const oy = cy - i * 2.1;
+      ctx.fillStyle = '#c88c28';
+      ctx.beginPath(); ctx.ellipse(cx, oy + 1, 4.2, 1.9, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = i === coins - 1 ? '#f8d675' : '#e8b04a';
+      ctx.beginPath(); ctx.ellipse(cx, oy, 4.2, 1.8, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = INK; ctx.lineWidth = 0.55; ctx.stroke();
+    }
+  };
+  if (tier === 2) {
+    drawCoinColumn(x + 5, y + 4.5, 3);
+  } else if (tier === 3) {
+    drawCoinColumn(x + 3.5, y + 5, 4);
+    drawCoinColumn(x + 9.5, y + 5.5, 3);
+  } else {
+    // Tier 4 (>= ¥50): brass coin tray + gold bars.
+    rr(ctx, x - 2, y + 1, 16, 7.5, 2);
+    ctx.fillStyle = '#5a3a22'; ctx.fill();
+    ctx.strokeStyle = INK; ctx.lineWidth = 0.75; ctx.stroke();
+    drawCoinColumn(x + 2.5, y + 4.5, 5);
+    drawCoinColumn(x + 9.5, y + 5, 4);
+    rr(ctx, x + 5.5, y - 4, 8, 4.2, 1);
+    ctx.fillStyle = '#f8d675'; ctx.fill();
+    ctx.strokeStyle = '#9a6816'; ctx.lineWidth = 0.6; ctx.stroke();
+  }
+  ctx.globalAlpha = base;
+}
+
+/** Orbiting micro-agent orbs + compact badge for a conversation running active swarm sub-agents. */
+export function drawSwarmOrbs(ctx: Ctx, x: number, y: number, running: number, queued: number, t: number, family: string) {
+  const total = running + queued;
+  if (total <= 0) return;
+  const base = ctx.globalAlpha;
+  const shown = Math.min(total, 4);
+  for (let i = 0; i < shown; i += 1) {
+    const angle = (t * 0.0024) + (i * Math.PI * 2) / shown;
+    const ox = x + Math.cos(angle) * 14;
+    const oy = y + Math.sin(angle) * 5.2;
+    ctx.fillStyle = i < running ? '#5fd37a' : '#9aa7ff';
+    ctx.globalAlpha = base * (0.65 + 0.35 * Math.sin(angle));
+    ctx.beginPath(); ctx.arc(ox, oy, 2.2, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = INK; ctx.lineWidth = 0.55; ctx.stroke();
+  }
+  ctx.globalAlpha = base;
+  const label = `⚡${total}`;
+  ctx.font = `700 8px ${family}`;
+  const w = Math.max(16, ctx.measureText(label).width + 6);
+  rr(ctx, x - w / 2, y - 11, w, 10.5, 5.2);
+  ctx.fillStyle = '#251c16'; ctx.fill();
+  ctx.strokeStyle = running > 0 ? '#5fd37a' : '#9aa7ff'; ctx.lineWidth = 0.85; ctx.stroke();
+  ctx.fillStyle = CREAM; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(label, x, y - 5.5);
+  ctx.globalAlpha = base;
+}
+
+/** Miniature terminal ">_" badge when a conversation has live background shell commands. */
+export function drawTerminalBadge(ctx: Ctx, x: number, y: number, count: number, t: number, family: string) {
+  if (count <= 0) return;
+  const base = ctx.globalAlpha;
+  const label = count > 1 ? `>_${count}` : '>_';
+  ctx.font = `700 7.5px ${family}`;
+  const w = Math.max(15, ctx.measureText(label).width + 6);
+  rr(ctx, x - w / 2, y - 5, w, 10, 2.5);
+  ctx.fillStyle = '#181c22'; ctx.fill();
+  ctx.strokeStyle = '#68d391'; ctx.lineWidth = 0.8; ctx.stroke();
+  const blink = !t || Math.floor(t / 450) % 2 === 0;
+  ctx.fillStyle = blink ? '#7ee787' : '#4fa36b';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(label, x, y + 0.2);
+  ctx.globalAlpha = base;
+}
+
+/** Compact live mini-Kanban panel drawn on a project room's back wall when real tasks exist. */
+export function drawRoomBoard(ctx: Ctx, zone: Rect, tasks: ReadonlyArray<{ status: string }>, daylight: boolean) {
+  if (!tasks.length || zone.w < 230) return;
+  const bw = 42, bh = 22;
+  const x = zone.x + zone.w - 84;
+  const y = zone.y + 7;
+  ctx.fillStyle = daylight ? 'rgba(58, 34, 14, 0.16)' : 'rgba(0, 0, 0, 0.28)';
+  rr(ctx, x + 1, y + 1.5, bw, bh, 2.5); ctx.fill();
+  ctx.fillStyle = daylight ? '#fcf7ec' : '#e7dfd0';
+  rr(ctx, x, y, bw, bh, 2.5); ctx.fill();
+  ctx.strokeStyle = '#5a402e'; ctx.lineWidth = 1; ctx.stroke();
+  const cols = 6, rows = 3;
+  const shown = tasks.slice(0, cols * rows);
+  const padX = 3.5, padY = 3.5, cell = 4.6, gap = 1.4;
+  shown.forEach((task, index) => {
+    const cx = x + padX + (index % cols) * (cell + gap);
+    const cy = y + padY + Math.floor(index / cols) * (cell + gap);
+    ctx.fillStyle = task.status === 'completed' ? '#5fd37a'
+      : task.status === 'in_progress' ? '#6aa6e8'
+      : task.status === 'blocked' ? '#e5534b' : '#e0c78d';
+    ctx.fillRect(cx, cy, cell, cell);
+  });
+}
+
+/** Walnut-and-brass Company Payroll Wall Board inside the Owner's Office. */
+export function drawPayrollWallBoard(
+  ctx: Ctx,
+  rect: Rect,
+  title: string,
+  amount: string,
+  sub: string,
+  family: string,
+  daylight: boolean,
+  hovered: boolean,
+) {
+  const { x, y, w, h } = rect;
+  ctx.fillStyle = daylight ? 'rgba(58, 34, 14, 0.20)' : 'rgba(0, 0, 0, 0.36)';
+  rr(ctx, x + 1, y + 2, w, h, 4.5); ctx.fill();
+  ctx.fillStyle = '#2c2017';
+  rr(ctx, x, y, w, h, 4.5); ctx.fill();
+  ctx.strokeStyle = hovered ? '#f5ca6f' : 'rgba(232, 176, 74, 0.55)';
+  ctx.lineWidth = hovered ? 1.5 : 1;
+  ctx.stroke();
+  ctx.fillStyle = '#e8b04a';
+  rr(ctx, x + 4, y + 4, 2.5, h - 8, 1.2); ctx.fill();
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.font = `600 7.5px ${family}`;
+  ctx.fillStyle = '#deccb1';
+  ctx.fillText(title, x + 10, y + 10);
+  ctx.font = `750 11px ${family}`;
+  ctx.fillStyle = '#f8d675';
+  ctx.fillText(amount, x + 10, y + 23);
+  if (sub) {
+    ctx.font = `500 7px ${family}`;
+    ctx.fillStyle = '#95ce8c';
+    ctx.fillText(sub, x + 10, y + 34);
+  }
+}
+
+/** Calm security radar / live signal counter on the Watchdog station desk. */
+export function drawWatchdogMonitor(ctx: Ctx, station: Rect, signals: number, t: number, family: string) {
+  const cx = station.x + 22, cy = station.y + 62;
+  ctx.fillStyle = '#18212b';
+  ctx.beginPath(); ctx.arc(cx, cy, 8.5, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = signals > 0 ? '#f4b740' : '#5fd37a';
+  ctx.lineWidth = 1.1; ctx.stroke();
+  if (signals <= 0) {
+    const angle = (t * 0.0022) % (Math.PI * 2);
+    ctx.strokeStyle = 'rgba(95, 211, 122, 0.8)';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(angle) * 6.5, cy + Math.sin(angle) * 6.5); ctx.stroke();
+    ctx.fillStyle = '#5fd37a';
+    ctx.beginPath(); ctx.arc(cx, cy, 1.4, 0, Math.PI * 2); ctx.fill();
+  } else {
+    ctx.font = `700 8px ${family}`;
+    ctx.fillStyle = '#f4b740';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(signals > 99 ? '99+' : String(signals), cx, cy + 0.5);
+  }
+}
+
+/** Confetti bursts when a delivery lands + rising "+¥" coin receipts when payroll advances; stepped with the scene. */
 export function createParticles() {
   let list: Particle[] = [];
+  let pops: FloatPop[] = [];
   let seed = 1;
   const random = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
   return {
@@ -238,6 +412,9 @@ export function createParticles() {
           color: CONFETTI[i % CONFETTI.length], age: 0, life: 1300 + random() * 700 });
       }
     },
+    popWage(x: number, y: number, text: string) {
+      pops.push({ x, y, text, age: 0, life: 1600 });
+    },
     step(dt: number) {
       const s = dt / 1000;
       for (const p of list) {
@@ -245,10 +422,15 @@ export function createParticles() {
         p.vy += 260 * s; p.vx *= Math.pow(0.35, s); p.vy *= Math.pow(0.6, s); p.spin += p.turn * s;
         p.x += p.vx * s; p.y += p.vy * s;
       }
-      list = list.filter(p => p.age < p.life);
+      if (list.length) list = list.filter(p => p.age < p.life);
+      for (const pop of pops) {
+        pop.age += dt;
+        pop.y -= 18 * s;
+      }
+      if (pops.length) pops = pops.filter(pop => pop.age < pop.life);
     },
-    get busy() { return list.length > 0; },
-    draw(ctx: Ctx) {
+    get busy() { return list.length > 0 || pops.length > 0; },
+    draw(ctx: Ctx, family = 'sans-serif') {
       const base = ctx.globalAlpha;
       for (const p of list) {
         ctx.globalAlpha = base * Math.min(1, (p.life - p.age) / 400);
@@ -256,8 +438,23 @@ export function createParticles() {
         const w = 4.6 * Math.abs(Math.cos(p.spin)) + 0.8;
         ctx.fillRect(p.x - w / 2, p.y - 1.6, w, 3.2);
       }
+      if (pops.length) {
+        ctx.font = `750 10px ${family}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        for (const pop of pops) {
+          const alpha = Math.min(1, pop.age / 160) * Math.min(1, (pop.life - pop.age) / 450);
+          ctx.globalAlpha = base * alpha;
+          const tw = ctx.measureText(pop.text).width + 10;
+          rr(ctx, pop.x - tw / 2, pop.y - 7, tw, 14, 7);
+          ctx.fillStyle = '#281d15'; ctx.fill();
+          ctx.strokeStyle = '#f5ca6f'; ctx.lineWidth = 0.9; ctx.stroke();
+          ctx.fillStyle = '#f8d675';
+          ctx.fillText(pop.text, pop.x, pop.y + 0.5);
+        }
+      }
       ctx.globalAlpha = base;
     },
-    clear() { list = []; },
+    clear() { list = []; pops = []; },
   };
 }

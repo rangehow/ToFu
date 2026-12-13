@@ -222,6 +222,8 @@ run_builder() { # fixture-dir label [builder args...] -> sets BUILD_RC, BUILD_OU
                 --project "$dir/project" --release-root "$dir/project/data/releases" "$@" 2>"$BUILD_ERR"
     )" || BUILD_RC=$?
     BUILD_RECEIPT="$(printf '%s\n' "$BUILD_OUT" | tail -1)"
+    printf '%s\n' "$BUILD_OUT" > "$dir/build.out"
+    cat "$BUILD_ERR" "$dir/build.out" > "$dir/build.all" 2>/dev/null || : > "$dir/build.all"
 }
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -284,8 +286,12 @@ esac
 # case 2c: the builder says so on stderr. A moved build is still a build (its
 # bytes are worth inspecting), so it writes the receipt — but never silently.
 printf '\n== case 2c: the builder says out loud that the source moved ==\n'
-assert_contains "$(cat "$CASE2/build.log" 2>/dev/null)" "moved" \
+assert_contains "$(tr 'A-Z' 'a-z' < "$CASE2/build.all" 2>/dev/null)" "moved during this build" \
     "case 2c: the build log names the source movement"
+assert_contains "$(cat "$CASE2/build.all" 2>/dev/null)" "$REV2A" \
+    "case 2c: the build log names the revision the build started from"
+assert_contains "$(cat "$CASE2/build.all" 2>/dev/null)" "$REV2B" \
+    "case 2c: the build log names the revision that landed while it compiled"
 
 # ════════════════════════════════════════════════════════════════════════════
 # case 3: --no-build re-measures an existing build and reports both readings

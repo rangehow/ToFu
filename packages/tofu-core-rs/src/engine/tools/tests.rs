@@ -2536,3 +2536,254 @@ fn execute_program_publishes_synthetic_parent_and_children() {
     );
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn apply_patch_disambiguates_duplicate_hunks_handles_drift_and_rolls_back_on_partial_failure() {
+    let ws = temp_workspace("apply-patch-upgraded");
+    let mutex = FileEditMutex::new();
+
+    // 1. Duplicate code blocks separated by filler lines:
+    //    Block 1 around line 3, Block 2 around line 50.
+    let mut lines = vec![
+        "// header".to_owned(),
+        "fn first() {".to_owned(),
+        "    let x = 1;".to_owned(),
+        "    let y = 2;".to_owned(),
+        "    x + y".to_owned(),
+        "}".to_owned(),
+    ];
+    for n in 7..49 {
+        lines.push(format!("// filler line {n}"));
+    }
+    lines.push("fn second() {".to_owned());
+    lines.push("    let x = 1;".to_owned());
+    lines.push("    let y = 2;".to_owned());
+    lines.push("    x + y".to_owned());
+    lines.push("}".to_owned());
+    let dup_file = ws.join("dup.rs");
+    fs::write(&dup_file, format!("{}\n", lines.join("\n"))).unwrap();
+
+    // Without a numeric line anchor (`@@ @@`), duplicate hunk MUST be refused as ambiguous!
+    let ambiguous_patch = "\
+--- a/dup.rs
++++ b/dup.rs
+@@ @@
+     let x = 1;
+-    let y = 2;
++    let y = 99;
+     x + y
+";
+    let (amb_out, amb_err) =
+        fs_ops::tool_apply_patch(&ws, &mutex, &json!({"patch": ambiguous_patch}));
+    assert!(
+        amb_err,
+        "duplicate hunk without line anchor must refuse: {amb_out}"
+    );
+    assert!(amb_out.contains("ambiguous"), "{amb_out}");
+
+    // With `@@ -50,3 +50,3 @@`, MUST patch ONLY the second occurrence around line 50!
+    let anchored_patch = "\
+--- a/dup.rs
++++ b/dup.rs
+@@ -50,3 +50,3 @@
+     let x = 1;
+-    let y = 2;
++    let y = 99;
+     x + y
+";
+    let (ok_out, ok_err) = fs_ops::tool_apply_patch(&ws, &mutex, &json!({"patch": anchored_patch}));
+    assert!(!ok_err, "{ok_out}");
+    let after_dup = fs::read_to_string(&dup_file).unwrap();
+    let after_lines: Vec<&str> = after_dup.lines().collect();
+    assert_eq!(
+        after_lines[3], "    let y = 2;",
+        "first occurrence must stay untouched"
+    );
+    assert_eq!(
+        after_lines[50], "    let y = 99;",
+        "second occurrence around line 50 must be patched"
+    );
+
+    // 2. Whitespace & CRLF drift tolerance (preserves CRLF on disk).
+    let crlf_file = ws.join("win.rs");
+    fs::write(
+        &crlf_file,
+        "fn greet() {\r\n    let msg = \"hi\";   \r\n    println!(\"{msg}\");\r\n}\r\n",
+    )
+    .unwrap();
+    let drift_patch = "\
+--- a/win.rs
++++ b/win.rs
+@@ -1,4 +1,4 @@
+ fn greet() {
+-    let msg = \"hi\";
++    let msg = \"hello\";
+     println!(\"{msg}\");
+ }
+";
+    let (drift_out, drift_err) =
+        fs_ops::tool_apply_patch(&ws, &mutex, &json!({"patch": drift_patch}));
+    assert!(!drift_err, "{drift_out}");
+    let after_crlf = fs::read_to_string(&crlf_file).unwrap();
+    assert!(after_crlf.contains("\"hello\""), "{after_crlf:?}");
+    assert!(
+        after_crlf.contains("\r\n"),
+        "CRLF endings must be preserved: {after_crlf:?}"
+    );
+
+    // 3. Atomic multi-file rollback: file 1 succeeds, file 2 fails on write
+    //    because `blocker` is a regular file (parent create_dir_all/open fails with ENOTDIR).
+    let file1 = ws.join("first.txt");
+    fs::write(&file1, "alpha\nbeta\n").unwrap();
+    fs::write(ws.join("blocker"), "not a directory").unwrap();
+    let rollback_patch = "\
+--- a/first.txt
++++ b/first.txt
+@@ -1,2 +1,2 @@
+ alpha
+-beta
++BETA_MODIFIED
+--- /dev/null
++++ b/blocker/second.txt
+@@ -0,0 +1,1 @@
++cannot create under regular file
+";
+    let (rb_out, rb_err) = fs_ops::tool_apply_patch(&ws, &mutex, &json!({"patch": rollback_patch}));
+    assert!(
+        rb_err,
+        "second file write failure must return error: {rb_out}"
+    );
+    assert!(rb_out.contains("rolled back"), "{rb_out}");
+    assert_eq!(
+        fs::read_to_string(&file1).unwrap(),
+        "alpha\nbeta\n",
+        "file 1 must be rolled back to its exact original bytes"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn nested_agents_md_discovered_lazily_once_per_turn_across_read_edit_and_patch() {
+    let ws = temp_workspace("nested-agents");
+    fs::write(ws.join("AGENTS.md"), "ROOT_AGENT_RULE").unwrap();
+    fs::create_dir_all(ws.join("pkg/sub")).unwrap();
+    fs::write(ws.join("pkg/AGENTS.md"), "PKG_NESTED_RULE").unwrap();
+    fs::write(ws.join("pkg/sub/AGENTS.md"), "SUB_NESTED_RULE").unwrap();
+    fs::write(ws.join("pkg/sub/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+
+    fs::create_dir_all(ws.join("other")).unwrap();
+    fs::write(ws.join("other/AGENTS.md"), "OTHER_NESTED_RULE").unwrap();
+    fs::write(ws.join("other/mod.rs"), "pub fn o() -> i32 { 2 }\n").unwrap();
+
+    let port = ProductionToolPort::new(ws.clone(), 7, "t-nested-agents", None, None);
+    let cancel = CancelToken::new();
+
+    // First read_file inside `pkg/sub/lib.rs` emits both nested guides in root-to-leaf order
+    // and NEVER re-emits root `AGENTS.md`.
+    let ToolRun::Finished {
+        output: out1,
+        is_error: false,
+    } = port.run(
+        &ToolCall {
+            id: "r1".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "pkg/sub/lib.rs"}).to_string(),
+        },
+        &cancel,
+    )
+    else {
+        panic!("read_file failed");
+    };
+    assert!(
+        !out1.contains("ROOT_AGENT_RULE"),
+        "root AGENTS.md must stay in Layer 1 only: {out1}"
+    );
+    let pkg_pos = out1
+        .find("PKG_NESTED_RULE")
+        .expect("pkg/AGENTS.md discovered");
+    let sub_pos = out1
+        .find("SUB_NESTED_RULE")
+        .expect("pkg/sub/AGENTS.md discovered");
+    assert!(
+        pkg_pos < sub_pos,
+        "parent nested guide must appear before child guide"
+    );
+
+    // Second read_file and subsequent edit_file do NOT re-emit already-seen guides.
+    let ToolRun::Finished {
+        output: out2,
+        is_error: false,
+    } = port.run(
+        &ToolCall {
+            id: "r2".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "pkg/sub/lib.rs"}).to_string(),
+        },
+        &cancel,
+    )
+    else {
+        panic!("second read_file failed");
+    };
+    assert!(
+        !out2.contains("PKG_NESTED_RULE"),
+        "must emit once per turn: {out2}"
+    );
+    assert!(
+        !out2.contains("SUB_NESTED_RULE"),
+        "must emit once per turn: {out2}"
+    );
+
+    let ToolRun::Finished {
+        output: out3,
+        is_error: false,
+    } = port.run(
+        &ToolCall {
+            id: "e1".into(),
+            name: "edit_file".into(),
+            arguments: json!({
+                "path": "pkg/sub/lib.rs",
+                "target": "1",
+                "replacement": "42"
+            })
+            .to_string(),
+        },
+        &cancel,
+    )
+    else {
+        panic!("edit_file failed");
+    };
+    assert!(
+        !out3.contains("SUB_NESTED_RULE"),
+        "already seen during read_file: {out3}"
+    );
+
+    // `apply_patch` touching unseen `other/mod.rs` surfaces `other/AGENTS.md` via `after_file_mutation`!
+    let patch = "\
+--- a/other/mod.rs
++++ b/other/mod.rs
+@@ -1,1 +1,1 @@
+-pub fn o() -> i32 { 2 }
++pub fn o() -> i32 { 3 }
+";
+    let ToolRun::Finished {
+        output: out4,
+        is_error: false,
+    } = port.run(
+        &ToolCall {
+            id: "p1".into(),
+            name: "apply_patch".into(),
+            arguments: json!({"patch": patch}).to_string(),
+        },
+        &cancel,
+    )
+    else {
+        panic!("apply_patch failed");
+    };
+    assert!(
+        out4.contains("OTHER_NESTED_RULE"),
+        "apply_patch must invoke unified after_file_mutation nested AGENTS.md discovery: {out4}"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+}

@@ -37,15 +37,37 @@ regenerate consumers.
    executable through Tool Search but do not consume wire bytes.
 2. Admission validates the call against the declared schema and the current
    role/policy. A schema failure is an admission error, not a tool effect.
-3. A mutating call commits a durable `tool_effect` intent before entry. The
+3. Speculative read-only execution during streaming stops at the first mutating
+   tool call in a round (strict write-barrier). Once the round settles into
+   admitted calls, `packages/tofu-core-rs/src/engine/session.rs` partitions them
+   into causal waves in declaration order: consecutive `ReadOnly` calls run
+   concurrently, consecutive file-mutating calls targeting disjoint canonical
+   paths run concurrently, and same-path conflicts or opaque mutating calls
+   introduce wave barriers while preserving exact declaration-order settlement.
+   `packages/tofu-core-rs/src/engine/tools/managed_file_write.rs` acquires the
+   per-path `FileEditMutex` before reading the preimage or computing the diff.
+4. A mutating call commits a durable `tool_effect` intent before entry. The
    effect owner executes once; an uncertain result is replayed from the
    receipt, never re-executed to "confirm".
-4. The result is normalized into one canonical envelope: model text, display
-   projections, structured metadata and any artifact/media references.
-5. Settlement publishes the canonical result and terminal round state. A
+5. All file-mutating tools (`managed_file_write`, `write_file`, `edit_file`,
+   `multi_edit`, and `apply_patch`) run one shared `after_file_mutation` hook in
+   `packages/tofu-core-rs/src/engine/tools/mod.rs` (post-edit LSP diagnostics,
+   JSON syntax checks, `IntegrationRadar`, non-blocking LSP warm-up, and lazy
+   once-per-turn nested `AGENTS.md` discovery). `apply_patch` in
+   `packages/tofu-core-rs/src/engine/tools/fs_ops.rs` uses `@@ -old_start,... @@`
+   line anchors to disambiguate duplicate hunks (refusing unanchored ambiguity),
+   falls back to `compute_diff` drift tolerance, and rolls back earlier files
+   atomically on multi-file failure.
+6. The result is normalized into one canonical envelope: model text, display
+   projections, structured metadata and any artifact/media references. Valid
+   images from MCP `/tool_result/image_contents` (`packages/tofu-core-rs/src/engine/tools/mcp.rs`)
+   and `browser_screenshot` (`packages/tofu-core-rs/src/engine/tools/browser.rs`)
+   are staged via `stage_tool_image` into the model vision pipeline with compact
+   text metadata.
+7. Settlement publishes the canonical result and terminal round state. A
    handler exception settles the round as an error and preserves the typed
    cause.
-6. Tool Search and `execute_tools` run the same admission, effect and
+8. Tool Search and `execute_tools` run the same admission, effect and
    settlement path; they are not a second executor.
 
 ## Visibility and authority
@@ -67,10 +89,29 @@ regenerate consumers.
 
 MCP client setup and plugin lifecycle are owned by `packages/tofu-mcp/` and the
 MCP routes. The tool engine sees only the admitted MCP tool descriptor and its
-canonical result. MCP tools are search-only (see Visibility and authority);
+canonical result: `packages/tofu-core-rs/src/engine/tools/mcp.rs` reads nested
+`/tool_result/is_error` accurately and stages decoded `/tool_result/image_contents`
+for vision inspection, while `packages/tofu-mcp/src/bridge.rs` prunes forgotten
+server reconnect locks. MCP tools are search-only (see Visibility and authority);
 the MCP owner never writes the model's wire `tools` array, a context block or a
 second registry. A server connect/disconnect changes the executable catalog,
 not the request prefix.
+
+## LSP, sandbox and project-rule boundaries
+
+- `packages/tofu-core-rs/src/engine/tools/lsp.rs` distinguishes server-initiated
+  JSON-RPC requests (`method` + `id`) from responses (`id` without `method`),
+  answers server requests cleanly without colliding with pending client IDs,
+  sends `textDocument/didSave` after `didOpen`, deduplicates concurrent spawns
+  per `(workspace, language)` via single-flight, and imposes no arbitrary active
+  session cap.
+- `packages/tofu-core-rs/src/engine/tools/os_sandbox.rs` withholds sensitive home
+  entries including `.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.npmrc` and
+  `.pypirc`.
+- `packages/tofu-core-rs/src/engine/memory_index.rs` retains full repository
+  `AGENTS.md` without truncation, paginates `record.list` past 1,000 memories,
+  and caches one project-isolated hybrid index per `(owner_user_id, project_uid, expected_dim)`
+  with query-time scope/tag filtering and durable version witness fast-path.
 
 ## Environment capabilities
 

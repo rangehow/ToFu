@@ -2925,10 +2925,8 @@ fn exercise_resident_handoff_stop(sqlite: bool) {
         let messages = request["messages"].as_array().unwrap();
         let stop =
             current_user_prompt(messages).and_then(|text| text.strip_prefix("Kill handoff "));
-        let wake = messages.iter().any(|message| {
-            message["content"].as_str().is_some_and(|text| {
-                text.contains("The background commands for the previous task have finished")
-            })
+        let wake = current_user_prompt(messages).is_some_and(|text| {
+            text.contains("The background commands for the previous task have finished")
         });
         let payload = if wake {
             sse_text("Interrupted handoff reviewed.") + &sse_finish("stop")

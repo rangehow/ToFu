@@ -3753,5 +3753,20 @@ These DOM tests do not establish real-browser layout or actual-device behavior.
 - Upgrade the sidebar footer into a multi-pillar Resource Dock (`#sidebarResourceDock` / `#sidebarDevicesPill`, `38-devices-pill.css`, `devices-pill.ts`) with a floating Quick-Peek overview card (`#resourceDockPeek`) and canonical `#/resources` routing (preserving `#/devices/*` full backward compatibility in `page-host.ts` and `navigation.ts`).
 - Ship lazy declarative `lit-html` surface `frontend/src/surfaces/resource-hub/` (`index.ts`, `view.ts`, `add-modal.ts`, `surface.css`, `surface.test.ts`) mounted inside `devices/page.ts` when `GET /api/v4/resources/hub` is served, featuring 5 interactive category pillars, live telemetry meters, inline Colab & Cloud Drive actions, and a unified blueprint connect/edit modal while preserving collapsible Fabric catalog/topology/fleet workbenches underneath.
 
+## Off-screen Turn Containment & Streaming Markdown DOM Stability (2026-12-13)
+
+**Problem:**
+1. `23-reading-context-rail.css` unconditionally applied `.message:has(> .turn-ctx) { content-visibility: visible; contain: layout style; }`, defeating `.message { content-visibility: auto; }` on 100% of turns because `surface-turn-renderer.ts` mounts `<aside class="... turn-ctx" hidden>` on every turn.
+2. During live token streaming, `setStreamingMarkdownHtml` (`conversation/ui/renderers/stable-dom.ts`) only patched plain `<p>` tails in place: growing `<pre><code>` blocks and `<ul>`/`<ol>` lists replaced their entire tail element every frame, resetting horizontal `scrollLeft` and native text selection. Meanwhile `rich-response/markdown.ts` called `resetManagedHtml(el)` unconditionally on every streaming render even when no inline citation/choice mounts were active, invalidating `_tofuRenderedHtml`.
+3. Demand-only feature CSS (Artifacts panel/library, Local Knowledge workbench, My Day modal shell, Settings/Onboarding modal rules) and `highlight.js/styles/github-dark.css` still shipped in the eager startup CSS payload.
+
+**Decision:**
+- Scope `.message:has(> .turn-ctx:not([hidden])) { content-visibility: visible; contain: layout style; }` inside `@container chatpane (min-width: 1056px)` in `23-reading-context-rail.css` so off-screen turns without a visible desktop context rail regain `content-visibility: auto` while visible sticky rails keep full layout containment.
+- Extend `setStreamingMarkdownHtml` in `frontend/src/conversation/ui/renderers/stable-dom.ts` with O(delta) `patchStreamingPre` (appending deltas directly to the existing `<code>` `Text` node while syncing `<pre>` classes/attributes and `.code-header` metadata in place) and `patchStreamingList` (preserving identical leading `<li>` nodes and appending plain-text deltas on the active `<li>`). Guard `resetManagedHtml(el)` in `frontend/src/rich-response/markdown.ts` behind `if (previous?.mounts.length)`. Verified by `frontend/src/conversation/ui/renderers/stable-dom.test.ts` and `frontend/src/rich-response/citation-integration.test.ts`.
+- Add demand-loaded `frontend/src/features/artifacts.ts` (importing `18-artifacts-panel.css` alongside `artifacts-runtime.generated.js`), remove `highlight.js/styles/github-dark.css` from `vendor-runtime.ts`, and defer `21-local-knowledge.css` and `07-settings-providers-onboarding.css` (`static/styles.css` `235.8` → **`222.0 KiB`** level-9 gzip; eager `application-*.css` drops `github-dark.css`; `frontend/src/main.ts` JS `623.6 KiB` gzip vs `628 KiB` ceiling).
+
+**Alternatives rejected:** Removing `<aside class="turn-ctx">` from turn markup would complicate sticky rail projection when a rail activates mid-turn; heuristic token throttling or debounce windows in `setStreamingMarkdownHtml` would violate the zero-hyperparameter rule and add perceived lag instead of fixing DOM identity directly.
+
+
 
 

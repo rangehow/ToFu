@@ -16,11 +16,12 @@
 //! * the **cause** is one of [`STOP_CAUSES`] — the words the drain already
 //!   stamps, never a new synonym and never a generic "cancelled";
 //! * the **identity** of the restart is read out of the two records its
-//!   supervisor publishes in the data root — the process record the engine is
-//!   given as `--state-file` (whose `managerPid`/`managerStartTime` it verified at
-//!   boot) and the supervisor's own state record beside it
-//!   ([`RestartLookup::from_state_file`]). Nothing is derived or guessed: when no
-//!   record names the restart, the line says why it does not
+//!   supervisor publishes — the process record the engine is given as
+//!   `--state-file` (whose `managerPid`/`managerStartTime` it verified at boot)
+//!   and the supervisor's own state record in the data root the engine is given
+//!   as `--data-root`, or beside the process record when the supervisor keeps
+//!   both together ([`RestartLookup::from_paths`]). Nothing is derived or
+//!   guessed: when no record names the restart, the line says why it does not
 //!   ([`RESTART_RECORD_MISSING`] / [`RESTART_UNVERIFIED`]) instead of borrowing an
 //!   identity;
 //! * **`forced`** distinguishes an attempt the drain force-settled at its
@@ -35,7 +36,7 @@
 use crate::engine::abort::PLANNED_RESTART;
 use crate::engine::restart_drain::PLANNED_RESTART_STOP;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Every cause a stop of this process may stamp on an attempt it settles.
 ///
@@ -54,8 +55,11 @@ pub fn is_stop_cause(cause: &str) -> bool {
 /// identity so a restart nobody named can never read as one that was named.
 pub const PASSED_BY_SUPERVISOR_RECORD: &str = "supervisor_record";
 
-/// The supervisor's own state record, published beside the process record the
-/// engine is given as `--state-file` (`tofu-manager`'s `MANAGER_STATE_FILE`).
+/// The supervisor's own state record (`tofu-manager`'s `MANAGER_STATE_FILE`):
+/// published in the data root the engine is given as `--data-root`, which is the
+/// directory holding the process record too unless the runtime root is relocated
+/// (`TOFU_DATA_DIR` moves the supervisor's data root out of the checkout while
+/// `--state-file` stays beside it).
 ///
 /// This is where a restart is minted: `LifecycleManager::restart` writes
 /// `lastRestart.restartId` here *before* it stops the engine it is replacing, so
@@ -211,7 +215,7 @@ pub enum RestartLookup {
 }
 
 impl RestartLookup {
-    /// The identity the records in a data root name for this process.
+    /// The identity the records in one directory name for this process.
     ///
     /// `state_file` is the process record the engine publishes (`--state-file`):
     /// the record whose `managerPid`/`managerStartTime` the engine verified
@@ -219,33 +223,65 @@ impl RestartLookup {
     /// anchor for everything read here. `manager_pid` is that `--manager-pid`
     /// (absent for a foreground engine, which no supervisor restarts).
     ///
-    /// The restart itself is read from the supervisor's own state record beside
-    /// it ([`MANAGER_STATE_FILE`]) — the file `LifecycleManager::restart` mints
-    /// `lastRestart.restartId` into before it stops the engine it replaces — and
-    /// only when that record is this process's: same `projectPath`, same manager,
-    /// and a restart whose `outcome` is still in progress.
+    /// The restart itself is read from the supervisor's own state record in the
+    /// same directory ([`MANAGER_STATE_FILE`]) — the file
+    /// `LifecycleManager::restart` mints `lastRestart.restartId` into before it
+    /// stops the engine it replaces — and only when that record is this
+    /// process's: same `projectPath`, same manager, and a restart whose
+    /// `outcome` is still in progress. [`Self::from_paths`] is what the serving
+    /// loop calls, because a relocated runtime root separates the two records.
     pub fn from_state_file(state_file: Option<&Path>, manager_pid: Option<u32>) -> Self {
+        Self::from_paths(state_file, None, manager_pid)
+    }
+
+    /// The identity the records in the engine's runtime data root name for this
+    /// process.
+    ///
+    /// `data_root` is the engine's own `--data-root`: the directory its
+    /// supervisor keeps *its* records in, and therefore where a restart is
+    /// minted. It is usually the directory of `--state-file` too, but a relocated
+    /// runtime root (`TOFU_DATA_DIR`) moves the supervisor's record while the
+    /// process record stays beside the checkout — so the supervisor's record is
+    /// looked up in `data_root` first and beside `state_file` second. Only the
+    /// first record that exists is read: a lookup never shops among records until
+    /// one of them names a restart.
+    pub fn from_paths(
+        state_file: Option<&Path>,
+        data_root: Option<&Path>,
+        manager_pid: Option<u32>,
+    ) -> Self {
         let Some(state_file) = state_file else {
             return Self::RecordMissing;
         };
         let Some(record) = read_record(state_file) else {
             return Self::RecordMissing;
         };
-        let Some(dir) = state_file.parent() else {
-            return Self::RecordMissing;
-        };
-        let manager_path = dir.join(MANAGER_STATE_FILE);
-        let manager_state = match read_record(&manager_path) {
-            Some(manager_state) => manager_state,
-            // Present but unreadable is not "missing": report a record that could
-            // not be trusted rather than one that is absent.
-            None if manager_path.exists() => return Self::Unverified,
-            None => return Self::RecordMissing,
-        };
-        Self::from_records(Some(&record), Some(&manager_state), manager_pid)
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(data_root) = data_root {
+            candidates.push(data_root.join(MANAGER_STATE_FILE));
+        }
+        if let Some(beside) = state_file
+            .parent()
+            .map(|dir| dir.join(MANAGER_STATE_FILE))
+            .filter(|beside| !candidates.contains(beside))
+        {
+            candidates.push(beside);
+        }
+        for manager_path in &candidates {
+            if !manager_path.exists() {
+                continue;
+            }
+            let Some(manager_state) = read_record(manager_path) else {
+                // Present but unreadable is not "missing": report a record that
+                // could not be trusted rather than one that is absent.
+                return Self::Unverified;
+            };
+            return Self::from_records(Some(&record), Some(&manager_state), manager_pid);
+        }
+        Self::RecordMissing
     }
 
-    /// [`Self::from_state_file`] with both records already parsed, for callers
+    /// [`Self::from_paths`] with both records already parsed, for callers
     /// that hold them and for tests that build them.
     pub fn from_records(
         record: Option<&Value>,

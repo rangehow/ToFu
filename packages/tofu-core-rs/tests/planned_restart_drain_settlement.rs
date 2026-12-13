@@ -332,23 +332,39 @@ fn write_record(path: &Path, record: &Value) {
 }
 
 /// The engine's own wiring for a stop's restart identity: the same call
-/// `engine::serve`'s `stop_identity` makes, from the same `--state-file` and
-/// `--manager-pid`.
+/// `engine::serve`'s `stop_identity` makes, from the same `--state-file`,
+/// `--data-root` and `--manager-pid` (both records in one directory here).
 fn engine_restart_lookup(data_root: &Path, manager_pid: u32) -> RestartLookup {
-    RestartLookup::from_state_file(
+    RestartLookup::from_paths(
         Some(&data_root.join("execution-service.json")),
+        Some(data_root),
+        Some(manager_pid),
+    )
+}
+
+/// The same call with the runtime root relocated (`TOFU_DATA_DIR`): the process
+/// record stays beside the checkout, the manager keeps its record in the data
+/// root the engine was given as `--data-root`.
+fn relocated_restart_lookup(
+    checkout_data: &Path,
+    runtime_data: &Path,
+    manager_pid: u32,
+) -> RestartLookup {
+    RestartLookup::from_paths(
+        Some(&checkout_data.join("execution-service.json")),
+        Some(runtime_data),
         Some(manager_pid),
     )
 }
 
 fn engine_settlement_line(data_root: &Path, manager_pid: u32) -> String {
-    StopAttribution::new(
-        PLANNED_RESTART,
-        engine_restart_lookup(data_root, manager_pid),
-        true,
-    )
-    .expect("planned_restart is a stop cause")
-    .render()
+    settlement_line(engine_restart_lookup(data_root, manager_pid))
+}
+
+fn settlement_line(lookup: RestartLookup) -> String {
+    StopAttribution::new(PLANNED_RESTART, lookup, true)
+        .expect("planned_restart is a stop cause")
+        .render()
 }
 
 /// A restart that settles a Worker's attempt must name *that* restart in the
@@ -415,4 +431,80 @@ fn the_settlement_of_an_attempt_a_restart_settled_names_that_restart() {
         "cancelled (planned_restart) by restart=unverified forced=true"
     );
     let _ = std::fs::remove_dir_all(&data_root);
+}
+
+/// A relocated runtime root (`TOFU_DATA_DIR` → `datapaths::runtime_base` outside
+/// the checkout) keeps the manager's `server-manager-state.json` in `--data-root`
+/// while `--state-file` stays beside the checkout. The settlement must read the
+/// manager's record where the manager really writes it — and must not shop
+/// between the two directories for a record it likes better.
+#[test]
+fn the_settlement_finds_the_restart_when_the_runtime_root_is_relocated() {
+    let manager_pid = 3683;
+    let project = "/tmp/project";
+    let restart_id = "restart:1797165756.907330:3683";
+    let checkout_data = scratch_data_root("restart-relocated-checkout");
+    let runtime_data = scratch_data_root("restart-relocated-runtime");
+    write_record(
+        &checkout_data.join("execution-service.json"),
+        &engine_state_record(manager_pid, project),
+    );
+
+    // The restart the manager minted, in the data root it really uses.
+    write_record(
+        &runtime_data.join("server-manager-state.json"),
+        &manager_state_record(project, restart_id, "started"),
+    );
+    assert_eq!(
+        settlement_line(relocated_restart_lookup(
+            &checkout_data,
+            &runtime_data,
+            manager_pid as u32,
+        )),
+        format!(
+            "cancelled (planned_restart) by restart={restart_id} actor=application-restart \
+             cause=restart passed-by=supervisor_record forced=true"
+        ),
+        "the restart the manager minted in its own data root must be named"
+    );
+
+    // A record in the data root that is not this process's restart is not
+    // skipped in favour of a nicer one beside `--state-file`: the first record
+    // that exists is the one read, and it is reported as it is.
+    write_record(
+        &runtime_data.join("server-manager-state.json"),
+        &manager_state_record(project, restart_id, "completed"),
+    );
+    write_record(
+        &checkout_data.join("server-manager-state.json"),
+        &manager_state_record(project, restart_id, "started"),
+    );
+    assert_eq!(
+        settlement_line(relocated_restart_lookup(
+            &checkout_data,
+            &runtime_data,
+            manager_pid as u32,
+        )),
+        "cancelled (planned_restart) by restart=unverified forced=true",
+        "a lookup must not shop between records until one names a restart"
+    );
+
+    // With no restart record anywhere, the engine still says it looked and
+    // found none instead of naming one from the other directory.
+    drop(std::fs::remove_file(
+        checkout_data.join("server-manager-state.json"),
+    ));
+    drop(std::fs::remove_file(
+        runtime_data.join("server-manager-state.json"),
+    ));
+    assert_eq!(
+        settlement_line(relocated_restart_lookup(
+            &checkout_data,
+            &runtime_data,
+            manager_pid as u32,
+        )),
+        "cancelled (planned_restart) by restart=record-missing forced=true"
+    );
+    let _ = std::fs::remove_dir_all(&checkout_data);
+    let _ = std::fs::remove_dir_all(&runtime_data);
 }

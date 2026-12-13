@@ -981,10 +981,12 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let watch_wake = WatchWake::new(Arc::clone(&wake_state));
 
     // The identity of the restart this stop belongs to, read from the two records
-    // the supervisor publishes in the data root: the process record it published
-    // for this engine (`--state-file`, whose `managerPid`/`managerStartTime` this
-    // process verified at boot) and the supervisor's own state record beside it,
-    // where a restart is minted before it stops this engine. Nothing is derived
+    // the supervisor publishes: the process record it published for this engine
+    // (`--state-file`, whose `managerPid`/`managerStartTime` this process verified
+    // at boot) and the supervisor's own state record where a restart is minted
+    // before it stops this engine — in this engine's `--data-root`, which is the
+    // supervisor's data directory even when a relocated runtime root
+    // (`TOFU_DATA_DIR`) keeps it away from `--state-file`. Nothing is derived
     // from process evidence: when no record names a restart, the attribution
     // prints why it does not (`restart=record-missing` / `restart=unverified`)
     // rather than borrowing an identity.
@@ -992,10 +994,12 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         dyn Fn() -> crate::engine::stop_attribution::RestartLookup + Send + Sync,
     > = {
         let state_file = config.state_file.clone();
+        let data_root = config.data_root.clone();
         let manager_pid = config.manager_pid;
         Arc::new(move || {
-            crate::engine::stop_attribution::RestartLookup::from_state_file(
+            crate::engine::stop_attribution::RestartLookup::from_paths(
                 state_file.as_deref(),
+                Some(&data_root),
                 manager_pid,
             )
         })

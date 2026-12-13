@@ -195,9 +195,7 @@ fn repair_latex_json_escapes(s: &str) -> String {
                 continue;
             }
             // Valid \uXXXX unicode escape
-            if nxt == 'u'
-                && i + 5 < n
-                && chars[i + 2..i + 6].iter().all(|c| c.is_ascii_hexdigit())
+            if nxt == 'u' && i + 5 < n && chars[i + 2..i + 6].iter().all(|c| c.is_ascii_hexdigit())
             {
                 out.push('\\');
                 out.push('u');
@@ -800,13 +798,9 @@ fn run(
                         "{outline_user}\n\nFix these outline gate errors:\n- {}",
                         errors.join("\n- ")
                     );
-                    if let Ok(repaired) = session.call_json(
-                        &writer,
-                        outline_sys,
-                        &retry_user,
-                        0.0,
-                        WRITER_MAX_OUTPUT,
-                    ) {
+                    if let Ok(repaired) =
+                        session.call_json(&writer, outline_sys, &retry_user, 0.0, WRITER_MAX_OUTPUT)
+                    {
                         let re_errs = gates::outline_errors(&repaired);
                         if re_errs.is_empty() {
                             parsed = repaired;
@@ -1035,10 +1029,13 @@ fn run(
                     };
                     let cancel_flag = cancel.clone();
                     // `paper_build_v1.schema.json` requires 64-hex `document_id` and 32-hex `build_id`.
-                    let document_id = format!("{:x}", Sha256::digest(format!("{owner}:{task}").as_bytes()));
+                    let document_id =
+                        format!("{:x}", Sha256::digest(format!("{owner}:{task}").as_bytes()));
                     let build_id = format!(
                         "{:x}",
-                        Sha256::digest(format!("{document_id}:{}:a{attempt}", now_unix_ms()).as_bytes())
+                        Sha256::digest(
+                            format!("{document_id}:{}:a{attempt}", now_unix_ms()).as_bytes()
+                        )
                     )[..32]
                         .to_string();
                     let build = tofu_paper::build_runner::build_project_explicit(
@@ -1119,7 +1116,8 @@ fn run(
                             // Over page limit: automatically tighten the longest body sections if attempts remain.
                             if attempt < 2 && body_pages > page_limit {
                                 let over_by = body_pages.saturating_sub(page_limit);
-                                let trim_findings = build_page_trim_findings(&sections, over_by, page_limit);
+                                let trim_findings =
+                                    build_page_trim_findings(&sections, over_by, page_limit);
                                 if let Ok(tightened) = revise_sections(
                                     &session,
                                     &writer,
@@ -1131,7 +1129,11 @@ fn run(
                                     &sources_text,
                                 ) {
                                     sections = tightened;
-                                    advance(&mut record, "draft", json!({"sections": sections.clone()}));
+                                    advance(
+                                        &mut record,
+                                        "draft",
+                                        json!({"sections": sections.clone()}),
+                                    );
                                     continue;
                                 }
                             }
@@ -1169,7 +1171,11 @@ fn run(
                                     &sources_text,
                                 ) {
                                     sections = repaired;
-                                    advance(&mut record, "draft", json!({"sections": sections.clone()}));
+                                    advance(
+                                        &mut record,
+                                        "draft",
+                                        json!({"sections": sections.clone()}),
+                                    );
                                     continue;
                                 }
                             }
@@ -1797,9 +1803,21 @@ fn plan_and_verify_visuals(
             let kind = spec_val["kind"].as_str().unwrap_or("");
             let is_empirical = matches!(
                 kind,
-                "line" | "scaling" | "curve" | "bar" | "ablation" | "stacked_bar" | "breakdown"
-                    | "pareto" | "tradeoff" | "multipanel" | "groupplot" | "heatmap" | "matrix"
-                    | "radar" | "spider"
+                "line"
+                    | "scaling"
+                    | "curve"
+                    | "bar"
+                    | "ablation"
+                    | "stacked_bar"
+                    | "breakdown"
+                    | "pareto"
+                    | "tradeoff"
+                    | "multipanel"
+                    | "groupplot"
+                    | "heatmap"
+                    | "matrix"
+                    | "radar"
+                    | "spider"
             );
             // Enforce strict numeric provenance on empirical chart specs before rendering!
             if is_empirical {
@@ -1814,10 +1832,16 @@ fn plan_and_verify_visuals(
                 Ok(tex) if !tex.trim().is_empty() => {
                     if standalone_figure_compiles(&tex, palette) {
                         let mut clean_item = item.clone();
-                        if clean_item["label"].as_str().is_none_or(|s| s.trim().is_empty()) {
+                        if clean_item["label"]
+                            .as_str()
+                            .is_none_or(|s| s.trim().is_empty())
+                        {
                             clean_item["label"] = json!(format!("fig:auto{}", idx + 1));
                         }
-                        if clean_item["filename"].as_str().is_none_or(|s| s.trim().is_empty()) {
+                        if clean_item["filename"]
+                            .as_str()
+                            .is_none_or(|s| s.trim().is_empty())
+                        {
                             clean_item["filename"] = json!(format!("fig_auto_{}.tex", idx + 1));
                         }
                         verified_figs.push(clean_item);
@@ -1848,7 +1872,8 @@ fn plan_and_verify_visuals(
                     }
                     let tex = figures::render_booktabs_table_tex(&spec);
                     if !tex.trim().is_empty() && gates::unsourced_numbers(&tex, corpus).is_empty() {
-                        let mut clean_item = serde_json::to_value(&spec).unwrap_or_else(|_| item.clone());
+                        let mut clean_item =
+                            serde_json::to_value(&spec).unwrap_or_else(|_| item.clone());
                         clean_item["section"] = item
                             .get("section")
                             .cloned()
@@ -2212,7 +2237,10 @@ fn critique_document(
         parsed = session.call_json_judge(
             judge,
             &sys,
-            &format!("{user}\n\nEnsure integer `overall` in 1..=10 and include all {} checklist items.", checklist.len()),
+            &format!(
+                "{user}\n\nEnsure integer `overall` in 1..=10 and include all {} checklist items.",
+                checklist.len()
+            ),
             0.0,
             JUDGE_MAX_OUTPUT,
         )?;
@@ -2227,7 +2255,11 @@ fn critique_document(
     for (idx, (cid, _)) in checklist.iter().enumerate() {
         let matched = raw_items
             .iter()
-            .find(|r| r["item"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(cid)))
+            .find(|r| {
+                r["item"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(cid))
+            })
             .or_else(|| raw_items.get(idx));
         if let Some(row) = matched {
             normalized.push(json!({
@@ -2989,7 +3021,7 @@ fn build_page_trim_findings(sections: &[Value], over_by: u64, page_limit: u64) -
             Some((wc, sid.to_string()))
         })
         .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
     ranked
         .into_iter()
         .take(2)

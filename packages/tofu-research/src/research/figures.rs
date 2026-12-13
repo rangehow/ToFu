@@ -117,10 +117,7 @@ pub fn tex_escape_math_aware(text: &str) -> String {
                 let trimmed = inner.trim();
                 // Reject empty `$$` or currency-like `$10 and $20` spans containing spaces
                 // around plain words with no math tokens.
-                let looks_currency = trimmed
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_digit())
+                let looks_currency = trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())
                     && trimmed.contains(" and ");
                 if !trimmed.is_empty() && !looks_currency {
                     out.push('$');
@@ -424,7 +421,9 @@ where
                 .or_else(|| map.get("val"))
                 .and_then(Value::as_f64)
                 .ok_or_else(|| {
-                    serde::de::Error::custom("reference_line/vertical_marker object needs numeric y/x/value")
+                    serde::de::Error::custom(
+                        "reference_line/vertical_marker object needs numeric y/x/value",
+                    )
                 })?;
             Ok(Some((label, num)))
         }
@@ -877,9 +876,11 @@ pub fn render_bar_chart_tex(spec: &BarChartSpec) -> String {
     let n_cats = spec.categories.len().max(1);
     let n_series = spec.series.len().max(1);
     let width = spec.width_cm.unwrap_or(6.4);
-    let height = spec
-        .height_cm
-        .unwrap_or(if spec.horizontal { 4.2_f64.max(n_cats as f64 * 0.92) } else { 4.6 });
+    let height = spec.height_cm.unwrap_or(if spec.horizontal {
+        4.2_f64.max(n_cats as f64 * 0.92)
+    } else {
+        4.6
+    });
 
     // Compute data range + max error bar height so value labels clear error-bar caps cleanly.
     let mut data_min = spec.ymin.unwrap_or(f64::INFINITY);
@@ -949,7 +950,10 @@ pub fn render_bar_chart_tex(spec: &BarChartSpec) -> String {
         let tick_idx: Vec<String> = (0..n_cats).map(|i| i.to_string()).collect();
         let tick_lbls: Vec<String> = sym_coords.iter().map(|s| format!("{{{s}}}")).collect();
         axis_opts.push("label style={font=\\small, color=tofuInk}".to_string());
-        axis_opts.push(format!("xlabel={{{}}}", tex_escape_math_aware(&spec.ylabel)));
+        axis_opts.push(format!(
+            "xlabel={{{}}}",
+            tex_escape_math_aware(&spec.ylabel)
+        ));
         axis_opts.push(format!("ytick={{{}}}", tick_idx.join(",")));
         axis_opts.push(format!("yticklabels={{{}}}", tick_lbls.join(",")));
         axis_opts.push("y dir=reverse".to_string());
@@ -1000,7 +1004,10 @@ pub fn render_bar_chart_tex(spec: &BarChartSpec) -> String {
         let tick_idx: Vec<String> = (0..n_cats).map(|i| i.to_string()).collect();
         let tick_lbls: Vec<String> = sym_coords.iter().map(|s| format!("{{{s}}}")).collect();
         axis_opts.push("label style={font=\\small, color=tofuInk}".to_string());
-        axis_opts.push(format!("ylabel={{{}}}", tex_escape_math_aware(&spec.ylabel)));
+        axis_opts.push(format!(
+            "ylabel={{{}}}",
+            tex_escape_math_aware(&spec.ylabel)
+        ));
         axis_opts.push(format!("xtick={{{}}}", tick_idx.join(",")));
         axis_opts.push(format!("xticklabels={{{}}}", tick_lbls.join(",")));
         if let Some(ymin) = spec.ymin {
@@ -1185,9 +1192,11 @@ pub fn render_stacked_bar_tex(spec: &StackedBarSpec) -> String {
     let colors = palette.series_colors();
     let n_cats = spec.categories.len();
     let width = spec.width_cm.unwrap_or(6.4);
-    let height = spec
-        .height_cm
-        .unwrap_or(if spec.horizontal { 3.8_f64.max(n_cats as f64 * 0.85) } else { 4.5 });
+    let height = spec.height_cm.unwrap_or(if spec.horizontal {
+        3.8_f64.max(n_cats as f64 * 0.85)
+    } else {
+        4.5
+    });
     let bar_w_pt = (130.0 / (n_cats as f64)).clamp(11.0, 20.0);
     let sym_coords: Vec<String> = spec
         .categories
@@ -1219,7 +1228,10 @@ pub fn render_stacked_bar_tex(spec: &StackedBarSpec) -> String {
         let tick_idx: Vec<String> = (0..n_cats).map(|i| i.to_string()).collect();
         let tick_lbls: Vec<String> = sym_coords.iter().map(|s| format!("{{{s}}}")).collect();
         axis_opts.push("label style={font=\\small, color=tofuInk}".to_string());
-        axis_opts.push(format!("xlabel={{{}}}", tex_escape_math_aware(&spec.ylabel)));
+        axis_opts.push(format!(
+            "xlabel={{{}}}",
+            tex_escape_math_aware(&spec.ylabel)
+        ));
         axis_opts.push(format!("ytick={{{}}}", tick_idx.join(",")));
         axis_opts.push(format!("yticklabels={{{}}}", tick_lbls.join(",")));
         axis_opts.push("y dir=reverse".to_string());
@@ -1254,7 +1266,10 @@ pub fn render_stacked_bar_tex(spec: &StackedBarSpec) -> String {
         let tick_idx: Vec<String> = (0..n_cats).map(|i| i.to_string()).collect();
         let tick_lbls: Vec<String> = sym_coords.iter().map(|s| format!("{{{s}}}")).collect();
         axis_opts.push("label style={font=\\small, color=tofuInk}".to_string());
-        axis_opts.push(format!("ylabel={{{}}}", tex_escape_math_aware(&spec.ylabel)));
+        axis_opts.push(format!(
+            "ylabel={{{}}}",
+            tex_escape_math_aware(&spec.ylabel)
+        ));
         axis_opts.push(format!("xtick={{{}}}", tick_idx.join(",")));
         axis_opts.push(format!("xticklabels={{{}}}", tick_lbls.join(",")));
     }
@@ -1364,11 +1379,7 @@ pub struct ParetoPlotSpec {
 
 /// Exact distance-based penalty between an axis-aligned rectangle `(x0, y0, x1, y1)`
 /// and a line segment `(ax, ay) -> (bx, by)` by sampling along the segment.
-fn segment_intersects_box(
-    a: (f64, f64),
-    b: (f64, f64),
-    box_rect: (f64, f64, f64, f64),
-) -> f64 {
+fn segment_intersects_box(a: (f64, f64), b: (f64, f64), box_rect: (f64, f64, f64, f64)) -> f64 {
     let (x0, y0, x1, y1) = box_rect;
     let margin = 0.015;
     let bx0 = x0 - margin;
@@ -2076,7 +2087,10 @@ pub fn render_radar_chart_tex(spec: &RadarChartSpec) -> String {
         } else {
             "tofuBorder!75, densely dashed, line width=0.45pt"
         };
-        out.push_str(&format!("  \\draw[{style}] {} -- cycle;\n", pts.join(" -- ")));
+        out.push_str(&format!(
+            "  \\draw[{style}] {} -- cycle;\n",
+            pts.join(" -- ")
+        ));
         let ring_val = vmin + frac * span;
         out.push_str(&format!(
             "  \\node[font=\\scriptsize, color=tofuMuted, anchor=south west, inner sep=1pt] at (90:{r:.3}cm) {{{}}};\n",
@@ -2349,7 +2363,10 @@ fn format_block_label(b: &DiagramBlock) -> String {
             "\\textbf{{{title}}}\\\\[1.8pt]{{\\scriptsize\\color{{tofuMuted}}{}}}",
             tex_escape_math_aware(sub)
         ),
-        Some(sub) => format!("{{\\scriptsize\\color{{tofuMuted}}{}}}", tex_escape_math_aware(sub)),
+        Some(sub) => format!(
+            "{{\\scriptsize\\color{{tofuMuted}}{}}}",
+            tex_escape_math_aware(sub)
+        ),
         None => format!("\\textbf{{{title}}}"),
     }
 }
@@ -2467,8 +2484,14 @@ pub fn render_paradigm_contrast_tex(spec: &ParadigmContrastSpec) -> String {
     let text_w = min_block_text_width_cm(&all_pc_blocks, base_box_w - 0.35);
     let box_w = text_w + 0.35;
     let step_x = box_w + 0.95;
-    let p_h = uniform_row_height_cm(&spec.prior_steps[..n_prior.min(spec.prior_steps.len())], text_w);
-    let o_h = uniform_row_height_cm(&spec.ours_steps[..n_ours.min(spec.ours_steps.len())], text_w);
+    let p_h = uniform_row_height_cm(
+        &spec.prior_steps[..n_prior.min(spec.prior_steps.len())],
+        text_w,
+    );
+    let o_h = uniform_row_height_cm(
+        &spec.ours_steps[..n_ours.min(spec.ours_steps.len())],
+        text_w,
+    );
     let p_title_y = p_h * 0.5 + 0.45;
     let p_badge_y = -(p_h * 0.5 + 0.56);
     let y_ours = p_badge_y - 1.45 - o_h * 0.5 - 0.55;
@@ -2832,11 +2855,7 @@ pub fn render_architecture_flow_tex(spec: &ArchitectureFlowSpec) -> String {
     // Fan-in arrows from each branch tail to fusion circle (symmetric orthogonal bus)
     let bus_x = fusion_x - 0.75;
     for (last, edge_lbl) in &branch_last_nodes {
-        if let Some(el) = edge_lbl
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(el) = edge_lbl.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             out.push_str(&format!(
                 "  \\draw[flowArrow, color=tofuPrimary] ({last}.east) -- node[pos=0.66, above=1.5pt, font=\\sffamily\\scriptsize, color=tofuInk, fill=white, fill opacity=0.92, text opacity=1, inner sep=1pt] {{{}}} ({bus_x:.2}, 0 |- {last}.east) |- (arch_fuse.west);\n",
                 tex_escape_math_aware(el)
@@ -2967,9 +2986,11 @@ pub fn render_composite_tex(spec: &CompositeFigureSpec) -> Result<String, String
     }
     let left_tex = render_figure_spec_json(&spec.panels[0].spec)?;
     let right_tex = render_figure_spec_json(&spec.panels[1].spec)?;
-    let lw = spec.panels[0].width_fraction.unwrap_or(0.50).clamp(0.28, 0.68);
-    let rw = spec
-        .panels[1]
+    let lw = spec.panels[0]
+        .width_fraction
+        .unwrap_or(0.50)
+        .clamp(0.28, 0.68);
+    let rw = spec.panels[1]
         .width_fraction
         .unwrap_or((0.96 - lw).clamp(0.28, 0.68));
     let lcap = tex_escape_math_aware(&spec.panels[0].subcaption);
@@ -3057,9 +3078,19 @@ pub struct AlgorithmSpec {
     pub title: String,
     #[serde(default = "default_alg_label")]
     pub label: String,
-    #[serde(default, alias = "input", alias = "require", deserialize_with = "de_string_or_vec")]
+    #[serde(
+        default,
+        alias = "input",
+        alias = "require",
+        deserialize_with = "de_string_or_vec"
+    )]
     pub inputs: Vec<String>,
-    #[serde(default, alias = "output", alias = "ensure", deserialize_with = "de_string_or_vec")]
+    #[serde(
+        default,
+        alias = "output",
+        alias = "ensure",
+        deserialize_with = "de_string_or_vec"
+    )]
     pub outputs: Vec<String>,
     #[serde(alias = "lines", alias = "body")]
     pub steps: Vec<AlgorithmStep>,
@@ -3087,7 +3118,10 @@ pub fn render_algorithm_tex(spec: &AlgorithmSpec) -> String {
     ));
     lines.push(format!("\\label{{{}}}", spec.label.trim()));
     lines.push("\\small".to_string());
-    lines.push("\\renewcommand{\\algorithmiccomment}[1]{\\hfill {\\scriptsize\\color{tofuMuted}// #1}}".to_string());
+    lines.push(
+        "\\renewcommand{\\algorithmiccomment}[1]{\\hfill {\\scriptsize\\color{tofuMuted}// #1}}"
+            .to_string(),
+    );
     lines.push("\\begin{algorithmic}[1]".to_string());
     if !spec.inputs.is_empty() {
         let ins: Vec<String> = spec
@@ -3604,14 +3638,8 @@ pub fn render_booktabs_table_tex(spec: &TableSpec) -> String {
                     }
                 }
                 Some(TableCell::Metric { value, std, delta }) => {
-                    let s = format_ranked_cell(
-                        *value,
-                        *std,
-                        *delta,
-                        dec,
-                        rank,
-                        col.higher_is_better,
-                    );
+                    let s =
+                        format_ranked_cell(*value, *std, *delta, dec, rank, col.higher_is_better);
                     if row.is_oracle {
                         format!("\\textcolor{{tofuMuted}}{{{s}}}")
                     } else {
@@ -3855,7 +3883,9 @@ pub fn figure_spec_template(kind: &str) -> &'static str {
         "composite" => {
             r#"{"kind":"composite","panels":[{"subcaption":"Paradigm.","width_fraction":0.52,"spec":{"kind":"paradigm_contrast",...}},{"subcaption":"Scaling.","width_fraction":0.44,"spec":{"kind":"line",...}}]}"#
         }
-        _ => r#"{"kind":"paradigm_contrast|staged_pipeline|architecture_flow|composite|line|bar|stacked_bar|pareto|multipanel|heatmap|radar|qualitative_case", ...}"#,
+        _ => {
+            r#"{"kind":"paradigm_contrast|staged_pipeline|architecture_flow|composite|line|bar|stacked_bar|pareto|multipanel|heatmap|radar|qualitative_case", ...}"#
+        }
     }
 }
 
@@ -3951,7 +3981,10 @@ mod tests {
         assert!(out.contains(r"$\times$"), "{out}");
 
         // Lone unclosed dollar is escaped safely.
-        assert_eq!(tex_escape_math_aware("Cost $12 per run"), r"Cost \$12 per run");
+        assert_eq!(
+            tex_escape_math_aware("Cost $12 per run"),
+            r"Cost \$12 per run"
+        );
     }
 
     #[test]
@@ -4095,14 +4128,23 @@ mod tests {
             ],
         };
         let tex = render_booktabs_table_tex(&spec);
-        assert!(tex.contains("\\begin{adjustbox}{max width=\\linewidth}"), "{tex}");
+        assert!(
+            tex.contains("\\begin{adjustbox}{max width=\\linewidth}"),
+            "{tex}"
+        );
         assert!(!tex.contains("\\resizebox"), "{tex}");
         assert!(tex.contains("\\rowcolor{tofuTintBlue}"), "{tex}");
-        assert!(!tex.contains("[0pt][0pt]"), "no white inter-column rowcolor gaps: {tex}");
+        assert!(
+            !tex.contains("[0pt][0pt]"),
+            "no white inter-column rowcolor gaps: {tex}"
+        );
         assert!(tex.contains("\\textbf{81.6}"), "{tex}");
         assert!(tex.contains("\\underline{74.2}"), "{tex}");
         assert!(tex.contains("\\textbf{11.2}"), "{tex}");
-        assert!(!tex.contains("\\textbf{95.0}"), "oracle must not steal bold rank: {tex}");
+        assert!(
+            !tex.contains("\\textbf{95.0}"),
+            "oracle must not steal bold rank: {tex}"
+        );
     }
 
     #[test]
@@ -4122,7 +4164,10 @@ mod tests {
             "show_legend": true
         }))
         .unwrap();
-        assert!(arch.contains("opNode") && arch.contains("$\\oplus$"), "{arch}");
+        assert!(
+            arch.contains("opNode") && arch.contains("$\\oplus$"),
+            "{arch}"
+        );
 
         let stacked = render_figure_spec_json(&json!({
             "kind": "stacked_bar",
@@ -4161,13 +4206,18 @@ mod tests {
             "ours_verdict": "Exact match (12.5% KV budget)"
         }))
         .unwrap();
-        assert!(qcase.contains("tofuTintCoral") && qcase.contains("tofuTintBlue"), "{qcase}");
+        assert!(
+            qcase.contains("tofuTintCoral") && qcase.contains("tofuTintBlue"),
+            "{qcase}"
+        );
 
         let algo = render_algorithm_tex(&AlgorithmSpec {
             title: "Streaming Spectral Folding".into(),
             label: "alg:fold".into(),
             inputs: vec!["Key-value chunk $(\\mathbf{K}_e, \\mathbf{V}_e)$".into()],
-            outputs: vec!["Folded basis $(\\widehat{\\mathbf{K}}_r, \\widehat{\\mathbf{V}}_r)$".into()],
+            outputs: vec![
+                "Folded basis $(\\widehat{\\mathbf{K}}_r, \\widehat{\\mathbf{V}}_r)$".into(),
+            ],
             steps: vec![
                 AlgorithmStep {
                     kind: "for".into(),
@@ -4198,13 +4248,22 @@ mod tests {
             body: "Preserving $\\mathbf{K}_e^\\top \\mathbf{V}_e$ eliminates 96% of long-context logit drift.".into(),
             tone: Some("finding".into()),
         });
-        assert!(box_tex.contains("tofuTeal") && box_tex.contains(r"96\%"), "{box_tex}");
+        assert!(
+            box_tex.contains("tofuTeal") && box_tex.contains(r"96\%"),
+            "{box_tex}"
+        );
     }
 
     #[test]
     fn wcag_heatmap_contrast_switches_cleanly_at_high_tint() {
-        assert_eq!(heatmap_text_color(PalettePreset::Editorial, 35.0), "tofuInk");
-        assert_eq!(heatmap_text_color(PalettePreset::Editorial, 58.0), "tofuInk");
+        assert_eq!(
+            heatmap_text_color(PalettePreset::Editorial, 35.0),
+            "tofuInk"
+        );
+        assert_eq!(
+            heatmap_text_color(PalettePreset::Editorial, 58.0),
+            "tofuInk"
+        );
         assert_eq!(heatmap_text_color(PalettePreset::Editorial, 82.0), "white");
     }
 
@@ -4291,7 +4350,10 @@ mod tests {
             ]
         }))
         .unwrap();
-        assert!(pipe.contains("Residual skip") && pipe.contains("Eigendecomposition"), "{pipe}");
+        assert!(
+            pipe.contains("Residual skip") && pipe.contains("Eigendecomposition"),
+            "{pipe}"
+        );
 
         let tab3: TableSpec = serde_json::from_value(json!({
             "caption": "Oracle prose citation guard.",
@@ -4377,15 +4439,11 @@ mod tests {
         assert!(pipeline.contains(r"Parse 100\%"), "{pipeline}");
         assert!(pipeline.contains(r"Check \#refs"), "{pipeline}");
 
-        assert!(
-            render_figure_spec_json(&json!({}))
-                .unwrap_err()
-                .contains("missing 'kind'")
-        );
-        assert!(
-            render_figure_spec_json(&json!({"kind": "pie"}))
-                .unwrap_err()
-                .starts_with("unsupported figure kind: pie")
-        );
+        assert!(render_figure_spec_json(&json!({}))
+            .unwrap_err()
+            .contains("missing 'kind'"));
+        assert!(render_figure_spec_json(&json!({"kind": "pie"}))
+            .unwrap_err()
+            .starts_with("unsupported figure kind: pie"));
     }
 }

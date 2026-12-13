@@ -287,9 +287,8 @@ pub fn audit_manuscript_depth(
             .unwrap()
     });
     static RE_REF: OnceLock<Regex> = OnceLock::new();
-    let re_ref = RE_REF.get_or_init(|| {
-        Regex::new(r"\\(?:ref|eqref|autoref|cref|Cref)\{([^}]+)\}").unwrap()
-    });
+    let re_ref =
+        RE_REF.get_or_init(|| Regex::new(r"\\(?:ref|eqref|autoref|cref|Cref)\{([^}]+)\}").unwrap());
 
     for sec in sections {
         let sid = sec["id"].as_str().unwrap_or("").trim().to_lowercase();
@@ -421,15 +420,15 @@ pub fn section_writing_blueprint(section_id: &str, venue_label: &str) -> String 
              - \\subsection{Main Results}: Lead with the core analytical takeaway FIRST, then dissect Table~\\ref{tab:main} citing exact sourced numbers (with $\\pm$ uncertainty if provided) and contrasting both quality and efficiency trade-offs.\n\
                * BAD (passive recitation): \"Table 1 shows that Ours gets 82.1, SnapKV gets 63.4, and H2O gets 54.6.\"\n\
                * GOOD (analytical synthesis): \"Table~\\ref{tab:main} shows that \\textsc{SpecFold} retains 96.8\\% of Full-KV QA quality at 12.5\\% memory (+18.7 points over SnapKV), because preserving the key-value Gram operator eliminates the long-range retrieval cliff that degrades eviction heuristics beyond 32K tokens.\"\n\
-             - \\subsection{Ablations, Scaling, and Qualitative Analysis}: Explicitly discuss EVERY generated figure and table (`Figure~\\ref{...}`, `Table~\\ref{...}`), isolate each component via distinguishing ablations, and explain *why* sensitivity/scaling/qualitative regimes behave as observed."
+             - \\subsection{Ablation Studies and Analysis}: Explicitly discuss EVERY generated figure and table (`Figure~\\ref{...}`, `Table~\\ref{...}`), isolate each component via distinguishing ablations, and explain *why* sensitivity, scaling, and qualitative regimes behave as observed."
         }
         "limitations" | "limitation" => {
-            "Target length: 180–320 words (Best Paper median: 293w with Conclusion) — honest, concrete, valued highly by CCF-A PCs:\n\
+            "Limitations (target length: 180–320 words; Best Paper median: 293w with Conclusion) — honest, concrete, valued highly by CCF-A PCs:\n\
              - Name specific technical regimes, theoretical assumptions, or compute/data boundaries where gains shrink or fail.\n\
              - Distinguish verified empirical boundaries from open extensions without apologetic filler."
         }
         "conclusion" => {
-            "Target length: 160–260 words in 1–2 tight paragraphs:\n\
+            "Conclusion (target length: 160–260 words in 1–2 tight paragraphs):\n\
              - Synthesize the conceptual shift and verified empirical takeaway without copying the abstract verbatim.\n\
              - Close with 1–2 concrete forward-looking scientific implications grounded in your findings."
         }
@@ -611,11 +610,14 @@ mod tests {
         );
         let issues = lint_academic_prose("experiments", &stuffed);
         assert!(
-            issues.iter().any(|s| s.contains("additive transition stuffing")),
+            issues
+                .iter()
+                .any(|s| s.contains("additive transition stuffing")),
             "expected stuffing warning, got {issues:?}"
         );
         // Normal prose with 1 transition passes cleanly.
-        let clean = format!("Moreover, {padding} Because Gram energy is conserved, accuracy remains flat.");
+        let clean =
+            format!("Moreover, {padding} Because Gram energy is conserved, accuracy remains flat.");
         assert!(
             lint_academic_prose("experiments", &clean).is_empty(),
             "{:?}",

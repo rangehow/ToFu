@@ -2,18 +2,18 @@
 //!
 //! Six modeless, workspace-confined, pure-Rust tools that turn even lightweight/fast
 //! models (e.g. DeepSeek V4.1 Flash) into reliable CCF-A publication authors:
-//! 1. `paper_frame`     — scaffold publication-grade CCF-A LaTeX project + `refs.bib` + `sections/`
-//! 2. `paper_figure`    — render any of the 12 pure-vector TikZ/pgfplots archetypes (or CSV),
-//!                        standalone-compile with `pdflatex`, and auto-attach a 200-DPI PNG to vision
-//! 3. `paper_table`     — render zero-overhang `booktabs` + `adjustbox` ranked table with PNG preview
+//! 1. `paper_frame` — scaffold publication-grade CCF-A LaTeX project + `refs.bib` + `sections/`
+//! 2. `paper_figure` — render any of the 12 pure-vector TikZ/pgfplots archetypes (or CSV),
+//!    standalone-compile with `pdflatex`, and auto-attach a 200-DPI PNG to vision
+//! 3. `paper_table` — render zero-overhang `booktabs` + `adjustbox` ranked table with PNG preview
 //! 4. `paper_algorithm` — render guaranteed-balanced `algorithm`/`algorithmic` pseudocode or
-//!                        left-accented pure-TikZ Key Insight/Takeaway callout box
-//! 5. `paper_compile`   — auto-sanitize sections (optional), compile locally with multi-pass
-//!                        `pdflatex`/`xelatex`/`lualatex` + `bibtex`, run full log/aux/font QA,
-//!                        and auto-attach a labeled multi-page PDF contact sheet to vision
-//! 6. `paper_audit`     — run the full CCF-A readiness gate suite (LaTeX syntax, tabular columns,
-//!                        smart numeric provenance vs. source files, citation audit, ablation arms,
-//!                        figure QA, anti-AI-slop & transition stuffing, empirical depth & orphan floats)
+//!    left-accented pure-TikZ Key Insight/Takeaway callout box
+//! 5. `paper_compile` — auto-sanitize sections (optional), compile locally with multi-pass
+//!    `pdflatex`/`xelatex`/`lualatex` + `bibtex`, run full log/aux/font QA,
+//!    and auto-attach a labeled multi-page PDF contact sheet to vision
+//! 6. `paper_audit` — run the full CCF-A readiness gate suite (LaTeX syntax, tabular columns,
+//!    smart numeric provenance vs. source files, citation audit, ablation arms,
+//!    figure QA, anti-AI-slop & transition stuffing, empirical depth & orphan floats)
 
 #![forbid(unsafe_code)]
 
@@ -59,7 +59,12 @@ fn rel_display(workspace: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn run_pdflatex_cmd(work_dir: &Path, tex_name: &str, engine: &str, passes: usize) -> (bool, String) {
+fn run_pdflatex_cmd(
+    work_dir: &Path,
+    tex_name: &str,
+    engine: &str,
+    passes: usize,
+) -> (bool, String) {
     let mut last_log = String::new();
     for _ in 0..passes {
         let out = match Command::new(engine)
@@ -221,8 +226,7 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
     let figures_dir = project_dir.join("figures");
     let tables_dir = project_dir.join("tables");
     for d in [&project_dir, &sections_dir, &figures_dir, &tables_dir] {
-        std::fs::create_dir_all(d)
-            .map_err(|e| format!("failed to create {}: {e}", d.display()))?;
+        std::fs::create_dir_all(d).map_err(|e| format!("failed to create {}: {e}", d.display()))?;
     }
 
     let venue_label = args
@@ -306,52 +310,51 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
         ("limitations", "Limitations"),
         ("conclusion", "Conclusion"),
     ];
-    let sections: Vec<(String, String)> = if let Some(arr) =
-        args.get("sections").and_then(Value::as_array)
-    {
-        let parsed: Vec<(String, String)> = arr
-            .iter()
-            .filter_map(|item| {
-                if let Some(s) = item.as_str() {
-                    let id = s
-                        .trim()
-                        .to_lowercase()
-                        .replace([' ', '-'], "_")
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .collect::<String>();
-                    if id.is_empty() {
-                        None
+    let sections: Vec<(String, String)> =
+        if let Some(arr) = args.get("sections").and_then(Value::as_array) {
+            let parsed: Vec<(String, String)> = arr
+                .iter()
+                .filter_map(|item| {
+                    if let Some(s) = item.as_str() {
+                        let id = s
+                            .trim()
+                            .to_lowercase()
+                            .replace([' ', '-'], "_")
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect::<String>();
+                        if id.is_empty() {
+                            None
+                        } else {
+                            Some((id, s.trim().to_string()))
+                        }
                     } else {
-                        Some((id, s.trim().to_string()))
+                        let id = item.get("id").and_then(Value::as_str)?.trim().to_string();
+                        let title = item
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&id)
+                            .trim()
+                            .to_string();
+                        (!id.is_empty()).then_some((id, title))
                     }
-                } else {
-                    let id = item.get("id").and_then(Value::as_str)?.trim().to_string();
-                    let title = item
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&id)
-                        .trim()
-                        .to_string();
-                    (!id.is_empty()).then_some((id, title))
-                }
-            })
-            .filter(|(id, _)| id != "abstract")
-            .collect();
-        if parsed.is_empty() {
+                })
+                .filter(|(id, _)| id != "abstract")
+                .collect();
+            if parsed.is_empty() {
+                default_sections
+                    .into_iter()
+                    .map(|(a, b)| (a.to_string(), b.to_string()))
+                    .collect()
+            } else {
+                parsed
+            }
+        } else {
             default_sections
                 .into_iter()
                 .map(|(a, b)| (a.to_string(), b.to_string()))
                 .collect()
-        } else {
-            parsed
-        }
-    } else {
-        default_sections
-            .into_iter()
-            .map(|(a, b)| (a.to_string(), b.to_string()))
-            .collect()
-    };
+        };
 
     let mut body_lines = Vec::new();
     let mut section_files = Vec::new();
@@ -400,8 +403,7 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
         two_column,
     );
     let main_path = project_dir.join("main.tex");
-    std::fs::write(&main_path, main_tex)
-        .map_err(|e| format!("failed to write main.tex: {e}"))?;
+    std::fs::write(&main_path, main_tex).map_err(|e| format!("failed to write main.tex: {e}"))?;
 
     Ok(json!({
         "ok": true,
@@ -429,11 +431,12 @@ fn run_paper_figure(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "paper_figure requires 'out_path' (e.g. 'paper/figures/fig_overview.tex')".to_string())?;
+        .ok_or_else(|| {
+            "paper_figure requires 'out_path' (e.g. 'paper/figures/fig_overview.tex')".to_string()
+        })?;
     let out_path = resolve_confined_path(workspace, raw_out)?;
     if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create figure dir: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("failed to create figure dir: {e}"))?;
     }
 
     let palette = PalettePreset::from_name(args.get("palette").and_then(Value::as_str));
@@ -465,7 +468,9 @@ fn run_paper_figure(
     };
 
     if tex_body.trim().is_empty() {
-        return Err("figure renderer produced empty LaTeX (check non-empty series/steps/values)".into());
+        return Err(
+            "figure renderer produced empty LaTeX (check non-empty series/steps/values)".into(),
+        );
     }
 
     std::fs::write(&out_path, &tex_body)
@@ -476,7 +481,8 @@ fn run_paper_figure(
         .and_then(|n| n.to_str())
         .unwrap_or("fig.tex")
         .to_string();
-    let figure_audit = document_engine::pgfplots_figure_quality_audit(&[(fname.clone(), tex_body.clone())]);
+    let figure_audit =
+        document_engine::pgfplots_figure_quality_audit(&[(fname.clone(), tex_body.clone())]);
 
     let default_wide = matches!(
         spec_kind.as_str(),
@@ -615,11 +621,12 @@ fn run_paper_table(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "paper_table requires 'out_path' (e.g. 'paper/tables/tab_main.tex')".to_string())?;
+        .ok_or_else(|| {
+            "paper_table requires 'out_path' (e.g. 'paper/tables/tab_main.tex')".to_string()
+        })?;
     let out_path = resolve_confined_path(workspace, raw_out)?;
     if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create table dir: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("failed to create table dir: {e}"))?;
     }
 
     let spec_val = args.get("spec").filter(|v| v.is_object()).unwrap_or(args);
@@ -631,7 +638,9 @@ fn run_paper_table(
     })?;
     let tex = figures::render_booktabs_table_tex(&spec);
     if tex.trim().is_empty() {
-        return Err("table renderer produced empty LaTeX (ensure non-empty columns and rows)".into());
+        return Err(
+            "table renderer produced empty LaTeX (ensure non-empty columns and rows)".into(),
+        );
     }
     std::fs::write(&out_path, &tex)
         .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
@@ -745,11 +754,12 @@ fn run_paper_algorithm(workspace: &Path, args: &Value) -> Result<String, String>
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "paper_algorithm requires 'out_path' (e.g. 'paper/sections/alg_method.tex')".to_string())?;
+        .ok_or_else(|| {
+            "paper_algorithm requires 'out_path' (e.g. 'paper/sections/alg_method.tex')".to_string()
+        })?;
     let out_path = resolve_confined_path(workspace, raw_out)?;
     if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create dir: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("failed to create dir: {e}"))?;
     }
 
     let kind = args
@@ -932,7 +942,8 @@ fn run_paper_compile(
     }
 
     // Run BibTeX whenever `.aux` declares `\bibdata` and `\citation`.
-    let aux_after_1 = std::fs::read_to_string(build_dir.join(format!("{stem}.aux"))).unwrap_or_default();
+    let aux_after_1 =
+        std::fs::read_to_string(build_dir.join(format!("{stem}.aux"))).unwrap_or_default();
     if aux_after_1.contains("\\bibdata{") && aux_after_1.contains("\\citation{") {
         let _ = Command::new("bibtex")
             .arg(stem)
@@ -1005,8 +1016,7 @@ fn run_paper_compile(
         .filter(|&p| p > 0)
         .unwrap_or(total_pages as u64);
 
-    let sheet_path =
-        compose_pages_contact_sheet(&page_pngs, &previews_dir.join("pages_sheet.jpg"));
+    let sheet_path = compose_pages_contact_sheet(&page_pngs, &previews_dir.join("pages_sheet.jpg"));
     let attach_sheet = args
         .get("attach_sheet")
         .and_then(Value::as_bool)
@@ -1283,7 +1293,8 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     }
 
     // 7. Empirical CCF-A Best Paper depth, equation, citation & orphan-float audit
-    let depth_audit = writing_craft::audit_manuscript_depth(&sec_json_rows, page_limit, &table_labels);
+    let depth_audit =
+        writing_craft::audit_manuscript_depth(&sec_json_rows, page_limit, &table_labels);
     if let Some(arr) = depth_audit["warnings"].as_array() {
         for w in arr {
             if let Some(s) = w.as_str() {

@@ -106,7 +106,11 @@ fn paper_studio_compile_and_vision_staging_local_smoke() {
         return;
     }
     let ws = unique_dir("paper-studio-smoke");
-    fs::write(ws.join("experiment_results.md"), BASELINE_EXPERIMENT_RESULTS).unwrap();
+    fs::write(
+        ws.join("experiment_results.md"),
+        BASELINE_EXPERIMENT_RESULTS,
+    )
+    .unwrap();
     fs::write(ws.join("refs.bib"), BASELINE_REFS_BIB).unwrap();
 
     let port = ProductionToolPort::new(ws.clone(), 1, "paper-smoke", None, None);
@@ -239,8 +243,16 @@ fn paper_studio_compile_and_vision_staging_local_smoke() {
     assert_eq!(compiled["ok"], true, "{compiled}");
     assert_eq!(compiled["clean_qa"], true, "{compiled}");
     assert_eq!(compiled["compile_qa"]["overfull_count"], 0, "{compiled}");
-    assert_eq!(compiled["compile_qa"]["undefined_references"], json!([]), "{compiled}");
-    assert_eq!(compiled["compile_qa"]["undefined_citations"], json!([]), "{compiled}");
+    assert_eq!(
+        compiled["compile_qa"]["undefined_references"],
+        json!([]),
+        "{compiled}"
+    );
+    assert_eq!(
+        compiled["compile_qa"]["undefined_citations"],
+        json!([]),
+        "{compiled}"
+    );
     assert_eq!(compiled["attached_sheet_for_vision"], true, "{compiled}");
     assert_eq!(port.drain_pending_tool_images().len(), 1);
     assert!(ws.join("paper/main.pdf").is_file());
@@ -278,16 +290,18 @@ fn live_deepseek_v41_flash_paper_studio_ccfa_e2e() {
     };
     let resolver = StorageProviderResolver::for_storage_client(Arc::clone(&client), config_dir);
 
-    let model = std::env::var("TOFU_LIVE_MODEL")
-        .unwrap_or_else(|_| "deepseek-v4.1-flash-1017".to_string());
+    let model =
+        std::env::var("TOFU_LIVE_MODEL").unwrap_or_else(|_| "deepseek-v4.1-flash-1017".to_string());
     let mut lookup = RouteLookup::for_model(owner_id, &model);
-    lookup.preferred_provider_id = Some(
-        std::env::var("TOFU_LIVE_PROVIDER").unwrap_or_else(|_| "opencode_go".to_string()),
-    );
+    lookup.preferred_provider_id =
+        Some(std::env::var("TOFU_LIVE_PROVIDER").unwrap_or_else(|_| "opencode_go".to_string()));
     let resolved = resolver
         .resolve_all(&lookup)
         .expect("resolve opencode_go route for deepseek-v4.1-flash");
-    assert!(!resolved.is_empty(), "no authorized route found for {model}");
+    assert!(
+        !resolved.is_empty(),
+        "no authorized route found for {model}"
+    );
     eprintln!(
         "LIVE ROUTE RESOLVED: provider={} wire_model={} max_out={:?}",
         resolved[0].provider_id, resolved[0].wire_model_id, resolved[0].max_output_tokens
@@ -297,7 +311,11 @@ fn live_deepseek_v41_flash_paper_studio_ccfa_e2e() {
         .map(PathBuf::from)
         .unwrap_or_else(|_| unique_dir("ds-live-v2"));
     fs::create_dir_all(&out_ws).unwrap();
-    fs::write(out_ws.join("experiment_results.md"), BASELINE_EXPERIMENT_RESULTS).unwrap();
+    fs::write(
+        out_ws.join("experiment_results.md"),
+        BASELINE_EXPERIMENT_RESULTS,
+    )
+    .unwrap();
     fs::write(out_ws.join("refs.bib"), BASELINE_REFS_BIB).unwrap();
     eprintln!("LIVE WORKSPACE: {}", out_ws.display());
 
@@ -415,9 +433,15 @@ fn live_deepseek_v41_flash_paper_studio_ccfa_e2e() {
                         other => (format!("unexpected tool outcome: {other:?}"), true),
                     };
                     if is_err {
-                        eprintln!("      [ERR] {}", &out_str.chars().take(240).collect::<String>());
+                        eprintln!(
+                            "      [ERR] {}",
+                            out_str.chars().take(240).collect::<String>()
+                        );
                     } else {
-                        eprintln!("      [OK]  {}", &out_str.chars().take(200).collect::<String>());
+                        eprintln!(
+                            "      [OK]  {}",
+                            out_str.chars().take(200).collect::<String>()
+                        );
                     }
                     messages.push(Message::tool_result(&tc.id, &out_str));
                 }
@@ -427,7 +451,11 @@ fn live_deepseek_v41_flash_paper_studio_ccfa_e2e() {
                     let captions: Vec<String> =
                         pending_imgs.iter().map(|(c, _)| c.clone()).collect();
                     let imgs = pending_imgs.into_iter().map(|(_, img)| img).collect();
-                    eprintln!("   -> ATTACHED {} VISION IMAGE(S): {:?}", captions.len(), captions);
+                    eprintln!(
+                        "   -> ATTACHED {} VISION IMAGE(S): {:?}",
+                        captions.len(),
+                        captions
+                    );
                     let mut img_msg = Message::text(
                         Role::User,
                         format!(
@@ -470,8 +498,16 @@ fn live_deepseek_v41_flash_paper_studio_ccfa_e2e() {
     eprintln!("INDEPENDENT COMPILE QA: {compile_v}");
     assert_eq!(compile_v["ok"], true, "{compile_v}");
     assert_eq!(compile_v["compile_qa"]["overfull_count"], 0, "{compile_v}");
-    assert_eq!(compile_v["compile_qa"]["undefined_references"], json!([]), "{compile_v}");
-    assert_eq!(compile_v["compile_qa"]["undefined_citations"], json!([]), "{compile_v}");
+    assert_eq!(
+        compile_v["compile_qa"]["undefined_references"],
+        json!([]),
+        "{compile_v}"
+    );
+    assert_eq!(
+        compile_v["compile_qa"]["undefined_citations"],
+        json!([]),
+        "{compile_v}"
+    );
     assert!(
         compile_v["body_pages"].as_u64().unwrap_or(0) >= 3,
         "Expected substantive multi-page CCF-A paper (>=3 body pages), got: {compile_v}"

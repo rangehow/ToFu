@@ -698,6 +698,7 @@ fn number_matches(needle: &str, haystack_numbers: &[String], derived: &[f64]) ->
 ///   pairwise differences `|a - b|`, ratios `a / b`, percentage retentions `100 * a / b`,
 ///   relative changes `100 * |a - b| / b`, and arithmetic means of comparable unitless scores
 /// - Budget/context ratios (`100 * count / K_val` and `K_val / count`)
+///
 /// Preserves full hallucination detection: arbitrary fabricated metrics not derivable from
 /// structured evidence groups are still rejected.
 fn extract_structured_derived_numbers(sources: &[String]) -> Vec<f64> {
@@ -713,7 +714,7 @@ fn extract_structured_derived_numbers(sources: &[String]) -> Vec<f64> {
 
     let mut derived: Vec<f64> = Vec::new();
     let mut push_val = |v: f64| {
-        if v.is_finite() && v >= 0.0 && v <= 1e12 {
+        if v.is_finite() && (0.0..=1e12).contains(&v) {
             derived.push(v);
         }
     };
@@ -740,7 +741,7 @@ fn extract_structured_derived_numbers(sources: &[String]) -> Vec<f64> {
                 if c > 0.0 {
                     push_val(1.0 / c);
                 }
-                if c >= 2.0 && c <= 1_000_000.0 && (c - c.round()).abs() < 1e-9 {
+                if (2.0..=1_000_000.0).contains(&c) && (c - c.round()).abs() < 1e-9 {
                     scalar_counts.push(c);
                 }
             }
@@ -1291,7 +1292,11 @@ fn sanitize_latex_tokens(text: &str) -> String {
             }
             '←' => {
                 at_line_start = false;
-                out.push_str(if in_math { "\\leftarrow " } else { "$\\leftarrow$" });
+                out.push_str(if in_math {
+                    "\\leftarrow "
+                } else {
+                    "$\\leftarrow$"
+                });
                 i += 1;
             }
             '↑' => {
@@ -1301,7 +1306,11 @@ fn sanitize_latex_tokens(text: &str) -> String {
             }
             '↓' => {
                 at_line_start = false;
-                out.push_str(if in_math { "\\downarrow " } else { "$\\downarrow$" });
+                out.push_str(if in_math {
+                    "\\downarrow "
+                } else {
+                    "$\\downarrow$"
+                });
                 i += 1;
             }
             '−' => {
@@ -1892,15 +1901,24 @@ Latency is 12.3 ms.
             and KV_cache metrics \\citep{Xiao2024; li2024}.\n\
             \\begin{equation}\n\\mathbf{K}_e^\\top \\mathbf{V}_e \\le 1.\n\\end{equation}\n```";
         let clean = sanitize_section_latex(messy, &allowed);
-        assert!(!clean.contains("```") && !clean.contains("\\section{"), "{clean}");
+        assert!(
+            !clean.contains("```") && !clean.contains("\\section{"),
+            "{clean}"
+        );
         assert!(clean.contains("\\textbf{SpecFold}"), "{clean}");
         assert!(clean.contains("82.1\\%"), "{clean}");
-        assert!(clean.contains("$\\times$") && clean.contains("$\\pm$"), "{clean}");
+        assert!(
+            clean.contains("$\\times$") && clean.contains("$\\pm$"),
+            "{clean}"
+        );
         assert!(clean.contains("\\texttt{long_bench}"), "{clean}");
         assert!(clean.contains("R\\&D"), "{clean}");
         assert!(clean.contains("KV\\_cache"), "{clean}");
         assert!(clean.contains("\\citep{xiao2024, li_2024}"), "{clean}");
-        assert!(clean.contains("\\mathbf{K}_e^\\top"), "math subscripts untouched: {clean}");
+        assert!(
+            clean.contains("\\mathbf{K}_e^\\top"),
+            "math subscripts untouched: {clean}"
+        );
         assert!(
             latex_syntax_errors(&clean).is_empty(),
             "sanitized output must pass syntax gate: {:?}",
@@ -1942,12 +1960,16 @@ Latency is 12.3 ms.
         // Hallucinated numbers MUST still be caught!
         let fabricated = "SpecFold reaches 94.7\\% accuracy at 11.3 ms/token latency.";
         let bad = unsourced_numbers(fabricated, &sources);
-        assert!(bad.contains(&"94.7".to_string()) && bad.contains(&"11.3".to_string()), "{bad:?}");
+        assert!(
+            bad.contains(&"94.7".to_string()) && bad.contains(&"11.3".to_string()),
+            "{bad:?}"
+        );
     }
 
     #[test]
     fn provenance_allows_structural_refs_and_math_constants_but_blocks_fake_metrics() {
-        let sources = vec!["LongBench 128000 context accuracy 82.1% and latency 14.2 ms".to_string()];
+        let sources =
+            vec!["LongBench 128000 context accuracy 82.1% and latency 14.2 ms".to_string()];
         let clean = "In Section 3 and Theorem 1, we show (1)~exact $\\mathcal{O}(1)$ overhead, \
             (2)~$L_2$ norm preservation over $\\sum_{i=1}^{n} \\mathbf{K}_i^\\top \\mathbf{V}_i$ with \
             $\\mathbf{\\Sigma}_r^{-1/2}$, reaching 82.1\\% at 128K context (14.2 ms, Figure 2, Eq. (4)).";

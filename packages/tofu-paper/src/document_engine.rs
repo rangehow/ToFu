@@ -695,7 +695,9 @@ pub fn pgfplots_figure_quality_audit(figures: &[(String, String)]) -> Value {
                     ));
                 }
             }
-            if tex.contains("nodes near coords") && !tex.contains("enlarge y limits") && !is_horizontal
+            if tex.contains("nodes near coords")
+                && !tex.contains("enlarge y limits")
+                && !is_horizontal
             {
                 warnings.push(format!(
                     "figure {name:?}: nodes near coords without enlarge y limits risks clipping bar labels"

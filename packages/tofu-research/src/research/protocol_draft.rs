@@ -153,33 +153,63 @@ mod tests {
         assert_eq!(result["source_task_id"], "historic");
         assert_eq!(result["idea_id"], "same");
         assert_eq!(result["protocol"]["primary_metric"], "accuracy");
-        assert!(source.finalize("{}").is_err());
-        assert!(source
+        let empty_err = source.finalize("{}").unwrap_err();
+        assert_eq!(
+            empty_err.message,
+            "protocol draft returned an empty protocol"
+        );
+        let dup_err = source
             .finalize(r#"{"primary_metric":"wrong","primary_metric":"different"}"#)
-            .is_err());
+            .unwrap_err();
+        assert!(
+            dup_err.message.to_lowercase().contains("duplicate")
+                || dup_err.message.to_lowercase().contains("json"),
+            "unexpected duplicate-key error: {}",
+            dup_err.message
+        );
     }
 
     #[test]
     fn source_rejects_mismatched_incomplete_and_ambiguous_runs() {
         let mut run = completed();
-        let prepare = |run: &Value, direction, lang, idea_id, task| {
-            ProtocolSource::from_record(run, direction, lang, idea_id, task).is_ok()
+        let err_msg = |run: &Value, direction, lang, idea_id, task| {
+            ProtocolSource::from_record(run, direction, lang, idea_id, task)
+                .err()
+                .expect("expected refusal")
+                .message
         };
-        assert!(!prepare(&run, "Other direction", "en", "same", "historic"));
-        assert!(!prepare(&run, "Exact direction", "zh", "same", "historic"));
-        assert!(!prepare(
-            &run,
-            "Exact direction",
-            "en",
-            "missing",
-            "historic"
-        ));
-        assert!(!prepare(&run, "Exact direction", "en", "same", "latest"));
+        let mismatch = "Saved Research source does not match the completed run";
+        let bad_idea = "Selected idea is missing or ambiguous in the saved run";
+        assert_eq!(
+            err_msg(&run, "Other direction", "en", "same", "historic"),
+            mismatch
+        );
+        assert_eq!(
+            err_msg(&run, "Exact direction", "zh", "same", "historic"),
+            mismatch
+        );
+        assert_eq!(
+            err_msg(&run, "Exact direction", "en", "missing", "historic"),
+            bad_idea
+        );
+        assert_eq!(
+            err_msg(&run, "Exact direction", "en", "same", "latest"),
+            mismatch
+        );
         run["status"] = json!("running");
-        assert!(!prepare(&run, "Exact direction", "en", "same", "historic"));
+        assert_eq!(
+            err_msg(&run, "Exact direction", "en", "same", "historic"),
+            mismatch
+        );
         run["status"] = json!("degraded");
-        assert!(prepare(&run, "Exact direction", "en", "same", "historic"));
+        let degraded =
+            ProtocolSource::from_record(&run, "Exact direction", "en", "same", "historic")
+                .expect("degraded run remains eligible");
+        assert_eq!(degraded.idea_id, "same");
         run["result"]["accepted"][1]["id"] = json!("same");
-        assert!(!prepare(&run, "Exact direction", "en", "same", "historic"));
+        assert_eq!(
+            err_msg(&run, "Exact direction", "en", "same", "historic"),
+            bad_idea
+        );
     }
 }

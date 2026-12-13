@@ -1,0 +1,24 @@
+{
+  "brand": "glm",
+  "recipe_version": "tofu.provider-offering-recipe/v1",
+  "key": "glm_coding_plan",
+  "category": "subscription",
+  "name": "Zhipu GLM Coding Plan",
+  "base_url": "https://open.bigmodel.cn/api/coding/paas/v4",
+  "catalog_mode": "curated",
+  "catalog_source": {
+    "url": "https://docs.bigmodel.cn/cn/coding-plan/overview",
+    "checked_at": "2026-12-13"
+  },
+  "subscription": {
+    "key_console_url": "https://open.bigmodel.cn/usercenter/proj-mgmt/apikeys"
+  },
+  "_plan_note": "Zhipu GLM Coding Plan (Lite/Pro/Max) uses the dedicated /api/coding/paas/v4 base URL with 5-hour rolling and 7-day weekly token quota windows readable via /api/monitor/usage/quota/limit. Pay-as-you-go /api/paas/v4 bills separately.",
+  "offering_recipes": [
+    {"model_id": "glm-5.3", "capabilities": ["text", "thinking"], "context_window": 1000000, "max_output_tokens": 128000},
+    {"model_id": "glm-5.3-flash", "capabilities": ["text", "vision", "thinking"], "context_window": 1000000, "max_output_tokens": 128000},
+    {"model_id": "glm-5.2", "capabilities": ["text", "thinking"], "context_window": 1000000, "max_output_tokens": 128000},
+    {"model_id": "glm-5.1", "capabilities": ["text", "thinking"], "context_window": 200000, "max_output_tokens": 128000},
+    {"model_id": "glm-5v-turbo", "capabilities": ["text", "vision", "thinking"], "context_window": 200000}
+  ]
+}

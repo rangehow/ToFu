@@ -5,7 +5,7 @@
 //! readers share. It is not a durable store: task/event persistence goes
 //! through the composed `DurableStore` and `EventSink` ports.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -128,7 +128,7 @@ pub struct TaskControl {
     state: Mutex<ControlState>,
     changed: Condvar,
     steers: Mutex<SteerQueue>,
-    events: Mutex<Vec<Value>>,
+    published_events: AtomicUsize,
     last_activity_at_ms: AtomicU64,
 }
 
@@ -144,7 +144,7 @@ impl TaskControl {
             }),
             changed: Condvar::new(),
             steers: Mutex::new(SteerQueue::default()),
-            events: Mutex::new(Vec::new()),
+            published_events: AtomicUsize::new(0),
             last_activity_at_ms: AtomicU64::new(now_unix_ms()),
         })
     }
@@ -301,22 +301,12 @@ impl TaskControl {
             .collect()
     }
 
-    pub fn record_event(&self, event: &Value) {
+    pub fn record_event(&self, _event: &Value) {
         self.touch_activity();
-        self.events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(event.clone());
-    }
-
-    pub fn events(&self) -> Vec<Value> {
-        self.events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.published_events.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn event_count(&self) -> usize {
-        self.events.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.published_events.load(Ordering::Relaxed)
     }
 }

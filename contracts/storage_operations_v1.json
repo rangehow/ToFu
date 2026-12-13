@@ -4,8 +4,8 @@
   "sourceProtocol": "storage.v1",
   "sourceSchemaVersion": 71,
   "sourceRegistryVersion": 60,
-  "operationCount": 394,
-  "operationsSha256": "bb29241348fe1ec3c1c7104f57649616c98bdea8d9341c3d4f3c84c71408fd58",
+  "operationCount": 393,
+  "operationsSha256": "c03855e9e1a2b45acd364d0eeabaec24629745fc6bc2f2d3a36cbb2d534046f6",
   "operations": [
     {
       "name": "artifact.create",
@@ -1708,7 +1708,7 @@
       "domain": "core",
       "kind": "command",
       "receiptRequired": true,
-      "transactionTimeoutSeconds": 120.0,
+      "transactionTimeoutSeconds": 120,
       "ownerScope": "handler-enforced"
     },
     {
@@ -2629,14 +2629,6 @@
       "domain": "timers",
       "kind": "command",
       "receiptRequired": true,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "tofusql.query",
-      "domain": "core",
-      "kind": "query",
-      "receiptRequired": false,
       "transactionTimeoutSeconds": null,
       "ownerScope": "handler-enforced"
     },

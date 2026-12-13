@@ -808,6 +808,10 @@ impl ExecutionPort for NativeExecution {
         })
     }
 
+    fn begin_shutdown(&self) {
+        self.host.cancel_active("server_shutdown");
+    }
+
     fn shutdown(&self) {
         self.host.shutdown("server_shutdown");
         if let Some(commands) = &self.commands {

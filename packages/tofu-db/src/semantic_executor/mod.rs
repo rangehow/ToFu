@@ -225,9 +225,6 @@ fn execute_admitted_request_inner(
     {
         return Err(SemanticExecutionError::UnsupportedOperation);
     }
-    if admitted.operation.name == "tofusql.query" {
-        return Err(SemanticExecutionError::UnsupportedOperation);
-    }
     // Remaining wall-clock budget shared by every long read loop inside the
     // IR execution (sync/event replay): the admission-time check above only
     // proves the deadline was fresh on entry; loops truncate mid-operation

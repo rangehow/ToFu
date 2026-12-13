@@ -86,6 +86,7 @@ mod oauth_codex_store;
 mod oauth_device;
 pub mod oauth_ext;
 mod oauth_flow;
+pub(crate) mod oauth_live_quota;
 pub mod oauth_local_tokens;
 pub mod oauth_reachability;
 pub mod orchestrations;
@@ -279,6 +280,7 @@ pub struct NativeRoutes {
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
     oauth_device: oauth_device::Flights,
     oauth_flows: oauth_flow::OAuthFlows,
+    pub(crate) oauth_live_quota: oauth_live_quota::OAuthLiveQuotaCache,
     oauth_usage_cache: oauth_accounts::UsageCache,
     antigravity_installer: Option<Arc<oauth::AntigravityInstaller>>,
     opencode_installer: Option<Arc<oauth::OpencodeInstaller>>,
@@ -361,6 +363,7 @@ impl NativeRoutes {
             resource_endpoint_probe: None,
             oauth_device: oauth_device::Flights::default(),
             oauth_flows: oauth_flow::OAuthFlows::default(),
+            oauth_live_quota: oauth_live_quota::OAuthLiveQuotaCache::default(),
             oauth_usage_cache: oauth_accounts::UsageCache::default(),
             antigravity_installer: None,
             opencode_installer: None,
@@ -444,8 +447,12 @@ impl NativeRoutes {
     }
 
     /// Attach the native conversation SSE wake broker so native conversation
-    /// mutations immediately wake active `/api/v4/conversation-events` streams.
+    /// mutations immediately wake active `/api/v4/conversation-events` streams
+    /// and durable commits wake active `/api/v4/tasks/{id}/stream` listeners.
     pub fn with_wake_broker(mut self: Arc<Self>, broker: Arc<ConversationWakeBroker>) -> Arc<Self> {
+        broker.add_scope_listener(Arc::new(|_scopes| {
+            tasks::wake_all_task_streams();
+        }));
         Arc::get_mut(&mut self)
             .expect("wake broker attaches before NativeRoutes is shared")
             .wake_broker = Some(broker);

@@ -252,6 +252,88 @@ fn file_stream_body(handle: tokio::fs::File, remaining: u64) -> BoxBody {
     })
 }
 
+/// Streaming `hyper` body that gzip-compresses a file on the fly in fixed
+/// 64 KiB chunks (O(1) RAM regardless of file size, zero global cache growth).
+struct GzipFileStreamBody {
+    reader: tokio::io::BufReader<tokio::fs::File>,
+    encoder: Option<GzEncoder<Vec<u8>>>,
+    done: bool,
+}
+
+impl hyper::body::Body for GzipFileStreamBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        let this = self.as_mut().get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
+        loop {
+            match Pin::new(&mut this.reader).poll_fill_buf(context) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => {
+                    this.done = true;
+                    this.encoder = None;
+                    return Poll::Ready(Some(Err(error.into())));
+                }
+                Poll::Ready(Ok([])) => {
+                    this.done = true;
+                    let Some(encoder) = this.encoder.take() else {
+                        return Poll::Ready(None);
+                    };
+                    return match encoder.finish() {
+                        Ok(trailer) if !trailer.is_empty() => {
+                            Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from(trailer)))))
+                        }
+                        Ok(_) => Poll::Ready(None),
+                        Err(error) => Poll::Ready(Some(Err(error.into()))),
+                    };
+                }
+                Poll::Ready(Ok(content)) => {
+                    let take = content.len();
+                    let write_res = if let Some(encoder) = this.encoder.as_mut() {
+                        encoder.write_all(content)
+                    } else {
+                        this.done = true;
+                        return Poll::Ready(None);
+                    };
+                    Pin::new(&mut this.reader).consume(take);
+                    if let Err(error) = write_res {
+                        this.done = true;
+                        this.encoder = None;
+                        return Poll::Ready(Some(Err(error.into())));
+                    }
+                    let produced = this
+                        .encoder
+                        .as_mut()
+                        .map(|encoder| std::mem::take(encoder.get_mut()))
+                        .unwrap_or_default();
+                    if !produced.is_empty() {
+                        return Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from(
+                            produced,
+                        )))));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn gzip_file_stream_body(handle: tokio::fs::File) -> BoxBody {
+    BodyExt::boxed(GzipFileStreamBody {
+        reader: tokio::io::BufReader::with_capacity(HASH_CHUNK_BYTES, handle),
+        encoder: Some(GzEncoder::new(
+            Vec::with_capacity(HASH_CHUNK_BYTES),
+            Compression::fast(),
+        )),
+        done: false,
+    })
+}
+
 /// Incremental Adler-32 matching Python's `zlib.adler32(data) & 0xFFFFFFFF`.
 pub fn adler32_update(state: (u32, u32), data: &[u8]) -> (u32, u32) {
     const MOD_ADLER: u32 = 65_521;
@@ -599,6 +681,23 @@ pub struct StaticOptions {
     pub cache_control: &'static str,
     pub is_font: bool,
     pub advertise_accept_ranges: bool,
+    /// Cache Adler-32 validators and pre-compressed gzip bytes in process-wide
+    /// caches. Default `false`; enable ONLY for finite immutable UI asset
+    /// bundles (`static/` / `static/vite/`), never for unbounded user uploads
+    /// or dynamic downloads.
+    pub cache_representation: bool,
+}
+
+impl Default for StaticOptions {
+    fn default() -> Self {
+        Self {
+            content_type: None,
+            cache_control: "no-store",
+            is_font: false,
+            advertise_accept_ranges: false,
+            cache_representation: false,
+        }
+    }
 }
 
 /// Serve one disk file with `ETag`, `Last-Modified`, conditional `304`, and
@@ -650,20 +749,27 @@ pub(crate) async fn serve_open_file_result(
         .is_some_and(is_compressible_content_type);
     let want_gzip = !has_range && compressible && accepts_gzip(request_headers);
 
-    // The strong validator was already computed for this exact file identity
-    // (device + inode + size + mtime): identity proves the bytes unchanged,
-    // so conditional/HEAD/range requests skip the whole-file hash pass and
-    // plain GETs stream from disk instead of buffering the file.
-    let key = validator_key(&meta);
+    // Only cache validators & pre-compressed gzip bytes when explicitly opted
+    // into (`cache_representation: true`, finite UI asset bundles). Dynamic
+    // files and user attachments stream in constant 64 KiB chunks with zero
+    // process-wide cache retention.
+    let key = options
+        .cache_representation
+        .then(|| validator_key(&meta))
+        .flatten();
     let cached = cached_checksum(key);
 
-    // Stream-hash in fixed 64 KiB chunks for non-gzipped files (so large
-    // binary/video downloads never buffer whole files in RAM on cold GET) as
-    // well as HEAD/conditional/range requests; only preload when we actually
-    // need the raw bytes immediately to build an uncached gzip representation.
+    // Stream-hash in fixed 64 KiB chunks for non-cached files (so large
+    // uploads/attachments/text downloads never buffer whole files in RAM) as
+    // well as HEAD/conditional/range requests; only preload when caching a
+    // finite static asset's gzip representation.
     let (checksum, preloaded_body) = if let Some(checksum) = cached {
         (checksum, None)
-    } else if want_gzip && *method != Method::HEAD && !has_conditional && cached_gzip(key).is_none()
+    } else if options.cache_representation
+        && want_gzip
+        && *method != Method::HEAD
+        && !has_conditional
+        && cached_gzip(key).is_none()
     {
         let mut data = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
         if handle.read_to_end(&mut data).await.is_err() {
@@ -762,9 +868,27 @@ pub(crate) async fn serve_open_file_result(
         }
     }
 
-    // Gzipped full 200 OK representation for compressible non-range requests
-    // when the client negotiates gzip and compression strictly shrinks the body.
-    if want_gzip {
+    // Gzipped full 200 OK representation for compressible non-range requests.
+    // Cached UI assets buffer & cache pre-compressed bytes (emitting exact
+    // Content-Length); uncached dynamic/attachment files stream gzip on the fly
+    // in 64 KiB chunks (O(1) RAM, chunked transfer encoding without
+    // Content-Length).
+    if want_gzip && total > 0 {
+        if !options.cache_representation {
+            let body = if *method == Method::HEAD {
+                full_body(Bytes::new())
+            } else {
+                if handle.seek(SeekFrom::Start(0)).await.is_err() {
+                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+                gzip_file_stream_body(handle)
+            };
+            let tag = gz_etag.as_deref().unwrap_or(&etag);
+            let mut resp = ok_response(body, None, tag, &last_modified, &options, true);
+            resp.headers_mut()
+                .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            return Ok(resp);
+        }
         let compressed = match cached_gzip(key) {
             Some(entry) => entry,
             None => {
@@ -793,7 +917,7 @@ pub(crate) async fn serve_open_file_result(
                 full_body(gz_bytes)
             };
             let tag = gz_etag.as_deref().unwrap_or(&etag);
-            let mut resp = ok_response(body, gz_len, tag, &last_modified, &options, true);
+            let mut resp = ok_response(body, Some(gz_len), tag, &last_modified, &options, true);
             resp.headers_mut()
                 .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
             return Ok(resp);
@@ -816,7 +940,7 @@ pub(crate) async fn serve_open_file_result(
 
     Ok(ok_response(
         body,
-        total,
+        Some(total),
         &etag,
         &last_modified,
         &options,
@@ -928,7 +1052,7 @@ pub fn serve_bytes(
 
 fn ok_response(
     body: BoxBody,
-    total: u64,
+    content_length: Option<u64>,
     etag: &str,
     last_modified: &str,
     options: &StaticOptions,
@@ -936,9 +1060,11 @@ fn ok_response(
 ) -> Response<BoxBody> {
     let mut response = Response::new(body);
     *response.status_mut() = StatusCode::OK;
-    response
-        .headers_mut()
-        .insert(CONTENT_LENGTH, HeaderValue::from(total));
+    if let Some(total) = content_length {
+        response
+            .headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from(total));
+    }
     if let Some(content_type_header) = &options.content_type {
         response
             .headers_mut()
@@ -1244,5 +1370,83 @@ mod tests {
             RangeOutcome::Ignore
         );
         assert_eq!(parse_single_byte_range("bytes=-", 10), RangeOutcome::Ignore);
+    }
+
+    #[tokio::test]
+    async fn uncached_files_stream_gzip_without_populating_global_caches() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dynamic.txt");
+        let payload = "hello streaming gzip world\n".repeat(6000);
+        std::fs::write(&path, payload.as_bytes()).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let key = validator_key(&meta);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let resp = serve_file_result(
+            &Method::GET,
+            &headers,
+            &path,
+            StaticOptions {
+                content_type: Some(HeaderValue::from_static("text/plain; charset=utf-8")),
+                cache_control: "private, no-store",
+                is_font: false,
+                advertise_accept_ranges: true,
+                cache_representation: false,
+            },
+        )
+        .await
+        .expect("serve uncached gzip file");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_ENCODING).unwrap(), "gzip");
+        assert!(
+            resp.headers().get(CONTENT_LENGTH).is_none(),
+            "streaming gzip must omit Content-Length for chunked transfer"
+        );
+        let compressed = resp.into_body().collect().await.unwrap().to_bytes();
+        let mut decoder = GzDecoder::new(compressed.as_ref());
+        let mut roundtrip = String::new();
+        decoder.read_to_string(&mut roundtrip).unwrap();
+        assert_eq!(roundtrip, payload);
+
+        // Uncached file must NEVER enter global validator or gzip caches.
+        if let Some(k) = key {
+            assert!(!validator_cache().lock().unwrap().contains_key(&k.inode));
+            assert!(!gzip_cache().lock().unwrap().contains_key(&k.inode));
+        }
+
+        // Static UI asset with `cache_representation: true` DOES populate caches
+        // and emits exact Content-Length.
+        let ui_path = dir.path().join("bundle.js");
+        std::fs::write(&ui_path, payload.as_bytes()).unwrap();
+        let ui_meta = std::fs::metadata(&ui_path).unwrap();
+        let ui_key = validator_key(&ui_meta);
+        let ui_resp = serve_file_result(
+            &Method::GET,
+            &headers,
+            &ui_path,
+            StaticOptions {
+                content_type: Some(HeaderValue::from_static("application/javascript")),
+                cache_control: "public, max-age=31536000, immutable",
+                is_font: false,
+                advertise_accept_ranges: true,
+                cache_representation: true,
+            },
+        )
+        .await
+        .expect("serve cached gzip asset");
+        assert_eq!(ui_resp.status(), StatusCode::OK);
+        assert_eq!(ui_resp.headers().get(CONTENT_ENCODING).unwrap(), "gzip");
+        assert!(ui_resp.headers().get(CONTENT_LENGTH).is_some());
+        if let Some(k) = ui_key {
+            assert!(validator_cache().lock().unwrap().contains_key(&k.inode));
+            assert!(gzip_cache().lock().unwrap().contains_key(&k.inode));
+            // Clean up test entries from global caches.
+            validator_cache().lock().unwrap().remove(&k.inode);
+            gzip_cache().lock().unwrap().remove(&k.inode);
+        }
     }
 }

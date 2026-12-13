@@ -935,3 +935,333 @@ fn sqlite_trading_only_deletes_canonical_owned_holdings_and_keeps_the_sale_atomi
         1
     );
 }
+
+#[test]
+fn sql_sidecar_backup_command_and_maintenance_operations_work_and_check_kind() {
+    let sidecar = Sidecar::start();
+    let owner = sidecar.client("sqlite", TOKEN, 11);
+
+    // system.backup works via command kind (matching contracts/storage_v2.json).
+    let backup = owner
+        .command("system.backup", None, Some("sql-backup-cmd-1"), None)
+        .unwrap();
+    assert_eq!(backup["ok"], true, "{backup}");
+    let project_root = sidecar.directory.path().parent().unwrap();
+    assert!(
+        project_root
+            .join(backup["backup"].as_str().unwrap())
+            .is_file(),
+        "backup file missing: {backup}"
+    );
+    assert!(
+        project_root
+            .join(backup["manifest"].as_str().unwrap())
+            .is_file(),
+        "backup manifest missing: {backup}"
+    );
+    assert_eq!(backup["sha256"].as_str().unwrap().len(), 64);
+
+    // Maintenance kind works for system.backup, system.integrity_check, system.preflight, system.baseline.
+    let maintenance_backup = owner.maintenance("system.backup", None, None).unwrap();
+    assert_eq!(maintenance_backup["ok"], true, "{maintenance_backup}");
+    let integrity = owner
+        .maintenance("system.integrity_check", None, None)
+        .unwrap();
+    assert_eq!(integrity["ok"], true, "{integrity}");
+    let preflight = owner.maintenance("system.preflight", None, None).unwrap();
+    assert!(preflight.is_object(), "{preflight}");
+    let baseline = owner.maintenance("system.baseline", None, None).unwrap();
+    assert_eq!(baseline["backend"], "sqlite", "{baseline}");
+
+    // Owner-scoped catalog maintenance operation routes through maintenance kind and enforces owner isolation.
+    let missing_stream = owner
+        .maintenance(
+            "project_brain.rebuild",
+            json!({"owner_user_id": 11, "project_key": "absent-project"}).as_object(),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(missing_stream.code, "database_not_found");
+    let foreign_rebuild = owner
+        .maintenance(
+            "project_brain.rebuild",
+            json!({"owner_user_id": 12, "project_key": "absent-project"}).as_object(),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(foreign_rebuild.code, "database_forbidden");
+
+    // Wrong kind (query on command or maintenance operations) is refused with kind mismatch.
+    for op in [
+        "system.backup",
+        "system.integrity_check",
+        "project_brain.rebuild",
+    ] {
+        let mismatch = owner.query(op, None, None, None).unwrap_err();
+        assert_eq!(mismatch.code, "database_protocol_error", "{op}");
+    }
+}
+
+#[test]
+fn contract_driven_sql_sidecar_operations_round_trip_with_owner_isolation() {
+    use tofu_contracts::storage_protocol::NATIVE_ONLY_STORAGE_OPERATIONS;
+
+    let sidecar = Sidecar::start();
+    let owner = sidecar.client("sqlite", TOKEN, 11);
+    let other = sidecar.client("sqlite", TOKEN, 12);
+
+    // 1. desktop.egress_agent.* (owner_user_id injected & enforced).
+    let set = command(
+        &owner,
+        "desktop.egress_agent.set",
+        "egress-set-11",
+        json!({"agent_id": "agent-home-11"}),
+    );
+    assert_eq!(set["present"], true);
+    assert_eq!(set["agent_id"], "agent-home-11");
+    assert_eq!(
+        query(&owner, "desktop.egress_agent.get", json!({}))["agent_id"],
+        "agent-home-11"
+    );
+    assert_eq!(
+        query(&other, "desktop.egress_agent.get", json!({}))["present"],
+        false
+    );
+    let spoof_owner = other
+        .query(
+            "desktop.egress_agent.get",
+            json!({"owner_user_id": 11}).as_object(),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(spoof_owner.code, "database_forbidden");
+    let spoof_tenant = owner
+        .query(
+            "desktop.egress_agent.get",
+            json!({"tenant_id": "foreign-tenant"}).as_object(),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(spoof_tenant.code, "database_forbidden");
+
+    // 2. provider.* (owner_user_id injected & owner-isolated).
+    let created_provider = command(
+        &owner,
+        "provider.create",
+        "prov-create-11",
+        json!({
+            "provider_id": "prov-11",
+            "name": "Local Provider",
+            "base_url": "http://127.0.0.1:8000/v1",
+            "api_key_ciphertext": "enc:fixture",
+            "key_hint": "sk-...11",
+            "models": ["model-a"],
+            "extra_headers": {},
+            "thinking_format": "",
+            "disabled": false,
+            "created_at": 1_700_000_000.0,
+        }),
+    );
+    assert_eq!(created_provider["id"], "prov-11");
+    assert_eq!(
+        query(&owner, "provider.list", json!({}))
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        query(&other, "provider.list", json!({}))
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(query(&other, "provider.get", json!({"provider_id": "prov-11"})).is_null());
+    assert_eq!(
+        command(
+            &owner,
+            "provider.delete",
+            "prov-del-11",
+            json!({"provider_id": "prov-11"})
+        )["deleted"],
+        true
+    );
+
+    // 3. paper.note.* (user_id injected & owner-isolated).
+    let note = command(
+        &owner,
+        "paper.note.create",
+        "note-create-11",
+        json!({
+            "id": "note-1",
+            "paper_hash": "a".repeat(32),
+            "lang": "en",
+            "anchor": {"section": "intro"},
+            "note": "Owner 11 note",
+            "created_at": 1_700_000_000,
+            "updated_at": 1_700_000_000,
+        }),
+    );
+    assert_eq!(note["saved"], true);
+    assert_eq!(
+        query(
+            &owner,
+            "paper.note.list",
+            json!({"paper_hash": "a".repeat(32), "lang": "en"})
+        )
+        .as_array()
+        .unwrap()
+        .len(),
+        1
+    );
+    assert_eq!(
+        query(
+            &other,
+            "paper.note.list",
+            json!({"paper_hash": "a".repeat(32), "lang": "en"})
+        )
+        .as_array()
+        .unwrap()
+        .len(),
+        0
+    );
+    assert_eq!(
+        command(
+            &owner,
+            "paper.note.delete",
+            "note-del-11",
+            json!({"id": "note-1"})
+        )["deleted"],
+        true
+    );
+
+    // 4. project.recent.* (owner-isolated).
+    command(
+        &owner,
+        "project.recent.touch",
+        "recent-touch-11",
+        json!({"project_path": "/owned/workspace", "last_used": 1_700_000_000}),
+    );
+    assert_eq!(
+        query(&owner, "project.recent.list", json!({}))
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        query(&other, "project.recent.list", json!({}))
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        command(&owner, "project.recent.clear", "recent-clear-11", json!({}))["deleted"],
+        1
+    );
+
+    // 5. daily_cost.* (owner-isolated).
+    command(
+        &owner,
+        "daily_cost.upsert",
+        "daily-cost-11",
+        json!({
+            "date": "2026-12-13",
+            "cost": 1.25,
+            "conversations": {"c1": 1.25},
+            "computed_at": 1_700_000_000,
+        }),
+    );
+    assert_eq!(
+        query(
+            &owner,
+            "daily_cost.month",
+            json!({"year": 2026, "month": 12})
+        )
+        .as_array()
+        .unwrap()
+        .len(),
+        1
+    );
+    assert_eq!(
+        query(
+            &other,
+            "daily_cost.month",
+            json!({"year": 2026, "month": 12})
+        )
+        .as_array()
+        .unwrap()
+        .len(),
+        0
+    );
+    command(
+        &owner,
+        "daily_cost.delete",
+        "daily-cost-del-11",
+        json!({"date": "2026-12-13"}),
+    );
+
+    // 6. system.reclaim via command.
+    let reclaimed = owner
+        .command("system.reclaim", None, Some("sql-reclaim-1"), None)
+        .unwrap();
+    assert!(reclaimed.get("reclaimed").is_some(), "{reclaimed}");
+
+    // 7. Native-only unified context ledger operations return typed database_unsupported.
+    for (op, _) in NATIVE_ONLY_STORAGE_OPERATIONS {
+        let err = owner.query(op, None, None, None).unwrap_err();
+        assert_eq!(err.code, "database_unsupported", "{op}");
+        assert!(
+            err.message.contains("native TofuDB authority"),
+            "{op}: {}",
+            err.message
+        );
+    }
+
+    // 8. Unknown and retired operations are rejected cleanly.
+    for op in ["tofusql.query", "unknown.storage.op"] {
+        let err = owner.query(op, None, None, None).unwrap_err();
+        assert_eq!(err.code, "database_unsupported", "{op}");
+    }
+
+    // 9. Preserved security boundaries remain refused without their specialized proofs.
+    for (op, is_cmd, payload) in [
+        (
+            "credential.update",
+            true,
+            json!({"owner_user_id": 11, "credential_id": "c1", "updates": {"name": "x"}}),
+        ),
+        (
+            "scheduler.task.delete",
+            true,
+            json!({"task_id": "t1", "user_id": 11}),
+        ),
+        (
+            "scheduler.task.update",
+            true,
+            json!({"task_id": "t1", "user_id": 11, "enabled": false}),
+        ),
+        (
+            "artifact.delete",
+            true,
+            json!({"artifact_id": "a1", "deleted_at": 1}),
+        ),
+        ("queue.autopilot.list_all", false, json!({})),
+        ("event.list", false, json!({"task_id": "t1"})),
+    ] {
+        let err = if is_cmd {
+            owner
+                .command(op, payload.as_object(), Some("refused-cmd"), None)
+                .unwrap_err()
+        } else {
+            owner
+                .query(op, payload.as_object(), None, None)
+                .unwrap_err()
+        };
+        assert_eq!(err.code, "database_unsupported", "{op}");
+    }
+}

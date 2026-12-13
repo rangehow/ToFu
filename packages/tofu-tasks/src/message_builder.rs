@@ -872,4 +872,152 @@ mod tests {
             "[base64 image, 26 chars]"
         );
     }
+
+    #[test]
+    fn quotes_references_and_sniffing_cover_edge_boundaries() {
+        // Sniffing rejects truncated or non-WEBP RIFF headers and accepts GIF87a.
+        assert_eq!(sniff_image_mime_from_bytes(b"GIF87a"), Some("image/gif"));
+        assert_eq!(
+            sniff_image_mime_from_bytes(b"RIFF\x00\x00\x00\x00WAVE"),
+            None
+        );
+        assert_eq!(sniff_image_mime_from_bytes(b"\x89PNG"), None);
+        assert_eq!(sniff_image_mime_from_bytes(&[0xFF, 0xD8]), None);
+
+        // Single replyQuote fallback when replyQuotes is absent or empty.
+        let single_q = json!({"replyQuotes": [], "replyQuote": "only one"})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            format_reply_quotes(&single_q, "ask"),
+            "[引用]\nonly one\n[/引用]\n\nask"
+        );
+        assert_eq!(format_reply_quotes(&Map::new(), "plain"), "plain");
+
+        // Multi conversation references and empty passthrough.
+        assert_eq!(format_conversation_references(&[], "hi"), "hi");
+        let multi = format_conversation_references(
+            &[
+                json!({"title": "A", "id": "1", "text": "t1"}),
+                json!({"title": "B", "id": "2", "text": "t2"}),
+            ],
+            "compare",
+        );
+        assert!(multi.contains("[REFERENCED_CONVERSATION #1 title=\"A\" id=\"1\"]"));
+        assert!(multi.contains("[REFERENCED_CONVERSATION #2 title=\"B\" id=\"2\"]"));
+    }
+
+    #[test]
+    fn transform_plan_assistant_assembly_and_base64_truncation_enforce_boundaries() {
+        // Transform plan: prefix_messages suppresses systemPrompt, tracks images/attachments/history_end,
+        // preserves trailing active flow session, deduplicates identical _turnId, and computes skip_flags.
+        let plan = prepare_transform_plan(&json!({
+            "prefix_messages": [
+                {
+                    "role": "user",
+                    "_attachmentTextChars": 120,
+                    "content": [{"type": "image_url", "image_url": {"url": "data:x"}}]
+                }
+            ],
+            "raw_messages": [
+                {"role": "user", "_turnId": "u1", "content": "first"},
+                {"role": "user", "_turnId": "u1", "content": "first-updated", "attachments": [{"id": "a1"}]},
+                {"role": "assistant", "_isCompactionSummary": true, "content": "sum"},
+                {"role": "user", "_isInboxInject": true, "content": "not human"},
+                {"role": "user", "_isInboxInject": true, "_containsHumanSteer": true, "content": "steer"},
+                {"role": "assistant", "_turnKind": "coordinator_report.progress", "content": "rep"},
+                {"role": "assistant", "_flowIteration": 2, "content": "active trailing flow"},
+            ],
+            "config": {"systemPrompt": "ignored when prefix present", "userId": 19, "model": "m-1"},
+        }));
+        assert_eq!(plan["retained_count"], 1);
+        assert_eq!(plan["initial_messages"].as_array().unwrap().len(), 1);
+        assert_eq!(plan["initial_images_used"], 1);
+        assert_eq!(plan["prefix_attachment_chars"], 120);
+        assert_eq!(plan["user_id"], 19);
+        assert_eq!(plan["model"], "m-1");
+        assert_eq!(plan["has_attachments"], true);
+        assert_eq!(plan["attachment_count"], 1);
+        assert_eq!(plan["history_end"], 1);
+        assert_eq!(plan["opening_human_index"], 0);
+        assert_eq!(plan["latest_human_index"], 3);
+        // Active flow session at the tail stays intact (not collapsed) and is flagged in skip_flags.
+        let src = plan["src"].as_array().unwrap();
+        assert_eq!(src[0]["content"], "first-updated");
+        assert_eq!(src.last().unwrap()["_flowIteration"], 2);
+        let skips = plan["skip_flags"].as_array().unwrap();
+        assert_eq!(skips[4], true); // coordinator_report.progress
+        assert_eq!(skips[5], true); // _flowIteration
+
+        // Assistant assembly: empty dropped, deliberate silence -> [SILENT], completed turn continuity,
+        // structured rounds + empty final content with _responsesItems.
+        let empty = prepare_and_assemble_assistant_messages(&json!({"msg": {"role": "assistant"}}));
+        assert_eq!(empty["dropped_empty"], true);
+        assert_eq!(empty["messages"], json!([]));
+
+        let silent = prepare_and_assemble_assistant_messages(&json!({
+            "msg": {
+                "role": "assistant",
+                "content": "",
+                "thinking": "decided to stay quiet",
+                "_turnId": "t-s",
+                "_turnStatus": "completed",
+                "_anthropicContentBlocks": [{"type": "thinking", "thinking": "x"}],
+                "segments": [{"type": "system_note", "noteKind": "deliberate-silence", "text": "no reply needed"}]
+            },
+            "replay_reasoning_model": true
+        }));
+        assert_eq!(silent["dropped_empty"], false);
+        assert_eq!(silent["messages"][0]["content"], "[SILENT]");
+        assert_eq!(
+            silent["messages"][0]["reasoning_content"],
+            "decided to stay quiet"
+        );
+        assert_eq!(silent["messages"][0]["_turnId"], "t-s");
+        assert_eq!(
+            silent["messages"][0]["_reasoning_continuity"],
+            "completed_turn"
+        );
+
+        let structured_resp = prepare_and_assemble_assistant_messages(&json!({
+            "msg": {
+                "role": "assistant",
+                "content": "",
+                "toolRounds": [{"toolName": "read_files"}],
+                "_responsesItems": [{"type": "function_call", "id": "fc1"}]
+            },
+            "structured": [{"role": "assistant", "content": "calling"}]
+        }));
+        let sms = structured_resp["messages"].as_array().unwrap();
+        assert_eq!(sms.len(), 2);
+        assert_eq!(sms[1]["_responses_items"][0]["id"], "fc1");
+
+        // strip_base64_for_snapshot truncates oversized content (>100k) and tool_call arguments (>50k).
+        let huge_content = "c".repeat(100_005);
+        let huge_args = "a".repeat(50_005);
+        let stripped = strip_base64_for_snapshot(&[
+            Value::Null,
+            json!({
+                "role": "assistant",
+                "_anthropic_content_blocks": [1],
+                "_tofuSameRoleSeam": true,
+                "content": huge_content,
+                "tool_calls": [
+                    {"function": {"name": "write_file", "arguments": huge_args}}
+                ]
+            }),
+        ]);
+        assert_eq!(stripped[0], Value::Null);
+        assert!(stripped[1].get("_anthropic_content_blocks").is_none());
+        assert!(stripped[1].get("_tofuSameRoleSeam").is_none());
+        let sc = stripped[1]["content"].as_str().unwrap();
+        assert!(sc.ends_with("... [100,005 chars total]"));
+        assert!(sc.len() < 1100);
+        let sa = stripped[1]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap();
+        assert!(sa.ends_with("... [50,005 chars total]"));
+        assert!(sa.len() < 2100);
+    }
 }

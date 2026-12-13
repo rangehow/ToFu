@@ -1,215 +1,248 @@
-# ToFu commercialization and productization architecture
+# ToFu commercialization, product positioning, and China-market go-to-market architecture
 
-Authority record for ToFu's commercial positioning, Open Core vs Pro/Lab/Enterprise
-packaging boundary, Rust-first offline licensing and entitlements contract
+Authority record for ToFu's unified product positioning, Self-Hosted vs Commercial
+Distribution boundary, Rust-first offline licensing contract
 (`packages/tofu-front-rs/host/src/licensing/`, `contracts/commercial_entitlements_v1.schema.json`),
-first-minute Studio conversion surfaces, and 90-day go-to-market execution.
+and dual-track **China ToC + ToB** monetization architecture.
 
 ## Problem
 
-ToFu already has production-grade capabilities that outperform single-chat wrappers
-by a generation: a 2D live AI Virtual Office (`#/world`), an 11-stage
-zero-hallucination paper and document pipeline with OpenAlex citation verification
-and numeric provenance gates, layout-preserving PDF translation, Morph PPTX and
-explainer video pipelines, multi-subscription aggregation with companion API credit
-overflow, real-browser automation, multi-device Resource Fabric, and an existing
-wallet/ledger/Stripe/Alipay/redeem-code billing foundation.
+ToFu already has a deep, unified 40-crate Rust platform (`39` workspace crates under
+`packages/` + `plugins/tofu-trading`) with capabilities that single-chat wrappers
+cannot replicate: an always-on 2D AI Virtual Office (`#/world`) driven via WeChat /
+WeCom / Feishu / QQ / GitHub, an 11-stage zero-hallucination paper and deliverable
+pipeline (OpenAlex/Crossref citation verification, numeric provenance gates,
+official annual venue LaTeX checks, blind A/B adoption), column-preserving bilingual
+PDF translation, editable Morph PPTX and narrated Motion explainer videos, real
+logged-in browser automation, multi-subscription overflow routing, multi-device
+Resource Fabric, and pure-Rust TofuDB + hybrid BM25/HNSW retrieval.
 
-Historically, four structural defects blocked commercial conversion:
+Four positioning and commercialization defects previously blocked clarity and conversion:
 
-1. **Inverted public positioning.** `README.md` / `README_CN.md` framed ToFu as a
-   stateless Python developer SDK (`pip install tofu-agent`), competing head-on in
-   the lowest-willingness-to-pay developer market instead of leading with its
-   distinctive Studio experience and verified deliverables.
-2. **Dead first-minute surfaces.** A brand-new user landing on `#/world` saw an
-   empty room with static copy and no action buttons; switching to `#welcome` showed
-   six generic chat pills that hid ToFu's flagship capabilities.
-3. **No commercial entitlement authority.** `packages/tofu-business-domains/` handled token-relay
-   wallets, but desktop and self-hosted Pro / Research Lab deployments lacked an
-   offline-verifiable license and tier-entitlement boundary.
-4. **Unbounded engineering drift.** Rewriting working Python paths into Rust
-   consumed schedule without advancing activation, retention, or revenue.
+1. **Split personality ("two skins" stitched together).** Public messaging pitched
+   "a 2D virtual company" and "an ACL/NeurIPS paper tool" side-by-side at equal
+   weight. Developers and solo builders read the academic procurement framing and
+   assumed ToFu was a student paper tool; researchers saw Git worktrees, 39 Rust
+   crates, and virtual-office jargon and bounced.
+2. **Self-hosted source builds were misclassified as restricted "Community Edition".**
+   `LicenseStore::status` unconditionally fell back to `CommercialTier::Community`
+   whenever no signed license token was stored — even for the repository author and
+   developers building from source with no commercial distribution key configured.
+   Locking pure-local MIT source features behind client-side preview walls alienates
+   self-hosters and fails commercially in China.
+3. **Western SaaS pricing copied directly into China ToC.** Pricing a BYOK personal
+   tier at `¥129/mo` (`¥899/yr`) ignored Chinese individual willingness to pay in a
+   market flooded with free/¥20 chatbots, while hiding China's highest-converting
+   personal payment path: low-friction **on-demand sprint credit packs (`¥19/¥49`)**
+   plus **affordable zero-config annual convenience (`¥199` early bird / `¥99` student)**.
+4. **Blended ToC and ToB sales motions.** Individual software, credit top-ups,
+   university lab direct procurement, and enterprise intranet overlays were mixed on
+   the same surface instead of separated into clean, stage-appropriate funnels.
 
 ## Decision
 
-### 1. Dual-engine product positioning (A + B)
+### 1. Unified single-sentence positioning (no split personality)
 
-ToFu commercializes as **ToFu Studio — Your 24/7 Local AI Office & Zero-Hallucination
-Deliverable Studio**:
+**ToFu —「数据不出本地、交付逐项可溯源」的 24/7 私有 AI 团队工作台**
+(*Local-First AI Workforce & Verified Deliverable Platform*)
 
-- **Acquisition engine (viral outer shell):** the live 2D AI Virtual Office
-  (`#/world`), WeChat/Feishu/QQ/GitHub remote command via the Global Router,
-  multi-subscription aggregation (ChatGPT, Claude, Gemini/Antigravity, Kimi +
-  companion API credit overflow), and logged-in browser automation. High visual
-  shareability keeps customer acquisition cost near zero.
-- **Primary revenue wedge (first cash-flow engine):** the **Paper & Research
-  Studio** (`packages/tofu-research/src/research/`, `packages/tofu-paper/`, `packages/tofu-research/`,
-  lib/pdf_translate/, `packages/tofu-media-studio/`, `lib/motion_video/`). Academic researchers,
-  PhD students, faculty, and R&D teams worldwide share one English-first, high-urgency
-  workflow where hallucinated numbers or fabricated citations are fatal — a vertical
-  frontier model vendors will not maintain per venue year.
-- **Expansion & high-ACV ceiling:** solo/creator/consulting deliverable workflows
-  (verified reports, Morph PPTX, explainer videos), **Research Lab / Team Private
-  Editions** deployed on university GPU servers (annual institutional budgets), and
-  vertical plugins (`plugins/tofu-trading/` pattern) + private enterprise overlays
-  ([`PUBLIC_CORE.md`](PUBLIC_CORE.md)).
+> **One-line pitch (ZH):** 不把数据交出去，不让 AI 瞎编——把你的电脑与现有算力，变成一支在微信 / 企微 / 飞书里随时派活、交付物逐项可溯源的 24/7 私有 AI 团队。
+> **One-line pitch (EN):** Keep your data local and your deliverables verifiable — turn your machines and existing AI subscriptions into a 24/7 private AI team commanded from WeChat, WeCom, Feishu, or desktop.
 
-### 2. Open Core vs Commercial boundary
+All capabilities now sit in **one coherent two-layer product hierarchy** instead of a
+flat feature supermarket:
 
-| Layer | Distribution | Contents |
+| Layer | Role in positioning | Core capabilities |
 |---|---|---|
-| **Community (Open Core)** | Public repository (MIT) | `tofu-agent` runtime & SDKs, `tofu-search`, single-node workspace, local chat, single-provider routing, **full audit summaries & watermarked/limited previews** of deliverable pipelines |
-| **Pro Studio** | Commercial license (`$29/mo`, `$199/yr` · `¥129/mo`, `¥899/yr`; launch Early Bird `$199` / `¥799`) | Clean watermark-free export across Paper/PDF/Slides/Video pipelines, full Office World customization, multi-subscription overflow routing, zero-config WeChat/Feishu/Telegram cloud relay, up to 5 Resource Fabric devices (BYOK = >90% software margin) |
-| **Zero-Config Credit Packs (optional add-on)** | Top-up packs (`$15/$49/$99` · `¥49/¥199/¥499`) via existing `packages/tofu-business-domains/` wallet + Stripe/Alipay/redeem codes | Instant model access for non-technical users with no API key setup |
-| **Research Lab / Team** | Annual license (`$2,900–$5,900/yr` · `¥19,800–¥49,800/yr`) | Air-gapped / intranet multi-user deployment (`AuthContext` + PostgreSQL), unlimited GPU/SSH Resource Fabric nodes, shared lab templates & citation corpora, 10–50 seats, priority support |
-| **Enterprise Overlay** | Annual contract (`¥50k–¥300k/yr` or custom USD) | Private IM/SSO/gateway overlay bundle (`tofu.bundles`), custom compliance & SLA |
+| **Core Platform (What ToFu is)** | **Execution Sovereignty** — your own always-on private AI team | Global Router → Project Leads → isolated Git-worktree Workers (`#/world`), WeChat/WeCom/Feishu/QQ/GitHub remote command, real logged-in browser bridge, multi-subscription overflow routing (domestic Coding Plans + global subscriptions), multi-device Resource Fabric, pure-Rust single-binary local runtime (`TofuDB` + `tofu-sql-authority`) |
+| **Flagship Vertical Packs (What ToFu ships)** | **Verified Deliverables** — hard-gated, auditable outputs | **Academic & Research Studio** (11-stage zero-hallucination paper pipeline, OpenAlex/Crossref PID audit, numeric provenance, bilingual PDF relayout), **Executive & Consulting Deliverables** (verified research reports, editable Morph PPTX, narrated Motion explainer videos, podcasts) |
 
-### 3. Rust-first offline licensing authority (`packages/tofu-front-rs/host/src/licensing/` & `tofu-front-host`)
+Engineering architecture facts (unified Rust workspace, TofuDB WAL/B+Tree, zero
+Python dependency) are positioned as **ToB trust & deployment advantages** (single
+offline binary for air-gapped university clusters and domestic信创 Linux intranets),
+not ToC hero headlines.
 
-Per the 2026-11-30 Rust-first backend decision, commercial tier evaluation,
-cryptographic license verification, owner-scoped persistence, and HTTP routes
-live exclusively in Rust with schema authority at
+### 2. Self-Hosted vs Commercial Distribution boundary
+
+The repository keeps a clean, honest separation between **source self-hosting** and
+**official commercial distributions**:
+
+- **Source checkout / Self-Hosted (`SelfHosted`, default when `TOFU_LICENSE_PUBLIC_KEYS` is unset):**
+  - Evaluates to `tier: "self_hosted"`, `status: "self_hosted"`, `max_devices: null`
+    (unlimited), and **all local features `AccessDecision::Allowed`**.
+  - Never brands the project author, contributors, or self-hosting developers as
+    "Community Edition", never caps local workstations to 1, and never pops export
+    paywalls — even after initializing an operator Ed25519 issuer key in `/admin`
+    (`data/licensing/issuer_key.json` + `public_keys.json`).
+  - Explicitly activating a signed token still verifies and displays that commercial
+    tier for end-to-end testing; removing the stored token cleanly returns to
+    `SelfHosted`.
+- **Official Commercial Distribution (`TOFU_LICENSE_PUBLIC_KEYS` set at build/deploy time):**
+  - Enforces Ed25519 offline tier evaluation (`community` / `pro` / `lab` / `enterprise`).
+  - Commercial value is anchored in **managed convenience, continuous updates,
+    cloud relay/tunneling, institutional governance, and private overlays** — never
+    artificial hostility against open-source users.
+
+### 3. China-market monetization architecture: ToC vs ToB
+
+In the Chinese application market, **pure chat is free** and **client-side paywalls on
+MIT source code do not convert**. Monetization splits into two clear tracks that feed
+each other via bottom-up PLG:
+
+#### Track 1 — China ToC: How to sell to individuals (省心 + 按需冲刺，低门槛破冰)
+
+Chinese individual buyers (graduate researchers, medical/academic staff, indie
+developers, solo consultants, knowledge creators) resist high BYOK subscriptions
+(`¥129/mo`), but convert reliably on **two concrete impulses**:
+1. **Zero-setup convenience (买省心):** no server purchase, no ICP domain/webhook
+   setup, no Rust compilation, no broken API proxy — scan WeChat/WeCom/Feishu to
+   command home/office machines immediately, with pre-packaged desktop updates and
+   maintained venue/slide templates.
+2. **Deadline-driven sprint packs (买结果、不绑年费):** before a conference deadline,
+   thesis defense, or quarterly executive deck, users gladly pay `¥19` or `¥49` once
+   to finish a verified deliverable with zero key configuration.
+
+| ToC SKU | China Pricing | Global Pricing | What the buyer actually pays for |
+|---|---|---|---|
+| **开源自建版 (`SelfHosted`)** | **¥0 永久完整** | **$0 forever** | GitHub MIT source build, unrestricted local runtime & SDK — growth engine for stars, tutorials, and word-of-mouth |
+| **按需冲刺加油包 (Credit Sprint Packs)** | **¥19 体验 / ¥49 论文冲刺 / ¥199 深度交付** | **$5 / $15 / $49** | **Primary ToC ice-breaker.** Zero API-key setup via built-in `packages/tofu-business-domains/` wallet + WeChat Pay / Alipay / redeem codes; ready for compliant domestic models + multimodal rendering |
+| **个人省心版 (`Studio Pro`)** | **¥39/月 · ¥299/年（早鸟 ¥199/年 · 学生认证 ¥99/年）** | **$19/mo · $149/yr（Early Bird $99/yr）** | Official one-click desktop installer & auto-update, zero-config WeChat/WeCom/Feishu cloud relay, encrypted multi-device tunneling (up to 5 machines), maintained annual venue & slide recipes, clean publication exports & SHA-256 receipts, BYOK zero token markup |
+
+**China ToC acquisition & conversion funnel:**
+- **Top of funnel (Xiaohongshu / Bilibili / Zhihu / WeChat Channels):** never lead
+  with crate counts. Ship visual before/after demos on two viral hooks:
+  1. *Remote AI team hook:* commanding a 2D local AI office from WeChat while away
+     from your desk and receiving finished code/reports/decks.
+  2. *Zero-hallucination deadline hook:* side-by-side raw chatbot (fabricated
+     citations & wrong table numbers) vs ToFu hard-gated LaTeX + bilingual PDF +
+     defense Morph PPTX.
+- **Checkout & fulfillment:** automated code-pool delivery on Afdian / WeChat Shop /
+  built-in Alipay & WeChat Pay wallet (`packages/tofu-business-domains/`) + `/admin`
+  batch CSV minting for immediate 24/7 fulfillment.
+
+#### Track 2 — China ToB: How to sell to institutions & companies (合规、专票、私有化、免折腾)
+
+Chinese institutions and enterprises do not buy SaaS subscriptions casually; they buy
+**data sovereignty, intranet compliance, turnkey deployment, formal VAT invoices
+(增值税专票), and budget-compliant procurement packages**. ToFu's pure-Rust,
+zero-Python single binary is a decisive deployment advantage on university GPU
+clusters and domestic Linux intranets (麒麟 / 统信 / Ubuntu / CentOS).
+
+| ToB Tier | Target Buyer | China Pricing (Budget-Aligned) | Global Pricing | Core Commercial Deliverable |
+|---|---|---|---|---|
+| **Tier 1: 高校课题组 / 重点实验室版 (`Research Lab`)** | University PIs, AI/CS/Medical labs, hospital research departments | **¥19,800/年**（25 席 · 折合 ¥66/人/月）<br>院系版 **¥49,800/年**（100 席）<br>增购席位 ¥590/席/年 | **$2,900/yr** (25 seats, +$89/seat/yr) | **Sized directly inside China's small-amount direct-procurement threshold (免招投标直采红线)** for research grants (科研经费 / 软件与技术服务费). Air-gapped Ed25519 offline license, unlimited lab GPU/SSH nodes, multi-user PostgreSQL isolation, shared local DeepSeek/Qwen & venue corpora, SHA-256 academic provenance ledger, 1-page printable procurement brief (`site/lab-brief.html`), VAT invoice & onboarding assistance |
+| **Tier 2: 团队私有版 (`Team Private`)** | Tech R&D teams, investment research, consulting & legal boutiques (30–100 seats) | **¥58,000/年起**（或标准买断 + 20%/年维保） | **$8,900/yr+** | Private intranet deployment, native **WeCom (企业微信) / Feishu (飞书)** command-room integration, unified internal model gateway & cost/audit ledger, role-scoped workspaces, pure-Rust single-binary offline delivery |
+| **Tier 3: 企业定制 Overlay 版 (`Enterprise Overlay`)** | Mid-to-large enterprises, institutes, regulated teams | **¥120,000–¥300,000/项目起** | Custom annual contract | Bespoke private overlays delivered via `tofu.bundles` ([`PUBLIC_CORE.md`](PUBLIC_CORE.md)): internal SSO/LDAP, DingTalk/private IM adapters, internal knowledge-base/MCP connectors, domestic信创 Linux offline packaging, SLA & acceptance support — zero fork of core |
+
+**China ToB sales motion (bottom-up PLG → top-down direct procurement):**
+1. **Bottom-up seeding in universities:** students adopt the free/student edition for
+   group-meeting PDF translation, defense decks, and pre-submission citation audits.
+2. **Frictionless PI conversion:** once a PI sees zero-hallucination audits and
+   on-premise GPU consolidation, send the 1-page reimbursement spec
+   ([`site/lab-brief.html`](../site/lab-brief.html)) + a 14-day 25-seat offline pilot
+   key minted in 1 click from `/admin`.
+3. **Enterprise expansion:** convert engineering/consulting teams already running
+   WeCom/Feishu into private deployments using single-binary offline install +
+   `tofu.bundles` overlays without touching core.
+
+### 4. Rust-first offline licensing authority (`packages/tofu-front-rs/host/src/licensing/`)
+
+Commercial tier evaluation, cryptographic license verification, owner-scoped
+persistence, and HTTP routes live exclusively in Rust with schema authority at
 `contracts/commercial_entitlements_v1.schema.json`:
 
 - **Cryptographic format:** `tofu.license.v1.<base64url_payload>.<base64url_ed25519_sig>`
   verified offline with `ring::signature::ED25519` over a domain-separated signing
   input (`tofu.license.v1\n<base64url_payload>`).
-- **Offline-first with explicit grace period:** desktop users and air-gapped
-  university lab servers verify entitlements with zero phone-home requirement.
-  Expired tokens remain active inside `[expires_at, grace_until]` with status
-  `grace_period` so work in progress is never interrupted mid-deadline; past
-  `grace_until`, evaluation fails closed to `community` preview entitlements.
+- **Distribution enforcement boundary (`packages/tofu-front-rs/host/src/licensing/store.rs`):**
+  - `LicenseStore::from_env` reads `TOFU_LICENSE_PUBLIC_KEYS`.
+  - When `static_public_keys` is empty (source build / self-hosted host), owners with
+    no stored license evaluate to `CommercialTier::SelfHosted` /
+    `LicenseStatus::SelfHosted` (`max_devices: None`, all features `Allowed`).
+  - When `static_public_keys` is non-empty (commercial distribution), owners with no
+    stored license evaluate to `CommercialTier::Community` /
+    `LicenseStatus::CommunityDefault`, while valid tokens activate `pro` / `lab` /
+    `enterprise` with a deadline-safe `grace_period` window (`[expires_at, grace_until]`).
 - **Owner-scoped atomic persistence & O(1) exact-invalidation cache**
-  (`packages/tofu-front-rs/host/src/licensing/store.rs`, `LicenseStore`): stores each owner's
-  signed token at `<data_dir>/licensing/owners/<owner_id>.json` (`0o600` on Unix,
-  atomic temp-file + `sync_all` + `rename`) and loads trusted Ed25519 public keys
-  from `TOFU_LICENSE_PUBLIC_KEYS` and `<data_dir>/licensing/public_keys.json`
-  (plus `<data_dir>/licensing/revoked.json`). Evaluated `EntitlementReport`
-  values are cached per `(owner_user_id, tenant_id)` keyed by exact file stamps
-  `(owner_stamp, keys_stamp, revoked_stamp)` and `valid_through_unix`
-  (`expires_at` / `grace_until` / `u64::MAX`), eliminating disk reads and
-  Ed25519 re-verification on hot reads while invalidating immediately on any file
-  change or grace/expiry boundary without tuning knobs.
-- **Workstation seat enforcement (`packages/tofu-front-rs/host/src/licensing/devices.rs`):**
-  owner-scoped atomic `<data_dir>/licensing/devices/<owner_id>.json` (`0o600`),
-  enforcing `max_devices` (`Community: 1`, `Pro: 5`, `Lab/Enterprise: unlimited`)
-  with idempotent workstation heartbeats, fail-closed `409 device_seat_limit_reached`,
-  and 1-click seat revocation.
-- **Tamper-evident Deliverable Provenance Ledger & Studio Certificate
-  (`packages/tofu-front-rs/host/src/licensing/ledger.rs`):** append-only owner ledger
-  `<data_dir>/licensing/ledger/<owner_id>.jsonl` with O(1) file-stamp-cached
-  counters (`total_exports`, `clean_exports`, `preview_exports`, `by_kind`,
-  `recent`) and `ring::digest::SHA256` provenance receipts plus machine-verifiable
-  `tofu.studio-certificate/v1` certificates.
+  (`store.rs`, `devices.rs`, `ledger.rs`, `admin.rs`):
+  - Per-owner files under `<data_dir>/licensing/` (`0o600`, atomic temp + `sync_all` + `rename`).
+  - O(1) memory cache keyed by exact file `(mtime, len)` stamps and `valid_through_unix`
+    (zero polling, zero tuning knobs — AGENTS.md principle 5).
+  - Tamper-evident SHA-256 export provenance ledger & `tofu.studio-certificate/v1`.
 - **Native Rust HTTP API** (`packages/tofu-front-rs/host/src/routes/licensing.rs`):
-  lazily initialized via `OnceLock<Arc<LicenseStore>>` on `NativeRoutes` (zero
-  startup tax) and mounted at:
-  - `GET/HEAD /api/v4/licensing/status` — owner-scoped full entitlement report +
-    canonical USD/CNY plan catalog with deterministic `ETag` and `304 Not Modified`.
-  - `GET/HEAD /api/v4/licensing/check?feature=<name>` — single-feature entitlement
-    verdict with `ETag` / `304 Not Modified`.
-  - `POST /api/v4/licensing/activate` — strict JSON `{ "token": "..." }`, rejects
-    invalid/forged/mismatched/expired tokens fail-closed with RFC 7807 `422`
-    problem codes before persisting.
-  - `DELETE /api/v4/licensing/activate` — removes the owner's stored token and
-    returns cleanly to `community`.
-  - `GET/HEAD/POST/DELETE /api/v4/licensing/devices` — list, enroll/heartbeat
-    (`409` on seat limit), and revoke workstation seats (`ETag` / `304`).
-  - `POST /api/v4/licensing/export-gate` — authoritative export policy decision
-    (`clean_export` vs `preview_only`) + atomic SHA-256 ledger receipt recording.
-  - `GET/HEAD /api/v4/licensing/ledger` & `GET/HEAD /api/v4/licensing/certificate` —
-    O(1) cached verified deliverable ledger and Studio Provenance Certificate
-    (`ETag` / `304`).
-- **Multi-user safe:** every payload and store lookup binds an explicit
-  `subject.owner_user_id` and optional `subject.tenant_id`, plus `seats` and
-  `max_devices` (preserving [`ENTERPRISE_EVOLUTION.md`](ENTERPRISE_EVOLUTION.md)).
-- **No hardware-based limits:** commercial entitlements are explicit license policy,
-  never CPU/RAM/RSS probes (preserving [`RESOURCE_CONTROL.md`](RESOURCE_CONTROL.md)).
-- **Immediate fulfillment CLI:** `tofu-license` (`keygen`, `mint`, `mint-batch`,
-  `verify`, `entitlements`, `quote`) lets the owner mint single or batch signed
-  licenses and generate deterministic institutional Lab quotes immediately for
-  Paddle, Stripe, Creem, university POs, or domestic redeem-code orders.
+  mounted lazily via `OnceLock<Arc<LicenseStore>>` at:
+  - `GET/HEAD /api/v4/licensing/status` — entitlement report, `commercial_enforced`,
+    and canonical USD/CNY plan catalog (`ETag` / `304`).
+  - `GET/HEAD /api/v4/licensing/check?feature=<name>` — single-feature verdict (`ETag` / `304`).
+  - `POST/DELETE /api/v4/licensing/activate` — fail-closed offline verification (`422`
+    on bad/forged/expired/revoked tokens) or clean reset to host default.
+  - `GET/HEAD/POST/DELETE /api/v4/licensing/devices` — workstation seats (`409` on cap).
+  - `POST /api/v4/licensing/export-gate`, `GET/HEAD /api/v4/licensing/ledger`,
+    `GET/HEAD /api/v4/licensing/certificate` — export policy + provenance receipts.
+  - `GET/POST /api/v4/licensing/admin/{overview,init-key,mint,revoke,unrevoke}` —
+    admin-scoped zero-code issuer console (`/admin`, `frontend/src/admin/studio-console.ts`).
+- **Multi-user safe & hardware-policy compliant:** explicit `owner_user_id` +
+  `tenant_id` on every evaluation ([`ENTERPRISE_EVOLUTION.md`](ENTERPRISE_EVOLUTION.md)),
+  zero CPU/RAM/RSS limits ([`RESOURCE_CONTROL.md`](RESOURCE_CONTROL.md)).
 
-### 4. First-minute conversion & Studio Edition architecture
+### 5. First-minute UX & conversion surfaces
 
-- **Office World (`#/world`) empty state & Studio Edition HUD**
-  (`frontend/src/features/world/app.ts`, `hud.ts`, `world.ts`): clean empty state
-  offers direct one-click actions to activate the AI Office (Global Router), open
-  Paper & Research Studio, or connect existing AI subscriptions, while the walnut
-  HUD displays a live Studio Edition pill jumping directly to `Settings → Edition`.
-- **Classic Welcome Studio Launchpad (`#welcome`)** (`index.html`,
-  `frontend/src/application-shell/studio-launchpad.ts`,
-  `frontend/src/styles/application/40-welcome-studio-launchpad.css`) sits below
-  the new-chat composer. The lazy surface opens Office, Paper or Subscription
-  Login, or prepares a deliverable prompt in an empty composer. It preserves
-  an existing draft. Edition & License is available in Settings and the Office HUD.
-- **Lazy Artisanal Deliverable Export & Inline Unlock Gate**
-  (`frontend/src/features/licensing/upgrade-gate.ts`, deferred
-  `frontend/src/styles/application/41-commercial-gate.css`): wired on demand into
-  Paper Studio bilingual PDF export (`frontend/src/features/paper/fulltext.ts`)
-  and Slides Morph Editor export (`frontend/src/features/slides/view.ts`,
-  `controller.ts`). Pro/Lab owners receive immediate clean export with a SHA-256
-  provenance toast; Community users can continue with free preview or paste an
-  offline Ed25519 license in-place without leaving their document (0 bytes added
-  to `main.ts` or `static/styles.css`).
-- **Settings → Edition & License (`edition`)**
-  (`frontend/src/features/settings/edition.ts`,
-  `frontend/src/settings-panels/edition.html`,
-  `frontend/src/styles/settings/17-edition-license.css`,
-  `frontend/src/api/endpoint-registry/licensing.ts`) opens with the current edition,
-  license status, device limit and the license-code action. Native disclosures
-  expose catalog pricing, current capabilities, licensed devices and export
-  receipts. Prices and the Lab estimate use the returned plan catalog. An
-  unavailable status stays explicit on the screen. The feature loads with Settings.
-- **Startup first-paint optimization:** moving the `highlight.js` `sql` grammar
-  from eager `frontend/src/vendor-runtime.ts` to the shared lazy chunk
-  `frontend/src/hljs-lazy-langs.ts` reduced `frontend/src/main.ts` from
-  `628.3 KiB` to `626.1 KiB` gzip (keeping strict `enforce` mode under the
-  `628 KiB` ceiling while preserving on-demand SQL highlighting).
-- **Zero-code Commercial Operations Console (`/admin`)**
-  (`packages/tofu-front-rs/host/src/licensing/admin.rs`,
-  `packages/tofu-front-rs/host/src/routes/licensing.rs`,
-  `frontend/src/admin/studio-console.ts`, `static/admin.html`):
-  pure-Rust admin-scoped routes (`/api/v4/licensing/admin/{overview,init-key,mint,revoke,unrevoke}`)
-  that let a solo founder initialize/rotate Ed25519 signing keys, mint single or
-  batch (`1..=100`) Pro/Lab/Trial licenses, copy bilingual WeChat/email delivery
-  scripts, export CSV code pools, monitor estimated ARR, and revoke/restore keys
-  with zero CLI or coding required.
-- **Zero-code Deployment Kit:** GitHub Pages auto-deploy workflow
-  (`.github/workflows/`), Vercel/Cloudflare Pages configs
-  (`site/vercel.json`, `site/wrangler.toml`), and 1-command HTTPS self-hosted /
-  university lab cluster stack (`deploy/docker-compose.commercial.yml`,
-  `deploy/Caddyfile`, `deploy/DEPLOY_GUIDE.md`).
-- **Public web conversion & institutional sales kit:** standalone deployable
-  bilingual landing page at `site/index.html` (EN/ZH + USD/CNY toggle, interactive
-  4-tab Studio Showcase, Zero-Hallucination Diff Inspector, interactive Research
-  Lab quote calculator) paired with a print-ready 1-page university procurement
-  specification sheet at `site/lab-brief.html` and Studio-first `README.md` /
-  `README_CN.md`.
+- **Office World (`#/world`)** (`frontend/src/features/world/app.ts`, `hud.ts`):
+  clean empty state for activating the AI Office, Paper Studio, or Subscriptions;
+  HUD shows a quiet `Self-Hosted` pill on self-hosted builds and `Studio · PRO/LAB/ENT`
+  on licensed commercial deployments.
+- **Classic Welcome Launchpad (`#welcome`)** (`frontend/src/application-shell/studio-launchpad.ts`,
+  `frontend/src/surfaces/studio-launchpad/view.ts`): lazy shortcuts into Office,
+  Paper, Deliverables, and Subscriptions without disturbing existing drafts.
+- **Lazy Export Gate** (`frontend/src/features/licensing/upgrade-gate.ts`): zero bytes
+  on first paint; self-hosted and Pro/Lab/Enterprise users export cleanly immediately
+  with a SHA-256 receipt toast; commercial free-tier users retain preview export or
+  in-place offline Ed25519 unlock.
+- **Settings → Edition & License** (`frontend/src/features/settings/edition.ts`,
+  `frontend/src/settings-panels/edition.html`): shows current edition (`自建完整版`
+  on source builds), license vault, live plan catalog, device seats, export ledger,
+  and Lab quote estimator.
+- **Public bilingual web & institutional procurement kit:** `site/index.html` (unified
+  positioning, China ToC + ToB pricing toggle, interactive Lab estimator) and
+  `site/lab-brief.html` (1-page printable university direct-procurement brief) plus
+  `deploy/DEPLOY_GUIDE.md` and `deploy/docker-compose.commercial.yml`.
+
+### 6. 90-day China-market execution roadmap
+
+- **Weeks 1–2 (Fix positioning & unlock first ToC revenue):** ship unified positioning
+  on GitHub & `site/index.html`, open `¥19/¥49` credit sprint packs + `¥199` Pro
+  early-bird code pool (Afdian/WeChat), and publish 2 high-contrast demo videos on
+  Bilibili & Xiaohongshu.
+- **Weeks 3–6 (Validate ToB Tier-1 — University Labs):** seed 5–10 PhD/postdoc
+  champions via student edition + 14-day offline lab pilots; deliver `site/lab-brief.html`
+  to PIs targeting the first 2–3 `¥19,800/yr` direct-procurement annual deals.
+- **Weeks 7–12 (Scale relay convenience & Tier-2 private teams):** harden managed
+  WeChat/WeCom/Feishu cloud relay & encrypted device tunneling as the sticky ToC
+  renewal moat, and package repeatable `tofu.bundles` enterprise private overlays
+  (WeCom/Feishu + SSO + domestic Linux single-binary kit) for `¥58,000+` ToB deals.
 
 ## Alternatives considered
 
-1. **Pure developer SDK monetization (`tofu-agent`).** Rejected: competes directly
-   with vendor-subsidized coding CLIs and OSS agent frameworks where developer
-   willingness to pay is compressed toward zero.
-2. **Hosted multi-tenant generic chat SaaS as primary model.** Rejected: high upfront
-   GPU/token burn, regulatory friction, and thin gross margins versus BYOK software
-   licensing + optional credit top-ups (>85% blended margin).
-3. **Pure-Python licensing module.** Rejected: violates the 2026-11-30 Rust-first
-   backend rule; Rust + `ring` compiles to a single offline-verified library and CLI
-   reusable by native desktop, server, and `tofu-cli`.
-4. **Online-only DRM license checks.** Rejected: breaks offline desktop usage and
-   air-gapped university lab clusters, creating support burden and buyer resistance.
+1. **Locking MIT source builds behind client-side Community paywalls.** Rejected:
+   brands the author and contributors as restricted users, is trivially bypassed in
+   open source, and triggers backlash in the Chinese developer community.
+2. **Pure developer SDK monetization.** Rejected: compressed toward zero by
+   vendor-subsidized coding CLIs and OSS agent frameworks.
+3. **High-priced BYOK personal SaaS (`¥129/mo`) in China.** Rejected: mismatched with
+   Chinese ToC willingness to pay; replaced with `¥19/¥49` sprint packs + `¥39/mo`
+   (`¥199/yr` early bird, `¥99/yr` student) convenience packaging + high-margin ToB
+   private deployments.
+4. **Online-only DRM checks.** Rejected: breaks offline desktop workflows and
+   air-gapped university/enterprise intranets.
 
 ## Verification
 
-- Rust authority, `LicenseStore` O(1) cache & Ed25519 signing/verification/grace/tamper tests:
-  `cargo test --offline -p tofu-front-host licensing`
-- Pure-Rust `tofu-front-host` `/api/v4/licensing/*` route tests (401 fail-closed, ETag/304, activate/deactivate, cross-owner isolation):
-  `cargo test --manifest-path packages/tofu-front-rs/host/Cargo.toml --offline routes::licensing`
-- Settings Edition & License panel, Setting-Jump, Studio Launchpad, Vendor lazy grammar, and Office World unit tests:
-  `npx vitest run frontend/src/features/settings/edition.test.ts frontend/src/features/settings/setting-jump.test.ts frontend/src/application-shell/studio-launchpad.test.ts frontend/src/vendor-runtime.test.ts frontend/src/features/world/app.test.ts`
-- Settings panels parity & hardware-policy meta gates:
-  `PYTHONPATH=$PWD .venv/bin/python3 -m the test suite -q tests/ tests/`
-- Strict production bundle budget (`<= 628 KiB` gzip) + Playwright Chromium boot canary:
-  `npm run build:frontend`
+- Rust licensing authority, Self-Hosted default, Ed25519 signing/grace/revocation,
+  workstation seats, export ledger, and admin routes:
+  `cargo test --locked --offline -p tofu-front-host licensing`
+- Server route wiring & authz:
+  `cargo test --locked --offline -p tofu-server --test storage_backed_route licensing`
+- Frontend Edition panel, Export Gate, World HUD, i18n, styles, and bundle check:
+  `npm run check:i18n && npm run check:styles && npm run typecheck && npx vitest run frontend/src/features/settings/edition.test.ts frontend/src/features/licensing/upgrade-gate.test.ts frontend/src/features/world/app.test.ts`
+- Contracts & doc integrity:
+  `make contracts-check && make docs-paths-check && make package-map-check`

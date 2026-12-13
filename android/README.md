@@ -561,7 +561,9 @@ the ongoing "Tofu is running on this phone" with Open and Stop, and failure
 notices with guidance) and "Approval needed" (high importance, for approval
 prompts). A partial wakelock is held only while `LocalKernel.setHasRunningWork`
 is true and the kernel is ready; the app sets it from the kernel's
-`/health/quiescence` while the user is away from This phone. The first start on
+`/health/quiescence` while the user is away from This phone, and an answer the
+kernel cannot make (`"state":"unknown"`) keeps it held rather than reporting an
+idle kernel the app never measured. The first start on
 Android 13+ asks for `POST_NOTIFICATIONS`; if it is denied the kernel still runs,
 but the ongoing notification (with Stop) and the failure notices stay hidden, so
 the "This phone" card carries its own Stop. `allowBackup="false"` stays, and

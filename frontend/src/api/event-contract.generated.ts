@@ -3927,22 +3927,241 @@ export interface StagePushFrame {
   speed?: string | null;
 }
 
-/** Terminal success receipt emitted by POST /api/v4/update/apply background runner. (push channel `update`, task `task-id`) */
+/** Terminal completion receipt emitted by POST /api/v4/update/apply background runner (routes/update.rs) and consumed by frontend/src/runtime/sections/update.js. On the wire, routes/update.rs sends type='done' on channel 'update' and reports both success (ok=true) and failure (ok=false, error) on this single frame; 'update.done' is the globally unique ContractedPushFrame tag because 'translate' owns bare 'done'. (push channel `update`, task `task-id`) */
 export interface UpdateDonePushFrame {
   type: 'update.done';
-  /** Always 'done'. */
-  status: string;
-  /** Git pull or dry-run output text. */
+  /** True when the update succeeded; false when apply failed (replacing the retired update.error frame). */
+  ok: boolean;
+  /** True when a new revision or release slot was applied. */
+  changed: boolean;
+  /** True when a server restart is required to activate the updated binaries. */
+  needs_restart: boolean;
+  /** True when a UI-only delta update hot-swapped static assets in place. */
+  hot_reloaded: boolean;
+  /** True when the release slot was staged without activation. */
+  staged_only: boolean;
+  /** Optional update strategy name ('git', 'full_release', 'frontend_delta', 'rollback'). */
+  strategy?: string | null;
+  /** Optional signing key id verified for signed release manifests. */
+  verified_key_id?: string | null;
+  /** Optional pre-upgrade TofuDB backup path when storage engine changed. */
+  storage_backup?: string | null;
+  /** Target or resulting Tofu version string. */
+  new_version: string;
+  /** Previous Tofu version string before apply. */
+  old_version: string;
+  /** Git commit SHA before apply (empty for non-git releases). */
+  old_commit: string;
+  /** Git commit SHA after apply (empty for non-git releases). */
+  new_commit: string;
+  /** Git commit SHA of the currently running server process. */
+  running_commit: string;
+  /** True when dependency manifests changed. */
+  deps_changed: boolean;
+  /** True when dependency installation succeeded. */
+  deps_installed: boolean;
+  /** Optional failure summary string when ok is false. */
+  error?: string | null;
+  /** Optional diagnostic or git/release output text. */
   detail?: string;
+  /** Optional legacy terminal status string ('done' or 'error'). */
+  status?: string;
 }
 
-/** Terminal failure receipt emitted by POST /api/v4/update/apply background runner. (push channel `update`, task `task-id`) */
-export interface UpdateErrorPushFrame {
-  type: 'update.error';
-  /** Always 'error'. */
+/** Demand-driven live terminal output frame emitted by CommandOutputHub (push/command_output.rs) while a subscriber has a command row expanded. On the wire, 'kind' ('append' | 'replace') discriminates pure tail appends from full rolling screen snapshots. (push channel `command_output`, task `command-id`) */
+export interface CommandOutputPushFrame {
+  type: 'command_output';
+  /** Frame mode: 'append' for pure tail chunks or 'replace' for full rolling screen snapshots (carriage-return rewrites, truncation, or terminal finish). */
+  kind: string;
+  /** UTF-8 output chunk (for 'append') or full bounded terminal tail (for 'replace'). */
+  text: string;
+  /** True when earlier lines were evicted to stay inside the WebSocket tail budget. */
+  truncated: boolean;
+  /** True while the command is still running; false on the terminal finish replace frame. */
+  running: boolean;
+}
+
+/** Orchestration graph run started (routes/orchestrations_ext/live_replay.rs + tofu-orchestration/src/engine_runtime.rs). (push channel `orchestration`, task `run-id`) */
+export interface FlowStartPushFrame {
+  type: 'flow_start';
+  /** Optional human-readable orchestration definition name. */
+  name?: string | null;
+  /** Number of nodes in the orchestration graph. */
+  nodes: number;
+  /** Optional run-local sequence index stamped by live_replay. */
+  seq?: number;
+  /** Optional originating HTTP request correlation id. */
+  requestId?: string;
+}
+
+/** Orchestration graph step entered during execution (tofu-orchestration/src/engine_runtime.rs). (push channel `orchestration`, task `run-id`) */
+export interface StepStartPushFrame {
+  type: 'step_start';
+  /** Graph node identifier being entered. */
+  node_id: string;
+  /** Optional role name for role nodes. */
+  role?: string;
+  /** Optional display name of the step. */
+  name?: string | null;
+  /** Optional declared output symbol(s) emitted by the step. */
+  emits?: string | unknown[] | null;
+  /** Optional execution/workspace isolation mode. */
+  isolation?: string | null;
+  /** Optional run-local sequence index stamped by live_replay. */
+  seq?: number;
+  /** Optional originating HTTP request correlation id. */
+  requestId?: string;
+}
+
+/** Orchestration loop node entered an iteration (tofu-orchestration/src/engine_runtime.rs). (push channel `orchestration`, task `run-id`) */
+export interface LoopIterationPushFrame {
+  type: 'loop_iteration';
+  /** Loop node identifier. */
+  node_id: string;
+  /** One-based current loop iteration. */
+  iteration: number;
+  /** Optional configured iteration cap when bounded. */
+  max?: number | null;
+  /** Optional run-local sequence index stamped by live_replay. */
+  seq?: number;
+  /** Optional originating HTTP request correlation id. */
+  requestId?: string;
+}
+
+/** Orchestration parallel fanout/join node completed (tofu-orchestration/src/engine_runtime.rs). (push channel `orchestration`, task `run-id`) */
+export interface FanoutCompletePushFrame {
+  type: 'fanout_complete';
+  /** Fanout/join node identifier. */
+  node_id: string;
+  /** Parallel execution scope identifier. */
+  execution_id: string;
+  /** Joined branch output preview. */
+  output: string;
+  /** Completion status (e.g. 'completed'). */
   status: string;
-  /** Failure diagnostic text. */
-  detail?: string;
+  /** Optional run-local sequence index stamped by live_replay. */
+  seq?: number;
+  /** Optional originating HTTP request correlation id. */
+  requestId?: string;
+}
+
+/** Orchestration graph run finished with a structured terminal outcome (tofu-orchestration/src/engine_runtime.rs). (push channel `orchestration`, task `run-id`) */
+export interface FlowCompletePushFrame {
+  type: 'flow_complete';
+  /** Engine terminal status (e.g. 'completed', 'failed'). */
+  status: string;
+  /** Count of role steps executed. */
+  agents_run: number;
+  /** Elapsed wall-clock seconds rounded to 0.1s. */
+  elapsed: number;
+  /** True when the run succeeded. */
+  ok: boolean;
+  /** Terminal stop reason code. */
+  stop_reason: string;
+  /** Lifecycle terminal status ('done', 'error', 'aborted'). */
+  lifecycle_status: string;
+  /** Terminal outcome category (e.g. 'success', 'failure'). */
+  outcome_category: string;
+  /** Terminal finish reason. */
+  finish_reason: string;
+  /** Structured TerminalOutcome wire object. */
+  outcome: Record<string, unknown>;
+  /** Optional run-local sequence index stamped by live_replay. */
+  seq?: number;
+  /** Optional originating HTTP request correlation id. */
+  requestId?: string;
+}
+
+/** Terminal replay settlement frame emitted by live_replay::publish (routes/orchestrations_ext/live_replay.rs). On the wire, 'type' equals 'status' ('done' | 'error' | 'aborted'); 'orchestration.terminal' is the unique ContractedPushFrame tag. (push channel `orchestration`, task `run-id`) */
+export interface OrchestrationTerminalPushFrame {
+  type: 'orchestration.terminal';
+  /** Terminal lifecycle status ('done', 'error', or 'aborted'). */
+  status: string;
+  /** Always false on settlement. */
+  workerActive: boolean;
+  /** Complete orchestration result payload. */
+  result: Record<string, unknown>;
+  /** Optional run-local sequence index stamped by live_replay. */
+  seq?: number;
+  /** Optional originating HTTP request correlation id. */
+  requestId?: string;
+}
+
+/** Per-scene render completion progress emitted during motion film generation (tofu-server/src/motion_film_owner.rs). (push channel `motion`, task `task-id`) */
+export interface SceneDonePushFrame {
+  type: 'scene_done';
+  /** Completed motion film scene identifier. */
+  scene_id: string;
+  /** Always true when the scene clip finished rendering. */
+  ok: boolean;
+}
+
+/** Rendered motion film or subtitle/scene revision artifact receipt emitted on settlement (tofu-server/src/motion_subtitles.rs). (push channel `motion`, task `task-id`) */
+export interface FinalPushFrame {
+  type: 'final';
+  /** Relative path to the rendered video artifact (e.g. 'final.mp4'). */
+  final_path: string;
+  /** Optional rendered video duration in seconds. */
+  duration?: number;
+  /** Optional owning motion task id (initial film render). */
+  task_id?: string;
+  /** Optional rendered scene count or scene list. */
+  scenes?: number | unknown[];
+  /** Optional true flag when a subtitle or scene revision was applied. */
+  applied?: boolean;
+  /** Optional parent motion job id for subtitle revisions. */
+  edit_of?: string;
+  /** Optional revised scene id for single-scene revisions. */
+  scene_id?: string;
+  /** Optional revision operation name (e.g. 'set_subtitle_style'). */
+  op?: string;
+  /** Optional applied subtitle style override object. */
+  style?: Record<string, unknown>;
+  /** Optional published revision version number. */
+  version?: number;
+  /** Optional task-local sequence index. */
+  seq?: number;
+  /** Optional originating HTTP request correlation id. */
+  requestId?: string;
+}
+
+/** Terminal motion task settlement frame emitted by MotionSubtitles (tofu-server/src/motion_subtitles.rs). On the wire, 'type' equals 'status' ('done' | 'error' | 'aborted'); 'motion.settled' is the unique ContractedPushFrame tag. (push channel `motion`, task `task-id`) */
+export interface MotionSettledPushFrame {
+  type: 'motion.settled';
+  /** Terminal motion task status ('done', 'error', or 'aborted'). */
+  status: string;
+  /** Always false on settlement. */
+  workerActive: boolean;
+  /** Optional settled motion result payload when status is 'done'. */
+  result?: Record<string, unknown> | null;
+  /** Optional structured error ({kind, message}) when status is 'error'. */
+  error?: Record<string, unknown> | null;
+  /** Optional task-local sequence index. */
+  seq?: number;
+  /** Optional originating HTTP request correlation id. */
+  requestId?: string;
+}
+
+/** Progress update emitted for background paper pipeline tasks on channel 'paper' and its topic sub-channels (paper_translate, paper_report, paper_qa, paper_deepen, paper_video, paper_recommend; routes/paper_pipeline.rs). (push channel `paper`, task `task-id`) */
+export interface ProgressPushFrame {
+  type: 'progress';
+  /** Current paper pipeline stage label (e.g. 'running'). */
+  stage: string;
+  /** Fractional completion progress in [0.0, 1.0]. */
+  progress: number;
+}
+
+/** Terminal completion frame emitted by finish_paper_task (routes/paper_pipeline.rs) on channel 'paper' and its topic sub-channels. On the wire, 'type' equals 'status' ('done' | 'error' | 'aborted'); 'paper.settled' is the unique ContractedPushFrame tag. (push channel `paper`, task `task-id`) */
+export interface PaperSettledPushFrame {
+  type: 'paper.settled';
+  /** Terminal paper task status ('done', 'error', or 'aborted'). */
+  status: string;
+  /** Optional completion fraction (1.0 when status is 'done'). */
+  progress?: number;
+  /** Optional paper task result payload (content, text, model, paper_hash) when status is 'done'. */
+  result?: Record<string, unknown>;
+  /** Optional failure diagnostic string when status is 'error'. */
+  error?: string;
 }
 
 /** Declared owner-scoped push-hub frames. */
@@ -3972,7 +4191,18 @@ export type ContractedPushFrame =
   AbortedPushFrame |
   StagePushFrame |
   UpdateDonePushFrame |
-  UpdateErrorPushFrame;
+  CommandOutputPushFrame |
+  FlowStartPushFrame |
+  StepStartPushFrame |
+  LoopIterationPushFrame |
+  FanoutCompletePushFrame |
+  FlowCompletePushFrame |
+  OrchestrationTerminalPushFrame |
+  SceneDonePushFrame |
+  FinalPushFrame |
+  MotionSettledPushFrame |
+  ProgressPushFrame |
+  PaperSettledPushFrame;
 
 /** Wire `type` tags of every declared push frame. */
 export const CONTRACTED_PUSH_FRAME_TYPES = [
@@ -4001,5 +4231,16 @@ export const CONTRACTED_PUSH_FRAME_TYPES = [
   'aborted',
   'stage',
   'update.done',
-  'update.error',
+  'command_output',
+  'flow_start',
+  'step_start',
+  'loop_iteration',
+  'fanout_complete',
+  'flow_complete',
+  'orchestration.terminal',
+  'scene_done',
+  'final',
+  'motion.settled',
+  'progress',
+  'paper.settled',
 ] as const satisfies readonly ContractedPushFrame['type'][];

@@ -580,7 +580,7 @@ impl Server {
                     AuthorityBackend::Postgres(backend) => backend.startup_preflight().clone(),
                 })
             }
-            ("maintenance", "system.backup") => return self.backend.backup(deadline),
+            ("command" | "maintenance", "system.backup") => return self.backend.backup(deadline),
             ("maintenance", "system.baseline") => return self.backend.baseline(deadline),
             _ => {}
         }
@@ -890,10 +890,16 @@ impl Server {
         if let Some(spec) = ops::plugins::dynamic(operation, kind) {
             return Ok(spec);
         }
+        if let Some(owner) = ops::native_only_operation(operation) {
+            return Err(StorageError::new(
+                "database_unsupported",
+                format!("{operation} requires the native TofuDB authority ({owner})"),
+            ));
+        }
         if ops::catalog().iter().any(|(name, ..)| name == operation) {
             return Err(StorageError::new(
                 "database_unsupported",
-                format!("{operation} is not yet ported to the Rust SQL authority"),
+                format!("{operation} requires the native TofuDB authority"),
             ));
         }
         let _ = Kind::Query;

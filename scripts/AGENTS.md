@@ -68,7 +68,11 @@ them first; it refuses by name (`build-stale-source`, `build-artifact-mismatch`,
 `build-not-locked`, `build-provider-mismatch`, `build-receipt-incomplete`,
 `build-receipt-malformed`, `build-receipt-missing`, exits 20-27) instead of
 rebuilding, because a build that was verified and a binary that ships must be the
-same object. Both commands are the same one-liners:
+same object. `--reuse-build` implies `--skip-frontend` — the audited tuple
+includes the frontend bundle, so the bundle is asserted against the receipt's
+digests (`frontend-bundle-mismatch`, 30) rather than rebuilt — which is why the
+line below is complete as printed and must stay that way. Both commands are the
+same one-liners:
 
 ```sh
 ./scripts/build_release_binaries.sh

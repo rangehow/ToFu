@@ -477,6 +477,54 @@ impl ProductionToolPort {
         self.workspace.clone()
     }
 
+    /// Collect candidate canonical project roots that may hold Lead-approved
+    /// `.tofu_cinema/approvals.json` for delegated Workers running inside isolated
+    /// git worktrees.
+    fn approval_fallback_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for root in self
+            .extra_workspace_roots
+            .iter()
+            .chain(self.read_only_roots.iter())
+        {
+            if !roots.contains(root) {
+                roots.push(root.clone());
+            }
+        }
+        // If `self.workspace` is a linked git worktree (`.git` is a file containing
+        // `gitdir: /path/to/main/.git/worktrees/<name>`), include `/path/to/main`.
+        let dot_git = self.workspace.join(".git");
+        if dot_git.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&dot_git) {
+                if let Some(gitdir_str) = raw
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("gitdir:"))
+                    .map(str::trim)
+                {
+                    let gitdir = {
+                        let p = PathBuf::from(gitdir_str);
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            self.workspace.join(p)
+                        }
+                    };
+                    if let Some(parent_repo) = gitdir
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .and_then(|p| p.parent())
+                    {
+                        let parent_buf = parent_repo.to_path_buf();
+                        if parent_buf.is_dir() && !roots.contains(&parent_buf) {
+                            roots.push(parent_buf);
+                        }
+                    }
+                }
+            }
+        }
+        roots
+    }
+
     /// Resolve which approved root owns a read path (primary workspace, extra
     /// `projectPaths`, or `readOnlyPaths`).
     fn read_root_for_path(&self, raw_path: Option<&str>) -> &std::path::Path {
@@ -1499,6 +1547,7 @@ impl ProductionToolPort {
                 | "cinema_check_clip"
                 | "cinema_retime_clip"
                 | "cinema_render_cutlist"
+                | "cinema_mux_av"
                 | "cinema_compare_versions"
                 | "cinema_audio_analyze"
                 | "cinema_score_render"
@@ -1506,7 +1555,12 @@ impl ProductionToolPort {
                 | "cinema_taste_summary"
                 | "cinema_blender_render" => {
                     let deliverable_ws = self.deliverable_workspace();
-                    match media_studio_tools::run_cinema_tool(&deliverable_ws, &call.name, &args) {
+                    match media_studio_tools::run_cinema_tool_for_role(
+                        &deliverable_ws,
+                        self.session_role,
+                        &call.name,
+                        &args,
+                    ) {
                         Ok((output, staged)) => {
                             if let Some((caption, img)) = staged {
                                 self.stage_tool_image(caption, img);
@@ -1541,11 +1595,17 @@ impl ProductionToolPort {
                         },
                     }
                 }
-                "generate_image" | "generate_video" | "generate_audio_stem" => {
+                "generate_image"
+                | "generate_video"
+                | "generate_audio_stem"
+                | "generate_speech" => {
                     let deliverable_ws = self.deliverable_workspace();
-                    match media_studio_tools::run_paid_media_generation(
+                    let fallback_roots = self.approval_fallback_roots();
+                    match media_studio_tools::run_paid_media_generation_with_context(
                         &deliverable_ws,
                         self.owner_user_id,
+                        self.session_role,
+                        &fallback_roots,
                         &call.name,
                         &args,
                         self.media_provider.as_deref(),
@@ -2546,7 +2606,18 @@ impl ProductionToolPort {
                     _ => self.workspace.clone(),
                 };
                 if matches!(domain, DomainKind::MediaStudio | DomainKind::Research) {
-                    for path_key in ["out_path", "path", "output_path", "cutlist_path", "out_mp4"] {
+                    for path_key in [
+                        "out_path",
+                        "path",
+                        "pptx_path",
+                        "source_path",
+                        "output_path",
+                        "cutlist_path",
+                        "out_mp4",
+                        "narration_path",
+                        "bgm_path",
+                        "subtitle_path",
+                    ] {
                         if let Some(raw) = payload
                             .get(path_key)
                             .and_then(Value::as_str)

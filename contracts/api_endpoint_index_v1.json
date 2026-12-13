@@ -8383,6 +8383,64 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/v4/motion/cinema/slides/manifest",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Inspect an editable workspace PPTX deck manifest, elements, notes, and theme presets",
+      "tags": [
+        "motion"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
+      "handler": "cinema_slides_manifest",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/motion/cinema/slides/page-html",
+      "transport": "http",
+      "responseContract": null,
+      "rawSuccess": true,
+      "summary": "Render a single workspace PPTX slide page to sandboxed HTML+SVG preview",
+      "tags": [
+        "motion"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
+      "handler": "cinema_slides_page_html",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/motion/cinema/slides/patch",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Apply live edits or zero-LLM theme restyling to a workspace PPTX deck and re-export",
+      "tags": [
+        "motion"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
+      "handler": "cinema_slides_patch",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"
+      ]
+    },
+    {
       "method": "POST",
       "path": "/api/v4/motion/cinema/taste",
       "transport": "http",

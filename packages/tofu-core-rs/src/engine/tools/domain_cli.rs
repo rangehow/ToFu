@@ -216,51 +216,15 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
             tofu_media_studio::motion::cinema::dispatch_cinema_op("cinema_render_cutlist", payload)
                 .map_err(media_err)
         }
-        "slides_plan" => {
-            let topic =
-                tofu_media_studio::slides::contracts::normalise_slide_topic(payload.get("topic"))
-                    .map_err(|e| media_err(e.to_string()))?;
-            let pages = tofu_media_studio::slides::contracts::normalise_slide_page_count(
-                payload.get("page_count").or_else(|| payload.get("pages")),
-            );
-            let (width, height) =
-                tofu_media_studio::slides::contracts::normalise_slide_size(payload.get("size"))
-                    .map_err(|e| media_err(e.to_string()))?;
-            let material = tofu_media_studio::slides::contracts::normalise_slide_material(
-                payload.get("material"),
-            );
-            let cards = if material.is_empty() {
-                Vec::new()
-            } else {
-                tofu_media_studio::slides::material::material_cards(&material)
-            };
-            Ok(json!({
-                "ok": true,
-                "topic": topic,
-                "page_count": pages,
-                "size": [width, height],
-                "material_cards": cards,
-            }))
-        }
+        "slides_plan" => tofu_media_studio::slides::deck_composer::plan_slide_deck(payload)
+            .map_err(|e| media_err(e.to_string())),
         "slides_render" | "slides_create" | "produce_slides" => {
-            if payload.get("deck").is_some() && payload.get("out_path").is_some() {
-                let mut exported =
-                    tofu_media_studio::slides::export_pptx::write_pptx_package(payload)
-                        .map_err(|e| media_err(e.to_string()))?;
-                if let Some(out_path) = payload.get("out_path").and_then(Value::as_str) {
-                    let expected = payload
-                        .get("deck")
-                        .and_then(|d| d.get("pages"))
-                        .and_then(Value::as_array)
-                        .map(Vec::len);
-                    let qa = tofu_media_studio::slides::pptx_qa::inspect_pptx_package(
-                        out_path, expected,
-                    );
-                    if let Some(obj) = exported.as_object_mut() {
-                        obj.insert("pptx_qa".into(), qa);
-                    }
-                }
-                Ok(exported)
+            let has_deck_payload = payload.get("deck").is_some()
+                || payload.get("slides").is_some()
+                || payload.get("pages").is_some();
+            if has_deck_payload && payload.get("out_path").is_some() {
+                tofu_media_studio::slides::deck_composer::export_deck_with_sidecar(payload)
+                    .map_err(|e| media_err(e.to_string()))
             } else if let Some(page) = payload.get("page") {
                 let width = payload.get("width").and_then(Value::as_i64).unwrap_or(1280);
                 let height = payload.get("height").and_then(Value::as_i64).unwrap_or(720);
@@ -298,9 +262,17 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
                 }))
             } else {
                 Err(media_err(
-                    "slides_render requires either {deck, out_path} for PPTX export or {page} for HTML/QA rendering".into(),
+                    "produce_slides requires {out_path, slides|deck|pages} for editable PPTX export or {page} for HTML/QA rendering".into(),
                 ))
             }
+        }
+        "patch_slides" => {
+            tofu_media_studio::slides::deck_composer::patch_deck_from_payload(payload)
+                .map_err(|e| media_err(e.to_string()))
+        }
+        "restyle_slides" => {
+            tofu_media_studio::slides::deck_composer::restyle_deck_from_payload(payload)
+                .map_err(|e| media_err(e.to_string()))
         }
         "slides_qa" | "slides_inspect" => {
             if let Some(pptx_path) = payload
@@ -312,9 +284,35 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
                     .get("expected_pages")
                     .and_then(Value::as_u64)
                     .map(|n| n as usize);
-                Ok(tofu_media_studio::slides::pptx_qa::inspect_pptx_package(
-                    pptx_path, expected,
-                ))
+                let mut qa =
+                    tofu_media_studio::slides::pptx_qa::inspect_pptx_package(pptx_path, expected);
+                if let Ok(manifest) =
+                    tofu_media_studio::slides::deck_composer::inspect_deck_manifest(Path::new(
+                        pptx_path,
+                    ))
+                {
+                    if let Some(obj) = qa.as_object_mut() {
+                        obj.insert("editable".into(), manifest["editable"].clone());
+                        obj.insert("theme_preset".into(), manifest["theme_preset"].clone());
+                        obj.insert("theme_colors".into(), manifest["theme_colors"].clone());
+                        if let Some(pages) = manifest.get("pages").and_then(Value::as_array) {
+                            let outline: Vec<Value> = pages
+                                .iter()
+                                .map(|p| {
+                                    json!({
+                                        "page": p["page"],
+                                        "title": p["title"],
+                                        "layout": p["layout"],
+                                        "element_count": p["elements"].as_array().map(Vec::len).unwrap_or(0),
+                                        "has_notes": p["notes"].as_str().is_some_and(|s| !s.trim().is_empty()),
+                                    })
+                                })
+                                .collect();
+                            obj.insert("pages_outline".into(), Value::Array(outline));
+                        }
+                    }
+                }
+                Ok(qa)
             } else if let Some(page) = payload.get("page") {
                 let width = payload.get("width").and_then(Value::as_i64).unwrap_or(1280);
                 let height = payload.get("height").and_then(Value::as_i64).unwrap_or(720);

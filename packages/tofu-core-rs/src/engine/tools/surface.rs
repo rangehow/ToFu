@@ -223,28 +223,29 @@ pub fn bool_toggle(config: &Map<String, Value>, camel: &str, snake: &str, defaul
 /// Concise, model-agnostic Cinema Director workflow guide returned automatically
 /// when `search_tools` discloses cinema tools (and referenced by delegated Workers).
 pub const CINEMA_WORKFLOW_GUIDE: &str = "\
-# Cinema Director Workflow (Modeless Pure-Rust Film Pipeline)
-1. Reference forensics first: if a reference video is given, run `cinema_analyze_reference` (`derived_rules.json` + `lines_sheet.jpg`). Otherwise check `motion_video_env_check` and propose a concise shot plan.
-2. Pre-spend budget gate (MANDATORY): BEFORE `generate_image`, `generate_video`, or `generate_audio_stem`, call `cinema_cost_quote` (`project_dir: \".tofu_cinema\"`), show the quote card, and STOP until the user clicks 'Approve Budget'. Then pass `quote_hash` + `estimated_cost_usd` directly.
-3. Visual inspection loop: NEVER judge plates, sheets, or clips blindly — call `inspect_image` / `inspect_video`.
-4. Anchor lock before motion: run `cinema_lock_anchor` (`lock.json` + `lock_sheet.jpg`) and `cinema_prepare_first_frame` (SHA-256 binding) before `generate_video` I2V.
-5. Cadence self-check: run `cinema_check_clip` on EVERY generated video clip; fix `drop_frame_judder`/`speed_drift` immediately via `cinema_retime_clip`.
-6. Cut-synced score: generate solo-instrument stems (`generate_audio_stem`), analyze with `cinema_audio_analyze`, and render `motion-audio-v2` scores (`cinema_score_render`).
-7. Immutable cuts & A/B compare: render via `cinema_render_cutlist` (`save_version_dir: \".tofu_cinema\"`) and compare v2+ via `cinema_compare_versions`.
-8. Save outputs under clean workspace-relative paths (`plates/`, `clips/`, `score/`, `renders/`) so ToFu renders inline previews and the Deliverable Bar automatically.";
+# Cinema Director & Audio-Enabled Video Workflow (Pure-Rust Film + Audio Pipeline)
+1. Reference & env check: if a reference video is given, run `cinema_analyze_reference` (`derived_rules.json` + `lines_sheet.jpg`). Otherwise check `motion_video_env_check` and outline the shot & narration script.
+2. Pre-spend budget gate (MANDATORY): BEFORE `generate_image`, `generate_video`, `generate_audio_stem`, or `generate_speech`, call `cinema_cost_quote` (`project_dir: \".tofu_cinema\"`), present the quote card for owner approval (or escalate `quote_hash` to Coordinator if you are a `TaskWorkerL2`), then pass `quote_hash` + `estimated_cost_usd`.
+3. Audio-first narration & subtitles: for narrated videos / PPT-to-video, call `generate_speech` with per-scene `segments` FIRST so you receive exact `timeline_cues`, `recommended_frames_24fps` / `30fps`, `narration.wav`, and synced `.srt` + `.vtt` subtitles.
+4. Visual lock & motion cadence: inspect plates via `inspect_image`, lock hero plates via `cinema_lock_anchor` + `cinema_prepare_first_frame` before `generate_video` I2V (keep `generate_audio: false` when mixing custom voiceover+BGM, or `true` for standalone native-audio clips). Run `cinema_check_clip` on every video clip and fix judder via `cinema_retime_clip`.
+5. Sidechain-ducked soundtrack: pair voiceover (`ScoreEvent::Voiceover` on bus `voice`) with looping BGM (`duck_by_bus: \"voice\"`, `duck_db: -10`) via `cinema_score_render`, OR pass `narration_path` + `bgm_path` + `subtitle_path` directly to `cinema_render_cutlist` / `cinema_mux_av` (which auto-ducks BGM, avoids `-shortest` truncation, publishes companion WebVTT, and runs fail-closed `ffprobe` `av_qa`).
+6. Verify before delivery: inspect `av_qa` (`has_audio: true`, `sync_delta_s`, `subtitle_vtt_path`) and call `inspect_video` on the final MP4. Save under `plates/`, `clips/`, `audio/`, `renders/` so ToFu renders inline players, subtitles, and the Deliverable Studio automatically.";
 
 /// Concise, model-agnostic Slides / PPTX workflow guide returned automatically
 /// when `search_tools` discloses slides tools.
 pub const SLIDES_WORKFLOW_GUIDE: &str = "\
-# Slides / PPTX Production Workflow (Modeless Pure-Rust Deck Pipeline)
-1. Plan first with `slides_plan` (topic, page count, aspect size, grounded material cards).
-2. Author structured pages and call `produce_slides` with `deck` and a clean workspace-relative `out_path` (e.g. `slides/deck.pptx`); `produce_slides` automatically exports the editable PPTX and runs `pptx_qa`.
-3. Inspect `pptx_qa` findings (and render/inspect key slides with `inspect_image` when visual screenshots exist); fix any layout overflow or missing text before delivering.
-4. Keep outputs under `slides/` so ToFu surfaces one-click PPTX download, QA status, and revision actions automatically.";
+# Editable Slides / PPTX Production Workflow (Pure-Rust Deck Studio)
+1. Plan first with `slides_plan` (topic, page_count, aspect size, grounded material cards, curated WCAG theme presets, and recommended narrative arc).
+2. Author structured slides and call `produce_slides` with `out_path` (e.g. `slides/deck.pptx`), `theme_preset` (e.g. `editorial_ink`, `midnight_tech`, `executive_navy`, `warm_studio`, `academic_slate`, `botanical_calm`, `minimal_swiss`, `obsidian_gold`), and semantic `slides[]` (`cover`, `section`, `kpi_grid`, `two_column`, `chart_insight`, `table_summary`, `comparison`, `timeline`, `process`, `quote`, `code_demo`, `content`, `closing` — plus native `chart`, `table`, `notes`, and `motion`).
+3. Native editability guaranteed: `produce_slides` writes a real native OOXML `.pptx` (editable textboxes, native vector charts/tables/shapes, PresentationML motion, speaker notes) AND persists a `<stem>.pptd.json` sidecar + runs `pptx_qa`, unlocking instant browser preview and live click-to-edit in ToFu's Slide Deck Studio!
+4. Iterate deterministically without regenerating the whole deck: use `patch_slides` (`set_text`, `set_style`, `set_bounds`, `delete`, `duplicate`, `swap_image`, `set_notes`) for targeted edits and `restyle_slides` for zero-LLM deck-wide theme/font switches.
+5. Verify `pptx_qa` findings (and `slides_qa` / `inspect_image` when rendered) before delivering. Keep outputs under `slides/`.";
 
 const COORDINATOR_DELIVERABLES_NOTE: &str = "\
-# Deliverable Delegation Capability
-Writable Project Workers (`TaskWorkerL2`) natively possess ToFu's pure-Rust Cinema/Video (`cinema_*`, `generate_image`/`generate_video`/`generate_audio_stem`, `inspect_image`/`inspect_video`), Slides/PPTX (`slides_plan`, `produce_slides`, `slides_qa`), and Report (`produce_report`) tools without any special mode toggle. When delegating media/deck/report work via `delegate_project_work`, remind the worker to write clean workspace-relative outputs (`plates/`, `renders/`, `slides/`, `reports/`) and call `cinema_cost_quote` before paid generation to record a pre-spend budget quote for owner approval.";
+# Deliverable Orchestration (Lead vs Worker Division of Labor)
+- **Lead (Coordinator) owns**: creative direction & outline (`slides_plan`), pre-spend budget quoting & owner approval (`cinema_cost_quote` under canonical `.tofu_cinema/` BEFORE dispatching paid media Workers — Workers are forbidden from asking the human!), parallel Worker fan-out via `delegate_project_work`, and final independent QA (`slides_qa`, `inspect_image`, `inspect_video`, `cinema_check_clip`, `cinema_audio_analyze`). Search these read-only planning/QA tools via `search_tools` when reviewing or planning deliverables; never run heavy media rendering directly as a Lead.
+- **Writable Project Workers (`TaskWorkerL2`) own**: producing editable native PPTX (`produce_slides`, `patch_slides`, `restyle_slides`, `slides_import`), synthesizing voiceover & subtitles (`generate_speech`), generating approved visual/audio assets (`generate_image`, `generate_video`, `generate_audio_stem` — automatically inheriting Lead-approved `.tofu_cinema/approvals.json` from the canonical project root), mixing sidechain-ducked audio (`cinema_score_render`), compositing & muxing A/V (`cinema_render_cutlist`, `cinema_mux_av`), and self-checking outputs.
+- **Recommended fan-out for narrated videos**: (1) Lead quotes & secures owner approval (`cinema_cost_quote` -> owner approval); (2) Dispatch an Audio/Narration Worker (`generate_speech` + BGM `generate_audio_stem`) in parallel with Visual Plate/Clip Workers (or audio-first so exact `timeline_cues` lock shot durations); (3) Assembly Worker runs `cinema_render_cutlist` / `cinema_mux_av` and self-checks `av_qa`; (4) Lead (or read-only Reviewer Worker) inspects via `inspect_video` / `slides_qa` before `finish_project_request`.";
 
 const COORDINATOR_RESOURCE_DOCTRINE: &str = "\
 # Resource Leverage & Supply Routing (Leads)
@@ -252,8 +253,11 @@ Maximize every owner-connected resource instead of bottlenecks: call `resource_b
 When delegating via `delegate_project_work`, classify intent with `work_class` (`bulk_free` for routine coding/tests/docs/exploration to consume free pools first, `standard_coding`, `deep_reasoning` for complex architecture/proofs, `independent_review` for cross-family audits, `local_private` for zero-egress local models) and pass `resource_hints` (e.g. `colab_gpu`, `gdrive`, `paired_node`) so Workers proactively leverage GPU, cloud drives, and network relays. Free-resource failures rotate and fail over automatically to owner subscriptions/credits/BYO without dropping worktree progress.";
 
 const WORKER_DELIVERABLES_NOTE: &str = "\
-# Native Deliverable Tools (Video / PPTX / Reports)
-You have native access to Cinema (`cinema_*`, `generate_*`, `inspect_image`/`inspect_video`), Slides/PPTX (`slides_plan`, `produce_slides`, `slides_qa`), and Report (`produce_report`) tools inside your workspace. For paid media generation, ALWAYS call `cinema_cost_quote` (`project_dir: \".tofu_cinema\"`) first and stop for owner budget approval unless already approved; visually inspect generated contact sheets/clips, run `cinema_check_clip` + `cinema_retime_clip` on video cadence defects, and check `pptx_qa` on PPTX exports.";
+# Native Deliverable Tools (Editable PPTX / Audio-Enabled Video / Reports)
+You have native access to Editable Slides/PPTX (`slides_plan`, `produce_slides`, `patch_slides`, `restyle_slides`, `slides_qa`, `slides_import`), Audio-Enabled Cinema/Video (`generate_speech`, `generate_image`, `generate_video`, `generate_audio_stem`, `cinema_*`, `cinema_mux_av`, `inspect_image`, `inspect_video`), and Report (`produce_report`) tools inside your workspace.
+- **Editable PPTX**: Prefer `produce_slides` with semantic `slides[]`, a curated `theme_preset`, native charts/tables, and speaker `notes` (writes `.pptx` + editable `.pptd.json` sidecar + `pptx_qa`); use `patch_slides` / `restyle_slides` for targeted edits without rewriting the whole deck.
+- **Audio-enabled video**: Synthesize voiceover first (`generate_speech` -> 48kHz WAV + `.srt`/`.vtt` + exact `timeline_cues`), mix BGM with sidechain ducking (`cinema_score_render` or `cinema_render_cutlist`/`cinema_mux_av` with `narration_path` + `bgm_path` + `subtitle_path`), verify `av_qa.has_audio == true`, and inspect via `inspect_video`.
+- **Paid budget discipline (TaskWorkerL2)**: If your Coordinator already obtained owner approval under the canonical project's `.tofu_cinema/approvals.json`, pass that `quote_hash` + `estimated_cost_usd` directly (worktrees inherit canonical approvals automatically). If unapproved, call `cinema_cost_quote` and escalate `quote_hash` + `estimated_cost_usd` to your Coordinator — NEVER ask the human directly.";
 
 const WORKER_RESOURCE_DOCTRINE: &str = "\
 # Resource Utilization (Workers)
@@ -1730,12 +1734,15 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "cinema_render_cutlist",
-        "Render an immutable versioned motion-cutlist-v1 (still/video/frames/html_motion/procedural_vfx + unified print grade + curved anchor-following title) to MP4 and/or annotated contact sheet.",
+        "Render an immutable versioned motion-cutlist-v1 (still/video/frames/html_motion/procedural_vfx, crossfade/fade_black transitions, print grade, curved titles, auto sidechain-ducked narration+BGM mixing, WebVTT/burn-in subtitles, and fail-closed ffprobe av_qa) to MP4 and/or contact sheet.",
         json!({
             "type": "object",
             "properties": {
                 "cutlist_path": {"type": "string"},
-                "cutlist": {"type": "object"},
+                "cutlist": {
+                    "type": "object",
+                    "description": "Cutlist spec with shots[{id, modality, source_path, frames, transition: cut|crossfade|fade_black, transition_frames}], optional audio_path OR narration_path+bgm_path (auto sidechain-ducked), bgm_gain_db, duck_bgm_db, subtitle_path, burn_subtitles."
+                },
                 "lock_json_path": {"type": "string"},
                 "save_version_dir": {"type": "string"},
                 "change_reason": {"type": "string"},
@@ -1744,6 +1751,25 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
                 "sheet_only": {"type": "boolean"},
                 "crf": {"type": "integer"},
                 "attach_sheet": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "cinema_mux_av",
+        "Mux or replace audio (single audio_path OR narration_path + bgm_path with automatic broadcast sidechain ducking) and optional subtitles (.srt/.vtt sidecar or burned-in) onto an existing MP4 video without re-encoding video when not burning subtitles; runs fail-closed ffprobe av_qa.",
+        json!({
+            "type": "object",
+            "required": ["video_path", "out_mp4"],
+            "properties": {
+                "video_path": {"type": "string"},
+                "out_mp4": {"type": "string"},
+                "audio_path": {"type": "string"},
+                "narration_path": {"type": "string"},
+                "bgm_path": {"type": "string"},
+                "bgm_gain_db": {"type": "number", "description": "Background music gain in dB (default -12.0)."},
+                "duck_bgm_db": {"type": "number", "description": "Sidechain attenuation applied to BGM under voiceover in dB (default -10.0)."},
+                "subtitle_path": {"type": "string", "description": "Optional .srt/.vtt/.ass subtitle file."},
+                "burn_subtitles": {"type": "boolean", "description": "Burn subtitles into video frames; when false, publishes a companion .vtt sidecar beside out_mp4."}
             }
         }),
     );
@@ -1868,7 +1894,7 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "generate_video",
-        "Budget-gated video generation (I2V with locked first_frame_path or T2V via Volcengine Ark Seedance, Google Veo/Omni, MiniMax, xAI, Kling, Runway, PixVerse, DashScope/Wan, OpenRouter, or OpenAI-compatible providers). Requires quote_hash from cinema_cost_quote approved via UI button (or inline approval_token).",
+        "Budget-gated video generation (I2V with locked first_frame_path or T2V via Volcengine Ark Seedance, Google Veo/Omni, OpenRouter, or OpenAI-compatible providers). Set generate_audio=true for native model audio or false (default) when mixing custom TTS narration + BGM. Requires approved quote_hash.",
         json!({
             "type": "object",
             "required": ["prompt", "output_path", "quote_hash", "estimated_cost_usd"],
@@ -1881,6 +1907,7 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
                 "duration_s": {"type": "number"},
                 "resolution": {"type": "string"},
                 "ratio": {"type": "string"},
+                "generate_audio": {"type": "boolean", "description": "Enable native provider audio generation when supported (default false)."},
                 "creator_id": {"type": "string"},
                 "model_id": {"type": "string"},
                 "quote_hash": {"type": "string"},
@@ -1913,8 +1940,49 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
         }),
     );
     add(
+        "generate_speech",
+        "Budget-gated voiceover/narration TTS synthesis with SHA-256 segment caching. Accepts single text OR multi-segment segments[{id, text, voice?, speed?, pause_after_s?}]; stitches to 48kHz stereo WAV, emits synced .srt + .vtt subtitles, and returns exact timeline_cues and recommended 24/30fps frame counts so video shots lock cleanly to narration.",
+        json!({
+            "type": "object",
+            "required": ["output_path", "quote_hash", "estimated_cost_usd"],
+            "properties": {
+                "text": {"type": "string", "description": "Single narration script (alternative to segments[])."},
+                "segments": {
+                    "type": "array",
+                    "description": "Ordered scene/slide narration cues stitched with natural pauses into one master WAV + aligned SRT/VTT.",
+                    "items": {
+                        "type": "object",
+                        "required": ["text"],
+                        "properties": {
+                            "id": {"type": "string"},
+                            "text": {"type": "string"},
+                            "voice": {"type": "string"},
+                            "speed": {"type": "number"},
+                            "instructions": {"type": "string"},
+                            "pause_after_s": {"type": "number"}
+                        }
+                    }
+                },
+                "output_path": {"type": "string", "description": "Workspace-relative WAV output path (e.g. audio/narration.wav)."},
+                "srt_path": {"type": "string"},
+                "vtt_path": {"type": "string"},
+                "voice": {"type": "string", "description": "Voice preset (e.g. alloy, nova, shimmer, Kore, Charon)."},
+                "speed": {"type": "number"},
+                "instructions": {"type": "string", "description": "Tone/pacing style instruction for expressive TTS models."},
+                "pause_after_s": {"type": "number", "description": "Default inter-segment pause in seconds (default 0.35)."},
+                "creator_id": {"type": "string"},
+                "model_id": {"type": "string"},
+                "quote_hash": {"type": "string"},
+                "approval_token": {"type": "object"},
+                "estimated_cost_usd": {"type": "number"},
+                "budget_cap_usd": {"type": "number"},
+                "project_dir": {"type": "string"}
+            }
+        }),
+    );
+    add(
         "slides_plan",
-        "Plan an editable PPTX slide deck: normalize topic, page_count, canvas size, and grounded material cards before authoring pages.",
+        "Plan an editable PPTX slide deck: normalize topic, page_count, canvas size, grounded material cards, curated WCAG theme presets, recommended narrative arc, and supported semantic layouts/charts/components.",
         json!({
             "type": "object",
             "required": ["topic"],
@@ -1922,30 +1990,129 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
                 "topic": {"type": "string"},
                 "page_count": {"type": "integer"},
                 "size": {"type": "string"},
-                "material": {"type": "string"}
+                "material": {"type": "string"},
+                "theme_preset": {
+                    "type": "string",
+                    "enum": ["editorial_ink", "midnight_tech", "executive_navy", "warm_studio", "academic_slate", "botanical_calm", "minimal_swiss", "obsidian_gold"]
+                },
+                "audience": {"type": "string"},
+                "tone": {"type": "string"}
             }
         }),
     );
     add(
         "produce_slides",
-        "Author, validate, render HTML slide pages, or export an editable PPTX presentation package with automatic pptx_qa verification. Save PPTX under a workspace-relative out_path (e.g. slides/deck.pptx).",
+        "Compose and export a fully editable native OOXML PPTX presentation + <stem>.pptd.json live-edit sidecar + automatic pptx_qa. Accepts high-level semantic slides[] (12 layouts, native charts/tables/components, speaker notes, PresentationML motion) OR raw PPTD deck{theme, pages}, OR single {page} for HTML preview.",
         json!({
             "type": "object",
             "properties": {
-                "deck": {"type": "object"},
-                "out_path": {"type": "string"},
-                "page": {"type": "object"},
+                "out_path": {"type": "string", "description": "Workspace-relative .pptx output path (e.g. slides/deck.pptx)."},
                 "title": {"type": "string"},
+                "theme_preset": {
+                    "type": "string",
+                    "enum": ["editorial_ink", "midnight_tech", "executive_navy", "warm_studio", "academic_slate", "botanical_calm", "minimal_swiss", "obsidian_gold"]
+                },
+                "theme": {"type": "object", "description": "Optional theme token overrides {colors: {bg, surface, ink, muted, accent, accentSoft, border}, fonts: {heading, body, mono}}."},
+                "size": {"type": "string", "description": "Canvas aspect or dimensions (default 16:9 / 1280x720)."},
+                "slides": {
+                    "type": "array",
+                    "description": "High-level semantic slide specs compiled into native editable OOXML elements, charts, tables, and motion.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "layout": {
+                                "type": "string",
+                                "enum": ["cover", "section", "agenda", "kpi_grid", "two_column", "chart_insight", "table_summary", "comparison", "timeline", "process", "quote", "code_demo", "content", "closing"]
+                            },
+                            "title": {"type": "string"},
+                            "subtitle": {"type": "string"},
+                            "kicker": {"type": "string"},
+                            "eyebrow": {"type": "string"},
+                            "bullets": {"type": "array", "items": {"type": "string"}},
+                            "metrics": {"type": "array", "items": {"type": "object"}},
+                            "columns": {"type": "array", "items": {"type": "object"}},
+                            "chart": {"type": "object", "description": "Native editable OOXML chart {chartType: bar|line|pie|doughnut|area, categories[], series[{name, values[]}]}."},
+                            "table": {"type": "object", "description": "Native editable OOXML table {columns[], rows[[]]}."},
+                            "items": {"type": "array", "items": {"type": "object"}},
+                            "steps": {"type": "array", "items": {"type": "object"}},
+                            "quote": {"type": "string"},
+                            "attribution": {"type": "string"},
+                            "code": {"type": "string"},
+                            "image": {"type": "string"},
+                            "notes": {"type": "string", "description": "Speaker notes embedded in PPTX and reusable for narration TTS."},
+                            "motion": {"type": "object"}
+                        }
+                    }
+                },
+                "deck": {"type": "object", "description": "Raw PPTD deck object {title, size, theme, pages[]} (alternative to semantic slides[])."},
+                "page": {"type": "object", "description": "Single page object for HTML/QA preview without writing PPTX."},
                 "width": {"type": "integer"},
                 "height": {"type": "integer"},
-                "theme": {"type": "object"},
                 "lang": {"type": "string"}
             }
         }),
     );
     add(
+        "patch_slides",
+        "Deterministically patch an existing editable PPTX + .pptd.json sidecar in place (set_text, set_style, set_bounds, delete, duplicate, swap_image, set_notes) and re-export PPTX + pptx_qa without regenerating untouched slides.",
+        json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string", "description": "Workspace-relative path to the .pptx (or .pptd.json) file."},
+                "page": {"type": "integer", "minimum": 1, "description": "1-based default slide page index for ops/notes."},
+                "ops": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "op": {"type": "string", "enum": ["set_text", "set_style", "set_bounds", "delete", "duplicate", "swap_image", "set_notes"]},
+                            "page": {"type": "integer"},
+                            "target": {"type": "string", "description": "elementId or role selector."},
+                            "text": {"type": "string"},
+                            "style": {"type": "object"},
+                            "bounds": {"type": "array", "items": {"type": "number"}},
+                            "src": {"type": "string"},
+                            "notes": {"type": "string"}
+                        }
+                    }
+                },
+                "notes": {"type": "string", "description": "Shortcut to update speaker notes for `page`."}
+            }
+        }),
+    );
+    add(
+        "restyle_slides",
+        "Instant zero-LLM deck-wide visual theme/palette/font restyle on an editable PPTX + .pptd.json sidecar; re-exports PPTX + pptx_qa immediately.",
+        json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string", "description": "Workspace-relative path to the .pptx (or .pptd.json) file."},
+                "theme_preset": {
+                    "type": "string",
+                    "enum": ["editorial_ink", "midnight_tech", "executive_navy", "warm_studio", "academic_slate", "botanical_calm", "minimal_swiss", "obsidian_gold"]
+                },
+                "colors": {"type": "object"},
+                "fonts": {"type": "object"},
+                "theme": {"type": "object"}
+            }
+        }),
+    );
+    add(
+        "slides_import",
+        "Inspect an existing .pptx presentation's template metadata, slide geometry, shapes, and text runs.",
+        json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string"}
+            }
+        }),
+    );
+    add(
         "slides_qa",
-        "Inspect an exported PPTX presentation file for slide count, XML integrity, font/layout issues, and readability.",
+        "Inspect an exported PPTX presentation file for slide count, XML integrity, editable sidecar manifest, font/layout issues, and readability.",
         json!({
             "type": "object",
             "required": ["path"],
@@ -1989,6 +2156,7 @@ const DELIVERABLE_TOOL_NAMES: &[&str] = &[
     "cinema_check_clip",
     "cinema_retime_clip",
     "cinema_render_cutlist",
+    "cinema_mux_av",
     "cinema_compare_versions",
     "cinema_audio_analyze",
     "cinema_score_render",
@@ -2000,21 +2168,50 @@ const DELIVERABLE_TOOL_NAMES: &[&str] = &[
     "generate_image",
     "generate_video",
     "generate_audio_stem",
+    "generate_speech",
     "slides_plan",
     "produce_slides",
+    "patch_slides",
+    "restyle_slides",
+    "slides_import",
     "slides_qa",
     "produce_report",
 ];
 
-/// Return searchable-only deliverable tool schemas for ordinary unattached chats so
-/// users can create films, PPTX decks, or reports naturally via `search_tools` + `execute`
-/// without any mode toggle and without bloating everyday chat wire schemas.
+/// Read-only planning, pre-spend budget quoting, and visual/quantitative QA tools
+/// searchable on demand by Lead / Coordinator roles (`GlobalRouterL0`,
+/// `AttendedCoordinator`, `ProjectCoordinatorL1`) with zero eager wire token bloat.
+const LEAD_DELIVERABLE_READ_TOOLS: &[&str] = &[
+    "inspect_image",
+    "inspect_video",
+    "slides_plan",
+    "slides_qa",
+    "slides_import",
+    "motion_video_env_check",
+    "motion_video_storyboard_check",
+    "cinema_analyze_reference",
+    "cinema_check_clip",
+    "cinema_audio_analyze",
+    "cinema_cost_quote",
+    "cinema_taste_summary",
+];
+
+/// Return searchable-only deliverable tool schemas:
+/// - `SessionRole::Unspecified`: full modeless Cinema, Slides/PPTX, and Report suite.
+/// - Coordination Leads (`GlobalRouterL0`, `AttendedCoordinator`, `ProjectCoordinatorL1`):
+///   read-only planning, pre-spend cost quoting, and visual/quantitative QA suite so
+///   Leads can outline, quote/approve budgets, and audit Worker deliverables without
+///   bloating eager wire schemas or running direct production mutations.
 pub fn deferred_deliverable_tool_specs(role: SessionRole) -> Vec<Value> {
-    if role != SessionRole::Unspecified {
-        return Vec::new();
-    }
+    let names: &[&str] = match role {
+        SessionRole::Unspecified => DELIVERABLE_TOOL_NAMES,
+        SessionRole::GlobalRouterL0
+        | SessionRole::AttendedCoordinator
+        | SessionRole::ProjectCoordinatorL1 => LEAD_DELIVERABLE_READ_TOOLS,
+        SessionRole::Watchdog | SessionRole::TaskWorkerL2 => return Vec::new(),
+    };
     let catalog = all_tool_specifications_ref();
-    DELIVERABLE_TOOL_NAMES
+    names
         .iter()
         .filter_map(|name| catalog.get(*name).cloned())
         .collect()
@@ -2251,6 +2448,14 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     "project_memory",
                     "inspect_image",
                     "inspect_video",
+                    "slides_plan",
+                    "slides_qa",
+                    "slides_import",
+                    "cinema_analyze_reference",
+                    "cinema_check_clip",
+                    "cinema_audio_analyze",
+                    "cinema_cost_quote",
+                    "cinema_taste_summary",
                     "motion_video_env_check",
                     "motion_video_storyboard_check",
                     "resource_brief",
@@ -2268,24 +2473,21 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                         "move_file",
                         "apply_patch",
                         "run_command",
-                        "cinema_analyze_reference",
                         "cinema_lock_anchor",
                         "cinema_prepare_first_frame",
-                        "cinema_check_clip",
                         "cinema_retime_clip",
                         "cinema_render_cutlist",
+                        "cinema_mux_av",
                         "cinema_compare_versions",
-                        "cinema_audio_analyze",
                         "cinema_score_render",
-                        "cinema_cost_quote",
-                        "cinema_taste_summary",
                         "cinema_blender_render",
                         "generate_image",
                         "generate_video",
                         "generate_audio_stem",
-                        "slides_plan",
+                        "generate_speech",
                         "produce_slides",
-                        "slides_qa",
+                        "patch_slides",
+                        "restyle_slides",
                         "produce_report",
                     ],
                 );
@@ -2333,6 +2535,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                         "cinema_check_clip",
                         "cinema_retime_clip",
                         "cinema_render_cutlist",
+                        "cinema_mux_av",
                         "cinema_compare_versions",
                         "cinema_audio_analyze",
                         "cinema_score_render",
@@ -2344,8 +2547,12 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                         "generate_image",
                         "generate_video",
                         "generate_audio_stem",
+                        "generate_speech",
                         "slides_plan",
                         "produce_slides",
+                        "patch_slides",
+                        "restyle_slides",
+                        "slides_import",
                         "slides_qa",
                         "produce_report",
                     ],
@@ -2504,6 +2711,7 @@ pub fn tool_namespace_for_name(name: &str) -> String {
             "generate_image"
                 | "generate_video"
                 | "generate_audio_stem"
+                | "generate_speech"
                 | "inspect_image"
                 | "inspect_video"
         )
@@ -2862,6 +3070,10 @@ pub fn reconcile_turn_tool_surface_with_deferred(
 
 /// Tools prohibited for dispatch-only coordination roles (`GlobalRouterL0`,
 /// `AttendedCoordinator`, `ProjectCoordinatorL1`, `Watchdog`).
+/// Leads keep read-only planning (`slides_plan`), pre-spend budget quoting
+/// (`cinema_cost_quote`), and visual/quantitative QA (`inspect_image`,
+/// `inspect_video`, `slides_qa`, `cinema_check_clip`, `cinema_audio_analyze`),
+/// while all file, shell, and mutating media-production tools belong to Workers.
 pub fn is_direct_execution_tool(name: &str) -> bool {
     matches!(
         name,
@@ -2875,6 +3087,27 @@ pub fn is_direct_execution_tool(name: &str) -> bool {
             | "kill"
             | "kill_background_command"
             | "integration_checkpoint"
+            | "produce_slides"
+            | "slides_create"
+            | "slides_render"
+            | "patch_slides"
+            | "restyle_slides"
+            | "generate_image"
+            | "generate_video"
+            | "generate_audio_stem"
+            | "generate_speech"
+            | "cinema_lock_anchor"
+            | "cinema_prepare_first_frame"
+            | "cinema_retime_clip"
+            | "cinema_render_cutlist"
+            | "cinema_mux_av"
+            | "cinema_compare_versions"
+            | "cinema_score_render"
+            | "cinema_blender_render"
+            | "motion_render"
+            | "video_render"
+            | "produce_video"
+            | "produce_report"
     )
 }
 
@@ -3126,7 +3359,7 @@ mod tests {
             compose_system_prompt(SessionRole::GlobalRouterL0, &cfg, None, &[]).unwrap();
         assert!(router_prompt.contains("Global Router"));
         assert!(router_prompt.contains("route_to_project"));
-        assert!(router_prompt.contains("Deliverable Delegation Capability"));
+        assert!(router_prompt.contains("Deliverable Orchestration"));
         let wd_prompt = compose_system_prompt(SessionRole::Watchdog, &cfg, None, &[]).unwrap();
         assert!(wd_prompt.contains("watchdog_snapshot"));
         let worker_prompt =
@@ -3134,6 +3367,102 @@ mod tests {
         assert!(worker_prompt.contains("Native Deliverable Tools"));
         assert!(worker_prompt.contains("cinema_cost_quote"));
         assert!(worker_prompt.contains("produce_slides"));
+        assert!(worker_prompt.contains("generate_speech"));
+        assert!(worker_prompt.contains("cinema_mux_av"));
+
+        // Lead vs Worker capability matrix:
+        // - Coordinators receive searchable read-only planning/quoting/QA tools with zero wire bloat
+        //   and are strictly blocked from direct media production mutations.
+        for lead_role in [
+            SessionRole::GlobalRouterL0,
+            SessionRole::AttendedCoordinator,
+            SessionRole::ProjectCoordinatorL1,
+        ] {
+            let lead_deferred = deferred_deliverable_tool_specs(lead_role);
+            let lead_names: HashSet<&str> = lead_deferred
+                .iter()
+                .filter_map(|s| s["function"]["name"].as_str())
+                .collect();
+            for expected in [
+                "slides_plan",
+                "slides_qa",
+                "cinema_cost_quote",
+                "inspect_image",
+                "inspect_video",
+                "cinema_check_clip",
+                "cinema_audio_analyze",
+            ] {
+                assert!(
+                    lead_names.contains(expected),
+                    "{lead_role:?} missing deferred read/QA tool {expected}"
+                );
+                assert!(
+                    !is_direct_execution_tool(expected),
+                    "{expected} should remain callable by Leads"
+                );
+            }
+            for forbidden in [
+                "produce_slides",
+                "patch_slides",
+                "restyle_slides",
+                "generate_image",
+                "generate_video",
+                "generate_audio_stem",
+                "generate_speech",
+                "cinema_render_cutlist",
+                "cinema_mux_av",
+                "cinema_score_render",
+            ] {
+                assert!(
+                    !lead_names.contains(forbidden),
+                    "{lead_role:?} must not expose mutating production tool {forbidden}"
+                );
+                assert!(
+                    is_direct_execution_tool(forbidden),
+                    "{forbidden} must be blocked as direct execution on coordination roles"
+                );
+            }
+        }
+        assert!(deferred_deliverable_tool_specs(SessionRole::Watchdog).is_empty());
+
+        // Read-only Reviewer Worker gets visual/QA tools without mutating production tools.
+        let mut ro_worker = Vec::new();
+        advertise_role_tools(
+            &mut ro_worker,
+            &ToolSurfaceOptions {
+                role: SessionRole::TaskWorkerL2,
+                config: &cfg,
+                ledger_active: true,
+                can_write_worker: false,
+                has_git_workspace: true,
+                conversation_input_allowed: false,
+                has_project_workspace: true,
+                mcp_tools: &[],
+            },
+        );
+        let ro_names: HashSet<&str> = ro_worker
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        for expected in [
+            "inspect_image",
+            "inspect_video",
+            "slides_qa",
+            "cinema_check_clip",
+            "cinema_audio_analyze",
+        ] {
+            assert!(ro_names.contains(expected), "ro worker missing {expected}");
+        }
+        for forbidden in ["produce_slides", "generate_speech", "cinema_mux_av"] {
+            assert!(
+                !ro_names.contains(forbidden),
+                "ro worker should not expose {forbidden}"
+            );
+        }
+        assert!(w_names.contains("generate_speech"));
+        assert!(w_names.contains("cinema_mux_av"));
+        assert!(w_names.contains("patch_slides"));
+        assert!(w_names.contains("restyle_slides"));
 
         // Modeless progressive disclosure: ordinary unattached chats keep eager wire tools
         // ultra-lean while exposing Cinema, Slides/PPTX, and Report tools via `search_tools`.

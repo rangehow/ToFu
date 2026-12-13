@@ -62,13 +62,13 @@ const REVIEW_KEYS = {
 } as const satisfies Record<'accept' | 'rework' | 'reject', I18nKey>;
 const GLYPHS: Readonly<Record<DeliverableVisual, string>> = {
   delivery: 'checkCircle', progress: 'chart', decision: 'messageCircle', blocked: 'alertTriangle', report: 'inbox',
-  deck: 'slides', pdf: 'file', sheet: 'fileSheet', image: 'image', document: 'file', file: 'fileCode', merge: 'gitMerge',
+  deck: 'slides', video: 'film', audio: 'volume', pdf: 'file', sheet: 'fileSheet', image: 'image', document: 'file', file: 'fileCode', merge: 'gitMerge',
   completion: 'checkCircle',
 };
 /** The tone a timeline entry's dot and label take. */
 const TONE: Readonly<Record<DeliverableVisual, 'good' | 'info' | 'bad' | 'warn'>> = {
   delivery: 'good', completion: 'good', merge: 'good', progress: 'info', report: 'info', decision: 'warn', blocked: 'bad',
-  deck: 'info', pdf: 'info', sheet: 'info', image: 'info', document: 'info', file: 'info',
+  deck: 'info', video: 'info', audio: 'info', pdf: 'info', sheet: 'info', image: 'info', document: 'info', file: 'info',
 };
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, parent?: HTMLElement): HTMLElementTagNameMap[K] {

@@ -1829,6 +1829,7 @@ pub fn settle_delegated_worker_turn(
         final_content,
         error_detail,
         data_root,
+        None,
     );
 }
 
@@ -1843,6 +1844,12 @@ pub fn settle_delegated_worker_attempt(
     final_content: &str,
     error_detail: Option<&str>,
     data_root: &Path,
+    // The stop that settled this attempt, when a stop of this process is what
+    // cancelled it (`engine::stop_attribution`). Its cause, the restart that
+    // asked for it and whether the attempt was force-settled are written into the
+    // assignment record, so the Worker's own record names why it ended instead of
+    // reading as a bare `cancelled`.
+    stop_attribution: Option<&crate::engine::stop_attribution::StopAttribution>,
 ) {
     let Some(assignment_id) = scope["assignmentId"].as_str() else {
         return;
@@ -1872,14 +1879,14 @@ pub fn settle_delegated_worker_attempt(
         _ => "failed",
     };
 
-    let mut cancellation: Option<String> = None;
+    let mut cancellation: Option<String> = stop_attribution.map(|stop| stop.render());
     let mut resolved_attempt_key = worker_attempt_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     if let Ok(Some((stored_key, mut doc, version))) = find_assignment(client, owner, assignment_id)
     {
-        cancellation = cancellation_attribution(&doc);
+        cancellation = cancellation.or_else(|| cancellation_attribution(&doc));
         if resolved_attempt_key.is_none() {
             resolved_attempt_key = doc
                 .get("attempt_id")
@@ -1903,6 +1910,12 @@ pub fn settle_delegated_worker_attempt(
             obj.insert("final_answer".into(), json!(summary));
             if let Some(err) = error_detail {
                 obj.insert("error_detail".into(), json!(err));
+            }
+            // The stop that ended this attempt, in the attempt's own record: the
+            // closed-set cause, the restart that asked for it (or the fact that
+            // none was passed) and whether it was force-settled.
+            if let Some(stop) = stop_attribution {
+                obj.insert("cancel_stop".into(), stop.to_json());
             }
         }
         let cmd = format!("worker-settle:{assignment_id}:{attempt_token}:{mapped_status}");
@@ -2009,11 +2022,19 @@ pub fn settle_delegated_worker_attempt(
     );
 }
 
-/// The cancellation a Coordinator settlement reads: the structured cause and
-/// actor recorded by `cancel_project_work`, the persisted prose for a record
-/// written before that contract, and nothing when the attempt was stopped by
-/// something other than a cancellation.
+/// The cancellation a Coordinator settlement reads: the stop that ended the
+/// attempt (its closed-set cause, the restart that asked for it and whether it
+/// was force-settled), the structured cause and actor recorded by
+/// `cancel_project_work`, the persisted prose for a record written before that
+/// contract, and nothing when the attempt was stopped by something other than a
+/// cancellation.
 fn cancellation_attribution(doc: &Value) -> Option<String> {
+    if let Some(stop) = doc
+        .get("cancel_stop")
+        .and_then(crate::engine::stop_attribution::StopAttribution::from_json)
+    {
+        return Some(stop.render());
+    }
     if let Some(cause) = doc.get("cancel_cause").and_then(Value::as_str) {
         let actor = doc
             .get("cancel_actor")

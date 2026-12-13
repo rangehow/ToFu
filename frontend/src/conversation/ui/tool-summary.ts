@@ -9,8 +9,19 @@ import { setStableData } from './renderers/stable-dom';
 const INTENT_SELECTOR = '.ptool-text, .ptool-cmd-desc-inline, .conversation-tool-card__title, '
   + '.ptc-title, .hg-title, .sw-header-title';
 
+const decoratedSummaryByNode = new WeakMap<
+  HTMLElement,
+  { block: WeakRef<ConversationBlockViewModel>; firstChild: WeakRef<ChildNode> | null; childCount: number }
+>();
+
 /** Normalize native outer summaries without duplicating their tool identity. */
 export function decorateToolSummary(node: HTMLElement, block: ConversationBlockViewModel): void {
+  const prev = decoratedSummaryByNode.get(node);
+  if (prev && prev.block.deref() === block
+      && (prev.firstChild ? prev.firstChild.deref() : null) === node.firstChild
+      && prev.childCount === node.childNodes.length) {
+    return;
+  }
   const identity = toolSummaryIdentity(block);
   if (!identity.name) return;
   let header = node.querySelector<HTMLElement>(
@@ -50,4 +61,9 @@ export function decorateToolSummary(node: HTMLElement, block: ConversationBlockV
       .test(badge.textContent?.trim() ?? '');
     if (badge.hidden !== routine) badge.hidden = routine;
   }
+  decoratedSummaryByNode.set(node, {
+    block: new WeakRef(block),
+    firstChild: node.firstChild ? new WeakRef(node.firstChild) : null,
+    childCount: node.childNodes.length,
+  });
 }

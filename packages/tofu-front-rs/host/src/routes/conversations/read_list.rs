@@ -156,7 +156,24 @@ pub(super) async fn handle_list_conversations(
         storage_payload.insert("before_updated_at".to_owned(), Value::from(before));
     }
 
-    let result = match routes.query("conversation.list", storage_payload).await {
+    let prefetch_id = query_first(&params, "prefetch").unwrap_or("").trim();
+    let (window, before_seq) = if !prefetch_id.is_empty() {
+        parse_window_args(&params)
+    } else {
+        (0, None)
+    };
+    let list_fut = routes.query("conversation.list", storage_payload);
+    let busy_fut = live_busy_conversation_ids(routes, user_id);
+    let prefetch_fut = async {
+        if prefetch_id.is_empty() {
+            Ok(None)
+        } else {
+            get_document(routes, prefetch_id, user_id, window, before_seq).await
+        }
+    };
+    let (list_res, busy_ids, prefetch_res) = tokio::join!(list_fut, busy_fut, prefetch_fut);
+
+    let result = match list_res {
         Ok(value) => value,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, true),
     };
@@ -216,7 +233,6 @@ pub(super) async fn handle_list_conversations(
         );
     }
 
-    let busy_ids = live_busy_conversation_ids(routes, user_id).await;
     let mut page_items: Vec<Value> = Vec::with_capacity(documents.len());
     for doc in documents {
         let Some(meta) = doc.get("metadata").and_then(Value::as_object) else {
@@ -263,10 +279,8 @@ pub(super) async fn handle_list_conversations(
     data_obj.insert("items".to_owned(), sorted_items);
     data_obj.insert("page".to_owned(), Value::Object(page_obj));
 
-    let prefetch_id = query_first(&params, "prefetch").unwrap_or("").trim();
     if !prefetch_id.is_empty() {
-        let (window, before_seq) = parse_window_args(&params);
-        match get_document(routes, prefetch_id, user_id, window, before_seq).await {
+        match prefetch_res {
             Ok(Some(doc)) => {
                 let projected = apply_window(project_full_document(&doc), window, before_seq);
                 data_obj.insert("prefetched".to_owned(), Value::Object(projected));

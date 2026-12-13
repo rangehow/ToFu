@@ -1103,7 +1103,7 @@ impl Engine {
             engine.unstaged_history_bytes =
                 engine.committed.iter().map(transaction_history_bytes).sum();
             engine.rotation_in_flight = true;
-            let snapshot = match engine.prepare_rotation_checkpoint_inner()? {
+            let snapshot = match engine.prepare_rotation_checkpoint_inner(None)? {
                 RotationCheckpointPreparation::Ready(snapshot) => snapshot,
                 _ => {
                     return Err(io::Error::other(
@@ -3786,6 +3786,13 @@ impl Engine {
     pub(crate) fn try_prepare_rotation_checkpoint(
         &mut self,
     ) -> io::Result<RotationCheckpointPreparation> {
+        self.try_prepare_rotation_checkpoint_with_prestaged(None)
+    }
+
+    fn try_prepare_rotation_checkpoint_with_prestaged(
+        &mut self,
+        prestaged: Option<PreStagedWal>,
+    ) -> io::Result<RotationCheckpointPreparation> {
         self.require_usable_authority()?;
         if self.rotation_in_flight || self.deferred_rotation.is_some() {
             return Ok(RotationCheckpointPreparation::Busy);
@@ -3809,7 +3816,7 @@ impl Engine {
             self.blocks.rotate_pending_for_rotation()?;
         }
         self.rotation_in_flight = true;
-        let result = self.prepare_rotation_checkpoint_inner();
+        let result = self.prepare_rotation_checkpoint_inner(prestaged);
         match &result {
             Ok(RotationCheckpointPreparation::Ready(prepared)) => {
                 self.open_rotation_gc_window(&prepared.staged_history);
@@ -3821,6 +3828,37 @@ impl Engine {
             }
         }
         result
+    }
+
+    /// O(1), non-I/O peek for the rotation driver: when a fresh WAL handover
+    /// is due, returns the successor generation and WAL barrier witness so the
+    /// driver can create/fsync the successor WAL and wait for the WAL barrier
+    /// outside the authority mutex.
+    pub(crate) fn rotation_handover_prestage_plan(&self) -> Option<RotationHandoverPrestage> {
+        if self.is_restart_required()
+            || !self.rotation_driver_attached
+            || self.rotation_in_flight
+            || self.deferred_rotation.is_some()
+            || self.pending_rotation.is_some()
+            || self.committed.is_empty()
+            || self.state.sealed_log.is_some()
+            || self.async_publication_in_flight
+        {
+            return None;
+        }
+        if !self.blocks.background_drain_requested()
+            && self.wal.len() < self.rotation_threshold_bytes
+        {
+            return None;
+        }
+        let next_generation = self.state.active_log_generation.checked_add(1)?;
+        Some(RotationHandoverPrestage {
+            data_dir: self.data_dir.clone(),
+            vfs: Arc::clone(&self.vfs),
+            next_generation,
+            wal_barrier: self.wal_barrier.clone(),
+            wal_len: self.wal.len(),
+        })
     }
 
     /// Opens the in-flight rotation's online-GC window (rule S9), seeded with
@@ -3862,7 +3900,15 @@ impl Engine {
     /// Durable ownership handover, before any predecessor encoding. The
     /// successor starts empty and chains from the sealed terminal witness;
     /// no transaction bytes are copied to it.
+    #[cfg(test)]
     fn seal_wal_for_checkpoint(&mut self) -> io::Result<()> {
+        self.seal_wal_for_checkpoint_with_prestaged(None)
+    }
+
+    fn seal_wal_for_checkpoint_with_prestaged(
+        &mut self,
+        prestaged: Option<PreStagedWal>,
+    ) -> io::Result<()> {
         let _stage = crate::fsync_stats::StageTimer::diagnostic(
             crate::fsync_stats::STAGE_ROTATION_GENERATION_HANDOVER,
         );
@@ -3871,30 +3917,40 @@ impl Engine {
         }
         // The handover changes no engine state before its CONTROL publication
         // succeeds (a successor file it created is reused by the retry), so a
-        // missed barrier deadline in either publication abandons it.
-        self.flush_dirty_control(ControlStaging::Unstaged("WAL generation handover"))?;
+        // missed barrier deadline before publication abandons it without
+        // latching. Sync pending WAL bytes once before trimming and publish
+        // CONTROL once with the combined handover state (subsuming any dirty
+        // CONTROL fields carried in `self.state`).
+        if let Err(error) = self.wal.sync_pending() {
+            let error = abandon_if_uncovered("WAL generation handover", error);
+            self.latch_unless_abandoned(&error);
+            return Err(error);
+        }
         self.wal.trim_preallocated_tail()?;
         let generation = self
             .state
             .active_log_generation
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAL generation overflow"))?;
-        let mut successor = match ActiveLog::initialize_generation_with_vfs(
-            &self.data_dir,
-            generation,
-            Arc::clone(&self.vfs),
-        ) {
-            Ok(log) => log,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let mut log = ActiveLog::open_generation_with_vfs(
-                    &self.data_dir,
-                    generation,
-                    Arc::clone(&self.vfs),
-                )?;
-                log.resync_empty_generation(&self.data_dir, self.vfs.as_ref())?;
-                log
-            }
-            Err(error) => return Err(error),
+        let mut successor = match prestaged {
+            Some(ready) if ready.generation == generation => ready.log,
+            _ => match ActiveLog::initialize_generation_with_vfs(
+                &self.data_dir,
+                generation,
+                Arc::clone(&self.vfs),
+            ) {
+                Ok(log) => log,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let mut log = ActiveLog::open_generation_with_vfs(
+                        &self.data_dir,
+                        generation,
+                        Arc::clone(&self.vfs),
+                    )?;
+                    log.resync_empty_generation(&self.data_dir, self.vfs.as_ref())?;
+                    log
+                }
+                Err(error) => return Err(error),
+            },
         };
         let next =
             ControlState {
@@ -3920,7 +3976,10 @@ impl Engine {
         Ok(())
     }
 
-    fn prepare_rotation_checkpoint_inner(&mut self) -> io::Result<RotationCheckpointPreparation> {
+    fn prepare_rotation_checkpoint_inner(
+        &mut self,
+        prestaged: Option<PreStagedWal>,
+    ) -> io::Result<RotationCheckpointPreparation> {
         // Resolve artifact ownership before moving transaction buffers. A
         // sealed installation keeps its current successor; a fresh handover
         // prepares exactly the old active generation's successor.
@@ -3953,7 +4012,7 @@ impl Engine {
             });
         if self.rotation_driver_attached && self.state.sealed_log.is_none() {
             let _hold = crate::authority_watch::AuthorityHoldTimer::probe("rotation.handover");
-            self.seal_wal_for_checkpoint()?;
+            self.seal_wal_for_checkpoint_with_prestaged(prestaged)?;
         }
         let covered = Arc::new(std::mem::take(&mut self.committed));
         self.rotation_read_batches.push(Arc::clone(&covered));
@@ -4389,6 +4448,13 @@ impl Engine {
     /// Work handed to the rotation driver: a fresh snapshot to encode, or a
     /// parked (snapshot, encoded-segments) pair to install directly.
     pub(crate) fn take_prepared_rotation(&mut self) -> io::Result<Option<RotationWork>> {
+        self.take_prepared_rotation_with_prestaged(None)
+    }
+
+    pub(crate) fn take_prepared_rotation_with_prestaged(
+        &mut self,
+        prestaged: Option<PreStagedWal>,
+    ) -> io::Result<Option<RotationWork>> {
         if let Some((snapshot, outcome)) = self.deferred_rotation.take() {
             // The in-flight guard travels with the retry: handing the parked
             // pair out without it let a second rotation prepare while the
@@ -4405,7 +4471,7 @@ impl Engine {
                 || self.wal.len() >= self.rotation_threshold_bytes)
         {
             if let RotationCheckpointPreparation::Ready(prepared) =
-                self.try_prepare_rotation_checkpoint()?
+                self.try_prepare_rotation_checkpoint_with_prestaged(prestaged)?
             {
                 self.pending_rotation = Some(prepared);
             }
@@ -4939,6 +5005,58 @@ pub(crate) struct PreparedRotationCheckpoint {
 /// install's `AlreadyExists` arm reuses an empty pre-staged file, so this is
 /// idempotent; failures only mean the install pays the create in-hold, as
 /// before (logged and tolerated by the driver).
+/// Off-mutex WAL handover pre-staging plan captured by the rotation driver
+/// before taking the `rotation.prepare` authority hold.
+pub(crate) struct RotationHandoverPrestage {
+    data_dir: PathBuf,
+    vfs: Arc<dyn Vfs>,
+    next_generation: u64,
+    wal_barrier: Option<crate::wal::WalBarrier>,
+    wal_len: u64,
+}
+
+/// Durably initialized successor WAL file created off-mutex for handover.
+pub(crate) struct PreStagedWal {
+    generation: u64,
+    log: ActiveLog,
+}
+
+/// Pre-creates and durably syncs the successor WAL file and awaits the active
+/// WAL barrier off the authority mutex so `rotation.prepare` skips file
+/// creation, directory fsync, and bulk WAL barrier waiting while holding the
+/// global writer lock.
+pub(crate) fn prestage_rotation_handover(
+    plan: &RotationHandoverPrestage,
+) -> io::Result<PreStagedWal> {
+    let log = match ActiveLog::initialize_generation_with_vfs(
+        &plan.data_dir,
+        plan.next_generation,
+        Arc::clone(&plan.vfs),
+    ) {
+        Ok(log) => log,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let mut log = ActiveLog::open_generation_with_vfs(
+                &plan.data_dir,
+                plan.next_generation,
+                Arc::clone(&plan.vfs),
+            )?;
+            log.resync_empty_generation(&plan.data_dir, plan.vfs.as_ref())?;
+            log
+        }
+        Err(error) => return Err(error),
+    };
+    if let Some(barrier) = &plan.wal_barrier {
+        let _ = barrier.wait_synced(
+            plan.wal_len,
+            std::time::Instant::now() + crate::wal::MAX_BARRIER_WAIT,
+        );
+    }
+    Ok(PreStagedWal {
+        generation: plan.next_generation,
+        log,
+    })
+}
+
 pub(crate) fn prestage_rotation_wal(prepared: &PreparedRotationCheckpoint) -> io::Result<()> {
     if prepared.sealed_log.is_some() {
         return Ok(());

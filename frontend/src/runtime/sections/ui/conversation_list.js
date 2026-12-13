@@ -44,10 +44,22 @@ function _convGroupRank(c) {
   return r === undefined ? _CONV_GROUP_RANK.older : r;
 }
 
+let _cachedStartTodayMs = 0;
+let _cachedTomorrowStartMs = 0;
+function _startOfTodayMs() {
+  const nowMs = Date.now();
+  if (nowMs >= _cachedStartTodayMs && nowMs < _cachedTomorrowStartMs) {
+    return _cachedStartTodayMs;
+  }
+  const now = new Date(nowMs);
+  _cachedStartTodayMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  _cachedTomorrowStartMs = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
+  return _cachedStartTodayMs;
+}
+
 function _convDateGroupKey(ts) {
   if (!ts) return 'older';
-  const now = new Date();
-  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startToday = _startOfTodayMs();
   const dayMs = 86400000;
   if (ts >= startToday) return 'today';
   if (ts >= startToday - dayMs) return 'yesterday';
@@ -702,8 +714,8 @@ function renderConversationList() {
     // Runs on every projected Turn change of any conversation.
     if (statsEl.classList.contains("visible")) statsEl.classList.remove("visible");
     const all = conversations.filter((c) =>
-      (runtimeScope.ConversationTurnRead?.ordered?.(c)?.length || 0) > 0
-      || (c._serverTurnCount || 0) > 0 || c._turnSnapshotRequired || Number.isInteger(c._serverRev));
+      (c._serverTurnCount || 0) > 0 || c._turnSnapshotRequired || Number.isInteger(c._serverRev)
+      || (runtimeScope.ConversationTurnRead?.state?.(c)?.laneOrder?.main?.length || 0) > 0);
 
     const folders = typeof getFolders === 'function' ? getFolders() : [];
     const _activeFolderId = typeof getActiveFolderId === 'function' ? getActiveFolderId() : null;
@@ -784,8 +796,13 @@ function renderConversationList() {
     /* ── Fast path: only status changed → patch existing rows in place. ── */
     if (!_structChanged && filtered.length > 0 &&
         listEl.firstElementChild && !listEl.querySelector('.folder-view-empty')) {
+      const rowsById = new Map();
+      for (const item of listEl.querySelectorAll('.conv-item[data-conv-id]')) {
+        const id = item.getAttribute('data-conv-id');
+        if (id) rowsById.set(id, item);
+      }
       for (const c of filtered) {
-        const row = listEl.querySelector(`.conv-item[data-conv-id="${CSS.escape(c.id)}"]`);
+        const row = rowsById.get(c.id);
         /* Windowed rows not yet scrolled into view aren't in the DOM — skip
          * them (they pick up live status when appended) rather than bailing
          * to a full rebuild on every status tick. Struct-hash equality
@@ -956,18 +973,20 @@ function convIsBusy(conv) {
 function _convStatusFlags(c) {
   const background = typeof backgroundConversationActivity === 'undefined' ? null
     : sidebarBackgroundActivity(backgroundConversationActivity.get(c.id), (key, _fallback, vars) => t(key, vars));
+  const state = runtimeScope.ConversationTurnRead?.state?.(c);
+  const turns = state ? (runtimeScope.ConversationTurnRead?.ordered?.(c) || []) : [];
   return {
     ...presentConversationActivity({
-      turns: runtimeScope.ConversationTurnRead?.ordered?.(c) || [],
+      turns,
       streaming: convIsBusy(c),
-      livePhase: runtimeScope.ConversationTurnRead?.state?.(c)?.livePhase,
+      livePhase: state?.livePhase,
       syncHealth: c._conversationSyncHealth?.state,
       autopilotSummaries: c.autopilotSummaries,
       catalog: c,
     }),
     background, translating: !!c._translating, memoryPrefetching: !!c._memoryPrefetching,
     needsReview: typeof conversationReview !== 'undefined' && conversationReview.observe(
-      c.id, runtimeScope.ConversationTurnRead?.ordered?.(c) || [],
+      c.id, turns,
     ),
   };
 }

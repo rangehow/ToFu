@@ -26,6 +26,7 @@
 //! through ports (`Ports::pause`), so a scripted session replays exactly.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Condvar, Mutex};
 
 pub(super) mod attended_tool_budget;
 
@@ -1079,16 +1080,56 @@ impl Loop<'_> {
                 let mut spec_handles: Vec<
                     std::thread::ScopedJoinHandle<'_, (String, String, String, ToolRun)>,
                 > = Vec::new();
+                let store = self.ports.store;
+                let sink = self.ports.sink;
+                let delta_shared = Arc::new(StreamingDeltaShared::new(std::mem::replace(
+                    &mut self.emitter,
+                    Emitter::new(&self.config.task_id, &self.config.attempt_id),
+                )));
+                let delta_cancel_wake = Arc::clone(&delta_shared);
+                let _delta_cancel_guard = cancel.on_cancel(move || {
+                    delta_cancel_wake.wake();
+                });
+                let delta_worker_shared = Arc::clone(&delta_shared);
+                let delta_handle = std::thread::Builder::new()
+                    .name("tofu-stream-delta".to_owned())
+                    .spawn_scoped(scope, move || {
+                        delta_worker_shared.run_flusher(store, sink, cancel);
+                    })
+                    .ok();
+                let _delta_close_guard = delta_handle
+                    .is_some()
+                    .then(|| FlusherCloseGuard(&delta_shared));
+                if delta_handle.is_none() {
+                    // Thread creation refused by the OS (`docs/RESOURCE_CONTROL.md`):
+                    // restore emitter and fall back to inline synchronous commits.
+                    let (emitter, _) = delta_shared.take_emitter_and_trace();
+                    self.emitter = emitter;
+                }
+                let has_async_flusher = delta_handle.is_some();
+
                 let mut on_item = |item| match item {
                     _ if cancel.is_cancelled() => {}
                     StreamItem::Text(text) => {
+                        if text.is_empty() {
+                            return;
+                        }
                         streamed.push_str(&text);
-                        self.emit("delta", json!({"content": text}));
-                        self.flush_events();
+                        if has_async_flusher {
+                            delta_shared.push_content(&text);
+                        } else {
+                            self.emit("delta", json!({"content": text}));
+                            self.flush_events();
+                        }
                     }
                     StreamItem::Thinking(thinking) => {
-                        if !thinking.is_empty() {
-                            streamed_thinking.push_str(&thinking);
+                        if thinking.is_empty() {
+                            return;
+                        }
+                        streamed_thinking.push_str(&thinking);
+                        if has_async_flusher {
+                            delta_shared.push_thinking(&thinking);
+                        } else {
                             self.emit("delta", json!({"thinking": thinking}));
                             self.flush_events();
                         }
@@ -1099,8 +1140,14 @@ impl Loop<'_> {
                             return;
                         }
                         // A round's first attempt announces each call as it
-                        // streams, durably, before the stream ends.
+                        // streams, durably, before the stream ends. Drain all
+                        // in-flight deltas first so sequence/revision order is
+                        // strictly preserved before `tool_start`.
                         let announced_meta = if attempt == 0 {
+                            if has_async_flusher {
+                                delta_shared
+                                    .drain_and_sync_into(&mut self.emitter, &mut self.trace.events);
+                            }
                             let is_first = announced.is_empty();
                             let meta = self.emit_tool_start(
                                 round,
@@ -1109,6 +1156,12 @@ impl Loop<'_> {
                                 is_first.then_some(streamed_thinking.as_str()),
                             );
                             self.flush_events();
+                            if has_async_flusher {
+                                delta_shared.restore_emitter(std::mem::replace(
+                                    &mut self.emitter,
+                                    Emitter::new(&self.config.task_id, &self.config.attempt_id),
+                                ));
+                            }
                             Some(meta)
                         } else {
                             None
@@ -1171,6 +1224,14 @@ impl Loop<'_> {
                             false,
                         )
                     };
+                drop(on_item);
+                if let Some(handle) = delta_handle {
+                    delta_shared.close();
+                    let _ = handle.join();
+                    let (emitter, trace_events) = delta_shared.take_emitter_and_trace();
+                    self.emitter = emitter;
+                    self.trace.events.extend(trace_events);
+                }
                 let keep_spec =
                     matches!(outcome, ProviderOutcome::Completed { .. }) && !cancel.is_cancelled();
                 if !keep_spec {
@@ -3092,5 +3153,381 @@ fn classify_refusal_kind(reason: &str) -> &'static str {
         "unknown_tool"
     } else {
         "refused_before_entry"
+    }
+}
+
+/// Asynchronous backpressure-coalescing flusher for streamed text/thinking
+/// deltas. Never introduces artificial timers or debounce windows: the first
+/// token wakes the flusher immediately (0 ms added delay when storage is fast),
+/// while tokens arriving during an in-flight storage commit coalesce into a
+/// single `delta` event bounded only by the protocol's
+/// `MAX_TURN_PROJECTION_TEXT_APPEND_BYTES`. Barriers before `tool_start` and at
+/// stream end guarantee strict sequence/revision ordering.
+struct StreamingDeltaState {
+    pending_content: String,
+    pending_thinking: String,
+    flushing: bool,
+    closed: bool,
+    exited: bool,
+    emitter: Option<Emitter>,
+    trace_events: Vec<Value>,
+}
+
+struct StreamingDeltaShared {
+    state: Mutex<StreamingDeltaState>,
+    cond: Condvar,
+}
+
+struct FlusherCloseGuard<'a>(&'a StreamingDeltaShared);
+
+impl Drop for FlusherCloseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+impl StreamingDeltaShared {
+    fn new(emitter: Emitter) -> Self {
+        Self {
+            state: Mutex::new(StreamingDeltaState {
+                pending_content: String::new(),
+                pending_thinking: String::new(),
+                flushing: false,
+                closed: false,
+                exited: false,
+                emitter: Some(emitter),
+                trace_events: Vec::new(),
+            }),
+            cond: Condvar::new(),
+        }
+    }
+
+    fn wake(&self) {
+        self.cond.notify_all();
+    }
+
+    fn push_content(&self, text: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending_content.push_str(text);
+        self.cond.notify_all();
+    }
+
+    fn push_thinking(&self, thinking: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending_thinking.push_str(thinking);
+        self.cond.notify_all();
+    }
+
+    fn drain_and_sync_into(&self, target_emitter: &mut Emitter, target_trace: &mut Vec<Value>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while (!state.pending_content.is_empty()
+            || !state.pending_thinking.is_empty()
+            || state.flushing)
+            && !state.exited
+        {
+            state = self.cond.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(emitter) = state.emitter.take() {
+            *target_emitter = emitter;
+        }
+        target_trace.append(&mut state.trace_events);
+    }
+
+    fn restore_emitter(&self, emitter: Emitter) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.emitter = Some(emitter);
+        self.cond.notify_all();
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        self.cond.notify_all();
+    }
+
+    fn take_emitter_and_trace(&self) -> (Emitter, Vec<Value>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let emitter = state
+            .emitter
+            .take()
+            .expect("streaming delta flusher emitter must remain owned");
+        let trace = std::mem::take(&mut state.trace_events);
+        (emitter, trace)
+    }
+
+    fn run_flusher(&self, store: &dyn DurableStore, sink: &dyn EventSink, cancel: &CancelToken) {
+        let max_bytes = tofu_contracts::storage_protocol::MAX_TURN_PROJECTION_TEXT_APPEND_BYTES;
+        loop {
+            let event = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                while state.pending_content.is_empty()
+                    && state.pending_thinking.is_empty()
+                    && !state.closed
+                    && !cancel.is_cancelled()
+                {
+                    state = self.cond.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                if cancel.is_cancelled() {
+                    state.pending_content.clear();
+                    state.pending_thinking.clear();
+                    state.flushing = false;
+                    state.exited = true;
+                    self.cond.notify_all();
+                    return;
+                }
+                if state.pending_content.is_empty()
+                    && state.pending_thinking.is_empty()
+                    && state.closed
+                {
+                    state.flushing = false;
+                    state.exited = true;
+                    self.cond.notify_all();
+                    return;
+                }
+                if state.emitter.is_none() {
+                    // Temporarily borrowed by main thread at a barrier; wait until restored
+                    // before draining pending buffers so no delta chunk is ever lost.
+                    state = self.cond.wait(state).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                let s = &mut *state;
+                let (thinking_chunk, content_chunk) = take_bounded_delta_chunks(
+                    &mut s.pending_thinking,
+                    &mut s.pending_content,
+                    max_bytes,
+                );
+                let mut fields = Map::new();
+                if !thinking_chunk.is_empty() {
+                    fields.insert("thinking".into(), Value::String(thinking_chunk));
+                }
+                if !content_chunk.is_empty() {
+                    fields.insert("content".into(), Value::String(content_chunk));
+                }
+                if fields.is_empty() {
+                    continue;
+                }
+                let emitter = state
+                    .emitter
+                    .as_mut()
+                    .expect("emitter verified present above");
+                match emitter.emit("delta", Value::Object(fields)) {
+                    Ok(admitted) => {
+                        state.trace_events.push(admitted.clone());
+                        state.flushing = true;
+                        admitted
+                    }
+                    Err(refused) => {
+                        eprintln!(
+                            "tofu-core-rs session: skipped non-contract event type=\"delta\": {refused:?}"
+                        );
+                        continue;
+                    }
+                }
+            };
+            let committed = loop {
+                match store.record_events(std::slice::from_ref(&event)) {
+                    Err(error) if error.transient && !cancel.is_cancelled() => continue,
+                    other => break other.is_ok(),
+                }
+            };
+            if committed {
+                sink.publish(&event);
+            }
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.flushing = false;
+            self.cond.notify_all();
+        }
+    }
+}
+
+fn take_utf8_prefix(source: &mut String, max_bytes: usize) -> String {
+    if source.is_empty() || max_bytes == 0 {
+        return String::new();
+    }
+    if source.len() <= max_bytes {
+        return std::mem::take(source);
+    }
+    let mut split = max_bytes;
+    while split > 0 && !source.is_char_boundary(split) {
+        split -= 1;
+    }
+    if split == 0 {
+        // A single multi-byte scalar value cannot be smaller than its UTF-8
+        // width; advance past that one char to guarantee forward progress.
+        split = source
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(source.len());
+    }
+    let remainder = source.split_off(split);
+    std::mem::replace(source, remainder)
+}
+
+fn take_bounded_delta_chunks(
+    thinking: &mut String,
+    content: &mut String,
+    max_bytes: usize,
+) -> (String, String) {
+    if thinking.len().saturating_add(content.len()) <= max_bytes {
+        return (std::mem::take(thinking), std::mem::take(content));
+    }
+    let thinking_chunk = take_utf8_prefix(thinking, max_bytes);
+    let remaining = max_bytes.saturating_sub(thinking_chunk.len());
+    let content_chunk = take_utf8_prefix(content, remaining);
+    (thinking_chunk, content_chunk)
+}
+
+#[cfg(test)]
+mod streaming_delta_tests {
+    use super::*;
+    use crate::engine::ports::{DurableStore, EventSink, StoreError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    struct SlowCountingStore {
+        recorded: Mutex<Vec<Value>>,
+        calls: AtomicUsize,
+        first_commit_entered: Barrier,
+        release_first_commit: Barrier,
+    }
+
+    impl DurableStore for SlowCountingStore {
+        fn record_events(&self, events: &[Value]) -> Result<(), StoreError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                self.first_commit_entered.wait();
+                self.release_first_commit.wait();
+            }
+            self.recorded.lock().unwrap().extend(events.iter().cloned());
+            Ok(())
+        }
+        fn commit_tool_intent(&self, _intent: &Value) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn commit_tool_settlement(&self, _settlement: &Value) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn save_checkpoint(&self, _checkpoint: &Value) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn settle_terminal(
+            &self,
+            _terminal: &Value,
+            _projection: &Value,
+        ) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+            Ok(Vec::new())
+        }
+        fn confirm_steers(&self, _steers: &[Value]) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn requeue_steers(&self, _steers: &[Value]) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    struct RecordingSink(Mutex<Vec<Value>>);
+
+    impl EventSink for RecordingSink {
+        fn publish(&self, event: &Value) {
+            self.0.lock().unwrap().push(event.clone());
+        }
+    }
+
+    #[test]
+    fn take_bounded_delta_chunks_respects_utf8_and_max_bytes() {
+        let mut thinking = "你好世界🎉".to_string(); // 3+3+3+3+4 = 16 bytes
+        let mut content = "abcdef".to_string();
+        let (t1, c1) = take_bounded_delta_chunks(&mut thinking, &mut content, 7);
+        assert_eq!(t1, "你好"); // 6 bytes, splits cleanly on UTF-8 boundary
+        assert_eq!(c1, "a"); // remaining 1 byte
+        let (t2, c2) = take_bounded_delta_chunks(&mut thinking, &mut content, 100);
+        assert_eq!(t2, "世界🎉");
+        assert_eq!(c2, "bcdef");
+        assert!(thinking.is_empty() && content.is_empty());
+    }
+
+    #[test]
+    fn streaming_delta_flusher_coalesces_under_backpressure_and_preserves_barrier_order() {
+        let emitter = Emitter::new("task-1", "attempt-1");
+        let shared = Arc::new(StreamingDeltaShared::new(emitter));
+        let store = SlowCountingStore {
+            recorded: Mutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
+            first_commit_entered: Barrier::new(2),
+            release_first_commit: Barrier::new(2),
+        };
+        let sink = RecordingSink(Mutex::new(Vec::new()));
+        let cancel = CancelToken::new();
+
+        std::thread::scope(|scope| {
+            let flusher_shared = Arc::clone(&shared);
+            let store_ref = &store;
+            let sink_ref = &sink;
+            let cancel_ref = &cancel;
+            scope.spawn(move || {
+                flusher_shared.run_flusher(store_ref, sink_ref, cancel_ref);
+            });
+            let _close_guard = FlusherCloseGuard(&shared);
+
+            // First token wakes flusher immediately and enters slow storage commit #0.
+            shared.push_thinking("t0");
+            store.first_commit_entered.wait();
+
+            // While commit #0 is in flight, 50 tokens arrive and coalesce into ONE commit.
+            for i in 1..=50 {
+                shared.push_thinking(&format!("-{i}"));
+            }
+            shared.push_content("answer-part-1");
+            store.release_first_commit.wait();
+
+            // Drain barrier (as before tool_start) waits until all queued deltas are durable.
+            let mut borrowed = Emitter::new("task-1", "attempt-1");
+            let mut trace = Vec::new();
+            shared.drain_and_sync_into(&mut borrowed, &mut trace);
+            let tool_event = borrowed
+                .emit(
+                    "tool_start",
+                    json!({
+                        "roundNum": 1,
+                        "llmRound": 0,
+                        "toolCallId": "call-1",
+                        "toolName": "read_file",
+                        "query": "README.md",
+                        "status": "searching"
+                    }),
+                )
+                .unwrap();
+            store.record_events(&[tool_event]).unwrap();
+            shared.restore_emitter(borrowed);
+
+            // Post-barrier delta arrives after tool_start.
+            shared.push_content("-part-2");
+            shared.close();
+        });
+
+        let recorded = store.recorded.lock().unwrap();
+        // Should be 4 total events: commit #0 ("t0"), coalesced commit #1 (50 thinking + part-1),
+        // tool_start, and commit #2 ("-part-2") — NOT 53 commits!
+        assert_eq!(
+            recorded.len(),
+            4,
+            "expected backpressure coalescing into 4 events: {recorded:?}"
+        );
+        assert_eq!(recorded[0]["thinking"], "t0");
+        let expected_coalesced_thinking: String = (1..=50).map(|i| format!("-{i}")).collect();
+        assert_eq!(recorded[1]["thinking"], expected_coalesced_thinking);
+        assert_eq!(recorded[1]["content"], "answer-part-1");
+        assert_eq!(recorded[2]["type"], "tool_start");
+        assert_eq!(recorded[3]["content"], "-part-2");
+        // Strictly monotonic sequence numbers across flusher + barrier.
+        let seqs: Vec<u64> = recorded
+            .iter()
+            .map(|e| e["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, vec![1, 2, 3, 4]);
     }
 }

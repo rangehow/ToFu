@@ -534,10 +534,15 @@ function reduceEvent(
   };
   // Phase frames from the CURRENT attempt only (all guards above passed).
   // `null` is meaningful — it folds the stage text exactly when v1 would
-  // (first content delta / terminal frame).
+  // (first content delta / terminal frame). Fast-path text_tail deltas
+  // (`append_text` on ["thinking"]/["content"]) may omit `phase` on the wire;
+  // fold any stale waiting/model phase and record the growing content channel
+  // so live status never stays stuck on `waitingWorkerStatus`.
+  const growth = frameContentGrowth(payload.projectionPatch);
   if ('phase' in payload || adoptsAttempt) {
-    recordLivePhase(next, (payload as UnknownRecord).phase,
-      frameContentGrowth(payload.projectionPatch));
+    recordLivePhase(next, (payload as UnknownRecord).phase, growth);
+  } else if (growth === 'reasoning' || growth === 'answer') {
+    recordLivePhase(next, null, growth);
   }
   if (event.type === 'terminal_settlement') recordLivePhase(next, null, 'none');
   if (event.turnId in next.commandPending) delete draft.record('commandPending')[event.turnId];

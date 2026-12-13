@@ -2287,28 +2287,161 @@ fn run_scenario_6_schema_rejection_and_legacy_initiator() -> Value {
 // ── Canonical Drift Comparison (Thread-Order Tolerant for Parallel Batches) ──
 
 /// Canonicalize a scenario value so concurrent OS-thread scheduling order within
-/// parallel tool batches (`execute_json_batch`, `execute_js_ptc_program`) cannot
-/// cause spurious drift failures while every contract field, status, segment
-/// type, and per-tool lifecycle transition is checked with exact equality.
+/// Merge contiguous backpressure-coalesceable `delta` `attempt.event` frames
+/// into a single logical delta frame carrying the exact concatenated `thinking`
+/// and `content` text, so asynchronous delta coalescing in `StreamingDeltaShared`
+/// never causes flaky drift failures while every emitted character, `phase`,
+/// structural frame, and settled projection is checked with exact equality.
+fn merge_contiguous_delta_frames(events: &[Value]) -> Vec<Value> {
+    fn is_pure_delta(ev: &Value) -> bool {
+        ev["data"]["type"] == "attempt.event"
+            && ev["data"]["payload"]["event"]["type"] == "projection_updated"
+            && ev["data"]["payload"]["event"]["payload"]["updateKind"] == "delta"
+    }
+    fn collect_append_text(ev: &Value, thinking: &mut String, content: &mut String) {
+        if let Some(ops) = ev
+            .pointer("/data/payload/event/payload/projectionPatch/operations")
+            .and_then(Value::as_array)
+        {
+            for op in ops {
+                if op["op"] == "append_text" {
+                    let path = op["path"].as_array();
+                    let val = op["value"].as_str().unwrap_or("");
+                    if path.is_some_and(|p| p.len() == 1 && p[0] == "thinking") {
+                        thinking.push_str(val);
+                    } else if path.is_some_and(|p| p.len() == 1 && p[0] == "content") {
+                        content.push_str(val);
+                    }
+                }
+            }
+        }
+    }
+    let mut merged: Vec<Value> = Vec::with_capacity(events.len());
+    let mut i = 0;
+    while i < events.len() {
+        if !is_pure_delta(&events[i]) {
+            merged.push(events[i].clone());
+            i += 1;
+            continue;
+        }
+        let mut thinking = String::new();
+        let mut content = String::new();
+        let mut representative = events[i].clone();
+        while i < events.len() && is_pure_delta(&events[i]) {
+            collect_append_text(&events[i], &mut thinking, &mut content);
+            representative = events[i].clone();
+            i += 1;
+        }
+        let mut ops = Vec::new();
+        if !thinking.is_empty() {
+            ops.push(json!({"op": "append_text", "path": ["thinking"], "value": thinking}));
+        }
+        if !content.is_empty() {
+            ops.push(json!({"op": "append_text", "path": ["content"], "value": content}));
+        }
+        if let Some(patch) = representative
+            .pointer_mut("/data/payload/event/payload/projectionPatch")
+            .and_then(Value::as_object_mut)
+        {
+            patch.insert("operations".into(), Value::Array(ops));
+        }
+        merged.push(representative);
+    }
+    merged
+}
+
+fn strip_delta_coalescing_sequence_fields(scenario: &mut Value) {
+    if let Some(events) = scenario.get_mut("liveEvents").and_then(Value::as_array_mut) {
+        *events = merge_contiguous_delta_frames(events);
+        for ev in events.iter_mut() {
+            if let Some(obj) = ev.as_object_mut() {
+                obj.remove("id");
+            }
+            if let Some(data) = ev.get_mut("data").and_then(Value::as_object_mut) {
+                data.remove("syncSeq");
+                data.remove("cursor");
+                data.remove("conversationRevision");
+            }
+            if let Some(attempt_ev) = ev
+                .pointer_mut("/data/payload/event")
+                .and_then(Value::as_object_mut)
+            {
+                attempt_ev.remove("eventId");
+                attempt_ev.remove("seq");
+                attempt_ev.remove("projectionRevision");
+                if let Some(payload) = attempt_ev.get_mut("payload").and_then(Value::as_object_mut)
+                {
+                    payload.remove("projectionRevision");
+                    if let Some(patch) = payload
+                        .get_mut("projectionPatch")
+                        .and_then(Value::as_object_mut)
+                    {
+                        patch.remove("baseProjectionRevision");
+                        patch.remove("targetProjectionRevision");
+                    }
+                    if let Some(turn_state) =
+                        payload.get_mut("turnState").and_then(Value::as_object_mut)
+                    {
+                        turn_state.remove("projectionRevision");
+                    }
+                }
+            }
+            if let Some(turn) = ev
+                .pointer_mut("/data/payload/turn")
+                .and_then(Value::as_object_mut)
+            {
+                turn.remove("projectionRevision");
+            }
+        }
+    }
+    for key in ["settledSnapshot", "settledTurnRead"] {
+        if let Some(holder) = scenario.get_mut(key) {
+            if let Some(turns) = holder.get_mut("turns").and_then(Value::as_array_mut) {
+                for t in turns {
+                    if let Some(obj) = t.as_object_mut() {
+                        obj.remove("projectionRevision");
+                    }
+                }
+            }
+            if let Some(turn) = holder.get_mut("turn").and_then(Value::as_object_mut) {
+                turn.remove("projectionRevision");
+            }
+            if let Some(obj) = holder.as_object_mut() {
+                obj.remove("cursor");
+                obj.remove("syncSeq");
+                obj.remove("conversationRevision");
+            }
+        }
+    }
+}
+
+/// Canonicalize non-deterministic sibling ordering and delta coalescing counts
+/// so OS thread scheduling in `std::thread::scope` (parallel tool batches and
+/// asynchronous delta coalescing) cannot cause spurious drift failures while
+/// every emitted character, contract field, status, phase, segment type, and
+/// per-tool lifecycle transition is checked with exact equality.
 fn canonicalize_for_drift_check(scenario_name: &str, scenario: &Value) -> Value {
     let is_parallel_scenario = matches!(
         scenario_name,
         "execute_json_batch" | "execute_js_ptc_program" | "direct_readonly_and_search_tools"
     );
+    let mut out = scenario.clone();
     if !is_parallel_scenario {
-        return scenario.clone();
+        strip_delta_coalescing_sequence_fields(&mut out);
+        return out;
     }
 
-    let mut out = scenario.clone();
     for key in ["settledSnapshot", "settledTurnRead"] {
         if let Some(val) = out.get_mut(key) {
             canonicalize_parallel_projection_holder(val);
         }
     }
-    // For liveEvents in parallel scenarios, compare the sorted per-frame event type
-    // + updateKind signature and the exact terminal_settlement frame, since OS
-    // threads in `std::thread::scope` may interleave sibling `tool_start`/`tool_complete`.
-    if let Some(events) = out["liveEvents"].as_array().cloned() {
+    // For liveEvents in parallel scenarios, merge contiguous delta frames first
+    // so backpressure coalescing does not vary frameCount, then compare the
+    // sorted per-frame signature (including merged delta text & phase) and the
+    // exact terminal_settlement frame.
+    if let Some(raw_events) = out["liveEvents"].as_array().cloned() {
+        let events = merge_contiguous_delta_frames(&raw_events);
         let mut signatures: Vec<Value> = events
             .iter()
             .map(|ev| {
@@ -2322,11 +2455,24 @@ fn canonicalize_for_drift_check(scenario_name: &str, scenario: &Value) -> Value 
                 let status = ev["data"]["payload"]["event"]["payload"]["status"]
                     .as_str()
                     .unwrap_or("");
+                let phase_name = ev
+                    .pointer("/data/payload/event/payload/phase/phase")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let delta_ops = if update_kind == "delta" {
+                    ev.pointer("/data/payload/event/payload/projectionPatch/operations")
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                };
                 json!({
                     "type": ev_type,
                     "eventType": attempt_ev_type,
                     "updateKind": update_kind,
                     "status": status,
+                    "phase": phase_name,
+                    "deltaOps": delta_ops,
                 })
             })
             .collect();

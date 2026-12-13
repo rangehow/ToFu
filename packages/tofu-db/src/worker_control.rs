@@ -362,6 +362,7 @@ impl WorkerControl {
             let payload: serde_json::Value = serde_json::from_slice(&request.payload)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
             let timeout = Duration::from_millis(request.deadline_unix_ms - now);
+            let request_deadline = std::time::Instant::now() + timeout;
             let answer = if request.operation == swarm_result_watch::OPERATION {
                 let watch: swarm_result_watch::Request = serde_json::from_value(payload)
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -407,9 +408,9 @@ impl WorkerControl {
                 }
             }?;
             if let Some(barrier) = self.acknowledgement.get() {
-                barrier.wait_requested_acknowledged(
-                    std::time::Instant::now() + crate::wal::MAX_BARRIER_WAIT,
-                )?;
+                let barrier_deadline =
+                    request_deadline.min(std::time::Instant::now() + crate::wal::MAX_BARRIER_WAIT);
+                barrier.wait_requested_acknowledged(barrier_deadline)?;
             }
             Ok(answer)
         })();

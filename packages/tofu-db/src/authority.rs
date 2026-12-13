@@ -954,11 +954,30 @@ impl AuthorityDatabase {
         Ok(())
     }
 
+    /// O(1) peek for off-mutex handover WAL pre-staging.
+    pub(crate) fn rotation_handover_prestage_plan(
+        &self,
+    ) -> Option<crate::engine::RotationHandoverPrestage> {
+        self.entities
+            .writer_engine()
+            .ok()
+            .and_then(|engine| engine.rotation_handover_prestage_plan())
+    }
+
     /// Hands a prepared rotation (if any) to the rotation driver.
     pub(crate) fn take_prepared_rotation(
         &mut self,
     ) -> io::Result<Option<crate::engine::RotationWork>> {
         self.entities.writer_engine_mut()?.take_prepared_rotation()
+    }
+
+    pub(crate) fn take_prepared_rotation_with_prestaged(
+        &mut self,
+        prestaged: Option<crate::engine::PreStagedWal>,
+    ) -> io::Result<Option<crate::engine::RotationWork>> {
+        self.entities
+            .writer_engine_mut()?
+            .take_prepared_rotation_with_prestaged(prestaged)
     }
 
     /// Installs the checkpoint tail after the unlocked segment encoding.

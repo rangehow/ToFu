@@ -180,6 +180,55 @@ describe('content growth evidence for a cleared phase', () => {
     expect(quiet.livePhase).toBeNull();
     expect(quiet.liveContentGrowth).toBe('none');
   });
+  it('updates liveContentGrowth on fast-path text_tail deltas even when wire payload omits phase', () => {
+    const base = reduceTurnState(live(), {
+      type: 'event',
+      event: {
+        type: 'projection_updated',
+        conversationId: 'conversation',
+        turnId: 'target',
+        attemptId: 'attempt',
+        seq: 2,
+        projectionRevision: 2,
+        payload: {
+          status: 'running',
+          updateKind: 'delta',
+          projectionPatch: {
+            version: 1,
+            baseRevision: 1,
+            targetRevision: 2,
+            operations: [grow('thinking', 'step one')],
+          },
+        },
+      },
+    });
+    expect(base.livePhase).toBeNull();
+    expect(base.liveContentGrowth).toBe('reasoning');
+    const answer = reduceTurnState(base, {
+      type: 'event',
+      event: {
+        type: 'projection_updated',
+        conversationId: 'conversation',
+        turnId: 'target',
+        attemptId: 'attempt',
+        seq: 3,
+        projectionRevision: 3,
+        payload: {
+          status: 'running',
+          updateKind: 'delta',
+          projectionPatch: {
+            version: 1,
+            baseRevision: 2,
+            targetRevision: 3,
+            operations: [grow('content', 'answer text')],
+          },
+        },
+      },
+    });
+    expect(answer.livePhase).toBeNull();
+    expect(answer.liveContentGrowth).toBe('answer');
+  });
+
   it('retires the evidence with its phase on settlement and snapshot reset', () => {
     const reasoning = reduceTurnState(live(), {type: 'event', event: frame(2, [grow('thinking', 'an')])});
     const settled = reduceTurnState(reasoning, {type: 'event',

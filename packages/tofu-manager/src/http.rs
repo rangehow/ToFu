@@ -2213,6 +2213,86 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Write an executable `tofu-manager` stand-in that reports `fingerprint`
+    /// for `source-fingerprint` — the one verb the reload ladder asks.
+    fn write_candidate(path: &Path, fingerprint: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("#!/bin/sh\nprintf '%s\\n' '{fingerprint}'\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// The ladder that put a debug image under a release unit's Main PID.
+    ///
+    /// The candidate list is the REAL [`manager_reload_candidates`] answer (not
+    /// hand-built): published `manager-current`, then `target/release`, then
+    /// `target/debug`. The published release and the workspace release build are
+    /// both stale, and the requested generation exists only at
+    /// `target/debug/tofu-manager` — so the third rung wins and `POST /reload`
+    /// re-execs the SERVING manager out of the debug tree. `execve` keeps the
+    /// pid (and the kernel start time `ps` prints), so the unit keeps reading as
+    /// a release launch while a development image serves.
+    #[test]
+    fn a_generation_only_the_debug_build_has_selects_the_debug_image() {
+        let root = std::env::temp_dir().join(format!(
+            "tofu-manager-reload-debug-rung-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let config = Config {
+            source_root: root.clone(),
+            allowlist: BTreeSet::new(),
+            host: "127.0.0.1".into(),
+            port: 0,
+            owner_pid: None,
+        };
+        let mut server = Server::new(config).unwrap();
+        let instance = Arc::get_mut(&mut server).unwrap();
+        let generation = instance.source_fingerprint.clone();
+        let stale = "b".repeat(64);
+        let published = root.join("data/releases/manager-current/tofu-manager");
+        let release = root.join("target/release/tofu-manager");
+        let debug = root.join("target/debug/tofu-manager");
+        write_candidate(&published, &stale);
+        write_candidate(&release, &stale);
+        write_candidate(&debug, &generation);
+        // The serving image is the release build that was launched; nothing
+        // published or built from the new generation exists outside target/debug.
+        let serving = root.join("serving/tofu-manager");
+        write_candidate(&serving, &stale);
+        instance.executable = serving.clone();
+        instance.binary_sha256 = crate::certification::sha256_file(&serving).unwrap();
+
+        let candidates = manager_reload_candidates(&root);
+        assert_eq!(
+            candidates,
+            vec![published, release, debug.clone()],
+            "the real ladder, in precedence order: {candidates:?}"
+        );
+
+        let selected = server.reload_candidate_executable(Some(&generation));
+        println!(
+            "RED: generation {generation} selected {}",
+            selected.display()
+        );
+        assert_eq!(
+            selected,
+            debug,
+            "RED: a generation only the debug build has was selected from {}",
+            selected.display()
+        );
+
+        let payload = json!({"expectedFingerprint": generation});
+        let (status, accepted) = server.reload("test", payload.as_object().unwrap(), "test");
+        assert_eq!(status, 202, "{accepted}");
+        assert_eq!(
+            accepted["binarySha256"],
+            crate::certification::sha256_file(&debug).unwrap(),
+            "the accepted reload re-execs the debug image: {accepted}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn test_sources_cannot_target_a_production_checkout() {
         assert!(

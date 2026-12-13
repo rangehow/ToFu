@@ -341,7 +341,7 @@ async fn handle_set_vault_credential(
             &json!({ "credential": meta }),
             request_id,
         ),
-        Ok(Err(VaultError::BadInput(msg, _))) => v4_bad_request(method, &msg, instance, request_id),
+        Ok(Err(VaultError::BadInput(msg))) => v4_bad_request(method, &msg, instance, request_id),
         Ok(Err(VaultError::Internal(msg))) => v4_internal_error(method, &msg, instance, request_id),
         Err(err) => v4_internal_error(method, &err.to_string(), instance, request_id),
     }
@@ -375,7 +375,7 @@ async fn handle_delete_vault_credential(
             path,
             request_id,
         ),
-        Ok(Err(VaultError::BadInput(msg, _))) => v4_bad_request(method, &msg, path, request_id),
+        Ok(Err(VaultError::BadInput(msg))) => v4_bad_request(method, &msg, path, request_id),
         Ok(Err(VaultError::Internal(msg))) => v4_internal_error(method, &msg, path, request_id),
         Err(err) => v4_internal_error(method, &err.to_string(), path, request_id),
     }
@@ -415,7 +415,7 @@ async fn handle_reveal_vault_credential(
             path,
             request_id,
         ),
-        Ok(Err(VaultError::BadInput(msg, _))) => v4_bad_request(method, &msg, path, request_id),
+        Ok(Err(VaultError::BadInput(msg))) => v4_bad_request(method, &msg, path, request_id),
         Ok(Err(VaultError::Internal(msg))) => v4_internal_error(method, &msg, path, request_id),
         Err(err) => v4_internal_error(method, &err.to_string(), path, request_id),
     }

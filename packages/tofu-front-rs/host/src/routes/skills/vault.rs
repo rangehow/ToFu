@@ -448,7 +448,7 @@ pub(super) async fn handle_env_put(
                 }
                 Outcome::Ok(meta)
             }
-            Err(crate::routes::fernet::VaultError::BadInput(msg, _)) => Outcome::BadRequest(msg),
+            Err(crate::routes::fernet::VaultError::BadInput(msg)) => Outcome::BadRequest(msg),
             Err(crate::routes::fernet::VaultError::Internal(msg)) => Outcome::Internal(msg),
         }
     })

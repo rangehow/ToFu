@@ -639,7 +639,7 @@ async fn handle_post_server_config(
                 Some("proxy pool credential"),
             ) {
                 let detail = match error {
-                    crate::routes::fernet::VaultError::BadInput(detail, _) => detail,
+                    crate::routes::fernet::VaultError::BadInput(detail) => detail,
                     crate::routes::fernet::VaultError::Internal(detail) => detail,
                 };
                 return Some(v4_bad_request(
@@ -702,7 +702,7 @@ async fn handle_post_server_config(
                     Some("search gateway api key"),
                 ) {
                     let detail = match error {
-                        crate::routes::fernet::VaultError::BadInput(detail, _) => detail,
+                        crate::routes::fernet::VaultError::BadInput(detail) => detail,
                         crate::routes::fernet::VaultError::Internal(detail) => detail,
                     };
                     return Some(v4_bad_request(

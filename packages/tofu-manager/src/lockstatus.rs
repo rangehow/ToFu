@@ -377,8 +377,7 @@ fn listener_pids_procfs_hinted(port: u16, expected_pid: Option<u32>) -> Option<V
     Some(found.into_iter().collect())
 }
 
-#[cfg(target_os = "linux")]
-#[allow(dead_code)]
+#[cfg(all(target_os = "linux", test))]
 fn listener_pids_procfs(port: u16) -> Option<Vec<i64>> {
     listener_pids_procfs_hinted(port, None)
 }

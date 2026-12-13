@@ -38,7 +38,6 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tofu_search_native::formatting::SearchDiagnostics;
 use tofu_search_native::fusion::SearchCandidate;
@@ -787,10 +786,6 @@ struct TranslateTaskRecord {
     error: Option<String>,
     usage: TranslationUsage,
     abort_tx: tokio::sync::watch::Sender<bool>,
-    #[allow(dead_code)]
-    seq: u64,
-    #[allow(dead_code)]
-    created_at_ms: i64,
     updated_at_ms: i64,
 }
 
@@ -837,11 +832,6 @@ fn translate_task_registry() -> &'static Mutex<HashMap<String, TranslateTaskReco
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn next_translate_seq() -> u64 {
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    SEQ.fetch_add(1, Ordering::Relaxed)
-}
-
 fn register_translate_task(
     owner_user_id: i64,
     tenant_id: String,
@@ -861,8 +851,6 @@ fn register_translate_task(
         error: None,
         usage: TranslationUsage::default(),
         abort_tx,
-        seq: next_translate_seq(),
-        created_at_ms: now,
         updated_at_ms: now,
     };
     let mut guard = translate_task_registry()

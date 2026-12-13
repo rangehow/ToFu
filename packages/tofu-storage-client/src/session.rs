@@ -18,7 +18,8 @@ use crate::cancel::{Cancellation, InterruptSocket};
 
 use serde_json::{Map, Value};
 use tofu_contracts::storage_protocol::{
-    read_frame_or_eof_with_admission, write_frame, BlobChunk, Hello, Message, Request, Response,
+    encode_request_frame_into, read_frame_or_eof_with_admission, write_blob_chunk_frame,
+    write_frame, write_request_frame, BlobChunkRef, Hello, Message, RequestRef, Response,
     MAX_BLOB_CHUNK_BYTES, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
 };
 
@@ -403,6 +404,14 @@ impl Write for SessionStream {
         }
     }
 
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write_vectored(bufs),
+            #[cfg(unix)]
+            Self::Unix(s) => s.write_vectored(bufs),
+        }
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::Tcp(s) => s.flush(),
@@ -423,6 +432,9 @@ pub struct Session {
     /// Avoids two `setsockopt` syscalls per pooled RPC when consecutive calls
     /// share the same timeout.
     last_timeout_nanos: std::sync::atomic::AtomicU64,
+    /// Reusable fixed-bound scratch buffer holding only the MessagePack header
+    /// / trailer (never the variable-size payload) for zero-copy vectored writes.
+    write_scratch: Vec<u8>,
 }
 
 impl Session {
@@ -494,12 +506,14 @@ impl Session {
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         // A cold connect is cancellable too: the caller's Stop must release a
-        // peer that accepted the stream but never answered Hello.
-        let interrupt = stream.clone_interrupt_socket().ok();
-        let _binding = match (cancellation, interrupt) {
-            (Some(cancellation), Some(handle)) => Some(cancellation.bind(handle)),
-            _ => None,
-        };
+        // peer that accepted the stream but never answered Hello. Avoid dup/close
+        // syscalls when no cancellation handle was supplied.
+        let _binding = cancellation.and_then(|cancel| {
+            stream
+                .clone_interrupt_socket()
+                .ok()
+                .map(|handle| cancel.bind(handle))
+        });
         let reader = BufReader::new(stream.try_clone()?);
         let initial_nanos = u64::try_from(timeout.as_nanos()).unwrap_or(0);
         let mut session = Self {
@@ -510,6 +524,7 @@ impl Session {
             schema_id: 0,
             counter: 1,
             last_timeout_nanos: std::sync::atomic::AtomicU64::new(initial_nanos),
+            write_scratch: Vec::with_capacity(256),
         };
         let correlation_id = session.next_correlation();
         let hello = Message::Hello(Hello {
@@ -604,26 +619,6 @@ impl Session {
         }
     }
 
-    fn request_message(
-        &self,
-        correlation_id: [u8; 16],
-        operation: &str,
-        command_id: Option<&str>,
-        deadline_unix_ms: u64,
-        payload: Vec<u8>,
-    ) -> Message {
-        Message::Request(Request {
-            correlation_id,
-            deadline_unix_ms,
-            owner_id: self.owner_id,
-            tenant_id: self.tenant_id,
-            command_id: command_id.map(str::to_owned),
-            schema_id: self.schema_id,
-            operation: operation.to_owned(),
-            payload,
-        })
-    }
-
     pub fn request(
         &mut self,
         operation: &str,
@@ -637,7 +632,8 @@ impl Session {
     }
 
     /// Sends an already-serialized payload object without re-serializing a
-    /// [`Map`] tree: the framed transport only frames and chunks raw bytes.
+    /// [`Map`] tree or copying the payload: frames and chunks raw bytes via
+    /// zero-copy vectored writes.
     pub fn request_payload_bytes(
         &mut self,
         operation: &str,
@@ -646,7 +642,7 @@ impl Session {
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
         let correlation_id = self.next_correlation();
-        let wire_payload = if payload_bytes.len() > MAX_PAYLOAD_BYTES {
+        let inline_payload: &[u8] = if payload_bytes.len() > MAX_PAYLOAD_BYTES {
             let chunk_count = payload_bytes.len().div_ceil(MAX_BLOB_CHUNK_BYTES);
             if chunk_count as u64 > 1 << 32 {
                 return Err(TransportError::Codec(
@@ -654,33 +650,38 @@ impl Session {
                 ));
             }
             for (index, chunk) in payload_bytes.chunks(MAX_BLOB_CHUNK_BYTES).enumerate() {
-                let message = Message::BlobChunk(BlobChunk {
+                let chunk_ref = BlobChunkRef {
                     correlation_id,
                     deadline_unix_ms,
                     owner_id: self.owner_id,
                     tenant_id: self.tenant_id,
-                    command_id: command_id.map(str::to_owned),
+                    command_id,
                     schema_id: self.schema_id,
-                    payload: chunk.to_vec(),
+                    payload: chunk,
                     stream_id: correlation_id,
                     chunk_index: index as u32,
                     final_chunk: index + 1 == chunk_count,
                     total_payload_bytes: payload_bytes.len() as u64,
-                });
-                write_frame(&mut self.stream, &message).map_err(write_error)?;
+                };
+                write_blob_chunk_frame(&mut self.stream, &chunk_ref, &mut self.write_scratch)
+                    .map_err(write_error)?;
             }
-            Vec::new()
+            &[]
         } else {
-            payload_bytes.to_vec()
+            payload_bytes
         };
-        let message = self.request_message(
+        let request = RequestRef {
             correlation_id,
-            operation,
-            command_id,
             deadline_unix_ms,
-            wire_payload,
-        );
-        write_frame(&mut self.stream, &message).map_err(write_error)?;
+            owner_id: self.owner_id,
+            tenant_id: self.tenant_id,
+            command_id,
+            schema_id: self.schema_id,
+            operation,
+            payload: inline_payload,
+        };
+        write_request_frame(&mut self.stream, &request, &mut self.write_scratch)
+            .map_err(write_error)?;
         self.receive_response(correlation_id)
     }
 
@@ -705,50 +706,61 @@ impl Session {
     }
 
     /// Pipelined reads over already-serialized payloads (see
-    /// [`Self::request_many`]): frames raw bytes without re-serializing.
+    /// [`Self::request_many`]): frames raw bytes into one contiguous buffer
+    /// without per-frame payload clones or segment re-copying.
     pub fn request_many_bytes(
         &mut self,
         requests: &[(String, Vec<u8>)],
         deadline_unix_ms: u64,
     ) -> TransportResult<Vec<Option<WireResponse>>> {
-        let mut frames: Vec<([u8; 16], Vec<u8>)> = Vec::new();
-        let mut slots: Vec<Option<usize>> = Vec::new();
+        let estimated_bytes: usize = requests
+            .iter()
+            .filter(|(_, payload)| payload.len() <= MAX_PAYLOAD_BYTES)
+            .map(|(op, payload)| payload.len() + op.len() + 96)
+            .sum();
+        let mut wire_buf = Vec::with_capacity(estimated_bytes);
+        let mut spans: Vec<([u8; 16], usize, usize)> = Vec::with_capacity(requests.len());
+        let mut slots: Vec<Option<usize>> = Vec::with_capacity(requests.len());
         for (operation, payload_bytes) in requests {
             if payload_bytes.len() > MAX_PAYLOAD_BYTES {
                 slots.push(None);
                 continue;
             }
             let correlation_id = self.next_correlation();
-            let message = self.request_message(
+            let req = RequestRef {
                 correlation_id,
-                operation,
-                None,
                 deadline_unix_ms,
-                payload_bytes.clone(),
-            );
-            let mut frame = Vec::new();
-            write_frame(&mut frame, &message).map_err(write_error)?;
-            slots.push(Some(frames.len()));
-            frames.push((correlation_id, frame));
+                owner_id: self.owner_id,
+                tenant_id: self.tenant_id,
+                command_id: None,
+                schema_id: self.schema_id,
+                operation: operation.as_str(),
+                payload: payload_bytes.as_slice(),
+            };
+            let start = wire_buf.len();
+            encode_request_frame_into(&mut wire_buf, &req).map_err(write_error)?;
+            let end = wire_buf.len();
+            slots.push(Some(spans.len()));
+            spans.push((correlation_id, start, end));
         }
         let send_capacity = self.send_capacity();
-        let mut responses = Vec::with_capacity(frames.len());
+        let mut responses = Vec::with_capacity(spans.len());
         let mut start = 0;
-        while start < frames.len() {
+        while start < spans.len() {
+            let seg_byte_start = spans[start].1;
             let mut end = start + 1;
-            let mut size = frames[start].1.len();
-            while end < frames.len()
-                && send_capacity.is_some_and(|capacity| size + frames[end].1.len() <= capacity)
+            let mut size = spans[start].2 - seg_byte_start;
+            while end < spans.len()
+                && send_capacity
+                    .is_some_and(|capacity| size + (spans[end].2 - spans[end].1) <= capacity)
             {
-                size += frames[end].1.len();
+                size += spans[end].2 - spans[end].1;
                 end += 1;
             }
-            let segment: Vec<u8> = frames[start..end]
-                .iter()
-                .flat_map(|(_, frame)| frame.iter().copied())
-                .collect();
-            self.stream.write_all(&segment)?;
-            for (correlation_id, _) in &frames[start..end] {
+            let seg_byte_end = spans[end - 1].2;
+            self.stream
+                .write_all(&wire_buf[seg_byte_start..seg_byte_end])?;
+            for (correlation_id, _, _) in &spans[start..end] {
                 responses.push(self.receive_response(*correlation_id)?);
             }
             start = end;

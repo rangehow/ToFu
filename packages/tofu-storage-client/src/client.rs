@@ -564,17 +564,18 @@ impl StorageV2Client {
         transfer: impl FnOnce(&mut dyn SessionTransport) -> TransportResult<T>,
         decode: impl FnOnce(T) -> Decoded<R>,
     ) -> StorageResult<R> {
-        let stop_at = Instant::now() + timeout;
-        let mut session =
-            match self
-                .pool
-                .acquire(timeout, cancellation, |remaining, cancellation| {
-                    self.open_session(remaining, cancellation)
-                })? {
-                Acquire::Session(session) => session,
-                Acquire::Transport(error) => return Err(classify_transport(error, operation)),
-            };
-        let remaining = stop_at.saturating_duration_since(Instant::now());
+        let started_at = Instant::now();
+        let stop_at = started_at + timeout;
+        let (mut session, acquired_at) = match self.pool.acquire_at(
+            started_at,
+            timeout,
+            cancellation,
+            |remaining, cancellation| self.open_session(remaining, cancellation),
+        )? {
+            (Acquire::Session(session), acquired_at) => (session, acquired_at),
+            (Acquire::Transport(error), _) => return Err(classify_transport(error, operation)),
+        };
+        let remaining = stop_at.saturating_duration_since(acquired_at);
         if remaining.is_zero() {
             self.pool.release(session, false);
             return Err(StorageError::retryable(
@@ -599,10 +600,8 @@ impl StorageV2Client {
             return Err(classify_transport(TransportError::Io, operation));
         }
         let outcome = {
-            let _binding = match (cancellation, session.interrupt_handle()) {
-                (Some(cancellation), Some(handle)) => Some(cancellation.bind(handle)),
-                _ => None,
-            };
+            let _binding = cancellation
+                .and_then(|cancel| session.interrupt_handle().map(|handle| cancel.bind(handle)));
             transfer(session.as_mut())
         };
         let cancelled = cancellation.is_some_and(Cancellation::is_cancelled);
@@ -1679,5 +1678,93 @@ mod tests {
             Decoded::Codec(detail) => assert!(detail.contains("JSONDecodeError")),
             Decoded::Value(_) | Decoded::Failure(_) => panic!("malformed JSON was accepted"),
         }
+    }
+
+    #[test]
+    fn non_cancelled_exchange_skips_interrupt_handle_acquisition() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingSession {
+            interrupt_calls: Arc<AtomicUsize>,
+        }
+
+        impl SessionTransport for CountingSession {
+            fn set_timeout(&mut self, _timeout: Duration) -> TransportResult<()> {
+                Ok(())
+            }
+            fn request(
+                &mut self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+                _deadline_unix_ms: u64,
+            ) -> TransportResult<WireResponse> {
+                Ok(WireResponse {
+                    status: 0,
+                    payload: br#"{"ok":true}"#.to_vec(),
+                    error_code: None,
+                    error_message: None,
+                    retryable: false,
+                    payload_value: None,
+                })
+            }
+            fn request_many(
+                &mut self,
+                _requests: &[(String, Map<String, Value>)],
+                _deadline_unix_ms: u64,
+            ) -> TransportResult<Vec<Option<WireResponse>>> {
+                Ok(Vec::new())
+            }
+            fn interrupt_handle(&mut self) -> Option<crate::cancel::InterruptSocket> {
+                self.interrupt_calls.fetch_add(1, Ordering::SeqCst);
+                None
+            }
+            fn probe_liveness(&mut self) -> bool {
+                true
+            }
+            fn close(&mut self) {}
+        }
+
+        struct CountingConnector {
+            interrupt_calls: Arc<AtomicUsize>,
+        }
+
+        impl SessionConnector for CountingConnector {
+            fn open(
+                &self,
+                _timeout: Duration,
+                _cancellation: Option<&Cancellation>,
+            ) -> TransportResult<Box<dyn SessionTransport>> {
+                Ok(Box::new(CountingSession {
+                    interrupt_calls: Arc::clone(&self.interrupt_calls),
+                }))
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = StorageV2Client::with_connector(
+            ClientConfig::new("127.0.0.1", 1, b"01234567890123456789012345678901", 1, None),
+            Arc::new(CountingConnector {
+                interrupt_calls: Arc::clone(&calls),
+            }),
+        );
+
+        let _ = client.query("record.get", None, None, None).unwrap();
+        let _ = client.query("record.get", None, None, None).unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "non-cancelled RPC must not call interrupt_handle() (dup/close)"
+        );
+
+        let cancel = Cancellation::new();
+        let _ = client
+            .query("record.get", None, None, Some(&cancel))
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "cancelled-capable RPC must still bind interrupt_handle()"
+        );
     }
 }

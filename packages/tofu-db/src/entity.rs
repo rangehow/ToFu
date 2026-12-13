@@ -997,10 +997,22 @@ impl DecodedPageCache {
     fn get(&self, id: BlockId) -> Option<Arc<RootNode>> {
         let entry = self.entries.get(&id)?;
         // This bit is only a cache replacement hint, never a publication fence.
-        entry
-            .referenced
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if !entry.referenced.load(std::sync::atomic::Ordering::Relaxed) {
+            entry
+                .referenced
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         Some(Arc::clone(&entry.node))
+    }
+
+    fn get_ref(&self, id: BlockId) -> Option<&RootNode> {
+        let entry = self.entries.get(&id)?;
+        if !entry.referenced.load(std::sync::atomic::Ordering::Relaxed) {
+            entry
+                .referenced
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(entry.node.as_ref())
     }
 
     fn insert(&mut self, id: BlockId, node: Arc<RootNode>, encoded_len: usize) -> bool {
@@ -3192,7 +3204,109 @@ impl<'a> Tree<'a> {
         let Some(root) = root else {
             return Ok(None);
         };
+        if let Some(cache) = self.page_cache {
+            let guard = if self.backend.is_cache_only() {
+                cache.try_read().ok().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::WouldBlock, "inline cache-only miss")
+                })?
+            } else {
+                let _waiting = crate::fsync_stats::StageTimer::diagnostic(
+                    crate::fsync_stats::STAGE_ENTITY_PAGE_CACHE_READ_WAIT,
+                );
+                cache
+                    .read()
+                    .map_err(|_| io::Error::other("entity page cache lock was poisoned"))?
+            };
+            if let Some(result) = Self::try_get_root_cached(&guard, root, key, 0)? {
+                return Ok(result);
+            }
+            drop(guard);
+            if self.backend.is_cache_only() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "inline cache-only miss",
+                ));
+            }
+        }
         self.get_root(root, key, 0)
+    }
+
+    /// Warm single-`RwLockReadGuard` root-to-leaf descent borrowing `&RootNode`
+    /// directly from the page cache with zero per-level lock/unlock and zero
+    /// `Arc` refcount churn. Returns `Ok(None)` on the first cache miss so the
+    /// caller drops the read guard before backend I/O and cache insertion.
+    fn try_get_root_cached(
+        cache: &DecodedPageCache,
+        root: BlockId,
+        key: &[u8],
+        directory_depth: usize,
+    ) -> io::Result<Option<Option<EntityValue>>> {
+        if directory_depth > MAX_TREE_DEPTH {
+            return Err(invalid_data("entity root directory exceeds maximum depth"));
+        }
+        let Some(node) = cache.get_ref(root) else {
+            return Ok(None);
+        };
+        match node {
+            RootNode::Page(page) => Self::try_get_page_cached(cache, page, key, 0),
+            RootNode::Directory(directory) => {
+                if let Some(base_root) = directory.base_root {
+                    let Some(found) =
+                        Self::try_get_root_cached(cache, base_root, key, directory_depth + 1)?
+                    else {
+                        return Ok(None);
+                    };
+                    if let Some(value) = found {
+                        return Ok(Some(Some(value)));
+                    }
+                }
+                let index = directory
+                    .mounts
+                    .partition_point(|mount| mount.start.as_slice() <= key);
+                let Some(mount) = index
+                    .checked_sub(1)
+                    .and_then(|index| directory.mounts.get(index))
+                else {
+                    return Ok(Some(None));
+                };
+                if key < mount.end.as_slice() {
+                    Self::try_get_root_cached(cache, mount.root, key, directory_depth + 1)
+                } else {
+                    Ok(Some(None))
+                }
+            }
+        }
+    }
+
+    fn try_get_page_cached<'b>(
+        cache: &'b DecodedPageCache,
+        mut page: &'b Page,
+        key: &[u8],
+        mut depth: usize,
+    ) -> io::Result<Option<Option<EntityValue>>> {
+        loop {
+            if depth > MAX_TREE_DEPTH {
+                return Err(invalid_data("entity tree exceeds maximum depth"));
+            }
+            match page {
+                Page::Leaf(leaf) => return Ok(Some(leaf.get(key))),
+                Page::Internal(internal) => {
+                    let index = internal.child_index_for(key);
+                    let Some(child) = cache.get_ref(internal.block_id_at(index)) else {
+                        return Ok(None);
+                    };
+                    match child {
+                        RootNode::Page(next) => {
+                            page = next;
+                            depth += 1;
+                        }
+                        RootNode::Directory(_) => {
+                            return Err(invalid_data("entity page magic mismatch"));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Sorted OCC probes share each root-to-leaf path and borrow values. A
@@ -5509,12 +5623,19 @@ impl EntityDatabase {
         let _retaining = crate::fsync_stats::StageTimer::diagnostic(
             crate::fsync_stats::STAGE_ENTITY_POINT_RETAIN,
         );
-        let witness = transaction
-            .point_witnesses
-            .entry(key.0.clone())
-            .or_insert_with(|| {
-                PointWitness::version_only(entity.as_ref().map(|value| value.version))
-            });
+        let witness = if needs_witness {
+            transaction
+                .point_witnesses
+                .entry(key.0.clone())
+                .or_insert_with(|| {
+                    PointWitness::version_only(entity.as_ref().map(|value| value.version))
+                })
+        } else {
+            transaction
+                .point_witnesses
+                .get_mut(key.encoded())
+                .expect("point witness checked above")
+        };
         if let Some(staged) = staged {
             return Ok(staged);
         }
@@ -6548,10 +6669,19 @@ impl EntityDatabase {
                 .write()
                 .map_err(|_| io::Error::other("entity overlay lock is poisoned"))?
                 .apply_delta(committed_sequence, delta);
-            self.overlay_trigger_bytes
+            let prev_bytes = self
+                .overlay_trigger_bytes
                 .fetch_add(delta_bytes, std::sync::atomic::Ordering::AcqRel);
-            self.overlay_trigger_entries
+            let prev_entries = self
+                .overlay_trigger_entries
                 .fetch_add(delta_entries, std::sync::atomic::Ordering::AcqRel);
+            if self.overlay_drain.driver_alive()
+                && (prev_entries.saturating_add(delta_entries)
+                    >= crate::entity_overlay::BACKGROUND_SOFT_ENTRIES
+                    || prev_bytes.saturating_add(delta_bytes) >= self.overlay_budget_bytes / 2)
+            {
+                self.overlay_drain.notify_drain_needed();
+            }
         }
         publication.finish(self);
         Ok(())

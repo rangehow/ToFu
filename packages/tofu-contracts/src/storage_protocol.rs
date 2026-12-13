@@ -115,18 +115,68 @@ pub struct Request {
     pub payload: Vec<u8>,
 }
 
-impl Request {
+/// Borrowed view of a [`Request`] for zero-copy wire framing without cloning `payload`,
+/// `operation`, or `command_id`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RequestRef<'a> {
+    pub correlation_id: [u8; 16],
+    pub deadline_unix_ms: u64,
+    pub owner_id: u64,
+    pub tenant_id: Option<u64>,
+    pub command_id: Option<&'a str>,
+    pub schema_id: u32,
+    pub operation: &'a str,
+    pub payload: &'a [u8],
+}
+
+impl<'a> RequestRef<'a> {
     pub fn validate(&self) -> io::Result<()> {
         validate_identifier(&self.correlation_id, "correlation ID")?;
         validate_identity(self.owner_id, self.tenant_id, self.schema_id)?;
         if self.deadline_unix_ms == 0 || self.payload.len() > MAX_PAYLOAD_BYTES {
             return Err(invalid_input("invalid storage.v2 request bound"));
         }
-        validate_text(&self.operation, MAX_OPERATION_BYTES, "operation")?;
-        if let Some(command_id) = &self.command_id {
+        validate_text(self.operation, MAX_OPERATION_BYTES, "operation")?;
+        if let Some(command_id) = self.command_id {
             validate_text(command_id, MAX_COMMAND_ID_BYTES, "command ID")?;
         }
         Ok(())
+    }
+
+    fn encode_header_into(&self, bytes: &mut impl FrameBodySink) {
+        put_map(bytes, 10);
+        put_field_uint(bytes, FIELD_KIND, KIND_REQUEST);
+        put_field_uint(bytes, FIELD_PROTOCOL_VERSION, PROTOCOL_VERSION as u64);
+        put_field_binary(bytes, FIELD_CORRELATION_ID, &self.correlation_id);
+        put_field_uint(bytes, FIELD_DEADLINE_UNIX_MS, self.deadline_unix_ms);
+        put_field_uint(bytes, FIELD_OWNER_ID, self.owner_id);
+        put_uint(bytes, FIELD_TENANT_ID);
+        put_optional_uint(bytes, self.tenant_id);
+        put_uint(bytes, FIELD_COMMAND_ID);
+        put_optional_string(bytes, self.command_id);
+        put_field_uint(bytes, FIELD_SCHEMA_ID, self.schema_id as u64);
+        put_field_string(bytes, FIELD_OPERATION, self.operation);
+        put_uint(bytes, FIELD_PAYLOAD);
+        put_binary_header(bytes, self.payload.len());
+    }
+}
+
+impl Request {
+    pub fn as_ref(&self) -> RequestRef<'_> {
+        RequestRef {
+            correlation_id: self.correlation_id,
+            deadline_unix_ms: self.deadline_unix_ms,
+            owner_id: self.owner_id,
+            tenant_id: self.tenant_id,
+            command_id: self.command_id.as_deref(),
+            schema_id: self.schema_id,
+            operation: &self.operation,
+            payload: &self.payload,
+        }
+    }
+
+    pub fn validate(&self) -> io::Result<()> {
+        self.as_ref().validate()
     }
 
     pub fn remaining_at(&self, now_unix_ms: u64) -> io::Result<std::time::Duration> {
@@ -162,6 +212,84 @@ pub struct BlobChunk {
     pub chunk_index: u32,
     pub final_chunk: bool,
     pub total_payload_bytes: u64,
+}
+
+/// Borrowed view of a [`BlobChunk`] for zero-copy vectored framing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlobChunkRef<'a> {
+    pub correlation_id: [u8; 16],
+    pub deadline_unix_ms: u64,
+    pub owner_id: u64,
+    pub tenant_id: Option<u64>,
+    pub command_id: Option<&'a str>,
+    pub schema_id: u32,
+    pub payload: &'a [u8],
+    pub stream_id: [u8; 16],
+    pub chunk_index: u32,
+    pub final_chunk: bool,
+    pub total_payload_bytes: u64,
+}
+
+impl<'a> BlobChunkRef<'a> {
+    pub fn validate(&self) -> io::Result<()> {
+        validate_identifier(&self.correlation_id, "correlation ID")?;
+        validate_identifier(&self.stream_id, "stream ID")?;
+        validate_identity(self.owner_id, self.tenant_id, self.schema_id)?;
+        if self.deadline_unix_ms == 0
+            || self.payload.is_empty()
+            || self.payload.len() > MAX_BLOB_CHUNK_BYTES
+            || self.total_payload_bytes == 0
+            || self.payload.len() as u64 > self.total_payload_bytes
+        {
+            return Err(invalid_input("invalid storage.v2 blob chunk bound"));
+        }
+        if let Some(command_id) = self.command_id {
+            validate_text(command_id, MAX_COMMAND_ID_BYTES, "command ID")?;
+        }
+        Ok(())
+    }
+
+    fn encode_pre_payload(&self, bytes: &mut impl FrameBodySink) {
+        put_map(bytes, 13);
+        put_field_uint(bytes, FIELD_KIND, KIND_BLOB_CHUNK);
+        put_field_uint(bytes, FIELD_PROTOCOL_VERSION, PROTOCOL_VERSION as u64);
+        put_field_binary(bytes, FIELD_CORRELATION_ID, &self.correlation_id);
+        put_field_uint(bytes, FIELD_DEADLINE_UNIX_MS, self.deadline_unix_ms);
+        put_field_uint(bytes, FIELD_OWNER_ID, self.owner_id);
+        put_uint(bytes, FIELD_TENANT_ID);
+        put_optional_uint(bytes, self.tenant_id);
+        put_uint(bytes, FIELD_COMMAND_ID);
+        put_optional_string(bytes, self.command_id);
+        put_field_uint(bytes, FIELD_SCHEMA_ID, self.schema_id as u64);
+        put_uint(bytes, FIELD_PAYLOAD);
+        put_binary_header(bytes, self.payload.len());
+    }
+
+    fn encode_post_payload(&self, bytes: &mut impl FrameBodySink) {
+        put_field_binary(bytes, FIELD_STREAM_ID, &self.stream_id);
+        put_field_uint(bytes, FIELD_CHUNK_INDEX, self.chunk_index as u64);
+        put_uint(bytes, FIELD_FINAL);
+        put_bool(bytes, self.final_chunk);
+        put_field_uint(bytes, FIELD_TOTAL_PAYLOAD_BYTES, self.total_payload_bytes);
+    }
+}
+
+impl BlobChunk {
+    fn as_ref(&self) -> BlobChunkRef<'_> {
+        BlobChunkRef {
+            correlation_id: self.correlation_id,
+            deadline_unix_ms: self.deadline_unix_ms,
+            owner_id: self.owner_id,
+            tenant_id: self.tenant_id,
+            command_id: self.command_id.as_deref(),
+            schema_id: self.schema_id,
+            payload: &self.payload,
+            stream_id: self.stream_id,
+            chunk_index: self.chunk_index,
+            final_chunk: self.final_chunk,
+            total_payload_bytes: self.total_payload_bytes,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -264,20 +392,7 @@ impl Message {
                 }
             }
             Self::BlobChunk(message) => {
-                validate_identifier(&message.correlation_id, "correlation ID")?;
-                validate_identifier(&message.stream_id, "stream ID")?;
-                validate_identity(message.owner_id, message.tenant_id, message.schema_id)?;
-                if message.deadline_unix_ms == 0
-                    || message.payload.is_empty()
-                    || message.payload.len() > MAX_BLOB_CHUNK_BYTES
-                    || message.total_payload_bytes == 0
-                    || message.payload.len() as u64 > message.total_payload_bytes
-                {
-                    return Err(invalid_input("invalid storage.v2 blob chunk bound"));
-                }
-                if let Some(command_id) = &message.command_id {
-                    validate_text(command_id, MAX_COMMAND_ID_BYTES, "command ID")?;
-                }
+                message.as_ref().validate()?;
             }
             Self::ResponseChunk(message) => {
                 validate_identifier(&message.correlation_id, "correlation ID")?;
@@ -320,19 +435,9 @@ impl Message {
                 put_field_binary(bytes, FIELD_AUTH_TOKEN, &message.auth_token);
             }
             Self::Request(message) => {
-                put_map(bytes, 10);
-                put_field_uint(bytes, FIELD_KIND, KIND_REQUEST);
-                put_field_uint(bytes, FIELD_PROTOCOL_VERSION, PROTOCOL_VERSION as u64);
-                put_field_binary(bytes, FIELD_CORRELATION_ID, &message.correlation_id);
-                put_field_uint(bytes, FIELD_DEADLINE_UNIX_MS, message.deadline_unix_ms);
-                put_field_uint(bytes, FIELD_OWNER_ID, message.owner_id);
-                put_uint(bytes, FIELD_TENANT_ID);
-                put_optional_uint(bytes, message.tenant_id);
-                put_uint(bytes, FIELD_COMMAND_ID);
-                put_optional_string(bytes, message.command_id.as_deref());
-                put_field_uint(bytes, FIELD_SCHEMA_ID, message.schema_id as u64);
-                put_field_string(bytes, FIELD_OPERATION, &message.operation);
-                put_field_binary(bytes, FIELD_PAYLOAD, &message.payload);
+                let req = message.as_ref();
+                req.encode_header_into(bytes);
+                bytes.extend_from_slice(req.payload);
             }
             Self::Response(message) => {
                 put_map(bytes, 9);
@@ -350,27 +455,10 @@ impl Message {
                 put_bool(bytes, message.retryable);
             }
             Self::BlobChunk(message) => {
-                put_map(bytes, 13);
-                put_field_uint(bytes, FIELD_KIND, KIND_BLOB_CHUNK);
-                put_field_uint(bytes, FIELD_PROTOCOL_VERSION, PROTOCOL_VERSION as u64);
-                put_field_binary(bytes, FIELD_CORRELATION_ID, &message.correlation_id);
-                put_field_uint(bytes, FIELD_DEADLINE_UNIX_MS, message.deadline_unix_ms);
-                put_field_uint(bytes, FIELD_OWNER_ID, message.owner_id);
-                put_uint(bytes, FIELD_TENANT_ID);
-                put_optional_uint(bytes, message.tenant_id);
-                put_uint(bytes, FIELD_COMMAND_ID);
-                put_optional_string(bytes, message.command_id.as_deref());
-                put_field_uint(bytes, FIELD_SCHEMA_ID, message.schema_id as u64);
-                put_field_binary(bytes, FIELD_PAYLOAD, &message.payload);
-                put_field_binary(bytes, FIELD_STREAM_ID, &message.stream_id);
-                put_field_uint(bytes, FIELD_CHUNK_INDEX, message.chunk_index as u64);
-                put_uint(bytes, FIELD_FINAL);
-                put_bool(bytes, message.final_chunk);
-                put_field_uint(
-                    bytes,
-                    FIELD_TOTAL_PAYLOAD_BYTES,
-                    message.total_payload_bytes,
-                );
+                let chunk = message.as_ref();
+                chunk.encode_pre_payload(bytes);
+                bytes.extend_from_slice(chunk.payload);
+                chunk.encode_post_payload(bytes);
             }
             Self::ResponseChunk(message) => {
                 put_map(bytes, 8);
@@ -610,6 +698,172 @@ impl FrameBodySink for FileFrameSink<'_> {
     }
 }
 
+fn write_all_vectored(writer: &mut impl Write, parts: [&[u8]; 3]) -> io::Result<usize> {
+    let total: usize = parts.iter().map(|part| part.len()).sum();
+    let mut first = 0;
+    let mut offset = 0;
+    let mut sent = 0;
+    while first < parts.len() {
+        while first < parts.len() && offset == parts[first].len() {
+            first += 1;
+            offset = 0;
+        }
+        if first == parts.len() {
+            break;
+        }
+        let mut buffers = [IoSlice::new(&[]), IoSlice::new(&[]), IoSlice::new(&[])];
+        let mut count = 0;
+        for (index, part) in parts.iter().enumerate().skip(first) {
+            let slice = if index == first {
+                &part[offset..]
+            } else {
+                part
+            };
+            if !slice.is_empty() {
+                buffers[count] = IoSlice::new(slice);
+                count += 1;
+            }
+        }
+        let mut written = match writer.write_vectored(&buffers[..count]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "storage.v2 frame write made no progress",
+                ))
+            }
+            Ok(written) if written <= total - sent => written,
+            Ok(_) => return Err(invalid("storage.v2 frame write overran")),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        sent += written;
+        while written > 0 {
+            let remaining = parts[first].len() - offset;
+            if written < remaining {
+                offset += written;
+                break;
+            }
+            written -= remaining;
+            first += 1;
+            offset = 0;
+        }
+    }
+    Ok(total)
+}
+
+struct ScratchZeroizeGuard<'a> {
+    scratch: &'a mut Vec<u8>,
+    secret_class: bool,
+}
+
+impl Drop for ScratchZeroizeGuard<'_> {
+    fn drop(&mut self) {
+        if self.secret_class {
+            self.scratch.zeroize();
+        }
+    }
+}
+
+/// Write a [`RequestRef`] frame directly to `writer` without copying `request.payload`.
+///
+/// Uses `scratch` exclusively for the fixed-bound frame prefix and MessagePack header
+/// (never the variable-length payload), computes a streaming CRC32C across header and
+/// payload, and submits `[prefix+header, payload, checksum]` in a single vectored write.
+pub fn write_request_frame(
+    writer: &mut impl Write,
+    request: &RequestRef<'_>,
+    scratch: &mut Vec<u8>,
+) -> io::Result<usize> {
+    request.validate()?;
+    let guard = ScratchZeroizeGuard {
+        scratch,
+        secret_class: is_secret_class_operation(request.operation),
+    };
+    guard.scratch.clear();
+    guard.scratch.extend_from_slice(&[0_u8; 4]);
+    request.encode_header_into(guard.scratch);
+    let header_len = guard.scratch.len() - 4;
+    let body_length = header_len
+        .checked_add(request.payload.len())
+        .ok_or_else(|| invalid_input("storage.v2 frame body exceeds 8 MiB"))?;
+    if body_length > MAX_FRAME_BODY_BYTES {
+        return Err(invalid_input("storage.v2 frame body exceeds 8 MiB"));
+    }
+    let length = u32::try_from(body_length).map_err(|_| invalid_input("frame length overflow"))?;
+    guard.scratch[..4].copy_from_slice(&length.to_be_bytes());
+    let crc = crc32c::crc32c_append(crc32c::crc32c(&guard.scratch[4..]), request.payload);
+    let checksum = crc.to_be_bytes();
+    write_all_vectored(
+        writer,
+        [guard.scratch.as_slice(), request.payload, &checksum],
+    )
+}
+
+/// Write a [`BlobChunkRef`] frame directly to `writer` without copying `chunk.payload`.
+///
+/// Uses `scratch` exclusively for the bounded pre-payload header, post-payload trailer,
+/// and checksum, submitting `[prefix+pre_header, payload, post_trailer+checksum]` in one
+/// vectored write.
+pub fn write_blob_chunk_frame(
+    writer: &mut impl Write,
+    chunk: &BlobChunkRef<'_>,
+    scratch: &mut Vec<u8>,
+) -> io::Result<usize> {
+    chunk.validate()?;
+    scratch.clear();
+    scratch.extend_from_slice(&[0_u8; 4]);
+    chunk.encode_pre_payload(scratch);
+    let pre_end = scratch.len();
+    chunk.encode_post_payload(scratch);
+    let post_end = scratch.len();
+    let body_length = (pre_end - 4)
+        .checked_add(chunk.payload.len())
+        .and_then(|len| len.checked_add(post_end - pre_end))
+        .ok_or_else(|| invalid_input("storage.v2 frame body exceeds 8 MiB"))?;
+    if body_length > MAX_FRAME_BODY_BYTES {
+        return Err(invalid_input("storage.v2 frame body exceeds 8 MiB"));
+    }
+    let length = u32::try_from(body_length).map_err(|_| invalid_input("frame length overflow"))?;
+    scratch[..4].copy_from_slice(&length.to_be_bytes());
+    let crc = crc32c::crc32c(&scratch[4..pre_end]);
+    let crc = crc32c::crc32c_append(crc, chunk.payload);
+    let crc = crc32c::crc32c_append(crc, &scratch[pre_end..post_end]);
+    scratch.extend_from_slice(&crc.to_be_bytes());
+    write_all_vectored(
+        writer,
+        [&scratch[..pre_end], chunk.payload, &scratch[pre_end..]],
+    )
+}
+
+/// Append a complete framed [`RequestRef`] (`length || body || crc32c`) directly into `out`,
+/// avoiding intermediate `Request` and frame-body allocations when pipelining multiple reads.
+pub fn encode_request_frame_into(out: &mut Vec<u8>, request: &RequestRef<'_>) -> io::Result<usize> {
+    request.validate()?;
+    let start = out.len();
+    out.extend_from_slice(&[0_u8; 4]);
+    request.encode_header_into(out);
+    let header_len = out.len() - start - 4;
+    let body_length = header_len
+        .checked_add(request.payload.len())
+        .ok_or_else(|| {
+            out.truncate(start);
+            invalid_input("storage.v2 frame body exceeds 8 MiB")
+        })?;
+    if body_length > MAX_FRAME_BODY_BYTES {
+        out.truncate(start);
+        return Err(invalid_input("storage.v2 frame body exceeds 8 MiB"));
+    }
+    let length = u32::try_from(body_length).map_err(|_| {
+        out.truncate(start);
+        invalid_input("frame length overflow")
+    })?;
+    out.extend_from_slice(request.payload);
+    out[start..start + 4].copy_from_slice(&length.to_be_bytes());
+    let checksum = crc32c::crc32c(&out[start + 4..]).to_be_bytes();
+    out.extend_from_slice(&checksum);
+    Ok(8 + body_length)
+}
+
 pub fn write_frame(writer: &mut impl Write, message: &Message) -> io::Result<usize> {
     write_frame_with_admission(writer, message, |_| Ok(()))
 }
@@ -660,45 +914,7 @@ pub fn write_frame_with_buffer_plan<G>(
     // tiny writes can strand a healthy peer behind Nagle/delayed ACK until
     // its unchanged mid-frame deadline. Generic writers may still write one
     // slice at a time; short writes advance across all three exact boundaries.
-    let parts: [&[u8]; 3] = [&prefix, &body, &checksum];
-    let mut first = 0;
-    let mut offset = 0;
-    let mut sent = 0;
-    let total = 8 + body.len();
-    while first < parts.len() {
-        let mut buffers = [IoSlice::new(&[]), IoSlice::new(&[]), IoSlice::new(&[])];
-        for (index, part) in parts.iter().enumerate().skip(first) {
-            buffers[index - first] = IoSlice::new(if index == first {
-                &part[offset..]
-            } else {
-                part
-            });
-        }
-        let mut written = match writer.write_vectored(&buffers[..parts.len() - first]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "storage.v2 frame write made no progress",
-                ))
-            }
-            Ok(written) if written <= total - sent => written,
-            Ok(_) => return Err(invalid("storage.v2 frame write overran")),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-        sent += written;
-        while written > 0 {
-            let remaining = parts[first].len() - offset;
-            if written < remaining {
-                offset += written;
-                break;
-            }
-            written -= remaining;
-            first += 1;
-            offset = 0;
-        }
-    }
-    Ok(8 + body.len())
+    write_all_vectored(writer, [&prefix, &body, &checksum])
 }
 
 pub fn read_frame(reader: &mut impl Read) -> io::Result<Message> {
@@ -916,16 +1132,20 @@ fn put_uint(bytes: &mut impl FrameBodySink, value: u64) {
     }
 }
 
-fn put_binary(bytes: &mut impl FrameBodySink, value: &[u8]) {
-    if value.len() <= u8::MAX as usize {
-        bytes.extend_from_slice(&[0xc4, value.len() as u8]);
-    } else if value.len() <= u16::MAX as usize {
+fn put_binary_header(bytes: &mut impl FrameBodySink, length: usize) {
+    if length <= u8::MAX as usize {
+        bytes.extend_from_slice(&[0xc4, length as u8]);
+    } else if length <= u16::MAX as usize {
         bytes.push(0xc5);
-        bytes.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&(length as u16).to_be_bytes());
     } else {
         bytes.push(0xc6);
-        bytes.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&(length as u32).to_be_bytes());
     }
+}
+
+fn put_binary(bytes: &mut impl FrameBodySink, value: &[u8]) {
+    put_binary_header(bytes, value.len());
     bytes.extend_from_slice(value);
 }
 
@@ -2384,5 +2604,70 @@ mod tests {
         });
         assert_eq!(budget.metrics().in_flight_bytes, 0);
         assert_eq!(budget.metrics().in_flight_frames, 0);
+    }
+
+    #[test]
+    fn borrowed_request_and_blob_chunk_frames_match_owned_write_frame_byte_for_byte() {
+        let mut scratch = Vec::new();
+        for length in [0, 1, 31, 32, 255, 256, 65535, 65536] {
+            for (op, cmd) in [
+                ("record.get", None),
+                ("credential.put", Some("cmd-secret-1".to_owned())),
+            ] {
+                let req = Request {
+                    correlation_id: [0xAB; 16],
+                    deadline_unix_ms: 1_700_000_000_000,
+                    owner_id: 42,
+                    tenant_id: Some(7),
+                    command_id: cmd,
+                    schema_id: 3,
+                    operation: op.to_owned(),
+                    payload: vec![0x5A; length],
+                };
+                let mut owned_wire = Vec::new();
+                let owned_n = write_frame(&mut owned_wire, &Message::Request(req.clone())).unwrap();
+
+                let mut borrowed_wire = Vec::new();
+                let borrowed_n =
+                    write_request_frame(&mut borrowed_wire, &req.as_ref(), &mut scratch).unwrap();
+                assert_eq!(owned_n, borrowed_n);
+                assert_eq!(owned_wire, borrowed_wire);
+
+                let mut encoded_wire = Vec::new();
+                let encoded_n =
+                    encode_request_frame_into(&mut encoded_wire, &req.as_ref()).unwrap();
+                assert_eq!(owned_n, encoded_n);
+                assert_eq!(owned_wire, encoded_wire);
+
+                let decoded = read_frame(&mut borrowed_wire.as_slice()).unwrap();
+                assert_eq!(decoded, Message::Request(req));
+            }
+        }
+
+        for length in [1, 255, 256, 65535, 65536] {
+            let chunk = BlobChunk {
+                correlation_id: [0x11; 16],
+                deadline_unix_ms: 1_700_000_000_000,
+                owner_id: 42,
+                tenant_id: None,
+                command_id: Some("cmd-chunk".to_owned()),
+                schema_id: 3,
+                payload: vec![0x33; length],
+                stream_id: [0x22; 16],
+                chunk_index: 2,
+                final_chunk: true,
+                total_payload_bytes: length as u64,
+            };
+            let mut owned_wire = Vec::new();
+            let owned_n = write_frame(&mut owned_wire, &Message::BlobChunk(chunk.clone())).unwrap();
+
+            let mut borrowed_wire = Vec::new();
+            let borrowed_n =
+                write_blob_chunk_frame(&mut borrowed_wire, &chunk.as_ref(), &mut scratch).unwrap();
+            assert_eq!(owned_n, borrowed_n);
+            assert_eq!(owned_wire, borrowed_wire);
+            let decoded = read_frame(&mut borrowed_wire.as_slice()).unwrap();
+            assert_eq!(decoded, Message::BlobChunk(chunk));
+        }
     }
 }

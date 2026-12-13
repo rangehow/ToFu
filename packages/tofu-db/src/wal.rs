@@ -1552,8 +1552,47 @@ impl ActiveLog {
         )
     }
 
+    /// Read-only incremental delta walk starting from a previously verified
+    /// `(start_offset, previous_sequence, parent_hash)` boundary within the
+    /// same WAL generation, verifying every newly appended frame's framing,
+    /// CRC32C, sequence continuity, and BLAKE3 parent_hash chain without
+    /// re-reading already-shipped bytes.
+    pub(crate) fn scan_from_offset(
+        &mut self,
+        start_offset: u64,
+        previous_sequence: u64,
+        parent_hash: [u8; 32],
+        durable_sequence: u64,
+    ) -> io::Result<Recovery> {
+        let min_durable = durable_sequence.max(previous_sequence);
+        self.recover_from_offset_with_mode(
+            start_offset,
+            previous_sequence,
+            parent_hash,
+            min_durable,
+            false,
+        )
+    }
+
     fn recover_with_mode(
         &mut self,
+        checkpoint_sequence: u64,
+        checkpoint_hash: [u8; 32],
+        durable_sequence: u64,
+        truncate: bool,
+    ) -> io::Result<Recovery> {
+        self.recover_from_offset_with_mode(
+            0,
+            checkpoint_sequence,
+            checkpoint_hash,
+            durable_sequence,
+            truncate,
+        )
+    }
+
+    fn recover_from_offset_with_mode(
+        &mut self,
+        start_offset: u64,
         checkpoint_sequence: u64,
         checkpoint_hash: [u8; 32],
         durable_sequence: u64,
@@ -1568,9 +1607,14 @@ impl ActiveLog {
             self.sync_pending()?;
         }
         let file_len = self.file.len()?;
-        let mut reader = reader::buffered_reader(self.file.as_mut(), file_len);
+        if start_offset > file_len {
+            return Err(invalid_data(format!(
+                "WAL start offset {start_offset} exceeds file length {file_len}"
+            )));
+        }
+        let mut reader = reader::buffered_reader_from(self.file.as_mut(), start_offset, file_len);
         let mut frame = Vec::new();
-        let mut offset = 0_u64;
+        let mut offset = start_offset;
         let mut previous_sequence = checkpoint_sequence;
         let mut parent = checkpoint_hash;
         let mut records = Vec::new();

@@ -1025,6 +1025,9 @@ pub struct BlockStore {
     /// it once no reader holds it, so the published table and this spare
     /// alternate as the two allocations every derivation reuses.
     retired_catalog_locations: Mutex<Option<Arc<CatalogLocationTable>>>,
+    /// Event-driven wakeup callback registered by the maintenance drain driver
+    /// so catalog updates trigger location derivation without idle polling.
+    catalog_location_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pending: Mutex<PendingBlocks>,
     background_pack: Mutex<BackgroundPackSlots>,
     background_pack_signal: Condvar,
@@ -1936,6 +1939,7 @@ impl BlockStore {
             installed_payload_catalog_publication: AtomicU64::new(0),
             catalog_locations: RwLock::new(None),
             retired_catalog_locations: Mutex::new(None),
+            catalog_location_wake: Mutex::new(None),
             pending: Mutex::new(PendingBlocks::default()),
             background_pack: Mutex::new(BackgroundPackSlots::default()),
             background_pack_signal: Condvar::new(),
@@ -2037,6 +2041,7 @@ impl BlockStore {
             installed_payload_catalog_publication: AtomicU64::new(0),
             catalog_locations: RwLock::new(None),
             retired_catalog_locations: Mutex::new(None),
+            catalog_location_wake: Mutex::new(None),
             pending: Mutex::new(PendingBlocks::default()),
             background_pack: Mutex::new(BackgroundPackSlots::default()),
             background_pack_signal: Condvar::new(),
@@ -3559,6 +3564,32 @@ impl BlockStore {
         self.background_pack_revision.load(Ordering::Acquire)
     }
 
+    /// Whether a completed background pack is currently waiting for adoption.
+    pub(crate) fn has_completed_background_pack(&self) -> bool {
+        self.background_pack.lock().is_ok_and(|background| {
+            matches!(background.active, Some(BackgroundPack::Completed { .. }))
+        })
+    }
+
+    /// Registers an event-driven wakeup callback notified whenever a catalog
+    /// publication updates so catalog location derivation runs without idle polling.
+    pub(crate) fn set_catalog_location_wake(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut slot) = self.catalog_location_wake.lock() {
+            *slot = wake;
+        }
+    }
+
+    fn notify_catalog_location_wake(&self) {
+        let hook = self
+            .catalog_location_wake
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(wake) = hook {
+            wake();
+        }
+    }
+
     /// Signals new history work or shutdown. The revision changes under the
     /// wait mutex, so a notification between reservation and sleep is retained.
     pub(crate) fn wake_background_packer(&self) -> io::Result<()> {
@@ -3592,6 +3623,26 @@ impl BlockStore {
             .background_pack_signal
             .wait_timeout_while(background, timeout, |_| {
                 self.background_pack_revision() == observed
+            })
+            .map_err(|_| io::Error::other("background pack state poisoned"))?;
+        Ok(self.background_pack_revision() != observed)
+    }
+
+    /// Blocks event-driven until a background pack completes/changes or
+    /// `stopping` is set. Performs zero wakeups while idle.
+    pub(crate) fn wait_for_background_pack_change_until_stop(
+        &self,
+        observed: u64,
+        stopping: &AtomicBool,
+    ) -> io::Result<bool> {
+        let background = self
+            .background_pack
+            .lock()
+            .map_err(|_| io::Error::other("background pack state poisoned"))?;
+        let _background = self
+            .background_pack_signal
+            .wait_while(background, |_| {
+                !stopping.load(Ordering::Acquire) && self.background_pack_revision() == observed
             })
             .map_err(|_| io::Error::other("background pack state poisoned"))?;
         Ok(self.background_pack_revision() != observed)
@@ -4793,6 +4844,9 @@ impl BlockStore {
             if let Ok(mut retired) = self.retired_catalog_locations.lock() {
                 *retired = Some(replaced.table);
             }
+        }
+        if publication != installed {
+            self.notify_catalog_location_wake();
         }
         crate::engine_log::info(
             "catalog_locations",
@@ -6112,6 +6166,7 @@ impl BlockStore {
                     published.live_publication = publication;
                 }
             }
+            self.notify_catalog_location_wake();
         }
         // Coverage bookkeeping only; a poisoned lock fails every later probe.
         let replaced_meanwhile = match self.packed_filter.write() {

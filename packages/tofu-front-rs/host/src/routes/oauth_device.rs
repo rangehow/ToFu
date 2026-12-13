@@ -329,6 +329,7 @@ impl DeviceAttempt {
                 "codex",
                 &record_for_sync,
                 "tofu",
+                "device",
                 None,
                 false,
             )

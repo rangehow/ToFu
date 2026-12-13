@@ -151,6 +151,7 @@ the outstanding network operation, and the provider retry layer preserves the
 outcome of a delivered HTTP error without reopening the POST. Proxy credentials
 come from route admission. The adapter is ready for individual provider owners
 to compose, including operations with their own billing settlement.
+The resident `tofu-engine` (`packages/tofu-core-rs/src/engine/serve.rs`) also attaches `OutboundRouteService` directly to `HttpStreamingTransport` and `RoutedOAuthRefreshTransport` when no explicit `--proxy-url` override is supplied, supporting authenticated HTTP `CONNECT` and `SOCKS5h` proxies while keeping loopback and `NO_PROXY` / `proxy_bypass_domains` destinations direct and only failing over on pre-write connection-setup failures.
 Machine-egress listener registration remains a separate lifecycle operation.
 The callback and transport tests use only loopback TCP.
 Run the Rust test suite with

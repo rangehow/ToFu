@@ -78,13 +78,16 @@ pub fn classify_path(path: &str) -> &'static str {
     {
         return PATH_CLASS_PUBLISHED;
     }
-    let len = components.len();
-    if len >= 3 && components[len - 3] == "target" {
-        match components[len - 2].as_str() {
-            "release" => return PATH_CLASS_WORKSPACE_RELEASE,
-            "debug" => return PATH_CLASS_WORKSPACE_DEBUG,
-            _ => {}
-        }
+    // `target/release/<bin>`, and `target/debug/deps/<test-bin>`: the profile
+    // directory is what names the build, however deep the binary sits under it.
+    if let Some(profile) = components.windows(3).find_map(|window| {
+        (window[0] == "target" && (window[1] == "release" || window[1] == "debug"))
+            .then(|| window[1].as_str())
+    }) {
+        return match profile {
+            "release" => PATH_CLASS_WORKSPACE_RELEASE,
+            _ => PATH_CLASS_WORKSPACE_DEBUG,
+        };
     }
     PATH_CLASS_OTHER
 }
@@ -404,9 +407,11 @@ mod tests {
             PATH_CLASS_WORKSPACE_DEBUG
         );
         assert_eq!(
-            classify_path("/tmp/copied-tofu-manager"),
-            PATH_CLASS_OTHER
+            classify_path("/w/target/debug/deps/tofu_manager-916142f2"),
+            PATH_CLASS_WORKSPACE_DEBUG,
+            "a test binary sits under target/debug/deps and is still a debug build"
         );
+        assert_eq!(classify_path("/tmp/copied-tofu-manager"), PATH_CLASS_OTHER);
         assert_eq!(classify_path(""), PATH_CLASS_OTHER);
     }
 

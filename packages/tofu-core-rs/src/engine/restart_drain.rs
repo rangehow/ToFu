@@ -33,7 +33,7 @@
 
 use crate::engine::abort::PLANNED_RESTART;
 use crate::engine::resident::ActiveTurnRegistry;
-use crate::engine::stop_attribution::{RestartIdentity, StopAttribution};
+use crate::engine::stop_attribution::{RestartLookup, StopAttribution};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -227,9 +227,10 @@ impl Default for DrainBudget {
 pub struct RestartDrainReport {
     /// Which stop this drain served, as observed ([`StopKind::classify`]).
     pub stop: StopKind,
-    /// The restart that asked for this stop, as its supervisor recorded it —
-    /// `None` when nothing named it (`engine::stop_attribution`).
-    pub restart: Option<RestartIdentity>,
+    /// The restart that asked for this stop, as its supervisor recorded it — the
+    /// word [`RestartLookup::RecordMissing`] when nothing named it
+    /// (`engine::stop_attribution`).
+    pub restart: RestartLookup,
     /// The abort reason force-settled attempts carry ([`StopKind::reason`]).
     pub reason: String,
     /// New attempt admissions are closed for the rest of this process.
@@ -283,7 +284,7 @@ impl RestartDrainReport {
             "settlement": self.settlement(),
             "stop": self.stop.as_str(),
             "cause": self.reason,
-            "restart": self.restart.as_ref().map(RestartIdentity::to_json),
+            "restart": self.restart.to_json(),
             "attribution": self.attribution().map(|stop| stop.render()),
             "quiesced": self.quiesced,
             "runningAtStart": self.running_at_start,
@@ -346,7 +347,7 @@ pub fn drain_for_stop_with(
     registry: &Arc<ActiveTurnRegistry>,
     budget: DrainBudget,
     stop: StopKind,
-    restart: Option<RestartIdentity>,
+    restart: RestartLookup,
 ) -> RestartDrainReport {
     let started = Instant::now();
     registry.begin_quiesce();
@@ -402,13 +403,13 @@ pub fn drain_for_stop_with(
     report
 }
 
-/// [`drain_for_stop_with`] for a stop with no restart identity passed down.
+/// [`drain_for_stop_with`] for a stop no record named a restart for.
 pub fn drain_for_stop(
     registry: &Arc<ActiveTurnRegistry>,
     budget: DrainBudget,
     stop: StopKind,
 ) -> RestartDrainReport {
-    drain_for_stop_with(registry, budget, stop, None)
+    drain_for_stop_with(registry, budget, stop, RestartLookup::RecordMissing)
 }
 
 /// [`drain_for_stop`] for a supervisor's planned restart.
@@ -417,6 +418,23 @@ pub fn drain_for_planned_restart(
     budget: DrainBudget,
 ) -> RestartDrainReport {
     drain_for_stop(registry, budget, StopKind::PlannedRestart)
+}
+
+/// The restart identity a stop may name.
+///
+/// Only a stop this process observed as a supervisor's planned restart may name
+/// one. A person's stop, a loop that ended, or a stop a tool asked for must never
+/// borrow the identity of a restart that did not settle it, so for those stops
+/// `lookup` is not even consulted: a supervisor record that still carries the
+/// restart it performed a moment ago cannot leak onto a later stop.
+pub fn restart_identity_for_stop(
+    stop: StopKind,
+    lookup: impl FnOnce() -> RestartLookup,
+) -> RestartLookup {
+    match stop {
+        StopKind::PlannedRestart => lookup(),
+        StopKind::OperatorStop | StopKind::Unobserved => RestartLookup::NoRestart,
+    }
 }
 
 /// Settle the attempts a bounded drain could not observe unwinding, through the
@@ -474,6 +492,7 @@ mod tests {
     use crate::engine::abort::{post_loop_stop, stop_verdict, TurnStatus};
     use crate::engine::cancel::CancelToken;
     use crate::engine::resident::ActiveTurnRegistration;
+    use crate::engine::stop_attribution::RestartIdentity;
     use serde_json::json;
     use std::time::Duration;
 
@@ -592,7 +611,7 @@ mod tests {
     /// The identity a supervisor passed down reaches the attempt the drain
     /// force-settles: the attempt's own stamp carries the drain's cause, the
     /// restart that asked for it, and `forced: true`. Without the identity the
-    /// same stamp says `restart=not-passed` — the cause is never lost, and the
+    /// same stamp says why no restart is named — the cause is never lost, and the
     /// restart is never invented.
     #[test]
     fn the_restart_identity_reaches_the_attempt_the_drain_force_settles() {
@@ -616,10 +635,14 @@ mod tests {
             &registry,
             budget,
             StopKind::PlannedRestart,
-            Some(identity.clone()),
+            RestartLookup::Named(identity.clone()),
         );
         assert_eq!(report.force_settled, 1, "{report:?}");
-        assert_eq!(report.restart.as_ref(), Some(&identity), "{report:?}");
+        assert_eq!(
+            report.restart,
+            RestartLookup::Named(identity.clone()),
+            "{report:?}"
+        );
         attempt.join().unwrap();
 
         // Read back the way `execute_job` settles a delegated Worker: by task and
@@ -629,7 +652,7 @@ mod tests {
             .expect("the drain stamped this attempt");
         assert_eq!(stamped.cause, PLANNED_RESTART);
         assert!(stamped.forced, "the drain force-settled it at its deadline");
-        assert_eq!(stamped.restart.as_ref(), Some(&identity));
+        assert_eq!(stamped.restart_identity(), Some(&identity));
         assert_eq!(
             stamped.render(),
             "cancelled (planned_restart) by restart=restart-7 actor=restart cause=restart \
@@ -654,14 +677,14 @@ mod tests {
                 .with_settle_grace_s(1.0),
         );
         assert_eq!(report.force_settled, 1, "{report:?}");
-        assert_eq!(report.restart, None, "{report:?}");
+        assert_eq!(report.restart, RestartLookup::RecordMissing, "{report:?}");
         attempt.join().unwrap();
         let unnamed = registry
             .stop_attribution_for("task-unnamed", PLANNED_RESTART)
             .expect("the drain still names the cause");
         assert_eq!(
             unnamed.render(),
-            "cancelled (planned_restart) by restart=not-passed forced=true"
+            "cancelled (planned_restart) by restart=record-missing forced=true"
         );
     }
 

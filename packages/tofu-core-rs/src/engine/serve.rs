@@ -980,22 +980,22 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let wake_state = Arc::new((Mutex::new(false), Condvar::new()));
     let watch_wake = WatchWake::new(Arc::clone(&wake_state));
 
-    // The identity of the restart this stop belongs to, read from the record the
-    // supervisor that owns this process published for it (`--state-file`, which
-    // carries the manager's `lastRestart`). Nothing is derived from process
-    // evidence: when the supervisor recorded no restart, the attribution prints
-    // `restart=not-passed` rather than borrowing an identity.
+    // The identity of the restart this stop belongs to, read from the two records
+    // the supervisor publishes in the data root: the process record it published
+    // for this engine (`--state-file`, whose `managerPid`/`managerStartTime` this
+    // process verified at boot) and the supervisor's own state record beside it,
+    // where a restart is minted before it stops this engine. Nothing is derived
+    // from process evidence: when no record names a restart, the attribution
+    // prints why it does not (`restart=record-missing` / `restart=unverified`)
+    // rather than borrowing an identity.
     let stop_identity: Arc<
-        dyn Fn() -> Option<crate::engine::stop_attribution::RestartIdentity> + Send + Sync,
+        dyn Fn() -> crate::engine::stop_attribution::RestartLookup + Send + Sync,
     > = {
         let state_file = config.state_file.clone();
         let manager_pid = config.manager_pid;
         Arc::new(move || {
-            let path = state_file.as_ref()?;
-            let raw = fs::read_to_string(path).ok()?;
-            let record: Value = serde_json::from_str(&raw).ok()?;
-            crate::engine::stop_attribution::RestartIdentity::from_supervisor_record(
-                &record,
+            crate::engine::stop_attribution::RestartLookup::from_state_file(
+                state_file.as_deref(),
                 manager_pid,
             )
         })
@@ -1010,7 +1010,6 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         let stop_swarms = Arc::clone(&handler.swarms);
         let stop_browser = Arc::clone(&browser);
         let stop_channels = channel_stop.clone();
-        let stop_identity = Arc::clone(&stop_identity);
         Arc::new(move |reason: &str| {
             {
                 let mut slot = stop_reason.lock().unwrap_or_else(|e| e.into_inner());
@@ -1028,8 +1027,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             // cancelled: the attempts would still die, uncounted and unnamed.
             if !crate::engine::restart_drain::settles_through_the_drain(reason) {
                 // Every other stop cancels here, and each attempt it settles must
-                // still carry the stop's own cause and the restart its supervisor
-                // named (`engine::stop_attribution`), not an anonymous cancel.
+                // still carry the stop's own cause (`engine::stop_attribution`),
+                // not an anonymous cancel. This branch only runs for stops that are
+                // not the drain's planned restart, so no restart may be named for
+                // them: a person's stop is never credited to a restart.
                 let stop = crate::engine::restart_drain::StopKind::classify(
                     signals::stop_signal(),
                     Some(reason),
@@ -1037,7 +1038,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                 );
                 match crate::engine::stop_attribution::StopAttribution::new(
                     stop.reason(),
-                    stop_identity(),
+                    crate::engine::stop_attribution::RestartLookup::NoRestart,
                     false,
                 ) {
                     Some(attribution) => {
@@ -1504,8 +1505,13 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             .as_deref(),
         config.manager_fd.is_some(),
     );
-    let drain =
-        crate::engine::restart_drain::drain_for_stop_with(&registry, budget, stop, stop_identity());
+    // Only a stop this process observed as a supervisor's planned restart may
+    // name a restart (`engine::restart_drain::restart_identity_for_stop`): a
+    // person's stop, a loop that ended, or a stop a tool asked for must never
+    // borrow the identity of a restart that did not settle it — even when the
+    // supervisor's record still carries the restart it performed a moment ago.
+    let restart = crate::engine::restart_drain::restart_identity_for_stop(stop, || stop_identity());
+    let drain = crate::engine::restart_drain::drain_for_stop_with(&registry, budget, stop, restart);
     // Attempts whose loops outlived even the drain's settle grace are settled
     // through the drain's own accounting, not by an opaque cancel: they keep the
     // name of the stop they belong to and stay counted in `forceSettled`, and the

@@ -504,11 +504,16 @@ impl LifecycleManager {
             s.state.insert(
                 "lastRestart".into(),
                 json!({"source": source, "outcome": "started",
-                       // The identity of the restart in progress. The engine this
-                       // restart stops reads it from this record (`--state-file`)
-                       // and names it in every attempt the stop settles, so a
-                       // Worker's record says which restart ended it instead of
+                       // The identity of the restart in progress. It is persisted
+                       // here (below, before the old worker is stopped) because
+                       // this is the manager's own restart record: the engine this
+                       // restart stops reads it from `data/server-manager-state.json`
+                       // beside its `--state-file` and names it in every attempt the
+                       // stop settles (`tofu_core_rs::engine::stop_attribution`), so
+                       // a Worker's record says which restart ended it instead of
                        // leaving the settlement to be guessed from process evidence.
+                       // The engine only accepts it while `outcome` is one of
+                       // `RESTART_IN_PROGRESS`.",
                        "restartId": restart_identity(now()),
                        "cause": "restart", "startedAt": now(),
                        "requestedAt": requested_at.unwrap_or_else(now), "uncleanCloses": [],

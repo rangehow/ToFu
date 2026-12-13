@@ -22,7 +22,7 @@ use tofu_core_rs::engine::abort::{post_loop_stop, stop_verdict, PLANNED_RESTART}
 use tofu_core_rs::engine::cancel::CancelToken;
 use tofu_core_rs::engine::resident::{ActiveTurnRegistration, ActiveTurnRegistry};
 use tofu_core_rs::engine::restart_drain::{drain_for_planned_restart, DrainBudget};
-use tofu_core_rs::engine::stop_attribution::{RestartIdentity, StopAttribution};
+use tofu_core_rs::engine::stop_attribution::{RestartLookup, StopAttribution};
 
 fn registration(task: &str, cancel: &CancelToken) -> ActiveTurnRegistration {
     ActiveTurnRegistration {
@@ -123,6 +123,104 @@ fn a_planned_restart_names_itself_in_the_settlement_of_an_in_flight_attempt() {
     assert_eq!(durable["cause"], json!("planned_restart"));
     assert_eq!(durable["forceSettled"], json!(1));
     assert_eq!(durable["stillRunning"], json!(0));
+}
+
+/// A stop that is not a restart never names one — even when the supervisor's own
+/// record still carries the restart it performed a moment ago — and an attempt a
+/// tool cancelled keeps the tool's cause when the restart's cancel races it on
+/// the same attempt.
+#[test]
+fn a_stop_that_is_not_a_restart_never_borrows_the_restarts_identity() {
+    use tofu_core_rs::engine::restart_drain::{restart_identity_for_stop, StopKind};
+    use tofu_core_rs::engine::stop_attribution::RestartIdentity;
+
+    let named = || {
+        RestartLookup::Named(
+            RestartIdentity::from_last_restart(&json!({
+                "restartId": "restart-7",
+                "source": "restart",
+                "cause": "restart",
+            }))
+            .expect("the supervisor minted this restart"),
+        )
+    };
+
+    // (a) the gate: only a stop the process observed as a planned restart looks
+    //     for one. A stale supervisor record cannot leak onto a person's stop,
+    //     because the record is not even consulted.
+    let mut consulted = false;
+    assert_eq!(
+        restart_identity_for_stop(StopKind::PlannedRestart, || {
+            consulted = true;
+            named()
+        }),
+        named()
+    );
+    assert!(consulted, "a planned restart must look for its identity");
+    for stop in [StopKind::OperatorStop, StopKind::Unobserved] {
+        let mut consulted = false;
+        assert_eq!(
+            restart_identity_for_stop(stop, || {
+                consulted = true;
+                named()
+            }),
+            RestartLookup::NoRestart
+        );
+        assert!(
+            !consulted,
+            "{stop:?} must not consult a restart record at all"
+        );
+        let line = StopAttribution::new(stop.reason(), RestartLookup::NoRestart, false)
+            .expect("a classified stop has a closed-set cause")
+            .render();
+        assert!(line.contains("restart=none"), "{line}");
+        assert!(!line.contains("restart-7"), "{line}");
+    }
+
+    // (b) the race: a tool cancels one attempt, then the restart's cancel arrives
+    //     for the attempts still in flight. The first reason wins on the token,
+    //     and the attempt the tool cancelled is never re-labelled as the restart's.
+    let registry = ActiveTurnRegistry::new();
+    let (tool_cancel, tool_attempt) = spawn_running_attempt(&registry, "task-tool-cancel");
+    let (_restart_cancel, restart_attempt) =
+        spawn_running_attempt(&registry, "task-restart-cancel");
+    assert!(
+        registry.cancel_task("task-tool-cancel", "cancel_project_work"),
+        "the tool's cancel reached the attempt first"
+    );
+
+    // Exactly the order the drain uses: record the stop's attribution, then
+    // cancel everything still registered with it.
+    let attribution = StopAttribution::new(PLANNED_RESTART, named(), true).unwrap();
+    registry.record_stop_attribution(&attribution);
+    registry.cancel_all_for_stop(&attribution);
+
+    assert_eq!(
+        tool_cancel.reason().as_deref(),
+        Some("cancel_project_work"),
+        "the tool's cause is the attempt's own cause"
+    );
+    assert_eq!(
+        registry.stop_attribution_for("task-tool-cancel", "cancel_project_work"),
+        None,
+        "a tool-cancelled attempt must not borrow the restart's identity"
+    );
+    assert_eq!(
+        registry
+            .stop_attribution_for("task-restart-cancel", PLANNED_RESTART)
+            .expect("the restart cancelled this attempt")
+            .render(),
+        "cancelled (planned_restart) by restart=restart-7 actor=restart cause=restart \
+         passed-by=supervisor_record forced=true"
+    );
+    assert_eq!(
+        tool_attempt.join().unwrap().as_deref(),
+        Some("cancel_project_work")
+    );
+    assert_eq!(
+        restart_attempt.join().unwrap().as_deref(),
+        Some(PLANNED_RESTART)
+    );
 }
 
 /// The shutdown step this change replaced: no quiesce, no wait, no count, one
@@ -233,17 +331,20 @@ fn write_record(path: &Path, record: &Value) {
     std::fs::write(path, serde_json::to_vec_pretty(record).unwrap()).unwrap();
 }
 
-/// The engine's own wiring for a stop's restart identity: read the record the
-/// engine publishes (`--state-file`) and name the restart the supervisor
-/// recorded for this process. Mirrors `engine::serve`'s `stop_identity`.
-fn engine_settlement_line(data_root: &Path, manager_pid: u32) -> String {
-    let record: Value = serde_json::from_str(
-        &std::fs::read_to_string(data_root.join("execution-service.json")).unwrap(),
+/// The engine's own wiring for a stop's restart identity: the same call
+/// `engine::serve`'s `stop_identity` makes, from the same `--state-file` and
+/// `--manager-pid`.
+fn engine_restart_lookup(data_root: &Path, manager_pid: u32) -> RestartLookup {
+    RestartLookup::from_state_file(
+        Some(&data_root.join("execution-service.json")),
+        Some(manager_pid),
     )
-    .unwrap();
+}
+
+fn engine_settlement_line(data_root: &Path, manager_pid: u32) -> String {
     StopAttribution::new(
         PLANNED_RESTART,
-        RestartIdentity::from_supervisor_record(&record, Some(manager_pid)),
+        engine_restart_lookup(data_root, manager_pid),
         true,
     )
     .expect("planned_restart is a stop cause")
@@ -274,9 +375,44 @@ fn the_settlement_of_an_attempt_a_restart_settled_names_that_restart() {
         line,
         format!(
             "cancelled (planned_restart) by restart={restart_id} actor=application-restart \
-             cause=restart forced=true passed-by=supervisor_record"
+             cause=restart passed-by=supervisor_record forced=true"
         ),
         "the settlement must name the restart the supervisor minted"
+    );
+
+    // The same two records, once the restart is over: a later stop must not
+    // credit the attempt to a restart that already finished.
+    write_record(
+        &data_root.join("server-manager-state.json"),
+        &manager_state_record(project, restart_id, "completed"),
+    );
+    assert_eq!(
+        engine_settlement_line(&data_root, manager_pid as u32),
+        "cancelled (planned_restart) by restart=unverified forced=true",
+        "a finished restart is not the restart stopping this process"
+    );
+
+    // No records at all: the engine says it looked and found nothing, instead of
+    // printing the old conclusion (`not-passed`).
+    let empty_root = scratch_data_root("restart-identity-absent");
+    assert_eq!(
+        engine_settlement_line(&empty_root, manager_pid as u32),
+        "cancelled (planned_restart) by restart=record-missing forced=true"
+    );
+    drop(std::fs::remove_dir_all(&empty_root));
+
+    // A record written by another manager is another restart: never borrowed.
+    write_record(
+        &data_root.join("server-manager-state.json"),
+        &manager_state_record(project, restart_id, "started"),
+    );
+    write_record(
+        &data_root.join("execution-service.json"),
+        &engine_state_record(manager_pid + 1, project),
+    );
+    assert_eq!(
+        engine_settlement_line(&data_root, manager_pid as u32),
+        "cancelled (planned_restart) by restart=unverified forced=true"
     );
     let _ = std::fs::remove_dir_all(&data_root);
 }

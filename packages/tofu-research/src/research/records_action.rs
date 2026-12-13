@@ -2801,3 +2801,295 @@ pub fn normalize_and_dedup_pending_receipts(
         .collect();
     merge_pending_receipt_rows(prior, &filtered)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direction_hash_is_deterministic_casefolded_and_collision_resistant() {
+        let h1 = research_direction_hash(&json!("  KV   Cache   Compression "));
+        let h2 = research_direction_hash(&json!("kv cache compression"));
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 32);
+        assert!(h1.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        // German sharp-s casefolding matches "ss"
+        assert_eq!(
+            research_direction_hash(&json!("Straße")),
+            research_direction_hash(&json!("STRASSE"))
+        );
+
+        // Distinct topics produce distinct hashes
+        let h_other = research_direction_hash(&json!("kv cache quantization"));
+        assert_ne!(h1, h_other);
+
+        // Empty / non-string yields empty string
+        assert_eq!(research_direction_hash(&json!("   ")), "");
+        assert_eq!(research_direction_hash(&json!(null)), "");
+
+        // Percent-encoded direction yields both raw and decoded lookup candidates
+        let cands = direction_read_candidates("KV%20Cache");
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0].1, "KV%20Cache");
+        assert_eq!(cands[1].1, "KV Cache");
+        assert_ne!(cands[0].0, cands[1].0);
+        assert!(direction_read_candidates("   ").is_empty());
+    }
+
+    #[test]
+    fn fold_research_artifacts_and_ideate_digest_project_stages_and_usage() {
+        let empty = fold_research_artifacts("Topic A", "en", &[]);
+        assert_eq!(empty["found"], false);
+        assert_eq!(empty["survey_md"], "");
+        assert_eq!(empty["accepted"], json!([]));
+
+        let rows = vec![
+            json!({
+                "report": "# Survey Report\nKey gaps",
+                "meta": {
+                    "kind": "survey",
+                    "open_gaps": {"gaps": [{"id": "g1", "statement": "Latency bound"}]},
+                    "usage": {"total_tokens": 120, "calls": 2},
+                    "harvest_usage": {"total_tokens": 80, "calls": 1}
+                }
+            }),
+            json!({
+                "meta": {
+                    "kind": "ideate",
+                    "accepted": [{"id": "i1", "title": "Spectral Routing", "core_mechanism": "MP threshold", "overall": 8.6}],
+                    "rejected": [{"id": "i2", "title": "Naive Prune"}],
+                    "threshold": 7.5,
+                    "gate_reached": "novelty",
+                    "degraded": 1,
+                    "degraded_reason": "rate_limit",
+                    "usage": {"total_tokens": 200, "calls": 3},
+                    "evaluation": {"score": 0.9, "usage": {"total_tokens": 50, "calls": 1}}
+                }
+            }),
+        ];
+        let folded = fold_research_artifacts("Topic A", "en", &rows);
+        assert_eq!(folded["found"], true);
+        assert_eq!(folded["survey_md"], "# Survey Report\nKey gaps");
+        assert_eq!(folded["accepted"].as_array().unwrap().len(), 1);
+        assert_eq!(folded["rejected"].as_array().unwrap().len(), 1);
+        assert_eq!(folded["threshold"], 7.5);
+        assert_eq!(folded["gate_reached"], "novelty");
+        assert_eq!(folded["degraded"], true);
+        assert_eq!(folded["degraded_reason"], "rate_limit");
+        assert_eq!(folded["evaluation"]["score"], 0.9);
+        assert!(folded["usage"].as_object().is_some_and(|u| !u.is_empty()));
+
+        let digest = ideate_digest(&folded);
+        assert!(digest.contains("# Auto-research ideas (1 accepted / 1 rejected)"));
+        assert!(digest.contains("## Spectral Routing"));
+        assert!(digest.contains("**Mechanism:** MP threshold"));
+        assert!(digest.contains("**Score:** 8.6"));
+
+        let empty_digest = ideate_digest(&json!({"accepted": [], "rejected": [{"id": "r1"}]}));
+        assert!(empty_digest.contains("_No idea cleared the gate._"));
+    }
+
+    #[test]
+    fn paper_projection_merge_and_literature_projection_preserve_status_and_filter_edges() {
+        let p = paper_projection(&json!({
+            "arxiv_id": "2501.00001",
+            "doi": "10.1000/abc",
+            "citation_count": 42,
+            "year": 2025,
+            "metadata_source": "openalex"
+        }));
+        assert_eq!(p["arxivId"], "2501.00001");
+        assert_eq!(p["paperId"], "doi:10.1000/abc");
+        assert_eq!(p["citationCount"], 42);
+        assert_eq!(p["year"], 2025);
+        assert_eq!(p["metadataSource"], "openalex");
+
+        let bad_year = paper_projection(&json!({"arxivId": "2501.00002", "year": 12000}));
+        assert_eq!(bad_year["year"], Value::Null);
+
+        let mut papers = Vec::new();
+        merge_paper(
+            &mut papers,
+            &json!({"paperId": "doi:10.1/a", "arxivId": "2501.00001", "status": "parsed", "title": "Orig"}),
+        )
+        .unwrap();
+        let merged = merge_paper(
+            &mut papers,
+            &json!({"arxivId": "2501.00001", "status": "discovered", "venue": "ICML"}),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(papers.len(), 1);
+        assert_eq!(merged["paperId"], "doi:10.1/a");
+        assert_eq!(merged["status"], "parsed");
+        assert_eq!(merged["venue"], "ICML");
+
+        assert_eq!(
+            merge_paper(&mut papers, &json!({"title": "No ID"})).unwrap(),
+            None
+        );
+
+        let mut full: Vec<Value> = (0..MAX_PAPERS)
+            .map(|i| json!({"paperId": format!("arxiv:2501.{i:05}"), "arxivId": format!("2501.{i:05}")}))
+            .collect();
+        let ceil_err = merge_paper(&mut full, &json!({"arxivId": "2599.99999"})).unwrap_err();
+        assert_eq!(ceil_err.message, "research paper record ceiling exceeded");
+
+        let lit = literature_projection(&json!({
+            "papers": [
+                {"arxivId": "2501.00001", "title": "P1"},
+                {"doi": "10.1/p2", "title": "P2"}
+            ],
+            "citation_edges": [
+                {"from": "arxiv:2501.00001", "to": "doi:10.1/p2", "relation": "cites"},
+                {"from": "arxiv:2501.00001", "to": "doi:10.1/p2", "relation": "cites"},
+                {"from": "arxiv:2501.00001", "to": "arxiv:2501.00001", "relation": "cites"},
+                {"from": "arxiv:2501.00001", "to": "missing", "relation": "cites"},
+                {"from": "arxiv:2501.00001", "to": "doi:10.1/p2", "relation": "mentions"}
+            ],
+            "source_statuses": [{"source": "arxiv", "status": "ok", "retrieved": -5}]
+        }))
+        .unwrap();
+        assert_eq!(lit["papers"][0]["status"], "discovered");
+        assert_eq!(lit["papers"][1]["status"], "metadata_only");
+        assert_eq!(lit["citation_edges"].as_array().unwrap().len(), 1);
+        assert_eq!(lit["source_statuses"][0]["retrieved"], 0);
+    }
+
+    #[test]
+    fn survey_failure_projection_error_text_and_recover_evidence_restore_state() {
+        let projected = survey_failure_projection(&json!([
+            {"batch": -1, "paper_ids": ["p1"], "error": "neg"},
+            {"batch": 200, "paper_ids": ["p1"], "error": "oob"},
+            {"batch": 3, "paper_ids": ["p1", 42, "p2"], "error": "timeout"},
+            {"batch": 4, "error": "missing ids"}
+        ]));
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0]["batch"], 3);
+        assert_eq!(projected[0]["paper_ids"], json!(["p1", "p2"]));
+        assert_eq!(projected[0]["error"], "timeout");
+
+        assert_eq!(
+            error_text(&json!({"message": "rate limited", "detail": "retry later"})),
+            "rate limited: retry later"
+        );
+        assert_eq!(
+            error_text(&json!({"message": "same", "detail": "same"})),
+            "same"
+        );
+        assert_eq!(
+            error_text(&json!({"kind": "network_error"})),
+            "network_error"
+        );
+        assert_eq!(error_text(&json!(false)), "");
+
+        let mut rec = json!({
+            "status": "error",
+            "papers": [{"arxivId": "2501.00001", "status": "parsed"}],
+            "research_progress": {"activity": "stage_failed", "stage": "survey"},
+            "checkpoint": {
+                "stages": {
+                    "harvest": {
+                        "artifact": {
+                            "discovery": {
+                                "papers": [
+                                    {"arxivId": "2501.00001", "title": "Paper One"},
+                                    {"arxivId": "2501.00002", "title": "Paper Two"}
+                                ],
+                                "citation_edges": [
+                                    {"from": "arxiv:2501.00001", "to": "arxiv:2501.00002", "relation": "cites"}
+                                ]
+                            }
+                        }
+                    },
+                    "survey": {
+                        "error": "upstream 503"
+                    }
+                }
+            }
+        });
+        recover_evidence(&mut rec).unwrap();
+        assert_eq!(rec["papers"].as_array().unwrap().len(), 2);
+        assert_eq!(rec["papers"][0]["status"], "parsed");
+        assert_eq!(rec["citation_edges"].as_array().unwrap().len(), 1);
+        assert_eq!(rec["failed_stage"], "survey");
+        assert_eq!(rec["error"], "upstream 503");
+    }
+
+    #[test]
+    fn sanitize_claims_visuals_merge_and_retain_completed_run_protect_provenance() {
+        let receipts = vec![json!({
+            "status": "done",
+            "artifact_ref": "art-from-receipt",
+            "execution_observation": {"state": "completed", "job_id": "job-77"},
+            "result_excerpt": "{\"nested\":[\"embedded-ref\"]}"
+        })];
+        let allowed: HashSet<String> = ["art-allowed".to_string()].into_iter().collect();
+
+        let claims = sanitize_claims(
+            &json!([
+                {"id": "c1", "status": "supported", "evidence_refs": ["art-from-receipt", "forged-ref", "job-77", "embedded-ref"]},
+                {"id": "c2", "status": "supported", "evidence_refs": ["forged-only"]}
+            ]),
+            &receipts,
+            &allowed,
+        );
+        assert_eq!(claims[0]["status"], "supported");
+        assert_eq!(
+            claims[0]["evidence_refs"],
+            json!(["art-from-receipt", "job-77", "embedded-ref"])
+        );
+        assert_eq!(claims[1]["status"], "draft");
+        assert_eq!(claims[1]["evidence_refs"], json!([]));
+
+        let visuals = sanitize_visuals(
+            &json!([
+                {"id": "v1", "status": "verified", "data_ref": "art-allowed", "script_ref": "forged", "output_ref": "art-from-receipt"},
+                {"id": "v2", "status": "generated", "output_ref": "forged"}
+            ]),
+            &receipts,
+            &allowed,
+        );
+        assert_eq!(visuals[0]["status"], "generated");
+        assert_eq!(visuals[0]["script_ref"], "");
+        assert_eq!(visuals[1]["status"], "planned");
+
+        let run1 = json!({
+            "id": "run-1",
+            "execution_status": "completed",
+            "scientific_outcome": "supported",
+            "tool_receipts": [{"status": "done", "result_digest": "a".repeat(64)}]
+        });
+        let run2_same_id_diff_result = json!({
+            "id": "run-1",
+            "execution_status": "completed",
+            "scientific_outcome": "refuted",
+            "tool_receipts": [{"status": "done", "result_digest": "b".repeat(64)}]
+        });
+        let ws = json!({"runs": [run1.clone()]});
+        let retained_same = retain_completed_run(&ws, &run1).unwrap();
+        assert_eq!(retained_same["id"], "run-1");
+        let retained_forked = retain_completed_run(&ws, &run2_same_id_diff_result).unwrap();
+        let forked_id = retained_forked["id"].as_str().unwrap();
+        assert!(forked_id.starts_with("run-"));
+        assert_ne!(forked_id, "run-1");
+
+        let merged = merge_by_id(
+            &json!([{"id": "c1", "text": "old"}]),
+            &json!([{"id": "c1", "text": "new"}, {"text": "unnamed"}]),
+            "claim",
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0]["text"], "new");
+        assert_eq!(merged[1]["id"], "claim-3");
+
+        let bound_args = merge_bound_arguments(
+            "run_exp",
+            "run_exp",
+            &json!({"epochs": 5}),
+            &[json!({"tool": "run_exp", "argument_defaults": {"epochs": 1, "seed": 42}})],
+        );
+        assert_eq!(bound_args, json!({"epochs": 5, "seed": 42}));
+    }
+}

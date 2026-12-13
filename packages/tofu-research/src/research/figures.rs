@@ -1831,13 +1831,77 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn multi_series_csv_renders_distinct_series_and_ci_bands() {
+    fn multi_series_csv_renders_exact_coordinates_ci_bounds_and_balanced_envs() {
         let csv = "method,tokens,acc,std\nBaseline,1,68.2,1.1\nBaseline,4,71.5,0.9\nOurs,1,74.1,0.7\nOurs,4,82.4,0.5\n";
         let tex = render_csv_auto_figure(csv, "x", "y").unwrap();
+        assert_eq!(tex.matches("\\begin{tikzpicture}").count(), 1);
+        assert_eq!(tex.matches("\\end{tikzpicture}").count(), 1);
+        assert_eq!(tex.matches("\\begin{axis}").count(), 1);
+        assert_eq!(tex.matches("\\end{axis}").count(), 1);
+        assert!(tex.contains("xlabel={tokens}"), "{tex}");
+        assert!(tex.contains("ylabel={acc}"), "{tex}");
+        // Exact central coordinates for both series
+        assert!(
+            tex.contains("(1,68.2)") && tex.contains("(4,71.5)"),
+            "{tex}"
+        );
+        assert!(
+            tex.contains("(1,74.1)") && tex.contains("(4,82.4)"),
+            "{tex}"
+        );
+        // Exact CI band upper/lower envelope points (y +/- std)
+        assert!(
+            tex.contains("(1,69.3)") && tex.contains("(1,67.1)"),
+            "{tex}"
+        );
+        assert!(
+            tex.contains("(4,82.9)") && tex.contains("(4,81.9)"),
+            "{tex}"
+        );
         assert!(tex.contains("fill between"), "{tex}");
         assert!(tex.contains("\\textbf{Ours}"), "{tex}");
         assert!(tex.contains("Baseline"), "{tex}");
         assert!(tex.contains("axis x line*=bottom"), "{tex}");
+
+        // 2-column categorical CSV falls back to bar chart with exact bar heights
+        let bar_csv = "method,score,err\nDense,71.2,0.4\nSparse,78.9,0.3\n";
+        let bar_tex = render_csv_auto_figure(bar_csv, "method", "score").unwrap();
+        assert!(bar_tex.contains("ybar"), "{bar_tex}");
+        assert!(
+            bar_tex.contains("(Dense,71.2)") || bar_tex.contains("71.2"),
+            "{bar_tex}"
+        );
+        assert!(bar_tex.contains("78.9"), "{bar_tex}");
+        assert!(render_csv_auto_figure("only_one_line", "x", "y").is_none());
+    }
+
+    #[test]
+    fn tex_escape_fmt_num_and_palette_invariants() {
+        assert_eq!(
+            tex_escape(r"100% of a_b & #1 $x^2$ ~ {k} \end"),
+            r"100\% of a\_b \& \#1 \$x\textasciicircum{}2\$ \textasciitilde{} \{k\} \textbackslash{}end"
+        );
+        assert_eq!(fmt_num(3.500, 3), "3.5");
+        assert_eq!(fmt_num(-0.0001, 2), "0");
+        assert_eq!(fmt_num(42.0, 0), "42");
+        assert_eq!(fmt_num(f64::NAN, 2), "0");
+        assert_eq!(fmt_num(f64::INFINITY, 2), "0");
+
+        assert_eq!(
+            PalettePreset::from_name(Some("okabe-ito")),
+            PalettePreset::OkabeIto
+        );
+        assert_eq!(
+            PalettePreset::from_name(Some("colorblind")),
+            PalettePreset::OkabeIto
+        );
+        assert_eq!(PalettePreset::from_name(None), PalettePreset::Editorial);
+        let standalone = wrap_standalone_tex(
+            r"\begin{tikzpicture}\end{tikzpicture}",
+            PalettePreset::OkabeIto,
+        );
+        assert!(standalone.contains("\\definecolor{tofuPrimary}{HTML}{0072B2}"));
+        assert!(standalone.contains("\\documentclass[border=5pt]{standalone}"));
     }
 
     #[test]
@@ -1904,27 +1968,73 @@ mod tests {
     }
 
     #[test]
-    fn paradigm_contrast_and_pipeline_diagrams_emit_valid_tikz() {
+    fn paradigm_contrast_and_pipeline_diagrams_escape_latex_and_preserve_tikz_structure() {
         let contrast = render_figure_spec_json(&json!({
             "kind": "paradigm_contrast",
-            "prior_title": "Standard Heuristic Pruning",
+            "prior_title": "Standard 50% Heuristic_Pruning",
             "prior_steps": [
-                {"title": "Dense Keys", "subtitle": "Full KV Cache"},
-                {"title": "Static Norm Score", "subtitle": "Ignores query shift"},
-                {"title": "Irreversible Eviction", "subtitle": "Bridge tokens lost"}
+                {"title": "Dense Keys", "subtitle": "Full KV & Cache"},
+                {"title": "Static Norm", "subtitle": "Ignores shift"},
+                {"title": "Eviction", "subtitle": "Bridge tokens lost"}
             ],
-            "failure_callout": "Fails under multi-hop query distribution shift",
-            "ours_title": "Spectral Conservation Routing (Ours)",
+            "failure_callout": "Fails on 100% multi_hop queries",
+            "ours_title": "Spectral Routing (Ours)",
             "ours_steps": [
-                {"title": "Query Stream", "subtitle": "Local covariance"},
-                {"title": "MP Spectral Edge", "subtitle": "Zero-param subspace"},
-                {"title": "Exact Whitening", "subtitle": "Bounded distortion"}
+                {"title": "Query Stream", "subtitle": "Local cov"},
+                {"title": "MP Edge", "subtitle": "Zero-param"},
+                {"title": "Whitening", "subtitle": "Bounded error"}
             ],
-            "invariant_callout": "Theorem 1: Recall distortion bounded by condition ratio"
+            "invariant_callout": "Recall >= 99% under #1 bound"
         }))
         .unwrap();
-        assert!(contrast.contains("\\begin{tikzpicture}"));
-        assert!(contrast.contains("on background layer"));
-        assert!(contrast.contains("badgeInv"));
+        assert_eq!(contrast.matches("\\begin{tikzpicture}").count(), 1);
+        assert_eq!(contrast.matches("\\end{tikzpicture}").count(), 1);
+        assert_eq!(
+            contrast
+                .matches("\\begin{scope}[on background layer]")
+                .count(),
+            1
+        );
+        assert_eq!(contrast.matches("\\end{scope}").count(), 1);
+        assert!(contrast.contains("badgeInv"), "{contrast}");
+        // Special LaTeX characters in titles/subtitles/callouts must be escaped
+        assert!(
+            contrast.contains(r"Standard 50\% Heuristic\_Pruning"),
+            "{contrast}"
+        );
+        assert!(contrast.contains(r"Full KV \& Cache"), "{contrast}");
+        assert!(contrast.contains(r"100\% multi\_hop"), "{contrast}");
+        assert!(contrast.contains(r"99\% under \#1 bound"), "{contrast}");
+
+        // Staged pipeline dispatch + error contracts
+        let pipeline = render_figure_spec_json(&json!({
+            "kind": "staged_pipeline",
+            "stages": [
+                {
+                    "stage_name": "Stage_1 & 2",
+                    "blocks": [{"title": "Ingest", "subtitle": "Parse 100%", "role": "input"}],
+                    "edge_label": "tokens"
+                },
+                {
+                    "stage_name": "Audit",
+                    "blocks": [{"title": "Verify", "subtitle": "Check #refs", "role": "output"}]
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(pipeline.matches("\\begin{tikzpicture}").count(), 1);
+        assert_eq!(pipeline.matches("\\end{tikzpicture}").count(), 1);
+        assert!(pipeline.contains(r"Stage\_1 \& 2"), "{pipeline}");
+        assert!(pipeline.contains(r"Parse 100\%"), "{pipeline}");
+        assert!(pipeline.contains(r"Check \#refs"), "{pipeline}");
+
+        assert_eq!(
+            render_figure_spec_json(&json!({})).unwrap_err(),
+            "figure spec missing 'kind'"
+        );
+        assert_eq!(
+            render_figure_spec_json(&json!({"kind": "pie"})).unwrap_err(),
+            "unsupported figure kind: pie"
+        );
     }
 }

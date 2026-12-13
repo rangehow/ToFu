@@ -180,4 +180,56 @@ describe('office scene', () => {
     expect(scene.documentCounts().reports).toBe(1);
     expect(actor(scene, 'worker-1')!.at).toBe('seat');
   });
+
+  it('uses beat-locked wake intervals once settled and drops to 0 during active motion', () => {
+    const scene = mount();
+    scene.update(officeWith(3), false);
+    // Let initial art reveal / screen fade settle.
+    run(scene, 2000);
+    // Active workers seated -> beat-locked wake (<= 125ms, > 0), not 60fps spinning.
+    const activeWake = scene.scene.nextWake(10_000, false);
+    expect(activeWake).toBeGreaterThan(0);
+    expect(activeWake).toBeLessThanOrEqual(125);
+    // All idle -> slower ambient wake (<= 250ms, > 0).
+    scene.update(officeWith(0), false);
+    run(scene, 25_000);
+    const idleWake = scene.scene.nextWake(40_000, false);
+    expect(idleWake).toBeGreaterThan(0);
+    expect(idleWake).toBeLessThanOrEqual(250);
+    // Popping a real "+¥" wage particle requests smooth frames (0) until finished.
+    scene.popWage('lead-tofu', 3.5);
+    expect(scene.scene.nextWake(40_000, false)).toBe(0);
+    run(scene, 2500);
+    expect(scene.scene.nextWake(43_000, false)).toBeGreaterThan(0);
+  });
+
+  it('exposes interactive office facilities and promotes double-tap on a person to live chat mode', () => {
+    const opened: unknown[] = [];
+    const scene = createWorldScene({
+      open: target => opened.push(target),
+      wake() {},
+      camera: createCamera(1280, 720),
+      fontFamily: 'sans-serif',
+      text: TEXT,
+      art: ART,
+    });
+    scene.setViewport(1920, 1000);
+    scene.update(officeWith(3), false);
+    run(scene, 1000);
+    const ids = new Set(scene.scene.targets().map(t => t.id));
+    expect(ids.has('facility:payroll')).toBe(true);
+    expect(ids.has('facility:owner-desk')).toBe(true);
+    expect(ids.has('facility:coffee-bar')).toBe(true);
+    expect(ids.has('facility:printer')).toBe(true);
+    expect(ids.has('facility:lounge')).toBe(true);
+
+    scene.scene.activate('facility:payroll', 'pointer');
+    expect(opened[0]).toEqual({ kind: 'facility', facility: 'payroll' });
+
+    // Single tap opens brief (default); immediate second tap opens docked live chat.
+    scene.scene.activate('lead-tofu', 'pointer');
+    scene.scene.activate('lead-tofu', 'pointer');
+    expect(opened[1]).toEqual({ kind: 'person', id: 'lead-tofu' });
+    expect(opened[2]).toEqual({ kind: 'person', id: 'lead-tofu', mode: 'chat' });
+  });
 });

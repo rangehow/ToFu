@@ -302,3 +302,133 @@ fn endpoint(
         native,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::{fixture_inventory, now};
+
+    #[test]
+    fn workspace_move_plan_revalidate_apply_reverse_and_ssh_pin_drift() {
+        let mut inv = fixture_inventory();
+        let ws_id = inv.workspaces[0].id.clone();
+        // Move "backend" alias (bound to backend-server:backend via SSH) to home:docs (local, writable).
+        let target_res = ResourceId::parse("docs").unwrap();
+        let planned =
+            WorkspaceMove::plan(&inv, &ws_id, Some("backend"), &target_res, true, now()).unwrap();
+        assert_eq!(planned.source.node.as_str(), "backend-server");
+        assert!(!planned.source.is_home_path());
+        assert!(!planned.source.uses_native_bridge());
+        assert!(planned.target.is_home_path());
+        assert_eq!(planned.after.node_id.as_str(), "home");
+        assert_eq!(planned.after.resource_id, target_res);
+
+        // Source SSH settings resolve cleanly until modified, then drift is rejected!
+        assert!(planned.source.ssh_access(&inv).unwrap().is_some());
+        assert_eq!(planned.revalidate(&inv, true, now()), Ok(()));
+
+        // Apply mutates config's workspaces list, and re-applying fails CAS conflict check.
+        let mut cfg = Map::new();
+        cfg.insert("workspaces".into(), json!(inv.workspaces));
+        planned.apply(&mut cfg).unwrap();
+        let err_repeat = planned.apply(&mut cfg).unwrap_err();
+        assert_eq!(err_repeat, "The workspace binding changed.");
+
+        // Reverse restores the original binding.
+        planned.reverse().apply(&mut cfg).unwrap();
+        let restored: Vec<DistributedWorkspace> = config_list(&cfg, "workspaces").unwrap();
+        assert_eq!(
+            restored[0]
+                .binding_for_alias("backend")
+                .unwrap()
+                .node_id
+                .as_str(),
+            "backend-server"
+        );
+
+        // Mutating SSH port invalidates pinned ssh_access and fails revalidate.
+        let be_idx = inv
+            .nodes
+            .iter()
+            .position(|n| n.id.as_str() == "backend-server")
+            .unwrap();
+        inv.nodes[be_idx].access[0].ssh.as_mut().unwrap().port = 2222;
+        assert!(planned
+            .source
+            .ssh_access(&inv)
+            .unwrap_err()
+            .contains("SSH connection changed"));
+        assert!(planned
+            .revalidate(&inv, true, now())
+            .unwrap_err()
+            .contains("changed during the move"));
+    }
+
+    #[test]
+    fn workspace_move_refuses_already_bound_readonly_and_overlapping_destinations() {
+        let inv = fixture_inventory();
+        let ws_id = inv.workspaces[0].id.clone();
+
+        // Already bound resource rejected.
+        let already = WorkspaceMove::plan(
+            &inv,
+            &ws_id,
+            Some("backend"),
+            &ResourceId::parse("frontend").unwrap(),
+            true,
+            now(),
+        )
+        .unwrap_err();
+        assert!(already.contains("does not already bind"));
+
+        // Destination lacking write grant rejected when copy=true (or ReadWrite binding).
+        let mut inv_ro_target = inv.clone();
+        let home_idx = inv_ro_target
+            .nodes
+            .iter()
+            .position(|n| n.id.as_str() == "home")
+            .unwrap();
+        inv_ro_target.nodes[home_idx].resources[0]
+            .workspace
+            .as_mut()
+            .unwrap()
+            .read_only = true;
+        let readonly = WorkspaceMove::plan(
+            &inv_ro_target,
+            &ws_id,
+            Some("backend"),
+            &ResourceId::parse("docs").unwrap(),
+            true,
+            now(),
+        )
+        .unwrap_err();
+        assert!(
+            readonly.contains("current write grant at its root"),
+            "unexpected error: {readonly}"
+        );
+
+        // Overlapping filesystem path (target nested inside source root on shared filesystem) is rejected.
+        let mut inv_overlap = inv.clone();
+        let home_idx = inv_overlap
+            .nodes
+            .iter()
+            .position(|n| n.id.as_str() == "home")
+            .unwrap();
+        let docs_root = inv_overlap.nodes[home_idx].resources[0]
+            .workspace
+            .as_mut()
+            .unwrap();
+        docs_root.filesystem_id = "fs-backend".into();
+        docs_root.root = crate::path::RootPath::parse("/srv/mirror/nested").unwrap();
+        let overlap = WorkspaceMove::plan(
+            &inv_overlap,
+            &ws_id,
+            Some("backend"),
+            &ResourceId::parse("docs").unwrap(),
+            true,
+            now(),
+        )
+        .unwrap_err();
+        assert_eq!(overlap, "The source and target workspace paths overlap.");
+    }
+}

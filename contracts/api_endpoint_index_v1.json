@@ -15259,6 +15259,28 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/router/office/payroll",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the owner's real daily project & staff payroll breakdown for the office",
+      "tags": [
+        "router"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "handler": "router_office_payroll_read",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/office_payroll.rs"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/router/owner-delegation",
       "transport": "http",
       "responseContract": "tofu.api/v4",

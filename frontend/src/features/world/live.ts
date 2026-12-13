@@ -26,16 +26,20 @@ import { apiTransport, type ApiTransport } from '../../api/transport';
 import { createEndpointPorts } from '../../api/endpoint-registry/ports';
 import { createProjectEndpoints } from '../../api/endpoint-registry/project';
 import { createFoldersEndpoints } from '../../api/endpoint-registry/folders';
+import { createActivityEndpoints } from '../../api/endpoint-registry/activity';
+import { createConversationsEndpoints } from '../../api/endpoint-registry/conversations';
 import { conversationSyncApi } from '../../api/conversation-sync.generated';
 import type { ProjectDispatchHistoryRow } from '../../api/project-dispatch.generated';
 import type {
   CoordinatorConversationPage, CoordinatorProgressState, CoordinatorReportState, LeadDeliverablePage,
 } from '../../api/project-coordination.generated';
+import type { BackgroundActivitySnapshot } from '../../background-activity-presentation';
 import { CONVERSATION_DOM_WINDOW_BATCH_TURNS } from '../../conversation/ui/surface-windowing';
 import { CONVERSATION_CATALOG_REFRESH_DELAY_MS } from '../../conversation/application/conversation-catalog-revision-gate';
 import { openQuestions, type OpenQuestion } from './attention';
 import { changedFacts, createFactStore, factsReplaceHints, type Fact, type FactFrame, type FactsView } from './facts';
 import type { TeamKind } from './model';
+import { localIsoDate, type OfficePayroll } from './payroll';
 
 const ROUTER_COLOR = '#d9b25f';
 const WATCHDOG_COLOR = '#5b7fa6';
@@ -63,10 +67,31 @@ export interface PushPort {
   connected(): boolean;
   onReconnect(listener: () => void): () => void;
 }
+export interface CatalogConversation {
+  id: string;
+  title: string;
+  updatedAt: number;
+  folderId: string | null;
+  projectPath: string;
+  coordinatorId: string;
+  busy: boolean;
+  messageCount: number;
+  model: string;
+}
 /** `loading`: the teams are still being discovered, or the first office facts read has not answered. */
 export interface LiveState {
   teams: LiveTeam[]; started: boolean; error: string; facts: FactsView | null; loading: boolean;
   factsStatus: 'loading' | 'ready' | 'cancelled' | 'error'; factsError: string;
+  /** Daily payroll projection (GET /api/v4/router/office/payroll). */
+  payroll?: OfficePayroll | null;
+  payrollStatus?: 'idle' | 'loading' | 'ready' | 'error' | 'unsupported';
+  payrollDate?: string;
+  /** Live background harness activity (GET /api/v4/activity/background). */
+  activity?: BackgroundActivitySnapshot | null;
+  /** Owner's recent conversations for the in-office Command Desk / Session Switcher. */
+  conversations?: ReadonlyArray<CatalogConversation>;
+  conversationsStatus?: 'idle' | 'loading' | 'ready' | 'error';
+  folders?: ReadonlyArray<{ id: string; name: string; color?: string; projectPath?: string; projectPaths?: string[] }>;
 }
 /** One conversation's deliverables projection (GET /api/v4/project/coordination/deliverables), and the project
  * channel's `lead_deliverable` hint naming the conversation that has a new one ('' after a push reconnect: any). */
@@ -77,6 +102,12 @@ export interface DeliverablesSource {
 export interface WorldLive {
   state: LiveState; start(): Promise<void>; refreshAll(): void; retryDiscovery(): void; stop(): void;
   cancelFacts(): void; retryFacts(): void;
+  /** Refresh daily payroll for `date` (YYYY-MM-DD) or local today when omitted. */
+  readPayroll?(date?: string): void;
+  /** Refresh live background swarms & shell commands. */
+  readActivity?(): void;
+  /** Refresh the owner's recent conversation catalog for the in-office Command Desk. */
+  readConversations?(): void;
   /** Absent where the office has no deliverables projection (a recorded fixture without one). */
   deliverables?: DeliverablesSource;
 }
@@ -119,13 +150,33 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   const ports = createEndpointPorts(transport, () => document.documentElement.lang || 'zh');
   const project = createProjectEndpoints(ports);
   const folders = createFoldersEndpoints(ports);
+  const hasPorts = typeof ports?.get === 'function';
+  const activityApi = hasPorts ? createActivityEndpoints(ports) : null;
+  const conversationsApi = hasPorts ? createConversationsEndpoints(ports) : null;
   const lifetime = new AbortController();
-  const state: LiveState = { teams: [], started: false, error: '', facts: null, loading: true,
-    factsStatus: 'loading', factsError: '' };
+  const state: LiveState = {
+    teams: [], started: false, error: '', facts: null, loading: true,
+    factsStatus: 'loading', factsError: '',
+    payroll: null, payrollStatus: 'idle', payrollDate: '',
+    activity: null,
+    conversations: [], conversationsStatus: 'idle',
+    folders: [],
+  };
   let discovering = true;
   let discoveryRunning = false;
   let factsUnanswered = true;
   let missed = false;
+  let payrollSupported = true;
+  let payrollInFlight = false;
+  let payrollAgain = false;
+  let payrollFlight: AbortController | null = null;
+  let payrollHintTimer = 0;
+  let activityInFlight = false;
+  let activityAgain = false;
+  let activityHintTimer = 0;
+  let conversationsLoaded = false;
+  let conversationsInFlight = false;
+  let conversationsAgain = false;
   // Owner questions come from the office facts' complete decision index, so the first screen does not read
   // one full conversation snapshot per lead just to find them. Only a server without that coverage falls
   // back to the tail reads; each question's own card reads its Turn when the owner opens it.
@@ -226,12 +277,152 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     if (home) hint(home, false);
   }
 
+  function readPayroll(date?: string) {
+    const requested = date !== undefined ? date.trim() : (state.payrollDate || '');
+    const dateChanged = requested !== (state.payrollDate || '');
+    if (dateChanged) {
+      state.payrollDate = requested;
+      payrollSupported = true;
+      payrollFlight?.abort();
+      payrollFlight = null;
+      payrollInFlight = false;
+      payrollAgain = false;
+    }
+    if (!payrollSupported || lifetime.signal.aborted || typeof project.routerOfficePayroll !== 'function') return;
+    if (payrollInFlight) { payrollAgain = true; return; }
+    const controller = new AbortController();
+    payrollFlight = controller;
+    payrollInFlight = true;
+    if (dateChanged || state.payrollStatus === 'idle' || state.payrollStatus === 'error') {
+      state.payrollStatus = 'loading';
+      onChange();
+    }
+    const valid = () => !lifetime.signal.aborted && payrollFlight === controller && !controller.signal.aborted;
+    void project.routerOfficePayroll(requested || undefined, controller.signal).then(data => {
+      if (!valid()) return;
+      state.payroll = data;
+      state.payrollStatus = 'ready';
+    }, (error: { status?: number }) => {
+      if (!valid()) return;
+      if (error?.status === 404) {
+        payrollSupported = false;
+        state.payrollStatus = 'unsupported';
+      } else {
+        state.payrollStatus = 'error';
+      }
+    }).finally(() => {
+      if (!valid()) return;
+      payrollFlight = null;
+      payrollInFlight = false;
+      onChange();
+      if (payrollAgain) { payrollAgain = false; readPayroll(); }
+    });
+  }
+
+  function schedulePayrollHint() {
+    if (!payrollSupported || document.hidden || lifetime.signal.aborted) return;
+    const viewing = state.payrollDate || '';
+    if (viewing && viewing !== localIsoDate(Date.now())) return;
+    if (payrollHintTimer) return;
+    payrollHintTimer = window.setTimeout(() => {
+      payrollHintTimer = 0;
+      readPayroll();
+    }, CONVERSATION_CATALOG_REFRESH_DELAY_MS);
+  }
+
+  function readActivity() {
+    if (lifetime.signal.aborted || typeof activityApi?.background !== 'function') return;
+    if (activityInFlight) { activityAgain = true; return; }
+    activityInFlight = true;
+    void activityApi.background().then(raw => {
+      if (lifetime.signal.aborted) return;
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        state.activity = raw as BackgroundActivitySnapshot;
+      }
+    }, () => {}).finally(() => {
+      activityInFlight = false;
+      if (lifetime.signal.aborted) return;
+      onChange();
+      if (activityAgain) { activityAgain = false; readActivity(); }
+    });
+  }
+
+  function scheduleActivityHint() {
+    if (document.hidden || lifetime.signal.aborted || activityHintTimer) return;
+    activityHintTimer = window.setTimeout(() => {
+      activityHintTimer = 0;
+      readActivity();
+    }, CONVERSATION_CATALOG_REFRESH_DELAY_MS);
+  }
+
+  function parseCatalogRow(raw: unknown): CatalogConversation | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const row = raw as Record<string, unknown>;
+    const id = typeof row.id === 'string' ? row.id.trim() : '';
+    if (!id) return null;
+    const settings = (row.settings && typeof row.settings === 'object' ? row.settings : {}) as Record<string, unknown>;
+    const projectPath = typeof settings.projectPath === 'string' && settings.projectPath.trim()
+      ? settings.projectPath.trim()
+      : Array.isArray(settings.projectPaths) && typeof settings.projectPaths[0] === 'string'
+        ? settings.projectPaths[0].trim()
+        : '';
+    return {
+      id,
+      title: typeof row.title === 'string' ? row.title.trim() : '',
+      updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : typeof row.updated_at === 'number' ? row.updated_at : 0,
+      folderId: typeof row.folderId === 'string' && row.folderId ? row.folderId : typeof settings.folderId === 'string' && settings.folderId ? settings.folderId : null,
+      projectPath,
+      coordinatorId: typeof settings.coordinatorId === 'string' ? settings.coordinatorId.trim() : '',
+      busy: row.busy === true,
+      messageCount: typeof row.msgCount === 'number' ? row.msgCount : typeof row.message_count === 'number' ? row.message_count : 0,
+      model: typeof settings.model === 'string' ? settings.model : typeof settings.preset === 'string' ? settings.preset : '',
+    };
+  }
+
+  function readConversations() {
+    if (lifetime.signal.aborted || typeof conversationsApi?.listPage !== 'function') return;
+    conversationsLoaded = true;
+    if (conversationsInFlight) { conversationsAgain = true; return; }
+    conversationsInFlight = true;
+    if (state.conversationsStatus === 'idle' || state.conversationsStatus === 'error') {
+      state.conversationsStatus = 'loading';
+      onChange();
+    }
+    void conversationsApi.listPage(0, '', 80).then(raw => {
+      if (lifetime.signal.aborted) return;
+      const items = Array.isArray((raw as { items?: unknown[] } | null)?.items)
+        ? (raw as { items: unknown[] }).items
+        : Array.isArray(raw) ? raw : null;
+      if (!items) {
+        state.conversationsStatus = 'error';
+        return;
+      }
+      const parsed: CatalogConversation[] = [];
+      for (const item of items) {
+        const row = parseCatalogRow(item);
+        if (row) parsed.push(row);
+      }
+      state.conversations = parsed;
+      state.conversationsStatus = 'ready';
+    }, () => {
+      if (!lifetime.signal.aborted) state.conversationsStatus = 'error';
+    }).finally(() => {
+      conversationsInFlight = false;
+      if (lifetime.signal.aborted) return;
+      onChange();
+      if (conversationsAgain) { conversationsAgain = false; readConversations(); }
+    });
+  }
+
   function onVisibility() {
     if (document.hidden) return;
     if (factsStale && !factsPaused) { factsStale = false; readFacts(); }
     if (!missed) return;
     missed = false;
     for (const team of state.teams) refreshTeam(team);
+    readActivity();
+    if (!state.payrollDate || state.payrollDate === localIsoDate(Date.now())) readPayroll();
+    if (conversationsLoaded) readConversations();
   }
 
   function readFacts(replace = false) {
@@ -335,9 +526,15 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     if (fact.fact === 'busy') {
       if (change === 'set' && !listed) refresh(team, 'team');
       if (fact.assignmentId && (change === 'cleared' || !knownRow(fact.assignmentId))) readRow(team, fact.assignmentId);
+      scheduleActivityHint();
+      if (change === 'cleared') schedulePayrollHint();
     } else if ((fact.fact === 'report' && fact.source === 'assignment_result') || fact.fact === 'document') {
       if (fact.assignmentId) readRow(team, fact.assignmentId);
-    } else if (fact.fact === 'report' && fact.source === 'coordinator_report') refresh(team, 'reports');
+      schedulePayrollHint();
+    } else if (fact.fact === 'report' && fact.source === 'coordinator_report') {
+      refresh(team, 'reports');
+      schedulePayrollHint();
+    }
     else if (fact.fact === 'decision') {
       if (!factsCoverDecisions()) refresh(team, 'questions');
     }
@@ -380,11 +577,17 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     document.addEventListener('visibilitychange', onVisibility);
     if (push) {
       releases.push(push.subscribe('notify', frame => {
-        if (frame?.type === 'conv_changed' && typeof frame.convId === 'string') route(frame.convId);
+        if (frame?.type === 'conv_changed' && typeof frame.convId === 'string') {
+          route(frame.convId);
+          schedulePayrollHint();
+          scheduleActivityHint();
+          if (conversationsLoaded && !document.hidden) readConversations();
+        }
       }));
       releases.push(push.subscribe('project', frame => {
         if (frame?.kind === 'lead_deliverable' && typeof frame.conversationId === 'string') {
           for (const listener of deliverableListeners) listener(frame.conversationId);
+          schedulePayrollHint();
           return;
         }
         const source: SourceName | null = frame?.kind === 'coordinator_report' ? 'reports'
@@ -402,12 +605,18 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
         // Frames may have been lost, and a restarted server may now have office facts.
         factsSupported = true;
         factsPaused = false; factsStale = false;
+        payrollSupported = true;
         readFacts(true);
+        readPayroll();
+        readActivity();
+        if (conversationsLoaded) readConversations();
         for (const team of state.teams) refreshTeam(team);
         for (const listener of deliverableListeners) listener('', 'reconnect');
       }));
     }
     readFacts();
+    readPayroll();
+    readActivity();
     await discover();
   }
 
@@ -441,6 +650,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       if (lifetime.signal.aborted) return;
       const candidates: Array<{ path: string; folder: FolderItem }> = [];
       const ordered = [...folderItems].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+      state.folders = ordered;
       for (const preferPrimary of [true, false]) for (const folder of ordered) {
         for (const path of folder.projectPaths || []) {
           if (seen.has(path) || (preferPrimary && folder.projectPath !== path)) continue;
@@ -468,8 +678,11 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
 
   return {
     state, start,
-    refreshAll: () => { for (const team of state.teams) refreshTeam(team); },
+    refreshAll: () => { for (const team of state.teams) refreshTeam(team); readPayroll(); readActivity(); if (conversationsLoaded) readConversations(); },
     retryDiscovery: () => { if (!discoveryRunning) void discover(); },
+    readPayroll,
+    readActivity,
+    readConversations,
     cancelFacts: () => {
       if (!factsFlight) return;
       factsFlight.abort(); factsFlight = null; factsInFlight = false; factsRecovering = false;
@@ -493,6 +706,9 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     },
     stop: () => {
       lifetime.abort(); factsFlight?.abort(); factsFlight = null;
+      payrollFlight?.abort(); payrollFlight = null;
+      if (payrollHintTimer) { window.clearTimeout(payrollHintTimer); payrollHintTimer = 0; }
+      if (activityHintTimer) { window.clearTimeout(activityHintTimer); activityHintTimer = 0; }
       deliverableListeners.clear();
       for (const release of releases.splice(0)) release();
       for (const entry of hinted.values()) window.clearTimeout(entry.timer);

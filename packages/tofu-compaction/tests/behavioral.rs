@@ -276,13 +276,58 @@ fn manual_plan_partitions_prefix_without_overlap_or_loss() {
 }
 
 #[test]
-fn manual_plan_survives_out_of_range_boundary() {
+fn manual_plan_clamps_out_of_range_and_zero_boundaries_with_message_preservation() {
+    // transcript(3, 10) layout: [0]=system, [1]=user0 (anchor), [2]=asst0,
+    // [3]=user1, [4]=asst1, [5]=user2, [6]=asst2.
     let msgs = transcript(3, 10);
-    // A stale boundary past the end must not panic the planner.
+    // A stale boundary past the end clamps to msgs.len() and partitions every
+    // message in [0, msgs.len()) across system_indices, anchor_idx, and old_indices.
     let plan = manual::assemble_manual_plan_indices(&msgs, usize::MAX, &HashSet::new());
-    assert!(plan.is_object());
-    let plan2 = manual::assemble_manual_plan_indices(&msgs, 0, &HashSet::new());
-    assert!(plan2.is_null() || plan2.is_object());
+    assert_eq!(plan["mode"], "turns");
+    assert_eq!(plan["boundary"], json!(msgs.len()));
+    assert_eq!(plan["system_end"], json!(1));
+    assert_eq!(plan["system_indices"], json!([0]));
+    assert_eq!(plan["anchor_idx"], json!(1));
+    assert_eq!(plan["old_indices"], json!([2, 3, 4, 5, 6]));
+    assert_eq!(plan["retained_user_indices"], json!([3, 5]));
+    assert_eq!(plan["intra_folds"], json!([]));
+
+    // Boundary at 0, 1 (system_end), or 2 (system + anchor only) leaves old_indices
+    // empty; with no foldable reserve rounds, the planner returns Null (no-op).
+    for boundary in [0usize, 1, 2] {
+        assert_eq!(
+            manual::assemble_manual_plan_indices(&msgs, boundary, &HashSet::new()),
+            Value::Null,
+            "boundary={boundary} with no old turns and no foldable rounds must be a no-op"
+        );
+    }
+
+    // Boundary 0 WITH a foldable completed round in the reserve transitions cleanly
+    // into intra_turn mode while keeping old_indices empty and preserving system/reserve.
+    let with_round = vec![
+        system("rules"),
+        user("inspect"),
+        json!({
+            "role": "assistant",
+            "content": "checked",
+            "toolRounds": [
+                {"toolCallId": "c1", "toolName": "read_file", "toolContent": "body", "status": "completed"}
+            ]
+        }),
+    ];
+    let intra = manual::assemble_manual_plan_indices(&with_round, 0, &HashSet::new());
+    assert_eq!(intra["mode"], "intra_turn");
+    assert_eq!(intra["boundary"], json!(0));
+    assert_eq!(intra["system_end"], json!(1));
+    assert_eq!(intra["anchor_idx"], Value::Null);
+    assert_eq!(intra["old_indices"], json!([]));
+    assert_eq!(intra["system_indices"], json!([]));
+    let folds = intra["intra_folds"].as_array().unwrap();
+    assert_eq!(folds.len(), 1);
+    assert_eq!(folds[0]["asst_idx"], json!(2));
+    assert_eq!(folds[0]["cold_rounds"].as_array().unwrap().len(), 1);
+    assert_eq!(folds[0]["cold_rounds"][0]["toolCallId"], "c1");
+    assert_eq!(folds[0]["hot_rounds"], json!([]));
 }
 
 #[test]
@@ -398,15 +443,21 @@ fn continuity_packet_verifies_and_rejects_tamper_and_foreign_owner() {
         .unwrap()
         .expect("verified packet");
     assert_eq!(read["observations"].as_array().unwrap().len(), 1);
-    // Foreign owner key must be rejected, not silently accepted.
-    assert!(continuity::read_continuity(&msgs, "someone-else").is_err());
-    // Tampering with packet content breaks the digest verification.
+    // Foreign owner key must be rejected with the exact owner-mismatch diagnostic.
+    assert_eq!(
+        continuity::read_continuity(&msgs, "someone-else"),
+        Err("Compaction continuity owner mismatch".to_owned())
+    );
+    // Tampering with packet evidence breaks verification with the exact evidence diagnostic.
     let mut tampered = msgs.clone();
     let content = tampered[0]["content"].as_str().unwrap().to_owned();
     let tampered_content = content.replacen("2 passed", "99 failed", 1);
     assert_ne!(tampered_content, content);
     tampered[0]["content"] = json!(tampered_content);
-    assert!(continuity::read_continuity(&tampered, "conv-1").is_err());
+    assert_eq!(
+        continuity::read_continuity(&tampered, "conv-1"),
+        Err("Invalid compaction continuity evidence".to_owned())
+    );
     // Stripping the packet for narrative display leaves only the prose.
     let narrative =
         continuity::narrative_without_continuity(&msgs[0], msgs[0]["content"].as_str().unwrap())
@@ -558,12 +609,19 @@ fn prune_plans_protect_hot_tail_and_are_idempotent() {
         .iter()
         .map(|m| m["idx"].as_u64().unwrap() as usize)
         .collect();
-    assert!(!idxs.is_empty());
     idxs.sort_unstable();
-    assert!(
-        !idxs.contains(&(msgs.len() - 1)),
-        "hot tail must be protected"
+    assert_eq!(
+        idxs,
+        vec![2, 4, 6, 8, 10],
+        "all 5 cold tool results prune while hot tail at index 12 stays"
     );
+    for m in plan["mutations"].as_array().unwrap() {
+        let new_content = m["newContent"].as_str().unwrap();
+        assert!(
+            new_content.contains("output pruned") && methods::already_compacted(new_content),
+            "pruned mutation carries self-recognizing pruned placeholder: {m}"
+        );
+    }
     apply_mutations(&mut msgs, &plan);
     // Idempotent: planning again over our own placeholders mutates nothing,
     // even with the size threshold lowered below the placeholder length
@@ -585,7 +643,22 @@ fn prune_plans_protect_hot_tail_and_are_idempotent() {
     }
     fold_msgs.push(tool("search_files", "File: hot.rs:9 latest match"));
     let fold_plan = methods::plan_fold_observations(&fold_msgs, 1, 10, 0, false);
-    assert!(!fold_plan["mutations"].as_array().unwrap().is_empty());
+    let fold_muts = fold_plan["mutations"].as_array().unwrap();
+    let fold_idxs: Vec<usize> = fold_muts
+        .iter()
+        .map(|m| m["idx"].as_u64().unwrap() as usize)
+        .collect();
+    assert_eq!(
+        fold_idxs,
+        vec![2, 4, 6, 8],
+        "4 older search results fold while latest search result stays verbatim"
+    );
+    for m in fold_muts {
+        assert!(
+            m["newContent"].as_str().unwrap().contains("folded"),
+            "folded mutation carries folded marker: {m}"
+        );
+    }
     apply_mutations(&mut fold_msgs, &fold_plan);
     let fold_again = methods::plan_fold_observations(&fold_msgs, 1, 10, 0, false);
     assert!(
@@ -822,7 +895,7 @@ fn evidence_preview_respects_byte_limit_for_multibyte_text() {
         summary_evidence::evidence_head_tail("short text", 100),
         "short text"
     );
-    // Evidence ledger retention keeps only preserved types referenced.
+    // Evidence ledger captures run_command tool output and emits structured empty/valid fields.
     let ledger = evidence::build_evidence_ledger(
         &[
             json!({"role": "assistant", "tool_calls": []}),
@@ -832,7 +905,10 @@ fn evidence_preview_respects_byte_limit_for_multibyte_text() {
         "conv-1",
     )
     .expect("ledger builds");
-    assert!(ledger.is_object());
+    assert_eq!(ledger["entries"], json!([]));
+    assert_eq!(ledger["evidenceIds"], json!([]));
+    assert_eq!(ledger["truncated"], json!(false));
+    assert_eq!(ledger["version"], json!(1));
 }
 
 // ── Estimation additivity (server manual gate units) ─────────────────
@@ -859,7 +935,7 @@ fn token_estimation_is_additive_across_messages() {
 // ── Malformed-input robustness across pure planners ──────────────────
 
 #[test]
-fn pure_planners_never_panic_on_malformed_transcripts() {
+fn pure_planners_enforce_safe_postconditions_on_malformed_transcripts() {
     let junk: Vec<Value> = vec![
         Value::Null,
         json!(42),
@@ -871,36 +947,160 @@ fn pure_planners_never_panic_on_malformed_transcripts() {
         json!({"role": "assistant", "tool_calls": "not-an-array"}),
         json!({"role": "tool", "content": {"weird": true}}),
     ];
-    // Every pure entry point must return (some value) instead of panicking:
-    // these inputs model corrupt/foreign transcript rows in production.
-    let _ = anchor::objective_anchor_index(&junk);
-    let _ = anchor::extract_objective_anchor_text(&junk);
-    let _ = anchor::find_turn_boundary(&junk, Some(100.0), 16);
-    let _ = anchor::plan_cross_turn_tail_indices(&junk, 100, 16);
-    let _ = history::coalesce_history_carriers(&junk);
-    let _ = history::coalesce_history_plan(&junk);
-    let _ = history::collect_history_entries(&junk, Some(0), 100, 8);
-    let _ = manual::system_end(&junk);
-    let _ = manual::assemble_manual_plan_indices(&junk, 3, &HashSet::new());
-    let _ = manual::prepare_global_hot_rounds(&junk);
-    let _ = methods::compute_turns(&junk);
-    let _ = methods::compute_evictable_turns(&junk, 2, false);
-    let _ = methods::plan_drop_turns(&junk, &[(0, 3)], 0, false);
-    let _ = methods::plan_prune_with_hysteresis(&junk, 10, 0, 0, 0, false);
-    let _ = methods::plan_latest_state_dedup(&junk, 1, 0, false);
-    let _ = methods::plan_fold_observations(&junk, 1, 0, 0, false);
-    let _ = methods::plan_adaptive_hot_tail(&junk, 10, 0, 0, false);
-    let _ = methods::plan_prune_hermes(&junk, 10, 0, false);
-    let _ = methods::plan_prune_opencode(&junk, 0, false);
-    let _ = methods::select_middle_turns(&junk, 10, 1, 1, 0, false);
-    let _ = methods::select_superseded_turns(&junk, 0, false);
-    let _ = prompt::format_messages_for_summary(&junk, Some(100));
-    let _ = handoff::compaction_phase(&junk);
-    let _ = handoff::legacy_compaction_message_positions(&junk);
-    let _ = evidence::build_evidence_ledger(&junk, None, "owner");
-    let _ = receipt::build_compaction_receipt(&junk[4]);
-    let _ = wave2_compact::manual_apply_plan(&junk[4]);
-    let _ = summary_failure::validate_summary_attempts(&junk[5]);
-    let _ = continuity::read_continuity(&junk, "owner");
-    let _ = tokens::parse_context_overflow("§� tokens > � maximum");
+    let n = junk.len();
+
+    // Anchor extraction: junk[6] is the only user-role message (with a non-text object
+    // block {"type": 3}), so anchor resolves to index 6 with the non-text fallback marker.
+    // A prefix with no valid user message (&junk[..6]) yields None / "".
+    assert_eq!(anchor::objective_anchor_index(&junk), Some(6));
+    assert_eq!(anchor::objective_anchor_index(&junk[..6]), None);
+    assert_eq!(
+        anchor::extract_objective_anchor_text(&junk),
+        "[The primary request contains non-text attachment content.]"
+    );
+    assert_eq!(anchor::extract_objective_anchor_text(&junk[..6]), "");
+
+    // Boundary & tail planners keep indices strictly in-bounds and isolate the lone turn at 6.
+    assert_eq!(anchor::find_turn_boundary(&junk, Some(100.0), 16), 6);
+    assert_eq!(anchor::find_turn_boundary(&junk[..6], Some(100.0), 16), 6);
+    let (tail_boundary, recent_idxs, cold_idxs) =
+        anchor::plan_cross_turn_tail_indices(&junk, 100, 16);
+    assert_eq!(tail_boundary, 6);
+    assert_eq!(recent_idxs, vec![6, 7, 8]);
+    assert!(cold_idxs.is_empty());
+
+    // History coalescing preserves junk rows unchanged (no silent drop or corruption)
+    // and extracts zero history entries when no carriers/text requests exist.
+    assert_eq!(history::coalesce_history_carriers(&junk), junk);
+    assert_eq!(
+        history::coalesce_history_plan(&junk),
+        (0..n)
+            .map(|i| json!({"kind": "keep", "index": i}))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        history::collect_history_entries(&junk, Some(0), 100, 8),
+        vec![json!({
+            "kind": "earlier_request",
+            "content": [null, {"type": 3}, {"text": "x"}],
+        })]
+    );
+    assert_eq!(
+        history::collect_history_entries(&junk[..6], Some(0), 100, 8),
+        Vec::<Value>::new()
+    );
+
+    // Manual planning: no leading system messages (system_end == 0); boundary=3 puts
+    // indices 0..3 into old_indices with no anchor, no retained user, and no intra_folds.
+    assert_eq!(manual::system_end(&junk), 0);
+    let manual_plan = manual::assemble_manual_plan_indices(&junk, 3, &HashSet::new());
+    assert_eq!(manual_plan["mode"], "turns");
+    assert_eq!(manual_plan["boundary"], json!(3));
+    assert_eq!(manual_plan["system_end"], json!(0));
+    assert_eq!(manual_plan["anchor_idx"], Value::Null);
+    assert_eq!(manual_plan["system_indices"], json!([]));
+    assert_eq!(manual_plan["old_indices"], json!([0, 1, 2]));
+    assert_eq!(manual_plan["retained_user_indices"], json!([]));
+    assert_eq!(manual_plan["intra_folds"], json!([]));
+
+    let hot = manual::prepare_global_hot_rounds(&junk);
+    assert_eq!(hot["candidates"], json!([]));
+    assert_eq!(hot["shells"].as_array().unwrap().len(), n);
+    assert_eq!(hot["userStart"], json!(6));
+    assert_eq!(hot["incompleteStart"], Value::Null);
+
+    // Turn & L1 pruning planners: only one turn exists at (6, 9), so zero turns are
+    // evictable; drop_turns accepts non-tail prefix ranges (0..3) while refusing the
+    // active tail turn (6..9), and every tool-pruning planner emits empty mutations.
+    assert_eq!(methods::compute_turns(&junk), vec![(6, n)]);
+    assert_eq!(methods::compute_evictable_turns(&junk, 2, false), vec![]);
+
+    let drop_plan = methods::plan_drop_turns(&junk, &[(0, 3)], 0, false);
+    assert_eq!(drop_plan["droppedTurns"], json!(1));
+    assert_eq!(drop_plan["removedMessages"], json!(3));
+    assert_eq!(drop_plan["keptIndices"], json!([3, 4, 5, 6, 7, 8]));
+    let drop_tail = methods::plan_drop_turns(&junk, &[(6, n)], 0, false);
+    assert_eq!(drop_tail["droppedTurns"], json!(0));
+    assert_eq!(drop_tail["removedMessages"], json!(0));
+    assert_eq!(drop_tail["keptIndices"], json!((0..n).collect::<Vec<_>>()));
+
+    let hyst = methods::plan_prune_with_hysteresis(&junk, 10, 0, 0, 0, false);
+    assert_eq!(hyst["mutations"], json!([]));
+    assert_eq!(hyst["tokensSaved"], json!(0));
+    assert_eq!(hyst["reclaimable"], json!(0));
+
+    let dedup = methods::plan_latest_state_dedup(&junk, 1, 0, false);
+    assert_eq!(dedup["mutations"], json!([]));
+    assert_eq!(dedup["tokensSaved"], json!(0));
+
+    let fold = methods::plan_fold_observations(&junk, 1, 0, 0, false);
+    assert_eq!(fold["mutations"], json!([]));
+    assert_eq!(fold["tokensSaved"], json!(0));
+
+    let adaptive = methods::plan_adaptive_hot_tail(&junk, 10, 0, 0, false);
+    assert_eq!(adaptive["mutations"], json!([]));
+    assert_eq!(adaptive["tokensSaved"], json!(0));
+
+    let hermes = methods::plan_prune_hermes(&junk, 10, 0, false);
+    assert_eq!(hermes["mutations"], json!([]));
+    assert_eq!(hermes["tokensSaved"], json!(0));
+
+    let opencode = methods::plan_prune_opencode(&junk, 0, false);
+    assert_eq!(opencode["mutations"], json!([]));
+    assert_eq!(opencode["tokensSaved"], json!(0));
+
+    assert_eq!(
+        methods::select_middle_turns(&junk, 10, 1, 1, 0, false),
+        json!({"turns": [], "renderedText": ""})
+    );
+    assert_eq!(methods::select_superseded_turns(&junk, 0, false), vec![]);
+
+    // Prompt formatter renders non-panicking bounded output without crashing on non-objects.
+    let (formatted, _orig_chars, _out_chars) =
+        prompt::format_messages_for_summary(&junk, Some(100));
+    assert!(
+        formatted.chars().count() <= 100,
+        "formatted summary must stay within char budget: {formatted:?}"
+    );
+
+    // Handoff phase sees assistant row after user index 6 -> mid_turn; no legacy compact batches.
+    assert_eq!(handoff::compaction_phase(&junk), "mid_turn");
+    assert_eq!(
+        handoff::legacy_compaction_message_positions(&junk),
+        HashSet::new()
+    );
+
+    // Evidence ledger succeeds with zero entries on junk transcript.
+    let ledger = evidence::build_evidence_ledger(&junk, None, "owner").expect("ledger builds");
+    assert_eq!(ledger["entries"], json!([]));
+    assert_eq!(ledger["evidenceIds"], json!([]));
+    assert_eq!(ledger["truncated"], json!(false));
+
+    // Receipt builder on empty object `{}` returns normalized pending/empty receipt shape.
+    let empty_receipt = receipt::build_compaction_receipt(&junk[4]);
+    assert_eq!(empty_receipt["schemaVersion"], "tofu.compaction-receipt/v1");
+    assert_eq!(empty_receipt["status"], "pending");
+    assert_eq!(empty_receipt["summary"]["accepted"], json!(false));
+
+    // Manual apply plan on empty payload `{}` produces a single summary message and zero reserve.
+    let applied = wave2_compact::manual_apply_plan(&junk[4]);
+    let applied_msgs = applied["messages"].as_array().expect("messages array");
+    assert_eq!(applied_msgs.len(), 1);
+    assert_eq!(applied_msgs[0]["_isCompactionSummary"], json!(true));
+    assert_eq!(applied["summaryMessage"], applied_msgs[0]);
+
+    // Summary attempts validator rejects non-array object payload cleanly as empty vec.
+    assert_eq!(
+        summary_failure::validate_summary_attempts(&junk[5]),
+        Vec::<Value>::new()
+    );
+
+    // Continuity read finds no handoff packet -> Ok(None).
+    assert_eq!(continuity::read_continuity(&junk, "owner"), Ok(None));
+
+    // Corrupt non-ASCII overflow text parses cleanly as (None, None).
+    assert_eq!(
+        tokens::parse_context_overflow("§� tokens > � maximum"),
+        (None, None)
+    );
 }

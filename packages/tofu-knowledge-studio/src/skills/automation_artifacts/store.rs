@@ -334,8 +334,10 @@ mod tests {
         );
         let scope_directory = first.content_root.parent().unwrap().parent().unwrap();
         assert_eq!(fs::read_dir(scope_directory).unwrap().count(), 1);
-        assert!(store.verified(20, Some("design"), digest).is_err());
-        assert!(store.verified(19, Some("review"), digest).is_err());
+        let wrong_owner = store.verified(20, Some("design"), digest).err().unwrap();
+        assert_eq!(wrong_owner.error_type, "OSError");
+        let wrong_tenant = store.verified(19, Some("review"), digest).err().unwrap();
+        assert_eq!(wrong_tenant.error_type, "OSError");
         assert_eq!(
             store
                 .verified(19, Some("design"), digest)
@@ -348,14 +350,112 @@ mod tests {
             b"Distinct reference data\n",
         )
         .unwrap();
-        assert!(first.model_material().is_err());
-        assert!(store.verified(19, Some("design"), digest).is_err());
-        assert!(store.promote(19, Some("design"), &source, &seal).is_err());
+        let mat_err = first.model_material().unwrap_err();
+        assert_eq!(mat_err.error_type, "InstallerError");
+        assert_eq!(
+            mat_err.message,
+            "A frozen skill member differs from its seal"
+        );
+        let ver_err = store.verified(19, Some("design"), digest).err().unwrap();
+        assert_eq!(ver_err.error_type, "InstallerError");
+        assert_eq!(ver_err.message, "Frozen package bytes differ");
+        let promo_err = store
+            .promote(19, Some("design"), &source, &seal)
+            .err()
+            .unwrap();
+        assert_eq!(promo_err.error_type, "InstallerError");
+        assert_eq!(promo_err.message, "Frozen package bytes differ");
         fs::write(source.join("SKILL.md"), b"Missing skill metadata").unwrap();
         let invalid = skill_package_seal(&source, true, DEFAULT_MAX_BYTES).unwrap();
-        assert!(store
+        let invalid_err = store
             .promote(19, Some("design"), &source, &invalid)
-            .is_err());
+            .err()
+            .unwrap();
+        assert_eq!(invalid_err.error_type, "InstallerError");
+        assert_eq!(
+            invalid_err.message,
+            "SKILL.md frontmatter missing required key: name"
+        );
+        // Temporary staging directory must have been cleaned up on promotion failure.
         assert_eq!(fs::read_dir(scope_directory).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn store_enforces_root_bounds_space_headroom_and_binary_member_sealing() {
+        let rel_err =
+            SkillArtifactStore::open(PathBuf::from("relative/root"), DEFAULT_MAX_BYTES, 0)
+                .err()
+                .unwrap();
+        assert_eq!(rel_err.error_type, "ValueError");
+        assert_eq!(rel_err.message, "Skill artifact root must be absolute");
+
+        let temporary = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("tofu-skill-store-{}", Uuid::new_v4().simple()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&temporary)
+            .unwrap();
+        let temporary = TemporaryStage(temporary);
+
+        let zero_bound = SkillArtifactStore::open(temporary.0.join("zero"), 0, 0)
+            .err()
+            .unwrap();
+        assert_eq!(zero_bound.error_type, "ValueError");
+        assert_eq!(
+            zero_bound.message,
+            "Invalid skill artifact root or package bound"
+        );
+
+        let source = temporary.0.join("src");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("SKILL.md"),
+            b"---\nname: bin-skill\ndescription: Binary member test.\n---\nRun.\n",
+        )
+        .unwrap();
+        fs::write(source.join("blob.bin"), [0x00, 0xFF, 0xFE, 0x01]).unwrap();
+        let seal = skill_package_seal(&source, true, DEFAULT_MAX_BYTES).unwrap();
+
+        // Exhausted disk headroom refuses promotion before staging
+        let tight_store =
+            SkillArtifactStore::open(temporary.0.join("tight"), DEFAULT_MAX_BYTES, u64::MAX)
+                .unwrap();
+        let space_err = tight_store
+            .promote(1, Some("t"), &source, &seal)
+            .err()
+            .unwrap();
+        assert_eq!(space_err.error_type, "OSError");
+        assert_eq!(
+            space_err.message,
+            "Skill artifact volume headroom is insufficient"
+        );
+
+        // Invalid owner / empty tenant rejected
+        let store = SkillArtifactStore::open(temporary.0.join("ok"), DEFAULT_MAX_BYTES, 0).unwrap();
+        let bad_owner = store.promote(0, Some("t"), &source, &seal).err().unwrap();
+        assert_eq!(bad_owner.error_type, "ValueError");
+        assert_eq!(bad_owner.message, "Invalid owned skill artifact scope");
+        let bad_tenant = store.promote(1, Some(""), &source, &seal).err().unwrap();
+        assert_eq!(bad_tenant.error_type, "ValueError");
+        assert_eq!(bad_tenant.message, "Invalid owned skill artifact scope");
+
+        // Mismatched expected seal rejected cleanly
+        let mut wrong_seal = seal.clone();
+        wrong_seal["total_bytes"] = json!(999);
+        let seal_err = store.promote(1, None, &source, &wrong_seal).err().unwrap();
+        assert_eq!(seal_err.error_type, "InstallerError");
+        assert_eq!(seal_err.message, "Staged package seal differs");
+
+        // Valid promotion returns UTF-8 text for SKILL.md and seal metadata object for binary blob
+        let frozen = store.promote(1, None, &source, &seal).unwrap();
+        let mat = frozen.model_material().unwrap();
+        assert!(mat["SKILL.md"].as_str().unwrap().contains("bin-skill"));
+        assert_eq!(mat["blob.bin"]["size"], 4);
+        assert_eq!(
+            mat["blob.bin"]["sha256"],
+            seal["files"]["blob.bin"]["sha256"]
+        );
     }
 }

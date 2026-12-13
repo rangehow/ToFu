@@ -437,10 +437,106 @@ mod tests {
         assert_eq!(observed, Ok(true));
     }
     #[test]
-    fn stat_handles_parentheses_and_never_accepts_missing_start() {
-        let raw = format!("23 (worker (name)) Z {} 3 0 456 0", vec!["0"; 16].join(" "));
-        assert_eq!(process_stat(&raw).unwrap(), ("Z", 3, 456));
-        assert!(process_stat("23 (worker) S 0").is_err());
+    fn stat_handles_parentheses_and_rejects_malformed_or_zero_start_lines() {
+        let pad16 = vec!["0"; 16].join(" ");
+        let nested_comm = format!("23 (worker (name) ) extra) Z {pad16} 3 0 456 0");
+        assert_eq!(process_stat(&nested_comm).unwrap(), ("Z", 3, 456));
+
+        let max_start = format!("99 (a b c) R {pad16} 1 0 {} 0", u64::MAX);
+        assert_eq!(process_stat(&max_start).unwrap(), ("R", 1, u64::MAX));
+
+        assert_eq!(
+            process_stat("23 worker S 0").unwrap_err().to_string(),
+            "malformed process stat"
+        );
+        assert_eq!(
+            process_stat("23 (worker)").unwrap_err().to_string(),
+            "missing process state"
+        );
+        assert_eq!(
+            process_stat("23 (worker) S 0").unwrap_err().to_string(),
+            "missing process thread count"
+        );
+        assert!(
+            process_stat(&format!("23 (worker) S {pad16} notanumber 0 456"))
+                .unwrap_err()
+                .to_string()
+                .contains("invalid digit")
+        );
+        assert_eq!(
+            process_stat(&format!("23 (worker) S {pad16} 2 0"))
+                .unwrap_err()
+                .to_string(),
+            "missing process start"
+        );
+        assert!(process_stat(&format!("23 (worker) S {pad16} 2 0 badstart"))
+            .unwrap_err()
+            .to_string()
+            .contains("invalid digit"));
+        assert_eq!(
+            process_stat(&format!("23 (worker) S {pad16} 2 0 0"))
+                .unwrap_err()
+                .to_string(),
+            "invalid process start"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn invalid_identities_return_typed_invalid_error_and_capture_rejects_pid_zero() {
+        assert_eq!(capture_pid(0), None);
+        let identity = capture().unwrap();
+
+        for mut bad in [
+            {
+                let mut v = identity.clone();
+                v["pid"] = json!(0);
+                v
+            },
+            {
+                let mut v = identity.clone();
+                v["pid"] = json!((i32::MAX as u64) + 1);
+                v
+            },
+            {
+                let mut v = identity.clone();
+                v["start_ticks"] = json!(0);
+                v
+            },
+            {
+                let mut v = identity.clone();
+                v["pid"] = json!("not-a-number");
+                v
+            },
+        ] {
+            for use_pidfd in [true, false] {
+                assert_eq!(
+                    quiescent_with(&bad, use_pidfd),
+                    Err(Error::Invalid),
+                    "expected Error::Invalid for {bad}"
+                );
+            }
+            bad["start_ticks"] = json!(null);
+            assert_eq!(quiescent(&bad), Err(Error::Invalid));
+        }
+
+        let host = kernel_hostname().unwrap();
+        assert_eq!(
+            legacy_research_writer_quiescent(&json!({})),
+            Err(Error::Invalid)
+        );
+        // Leading zero in decimal string is rejected by canonical integer roundtrip.
+        let leading_zero = json!({
+            "host": host,
+            "boot": identity["boot_id"],
+            "pid_namespace": format!("0{}", identity["pid_namespace"]),
+            "pid": identity["pid"],
+            "started": identity["start_ticks"].as_u64().unwrap().to_string(),
+        });
+        assert_eq!(
+            legacy_research_writer_quiescent(&leading_zero),
+            Err(Error::Invalid)
+        );
     }
     #[test]
     #[cfg(target_os = "linux")]

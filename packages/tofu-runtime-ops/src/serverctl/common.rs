@@ -557,3 +557,225 @@ fn match_bracket(ch: char, rest: &[char]) -> Option<(bool, usize)> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct ScopedDir(PathBuf);
+
+    impl ScopedDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tofu-serverctl-common-{label}-{}-{}",
+                std::process::id(),
+                TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir).expect("create test temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScopedDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    #[test]
+    fn field_extractors_coerce_types_and_report_typed_missing_errors() {
+        let payload = json!({
+            "name": "worker",
+            "flag": true,
+            "int_i": 42,
+            "int_f": 7.9,
+            "int_s": "-12",
+            "int_bad": "abc",
+            "flt_f": 3.5,
+            "flt_i": 9,
+            "flt_s": "2.25",
+            "vec": ["a", 1, "b", null],
+            "map": {"k1": "v1", "k2": 99, "k3": true, "k4": null},
+            "uid": 1234,
+        });
+
+        assert_eq!(str_field(&payload, "name").unwrap(), "worker");
+        let missing = str_field(&payload, "absent").expect_err("missing string");
+        assert_eq!(missing.error_type, "ValueError");
+        assert_eq!(missing.message, "missing string field: absent");
+        let wrong_type = str_field(&payload, "int_i").expect_err("non-string");
+        assert_eq!(wrong_type.error_type, "ValueError");
+        assert_eq!(wrong_type.message, "missing string field: int_i");
+
+        assert_eq!(opt_str_field(&payload, "name"), Some("worker"));
+        assert_eq!(opt_str_field(&payload, "absent"), None);
+
+        assert!(bool_field(&payload, "flag", false));
+        assert!(!bool_field(&payload, "absent", false));
+        assert!(bool_field(&payload, "int_i", true));
+
+        assert_eq!(i64_field(&payload, "int_i", 0), 42);
+        assert_eq!(i64_field(&payload, "int_f", 0), 7);
+        assert_eq!(i64_field(&payload, "int_s", 0), -12);
+        assert_eq!(i64_field(&payload, "int_bad", 99), 99);
+        assert_eq!(i64_field(&payload, "absent", -1), -1);
+
+        assert_eq!(f64_field(&payload, "flt_f", 0.0), 3.5);
+        assert_eq!(f64_field(&payload, "flt_i", 0.0), 9.0);
+        assert_eq!(f64_field(&payload, "flt_s", 0.0), 2.25);
+        assert_eq!(f64_field(&payload, "int_bad", 1.5), 1.5);
+
+        assert_eq!(str_vec_field(&payload, "vec"), vec!["a", "b"]);
+        assert!(str_vec_field(&payload, "absent").is_empty());
+
+        let map = str_map_field(&payload, "map");
+        assert_eq!(map.get("k1").map(String::as_str), Some("v1"));
+        assert_eq!(map.get("k2").map(String::as_str), Some("99"));
+        assert_eq!(map.get("k3").map(String::as_str), Some("true"));
+        assert!(!map.contains_key("k4"));
+
+        assert_eq!(payload_uid(&payload), 1234);
+        assert_eq!(payload_uid(&json!({})), current_uid());
+    }
+
+    #[test]
+    fn path_normalization_confinement_relpath_and_nearest_existing() {
+        assert_eq!(
+            expanduser("~", Some("/home/alice")),
+            PathBuf::from("/home/alice")
+        );
+        assert_eq!(
+            expanduser("~/work/a", Some("/home/alice")),
+            PathBuf::from("/home/alice/work/a")
+        );
+        assert_eq!(
+            expanduser("/etc/hosts", Some("/home/alice")),
+            PathBuf::from("/etc/hosts")
+        );
+
+        assert_eq!(
+            lexical_normalize(Path::new("/a/b/../c/./d")),
+            PathBuf::from("/a/c/d")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("a/../../b")),
+            PathBuf::from("../b")
+        );
+        assert_eq!(lexical_normalize(Path::new(".")), PathBuf::from("."));
+
+        // Component boundary check: /opt/app-other is NOT within /opt/app.
+        assert!(is_within("/opt/app", "/opt/app"));
+        assert!(is_within("/opt/app/bin", "/opt/app/"));
+        assert!(!is_within("/opt/app-other/bin", "/opt/app"));
+        assert!(is_within("/anywhere", "/"));
+        assert!(!is_within("relative", "/"));
+
+        assert_eq!(relpath(Path::new("/a/b/c"), Path::new("/a/b")), "c");
+        assert_eq!(relpath(Path::new("/a/b"), Path::new("/a/b")), ".");
+        assert_eq!(relpath(Path::new("/a/x"), Path::new("/a/b/c")), "../../x");
+
+        let dir = ScopedDir::new("paths");
+        let missing_deep = dir.0.join("does-not-exist").join("leaf");
+        assert_eq!(nearest_existing(&missing_deep), dir.0);
+        let resolved = resolve_non_strict(&missing_deep);
+        assert!(resolved.ends_with("does-not-exist/leaf"));
+    }
+
+    #[test]
+    fn hashing_sorted_json_atomic_writes_io_errors_and_private_dir_checks() {
+        assert_eq!(
+            sha256_bytes(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let raw = json!({"z": 1, "a": [{"d": 2, "b": 3}]});
+        let compact = to_sorted_json_string(&raw, None).unwrap();
+        assert_eq!(compact, r#"{"a":[{"b":3,"d":2}],"z":1}"#);
+        let pretty = to_sorted_json_string(&raw, Some(2)).unwrap();
+        assert!(pretty.contains("\n  \"a\": ["));
+        assert!(pretty.find("\"a\"").unwrap() < pretty.find("\"z\"").unwrap());
+
+        assert_eq!(
+            map_io_err(&io::Error::new(io::ErrorKind::NotFound, "x")).error_type,
+            "FileNotFoundError"
+        );
+        assert_eq!(
+            map_io_err(&io::Error::new(io::ErrorKind::AlreadyExists, "x")).error_type,
+            "FileExistsError"
+        );
+        assert_eq!(
+            map_io_err(&io::Error::new(io::ErrorKind::PermissionDenied, "x")).error_type,
+            "PermissionError"
+        );
+        assert_eq!(map_io_err(&io::Error::other("x")).error_type, "OSError");
+
+        let dir = ScopedDir::new("fs");
+        let target = dir.0.join("sub").join("data.bin");
+        atomic_write_bytes(&target, b"abc", Some(0o600), false).expect("atomic write");
+        assert_eq!(
+            sha256_file(&target).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(!is_executable_file(&target));
+
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(is_executable_file(&target));
+
+            let uid = current_uid();
+            let priv_dir = dir.0.join("priv");
+            ensure_private_dir_strict(&priv_dir, uid).expect("create strict private dir");
+            assert!(is_private_dir(&priv_dir, uid));
+            assert!(!is_private_dir(&priv_dir, uid.wrapping_add(1)));
+
+            // Group-readable dir fails strict & chmod checks.
+            let loose_dir = dir.0.join("loose");
+            fs::create_dir(&loose_dir).unwrap();
+            fs::set_permissions(&loose_dir, fs::Permissions::from_mode(0o750)).unwrap();
+            let strict_err =
+                ensure_private_dir_strict(&loose_dir, uid).expect_err("loose dir refused");
+            assert_eq!(strict_err.error_type, "PermissionError");
+            let chmod_err = ensure_private_dir_chmod(&loose_dir, uid, "CustomErr", "bad mode")
+                .expect_err("loose dir refused by chmod check");
+            assert_eq!(chmod_err.error_type, "CustomErr");
+            assert_eq!(chmod_err.message, "bad mode");
+
+            let fresh_chmod = dir.0.join("fresh-chmod");
+            ensure_private_dir_chmod(&fresh_chmod, uid, "CustomErr", "bad")
+                .expect("fresh dir created 0700");
+            assert!(is_private_dir(&fresh_chmod, uid));
+        }
+    }
+
+    #[test]
+    fn fnmatch_and_time_formatters_match_glob_and_roundtrip_semantics() {
+        assert!(fnmatch_case("hello.rs", "*.rs"));
+        assert!(fnmatch_case("a1b", "a[0-9]b"));
+        assert!(!fnmatch_case("axb", "a[0-9]b"));
+        assert!(fnmatch_case("axb", "a[!0-9]b"));
+        assert!(fnmatch_case("axb", "a[^0-9]b"));
+        assert!(fnmatch_case("abc", "a?c"));
+        assert!(!fnmatch_case("abbc", "a?c"));
+        assert!(fnmatch_case("a[b", "a[b"));
+        assert!(fnmatch_case("foo-bar-baz", "foo*baz"));
+        assert!(fnmatch_case("foo", "foo***"));
+
+        let ts = 1_700_000_000.0;
+        let ymdhms = format_local_ymdhms(ts);
+        let parsed = parse_local_ymdhms(&ymdhms).expect("roundtrip local ymdhms");
+        assert_eq!(parsed, ts);
+        assert_eq!(parse_local_ymdhms("not-a-date"), None);
+        assert_eq!(format_local_hhmm(ts).len(), 5);
+        assert_eq!(format_local_ymd(ts).len(), 10);
+        assert!(format_local_iso(ts).contains('T'));
+        assert!(unix_now_secs() > 1_700_000_000.0);
+        assert!(unix_now_ns() > 0);
+        assert!(utc_now_iso_micros().contains('T'));
+        assert!(utc_now_iso_secs().contains('T'));
+    }
+}

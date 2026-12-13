@@ -6,7 +6,6 @@ import { copyFile, mkdir, open, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 async function atomicCopy(source, destination) {
-  await mkdir(dirname(destination), { recursive: true });
   try {
     await open(destination, 'r').then(handle => handle.close());
     return;
@@ -30,9 +29,9 @@ export async function publishViteGeneration({
   const assets = await validator.validateCandidate(manifest, artifactDir);
   await checkBudget(manifest, artifactDir);
   await checkBoot(artifactDir);
-  for (const asset of assets) {
-    await atomicCopy(join(artifactDir, asset), join(liveDir, asset));
-  }
+  const dirs = new Set([...assets].map(asset => dirname(join(liveDir, asset))));
+  await Promise.all([...dirs].map(dir => mkdir(dir, { recursive: true })));
+  await Promise.all([...assets].map(asset => atomicCopy(join(artifactDir, asset), join(liveDir, asset))));
   if (previousManifest) {
     await publishManifest(join(liveDir, 'previous-manifest.json'), previousManifest);
   }

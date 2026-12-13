@@ -14306,6 +14306,48 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/v4/resources/charter",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the effective global or project-scoped Resource Charter governing Lead and Worker resource utilization and free-supply failover",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "public": false,
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/resources/charter",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Update the global or project-scoped Resource Charter for Lead and Worker resource grants and free-supply routing strategy",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+      ]
+    },
+    {
       "method": "DELETE",
       "path": "/api/v4/resources/colab",
       "transport": "http",
@@ -14891,6 +14933,27 @@
       "handler": "serve",
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/remote_access.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/supply/reset-health",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Clear tripped circuit-breaker cooldowns on free or external intelligence supply entries",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
       ]
     },
     {

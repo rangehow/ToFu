@@ -428,11 +428,43 @@ pub fn wt_worktree_with_branch(
     {
         return Ok(Some(wt_main_worktree(common_dir)));
     }
-    let mut matches: Vec<String> = wt_admin_dirs(common_dir)?
-        .iter()
-        .filter(|admin| wt_symbolic_ref(&admin.join("HEAD")).as_deref() == Some(branch_ref))
-        .filter_map(|admin| wt_recorded_checkout(admin))
-        .collect();
+    let admins = wt_admin_dirs(common_dir)?;
+    let mut matches: Vec<String> = if admins.len() <= 1 {
+        admins
+            .iter()
+            .filter(|admin| wt_symbolic_ref(&admin.join("HEAD")).as_deref() == Some(branch_ref))
+            .filter_map(|admin| wt_recorded_checkout(admin))
+            .collect()
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(admins.len());
+        let chunk_size = admins.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = admins
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || -> Vec<String> {
+                        chunk
+                            .iter()
+                            .filter(|admin| {
+                                wt_symbolic_ref(&admin.join("HEAD")).as_deref() == Some(branch_ref)
+                            })
+                            .filter_map(|admin| wt_recorded_checkout(admin))
+                            .collect()
+                    })
+                })
+                .collect();
+            let mut found = Vec::new();
+            for handle in handles {
+                if let Ok(part) = handle.join() {
+                    found.extend(part);
+                }
+            }
+            found
+        })
+    };
     matches.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     Ok(matches.into_iter().next())
 }

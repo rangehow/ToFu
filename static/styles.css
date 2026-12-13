@@ -2115,32 +2115,45 @@ body[data-workspace="devices"] .topbar > :not(.toggle-sidebar-btn) { display: no
 .welcome-browser-install[hidden] {
   display: none;
 }
-/* Equal-weight shortcuts sit beneath the welcome composer. */
+/* Elevated studio shortcut tiles sit beneath the welcome composer. */
 .welcome-studio-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--space-2);
+  gap: var(--space-3);
 }
 .welcome-studio-card {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: var(--space-2);
+  justify-content: flex-start;
+  gap: var(--space-3);
   min-block-size: var(--control-h-lg);
-  padding: var(--space-2);
+  padding: var(--space-2) var(--space-3);
   border: var(--control-edge-inset) solid var(--border);
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--surface-control) 60%, transparent);
+  border-radius: var(--radius-md);
+  background: linear-gradient(
+    180deg,
+    var(--surface-elevated),
+    color-mix(in srgb, var(--surface-control) 86%, transparent)
+  );
+  box-shadow: var(--shadow-card);
   color: var(--text-primary);
-  font: var(--weight-medium) var(--font-size-md) / var(--leading-tight) var(--font-ui);
+  font: var(--weight-semibold) var(--font-size-md) / var(--leading-tight) var(--font-ui);
   text-align: start;
   cursor: pointer;
-  transition: border-color var(--motion-fast) var(--ease-standard),
-    background var(--motion-fast) var(--ease-standard);
+  transition:
+    transform var(--motion-fast) var(--ease-spring),
+    border-color var(--motion-fast) var(--ease-standard),
+    background var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard);
 }
 .welcome-studio-card:hover {
-  border-color: var(--accent);
+  transform: translateY(calc(-1 * var(--control-edge-inset)));
+  border-color: color-mix(in srgb, var(--accent) 72%, var(--border));
   background: var(--surface-control-hover);
+  box-shadow: var(--shadow-card), 0 0 0 var(--control-edge-inset) var(--accent-subtle);
+}
+.welcome-studio-card:active {
+  transform: translateY(0);
 }
 .welcome-studio-card:focus-visible {
   outline: none;
@@ -2152,12 +2165,35 @@ body[data-workspace="devices"] .topbar > :not(.toggle-sidebar-btn) { display: no
 }
 .welcome-studio-card__icon {
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
+  width: var(--control-h-sm);
+  height: var(--control-h-sm);
+  border-radius: var(--radius-sm);
+  background: var(--accent-subtle);
   color: var(--accent);
+  transition: background var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-spring);
+}
+.welcome-studio-card:hover .welcome-studio-card__icon {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  transform: scale(1.06);
+}
+@media (prefers-reduced-motion: reduce) {
+  .welcome-studio-card,
+  .welcome-studio-card__icon {
+    transition: none;
+  }
+  .welcome-studio-card:hover,
+  .welcome-studio-card:hover .welcome-studio-card__icon {
+    transform: none;
+  }
 }
 @media (max-width: 768px) {
   .welcome-studio-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-2);
   }
 }
 /* ── 字母配色 — 两处共用同一套渐变。侧栏此前是紫渐变(#8b6cf6→#a78bfa)、欢迎屏是
@@ -2566,14 +2602,14 @@ summary.thinking-header::-webkit-details-marker{display:none}
 .global-router-header-subtitle{flex-basis:100%;min-width:0;overflow-wrap:anywhere}
 /* Compact disclosures: the summary is the at-a-glance value; an open one takes the row. */
 .global-router-header>details[open]{flex-basis:100%}
-.router-worker-model,.router-instructions,.router-watchdog{min-width:0;color:var(--text-secondary);font:var(--font-size-xs)/var(--leading-body) var(--font-ui)}
+.router-worker-model,.router-resource-charter,.router-instructions,.router-watchdog{min-width:0;color:var(--text-secondary);font:var(--font-size-xs)/var(--leading-body) var(--font-ui)}
 .router-instructions>summary,.router-watchdog>summary{cursor:pointer;color:var(--text-tertiary);overflow-wrap:anywhere}
 .router-instructions>summary:hover,.router-watchdog>summary:hover{color:var(--text-primary)}
-/* The Worker model is one labelled select on a single row; a failed read is
+/* The Worker model and Resource Charter are compact labelled selects on a single row; a failed read is
  * one quiet line beside its retry. */
-.router-worker-model{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-1) var(--space-2)}
-.router-worker-model [hidden]{display:none}
-.router-worker-model[aria-busy="true"]{cursor:progress}
+.router-worker-model,.router-resource-charter{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-1) var(--space-2)}
+.router-worker-model [hidden],.router-resource-charter [hidden]{display:none}
+.router-worker-model[aria-busy="true"],.router-resource-charter[aria-busy="true"]{cursor:progress}
 .router-worker-model-failure{color:var(--text-tertiary);overflow-wrap:anywhere}
 .router-instructions-status{margin:var(--space-1) 0 0}
 .router-instructions-status:empty{display:none}

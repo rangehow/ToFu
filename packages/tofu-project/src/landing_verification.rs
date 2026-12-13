@@ -99,53 +99,60 @@ fn run_git_clean(
     })
 }
 
-/// Run a Git command that reads the index against a private copied index so we
-/// never take or refresh the checkout's own `index.lock`.
-fn run_git_with_private_index(
-    cwd: &Path,
-    args: &[&str],
-    caller_env: &HashMap<String, String>,
-    literal_pathspecs: bool,
-) -> ProjectResult<CmdOut> {
-    let idx_out = run_git_clean(
-        cwd,
-        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-        caller_env,
-        &[],
-        false,
-        true,
-    )?;
-    let _guard: Option<TempDirGuard>;
-    let mut extra_storage: Option<String> = None;
-    if idx_out.code == 0 {
-        let src = PathBuf::from(idx_out.stdout.trim());
-        if src.is_file() {
-            let tmp = TempDirGuard::new("tofu-git-idx-")?;
-            let dst = tmp.path().join("index");
-            if fs::copy(&src, &dst).is_ok() {
-                if let Ok(meta) = fs::metadata(&src) {
-                    if let Ok(mt) = meta.modified() {
-                        if let Ok(f) = fs::OpenOptions::new().write(true).open(&dst) {
-                            let _ = f.set_modified(mt);
+struct PrivateIndex {
+    _guard: Option<TempDirGuard>,
+    path: Option<String>,
+}
+
+impl PrivateIndex {
+    fn create(cwd: &Path, caller_env: &HashMap<String, String>) -> ProjectResult<Self> {
+        let idx_out = run_git_clean(
+            cwd,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            caller_env,
+            &[],
+            false,
+            true,
+        )?;
+        if idx_out.code == 0 {
+            let src = PathBuf::from(idx_out.stdout.trim());
+            if src.is_file() {
+                let tmp = TempDirGuard::new("tofu-git-idx-")?;
+                let dst = tmp.path().join("index");
+                if fs::copy(&src, &dst).is_ok() {
+                    if let Ok(meta) = fs::metadata(&src) {
+                        if let Ok(mt) = meta.modified() {
+                            if let Ok(f) = fs::OpenOptions::new().write(true).open(&dst) {
+                                let _ = f.set_modified(mt);
+                            }
                         }
                     }
+                    return Ok(Self {
+                        path: Some(dst.to_string_lossy().into_owned()),
+                        _guard: Some(tmp),
+                    });
                 }
-                extra_storage = Some(dst.to_string_lossy().into_owned());
-                _guard = Some(tmp);
-            } else {
-                _guard = None;
             }
-        } else {
-            _guard = None;
         }
-    } else {
-        _guard = None;
+        Ok(Self {
+            _guard: None,
+            path: None,
+        })
     }
-    let extra: Vec<(&str, &str)> = match extra_storage.as_deref() {
-        Some(p) => vec![("GIT_INDEX_FILE", p)],
-        None => Vec::new(),
-    };
-    run_git_clean(cwd, args, caller_env, &extra, literal_pathspecs, true)
+
+    fn run_git(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        caller_env: &HashMap<String, String>,
+        literal_pathspecs: bool,
+    ) -> ProjectResult<CmdOut> {
+        let extra: Vec<(&str, &str)> = match self.path.as_deref() {
+            Some(p) => vec![("GIT_INDEX_FILE", p)],
+            None => Vec::new(),
+        };
+        run_git_clean(cwd, args, caller_env, &extra, literal_pathspecs, true)
+    }
 }
 
 /// Deterministic command ID for merge-queue conflict repair dispatches.
@@ -162,7 +169,10 @@ fn lv_check_snapshot_rust(
     env: &HashMap<String, String>,
 ) -> ProjectResult<bool> {
     let root_p = Path::new(root);
-    let diff = run_git_with_private_index(
+    // Share one private index copy across both read-only snapshot queries so
+    // `.git/index` is copied once instead of twice.
+    let private_index = PrivateIndex::create(root_p, env)?;
+    let diff = private_index.run_git(
         root_p,
         &[
             "diff",
@@ -178,7 +188,7 @@ fn lv_check_snapshot_rust(
     if diff.code != 0 {
         return Ok(false);
     }
-    let untracked = run_git_with_private_index(
+    let untracked = private_index.run_git(
         root_p,
         &[
             "ls-files",

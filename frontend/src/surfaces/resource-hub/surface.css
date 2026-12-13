@@ -746,6 +746,180 @@
   color: var(--text-secondary);
 }
 
+/* Unified Supply Waterfall, Charter Policy Bar & Leverage Radar (v3) */
+.rh-atlas {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  background: var(--surface-elevated);
+}
+.rh-waterfall {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.rh-waterfall__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.rh-waterfall__title {
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
+}
+.rh-waterfall__sub {
+  font-size: var(--font-size-xs);
+  color: var(--text-tertiary);
+  margin-inline-end: auto;
+}
+.rh-waterfall__track {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.rh-tier-step {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-pill);
+  background: var(--bg-secondary);
+  font-size: var(--font-size-xs);
+  color: var(--text-primary);
+}
+.rh-tier-step--cooled {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+}
+.rh-tier-step__name {
+  font-weight: var(--weight-medium);
+}
+.rh-tier-step__count {
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--weight-semibold);
+}
+.rh-tier-step__warn {
+  color: var(--warning-text);
+  font-weight: var(--weight-medium);
+}
+.rh-tier-arrow {
+  color: var(--text-tertiary);
+  font-size: var(--font-size-xs);
+}
+.rh-charter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3) var(--space-5);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-light);
+}
+.rh-charter__group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.rh-charter__label {
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  color: var(--text-tertiary);
+}
+.rh-charter__pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+.rh-pill-btn--active {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+}
+.rh-radar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-light);
+}
+.rh-radar__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius);
+  background: var(--bg-secondary);
+}
+.rh-radar__item--warn {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+}
+.rh-radar__item--accent {
+  border-color: var(--border);
+}
+.rh-radar__text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.rh-radar__title {
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
+}
+.rh-radar__detail {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+.rh-card__title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.rh-tier-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-pill);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+}
+.rh-tier-tag--free,
+.rh-tier-tag--local_hosted {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+.rh-tier-tag--companion_credit,
+.rh-tier-tag--expiring_quota {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+  color: var(--warning-text);
+}
+
 @media (max-width: 720px) {
   .rh-highlights { margin-inline-start: 0; }
   .rh-search { max-width: 100%; }

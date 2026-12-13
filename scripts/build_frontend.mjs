@@ -60,26 +60,36 @@ async function listFiles(directory, prefix = '') {
     if (error && error.code === 'ENOENT') return [];
     throw error;
   }
+  const subdirs = [];
   const output = [];
   for (const row of rows) {
     const name = prefix ? `${prefix}/${row.name}` : row.name;
-    if (row.isDirectory()) output.push(...await listFiles(join(directory, row.name), name));
+    if (row.isDirectory()) subdirs.push(listFiles(join(directory, row.name), name));
     else if (row.isFile()) output.push(name);
+  }
+  if (subdirs.length) {
+    for (const nested of await Promise.all(subdirs)) {
+      output.push(...nested);
+    }
   }
   return output;
 }
 
 async function readViteAuthoringDigest() {
-  const inputs = [];
-  for (const relativePath of authoringConfigPaths) {
-    try {
-      const info = await stat(join(root, ...relativePath.split('/')));
-      if (info.isFile()) inputs.push(relativePath);
-    } catch (error) {
-      if (!error || error.code !== 'ENOENT') throw error;
-    }
-  }
-  for (const relativePath of await listFiles(join(root, 'frontend', 'src'))) {
+  const [configEntries, srcFiles] = await Promise.all([
+    Promise.all(authoringConfigPaths.map(async (relativePath) => {
+      try {
+        const info = await stat(join(root, ...relativePath.split('/')));
+        return info.isFile() ? relativePath : null;
+      } catch (error) {
+        if (!error || error.code !== 'ENOENT') throw error;
+        return null;
+      }
+    })),
+    listFiles(join(root, 'frontend', 'src')),
+  ]);
+  const inputs = configEntries.filter(Boolean);
+  for (const relativePath of srcFiles) {
     const basename = relativePath.slice(relativePath.lastIndexOf('/') + 1);
     const lower = basename.toLowerCase();
     // Test/spec files are not Vite module-graph inputs; exclude them so a
@@ -92,12 +102,15 @@ async function readViteAuthoringDigest() {
     }
   }
   inputs.sort();
+  const contents = await Promise.all(
+    inputs.map((relativePath) => readFile(join(root, ...relativePath.split('/')))),
+  );
   const digest = createHash('sha256');
   digest.update(Buffer.from('tofu-vite-authoring-v1\0', 'utf8'));
-  for (const relativePath of inputs) {
-    digest.update(Buffer.from(relativePath, 'utf8'));
+  for (let index = 0; index < inputs.length; index += 1) {
+    digest.update(Buffer.from(inputs[index], 'utf8'));
     digest.update(Buffer.from([0]));
-    digest.update(await readFile(join(root, ...relativePath.split('/'))));
+    digest.update(contents[index]);
     digest.update(Buffer.from([0]));
   }
   return digest.digest('hex');
@@ -151,9 +164,13 @@ const BUDGET_POLICY = (() => {
 })();
 
 async function runBundleBudget(manifest, artifactDir) {
-  const { gzipSync } = await import('node:zlib');
+  const [{ gzip }, { promisify }] = await Promise.all([
+    import('node:zlib'),
+    import('node:util'),
+  ]);
+  const gzipAsync = promisify(gzip);
   const failures = [];
-  for (const entry of requiredEntries) {
+  const entryAssets = requiredEntries.map((entry) => {
     const pending = [entry];
     if (authoringInputs.startupDynamicImports?.includes(entry)) {
       pending.push(...(manifest[entry]?.dynamicImports || []));
@@ -170,10 +187,18 @@ async function runBundleBudget(manifest, artifactDir) {
       assets.add(asset);
       pending.push(...(row.imports || []));
     }
+    return { entry, assets };
+  });
+  const uniqueAssets = [...new Set(entryAssets.flatMap(({ assets }) => [...assets]))];
+  const gzippedSizes = new Map(await Promise.all(
+    uniqueAssets.map(async (asset) => {
+      const compressed = await gzipAsync(await readFile(join(artifactDir, asset)), { level: 9 });
+      return [asset, compressed.length];
+    }),
+  ));
+  for (const { entry, assets } of entryAssets) {
     let bytes = 0;
-    for (const asset of assets) {
-      bytes += gzipSync(await readFile(join(artifactDir, asset)), { level: 9 }).length;
-    }
+    for (const asset of assets) bytes += gzippedSizes.get(asset);
     const kib = bytes / 1024;
     process.stdout.write(`bundle budget: ${entry} = ${kib.toFixed(1)} KiB gzip `
       + `(ceiling ${BUILD_MAIN_MAX_KIB} KiB)\n`);
@@ -190,14 +215,18 @@ async function runBundleBudget(manifest, artifactDir) {
   // JS startup accounting above; report its gzip size in the same log so
   // growth is visible. Enforcement stays with the raw-byte sheet budgets
   // in scripts/check_style_tokens.mjs — no second ceiling is invented here.
-  for (const sheet of ['styles.css', 'settings.css']) {
+  const cssSheets = await Promise.all(['styles.css', 'settings.css'].map(async (sheet) => {
     try {
-      const bytes = gzipSync(await readFile(join(root, 'static', sheet)), { level: 9 }).length;
-      process.stdout.write(`bundle budget: ${sheet} = ${(bytes / 1024).toFixed(1)} KiB gzip `
-        + `(critical CSS, reported)\n`);
+      const compressed = await gzipAsync(await readFile(join(root, 'static', sheet)), { level: 9 });
+      return { sheet, bytes: compressed.length };
     } catch {
-      // Sheet not composed in this invocation; nothing to report.
+      return null;
     }
+  }));
+  for (const row of cssSheets) {
+    if (!row) continue;
+    process.stdout.write(`bundle budget: ${row.sheet} = ${(row.bytes / 1024).toFixed(1)} KiB gzip `
+      + `(critical CSS, reported)\n`);
   }
   if (!failures.length) return;
   const detail = 'frontend bundle budget rejected the published graph: '
@@ -244,41 +273,47 @@ async function runBundleCanary(artifactDir) {
 }
 
 async function main() {
-  await syncFrontendVendorAssets();
-  await composeSettingsPanels();
-  // Generate both render surfaces before runtime composition and digest capture.
-  // Backend registry edits must never ship with a stale presentation map.
-  await generateSystemNotePresentation();
-  await syncSystemNotePresentationEmbed({ check: false });
-  // The retained runtime is a delivery artifact. Compose it before Vite so a
-  // clean checkout and every direct build entry point consume the section
-  // manifest rather than depending on an accidentally fresh generated file.
-  await composeRuntime();
-  checkLazyRuntimeBindings();
-  checkFrontendTdz(defaultRuntimePaths());
-  await composeStyles();
-  const i18nCatalog = await generateI18nContract();
-  const authoringDigest = await readViteAuthoringDigest();
-  await mkdir(dirname(liveDir), { recursive: true });
-  // Snapshot the live graph before invoking Vite. This also protects against
-  // build-tool configuration drift that might otherwise touch the live outDir.
-  const { manifest: previousManifest, assets: previousAssets } =
-    await artifactValidator.readPrevious(liveDir);
+  // Run independent pre-Vite composition branches concurrently while honoring
+  // the strict dependency order: settings panels + system-note presentation
+  // feed `composeRuntime`, which feeds lazy-binding and TDZ audits.
+  const [, , i18nCatalog] = await Promise.all([
+    syncFrontendVendorAssets(),
+    composeStyles(),
+    generateI18nContract(),
+    (async () => {
+      await Promise.all([
+        composeSettingsPanels(),
+        generateSystemNotePresentation().then(() => syncSystemNotePresentationEmbed({ check: false })),
+      ]);
+      await composeRuntime();
+      checkLazyRuntimeBindings();
+      checkFrontendTdz(defaultRuntimePaths());
+    })(),
+  ]);
+  const [authoringDigest, , { manifest: previousManifest, assets: previousAssets }] = await Promise.all([
+    readViteAuthoringDigest(),
+    mkdir(dirname(liveDir), { recursive: true }),
+    // Snapshot the live graph before invoking Vite. This also protects against
+    // build-tool configuration drift that might otherwise touch the live outDir.
+    artifactValidator.readPrevious(liveDir),
+  ]);
 
   const temporaryDir = await mkdtemp(join(dirname(liveDir), '.vite-build-'));
   try {
     process.env.TOFU_VITE_OUT_DIR = temporaryDir;
     await build({ configFile: join(root, 'vite.config.mjs') });
-    const catalogAfterBuild = await readI18nCatalog();
+    const [catalogAfterBuild, authoringDigestAfterBuild, rawNextManifest] = await Promise.all([
+      readI18nCatalog(),
+      readViteAuthoringDigest(),
+      readJson(join(temporaryDir, 'manifest.json')),
+    ]);
     if (catalogAfterBuild.digest !== i18nCatalog.digest) {
       throw new Error('i18n locale sources changed during the frontend build; retry the build');
     }
-    const authoringDigestAfterBuild = await readViteAuthoringDigest();
     if (authoringDigestAfterBuild !== authoringDigest) {
       throw new Error('frontend authoring inputs changed during the frontend build; retry the build');
     }
-    const nextManifest = portableViteManifest(
-      await readJson(join(temporaryDir, 'manifest.json')));
+    const nextManifest = portableViteManifest(rawNextManifest);
     // Keep source and deployable locale chunks in one atomic generation. The
     // server validates this digest before serving any Vite entry, so editing a
     // locale without rebuilding fails closed instead of silently serving the
@@ -297,30 +332,36 @@ async function main() {
     // mtime and lose most of its retention grace exactly when long-lived
     // tabs start being the only consumers of that generation.
     const buildTime = new Date();
-    for (const asset of nextAssets) {
-      await utimes(join(liveDir, asset), buildTime, buildTime).catch(() => {});
-    }
+    const [, listedAssets] = await Promise.all([
+      Promise.all([...nextAssets].map(
+        (asset) => utimes(join(liveDir, asset), buildTime, buildTime).catch(() => {}),
+      )),
+      listFiles(assetsDir),
+    ]);
 
     // The current and previous graphs stay pinned unconditionally; older
     // dropped generations survive within the bounded retention window so a
     // tab open across several rebuilds can still fetch its lazy chunks.
     const retained = new Set([...nextAssets, ...previousAssets].map((path) => path.slice('assets/'.length)));
-    const retentionCandidates = [];
-    for (const file of await listFiles(assetsDir)) {
-      if (retained.has(file)) continue;
-      try {
-        const info = await stat(join(assetsDir, ...file.split('/')));
-        retentionCandidates.push({
-          name: file,
-          size: info.size,
-          mtimeMs: info.mtimeMs,
-        });
-      } catch (error) {
-        // A concurrent build may prune between the listing and the stat;
-        // an already-gone candidate needs no deletion plan entry.
-        if (!error || error.code !== 'ENOENT') throw error;
-      }
-    }
+    const retentionCandidates = (await Promise.all(
+      listedAssets
+        .filter((file) => !retained.has(file))
+        .map(async (file) => {
+          try {
+            const info = await stat(join(assetsDir, ...file.split('/')));
+            return {
+              name: file,
+              size: info.size,
+              mtimeMs: info.mtimeMs,
+            };
+          } catch (error) {
+            // A concurrent build may prune between the listing and the stat;
+            // an already-gone candidate needs no deletion plan entry.
+            if (!error || error.code !== 'ENOENT') throw error;
+            return null;
+          }
+        }),
+    )).filter(Boolean);
     const deletions = planRetentionDeletions(
       retentionCandidates,
       Date.now(),
@@ -338,25 +379,23 @@ async function main() {
     // Read the surviving older chunks' references and drop whole broken
     // chains instead of leaving a cached page a dangling import to follow.
     const references = new Map();
-    for (const name of kept) {
-      if (pinned.has(name) || !/\.(?:js|css)$/i.test(name)) continue;
-      let source;
+    const olderJsCss = [...kept].filter((name) => !pinned.has(name) && /\.(?:js|css)$/i.test(name));
+    await Promise.all(olderJsCss.map(async (name) => {
       try {
-        source = await readFile(join(assetsDir, ...name.split('/')), 'utf8');
+        const source = await readFile(join(assetsDir, ...name.split('/')), 'utf8');
+        references.set(name, [...referencedAssets(source)]);
       } catch (error) {
-        if (error && error.code === 'ENOENT') continue;
-        throw error;
+        if (!error || error.code !== 'ENOENT') throw error;
       }
-      references.set(name, [...referencedAssets(source)]);
-    }
+    }));
     const dangling = planDanglingRetainedDeletions({ keep: kept, pinned, references });
     for (const name of dangling) {
       deletions.push(name);
       deleted.add(name);
     }
-    for (const name of deletions) {
-      await rm(join(assetsDir, ...name.split('/')), { force: true });
-    }
+    await Promise.all(deletions.map(
+      (name) => rm(join(assetsDir, ...name.split('/')), { force: true }),
+    ));
     await artifactValidator.validateCandidate(await readJson(join(liveDir, 'manifest.json')), liveDir);
     process.stdout.write(
       `Published ${nextAssets.size} Vite assets; retained ${previousAssets.size} from the previous graph; `

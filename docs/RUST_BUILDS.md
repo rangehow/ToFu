@@ -20,16 +20,50 @@ the workflow, not a second crate list.
 
 All Rust `Makefile` and CI test suites run via `tofu-xtask test-parallel`,
 which streams library unit tests onto worker threads as soon as Cargo links
-them, launches integration/bin test executables concurrently once each Cargo
-group finishes linking its binaries, pipelines feature-isolated `--then`
-groups (so `tofu-db` compiles/runs overlapped with `--workspace --exclude
-tofu-db` while eliminating per-crate Cargo feature-unification recompilations),
-and places ephemeral test scratch under a private Linux `tmpfs` directory
-(`$XDG_RUNTIME_DIR` when mounted read-write `tmpfs` outside `/dev`, otherwise
-`/dev/shm`) while keeping `CARGO_TARGET_DIR` on disk and automatically splitting
-`tofu-db::lib`'s `fastpath::` suite onto the caller's real-disk `$TMPDIR`
-(because native fastpath rejects `tmpfs` by design) and keeping
-`native_routes_wave5` off `/dev/*` when falling back to `/dev/shm`.
+them, streams integration/bin test executables as soon as their owning crate's
+declared `[[bin]]` targets link (via `cargo metadata --no-deps`, so library-only
+crates never wait for the full `--no-run` phase), orders runnable binaries by
+Graham LPT using evict-only `target/.tofu-test-timings.json`, budgets libtest
+worker threads dynamically from `available_parallelism()` (`--test-threads=<alloc>`
+unless overridden by `--test-threads` or `RUST_TEST_THREADS`) so wide suites
+never oversubscribe while tail binaries saturate all cores, pipelines
+feature-isolated `--then` groups (so `tofu-db` compiles/runs overlapped with
+`--workspace --exclude tofu-db` while eliminating per-crate Cargo
+feature-unification recompilations), and places ephemeral test scratch under a
+private Linux `tmpfs` directory (`$XDG_RUNTIME_DIR` when mounted read-write
+`tmpfs` outside `/dev`, otherwise `/dev/shm`) while keeping `CARGO_TARGET_DIR`
+on disk and automatically splitting `tofu-db::lib`'s `fastpath::` suite onto
+the caller's real-disk `$TMPDIR` (because native fastpath rejects `tmpfs` by
+design) and keeping `native_routes_wave5` off `/dev/*` when falling back to
+`/dev/shm`.
+
+For change-scoped behavioral verification, run `make test-behavior`
+(`tofu-xtask test-behavior [--base <ref>] [--files a,b] [--plan] [--json]
+[--include-dependents|--direct-only] [-- <libtest args>]`, owned by
+`packages/tofu-xtask/src/test_behavior.rs`). It maps changed paths through the
+exact `cargo metadata` package graph (with target-level integration precision
+such as `packages/<crate>/tests/<target>.rs`), contract rules, frontend surface
+rules (`scripts/check_frontend_parallel.mjs` + `vitest run --related`), deploy
+and Node gates, docs gates, and the TypeScript SDK, executing every affected
+track concurrently across available cores.
+
+Root `Cargo.toml` sets `[profile.release]` to `opt-level = 3`,
+`codegen-units = 256`, `incremental = true`, `lto = false`, and
+`strip = "symbols"` while keeping `[profile.dist]` (`codegen-units = 1`,
+`lto = "thin"`) unchanged for distribution artifacts:
+
+- **Problem**: `[profile.release]` previously pinned `codegen-units = 16`,
+  forcing rustc to serialize incremental LLVM codegen into 16 coarse partitions
+  and slowing local restart/deploy incremental rebuilds (`19.85s` incremental
+  on `tofu-project`).
+- **Decision**: Raise `[profile.release]` `codegen-units` to `256` (matching
+  rustc's incremental CGU granularity) while keeping `opt-level = 3` and
+  `incremental = true`. Empirically measured on `tofu-project` (96-core EPYC):
+  incremental rebuild dropped from `19.85s` to `7.08s` (`2.80x` faster) with
+  unchanged cold build time (`65.53s` vs `65.90s`).
+- **Alternatives considered**: Lowering `opt-level` to `2` (benchmarked slower
+  incrementally at `8.13s` than `opt-level = 3` at `7.08s`); switching `[profile.dist]`
+  (rejected to preserve release distribution binary optimization).
 
 Root `Cargo.toml` sets `[profile.dev]` and `[profile.test]` to
 `debug = "line-tables-only"` for workspace crates (retaining full `file:line`

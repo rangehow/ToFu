@@ -10,6 +10,8 @@ import { uiButtonTpl, uiEmptyStateTpl } from '../../ui/lit';
 import {
   CLOUD_DRIVE_SUBTYPES, HUB_CATEGORIES, isAvailableStatus, needsAttentionStatus,
   type HubCategory, type HubHealthStatus, type HubMetric, type HubResourceItem, type HubSnapshot,
+  type ResourceCharter, type ResourceCharterPatchPayload, type ResourceOpportunity,
+  type ResourceStrategy, type SupplyTier, type SupplyWaterfallTier,
 } from '../../features/devices/hub-model';
 
 export type HubFilterCategory = 'all' | HubCategory;
@@ -28,6 +30,8 @@ export interface ResourceHubViewState {
   canManage: boolean;
   hasColabPort: boolean;
   hasRemoteAccessPort?: boolean;
+  savingCharter?: boolean;
+  resettingHealth?: boolean;
 }
 
 export interface ResourceHubViewActions {
@@ -45,6 +49,9 @@ export interface ResourceHubViewActions {
   onInspectItem(item: HubResourceItem): void;
   onPrimaryAction(item: HubResourceItem): void;
   onAskChat(item: HubResourceItem): void;
+  onSaveCharter?(patch: ResourceCharterPatchPayload): void;
+  onResetSupplyHealth?(supplyId?: string): void;
+  onOpportunityAction?(opp: ResourceOpportunity): void;
 }
 
 /** Static-literal i18n lookup required by `check_i18n_usage.mjs`. */
@@ -67,6 +74,182 @@ export function statusLabel(status: HubHealthStatus): string {
     case 'attention': return t('devicesPage.hub.status.attention');
     case 'unconfigured': return t('devicesPage.hub.status.unconfigured');
   }
+}
+
+export function supplyTierLabel(tier: SupplyTier): string {
+  switch (tier) {
+    case 'free': return t('devicesPage.hub.tier.free');
+    case 'local_hosted': return t('devicesPage.hub.tier.localHosted');
+    case 'expiring_quota': return t('devicesPage.hub.tier.expiringQuota');
+    case 'companion_credit': return t('devicesPage.hub.tier.companionCredit');
+    case 'subscription': return t('devicesPage.hub.tier.subscription');
+    case 'paid_byo': return t('devicesPage.hub.tier.paidByo');
+  }
+}
+
+export function strategyLabel(strategy: ResourceStrategy): string {
+  switch (strategy) {
+    case 'free_first': return t('devicesPage.hub.strategy.freeFirst');
+    case 'balanced': return t('devicesPage.hub.strategy.balanced');
+    case 'quality_first': return t('devicesPage.hub.strategy.qualityFirst');
+    case 'local_private': return t('devicesPage.hub.strategy.localPrivate');
+  }
+}
+
+const STRATEGIES: readonly ResourceStrategy[] = ['free_first', 'balanced', 'quality_first', 'local_private'];
+
+function renderSupplyAtlas(
+  hub: HubSnapshot,
+  state: ResourceHubViewState,
+  actions: ResourceHubViewActions,
+): TemplateResult | typeof nothing {
+  const waterfall: readonly SupplyWaterfallTier[] = hub.supply_waterfall ?? [];
+  const visibleTiers = waterfall.filter(w => w.total > 0);
+  const charter: ResourceCharter | undefined = hub.charter;
+  const opportunities: readonly ResourceOpportunity[] = hub.opportunities ?? [];
+  const cooledCount = hub.resilience?.length ?? 0;
+
+  if (!visibleTiers.length && !charter && !opportunities.length) return nothing;
+
+  return html`
+    <section class="rh-atlas" aria-label=${t('devicesPage.hub.atlasAria')}>
+      ${visibleTiers.length
+        ? html`
+            <div class="rh-waterfall" data-hub-waterfall="true">
+              <div class="rh-waterfall__head">
+                <span class="rh-waterfall__title">${t('devicesPage.hub.waterfallTitle')}</span>
+                <span class="rh-waterfall__sub">${t('devicesPage.hub.waterfallDesc')}</span>
+                ${cooledCount > 0 && state.canManage && actions.onResetSupplyHealth
+                  ? uiButtonTpl({
+                      label: state.resettingHealth
+                        ? t('devicesPage.hub.probing')
+                        : t('devicesPage.hub.resetCooldowns', { count: String(cooledCount) }),
+                      variant: 'secondary',
+                      size: 'sm',
+                      disabled: Boolean(state.resettingHealth),
+                      onClick: () => actions.onResetSupplyHealth?.(),
+                    })
+                  : nothing}
+              </div>
+              <ol class="rh-waterfall__track">
+                ${visibleTiers.map((tier, idx) => html`
+                  <li class=${tier.cooled > 0 && tier.healthy === 0 ? 'rh-tier-step rh-tier-step--cooled' : 'rh-tier-step'} data-supply-tier=${tier.tier}>
+                    <span class="rh-tier-step__name">${supplyTierLabel(tier.tier)}</span>
+                    <span class="rh-tier-step__count">${tier.healthy}/${tier.total}</span>
+                    ${tier.cooled > 0
+                      ? html`<span class="rh-tier-step__warn">${t('devicesPage.hub.cooledShort', { count: String(tier.cooled) })}</span>`
+                      : nothing}
+                  </li>
+                  ${idx < visibleTiers.length - 1
+                    ? html`<li class="rh-tier-arrow" aria-hidden="true">→</li>`
+                    : nothing}
+                `)}
+              </ol>
+            </div>
+          `
+        : nothing}
+
+      ${charter
+        ? html`
+            <div class="rh-charter" data-hub-charter="true">
+              <div class="rh-charter__group">
+                <span class="rh-charter__label">${t('devicesPage.hub.strategyLabel')}</span>
+                <div class="rh-charter__pills" role="group" aria-label=${t('devicesPage.hub.strategyLabel')}>
+                  ${STRATEGIES.map(strat => html`
+                    <button
+                      type="button"
+                      class=${charter.strategy === strat ? 'rh-pill-btn rh-pill-btn--active' : 'rh-pill-btn'}
+                      aria-pressed=${charter.strategy === strat ? 'true' : 'false'}
+                      data-charter-strategy=${strat}
+                      ?disabled=${!state.canManage || Boolean(state.savingCharter)}
+                      @click=${() => actions.onSaveCharter?.({ strategy: strat })}
+                    >${strategyLabel(strat)}</button>
+                  `)}
+                </div>
+              </div>
+              <div class="rh-charter__group">
+                <span class="rh-charter__label">${t('devicesPage.hub.workerGrantsLabel')}</span>
+                <div class="rh-charter__pills">
+                  <button
+                    type="button"
+                    class=${charter.allow_free_external_workers ? 'rh-pill-btn rh-pill-btn--active' : 'rh-pill-btn'}
+                    aria-pressed=${charter.allow_free_external_workers ? 'true' : 'false'}
+                    data-charter-toggle="free_workers"
+                    ?disabled=${!state.canManage || Boolean(state.savingCharter)}
+                    @click=${() => actions.onSaveCharter?.({ allow_free_external_workers: !charter.allow_free_external_workers })}
+                  >${t('devicesPage.hub.grantFreeWorkers')}</button>
+                  <button
+                    type="button"
+                    class=${charter.auto_fallback_on_free_failure ? 'rh-pill-btn rh-pill-btn--active' : 'rh-pill-btn'}
+                    aria-pressed=${charter.auto_fallback_on_free_failure ? 'true' : 'false'}
+                    data-charter-toggle="auto_failover"
+                    ?disabled=${!state.canManage || Boolean(state.savingCharter)}
+                    @click=${() => actions.onSaveCharter?.({ auto_fallback_on_free_failure: !charter.auto_fallback_on_free_failure })}
+                  >${t('devicesPage.hub.grantAutoFailover')}</button>
+                  <button
+                    type="button"
+                    class=${charter.worker_grants.compute ? 'rh-pill-btn rh-pill-btn--active' : 'rh-pill-btn'}
+                    aria-pressed=${charter.worker_grants.compute ? 'true' : 'false'}
+                    data-charter-toggle="compute"
+                    ?disabled=${!state.canManage || Boolean(state.savingCharter)}
+                    @click=${() => actions.onSaveCharter?.({ worker_grants: { ...charter.worker_grants, compute: !charter.worker_grants.compute } })}
+                  >${t('devicesPage.hub.grantCompute')}</button>
+                  <button
+                    type="button"
+                    class=${charter.worker_grants.storage ? 'rh-pill-btn rh-pill-btn--active' : 'rh-pill-btn'}
+                    aria-pressed=${charter.worker_grants.storage ? 'true' : 'false'}
+                    data-charter-toggle="storage"
+                    ?disabled=${!state.canManage || Boolean(state.savingCharter)}
+                    @click=${() => actions.onSaveCharter?.({ worker_grants: { ...charter.worker_grants, storage: !charter.worker_grants.storage } })}
+                  >${t('devicesPage.hub.grantStorage')}</button>
+                  <button
+                    type="button"
+                    class=${charter.worker_grants.network ? 'rh-pill-btn rh-pill-btn--active' : 'rh-pill-btn'}
+                    aria-pressed=${charter.worker_grants.network ? 'true' : 'false'}
+                    data-charter-toggle="network"
+                    ?disabled=${!state.canManage || Boolean(state.savingCharter)}
+                    @click=${() => actions.onSaveCharter?.({ worker_grants: { ...charter.worker_grants, network: !charter.worker_grants.network } })}
+                  >${t('devicesPage.hub.grantNetwork')}</button>
+                  <button
+                    type="button"
+                    class=${charter.worker_grants.isolated_browser ? 'rh-pill-btn rh-pill-btn--active' : 'rh-pill-btn'}
+                    aria-pressed=${charter.worker_grants.isolated_browser ? 'true' : 'false'}
+                    data-charter-toggle="isolated_browser"
+                    ?disabled=${!state.canManage || Boolean(state.savingCharter)}
+                    @click=${() => actions.onSaveCharter?.({ worker_grants: { ...charter.worker_grants, isolated_browser: !charter.worker_grants.isolated_browser } })}
+                  >${t('devicesPage.hub.grantIsolatedBrowser')}</button>
+                </div>
+              </div>
+            </div>
+          `
+        : nothing}
+
+      ${opportunities.length
+        ? html`
+            <div class="rh-radar" data-hub-radar="true">
+              ${opportunities.slice(0, 3).map(opp => html`
+                <div class=${`rh-radar__item rh-radar__item--${opp.tone}`} data-opportunity-id=${opp.id}>
+                  <div class="rh-radar__text">
+                    <strong class="rh-radar__title">${opp.title}</strong>
+                    <span class="rh-radar__detail">${opp.detail}</span>
+                  </div>
+                  ${opp.action_kind && actions.onOpportunityAction
+                    ? uiButtonTpl({
+                        label: opp.action_kind === 'reset_supply_health'
+                          ? t('devicesPage.hub.resetCooldownsShort')
+                          : t('devicesPage.hub.actionConfigure'),
+                        variant: 'ghost',
+                        size: 'sm',
+                        onClick: () => actions.onOpportunityAction?.(opp),
+                      })
+                    : nothing}
+                </div>
+              `)}
+            </div>
+          `
+        : nothing}
+    </section>
+  `;
 }
 
 function categoryIcon(category: HubCategory, subtype = ''): TemplateResult {
@@ -202,7 +385,14 @@ function renderCard(
           ${categoryIcon(item.category, item.subtype)}
         </span>
         <div class="rh-card__identity">
-          <h3 class="rh-card__name">${item.name}</h3>
+          <div class="rh-card__title-row">
+            <h3 class="rh-card__name">${item.name}</h3>
+            ${item.supply_tier
+              ? html`<span class=${`rh-tier-tag rh-tier-tag--${item.supply_tier}`}>${supplyTierLabel(item.supply_tier)}</span>`
+              : item.free_quota
+                ? html`<span class="rh-tier-tag rh-tier-tag--free">${t('devicesPage.hub.tier.free')}</span>`
+                : nothing}
+          </div>
           ${subParts ? html`<span class="rh-card__provider">${subParts}</span>` : nothing}
         </div>
         <span class="rh-card__status" data-status=${item.status}>
@@ -411,6 +601,12 @@ export function renderResourceHubView(
           </div>
 
           <div class="rh-highlights">
+            ${(h.free_models ?? 0) > 0
+              ? html`<span class="rh-highlight rh-highlight--ok">${t('devicesPage.hub.freeModelsShort', { count: String(h.free_models) })}</span>`
+              : nothing}
+            ${(h.companion_credits ?? 0) > 0
+              ? html`<span class="rh-highlight rh-highlight--ok">${t('devicesPage.hub.creditsShort', { count: String(h.companion_credits) })}</span>`
+              : nothing}
             ${h.remote_access_active
               ? html`<span class="rh-highlight rh-highlight--ok">${t('devicesPage.remote.highlightLive')}</span>`
               : nothing}
@@ -430,6 +626,8 @@ export function renderResourceHubView(
           </div>
         </div>
       </div>
+
+      ${renderSupplyAtlas(hub, state, actions)}
 
       ${matched.length === 0
         ? uiEmptyStateTpl({

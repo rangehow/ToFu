@@ -6,18 +6,20 @@
 
 use crate::auth_mode::AuthMode;
 use crate::routes::{random_hex, serve_conditional_file, sha256_hex, NativeRoutes};
+use crate::static_http::{accepts_gzip, gzip_if_smaller};
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use http::header::{
-    HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, LINK, SET_COOKIE,
+    HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE,
+    LINK, SET_COOKIE, VARY,
 };
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -257,38 +259,74 @@ fn html_escape_attr(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+type FileStamp = Option<(SystemTime, u64)>;
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    Some((mtime, meta.len()))
+}
+
+type UiLangCacheEntry = (FileStamp, String, HashSet<String>);
+
+fn ui_lang_cache() -> &'static Mutex<HashMap<PathBuf, UiLangCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, UiLangCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn resolve_ui_lang(project_root: &Path, cookies: &HashMap<String, String>) -> String {
     let manifest_path = project_root
         .join("frontend")
         .join("src")
         .join("i18n")
         .join("languages.json");
-    let (default_lang, allowed) = std::fs::read_to_string(&manifest_path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .map(|v| {
-            let def = v
-                .get("default")
-                .and_then(Value::as_str)
-                .unwrap_or("zh")
-                .to_owned();
-            let list: HashSet<String> = v
-                .get("languages")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|e| e.get("code").and_then(Value::as_str).map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            (def, list)
+    let stamp = file_stamp(&manifest_path);
+    let cached = ui_lang_cache().lock().ok().and_then(|guard| {
+        guard.get(&manifest_path).and_then(|(s, def, allowed)| {
+            if *s == stamp {
+                Some((def.clone(), allowed.clone()))
+            } else {
+                None
+            }
         })
-        .unwrap_or_else(|| {
-            let mut set = HashSet::new();
-            set.insert("zh".to_owned());
-            set.insert("en".to_owned());
-            ("zh".to_owned(), set)
-        });
+    });
+    let (default_lang, allowed) = match cached {
+        Some(pair) => pair,
+        None => {
+            let parsed = std::fs::read_to_string(&manifest_path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .map(|v| {
+                    let def = v
+                        .get("default")
+                        .and_then(Value::as_str)
+                        .unwrap_or("zh")
+                        .to_owned();
+                    let list: HashSet<String> = v
+                        .get("languages")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|e| {
+                                    e.get("code").and_then(Value::as_str).map(str::to_owned)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (def, list)
+                })
+                .unwrap_or_else(|| {
+                    let mut set = HashSet::new();
+                    set.insert("zh".to_owned());
+                    set.insert("en".to_owned());
+                    ("zh".to_owned(), set)
+                });
+            if let Ok(mut guard) = ui_lang_cache().lock() {
+                guard.insert(manifest_path, (stamp, parsed.0.clone(), parsed.1.clone()));
+            }
+            parsed
+        }
+    };
     let raw = cookies
         .get(UI_LANG_COOKIE)
         .map(|s| s.trim().to_ascii_lowercase())
@@ -394,19 +432,50 @@ fn font_mime_type(asset: &str) -> Option<&'static str> {
     }
 }
 
+type AuthoringEntriesCache = HashMap<PathBuf, (FileStamp, HashMap<String, String>)>;
+
+fn authoring_entries_cache() -> &'static Mutex<AuthoringEntriesCache> {
+    static CACHE: OnceLock<Mutex<AuthoringEntriesCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// The manifest key the shell entry resolves to; shared with
 /// [`crate::frontend_bundle`] so health measures the graph the renderer uses.
 pub(crate) fn resolve_vite_entry_key(project_root: &Path, entry_name: &str) -> String {
     let authoring = project_root.join("frontend").join("authoring-inputs.json");
-    if let Ok(text) = std::fs::read_to_string(&authoring) {
-        if let Ok(val) = serde_json::from_str::<Value>(&text) {
-            if let Some(key) = val
-                .get("entries")
-                .and_then(|e| e.get(entry_name))
-                .and_then(Value::as_str)
-            {
-                return key.to_owned();
+    let stamp = file_stamp(&authoring);
+    let cached = authoring_entries_cache().lock().ok().and_then(|guard| {
+        guard.get(&authoring).and_then(|(s, map)| {
+            if *s == stamp {
+                Some(map.get(entry_name).cloned())
+            } else {
+                None
             }
+        })
+    });
+    if let Some(hit) = cached {
+        if let Some(key) = hit {
+            return key;
+        }
+    } else {
+        let mut entries = HashMap::new();
+        if let Ok(text) = std::fs::read_to_string(&authoring) {
+            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                if let Some(obj) = val.get("entries").and_then(Value::as_object) {
+                    for (k, v) in obj {
+                        if let Some(s) = v.as_str() {
+                            entries.insert(k.clone(), s.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        let found = entries.get(entry_name).cloned();
+        if let Ok(mut guard) = authoring_entries_cache().lock() {
+            guard.insert(authoring, (stamp, entries));
+        }
+        if let Some(key) = found {
+            return key;
         }
     }
     match entry_name {
@@ -719,7 +788,12 @@ fn strip_opensource_experiments_tab(mut html: String) -> String {
     html
 }
 
-fn inject_named_markers(mut html: String, prefix: &str, dir: &Path) -> String {
+fn inject_named_markers_tracked(
+    mut html: String,
+    prefix: &str,
+    dir: &Path,
+    tracked: &mut Vec<(PathBuf, FileStamp)>,
+) -> String {
     let mut search_from = 0;
     while let Some(rel_start) = html[search_from..].find("<!--") {
         let start = search_from + rel_start;
@@ -735,6 +809,8 @@ fn inject_named_markers(mut html: String, prefix: &str, dir: &Path) -> String {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
             if valid {
                 let frag_path = dir.join(format!("{name}.html"));
+                let stamp = file_stamp(&frag_path);
+                tracked.push((frag_path.clone(), stamp));
                 if let Ok(content) = std::fs::read_to_string(&frag_path) {
                     let trimmed = content.trim_end_matches('\n');
                     html.replace_range(start..end, trimmed);
@@ -746,6 +822,79 @@ fn inject_named_markers(mut html: String, prefix: &str, dir: &Path) -> String {
         search_from = end;
     }
     html
+}
+
+struct CachedIndexTemplate {
+    opensource_build: bool,
+    tracked_files: Vec<(PathBuf, FileStamp)>,
+    assembled: Arc<str>,
+}
+
+fn index_template_cache() -> &'static Mutex<HashMap<PathBuf, CachedIndexTemplate>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedIndexTemplate>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_opensource_build_enabled() -> bool {
+    let opensource = std::env::var("TOFU_OPENSOURCE_BUILD").unwrap_or_else(|_| "1".to_owned());
+    matches!(
+        opensource.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Assemble `index.html` + all `APPLICATION_SHELL_FRAGMENT:*` and
+/// `SETTINGS_PANEL:*` fragments once and reuse the assembled shell across
+/// requests while every participating file's `(mtime, len)` stamp is unchanged.
+fn load_assembled_index_template(project_root: &Path) -> Result<Arc<str>, String> {
+    let index_path = project_root.join("index.html");
+    let opensource_build = is_opensource_build_enabled();
+    if let Ok(guard) = index_template_cache().lock() {
+        if let Some(entry) = guard.get(&index_path) {
+            if entry.opensource_build == opensource_build
+                && entry
+                    .tracked_files
+                    .iter()
+                    .all(|(path, stamp)| file_stamp(path) == *stamp)
+            {
+                return Ok(Arc::clone(&entry.assembled));
+            }
+        }
+    }
+
+    let mut tracked_files = vec![(index_path.clone(), file_stamp(&index_path))];
+    let mut html = std::fs::read_to_string(&index_path)
+        .map_err(|e| format!("Failed to read index.html: {e}"))?;
+    if html.matches(APP_ASSET_MARKER).count() != 1 {
+        return Err("index.html must contain exactly one app asset marker".to_owned());
+    }
+    let app_frags_dir = project_root
+        .join("frontend")
+        .join("src")
+        .join("application-shell")
+        .join("fragments");
+    html = inject_named_markers_tracked(
+        html,
+        "APPLICATION_SHELL_FRAGMENT:",
+        &app_frags_dir,
+        &mut tracked_files,
+    );
+    html = strip_opensource_experiments_tab(html);
+    let panels_dir = project_root.join("static").join("settings_panels");
+    html = inject_named_markers_tracked(html, "SETTINGS_PANEL:", &panels_dir, &mut tracked_files);
+
+    let assembled: Arc<str> = Arc::from(html);
+    if let Ok(mut guard) = index_template_cache().lock() {
+        guard.insert(
+            index_path,
+            CachedIndexTemplate {
+                opensource_build,
+                tracked_files,
+                assembled: Arc::clone(&assembled),
+            },
+        );
+    }
+    Ok(assembled)
 }
 
 fn frontend_unavailable_response(method: &Method) -> Response<BoxBody> {
@@ -801,29 +950,13 @@ fn render_index_html_sync(
     push_proof: &str,
 ) -> Result<String, String> {
     let vite_tag = build_vite_asset_tags(project_root, "main")?;
-    let index_path = project_root.join("index.html");
-    let mut html = std::fs::read_to_string(&index_path)
-        .map_err(|e| format!("Failed to read index.html: {e}"))?;
-    if html.matches(APP_ASSET_MARKER).count() != 1 {
-        return Err("index.html must contain exactly one app asset marker".to_owned());
-    }
+    let template = load_assembled_index_template(project_root)?;
     let boot_tag = boot_config_tag("main", push_proof, ui_lang);
     let assets = format!("{boot_tag}\n{vite_tag}\n");
-    html = html.replacen(APP_ASSET_MARKER, &assets, 1);
+    let html = template.replacen(APP_ASSET_MARKER, &assets, 1);
 
     let styles_tag = css_link_tag(project_root, "styles");
-    html = replace_stylesheet_link(&html, "styles", &styles_tag);
-
-    let app_frags_dir = project_root
-        .join("frontend")
-        .join("src")
-        .join("application-shell")
-        .join("fragments");
-    html = inject_named_markers(html, "APPLICATION_SHELL_FRAGMENT:", &app_frags_dir);
-    html = strip_opensource_experiments_tab(html);
-    let panels_dir = project_root.join("static").join("settings_panels");
-    html = inject_named_markers(html, "SETTINGS_PANEL:", &panels_dir);
-    Ok(html)
+    Ok(replace_stylesheet_link(&html, "styles", &styles_tag))
 }
 
 fn render_admin_html_sync(
@@ -863,16 +996,26 @@ fn render_trading_html_sync(
 
 fn html_page_response(
     method: &Method,
+    request_headers: &HeaderMap,
     html: String,
     minted_nonce: Option<String>,
     with_crash_reporting: bool,
 ) -> Response<BoxBody> {
-    let bytes = html.into_bytes();
-    let len = bytes.len();
+    let raw_bytes = html.into_bytes();
+    let (wire_bytes, is_gzip) = if accepts_gzip(request_headers) {
+        if let Some(gz) = gzip_if_smaller(&raw_bytes) {
+            (gz, true)
+        } else {
+            (Bytes::from(raw_bytes), false)
+        }
+    } else {
+        (Bytes::from(raw_bytes), false)
+    };
+    let len = wire_bytes.len();
     let body = if *method == Method::HEAD {
         full_body(Bytes::new())
     } else {
-        full_body(Bytes::from(bytes))
+        full_body(wire_bytes)
     };
     let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::OK;
@@ -884,6 +1027,12 @@ fn html_page_response(
     );
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    if is_gzip {
+        resp.headers_mut()
+            .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
     if with_crash_reporting {
         resp.headers_mut().insert(
             HeaderName::from_static("reporting-endpoints"),
@@ -942,13 +1091,25 @@ pub(crate) async fn handle(
             })
             .await;
             match rendered {
-                Ok(Ok(html)) => Some(html_page_response(method, html, minted_nonce, true)),
+                Ok(Ok(html)) => Some(html_page_response(
+                    method,
+                    headers,
+                    html,
+                    minted_nonce,
+                    true,
+                )),
                 _ => {
                     // Fallback to raw pre-rendered index.html if present without marker
                     let idx = root.join("index.html");
                     if let Ok(raw) = tokio::fs::read_to_string(&idx).await {
                         if !raw.contains(APP_ASSET_MARKER) {
-                            return Some(html_page_response(method, raw, minted_nonce, true));
+                            return Some(html_page_response(
+                                method,
+                                headers,
+                                raw,
+                                minted_nonce,
+                                true,
+                            ));
                         }
                     }
                     Some(frontend_unavailable_response(method))
@@ -965,7 +1126,13 @@ pub(crate) async fn handle(
             })
             .await;
             match rendered {
-                Ok(Ok(html)) => Some(html_page_response(method, html, minted_nonce, false)),
+                Ok(Ok(html)) => Some(html_page_response(
+                    method,
+                    headers,
+                    html,
+                    minted_nonce,
+                    false,
+                )),
                 _ => Some(frontend_unavailable_response(method)),
             }
         }
@@ -978,7 +1145,13 @@ pub(crate) async fn handle(
             })
             .await;
             match rendered {
-                Ok(Ok(html)) => Some(html_page_response(method, html, minted_nonce, false)),
+                Ok(Ok(html)) => Some(html_page_response(
+                    method,
+                    headers,
+                    html,
+                    minted_nonce,
+                    false,
+                )),
                 _ => Some(frontend_unavailable_response(method)),
             }
         }
@@ -1002,6 +1175,7 @@ pub(crate) async fn handle(
             }
             Some(html_page_response(
                 method,
+                headers,
                 "<!doctype html><meta charset=\"utf-8\"><title>Sign in</title>".to_owned(),
                 None,
                 false,
@@ -1027,6 +1201,7 @@ pub(crate) async fn handle(
             }
             Some(html_page_response(
                 method,
+                headers,
                 "<!doctype html><meta charset=\"utf-8\"><title>Dashboard</title>".to_owned(),
                 None,
                 false,
@@ -1302,5 +1477,53 @@ mod trading_replay_page_tests {
         std::fs::write(assets_dir.join("main-UNBUILT1.js"), "export {};").unwrap();
         let html_primary = render_index_html_sync(root.path(), "en", "proof").unwrap();
         assert!(html_primary.contains("src=\"static/vite/assets/main-UNBUILT1.js\""));
+
+        // (e) Shell template cache invalidates immediately when an injected fragment changes,
+        // and GET / negotiates gzip compression when Accept-Encoding: gzip is sent.
+        let panels_dir = root.path().join("static/settings_panels");
+        std::fs::create_dir_all(&panels_dir).unwrap();
+        std::fs::write(
+            root.path().join("index.html"),
+            "<!doctype html><html><head><!-- TOFU_APP_ASSETS --></head><body><!-- SETTINGS_PANEL:demo --></body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            panels_dir.join("demo.html"),
+            "<section>v1-panel-content</section>",
+        )
+        .unwrap();
+        let v1 = render_index_html_sync(root.path(), "zh", "proof-1").unwrap();
+        assert!(v1.contains("v1-panel-content"));
+
+        // Rewrite fragment with different length -> exact stamp invalidation refreshes immediately.
+        std::fs::write(
+            panels_dir.join("demo.html"),
+            "<section>v2-updated-panel-content-longer-for-gzip-compression-test-payload-repeated-repeated-repeated</section>",
+        )
+        .unwrap();
+        let v2 = render_index_html_sync(root.path(), "zh", "proof-2").unwrap();
+        assert!(v2.contains("v2-updated-panel-content"));
+
+        let mut gz_headers = HeaderMap::new();
+        gz_headers.insert(
+            http::header::ACCEPT_ENCODING,
+            http::HeaderValue::from_static("gzip, deflate"),
+        );
+        let gz_resp = handle(&routes, &Method::GET, "/", &gz_headers, "req-gz")
+            .await
+            .expect("gzipped index response");
+        assert_eq!(gz_resp.status(), StatusCode::OK);
+        assert_eq!(
+            gz_resp
+                .headers()
+                .get(http::header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let gz_bytes = gz_resp.into_body().collect().await.unwrap().to_bytes();
+        let mut decoder = flate2::read::GzDecoder::new(&gz_bytes[..]);
+        let mut decoded = String::new();
+        std::io::Read::read_to_string(&mut decoder, &mut decoded).unwrap();
+        assert!(decoded.contains("v2-updated-panel-content"));
     }
 }

@@ -56,6 +56,7 @@ pub mod repo_map;
 pub(super) mod research_discovery;
 pub(super) mod research_document;
 pub(super) mod research_workspace;
+pub(crate) mod resource_brief;
 pub(crate) mod resource_download;
 mod resource_tools;
 pub(super) mod response_documents;
@@ -1828,6 +1829,16 @@ impl ProductionToolPort {
                     Some(_) => self.run_storage_tool(call, |ctx| research_workspace::run(ctx, &args)),
                     None => ToolRun::RefusedBeforeEntry { reason: "Research workspace requires a resident owner-scoped Turn".into() },
                 },
+                "resource_brief" => self.run_storage_tool(call, |ctx| {
+                    let project = Some(self.workspace.to_string_lossy().into_owned());
+                    resource_brief::execute(
+                        ctx,
+                        self.data_root.as_deref(),
+                        project.as_deref(),
+                        self.session_role,
+                        &args,
+                    )
+                }),
                 "resource_execute" => match &self.colab_execution {
                     Some((config, host, workspace)) => self.run_storage_tool(call, |ctx| {
                         resource_tools::colab::execute(ctx, host, config, workspace, &args, cancel)

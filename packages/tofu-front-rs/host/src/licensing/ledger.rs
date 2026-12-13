@@ -361,7 +361,10 @@ impl LicenseStore {
             "{STUDIO_CERTIFICATE_SCHEMA}|{owner}|{}|{}|{}|{}|{}|{}|{}|{}",
             snap.report.subject.tenant_id.as_deref().unwrap_or(""),
             snap.report.tier.as_str(),
-            snap.report.license_id.as_deref().unwrap_or("community"),
+            snap.report
+                .license_id
+                .as_deref()
+                .unwrap_or(snap.report.tier.as_str()),
             snap.report.key_id.as_deref().unwrap_or("unsigned"),
             devices.used_devices,
             ledger.total_exports,

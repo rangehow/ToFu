@@ -1572,52 +1572,95 @@ if [ "$REUSE_IMPLIED_SKIP" -eq 1 ]; then
     say "--reuse-build publishes the audited tuple, so the frontend is asserted against the receipt, not rebuilt (implied --skip-frontend)"
 fi
 
-if [ "$SKIP_FRONTEND" -eq 0 ]; then
-    build_frontend
-else
-    # `--skip-frontend` is the path that made tonight's gap reachable: the deploy
-    # never looked at `static/vite` at all, so a checkout whose bundle was never
-    # built (or was built for another revision) published a server that would
-    # serve a fallback shell. Skipping the BUILD does not skip the assertion.
-    assert_frontend_bundle "no bundle is built under --skip-frontend, so this assertion is the only thing standing between the checkout and a shell with no bundle behind it."
-fi
-
-if [ "$BUILD_REUSED" -eq 1 ]; then
-    # The audited artifacts are already on disk and re-hashed by the gate; the
-    # paths came from the receipt, so this is the same object the audit measured.
-    say "Skipping the cargo build: publishing the audited artifacts named by $(basename "$BUILD_RECEIPT_PATH")."
-else
-    say "Building Rust runtime binaries incrementally into target/release/..."
+if [ "$SKIP_FRONTEND" -eq 0 ] && [ "$BUILD_REUSED" -eq 0 ] && [ "$BUILD_NO_BUILD" -eq 0 ]; then
+    # Frontend Vite composition/build and Rust cargo compilation write to
+    # disjoint outputs; run both in parallel across available cores while
+    # preserving phase attribution and post-build bundle assertions.
+    say "Building frontend bundle (static/vite) and Rust runtime binaries concurrently..."
     if [ "$REBUILD_EXPLICIT" -eq 1 ]; then
         say "REBUILT FROM SOURCE (--rebuild): this deploy compiles, so the receipt records provider 'deploy-inline-cargo', not an audited build"
     fi
-    if [ "$BUILD_NO_BUILD" -eq 1 ]; then
-        # `--no-build`: publish what is already in target/release/ and say in the
-        # receipt that nothing proves those bytes — a weaker, but named, mode.
-        say "PREBUILT (--no-build): publishing target/release/ as it is; no build receipt proves these bytes match this source."
-        SERVER_BIN="$PROJECT/target/release/tofu-server"
-        ENGINE_BIN="$PROJECT/target/release/tofu-engine"
-        SQL_BIN="$PROJECT/target/release/tofu-sql-authority"
-        MANAGER_BIN="$PROJECT/target/release/tofu-manager"
-        measure_local_artifacts prebuilt
-    else
-        # The deploy's OWN compile has the same hazard the build receipt just
-        # stopped making: HEAD is read after cargo returns, so a landing during
-        # the compile would stamp this provenance block with a tree its bytes
-        # never came from. Read it first, again afterwards, and let the block
-        # carry both.
-        LOCAL_BUILD_HEAD_AT_START="$(git -C "$PROJECT" rev-parse HEAD 2>/dev/null || true)"
-        guard rust-build build_rust_runtime
-
-        SERVER_BIN="$PROJECT/target/release/tofu-server"
-        ENGINE_BIN="$PROJECT/target/release/tofu-engine"
-        SQL_BIN="$PROJECT/target/release/tofu-sql-authority"
-        MANAGER_BIN="$PROJECT/target/release/tofu-manager"
-        # Record what this deploy compiled, so a receipt can never be mistaken for
-        # an audit of these bytes.
-        measure_local_artifacts inline
+    # The deploy's OWN compile has the same hazard the build receipt just
+    # stopped making: HEAD is read after cargo returns, so a landing during
+    # the compile would stamp this provenance block with a tree its bytes
+    # never came from. Read it first, again afterwards, and let the block
+    # carry both.
+    LOCAL_BUILD_HEAD_AT_START="$(git -C "$PROJECT" rev-parse HEAD 2>/dev/null || true)"
+    fe_log="$RUN_DIR/frontend-build.log"
+    rs_log="$RUN_DIR/rust-build.log"
+    phase "frontend+rust-build"
+    build_frontend_bundle >"$fe_log" 2>&1 &
+    fe_pid=$!
+    build_rust_runtime >"$rs_log" 2>&1 &
+    rs_pid=$!
+    fe_rc=0
+    rs_rc=0
+    wait "$fe_pid" || fe_rc=$?
+    wait "$rs_pid" || rs_rc=$?
+    [ -s "$fe_log" ] && cat "$fe_log"
+    [ -s "$rs_log" ] && cat "$rs_log"
+    if [ "$fe_rc" -ne 0 ]; then
+        phase frontend-build
+        die "phase 'frontend-build' exited ${fe_rc}" "$fe_rc"
     fi
+    if [ "$rs_rc" -ne 0 ]; then
+        phase rust-build
+        die "phase 'rust-build' exited ${rs_rc}" "$rs_rc"
+    fi
+    say "Frontend bundle published."
+    assert_frontend_bundle "the build command completed, so a bundle must exist now: a build that leaves no manifest is a deploy with nothing to serve."
+    SERVER_BIN="$PROJECT/target/release/tofu-server"
+    ENGINE_BIN="$PROJECT/target/release/tofu-engine"
+    SQL_BIN="$PROJECT/target/release/tofu-sql-authority"
+    MANAGER_BIN="$PROJECT/target/release/tofu-manager"
+    measure_local_artifacts inline
     EXPECTED_SHA="$(sha256sum "$SERVER_BIN" | awk '{print $1}')"
+else
+    if [ "$SKIP_FRONTEND" -eq 0 ]; then
+        build_frontend
+    else
+        # `--skip-frontend` is the path that made tonight's gap reachable: the deploy
+        # never looked at `static/vite` at all, so a checkout whose bundle was never
+        # built (or was built for another revision) published a server that would
+        # serve a fallback shell. Skipping the BUILD does not skip the assertion.
+        assert_frontend_bundle "no bundle is built under --skip-frontend, so this assertion is the only thing standing between the checkout and a shell with no bundle behind it."
+    fi
+
+    if [ "$BUILD_REUSED" -eq 1 ]; then
+        # The audited artifacts are already on disk and re-hashed by the gate; the
+        # paths came from the receipt, so this is the same object the audit measured.
+        say "Skipping the cargo build: publishing the audited artifacts named by $(basename "$BUILD_RECEIPT_PATH")."
+    else
+        say "Building Rust runtime binaries incrementally into target/release/..."
+        if [ "$REBUILD_EXPLICIT" -eq 1 ]; then
+            say "REBUILT FROM SOURCE (--rebuild): this deploy compiles, so the receipt records provider 'deploy-inline-cargo', not an audited build"
+        fi
+        if [ "$BUILD_NO_BUILD" -eq 1 ]; then
+            # `--no-build`: publish what is already in target/release/ and say in the
+            # receipt that nothing proves those bytes — a weaker, but named, mode.
+            say "PREBUILT (--no-build): publishing target/release/ as it is; no build receipt proves these bytes match this source."
+            SERVER_BIN="$PROJECT/target/release/tofu-server"
+            ENGINE_BIN="$PROJECT/target/release/tofu-engine"
+            SQL_BIN="$PROJECT/target/release/tofu-sql-authority"
+            MANAGER_BIN="$PROJECT/target/release/tofu-manager"
+            measure_local_artifacts prebuilt
+        else
+            # Same hazard, same answer as the concurrent build above: read the tree
+            # BEFORE cargo runs, so a landing mid-compile cannot be stamped as this
+            # build's source.
+            LOCAL_BUILD_HEAD_AT_START="$(git -C "$PROJECT" rev-parse HEAD 2>/dev/null || true)"
+            guard rust-build build_rust_runtime
+
+            SERVER_BIN="$PROJECT/target/release/tofu-server"
+            ENGINE_BIN="$PROJECT/target/release/tofu-engine"
+            SQL_BIN="$PROJECT/target/release/tofu-sql-authority"
+            MANAGER_BIN="$PROJECT/target/release/tofu-manager"
+            # Record what this deploy compiled, so a receipt can never be mistaken for
+            # an audit of these bytes.
+            measure_local_artifacts inline
+        fi
+        EXPECTED_SHA="$(sha256sum "$SERVER_BIN" | awk '{print $1}')"
+    fi
 fi
 
 # The slot manifest names the tree the published bytes came from. Say it here

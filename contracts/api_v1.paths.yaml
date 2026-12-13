@@ -832,18 +832,58 @@ paths:
       tags:
       - legacy
       summary: common.quiescence_check
-      description: ''
+      description: >-
+        The engine's live attempt count, or an honest `unknown` when this front
+        door cannot see the engine. A reader may only conclude "idle" from
+        `state: measured` with `in_flight: 0`; the manager's deferred-restart
+        gate and the Android local-kernel lifecycle both hold on anything else.
       parameters: []
       responses:
         '200':
-          description: OK
+          description: >-
+            `state: measured` with `quiet`/`in_flight` read from the engine's
+            live-attempt source, or `state: unknown` with `quiet`, `quiescent`
+            and `in_flight` null plus the `reason` it could not look.
           content:
             application/json:
               schema:
                 type: object
+                required:
+                - ok
+                - state
                 properties:
                   ok:
                     type: boolean
+                  state:
+                    type: string
+                    enum:
+                    - measured
+                    - unknown
+                  source:
+                    type: string
+                    description: >-
+                      The live-attempt source that answered (`engine_registry`,
+                      `engine_control_health`) or `none` when no source is
+                      attached to this front door.
+                  quiet:
+                    type:
+                    - boolean
+                    - 'null'
+                  quiescent:
+                    type:
+                    - boolean
+                    - 'null'
+                    description: Legacy spelling of `quiet`, kept for readers that predate it.
+                  in_flight:
+                    type:
+                    - integer
+                    - 'null'
+                    description: The engine's live attempt count; null unless `state` is `measured`.
+                  ts:
+                    type: integer
+                  reason:
+                    type: string
+                    description: Why the count could not be read; present only when `state` is `unknown`.
         '400':
           description: Bad Request
           content:
@@ -35883,6 +35923,98 @@ paths:
       responses:
         '200':
           description: Updated resource item with probe snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/charter:
+    get:
+      operationId: resources_charter_get
+      tags:
+      - capabilities
+      summary: Read the effective global or project-scoped Resource Charter governing Lead and Worker resource utilization and free-supply failover
+      parameters:
+      - name: path
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Effective Resource Charter
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+    put:
+      operationId: resources_charter_put
+      tags:
+      - capabilities
+      summary: Update the global or project-scoped Resource Charter for Lead and Worker resource grants and free-supply routing strategy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Saved Resource Charter
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/supply/reset-health:
+    post:
+      operationId: resources_supply_reset_health
+      tags:
+      - capabilities
+      summary: Clear tripped circuit-breaker cooldowns on free or external intelligence supply entries
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Cleared supply circuit-breaker entries
           content:
             application/json:
               schema:

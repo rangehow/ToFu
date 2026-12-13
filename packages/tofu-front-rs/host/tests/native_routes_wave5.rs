@@ -5045,11 +5045,26 @@ async fn wave5_stability_storage_ops_quiescence_egress_reset_offer_and_stale_rou
     assert_eq!(db_degraded.json()["data"]["engine"]["ready"], false);
     *store.system_health_ready.lock().unwrap() = Some(true);
 
-    // 2. GET /health/quiescence emits both `quiet: true` and `quiescent: true`.
+    // 2. GET /health/quiescence reports what this process could measure. This
+    //    composition attaches no engine live-attempt source, so the honest
+    //    answer is `unknown` with null booleans: the constant `quiet` this route
+    //    used to print was a claim the front door cannot make (the manager's
+    //    restart gate and the Android kernel lifecycle both read it as one).
     let quiescence = send(server.addr, "GET", "/health/quiescence", &[]).await;
     assert_eq!(quiescence.status, 200, "{}", quiescence.text());
-    assert_eq!(quiescence.json()["quiet"], true);
-    assert_eq!(quiescence.json()["quiescent"], true);
+    let quiescence = quiescence.json();
+    assert_eq!(quiescence["state"], "unknown");
+    assert_eq!(quiescence["source"], "none");
+    assert_eq!(quiescence["quiet"], Value::Null);
+    assert_eq!(quiescence["quiescent"], Value::Null);
+    assert_eq!(quiescence["in_flight"], Value::Null);
+    assert!(
+        quiescence["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no engine live-attempt source"),
+        "{quiescence}"
+    );
 
     // 3. OAuth store-token / status / reset-offer consume / logout use `model_routing.secret.*`.
     let stored = send_body(

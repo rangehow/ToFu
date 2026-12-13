@@ -226,20 +226,18 @@ async function readManifest() {
 }
 
 async function readSectionPieces(rows) {
-  const pieces = [];
-  for (const row of rows) {
+  const prefix = sectionsRoot.endsWith(path.sep) ? sectionsRoot : `${sectionsRoot}${path.sep}`;
+  return Promise.all(rows.map(async (row) => {
     const relativePath = row.path;
     const absolutePath = path.resolve(sectionsRoot, relativePath);
-    const prefix = sectionsRoot.endsWith(path.sep) ? sectionsRoot : `${sectionsRoot}${path.sep}`;
     if (!absolutePath.startsWith(prefix)) throw new Error(`unsafe runtime section path: ${relativePath}`);
     const source = await fs.readFile(absolutePath, 'utf8');
     const expected = `/* ===== migrated source: ${row.source} ===== */`;
     if (!source.startsWith(`${expected}\n`)) {
       throw new Error(`runtime section marker mismatch: ${row.path}`);
     }
-    pieces.push(source);
-  }
-  return pieces;
+    return source;
+  }));
 }
 
 function runtimeBindingSetter(binding) {
@@ -426,26 +424,26 @@ async function renderRuntimes() {
 
 export async function composeRuntime({ check = false } = {}) {
   const { manifest, outputs } = await renderRuntimes();
-  const stale = [];
-  for (const [outputPath, expected] of outputs) {
+  const checked = await Promise.all([...outputs].map(async ([outputPath, expected]) => {
     let actual = '';
     try {
       actual = await fs.readFile(outputPath, 'utf8');
     } catch (error) {
       if (!error || error.code !== 'ENOENT') throw error;
     }
-    if (actual !== expected) stale.push({ outputPath, expected });
-  }
+    return actual !== expected ? { outputPath, expected } : null;
+  }));
+  const stale = checked.filter(Boolean);
   if (check && stale.length > 0) {
     throw new Error(
       `${stale.map((item) => relativeToRepository(item.outputPath)).join(', ')} `
       + 'is stale; run node scripts/compose_frontend_runtime.mjs',
     );
   }
-  for (const item of stale) {
+  await Promise.all(stale.map(async (item) => {
     await fs.mkdir(path.dirname(item.outputPath), { recursive: true });
     await fs.writeFile(item.outputPath, item.expected, 'utf8');
-  }
+  }));
   const sectionCount = manifest.sections.length + manifest.lazyBundles.reduce(
     (total, bundle) => total + bundle.sections.length, 0,
   );

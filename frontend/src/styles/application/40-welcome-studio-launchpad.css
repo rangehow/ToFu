@@ -1,29 +1,42 @@
-/* Equal-weight shortcuts sit beneath the welcome composer. */
+/* Elevated studio shortcut tiles sit beneath the welcome composer. */
 .welcome-studio-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--space-2);
+  gap: var(--space-3);
 }
 .welcome-studio-card {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: var(--space-2);
+  justify-content: flex-start;
+  gap: var(--space-3);
   min-block-size: var(--control-h-lg);
-  padding: var(--space-2);
+  padding: var(--space-2) var(--space-3);
   border: var(--control-edge-inset) solid var(--border);
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--surface-control) 60%, transparent);
+  border-radius: var(--radius-md);
+  background: linear-gradient(
+    180deg,
+    var(--surface-elevated),
+    color-mix(in srgb, var(--surface-control) 86%, transparent)
+  );
+  box-shadow: var(--shadow-card);
   color: var(--text-primary);
-  font: var(--weight-medium) var(--font-size-md) / var(--leading-tight) var(--font-ui);
+  font: var(--weight-semibold) var(--font-size-md) / var(--leading-tight) var(--font-ui);
   text-align: start;
   cursor: pointer;
-  transition: border-color var(--motion-fast) var(--ease-standard),
-    background var(--motion-fast) var(--ease-standard);
+  transition:
+    transform var(--motion-fast) var(--ease-spring),
+    border-color var(--motion-fast) var(--ease-standard),
+    background var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard);
 }
 .welcome-studio-card:hover {
-  border-color: var(--accent);
+  transform: translateY(calc(-1 * var(--control-edge-inset)));
+  border-color: color-mix(in srgb, var(--accent) 72%, var(--border));
   background: var(--surface-control-hover);
+  box-shadow: var(--shadow-card), 0 0 0 var(--control-edge-inset) var(--accent-subtle);
+}
+.welcome-studio-card:active {
+  transform: translateY(0);
 }
 .welcome-studio-card:focus-visible {
   outline: none;
@@ -35,11 +48,34 @@
 }
 .welcome-studio-card__icon {
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
+  width: var(--control-h-sm);
+  height: var(--control-h-sm);
+  border-radius: var(--radius-sm);
+  background: var(--accent-subtle);
   color: var(--accent);
+  transition: background var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-spring);
+}
+.welcome-studio-card:hover .welcome-studio-card__icon {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  transform: scale(1.06);
+}
+@media (prefers-reduced-motion: reduce) {
+  .welcome-studio-card,
+  .welcome-studio-card__icon {
+    transition: none;
+  }
+  .welcome-studio-card:hover,
+  .welcome-studio-card:hover .welcome-studio-card__icon {
+    transform: none;
+  }
 }
 @media (max-width: 768px) {
   .welcome-studio-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-2);
   }
 }

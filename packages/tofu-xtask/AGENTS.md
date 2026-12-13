@@ -29,6 +29,14 @@ Cargo workspace (`packages/tofu-xtask`).
   `docs/RUST_BUILDS.md`).
 - `tofu-xtask server-test-authority`: prints the local storage authority binary
   path for `make test-server`.
+- `tofu-xtask test-parallel` (`make test`, `make test-*`): streams Cargo test
+  binaries across available cores with dynamic `--test-threads` budgeting, LPT
+  ordering (`target/.tofu-test-timings.json`), per-crate integration streaming,
+  and private Linux `tmpfs` scratch (`src/test_parallel.rs`).
+- `tofu-xtask test-behavior` (`make test-behavior`): maps changed files through
+  the `cargo metadata` package graph, contracts, frontend, deploy scripts, docs,
+  and SDK rules, running every affected behavioral verification track
+  concurrently (`src/test_behavior.rs`).
 
 ## Generator modules
 

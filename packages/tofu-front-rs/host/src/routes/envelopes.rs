@@ -4,16 +4,18 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{now_millis, RouteStorageError};
+use crate::static_http::{accepts_gzip, gzip_if_smaller};
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
 use http::header::{
-    HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
-    RETRY_AFTER,
+    HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG,
+    IF_NONE_MATCH, RETRY_AFTER, VARY,
 };
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::io::Write;
 
 /// Extract explicit `owner_user_id` from the validated principal.
 /// Never falls back to personal user id `1`.
@@ -109,6 +111,216 @@ pub(crate) fn sort_json_value(value: &Value) -> Value {
     }
 }
 
+/// Write recursively key-sorted compact UTF-8 JSON directly from `&Value`
+/// without cloning any `Value` or `String` keys.
+fn write_sorted_json_utf8(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Null => out.extend_from_slice(b"null"),
+        Value::Bool(true) => out.extend_from_slice(b"true"),
+        Value::Bool(false) => out.extend_from_slice(b"false"),
+        Value::Number(num) => {
+            let _ = serde_json::to_writer(&mut *out, num);
+        }
+        Value::String(s) => {
+            let _ = serde_json::to_writer(&mut *out, s);
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_sorted_json_utf8(item, out);
+            }
+            out.push(b']');
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&str, &Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            out.push(b'{');
+            for (idx, (k, v)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                let _ = serde_json::to_writer(&mut *out, k);
+                out.push(b':');
+                write_sorted_json_utf8(v, out);
+            }
+            out.push(b'}');
+        }
+    }
+}
+
+/// Stream a JSON-escaped ASCII string (matching `serde_json` + Python
+/// `ensure_ascii=True`) directly into a SHA-256 hasher with zero heap copies.
+fn hash_json_str_ascii(hasher: &mut Sha256, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    hasher.update(b"\"");
+    let bytes = s.as_bytes();
+    let mut clean_start = 0usize;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if (0x20..=0x7f).contains(&b) && b != b'"' && b != b'\\' {
+            idx += 1;
+            continue;
+        }
+        if clean_start < idx {
+            hasher.update(&bytes[clean_start..idx]);
+        }
+        if b < 0x80 {
+            match b {
+                b'"' => hasher.update(b"\\\""),
+                b'\\' => hasher.update(b"\\\\"),
+                0x08 => hasher.update(b"\\b"),
+                0x0c => hasher.update(b"\\f"),
+                b'\n' => hasher.update(b"\\n"),
+                b'\r' => hasher.update(b"\\r"),
+                b'\t' => hasher.update(b"\\t"),
+                ctrl => {
+                    let esc = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(ctrl >> 4) as usize],
+                        HEX[(ctrl & 0x0f) as usize],
+                    ];
+                    hasher.update(esc);
+                }
+            }
+            idx += 1;
+            clean_start = idx;
+        } else {
+            let ch = s[idx..].chars().next().expect("valid utf-8 boundary");
+            let cp = ch as u32;
+            if cp <= 0xffff {
+                let esc = [
+                    b'\\',
+                    b'u',
+                    HEX[((cp >> 12) & 0x0f) as usize],
+                    HEX[((cp >> 8) & 0x0f) as usize],
+                    HEX[((cp >> 4) & 0x0f) as usize],
+                    HEX[(cp & 0x0f) as usize],
+                ];
+                hasher.update(esc);
+            } else {
+                let adj = cp - 0x1_0000;
+                let hi = 0xd800 + (adj >> 10);
+                let lo = 0xdc00 + (adj & 0x3ff);
+                let esc = [
+                    b'\\',
+                    b'u',
+                    HEX[((hi >> 12) & 0x0f) as usize],
+                    HEX[((hi >> 8) & 0x0f) as usize],
+                    HEX[((hi >> 4) & 0x0f) as usize],
+                    HEX[(hi & 0x0f) as usize],
+                    b'\\',
+                    b'u',
+                    HEX[((lo >> 12) & 0x0f) as usize],
+                    HEX[((lo >> 8) & 0x0f) as usize],
+                    HEX[((lo >> 4) & 0x0f) as usize],
+                    HEX[(lo & 0x0f) as usize],
+                ];
+                hasher.update(esc);
+            }
+            idx += ch.len_utf8();
+            clean_start = idx;
+        }
+    }
+    if clean_start < bytes.len() {
+        hasher.update(&bytes[clean_start..]);
+    }
+    hasher.update(b"\"");
+}
+
+struct Sha256IoWriter<'a>(&'a mut Sha256);
+
+impl Write for Sha256IoWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hash_sorted_json_ascii(value: &Value, hasher: &mut Sha256, inject_root_ok: bool) {
+    match value {
+        Value::Null => hasher.update(b"null"),
+        Value::Bool(true) => hasher.update(b"true"),
+        Value::Bool(false) => hasher.update(b"false"),
+        Value::Number(num) => {
+            let _ = serde_json::to_writer(Sha256IoWriter(hasher), num);
+        }
+        Value::String(s) => hash_json_str_ascii(hasher, s),
+        Value::Array(items) => {
+            hasher.update(b"[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b",");
+                }
+                hash_sorted_json_ascii(item, hasher, false);
+            }
+            hasher.update(b"]");
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&str, &Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let need_ok = inject_root_ok && !map.contains_key("ok");
+            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            hasher.update(b"{");
+            let mut emitted = false;
+            let mut ok_emitted = !need_ok;
+            for (k, v) in entries {
+                if !ok_emitted && k > "ok" {
+                    if emitted {
+                        hasher.update(b",");
+                    }
+                    hasher.update(b"\"ok\":true");
+                    emitted = true;
+                    ok_emitted = true;
+                }
+                if emitted {
+                    hasher.update(b",");
+                }
+                hash_json_str_ascii(hasher, k);
+                hasher.update(b":");
+                hash_sorted_json_ascii(v, hasher, false);
+                emitted = true;
+            }
+            if !ok_emitted {
+                if emitted {
+                    hasher.update(b",");
+                }
+                hasher.update(b"\"ok\":true");
+            }
+            hasher.update(b"}");
+        }
+    }
+}
+
+/// Build `{"data":<sorted_json>,"meta":{"requestId":...,"serverTimeMs":...}}`
+/// directly into a byte buffer without cloning `data`.
+fn build_v4_envelope_bytes(data: &Value, request_id: &str, server_time_ms: i64) -> Vec<u8> {
+    let rid = if request_id.is_empty() {
+        "unassigned"
+    } else {
+        request_id
+    };
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(b"{\"data\":");
+    write_sorted_json_utf8(data, &mut out);
+    out.extend_from_slice(b",\"meta\":{\"requestId\":");
+    let _ = serde_json::to_writer(&mut out, rid);
+    out.extend_from_slice(b",\"serverTimeMs\":");
+    let _ = write!(&mut out, "{server_time_ms}");
+    out.extend_from_slice(b"}}");
+    out
+}
+
 /// Build a projected API v4 non-conditional response (mutations `POST`/`PUT`/
 /// `PATCH`/`DELETE` and `201 Created`) matching `packages/tofu-front-rs/host/src/routes/envelopes.rs`:
 /// wraps recursively sorted `data` in `{"data":...,"meta":{"requestId":...,"serverTimeMs":...}}`
@@ -130,9 +342,7 @@ pub(crate) fn v4_json_response_with_headers(
     cache_control: Option<&str>,
     extra_headers: &[(HeaderName, HeaderValue)],
 ) -> Response<BoxBody> {
-    let sorted_data = sort_json_value(data);
-    let data_json = serde_json::to_string(&sorted_data).unwrap_or_else(|_| "{}".to_owned());
-    let body = v4_envelope_json(&data_json, request_id, now_millis()).into_bytes();
+    let body = build_v4_envelope_bytes(data, request_id, now_millis());
     json_bytes_response(method, status, body, cache_control, extra_headers)
 }
 
@@ -141,6 +351,7 @@ pub(crate) fn v4_json_response_with_headers(
 /// Python's `json.dumps(..., ensure_ascii=True)` used by Quart's
 /// `DefaultJSONProvider` when hashing the pre-envelope `api_ok(...)` payload
 /// for weak ETag derivation.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn escape_json_ascii(json: &str) -> String {
     if json.is_ascii() {
         return json.to_owned();
@@ -166,32 +377,21 @@ pub(crate) fn escape_json_ascii(json: &str) -> String {
 
 /// Build a projected API v4 conditional GET/HEAD response matching
 /// `packages/tofu-front-rs/host/src/routes/envelopes.rs`:
-/// - derives weak ETag `W/"<sha256[:32]>"` from the pre-envelope `api_ok(data)`
-///   JSON representation (`{"ok":true,...}\n` in recursively sorted-key compact
-///   ASCII wire order, matching Quart `jsonify` before `success_envelope` strips `ok`);
+/// - derives weak ETag `W/"<sha256[:32]>"` by streaming recursively sorted-key
+///   ASCII JSON directly into SHA-256 (zero `Value` clones, zero JSON encoding
+///   on `304 Not Modified`);
 /// - sets `Cache-Control: private, no-cache`;
-/// - wraps `data` in `{"data":...,"meta":{"requestId":...,"serverTimeMs":...}}`.
+/// - wraps `data` in `{"data":...,"meta":{"requestId":...,"serverTimeMs":...}}`
+///   and negotiates gzip content-coding when `Accept-Encoding: gzip` is sent
+///   and compression strictly reduces wire length.
 pub(crate) fn v4_conditional_read_response(
     method: &Method,
     headers: &HeaderMap,
     data: &Value,
     request_id: &str,
 ) -> Response<BoxBody> {
-    let sorted_data = sort_json_value(data);
-    let data_json = serde_json::to_string(&sorted_data).unwrap_or_else(|_| "{}".to_owned());
-    let pre_envelope = match &sorted_data {
-        Value::Object(map) => {
-            let mut with_ok = map.clone();
-            with_ok.entry("ok".to_owned()).or_insert(Value::Bool(true));
-            sort_json_value(&Value::Object(with_ok))
-        }
-        other => other.clone(),
-    };
-    let pre_envelope_json =
-        serde_json::to_string(&pre_envelope).unwrap_or_else(|_| data_json.clone());
-    let pre_envelope_ascii = escape_json_ascii(&pre_envelope_json);
     let mut hasher = Sha256::new();
-    hasher.update(pre_envelope_ascii.as_bytes());
+    hash_sorted_json_ascii(data, &mut hasher, true);
     hasher.update(b"\n");
     let digest = hex::encode(hasher.finalize());
     let tag = &digest[..32];
@@ -205,13 +405,27 @@ pub(crate) fn v4_conditional_read_response(
         response
             .headers_mut()
             .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+        response
+            .headers_mut()
+            .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
         return response;
     }
-    let body = v4_envelope_json(&data_json, request_id, now_millis()).into_bytes();
-    let mut extra = Vec::with_capacity(1);
+    let raw_body = build_v4_envelope_bytes(data, request_id, now_millis());
+    let mut extra = Vec::with_capacity(3);
     if let Ok(value) = HeaderValue::from_str(&weak_etag) {
         extra.push((ETAG, value));
     }
+    extra.push((VARY, HeaderValue::from_static("Accept-Encoding")));
+    let body = if accepts_gzip(headers) {
+        if let Some(gz) = gzip_if_smaller(&raw_body) {
+            extra.push((CONTENT_ENCODING, HeaderValue::from_static("gzip")));
+            gz.to_vec()
+        } else {
+            raw_body
+        }
+    } else {
+        raw_body
+    };
     json_bytes_response(
         method,
         StatusCode::OK,
@@ -1033,5 +1247,101 @@ mod tests {
         let bytes = outage_resp.into_body().collect().await.unwrap().to_bytes();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["code"], "storage_unavailable");
+    }
+
+    #[tokio::test]
+    async fn streaming_sorted_json_and_etag_match_legacy_reference_and_negotiate_gzip() {
+        use flate2::read::GzDecoder;
+        use http::header::ACCEPT_ENCODING;
+        use http_body_util::BodyExt as _;
+        use serde_json::json;
+        use std::io::Read as _;
+
+        let samples = vec![
+            json!({
+                "zeta": "中文测试\n\t\"quote\"\\slash\u{0007}\u{0008}\u{000c}\u{001f}🚀",
+                "alpha": [1, -42, 3.25, true, false, null, {"b": 2, "a": 1}],
+                "nested": {"中文key": "值😀", "m": {"z": 0, "a": 9}}
+            }),
+            json!({"ok": false, "b": "keep explicit ok", "a": 1}),
+            json!({}),
+            json!({"z": 1, "a": 2}),
+            json!([1, "中文", {"k": "v"}]),
+        ];
+
+        for sample in samples {
+            // 1. Streaming UTF-8 sorted JSON matches `serde_json::to_string(&sort_json_value(&sample))` byte-for-byte.
+            let mut streamed = Vec::new();
+            write_sorted_json_utf8(&sample, &mut streamed);
+            let legacy = serde_json::to_string(&sort_json_value(&sample)).unwrap();
+            assert_eq!(String::from_utf8(streamed).unwrap(), legacy);
+
+            // 2. Streaming ASCII-escaped SHA-256 matches legacy `sort_json_value` + `escape_json_ascii` byte-for-byte.
+            let mut fast_hasher = Sha256::new();
+            hash_sorted_json_ascii(&sample, &mut fast_hasher, true);
+            fast_hasher.update(b"\n");
+            let fast_hex = hex::encode(fast_hasher.finalize());
+
+            let sorted = sort_json_value(&sample);
+            let pre_envelope = match &sorted {
+                Value::Object(map) => {
+                    let mut with_ok = map.clone();
+                    with_ok.entry("ok".to_owned()).or_insert(Value::Bool(true));
+                    sort_json_value(&Value::Object(with_ok))
+                }
+                other => other.clone(),
+            };
+            let legacy_ascii = escape_json_ascii(&serde_json::to_string(&pre_envelope).unwrap());
+            let mut legacy_hasher = Sha256::new();
+            legacy_hasher.update(legacy_ascii.as_bytes());
+            legacy_hasher.update(b"\n");
+            let legacy_hex = hex::encode(legacy_hasher.finalize());
+            assert_eq!(fast_hex, legacy_hex);
+        }
+
+        // 3. Large conditional read negotiates gzip and preserves identical weak ETag for instant 304.
+        let large = json!({
+            "items": (0..64).map(|i| json!({
+                "id": format!("conv_{i}"),
+                "title": "数据不出本地，交付逐项可溯源的私有 AI 团队工作台",
+                "summary": "Zero-hallucination paper, bilingual PDF, Morph PPTX and motion deliverables"
+            })).collect::<Vec<_>>()
+        });
+        let plain = v4_conditional_read_response(&Method::GET, &HeaderMap::new(), &large, "req-p");
+        assert_eq!(plain.status(), StatusCode::OK);
+        assert!(plain.headers().get(CONTENT_ENCODING).is_none());
+        let etag = plain
+            .headers()
+            .get(ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let plain_bytes = plain.into_body().collect().await.unwrap().to_bytes();
+
+        let mut gz_headers = HeaderMap::new();
+        gz_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate"));
+        let gz_resp = v4_conditional_read_response(&Method::GET, &gz_headers, &large, "req-g");
+        assert_eq!(gz_resp.status(), StatusCode::OK);
+        assert_eq!(gz_resp.headers().get(CONTENT_ENCODING).unwrap(), "gzip");
+        assert_eq!(gz_resp.headers().get(VARY).unwrap(), "Accept-Encoding");
+        assert_eq!(gz_resp.headers().get(ETAG).unwrap().to_str().unwrap(), etag);
+        let gz_bytes = gz_resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            gz_bytes.len() * 3 < plain_bytes.len(),
+            "expected >3x gzip ratio"
+        );
+
+        let mut decoded = String::new();
+        GzDecoder::new(&gz_bytes[..])
+            .read_to_string(&mut decoded)
+            .unwrap();
+        let decoded_json: Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(decoded_json["data"]["items"].as_array().unwrap().len(), 64);
+
+        // Conditional 304 matches immediately on the same weak ETag
+        gz_headers.insert(IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
+        let not_mod = v4_conditional_read_response(&Method::GET, &gz_headers, &large, "req-304");
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
     }
 }

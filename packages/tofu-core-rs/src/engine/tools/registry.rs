@@ -111,6 +111,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "read_artifact"
         | "list_artifacts"
         | "recall_span"
+        | "resource_brief"
         | "resource_query"
         | "read_tool_artifact"
         // Coordinator / Global Router / Watchdog / Channel read-only
@@ -224,7 +225,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "spawn_agents" | "spawn_subagent" | "get_agent_result"
         | "list_agents" | "subagent_status" | "manage_agents" | "terminate_subagent"
         | "store_artifact" | "read_artifact" | "list_artifacts" | "recall_span" | "rule_board"
-        | "resource_query" | "resource_storage" | "resource_change" | "resource_execute"
+        | "resource_brief" | "resource_query" | "resource_storage" | "resource_change" | "resource_execute"
         // Coordinator, Global Router, Mailbox, Watchdog, and Channel tools
         | "delegate_project_work" | "get_project_workers" | "get_project_assignment"
         | "dispatch_project_assignment" | "cancel_project_work" | "review_project_work"

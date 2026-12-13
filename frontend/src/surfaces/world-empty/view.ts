@@ -11,6 +11,7 @@ export interface WorldEmptyProps {
   loadFailed: boolean;
   activating?: boolean;
   title: string;
+  subtitle?: string;
   classicLabel: string;
   retryLabel: string;
   activateLabel?: string;
@@ -34,6 +35,9 @@ export function renderWorldEmpty(
   const hasActivate = Boolean(!props.loadFailed && ports.onActivate && props.activateLabel);
   return html`
     <h2 class="w-empty-title" data-part="title">${props.title}</h2>
+    ${!props.loadFailed && props.subtitle
+      ? html`<p class="w-empty-subtitle" data-part="subtitle">${props.subtitle}</p>`
+      : nothing}
     <div class="w-empty-actions" data-part="actions">
       ${hasActivate
         ? html`

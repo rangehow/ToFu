@@ -1424,24 +1424,61 @@ pub(super) fn tool_delegate_project_work(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let work_class = args
+        .get("work_class")
+        .and_then(Value::as_str)
+        .and_then(tofu_resource_fabric::supply::WorkClass::parse);
+    let resource_hints: Vec<String> = args
+        .get("resource_hints")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(16)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let now_ms = now_unix_ms() as i64;
+    let charter = super::resource_brief::load_effective_charter(
+        cc.storage.client,
+        cc.storage.owner_user_id,
+        Some(&project_path),
+        now_ms,
+    );
+
     // Per docs/ROUTER.md R5 ("Models cannot choose models"): native Workers
     // ALWAYS inherit the owner's configured Worker model (`reviewerModel` /
     // `fastWorkerModel` / `workerModel` -> `modelOverride` -> `model`), never
     // a model-supplied `args["model"]` override. (`explicit_model` is used only
     // when selecting an admitted OpenCode ACP catalog model below.)
-    let mut worker_model = resolve_worker_model(
+    let effective_tier = match work_class {
+        Some(tofu_resource_fabric::supply::WorkClass::BulkFree) => "fast",
+        _ => tier,
+    };
+    let effective_role_label = match work_class {
+        Some(tofu_resource_fabric::supply::WorkClass::IndependentReview) => "reviewer",
+        _ => role_label,
+    };
+    let native_fallback_model = resolve_worker_model(
         cc.storage.client,
         cc.storage.owner_user_id,
         cc.storage.conversation_id,
-        role_label,
-        tier,
+        effective_role_label,
+        effective_tier,
         cc.data_root,
     )
     .unwrap_or_else(|| "default".to_owned());
+    let mut worker_model = native_fallback_model.clone();
 
-    // External ACP worker: honored only when the parent conversation's own
-    // settings selected it (`workerRuntime`), so a lead model cannot widen
-    // execution authority to a vendor runtime on its own argument alone.
+    // External ACP free worker pool:
+    // - Explicit `settings.workerRuntime == opencode_acp` keeps its pinned behavior.
+    // - Otherwise, when the owner/project Resource Charter enables free external
+    //   workers and prefers free-first for this `work_class`, automatically pick
+    //   the best healthy (non-cooled) OpenCode free model with full rotation AND
+    //   automatic failover back to `native_fallback_model` if free models fail!
     const OPENCODE_SELECTION: &str = r#"{"runtime":"opencode_acp","subscription":"opencode"}"#;
     let opencode_selection: Value = serde_json::from_str(OPENCODE_SELECTION).unwrap();
     let runtime_arg = args
@@ -1462,7 +1499,9 @@ pub(super) fn tool_delegate_project_work(
             .and_then(|settings| settings.get("workerRuntime").cloned())
     });
     let settings_opencode = settings_runtime.as_ref() == Some(&opencode_selection);
-    let use_opencode = match runtime_arg {
+    let charter_prefers_opencode =
+        runtime_arg.is_none() && charter.prefers_free_external_worker(work_class);
+    let requested_opencode_explicit = match runtime_arg {
         Some("opencode_acp") => true,
         Some(other) => {
             return ToolRun::Finished {
@@ -1470,40 +1509,33 @@ pub(super) fn tool_delegate_project_work(
                 is_error: true,
             };
         }
-        None => settings_opencode,
+        None => false,
     };
-    if use_opencode {
-        if !settings_opencode {
+    let mut use_opencode = false;
+    let mut opencode_fallback_models: Vec<String> = Vec::new();
+    let mut skipped_cooled_free: Vec<String> = Vec::new();
+    let mut supply_resolution = "native_owner_route";
+
+    if requested_opencode_explicit || settings_opencode {
+        if !settings_opencode && !charter.allow_free_external_workers {
             return ToolRun::Finished {
-                output: "Error: OpenCode worker runtime is not configured for this conversation (set workerRuntime to {\"runtime\":\"opencode_acp\",\"subscription\":\"opencode\"} in conversation settings first)".into(),
+                output: "Error: OpenCode worker runtime is not configured for this conversation or project Resource Charter (enable allow_free_external_workers in Resource Hub or set workerRuntime in conversation settings first)".into(),
                 is_error: true,
             };
         }
-        if read_only {
-            return ToolRun::Finished {
-                output: "Error: read-only workers cannot run on OpenCode ACP yet".into(),
-                is_error: true,
-            };
-        }
-        let chosen = explicit_model.or_else(|| {
-            cc.data_root.and_then(|root| {
-                let path = root
-                    .join("runtime-catalog-cache")
-                    .join(format!("opencode_u{}.json", cc.storage.owner_user_id));
-                let doc: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-                doc["models"]
-                    .as_array()?
-                    .iter()
-                    .find(|row| row["free"].as_bool() == Some(true))
-                    .and_then(|row| row["id"].as_str().map(str::to_owned))
+        let (healthy, skipped) = cc
+            .data_root
+            .map(|root| {
+                super::resource_brief::select_healthy_opencode_models(
+                    root,
+                    cc.storage.client,
+                    cc.storage.owner_user_id,
+                    explicit_model.as_deref(),
+                    now_ms,
+                )
             })
-        });
-        let Some(chosen) = chosen else {
-            return ToolRun::Finished {
-                output: "Error: no OpenCode model supplied and no free model in the runtime catalog cache; open Settings → Subscription Login → OpenCode to probe the catalog first".into(),
-                is_error: true,
-            };
-        };
+            .unwrap_or_default();
+        skipped_cooled_free = skipped;
         let cached_ids: Option<Vec<String>> = cc.data_root.and_then(|root| {
             let path = root
                 .join("runtime-catalog-cache")
@@ -1517,19 +1549,53 @@ pub(super) fn tool_delegate_project_work(
                     .collect(),
             )
         });
-        let valid_model = match cached_ids {
-            Some(ref ids) if !ids.is_empty() => ids.iter().any(|id| id == &chosen),
-            _ => chosen.contains('/') && !chosen.starts_with('/') && !chosen.ends_with('/'),
-        };
-        if !valid_model {
+        if let Some(chosen) = healthy.first().cloned().or_else(|| explicit_model.clone()) {
+            let valid_model = match cached_ids {
+                Some(ref ids) if !ids.is_empty() => ids.iter().any(|id| id == &chosen),
+                _ => chosen.contains('/') && !chosen.starts_with('/') && !chosen.ends_with('/'),
+            };
+            if !valid_model {
+                return ToolRun::Finished {
+                    output: format!(
+                        "Error: OpenCode worker model `{chosen}` is not in the cached OpenCode CLI catalog"
+                    ),
+                    is_error: true,
+                };
+            }
+            worker_model = chosen.clone();
+            opencode_fallback_models = healthy.into_iter().filter(|id| id != &chosen).collect();
+            use_opencode = true;
+            supply_resolution = "opencode_free_pool";
+        } else if charter.auto_fallback_on_free_failure && !settings_opencode {
+            supply_resolution = "native_fallback_prelaunch_all_free_cooled";
+        } else {
             return ToolRun::Finished {
-                output: format!(
-                    "Error: OpenCode worker model `{chosen}` is not in the cached OpenCode CLI catalog"
-                ),
+                output: "Error: no OpenCode model supplied and no healthy free model in the runtime catalog cache; open Settings → Subscription Login → OpenCode to probe the catalog first".into(),
                 is_error: true,
             };
         }
-        worker_model = chosen;
+    } else if charter_prefers_opencode && tofu_oauth::opencode::find_cli().is_some() {
+        let (healthy, skipped) = cc
+            .data_root
+            .map(|root| {
+                super::resource_brief::select_healthy_opencode_models(
+                    root,
+                    cc.storage.client,
+                    cc.storage.owner_user_id,
+                    None,
+                    now_ms,
+                )
+            })
+            .unwrap_or_default();
+        skipped_cooled_free = skipped;
+        if let Some((first, rest)) = healthy.split_first() {
+            worker_model = first.clone();
+            opencode_fallback_models = rest.to_vec();
+            use_opencode = true;
+            supply_resolution = "opencode_free_charter_auto";
+        } else if !skipped_cooled_free.is_empty() {
+            supply_resolution = "native_fallback_prelaunch_all_free_cooled";
+        }
     }
 
     let acceptance = args
@@ -1558,6 +1624,12 @@ pub(super) fn tool_delegate_project_work(
     if let Some(ref b) = branch {
         prompt.push_str(&format!("\n- Isolated git branch: `{b}`"));
     }
+    if !resource_hints.is_empty() {
+        prompt.push_str(&format!(
+            "\n\n## Resource Hints from Coordinator\nProactively leverage these attached resources (inspect live details via `resource_brief`): {}",
+            resource_hints.join(", ")
+        ));
+    }
 
     let now_ms = now_unix_ms();
     let scope = json!({
@@ -1577,8 +1649,25 @@ pub(super) fn tool_delegate_project_work(
 
     let mut worker_cfg = Map::new();
     worker_cfg.insert("model".into(), json!(worker_model));
+    if let Some(wc) = work_class {
+        worker_cfg.insert("workClass".into(), json!(wc.as_str()));
+    }
+    if !resource_hints.is_empty() {
+        worker_cfg.insert("resourceHints".into(), json!(resource_hints));
+    }
     if use_opencode {
         worker_cfg.insert("externalRuntime".into(), opencode_selection.clone());
+        worker_cfg.insert("nativeFallbackModel".into(), json!(native_fallback_model));
+        worker_cfg.insert(
+            "autoFallbackOnFreeFailure".into(),
+            json!(charter.auto_fallback_on_free_failure),
+        );
+        if !opencode_fallback_models.is_empty() {
+            worker_cfg.insert(
+                "opencodeFallbackModels".into(),
+                json!(opencode_fallback_models),
+            );
+        }
     }
     worker_cfg.insert("sessionRole".into(), json!("task_worker_l2"));
     worker_cfg.insert("projectPath".into(), json!(worker_workspace_str));
@@ -1790,14 +1879,26 @@ pub(super) fn tool_delegate_project_work(
         "workspace": worker_workspace_str,
         "branch": branch,
         "model": worker_model,
+        "supply_resolution": supply_resolution,
         "status": "running",
         "turn_id": turn_id,
         "attempt_id": attempt_id,
         "task_id": task_id,
-        "note": "Worker is executing asynchronously with full workspace/shell tools and will automatically wake you upon completion; you may also check status via poll or get_project_workers."
+        "note": "Worker is executing asynchronously with workspace/shell and charter-granted resource tools and will automatically wake you upon completion; you may also check status via poll or get_project_workers."
     });
+    if let Some(wc) = work_class {
+        tool_output["work_class"] = json!(wc.as_str());
+    }
     if use_opencode {
         tool_output["runtime"] = json!("opencode_acp");
+        tool_output["native_fallback_model"] = json!(native_fallback_model);
+        tool_output["auto_fallback_on_free_failure"] = json!(charter.auto_fallback_on_free_failure);
+        if !opencode_fallback_models.is_empty() {
+            tool_output["opencode_fallback_models"] = json!(opencode_fallback_models);
+        }
+    }
+    if !skipped_cooled_free.is_empty() {
+        tool_output["skipped_cooled_free_models"] = json!(skipped_cooled_free);
     }
     ToolRun::Finished {
         output: tool_output.to_string(),

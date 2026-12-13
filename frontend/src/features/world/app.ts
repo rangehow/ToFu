@@ -48,7 +48,7 @@ export interface WorldShell {
   openPaper?(): void;
   openSubscriptions?(): void;
   openEdition?(): void;
-  readEditionTier?(): Promise<'community' | 'pro' | 'lab' | 'enterprise' | null>;
+  readEditionTier?(): Promise<'self_hosted' | 'community' | 'pro' | 'lab' | 'enterprise' | null>;
   push: PushPort | null;
 }
 export interface WorldOptions {
@@ -128,6 +128,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     loadFailed,
     activating: activatingOffice,
     title: t(loadFailed ? 'leadOffice.readFailed' : 'world.title'),
+    subtitle: loadFailed ? undefined : t('world.empty.subtitle'),
     classicLabel: t('world.hud.classic'),
     retryLabel: t('world.brief.retry'),
     activateLabel: shell.activateOffice ? t('world.empty.activateOffice') : undefined,

@@ -328,3 +328,46 @@ fn a_malformed_marker_refuses_instead_of_silently_disabling_the_check() {
         "{error}"
     );
 }
+
+#[test]
+fn single_pass_fingerprint_and_markers_match_independent_scans() {
+    let root = crate_root()
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf();
+    let paths = source_identity::inputs(&root).unwrap();
+    let (single_fp, single_markers) = fingerprint_and_markers(&root, &paths).unwrap();
+    assert_eq!(
+        single_fp,
+        source_identity::fingerprint(&root, &paths).unwrap()
+    );
+    assert_eq!(single_markers, markers(&root).unwrap());
+}
+
+#[test]
+fn verify_for_operation_accepts_current_and_still_refuses_stale_builds() {
+    let root = crate_root()
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf();
+    let report = verify_for_operation(&root, &SourcePin::running()).unwrap();
+    assert_eq!(report["status"], json!("current"));
+    assert_eq!(report["builtFromThisCheckout"], json!(true));
+    assert_eq!(
+        report["checkoutSourceFingerprint"],
+        json!(env!("TOFU_PROJECT_SOURCE_FINGERPRINT"))
+    );
+
+    // Same checkout with a stale embedded fingerprint must still refuse.
+    let stale_here = SourcePin::new(
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        root.join(source_identity::CRATE),
+    );
+    let err = verify_for_operation(&root, &stale_here).unwrap_err();
+    assert_eq!(err.error_type(), "ToolStale");
+
+    // Non-UTF-8 bytes in `occurrences` still count without overlap.
+    assert_eq!(occurrences(b"\xff\xfe\xff\xfe\xff", b"\xff\xfe"), 2);
+}

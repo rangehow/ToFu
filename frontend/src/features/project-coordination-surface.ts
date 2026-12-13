@@ -12,6 +12,7 @@ import { coordinatorProgressHeadline, coordinatorProgressText } from './coordina
 import type { CoordinatorProgressBoard, CoordinatorReportState } from '../api/project-coordination.generated';
 import { coordinationText } from './project-coordination-board';
 import { createRouterWorkerModel, type RouterWorkerModelControl } from './router-worker-model';
+import { createRouterResourceCharter, type RouterResourceCharterControl } from './router-resource-charter';
 import { createCoordinatorConversationId } from './coordinator-conversation-id';
 import type { ProjectCoordinationPorts } from './project-coordination';
 import type { CoordinationBinding } from '../api/project-coordination.generated';
@@ -96,13 +97,13 @@ export function createProjectCoordinationSurface(ports: {
    * (an open choice is never torn down by a push frame) and the control reads
    * its value once per visit. */
   let boardCard: { key: string; card: CoordinatorProgressCard; workerModel?: RouterWorkerModelControl;
-    deliverables?: { destroy(): void } } | undefined;
+    resourceCharter?: RouterResourceCharterControl; deliverables?: { destroy(): void } } | undefined;
   /* A task history open over the board re-reads when the shown board advances. */
   let shownBoardRevision = 0;
   const boardListeners = new Set<() => void>();
   const subscribeBoard = (changed: () => void) => { boardListeners.add(changed); return () => { boardListeners.delete(changed); }; };
   function dropBoardCard() {
-    boardCard?.workerModel?.destroy(); boardCard?.deliverables?.destroy(); boardCard?.card.el.remove();
+    boardCard?.workerModel?.destroy(); boardCard?.resourceCharter?.destroy(); boardCard?.deliverables?.destroy(); boardCard?.card.el.remove();
     boardCard = undefined; shownBoardRevision = 0;
   }
   /* Each task of the board expands to its reports and files. The helper loads on
@@ -425,8 +426,11 @@ export function createProjectCoordinationSurface(ports: {
           dropBoardCard();
           // The Worker model sits in the board's footer beside Manage work, not on a line of its own.
           const workerModel = scope.workerModel ? createRouterWorkerModel(scope.workerModel, scope.path) : undefined;
-          boardCard = { key: boardKey, workerModel, card: createBoard({
-            open: boardOpen, finishedOpen, footer: workerModel?.el,
+          const resourceCharter = scope.resourceCharter ? createRouterResourceCharter(scope.path, scope.resourceCharter) : undefined;
+          const footerNodes = [workerModel?.el, resourceCharter?.el].filter((node): node is HTMLDivElement => !!node);
+          boardCard = { key: boardKey, workerModel, resourceCharter, card: createBoard({
+            open: boardOpen, finishedOpen,
+            footer: footerNodes.length === 1 ? footerNodes[0] : footerNodes.length > 1 ? footerNodes : undefined,
             toggle: open => { boardOpen = open; }, toggleFinished: open => { finishedOpen = open; },
           }) };
           attachTaskDeliverables(boardCard, scope, coordinatorChat);

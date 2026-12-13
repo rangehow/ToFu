@@ -73,6 +73,7 @@ mod schema_ts;
 mod storage_and_replay;
 mod storage_operations;
 mod storage_v2;
+mod test_behavior;
 mod test_parallel;
 mod tofudb_ir;
 mod wire_fixtures;
@@ -465,6 +466,9 @@ fn run() -> Result<ExitCode, String> {
     if args.first().is_some_and(|arg| arg == "test-parallel") {
         return test_parallel::run(&args[1..], &resolve_root(explicit)?);
     }
+    if args.first().is_some_and(|arg| arg == "test-behavior") {
+        return test_behavior::run(&args[1..], &resolve_root(explicit)?);
+    }
     let command = parse_args(&args)?;
     let root = resolve_root(explicit)?;
     let check = match command {
@@ -521,6 +525,29 @@ fn run() -> Result<ExitCode, String> {
         println!("wrote {path}");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn verify_contracts_check(root: &Path) -> Result<ExitCode, String> {
+    let outputs = contract_outputs(root)?;
+    let expected: HashSet<String> = outputs
+        .iter()
+        .filter(|output| output.path.starts_with("contracts/fixtures/"))
+        .map(|output| output.path.to_string())
+        .collect();
+    let orphans = wire_fixtures::find_orphan_fixtures(root, &expected)?;
+    let changed = output::publish(root, &outputs, true)?;
+    if changed.is_empty() && orphans.is_empty() {
+        println!("contract outputs fresh: {} files", outputs.len());
+        return Ok(ExitCode::SUCCESS);
+    }
+    for path in &changed {
+        eprintln!("{path} is stale");
+    }
+    for path in &orphans {
+        eprintln!("{path} is an orphan fixture");
+    }
+    eprintln!("run: make contracts");
+    Ok(ExitCode::FAILURE)
 }
 
 fn main() -> ExitCode {

@@ -3,44 +3,49 @@
 <p align="center">
   <img src="static/icons/tofu-welcome.svg" width="140" height="160" alt="Tofu logo" /><br/>
   <img src="static/icons/tofu-brand-title.svg" width="280" height="78" alt="Tofu" /><br/>
-  <sub>你的 24 小时本地 AI 办公室与零幻觉科研交付工坊 — 基于统一纯 Rust 工作空间打造的生产级 Agent 内核。</sub>
+  <sub>「数据不出本地、交付逐项可溯源」的 24/7 私有 AI 团队工作台 — 纯 Rust 单二进制本地运行。</sub>
 </p>
 
 <p align="center">
   <a href="README.md">English</a> ·
   <a href="site/index.html">产品官网页</a> ·
-  <a href="docs/COMMERCIALIZATION.md">版本与授权</a> ·
+  <a href="docs/COMMERCIALIZATION.md">产品定位与商业化（ToC / ToB）</a> ·
   <a href="docs/DEVELOPER_RUNTIME.md">开发者运行时</a> ·
   <a href="docs/README.md">文档导航</a> ·
   <a href="CONTRIBUTING.md">开发指南</a>
 </p>
 
-# Tofu Studio（豆腐工作室）
+# Tofu（豆腐）
 
-**把你的电脑和已经付过钱的所有 AI 订阅，合体成一家 24 小时替你打工的 2D 虚拟公司，以及一套硬门禁、零幻觉的科研与专业交付工坊——100% 本地优先。**
+**不把数据交出去，不让 AI 瞎编——把你的电脑与现有算力，变成一支在微信 / 企微 / 飞书里随时派活、交付物逐项可溯源的 24/7 私有 AI 团队。**
 
-普通 AI 聊天框只会生成“看起来像真的”文字：动辄编造引用、算错实验数据、破坏双栏排版，也无法在你离开电脑时持续推进项目。**Tofu** 将 **2D 动画虚拟办公室 + 微信/飞书/QQ 远程指挥** 与 **代码级硬校验交付流水线** 合二为一，未通过核验绝不放行。
+云端 AI 聊天框有两个致命硬伤：私有代码/未发表论文/内网登录态不敢交出去，生成内容又动辄编造引文与数据。**Tofu** 用一套统一架构同时解决这两个问题：
+- **底层是「私有可控的执行力」**：总负责人（Global Router）→ 项目负责人 → Git Worktree 隔离工位（`#/world` 2D 虚拟办公室可视监控），支持微信 / 企业微信 / 飞书 / QQ / GitHub 随时远程派活、真实登录态浏览器控制、多订阅聚合与多机算力织网；
+- **上层是「硬门禁可溯源的成品工坊」**：覆盖 **科研与顶会论文**（11 阶段 0 幻觉门禁、OpenAlex/Crossref 实名引文核查、数值溯源、官方年度 LaTeX 校验）与 **专业交付成品**（双栏保版式 PDF 精译、可编辑 Morph PPTX、深度研报、配音动画讲解视频与双人播客）。
 
-## 核心王牌能力
+## 核心能力架构
 
-| 核心引擎 | 解决什么问题 | 为什么不可替代 |
+| 层级 | 核心能力 | 不可替代的价值 |
 |---|---|---|
-| **2D 动画虚拟办公室（`#/world`）** | 总负责人（Global Router）→ 项目负责人 → Git Worktree 隔离工位员工 + 自动故障巡检 | 出门直接在微信 / 飞书 / QQ / GitHub 派活，一眼掌握进度、待拍板事项与已完成交付物 |
-| **零幻觉顶会论文与科研工坊** | 面向 ACL / EMNLP / ICLR / NeurIPS / ICML 的 11 阶段断点续跑流水线（[`docs/DOCUMENT_PIPELINE.md`](docs/DOCUMENT_PIPELINE.md)） | 代码级门禁强制要求 **0 编造数字**（逐项溯源至实验文件）、**OpenAlex/Crossref 真引文核查**、官方年度 LaTeX 模板强校验与 **双盲 A/B** 采纳 |
-| **一站式专业交付工坊** | 双栏保版式 PDF 精译、可编辑 Morph 动效 PPTX、论文双人播客、配音字幕动画讲解视频 | 拖入一篇论文或资料，一站式产出可直接答辩、分享与发表的全套专业成品 |
-| **多订阅聚合 +「API 增金」自动溢出** | 统一纳管 ChatGPT Codex、Claude、Gemini/Antigravity、Kimi 与 Coding Plan 额度 | 确定性分层路由（`主订阅 → 附赠 API 增金 → 自备 Key`），把你花钱买的会员额度榨干 |
-| **真实登录态浏览器扩展 + 多机织网** | Chrome/Edge 扩展直连你已登录的真实标签页；Resource Fabric 将多台电脑与实验室 GPU 织成私有集群 | 畅通登录墙/付费墙/内网系统，零信任 `tofu://` 分布式工作空间跨机调度 |
-| **TofuDB 与纯 Rust 混合索引库** | 个人默认原生 Rust 存储引擎（`packages/tofu-db`，内置原生 gram-posting 全文检索引擎）+ 独立零 unsafe BM25+HNSW 检索库 crate（`packages/tofu-harness-index`） | 崩溃安全 WAL、COW B+Tree、认证 O(delta) 上下文续读、原生 gram-posting 检索与独立 Unicode/CJK BM25 + 纯 Rust HNSW 向量库，默认路径零 C-SQLite 依赖 |
+| **私有执行底座** | **24/7 虚拟 AI 团队与多通道指挥**（`#/world` + 微信/企微/飞书/QQ/GitHub） | 人不在电脑前也能在常用 IM 里随时派活，隔离工位长程执行，只汇报待拍板事项与成品 |
+| **私有执行底座** | **真实登录态浏览器 + 多订阅溢出 + 多机织网** | 直连已登录标签页穿透付费墙/内网；统一聚合国内 Coding Plan 与海外订阅自动溢出；零信任 `tofu://` 串联笔记本与实验室 GPU |
+| **硬门禁成品工坊** | **零幻觉科研与顶会论文工坊**（[`docs/DOCUMENT_PIPELINE.md`](docs/DOCUMENT_PIPELINE.md)） | 代码级门禁强制 **0 编造数字**（绑定实验源文件）、**真 DOI 引文核查**、ACL/EMNLP/ICLR/NeurIPS/ICML 模板强校验与双盲 A/B 采纳 |
+| **硬门禁成品工坊** | **一站式专业交付流水线** | 拖入一篇论文或资料，一站式产出双栏保版式精译 PDF、可编辑 Morph 动效 PPTX、论文播客与配音讲解视频 |
+| **ToB 交付优势** | **纯 Rust 单二进制、零 Python 依赖、原生 TofuDB** | 断网/内网与国产 Linux 一键部署，默认自带 WAL/COW B+Tree 与混合检索，多用户无缝切换 PostgreSQL |
 
-## 版本矩阵（Open Core + 商业版）
+## 使用方式与商业版本（源码自建全功能无锁 · ToC / ToB 分层）
 
-| 版本 | 适用人群 | 核心权益 |
-|---|---|---|
-| **社区版（MIT Open Core）** | 个人体验与开发者 | 完整本地工作空间、原生 Rust 运行时与 TypeScript SDK、`tofu-search`、标准 2D 办公室、全部交付工坊的完整体检摘要与预览导出 |
-| **个人工作室 Pro** | 硕博科研人、独立开发者、一人公司 | 顶会论文 / 双栏 PDF / Morph PPT / 高清视频无水印导出、多订阅自动溢出、免公网配置微信/飞书/Telegram 云中继、最多 5 台设备织网（自带订阅/Key，无算力加价；离线 Ed25519 授权） |
-| **高校课题组 / 团队私有版** | 实验室与研发团队（10–50 席位） | 内网/断网 GPU 服务器一键部署、多用户 PostgreSQL 权限隔离、不限计算节点、课题组共享模板与私有 Overlay 扩展 |
+> **开源承诺**：直接从本仓库源码自建（`git clone` / `make deploy`）默认即为 **「自建完整版（Self-Hosted）」**——全部本地能力开放、不限设备、零弹窗；仅官方商业发行包在注入 `TOFU_LICENSE_PUBLIC_KEYS` 后启用商业授权分级。完整中国市场 ToC / ToB 策略见 [商业化与产品化架构](docs/COMMERCIALIZATION.md)。
 
-完整商业定位与授权协议见 [商业化与产品化架构](docs/COMMERCIALIZATION.md)，中英双语产品落地页见 [`site/index.html`](site/index.html)，离线 Ed25519 授权校验与签发模块位于 [`packages/tofu-front-rs/host/src/licensing/`](packages/tofu-front-rs/host/src/licensing/)。
+| 适用形态 | 目标人群 | 价格（国内 / 海外） | 核心价值 |
+|---|---|---|---|
+| **源码自建版（MIT）** | 开发者、极客、贡献者 | **¥0 / $0 永久完整** | GitHub 源码自建默认全功能无锁、不限设备、原生 Rust 运行时与 TypeScript SDK |
+| **按需冲刺加油包（ToC）** | 赶论文截稿/答辩/研报的个人用户 | **¥19 体验 / ¥49 论文冲刺 / ¥199 深度交付**（$5 / $15 / $49） | **零配置开机即用**：不用配 API Key、不绑年费，内置钱包/微信支付宝/兑换码 60 秒跑出首份核验成品 |
+| **个人省心版 Pro（ToC）** | 硕博科研人、独立开发者、一人公司、分析师 | **¥39/月 · ¥299/年**（早鸟 **¥199/年** · 学生 **¥99/年**）<br>$19/月 · $149/年（早鸟 $99/年） | 官方一键桌面安装包与自动更新、**免公网服务器微信/企微/飞书云中继**、最多 5 台设备加密穿透、年度顶会与演示模板库、无水印导出与 SHA-256 凭证（自带订阅/Key 零算力加价） |
+| **高校课题组版（ToB）** | 高校导师（PI）、重点实验室、医院科研科 | **¥19,800/年**（25 席 · 折合 ¥66/人/月）<br>院系版 ¥49,800/年（100 席）· 海外 $2,900/年 | **精准卡在高校免招投标直采红线内**；支持断网 Ed25519 离线授权、不限校内 GPU 节点、多用户隔离、共享本地模型与文献语料、科研经费 1 页采购说明书（[`site/lab-brief.html`](site/lab-brief.html)）与增值税专票 |
+| **企业私有化 / Overlay（ToB）** | 研发团队、投研咨询、政企与合规机构 | **团队私有版 ¥58,000/年起**<br>**定制 Overlay ¥12万–¥30万/项目起** | 企微/飞书/钉钉深度私有接入、SSO/LDAP、内部网关与知识库私有 Overlay（[`PUBLIC_CORE.md`](docs/PUBLIC_CORE.md) `tofu.bundles`）、国产 Linux 单二进制离线交付与审计 |
+
+双语产品页见 [`site/index.html`](site/index.html)，1 页可打印高校采购说明书见 [`site/lab-brief.html`](site/lab-brief.html)，离线 Ed25519 授权引擎位于 [`packages/tofu-front-rs/host/src/licensing/`](packages/tofu-front-rs/host/src/licensing/)。
 
 ---
 

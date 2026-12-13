@@ -320,3 +320,90 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\
         "warnings": warnings,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn style_geometry_safe_box_and_overrides_validate_bounds_and_reject_unknown_keys() {
+        let style = style_geometry(1080, 1440, "", "");
+        assert_eq!(style["font_name"], json!("Sans"));
+        assert_eq!(style["margin_x"], json!(72));
+        assert_eq!(style["usable_px"], json!(936));
+        assert_eq!(safe_box(1080, 1440), (72, 1008));
+
+        let updated = apply_style_overrides(
+            &style,
+            &json!({"font_scale": 1.25, "margin_v": 100, "outline": 4, "font_name": "Noto Sans"}),
+        )
+        .expect("valid overrides");
+        assert_eq!(updated["font_px"], json!(55));
+        assert_eq!(updated["margin_v"], json!(100));
+        assert_eq!(updated["outline"], json!(4));
+        assert_eq!(updated["font_name"], json!("Noto Sans"));
+        assert_eq!(updated["font_file"], json!(""));
+
+        let bad_key = apply_style_overrides(&style, &json!({"shadow_blur": 5})).unwrap_err();
+        assert_eq!(bad_key.error_type, "ValueError");
+        assert!(
+            bad_key
+                .message
+                .contains("unknown subtitle style keys ['shadow_blur']"),
+            "{}",
+            bad_key.message
+        );
+
+        let bad_scale = apply_style_overrides(&style, &json!({"font_scale": 2.5})).unwrap_err();
+        assert_eq!(bad_scale.error_type, "ValueError");
+        assert_eq!(bad_scale.message, "font_scale must be a number in 0.6..1.8");
+
+        let bad_margin = apply_style_overrides(&style, &json!({"margin_v": 999})).unwrap_err();
+        assert_eq!(bad_margin.error_type, "ValueError");
+        assert_eq!(bad_margin.message, "margin_v must be an integer in 0..480");
+    }
+
+    #[test]
+    fn ass_escaping_wrapping_timing_and_cue_budget_warnings_behave_deterministically() {
+        assert_eq!(ass_escape("a\\b {tag}\r\nline2"), "a\\\\b \\{tag\\} line2");
+        assert_eq!(ass_time(-1.0), "0:00:00.00");
+        assert_eq!(ass_time(65.432), "0:01:05.43");
+
+        // CJK wide glyphs count as 1.0em vs ASCII 0.77em.
+        assert!((fallback_display_width("中文", 40) - 80.0).abs() < 1e-9);
+        assert!((fallback_display_width("AB", 40) - 61.6).abs() < 1e-9);
+
+        let wrapped = wrap_line_fallback("alpha beta gamma supercalifragilistic", 40, 220.0);
+        assert!(wrapped.len() >= 3, "{wrapped:?}");
+        for line in &wrapped {
+            assert!(
+                fallback_display_width(line, 40) <= 220.0 + 1e-6,
+                "line exceeded usable_px: {line}"
+            );
+        }
+
+        let style = style_geometry(400, 720, "Inter", "");
+        let built = build_ass_from_cues(
+            &[json!({
+                "start": 1.0,
+                "end": 4.5,
+                "text": "Line with {brace} and a very long explanation that wraps across four lines cleanly here"
+            })],
+            &style,
+        );
+        let ass = built["ass"].as_str().expect("ass");
+        assert!(ass.contains("PlayResX: 400"), "{ass}");
+        assert!(
+            ass.contains("Dialogue: 0,0:00:01.00,0:00:04.50,Default,,0,0,0,,"),
+            "{ass}"
+        );
+        assert!(ass.contains("\\{brace\\}"), "{ass}");
+        assert!(ass.contains("\\N"), "{ass}");
+        let warnings = built["warnings"].as_array().expect("warnings");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0]
+            .as_str()
+            .unwrap()
+            .contains("over the 3-line budget"));
+    }
+}

@@ -371,14 +371,18 @@ fn hex_val(byte: u8) -> Option<u8> {
     }
 }
 
-pub(crate) fn resolve_project_path(routes: &NativeRoutes, query: Option<&str>) -> PathBuf {
-    if let Some(raw) = query_param(query, "project_path") {
+pub(crate) fn resolve_project_path_from(raw: Option<String>, fallback_root: PathBuf) -> PathBuf {
+    if let Some(raw) = raw {
         let decoded = decode_proxy_path_arg(&raw);
         if !decoded.is_empty() {
             return PathBuf::from(decoded);
         }
     }
-    routes.project_root()
+    fallback_root
+}
+
+pub(crate) fn resolve_project_path(routes: &NativeRoutes, query: Option<&str>) -> PathBuf {
+    resolve_project_path_from(query_param(query, "project_path"), routes.project_root())
 }
 
 fn validate_memory_id(memory_id: &str) -> bool {

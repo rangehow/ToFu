@@ -443,3 +443,198 @@ impl ReviewState {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(ch: char, len: usize) -> String {
+        std::iter::repeat_n(ch, len).collect()
+    }
+
+    fn sample_plan(primary_judges: u8) -> FrozenPlan {
+        FrozenPlan {
+            model: "gpt-5".into(),
+            primary_judges,
+            budget_binding_digest: hex('a', 64),
+            previous_attempt_ordinal: 3,
+        }
+    }
+
+    fn sample_reserve(slot: u8, reserved_tokens: u64) -> ReserveJudge {
+        ReserveJudge {
+            slot,
+            request_digest: hex('b', 64),
+            nonce: hex('c', 32),
+            reserved_tokens,
+        }
+    }
+
+    #[test]
+    fn protocol_job_id_and_scoped_task_enforce_format_and_owner_scope() {
+        assert!(!protocol().is_empty());
+        assert_eq!(review_job_id(7, "task-1", 2), "research-review:7:task-1:2");
+        assert_eq!(scoped_task(7, "7:task_1.a-b"), Some("task_1.a-b"));
+        assert_eq!(scoped_task(8, "7:task_1"), None);
+        assert_eq!(scoped_task(7, "7:"), None);
+        assert_eq!(scoped_task(7, "7:bad/path"), None);
+    }
+
+    #[test]
+    fn review_state_enforces_policy_sequential_slots_budgets_deadlines_and_idempotent_settle() {
+        // Invalid policies rejected.
+        assert_eq!(
+            ReviewState::new(
+                FrozenPlan {
+                    primary_judges: 0,
+                    ..sample_plan(2)
+                },
+                hex('d', 32),
+                500
+            )
+            .unwrap_err(),
+            AdmissionError::InvalidPolicy
+        );
+        assert_eq!(
+            ReviewState::new(sample_plan(2), "not-hex".into(), 500).unwrap_err(),
+            AdmissionError::InvalidPolicy
+        );
+        assert_eq!(
+            ReviewState::new(
+                FrozenPlan {
+                    previous_attempt_ordinal: 0,
+                    ..sample_plan(2)
+                },
+                hex('d', 32),
+                500
+            )
+            .unwrap_err(),
+            AdmissionError::InvalidPolicy
+        );
+
+        let mut state = ReviewState::new(sample_plan(2), hex('d', 32), 500).expect("valid state");
+
+        // Out-of-order slot, deadline exceeded, and budget exceeded are refused.
+        assert_eq!(
+            state
+                .reserve(sample_reserve(2, 100), Some(1000), Some(2000.0), 1_000_000)
+                .err()
+                .expect("skipping slot 1 rejected"),
+            AdmissionError::RequestChanged
+        );
+        assert_eq!(
+            state
+                .reserve(sample_reserve(1, 100), Some(1000), Some(1000.0), 1_000_000)
+                .err()
+                .expect("at/past deadline rejected"),
+            AdmissionError::DeadlineExceeded
+        );
+        assert_eq!(
+            state
+                .reserve(sample_reserve(1, 501), Some(1000), Some(2000.0), 1_000_000)
+                .err()
+                .expect("exceeding max_tokens rejected"),
+            AdmissionError::BudgetExceeded
+        );
+
+        // Slot 1 reserve succeeds and blocks concurrent second reserve.
+        let r1 = sample_reserve(1, 200);
+        let w1 = state
+            .reserve(r1.clone(), Some(1000), Some(2000.0), 1_000_000)
+            .expect("slot 1 reserved");
+        assert_eq!(w1.ordinal, 4);
+        assert_eq!(w1.key_phase, "dispatch_intent");
+        assert_eq!(w1.key("7:t-"), "7:t-00000000000000000004-dispatch_intent");
+        assert_eq!(
+            state
+                .reserve(sample_reserve(2, 100), Some(1000), Some(2000.0), 1_000_000)
+                .err()
+                .expect("pending slot blocks concurrent reserve"),
+            AdmissionError::SlotAlreadyEntered
+        );
+
+        // Settle rejects mismatched usage sum, mismatched model, or non-object/non-string response.
+        let bad_usage = SettleJudge {
+            slot: 1,
+            request_digest: r1.request_digest.clone(),
+            nonce: r1.nonce.clone(),
+            attempt_ordinal: 4,
+            model: "gpt-5".into(),
+            response: json!({"score": 8}),
+            usage: json!({"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 999}),
+        };
+        assert_eq!(
+            state
+                .settle(bad_usage)
+                .err()
+                .expect("bad usage sum rejected"),
+            AdmissionError::InvalidUsage
+        );
+
+        let valid_settle = SettleJudge {
+            slot: 1,
+            request_digest: r1.request_digest.clone(),
+            nonce: r1.nonce.clone(),
+            attempt_ordinal: 4,
+            model: "gpt-5".into(),
+            response: json!({"score": 8}),
+            usage: json!({"prompt_tokens": 180, "completion_tokens": 70, "total_tokens": 250}),
+        };
+        let sw1 = state
+            .settle(valid_settle.clone())
+            .expect("settle succeeds")
+            .expect("terminal journal write emitted");
+        assert_eq!(sw1.key_phase, "terminal");
+        assert_eq!(state.consumed_tokens, 750);
+        assert!(state.pending.is_none());
+
+        // Exact replay of settled receipt is idempotent (Ok(None)); mutated replay errors.
+        assert!(state
+            .settle(valid_settle.clone())
+            .expect("idempotent replay")
+            .is_none());
+        let mut tampered_settle = valid_settle;
+        tampered_settle.response = json!({"score": 1});
+        assert_eq!(
+            state
+                .settle(tampered_settle)
+                .err()
+                .expect("mutated replay rejected"),
+            AdmissionError::RequestChanged
+        );
+
+        // Re-entering settled slot 1 is refused.
+        assert_eq!(
+            state
+                .reserve(r1, Some(2000), None, 0)
+                .err()
+                .expect("re-entering settled slot rejected"),
+            AdmissionError::SlotAlreadyEntered
+        );
+
+        // With primary_judges == 2, slots 2 and tie-breaker slot 3 are allowed, slot 4 is refused.
+        for slot in [2u8, 3u8] {
+            let r = sample_reserve(slot, 100);
+            let w = state
+                .reserve(r.clone(), Some(2000), None, 0)
+                .expect("reserve slot");
+            let s = SettleJudge {
+                slot,
+                request_digest: r.request_digest,
+                nonce: r.nonce,
+                attempt_ordinal: w.ordinal,
+                model: "gpt-5".into(),
+                response: json!("ok"),
+                usage: json!({"prompt_tokens": 50, "completion_tokens": 50, "total_tokens": 100}),
+            };
+            assert!(state.settle(s).expect("settle slot").is_some());
+        }
+        assert_eq!(
+            state
+                .reserve(sample_reserve(4, 100), Some(2000), None, 0)
+                .err()
+                .expect("slot 4 exceeds MAX_PRIMARY_JUDGES"),
+            AdmissionError::RequestChanged
+        );
+    }
+}

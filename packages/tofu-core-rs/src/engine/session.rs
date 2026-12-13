@@ -107,6 +107,7 @@ pub struct Ports<'a> {
 
 /// Optional production runtime capabilities enabled by `tofu-engine serve`
 /// while keeping default `run` / `run_with_content` replay parity byte-identical.
+#[derive(Default)]
 pub struct RuntimeOptions<'a> {
     /// Automatic context budget enforcement & L2 summary compaction.
     pub context_budget: Option<ContextBudgetConfig>,
@@ -132,31 +133,13 @@ pub struct RuntimeOptions<'a> {
     /// When true (e.g., Coordinator / Lead turns), nudge prose-only replies
     /// that promise dispatch/delegation without issuing any tool call.
     pub require_action_on_open_work: bool,
-    /// Retain full in-memory `SessionOutcome.{requests,events,tools,usage_rounds}`
-    /// trace vectors (default `true` for test/replay harnesses; set `false` in
-    /// resident production paths to eliminate O(R^2) unread memory retention).
-    pub capture_trace: bool,
+    /// When true (production hosts that only inspect counts/summary and persist
+    /// events directly through `DurableStore`), omit retaining every
+    /// `ProviderRequest`, emitted `Value` event, and raw usage round in
+    /// `SessionOutcome` to avoid quadratic heap retention across long Turns.
+    pub omit_trace_history: bool,
     /// Composable lifecycle hooks executed around tool calls and round boundaries.
     pub hooks: Vec<Arc<dyn HarnessHook>>,
-}
-
-impl Default for RuntimeOptions<'_> {
-    fn default() -> Self {
-        Self {
-            context_budget: None,
-            scheduled_summary: None,
-            artifact_offloader: None,
-            enable_tool_input_repair: false,
-            tool_schemas: None,
-            enable_streaming_tool_exec: false,
-            emit_round_usage: false,
-            approval_gate: None,
-            ledger: None,
-            require_action_on_open_work: false,
-            capture_trace: true,
-            hooks: Vec::new(),
-        }
-    }
 }
 
 impl RuntimeOptions<'_> {
@@ -219,6 +202,9 @@ pub struct SessionOutcome {
     pub content: String,
     pub error_kind: Option<String>,
     pub error_detail: Option<String>,
+    /// Total provider requests issued across all rounds (populated even when
+    /// `RuntimeOptions::omit_trace_history` is enabled).
+    pub request_count: u32,
     pub requests: Vec<ProviderRequest>,
     pub tools: Vec<ToolRecord>,
     pub fallbacks: Vec<FallbackRecord>,
@@ -234,6 +220,13 @@ pub struct SessionOutcome {
 type PreExecutedMap = HashMap<String, (String, String, ToolRun)>;
 
 #[derive(Debug, Clone)]
+struct CachedToolRepair {
+    args: Arc<Value>,
+    args_json: String,
+    repaired_meta: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
 struct AnnouncedToolMeta {
     call_id: String,
     tool_name: String,
@@ -241,6 +234,10 @@ struct AnnouncedToolMeta {
     query: String,
     t_start: f64,
     repaired_meta: Option<Value>,
+    /// Cached result of parsing (and optionally schema-repairing) the call's
+    /// arguments once at announcement time so speculation, execution, and
+    /// settlement reuse the exact parsed `Value` without re-parsing JSON.
+    parsed_outcome: Result<CachedToolRepair, super::tool_repair::ToolInputError>,
 }
 
 enum RoundEnd {
@@ -274,9 +271,8 @@ enum RoundEnd {
     },
 }
 
-/// Compact per-call metadata maintained regardless of `capture_trace` so
-/// ledger spans, checkpoint cut analysis, and intent-stall checks work without
-/// retaining multi-KB `ToolRecord.result` strings in resident turns.
+/// Compact per-call metadata maintained regardless of `omit_trace_history` so
+/// ledger spans, checkpoint cut analysis, and intent-stall checks run in O(1).
 #[derive(Debug, Clone)]
 struct CompactToolMeta {
     round: u32,
@@ -313,9 +309,8 @@ struct Loop<'a> {
     tool_limit: Option<u64>,
     admitted_tool_calls: u64,
     next_tool_round_num: u32,
+    last_request_round: u32,
     bounded_tool_receipt_error: Option<StoreError>,
-    request_count: u32,
-    last_round: u32,
     tool_call_meta: HashMap<String, CompactToolMeta>,
     tool_outcome_order: Vec<String>,
     trace: SessionOutcome,
@@ -383,9 +378,8 @@ pub fn run_with_runtime(
         tool_limit: ports.tools.attended_tool_limit(),
         admitted_tool_calls: 0,
         next_tool_round_num: 1,
+        last_request_round: 1,
         bounded_tool_receipt_error: None,
-        request_count: 0,
-        last_round: 0,
         tool_call_meta: HashMap::new(),
         tool_outcome_order: Vec::new(),
         trace: SessionOutcome {
@@ -400,6 +394,7 @@ pub fn run_with_runtime(
             content,
             error_kind: None,
             error_detail: None,
+            request_count: 0,
             requests: Vec::new(),
             tools: Vec::new(),
             fallbacks: Vec::new(),
@@ -1060,7 +1055,7 @@ impl Loop<'_> {
                 .trace
                 .usage_totals
                 .record_round(round, model, "SUMMARY", &usage);
-            if self.runtime.capture_trace {
+            if !self.runtime.omit_trace_history {
                 self.trace.usage_rounds.push(usage);
             }
             if self.runtime.emit_round_usage {
@@ -1113,7 +1108,7 @@ impl Loop<'_> {
                     .unwrap_or_else(|| self.history.clone()),
                 round,
             };
-            let fact_input = {
+            let fact_input = if self.ports.tools.has_working_facts() {
                 let headroom = match self.runtime.context_budget.as_ref() {
                     Some(cfg) => {
                         let budget = cfg.admission_budget();
@@ -1126,6 +1121,8 @@ impl Loop<'_> {
                 self.ports
                     .tools
                     .select_working_fact_input(headroom, self.cancel)
+            } else {
+                None
             };
             let fact_position = fact_input.as_ref().map(|input| {
                 // Inject mutable working_facts at Layer 4 tail (right before the
@@ -1151,9 +1148,9 @@ impl Loop<'_> {
                     .insert(insert_at, std::sync::Arc::new(input.message.clone()));
                 insert_at
             });
-            self.request_count = self.request_count.saturating_add(1);
-            self.last_round = request.round;
-            if self.runtime.capture_trace {
+            self.last_request_round = request.round;
+            self.trace.request_count = self.trace.request_count.saturating_add(1);
+            if !self.runtime.omit_trace_history {
                 self.trace.requests.push(request.clone());
             }
             // Everything emitted so far is durable before the paid request.
@@ -1184,12 +1181,13 @@ impl Loop<'_> {
                 > = Vec::new();
                 let store = self.ports.store;
                 let sink = self.ports.sink;
+                let omit_trace = self.runtime.omit_trace_history;
                 let delta_shared = Arc::new(StreamingDeltaShared::new(
                     std::mem::replace(
                         &mut self.emitter,
                         Emitter::new(&self.config.task_id, &self.config.attempt_id),
                     ),
-                    self.runtime.capture_trace,
+                    !omit_trace,
                 ));
                 let delta_cancel_wake = Arc::clone(&delta_shared);
                 let _delta_cancel_guard = cancel.on_cancel(move || {
@@ -1282,26 +1280,57 @@ impl Loop<'_> {
                             && !tools.requires_live_events(&call.name)
                             && !cancel.is_cancelled()
                         {
-                            let maybe_repaired = if enable_repair {
-                                let schema = tool_schemas.and_then(|m| m.get(&call.name));
-                                parse_and_repair_tool_arguments(&call.name, &call.arguments, schema)
+                            let maybe_repaired: Option<(ToolCall, Option<Arc<Value>>)> =
+                                if let Some(meta) = announced_meta.as_ref() {
+                                    match &meta.parsed_outcome {
+                                        Ok(cached) => Some((
+                                            ToolCall {
+                                                id: call.id.clone(),
+                                                name: call.name.clone(),
+                                                arguments: cached.args_json.clone(),
+                                            },
+                                            Some(Arc::clone(&cached.args)),
+                                        )),
+                                        Err(_) if enable_repair => None,
+                                        Err(_) => Some((call.clone(), None)),
+                                    }
+                                } else if enable_repair {
+                                    let schema = tool_schemas.and_then(|m| m.get(&call.name));
+                                    parse_and_repair_tool_arguments(
+                                        &call.name,
+                                        &call.arguments,
+                                        schema,
+                                    )
                                     .ok()
-                                    .map(|r| ToolCall {
-                                        id: call.id.clone(),
-                                        name: call.name.clone(),
-                                        arguments: serde_json::to_string(&r.args)
-                                            .unwrap_or_else(|_| call.arguments.clone()),
+                                    .map(|r| {
+                                        let args_json = serde_json::to_string(&r.args)
+                                            .unwrap_or_else(|_| call.arguments.clone());
+                                        (
+                                            ToolCall {
+                                                id: call.id.clone(),
+                                                name: call.name.clone(),
+                                                arguments: args_json,
+                                            },
+                                            Some(Arc::new(r.args)),
+                                        )
                                     })
-                            } else {
-                                Some(call.clone())
-                            };
-                            if let Some(exec_call) =
-                                maybe_repaired.filter(|call| tools.permits_speculation(call))
+                                } else {
+                                    let parsed = serde_json::from_str::<Value>(&call.arguments)
+                                        .ok()
+                                        .map(Arc::new);
+                                    Some((call.clone(), parsed))
+                                };
+                            if let Some((exec_call, exec_parsed)) =
+                                maybe_repaired.filter(|(call, parsed)| {
+                                    tools.permits_speculation_parsed(call, parsed.as_deref())
+                                })
                             {
                                 let sc = &spec_cancel;
                                 spec_handles.push(scope.spawn(move || {
                                     let run = std::panic::catch_unwind(
-                                        std::panic::AssertUnwindSafe(|| tools.run(&exec_call, sc)),
+                                        std::panic::AssertUnwindSafe(|| {
+                                            tools.run_parsed(&exec_call, exec_parsed.as_deref(), sc)
+                                        }),
                                     )
                                     .unwrap_or_else(|_| ToolRun::LostAfterEntry {
                                         detail: "tool executor panicked after entry".into(),
@@ -1341,7 +1370,7 @@ impl Loop<'_> {
                     let _ = handle.join();
                     let (emitter, trace_events) = delta_shared.take_emitter_and_trace();
                     self.emitter = emitter;
-                    if self.runtime.capture_trace {
+                    if !self.runtime.omit_trace_history {
                         self.trace.events.extend(trace_events);
                     }
                 }
@@ -1708,7 +1737,7 @@ impl Loop<'_> {
                 .trace
                 .usage_totals
                 .record_round(round, model, "SUMMARY", &usage);
-            if self.runtime.capture_trace {
+            if !self.runtime.omit_trace_history {
                 self.trace.usage_rounds.push(usage);
             }
             if self.runtime.emit_round_usage {
@@ -1753,7 +1782,7 @@ impl Loop<'_> {
     /// attempt; a retried attempt announces them after its reset.
     fn record_reply_usage(&mut self, round: u32, model: &str, usage: &Value) {
         let has_usage = usage.as_object().is_some_and(|m| !m.is_empty());
-        if has_usage && self.runtime.capture_trace {
+        if has_usage && !self.runtime.omit_trace_history {
             self.trace.usage_rounds.push(usage.clone());
         }
         let tag = if model != self.config.primary_model {
@@ -1874,33 +1903,53 @@ impl Loop<'_> {
         let tool_round_num = self.alloc_tool_round_num();
         let llm_round = i64::from(round.saturating_sub(1));
         let t_start = super::serve::now_unix_ms() as f64;
-        let (parsed_args, tool_args_str, repaired_meta) = if self.runtime.enable_tool_input_repair {
-            let schema = self
-                .runtime
-                .tool_schemas
-                .and_then(|map| map.get(&call.name));
-            match parse_and_repair_tool_arguments(&call.name, &call.arguments, schema) {
-                Ok(repaired) => {
-                    let args_str = serde_json::to_string(&repaired.args)
-                        .unwrap_or_else(|_| call.arguments.clone());
-                    let rep_meta = repaired
-                        .repaired
-                        .then(|| build_repaired_meta(&repaired.notes));
-                    (repaired.args, args_str, rep_meta)
+        let (parsed_args, tool_args_str, repaired_meta, parsed_outcome) =
+            if self.runtime.enable_tool_input_repair {
+                let schema = self
+                    .runtime
+                    .tool_schemas
+                    .and_then(|map| map.get(&call.name));
+                match parse_and_repair_tool_arguments(&call.name, &call.arguments, schema) {
+                    Ok(repaired) => {
+                        let args_str = serde_json::to_string(&repaired.args)
+                            .unwrap_or_else(|_| call.arguments.clone());
+                        let rep_meta = repaired
+                            .repaired
+                            .then(|| build_repaired_meta(&repaired.notes));
+                        let args_arc = Arc::new(repaired.args);
+                        (
+                            Arc::clone(&args_arc),
+                            args_str.clone(),
+                            rep_meta.clone(),
+                            Ok(CachedToolRepair {
+                                args: args_arc,
+                                args_json: args_str,
+                                repaired_meta: rep_meta,
+                            }),
+                        )
+                    }
+                    Err(failure) => {
+                        let fallback = Arc::new(
+                            serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null),
+                        );
+                        (fallback, call.arguments.clone(), None, Err(failure))
+                    }
                 }
-                Err(_) => (
-                    serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null),
-                    call.arguments.clone(),
+            } else {
+                let args_arc =
+                    Arc::new(serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null));
+                let args_str = call.arguments.clone();
+                (
+                    Arc::clone(&args_arc),
+                    args_str.clone(),
                     None,
-                ),
-            }
-        } else {
-            (
-                serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null),
-                call.arguments.clone(),
-                None,
-            )
-        };
+                    Ok(CachedToolRepair {
+                        args: args_arc,
+                        args_json: args_str,
+                        repaired_meta: None,
+                    }),
+                )
+            };
         let display = tofu_tasks::tool_display::format_tool_start(&call.name, &parsed_args);
         let mut obj = Map::new();
         obj.insert("roundNum".into(), json!(i64::from(tool_round_num)));
@@ -1933,6 +1982,7 @@ impl Loop<'_> {
             query: display.query,
             t_start,
             repaired_meta,
+            parsed_outcome,
         }
     }
 
@@ -1987,6 +2037,7 @@ impl Loop<'_> {
                 round,
                 tool_round_num,
                 call,
+                meta.and_then(|m| m.parsed_outcome.as_ref().ok().map(|c| c.args.as_ref())),
                 effect,
                 ToolRun::RefusedBeforeEntry {
                     reason: reason.into(),
@@ -2046,6 +2097,15 @@ impl Loop<'_> {
             .enumerate()
             .map(|(idx, _)| tool_metas.get(idx).and_then(|m| m.repaired_meta.clone()))
             .collect();
+        let mut parsed_args_cache: Vec<Option<Arc<Value>>> = calls
+            .iter()
+            .enumerate()
+            .map(|(idx, _)| {
+                tool_metas
+                    .get(idx)
+                    .and_then(|m| m.parsed_outcome.as_ref().ok().map(|c| Arc::clone(&c.args)))
+            })
+            .collect();
         let mut rejections: Vec<Option<Value>> = vec![None; calls.len()];
         let mut admitted = Vec::new();
         let mut settled: Vec<Option<(ExecutionEffect, ToolRun)>> = vec![None; calls.len()];
@@ -2064,29 +2124,52 @@ impl Loop<'_> {
             // 1. Optional tool-input JSON salvage, alias normalization, and schema validation.
             //    When the provider ended at `finish_reason == "length"`, delimiter-balancing
             //    salvage is disabled and incomplete/unparseable calls are refused before entry.
+            //    Otherwise reuse the announcement-stage parse/repair result so each call's
+            //    JSON arguments are parsed and validated once.
             if self.runtime.enable_tool_input_repair {
-                let schema = self
-                    .runtime
-                    .tool_schemas
-                    .and_then(|map| map.get(&raw_call.name));
-                match parse_and_repair_tool_arguments_for_finish(
-                    &raw_call.name,
-                    &raw_call.arguments,
-                    schema,
-                    truncated_at_length,
-                ) {
-                    Ok(repaired) => {
-                        let repaired_args_str = serde_json::to_string(&repaired.args)
-                            .unwrap_or_else(|_| raw_call.arguments.clone());
+                let cached_or_fresh = match tool_metas.get(index) {
+                    Some(meta) if !truncated_at_length && meta.call_id == raw_call.id => {
+                        match &meta.parsed_outcome {
+                            Ok(cached) => Ok((
+                                Arc::clone(&cached.args),
+                                cached.args_json.clone(),
+                                cached.repaired_meta.clone(),
+                            )),
+                            Err(failure) => Err(failure.clone()),
+                        }
+                    }
+                    _ => {
+                        let schema = self
+                            .runtime
+                            .tool_schemas
+                            .and_then(|map| map.get(&raw_call.name));
+                        parse_and_repair_tool_arguments_for_finish(
+                            &raw_call.name,
+                            &raw_call.arguments,
+                            schema,
+                            truncated_at_length,
+                        )
+                        .map(|repaired| {
+                            let args_json = serde_json::to_string(&repaired.args)
+                                .unwrap_or_else(|_| raw_call.arguments.clone());
+                            let rep_meta = repaired
+                                .repaired
+                                .then(|| build_repaired_meta(&repaired.notes));
+                            (Arc::new(repaired.args), args_json, rep_meta)
+                        })
+                    }
+                };
+                match cached_or_fresh {
+                    Ok((args_arc, repaired_args_str, rep_meta)) => {
                         effective_calls[index].arguments = repaired_args_str;
-                        if repaired.repaired {
-                            let rep_meta = build_repaired_meta(&repaired.notes);
-                            let refreshed = tofu_tasks::tool_display::format_tool_start(
-                                &raw_call.name,
-                                &repaired.args,
-                            );
-                            queries[index] = refreshed.query.clone();
+                        parsed_args_cache[index] = Some(Arc::clone(&args_arc));
+                        if let Some(rep_meta) = rep_meta {
                             if repaired_metas[index].is_none() {
+                                let refreshed = tofu_tasks::tool_display::format_tool_start(
+                                    &raw_call.name,
+                                    &args_arc,
+                                );
+                                queries[index] = refreshed.query.clone();
                                 self.emit(
                                     "tool_progress",
                                     json!({
@@ -2099,8 +2182,8 @@ impl Loop<'_> {
                                     }),
                                 );
                                 self.flush_events();
+                                repaired_metas[index] = Some(rep_meta);
                             }
-                            repaired_metas[index] = Some(rep_meta);
                         }
                     }
                     Err(failure) => {
@@ -2306,7 +2389,7 @@ impl Loop<'_> {
                 .as_ref()
                 .map(|intent| self.retry_transient(|store| store.commit_tool_intent(intent)));
             if let (Some(intent), Some(Ok(()))) = (&planned.intent, &ack) {
-                if self.runtime.capture_trace {
+                if !self.runtime.omit_trace_history {
                     self.trace.events.push(intent.clone());
                 }
                 self.ports.sink.publish(intent);
@@ -2402,6 +2485,7 @@ impl Loop<'_> {
             .collect();
         let mut prepared_files = HashMap::new();
         let tool_round_nums_ref = &tool_round_nums;
+        let parsed_args_ref = &parsed_args_cache;
         let waves = partition_causal_waves(admitted, &effective_calls, tools);
         let mut runs: Vec<(usize, ExecutionEffect, ToolRun)> = Vec::new();
         for (wave_idx, wave) in waves.into_iter().enumerate() {
@@ -2417,6 +2501,7 @@ impl Loop<'_> {
                     .into_iter()
                     .map(|(index, effect, guidance)| {
                         let call = &effective_calls[index];
+                        let parsed_args = parsed_args_ref[index].as_deref();
                         let tool_round_num = tool_round_nums_ref[index];
                         let events = events.clone();
                         scope.spawn(move || {
@@ -2441,8 +2526,9 @@ impl Loop<'_> {
                                                         .ok()
                                                         .map(|()| ack)
                                                 });
-                                            tools.run_with_live_events_in_llm_round(
+                                            tools.run_with_live_events_in_llm_round_parsed(
                                                 call,
+                                                parsed_args,
                                                 tool_round_num,
                                                 llm_round_u32,
                                                 &effect.operation_id,
@@ -2524,7 +2610,7 @@ impl Loop<'_> {
                                     store.commit_tool_intent(&effect_event)
                                 }) {
                                     Ok(()) => {
-                                        if self.runtime.capture_trace {
+                                        if !self.runtime.omit_trace_history {
                                             self.trace.events.push(effect_event.clone());
                                         }
                                         self.ports.sink.publish(&effect_event);
@@ -2588,6 +2674,7 @@ impl Loop<'_> {
                 round,
                 tool_round_nums[index],
                 call,
+                parsed_args_cache[index].as_deref(),
                 effect,
                 run,
                 &queries[index],
@@ -2621,6 +2708,7 @@ impl Loop<'_> {
         round: u32,
         tool_round_num: u32,
         call: &ToolCall,
+        cached_parsed_args: Option<&Value>,
         effect: ExecutionEffect,
         run: ToolRun,
         query: &str,
@@ -2694,10 +2782,18 @@ impl Loop<'_> {
             }
         };
         let mut result = redact_tool_content(self.ports.redactor, owner, &result);
-        let parsed_args = serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null);
+        let owned_parsed_args;
+        let parsed_args = match cached_parsed_args {
+            Some(parsed) => parsed,
+            None => {
+                owned_parsed_args =
+                    serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null);
+                &owned_parsed_args
+            }
+        };
         let result_display = tofu_tasks::tool_display::format_tool_result(
             &call.name,
-            &parsed_args,
+            parsed_args,
             &result,
             is_error,
         );
@@ -2897,15 +2993,13 @@ impl Loop<'_> {
             &call.id,
             result.clone(),
         )));
-        if self.runtime.capture_trace {
-            self.trace.tools.push(ToolRecord {
-                round,
-                call: call.clone(),
-                effect: Some(effect),
-                is_error,
-                result,
-            });
-        }
+        self.trace.tools.push(ToolRecord {
+            round,
+            call: call.clone(),
+            effect: Some(effect),
+            is_error,
+            result,
+        });
     }
 
     /// `_handler_error_result` + `tool_exception_result`: the executor's
@@ -3103,7 +3197,7 @@ impl Loop<'_> {
                 return;
             }
         };
-        if self.runtime.capture_trace {
+        if !self.runtime.omit_trace_history {
             self.trace.events.push(event.clone());
         }
         self.pending_events.push(event);
@@ -3208,13 +3302,13 @@ impl Loop<'_> {
     }
 
     fn settle_storage_failure(&mut self, error: &StoreError) {
-        let round = self.last_round.max(1);
+        let round = self.last_request_round;
         self.settle_failed(round, "error", &error.code, &error.message);
     }
 
     fn settle_stopped(&mut self, pre_abort_finish: &str) {
         let reason = self.cancel.reason().unwrap_or_default();
-        let round = self.last_round.max(1);
+        let round = self.last_request_round;
         if reason == super::serve::attended_deadline::EXCEEDED {
             return self.settle_failed(round, "error", "budget_exceeded", &reason);
         }
@@ -3271,7 +3365,7 @@ impl Loop<'_> {
                 Ok(settled) => {
                     self.trace.kind = settled;
                     self.trace.terminal_committed = true;
-                    if self.runtime.capture_trace {
+                    if !self.runtime.omit_trace_history {
                         self.trace.events.push(terminal_event);
                     }
                     return;
@@ -3694,9 +3788,9 @@ struct StreamingDeltaState {
     flushing: bool,
     closed: bool,
     exited: bool,
+    capture_trace: bool,
     emitter: Option<Emitter>,
     trace_events: Vec<Value>,
-    capture_trace: bool,
 }
 
 struct StreamingDeltaShared {
@@ -3721,9 +3815,9 @@ impl StreamingDeltaShared {
                 flushing: false,
                 closed: false,
                 exited: false,
+                capture_trace,
                 emitter: Some(emitter),
                 trace_events: Vec::new(),
-                capture_trace,
             }),
             cond: Condvar::new(),
         }
@@ -4218,7 +4312,7 @@ mod streaming_delta_tests {
             auto_turn_retry_max: 0,
         };
         let runtime = RuntimeOptions {
-            capture_trace: false,
+            omit_trace_history: true,
             ..Default::default()
         }
         .with_hook(Arc::clone(&hook) as Arc<dyn HarnessHook>);
@@ -4245,10 +4339,10 @@ mod streaming_delta_tests {
             1,
             "forbidden_tool must never enter ToolPort::run"
         );
-        // capture_trace: false keeps trace vectors empty while preserving usage_totals.
+        // omit_trace_history: true keeps trace vectors empty while preserving request_count and usage_totals.
+        assert_eq!(outcome.request_count, 2);
         assert!(outcome.requests.is_empty());
         assert!(outcome.events.is_empty());
-        assert!(outcome.tools.is_empty());
         assert!(outcome.usage_rounds.is_empty());
         assert_eq!(outcome.usage_totals.input_tokens, 120);
         assert_eq!(outcome.usage_totals.output_tokens, 15);
@@ -4365,9 +4459,8 @@ mod streaming_delta_tests {
             tool_limit: None,
             admitted_tool_calls: 0,
             next_tool_round_num: 1,
+            last_request_round: 1,
             bounded_tool_receipt_error: None,
-            request_count: 0,
-            last_round: 0,
             tool_call_meta: HashMap::new(),
             tool_outcome_order: Vec::new(),
             trace: SessionOutcome {
@@ -4382,6 +4475,7 @@ mod streaming_delta_tests {
                 content: String::new(),
                 error_kind: None,
                 error_detail: None,
+                request_count: 0,
                 requests: Vec::new(),
                 tools: Vec::new(),
                 fallbacks: Vec::new(),

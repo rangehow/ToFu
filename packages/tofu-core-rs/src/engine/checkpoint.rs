@@ -139,20 +139,31 @@ pub struct Rewound {
     pub dropped_call_ids: Vec<String>,
 }
 
-/// Return the prefix length of `messages` ending at the last protocol-valid
-/// boundary without cloning any [`Message`].
-pub fn rewind_len<M: std::borrow::Borrow<Message>>(messages: &[M]) -> Option<usize> {
+/// Borrow-only variant of [`rewind`] returning the protocol-valid prefix
+/// slice without deep-cloning every `Message` in the working history.
+pub fn rewind_slice<M: std::borrow::Borrow<Message>>(
+    messages: &[M],
+) -> Option<(&[M], Vec<String>)> {
     if !has_open_tool_batch(messages) {
-        return Some(messages.len());
+        return Some((messages, Vec::new()));
     }
     let &(start, end) = tool_round_spans(messages).last()?;
     if end != messages.len() {
         return None;
     }
-    if has_open_tool_batch(&messages[..start]) {
+    let view = &messages[..start];
+    if has_open_tool_batch(view) {
         return None;
     }
-    Some(start)
+    Some((
+        view,
+        messages[start]
+            .borrow()
+            .tool_calls
+            .iter()
+            .map(|call| call.id.clone())
+            .collect(),
+    ))
 }
 
 /// The message part of `_closed_working_view`: rewind to the last
@@ -161,22 +172,9 @@ pub fn rewind_len<M: std::borrow::Borrow<Message>>(messages: &[M]) -> Option<usi
 /// nothing is appended. `None` when no such boundary exists (an open batch
 /// that is not the last span, or one left open after the rewind).
 pub fn rewind<M: std::borrow::Borrow<Message>>(messages: &[M]) -> Option<Rewound> {
-    let prefix_len = rewind_len(messages)?;
-    let dropped_call_ids = if prefix_len < messages.len() {
-        messages[prefix_len]
-            .borrow()
-            .tool_calls
-            .iter()
-            .map(|call| call.id.clone())
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let (view, dropped_call_ids) = rewind_slice(messages)?;
     Some(Rewound {
-        messages: messages[..prefix_len]
-            .iter()
-            .map(|m| m.borrow().clone())
-            .collect(),
+        messages: view.iter().map(|m| m.borrow().clone()).collect(),
         dropped_call_ids,
     })
 }
@@ -316,8 +314,7 @@ pub fn build_checkpoint<M: std::borrow::Borrow<Message>>(
         }
         messages = &messages[..start];
     }
-    let prefix_len = rewind_len(messages).ok_or(NotSaved::NoProtocolBoundary)?;
-    let view = &messages[..prefix_len];
+    let (view, _) = rewind_slice(messages).ok_or(NotSaved::NoProtocolBoundary)?;
     if view.is_empty() || view.len() > MAX_CHECKPOINT_MESSAGES {
         return Err(NotSaved::MessageCountOutOfBounds);
     }

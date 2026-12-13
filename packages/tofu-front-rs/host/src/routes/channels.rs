@@ -722,12 +722,13 @@ async fn store_list(
     store_list_with(&routes.store, prefix, after, before, limit).await
 }
 
-async fn store_list_with(
+async fn store_list_with_options(
     store: &RouteStore,
     prefix: &str,
     after: &str,
     before: &str,
     limit: usize,
+    include_value: bool,
 ) -> Result<Vec<Map<String, Value>>, RouteStorageError> {
     let mut payload = Map::new();
     payload.insert(
@@ -736,7 +737,7 @@ async fn store_list_with(
     );
     payload.insert("prefix".to_owned(), Value::String(prefix.to_owned()));
     payload.insert("limit".to_owned(), Value::from(limit as i64));
-    payload.insert("include_value".to_owned(), Value::Bool(true));
+    payload.insert("include_value".to_owned(), Value::Bool(include_value));
     if !after.is_empty() {
         payload.insert("after_key".to_owned(), Value::String(after.to_owned()));
     }
@@ -748,6 +749,45 @@ async fn store_list_with(
         return Ok(Vec::new());
     };
     Ok(rows.iter().filter_map(|r| r.as_object().cloned()).collect())
+}
+
+async fn store_list_with(
+    store: &RouteStore,
+    prefix: &str,
+    after: &str,
+    before: &str,
+    limit: usize,
+) -> Result<Vec<Map<String, Value>>, RouteStorageError> {
+    store_list_with_options(store, prefix, after, before, limit, true).await
+}
+
+async fn store_scan_keys_with(
+    store: &RouteStore,
+    prefix: &str,
+) -> Result<Vec<String>, RouteStorageError> {
+    let mut keys = Vec::new();
+    let mut after = String::new();
+    loop {
+        let rows =
+            store_list_with_options(store, prefix, &after, "", RECORD_LIST_MAX, false).await?;
+        let count = rows.len();
+        let last_key = rows
+            .last()
+            .and_then(|r| r.get("key"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        for row in rows {
+            if let Some(key) = row.get("key").and_then(Value::as_str) {
+                keys.push(key.to_owned());
+            }
+        }
+        if count < RECORD_LIST_MAX || last_key.is_empty() || last_key == after {
+            break;
+        }
+        after = last_key;
+    }
+    Ok(keys)
 }
 
 async fn store_scan(
@@ -3428,6 +3468,7 @@ async fn commit_github_account_update(
     {
         retire_github_credential(routes, previous_name.into()).await;
     }
+    routes.channel_supervisor_wake().notify_one();
     if let Some(execution) = routes.task_execution().cloned() {
         let _ = tokio::task::spawn_blocking(move || execution.wake_channel_outbox(owner)).await;
     }

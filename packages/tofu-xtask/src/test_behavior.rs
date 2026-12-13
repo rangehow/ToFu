@@ -604,7 +604,7 @@ pub(crate) fn plan_behavior(
     plan
 }
 
-fn load_workspace_graph(root: &Path) -> Result<WorkspaceGraph, String> {
+pub(crate) fn load_workspace_graph(root: &Path) -> Result<WorkspaceGraph, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
         .current_dir(root)
@@ -1081,7 +1081,10 @@ mod tests {
         assert!(parsed.json);
         assert!(parsed.transitive_dependents);
         assert_eq!(parsed.test_args, vec!["--nocapture"]);
-        assert!(parse_cli_args(&["--unknown".into()]).is_err());
+        assert_eq!(
+            parse_cli_args(&["--unknown".into()]).unwrap_err(),
+            "test-behavior: unknown argument \"--unknown\""
+        );
     }
 
     #[test]
@@ -1253,8 +1256,15 @@ mod tests {
             Some("tofu-a")
         );
         assert!(graph.dependents_of("tofu-b", false).contains("tofu-a"));
-        assert!(parse_workspace_graph(b"not json", Path::new("/repo")).is_err());
-        assert!(parse_workspace_graph(b"{}", Path::new("/repo")).is_err());
+        let bad_json_err = parse_workspace_graph(b"not json", Path::new("/repo")).unwrap_err();
+        assert!(
+            bad_json_err.starts_with("test-behavior: invalid cargo metadata JSON:"),
+            "unexpected error: {bad_json_err}"
+        );
+        assert_eq!(
+            parse_workspace_graph(b"{}", Path::new("/repo")).unwrap_err(),
+            "test-behavior: cargo metadata missing packages"
+        );
     }
 
     #[test]
@@ -1314,8 +1324,14 @@ mod tests {
                 .unwrap()
                 .direct_only
         );
-        assert!(parse_cli_args(&["--base".into()]).is_err());
-        assert!(parse_cli_args(&["--files".into()]).is_err());
+        assert_eq!(
+            parse_cli_args(&["--base".into()]).unwrap_err(),
+            "test-behavior: --base requires a Git revision"
+        );
+        assert_eq!(
+            parse_cli_args(&["--files".into()]).unwrap_err(),
+            "test-behavior: --files requires comma-separated paths"
+        );
     }
 
     #[test]
@@ -1419,7 +1435,10 @@ mod tests {
         assert!(fail_detail.contains("out"));
         assert!(fail_detail.contains("err"));
 
-        assert!(run_xtask_gate(root, "unknown-gate").is_err());
+        assert_eq!(
+            run_xtask_gate(root, "unknown-gate").unwrap_err(),
+            "unknown xtask gate unknown-gate"
+        );
         let (_, pkg_ok, _, _) = run_xtask_gate(root, "package-map").unwrap();
         assert!(pkg_ok);
         let (_, contracts_ok, _, _) = run_xtask_gate(root, "contracts").unwrap();

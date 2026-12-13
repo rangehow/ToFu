@@ -25,6 +25,9 @@ pub(super) async fn handle(
 ) -> Option<Response<BoxBody>> {
     let action = command["action"].as_str().expect("validated action");
     let provider = command["provider"].as_str().expect("validated provider");
+    if !matches!(provider, "claude" | "codex" | "kimi" | "antigravity") {
+        return None;
+    }
     let account_id = command["account_id"]
         .as_str()
         .expect("validated account id");
@@ -98,6 +101,13 @@ pub(super) async fn handle(
                     && row["method"] == "api_key"))
     });
     let Some(account) = matches.next() else {
+        let credit_pid = tofu_oauth::subscriptions::companion_credit_provider_id(provider);
+        let doc_val = Value::Object(document.clone());
+        if !credit_pid.is_empty()
+            && credential_for_account(&doc_val, &credit_pid, account_id).is_some()
+        {
+            return None;
+        }
         return Some(unavailable());
     };
     if matches.next().is_some() {

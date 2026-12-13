@@ -299,3 +299,230 @@ fn ledger(assignment: &Value, field: &str) -> Result<Vec<Value>, &'static str> {
         _ => Err("Project file effect ledger is malformed"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::hash::{Hash, Hasher};
+
+    use super::*;
+
+    fn test_digest(bytes: &[u8]) -> String {
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut h1);
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        b"fg".hash(&mut h2);
+        bytes.hash(&mut h2);
+        format!("{:016x}{:016x}", h1.finish(), h2.finish())
+    }
+
+    fn valid_request() -> Value {
+        json!({
+            "projectPath": "/repo",
+            "recipientId": "worker-1",
+            "profile": {
+                "mode": "files",
+                "tools": ["read_files", "edit_file"],
+                "readPaths": ["src"],
+                "writePaths": ["src"],
+                "maxToolCalls": 2,
+                "mcpServers": [],
+            },
+            "budget": {
+                "maxTokens": 1000,
+                "maxModelRequests": 2,
+                "deadline": 2000.0,
+            }
+        })
+    }
+
+    fn base_effect(effect: Effect) -> FileGrantEffect {
+        FileGrantEffect {
+            assignment_id: "asgn-1".into(),
+            conversation_id: "worker-1".into(),
+            turn_id: "turn-1".into(),
+            attempt_id: "att-1".into(),
+            task_id: "conversation-attempt:att-1".into(),
+            worker_claim: WorkerClaim {
+                worker_id: "w-1".into(),
+                fencing_token: 3,
+            },
+            effect,
+        }
+    }
+
+    #[test]
+    fn limits_parser_validates_tools_paths_mcp_and_budgets() {
+        let req = valid_request();
+        let limits = FileGrantLimits::from_request(&req).expect("valid file grant limits");
+        assert_eq!(limits.max_tokens, 1000);
+        assert_eq!(limits.max_model_requests, 2);
+        assert_eq!(limits.max_tool_calls, Some(2));
+        assert_eq!(limits.deadline, 2000.0);
+
+        // Duplicate tool, unknown tool, non-empty mcpServers, or wrong mode rejected.
+        let mut dup = req.clone();
+        dup["profile"]["tools"] = json!(["read_files", "read_files"]);
+        assert!(FileGrantLimits::from_request(&dup).is_none());
+
+        let mut bad_tool = req.clone();
+        bad_tool["profile"]["tools"] = json!(["run_command"]);
+        assert!(FileGrantLimits::from_request(&bad_tool).is_none());
+
+        let mut with_mcp = req.clone();
+        with_mcp["profile"]["mcpServers"] = json!(["github"]);
+        assert!(FileGrantLimits::from_request(&with_mcp).is_none());
+
+        let mut wrong_mode = req;
+        wrong_mode["profile"]["mode"] = json!("consultation");
+        assert!(FileGrantLimits::from_request(&wrong_mode).is_none());
+    }
+
+    #[test]
+    fn effect_lifecycle_reserves_models_enters_and_settles_tools_and_enforces_fences() {
+        let req = valid_request();
+        let limits = FileGrantLimits::from_request(&req).unwrap();
+        let marker = test_digest(req.to_string().as_bytes());
+        let config = json!({
+            MARKER: marker,
+            "executionLimits": limits,
+            "_projectDispatchAdmission": {
+                "owner": 7,
+                "tenant": null,
+                "projectPath": "/repo",
+                "assignmentId": "asgn-1",
+                "recipientId": "worker-1",
+                "revision": 4,
+            }
+        });
+        let mut assignment = json!({
+            "id": "asgn-1",
+            "request": req,
+            "grant": {"owner": 7, "tenant": null, "revoked": false, "revision": 4},
+            "execution": {"turnId": "turn-1", "attemptId": "att-1"},
+            "modelAttempts": [],
+            "toolAttempts": [],
+        });
+
+        let attempt = json!({
+            "attemptId": "att-1",
+            "conversationId": "worker-1",
+            "turnId": "turn-1",
+            "taskId": "conversation-attempt:att-1",
+            "status": "running",
+            "config": config,
+        });
+        let turn = json!({
+            "turnId": "turn-1",
+            "conversationId": "worker-1",
+            "currentAttemptId": "att-1",
+        });
+
+        // 1. Reserve model ordinal 1 succeeds and reserves full 1000 tokens.
+        let r1 = base_effect(Effect::ReserveModel { ordinal: 1 });
+        assert!(r1.valid());
+        assert!(!r1.is_settlement());
+        assert!(r1.matches_attempt(&attempt, &turn, 7, "/repo"));
+        assert!(!r1.matches_attempt(&attempt, &turn, 8, "/repo"));
+
+        let res1 = r1
+            .apply(&assignment, &config, 1500.0, test_digest)
+            .expect("reserve 1");
+        assert_eq!(res1.field, "modelAttempts");
+        assert_eq!(res1.receipt["reserved_tokens"], 1000);
+        assignment["modelAttempts"] = res1.entries;
+
+        // 2. Second model reservation blocked while ordinal 1 has unconfirmed usage.
+        let r2 = base_effect(Effect::ReserveModel { ordinal: 2 });
+        assert_eq!(
+            r2.apply(&assignment, &config, 1500.0, test_digest).err(),
+            Some("The previous project model request has unconfirmed usage")
+        );
+
+        // Settle ordinal 1 with 400 tokens.
+        assignment["modelAttempts"][0]["phase"] = json!("settled");
+        assignment["modelAttempts"][0]["usage_complete"] = json!(true);
+        assignment["modelAttempts"][0]["reported_tokens"] = json!(400);
+
+        // 3. Enter disallowed tool (write_file not in profile.tools) refused.
+        let bad_tool = base_effect(Effect::EnterTool {
+            call_id: "call-0".into(),
+            name: "write_file".into(),
+        });
+        assert!(bad_tool.valid());
+        assert_eq!(
+            bad_tool
+                .apply(&assignment, &config, 1500.0, test_digest)
+                .err(),
+            Some("Project file tool is outside its available allowance")
+        );
+
+        // 4. Enter allowed tool read_files -> blocks model reservation until settled.
+        let enter1 = base_effect(Effect::EnterTool {
+            call_id: "call-1".into(),
+            name: "read_files".into(),
+        });
+        let tool1 = enter1
+            .apply(&assignment, &config, 1500.0, test_digest)
+            .expect("tool 1 entered");
+        assert_eq!(tool1.field, "toolAttempts");
+        assert_eq!(tool1.receipt["phase"], "intent");
+        assignment["toolAttempts"] = tool1.entries;
+
+        assert_eq!(
+            r2.apply(&assignment, &config, 1500.0, test_digest).err(),
+            Some("The previous project file tool has an unconfirmed effect")
+        );
+
+        // 5. Settlement succeeds even AFTER deadline passes (settlements remain allowed), and is idempotent.
+        let settle1 = base_effect(Effect::SettleTool {
+            call_id: "call-1".into(),
+            phase: ToolSettlement::ExecutorReturned,
+        });
+        assert!(settle1.is_settlement());
+        let settled = settle1
+            .apply(&assignment, &config, 9999.0, test_digest)
+            .expect("settlement allowed past deadline");
+        assert_eq!(settled.receipt["phase"], "executor_returned");
+        assignment["toolAttempts"] = settled.entries;
+
+        // Different settlement for same tool call is rejected.
+        let conflicting_settle = base_effect(Effect::SettleTool {
+            call_id: "call-1".into(),
+            phase: ToolSettlement::NotEntered,
+        });
+        assert_eq!(
+            conflicting_settle
+                .apply(&assignment, &config, 1500.0, test_digest)
+                .err(),
+            Some("Project file tool already has a different settlement")
+        );
+
+        // 6. Second model reservation now sees remaining 600 tokens; expired deadline refused.
+        assert_eq!(
+            r2.apply(&assignment, &config, 2000.0, test_digest).err(),
+            Some("Project file grant is no longer active")
+        );
+        let res2 = r2
+            .apply(&assignment, &config, 1500.0, test_digest)
+            .expect("reserve 2 succeeds");
+        assert_eq!(res2.receipt["reserved_tokens"], 600);
+        assignment["modelAttempts"] = res2.entries;
+
+        // Third model request exceeds max_model_requests=2.
+        let r3 = base_effect(Effect::ReserveModel { ordinal: 3 });
+        assert_eq!(
+            r3.apply(&assignment, &config, 1500.0, test_digest).err(),
+            Some("Project model request allowance was consumed")
+        );
+
+        // Tampered config marker rejected.
+        let mut bad_cfg = config;
+        bad_cfg[MARKER] = json!("tampered");
+        assert_eq!(
+            enter1
+                .apply(&assignment, &bad_cfg, 1500.0, test_digest)
+                .err(),
+            Some("Project file grant changed its execution association")
+        );
+    }
+}

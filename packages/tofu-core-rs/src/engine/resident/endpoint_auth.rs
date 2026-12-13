@@ -171,59 +171,30 @@ impl ControlEndpoint {
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] verify_incarnation: bool,
         required_capability: Option<&str>,
     ) -> Result<Option<(Self, Option<u32>)>, String> {
-        #[derive(Clone, Copy, Eq, PartialEq)]
-        struct StateFileStamp {
-            #[cfg(unix)]
-            dev: u64,
-            #[cfg(unix)]
-            ino: u64,
-            size: u64,
-            modified: std::time::SystemTime,
-        }
-        fn state_file_stamp(path: &Path) -> Option<StateFileStamp> {
-            let meta = std::fs::metadata(path).ok()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                Some(StateFileStamp {
-                    dev: meta.dev(),
-                    ino: meta.ino(),
-                    size: meta.len(),
-                    modified: meta.modified().ok()?,
-                })
-            }
-            #[cfg(not(unix))]
-            {
-                Some(StateFileStamp {
-                    size: meta.len(),
-                    modified: meta.modified().ok()?,
-                })
-            }
-        }
         type StateCache =
-            std::collections::HashMap<std::path::PathBuf, (StateFileStamp, ParsedServiceState)>;
+            std::collections::HashMap<std::path::PathBuf, (String, ParsedServiceState)>;
         static CACHE: std::sync::OnceLock<Mutex<StateCache>> = std::sync::OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
 
-        let stamp = state_file_stamp(path);
-        let state = if let Some(stamp) = stamp {
-            let hit = cache.lock().ok().and_then(|guard| {
-                guard
-                    .get(path)
-                    .filter(|(cached_stamp, _)| *cached_stamp == stamp)
-                    .map(|(_, parsed)| parsed.clone())
-            });
-            if let Some(parsed) = hit {
-                parsed
-            } else {
-                let parsed = Self::parse_service_state_file(path)?;
-                if let Ok(mut guard) = cache.lock() {
-                    guard.insert(path.to_path_buf(), (stamp, parsed.clone()));
-                }
-                parsed
-            }
+        // Read the small state file and key memoization on exact file contents
+        // rather than coarse mtime/size stamps (which collide on same-tick
+        // same-length in-place rewrites on Linux tmpfs/ext4/FUSE).
+        let raw = std::fs::read_to_string(path)
+            .map_err(|err| format!("failed reading state file {}: {err}", path.display()))?;
+        let hit = cache.lock().ok().and_then(|guard| {
+            guard
+                .get(path)
+                .filter(|(cached_raw, _)| *cached_raw == raw)
+                .map(|(_, parsed)| parsed.clone())
+        });
+        let state = if let Some(parsed) = hit {
+            parsed
         } else {
-            Self::parse_service_state_file(path)?
+            let parsed = Self::parse_service_state_str(path, &raw)?;
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(path.to_path_buf(), (raw, parsed.clone()));
+            }
+            parsed
         };
 
         if required_capability
@@ -255,10 +226,8 @@ impl ControlEndpoint {
         Ok(Some((state.endpoint, state.pid)))
     }
 
-    fn parse_service_state_file(path: &Path) -> Result<ParsedServiceState, String> {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|err| format!("failed reading state file {}: {err}", path.display()))?;
-        let parsed: Value = serde_json::from_str(&raw)
+    fn parse_service_state_str(path: &Path, raw: &str) -> Result<ParsedServiceState, String> {
+        let parsed: Value = serde_json::from_str(raw)
             .map_err(|err| format!("invalid state file JSON {}: {err}", path.display()))?;
         let obj = parsed
             .as_object()

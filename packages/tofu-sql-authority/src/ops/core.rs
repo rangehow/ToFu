@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::{register as add, OperationSpec, Registry};
-use crate::error::{fail, OpResult};
+use crate::error::OpResult;
 use crate::json::float_value;
 use crate::mount::requires_offline_compaction;
 use crate::params;
@@ -27,7 +27,6 @@ use crate::session::Session;
 pub fn register(registry: &mut Registry) {
     add(registry, "record.device_policy_commit", OperationSpec::command(true, records::device_policy_commit));
     add(registry, "system.schema_version", OperationSpec::query(schema_version));
-    add(registry, "tofusql.query", OperationSpec::query(tofusql_query));
     add(registry, "system.reclaim", OperationSpec::command(false, system_reclaim));
     add(registry, "record.get", OperationSpec::query(records::record_get));
     add(registry, "record.list", OperationSpec::query(records::record_list));
@@ -119,11 +118,6 @@ fn schema_version(session: &Session<'_>, _payload: &Payload) -> OpResult<Value> 
         (tofu_contracts::project_dispatch_cutover::CAPABILITY): consultations,
         (tofu_contracts::project_dispatch::SCOPE_WRITES_CAPABILITY): consultations
     }))
-}
-
-/// `_tofusql_query`: served only by the Tofu-DB engine.
-fn tofusql_query(_session: &Session<'_>, _payload: &Payload) -> OpResult<Value> {
-    fail("database_unavailable", "tofusql.query is served only by the Tofu-DB engine")
 }
 
 fn pragma_int(session: &Session<'_>, pragma: &str) -> OpResult<Option<i64>> {

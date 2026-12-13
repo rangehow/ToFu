@@ -1573,5 +1573,124 @@ mod tests {
         let ev = podcast_phase_event("script", 123.5).unwrap();
         assert_eq!(ev["phase_index"], 2);
         assert_eq!(ev["phase_total"], 3);
+
+        let bad_phase = podcast_phase_event("unknown_phase", 1.0).unwrap_err();
+        assert_eq!(bad_phase.error_type, "ValueError");
+        assert!(bad_phase.message.contains("unknown_phase"));
+    }
+
+    #[test]
+    fn podcast_terminal_payloads_cover_done_script_only_abort_and_tts_errors() {
+        let script = json!({"segments": [{"section": "intro", "text": "Hi"}]});
+        let meta = json!({"model": "m1"});
+
+        let done = build_podcast_terminal_payloads(
+            "done",
+            "hash1",
+            "deep",
+            "en",
+            "alloy",
+            &script,
+            &meta,
+            Some(&json!({"ext": "wav", "duration_sec": 42.5, "container": "wav", "timelineV1": {"format": "v1"}})),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(done["status"], "done");
+        assert_eq!(done["filename"], "deep_en_alloy.wav");
+        assert_eq!(done["result"]["scriptOnly"], false);
+        assert_eq!(done["result"]["durationSec"], 42.5);
+        assert_eq!(done["meta"]["timelineV1"]["format"], "v1");
+
+        let degraded = build_podcast_terminal_payloads(
+            "script_only",
+            "hash1",
+            "deep",
+            "en",
+            "alloy",
+            &script,
+            &meta,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(degraded["status"], "script_only");
+        assert_eq!(degraded["meta"]["degrade_reason"], "no_tts_slot");
+        assert_eq!(degraded["terminal_event_fields"]["reason"], "no_tts_slot");
+
+        let aborted_with_script = build_podcast_terminal_payloads(
+            "aborted_persist",
+            "hash1",
+            "deep",
+            "en",
+            "alloy",
+            &script,
+            &meta,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(aborted_with_script["status"], "script_only");
+        assert_eq!(
+            aborted_with_script["meta"]["degrade_reason"],
+            "aborted_before_audio"
+        );
+
+        let aborted_empty = build_podcast_terminal_payloads(
+            "aborted_persist",
+            "hash1",
+            "deep",
+            "en",
+            "alloy",
+            &json!({}),
+            &meta,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(aborted_empty["status"], "aborted");
+
+        let tts_503 = build_podcast_terminal_payloads(
+            "tts_error",
+            "h",
+            "m",
+            "en",
+            "v",
+            &script,
+            &meta,
+            None,
+            Some(503),
+            Some("overloaded"),
+        )
+        .unwrap();
+        assert_eq!(tts_503["error_reason"], "tts_unavailable");
+        let tts_500 = build_podcast_terminal_payloads(
+            "tts_error",
+            "h",
+            "m",
+            "en",
+            "v",
+            &script,
+            &meta,
+            None,
+            Some(500),
+            Some("boom"),
+        )
+        .unwrap();
+        assert_eq!(tts_500["error_reason"], "tts_failed");
+
+        let unknown = build_podcast_terminal_payloads(
+            "bogus", "h", "m", "en", "v", &script, &meta, None, None, None,
+        )
+        .unwrap_err();
+        assert_eq!(unknown.error_type, "ValueError");
+        assert_eq!(
+            unknown.message,
+            "unknown podcast terminal payload kind: bogus"
+        );
     }
 }

@@ -282,9 +282,15 @@ mod tests {
         assert_eq!(validate_ext("font.OTF").unwrap(), ".otf");
         assert_eq!(validate_ext("icon.svg").unwrap(), ".svg");
         assert_eq!(validate_ext("LICENSE.md").unwrap(), ".md");
-        assert!(validate_ext("").is_err());
-        assert!(validate_ext("noext").is_err());
-        assert!(validate_ext(".hidden").is_err());
+        for missing_ext in ["", "noext", ".hidden"] {
+            let err = validate_ext(missing_ext).unwrap_err();
+            assert_eq!(err.error_type, "AssetStoreError", "input={missing_ext:?}");
+            assert!(
+                err.message.contains("no extension"),
+                "unexpected message for {missing_ext:?}: {}",
+                err.message
+            );
+        }
         let err = validate_ext("bad.exe").unwrap_err();
         assert_eq!(err.error_type, "AssetStoreError");
         assert!(err.message.contains("'.exe'"));
@@ -292,12 +298,9 @@ mod tests {
 
     #[test]
     fn test_store_bytes_and_materialise_roundtrip() {
-        let dir = std::env::temp_dir().join(format!(
-            "tofu-ds-store-test-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let root = dir.join("store");
-        let scene = dir.join("scene");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("store");
+        let scene = dir.path().join("scene");
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&scene).unwrap();
 
@@ -315,14 +318,17 @@ mod tests {
         assert_eq!(out2.path, out.path);
 
         // Wrong sha256 rejected
-        let bad = store_bytes_inner(
+        let bad_err = store_bytes_inner(
             root.to_str().unwrap(),
             data,
             "sample.png",
             "media",
             "0000000000000000000000000000000000000000000000000000000000000000",
-        );
-        assert!(bad.is_err());
+        )
+        .err()
+        .expect("wrong sha256 must fail");
+        assert_eq!(bad_err.error_type, "AssetStoreError");
+        assert!(bad_err.message.contains("sha256 mismatch"));
 
         // Materialise
         let mat = op_materialise(&json!({
@@ -342,7 +348,5 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(mat2["tier"], "existing");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

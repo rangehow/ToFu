@@ -34,6 +34,7 @@ tofu-mcp = { path = "../tofu-mcp", features = ["provider-streaming"] }
 tofu-business-domains = { path = "../tofu-business-domains" }
 tofu-knowledge-studio = { path = "../tofu-knowledge-studio" }
 tofu-model-routing = { path = "../tofu-model-routing" }
+tofu-oauth = { path = "../tofu-oauth" }
 sha2.workspace = true
 tofu-browser = { path = "../tofu-browser" }
 tofu-media-studio = { path = "../tofu-media-studio" }
@@ -47,7 +48,6 @@ tempfile.workspace = true
 [target.'cfg(unix)'.dependencies]
 flate2 = "1"
 tar = "0.4"
-tofu-oauth = { path = "../tofu-oauth" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }

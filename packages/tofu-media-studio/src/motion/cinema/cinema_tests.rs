@@ -20,7 +20,7 @@ use super::compositor::{
 use super::cutlist::{
     diff_cutlists, prepare_first_frame, save_versioned_cutlist, summarize_taste_ratings,
     CandidateRating, CinemaCutList, CurvedTitleSpec, CutShot, GradeConfig, ShotModality,
-    CUTLIST_CONTRACT_VERSION,
+    ShotTransition, CUTLIST_CONTRACT_VERSION,
 };
 use super::dispatch_cinema_op;
 use super::forensics::{analyze_frames_forensics, auto_detect_shots};
@@ -30,14 +30,17 @@ use super::image_ops::{
 };
 use super::retime::{retime_frames, RetimeConfig, RetimeMode};
 use super::score::{
-    analyze_audio_buffer, beat_to_seconds, read_wav_file, render_score_buffer, write_wav_file,
-    AudioAnalyzeMode, AudioBuffer, BpmKeyframe, BusSpec, ScoreEvent, ScoreSpec,
+    analyze_audio_buffer, beat_to_seconds, mix_narration_with_bgm, read_wav_file,
+    render_score_buffer, srt_to_vtt, stitch_narration_segments, write_wav_file, AudioAnalyzeMode,
+    AudioBuffer, BpmKeyframe, BusSpec, NarrationSegmentInput, ScoreEvent, ScoreSpec,
 };
 use super::vfx::{apply_vfx, ProceduralVfx};
 
 fn temp_test_dir(tag: &str) -> std::path::PathBuf {
     let base = std::env::temp_dir().join(format!("tofu-cinema-test-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    if base.exists() {
+        std::fs::remove_dir_all(&base).expect("clear stale temp test dir");
+    }
     std::fs::create_dir_all(&base).expect("create temp test dir");
     base
 }
@@ -188,7 +191,7 @@ fn anchor_lock_detects_parabola_and_locks_crest_under_half_percent() {
     assert!(ff_out.is_file());
     assert_eq!(ff["framing_binding_digest"].as_str().unwrap().len(), 64);
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
 }
 
 #[test]
@@ -338,7 +341,7 @@ fn forensics_detects_cuts_polarity_flip_and_glitches() {
     );
     assert!(cuts[0]["crest_jump_pct"].as_f64().unwrap() < 1.0);
     assert!(cuts[0]["edge_match"].as_f64().unwrap() > 0.8);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
 }
 
 #[test]
@@ -396,6 +399,12 @@ fn vfx_is_deterministic_on_arbitrary_seek_and_compositor_renders_cutlist() {
         }),
         credit_overlay: None,
         audio_path: None,
+        narration_path: None,
+        bgm_path: None,
+        bgm_gain_db: -12.0,
+        duck_bgm_db: -10.0,
+        subtitle_path: None,
+        burn_subtitles: false,
         shots: vec![
             CutShot {
                 id: "s01".into(),
@@ -409,6 +418,8 @@ fn vfx_is_deterministic_on_arbitrary_seek_and_compositor_renders_cutlist() {
                 dc_offset: 0.0,
                 moving: false,
                 is_locked_first_frame: false,
+                transition: ShotTransition::Cut,
+                transition_frames: 0,
                 vfx: vec![],
                 tags: vec!["still".into()],
                 notes: None,
@@ -425,6 +436,8 @@ fn vfx_is_deterministic_on_arbitrary_seek_and_compositor_renders_cutlist() {
                 dc_offset: 0.0,
                 moving: true,
                 is_locked_first_frame: false,
+                transition: ShotTransition::Cut,
+                transition_frames: 0,
                 vfx: vec![fx],
                 tags: vec!["vfx".into()],
                 notes: None,
@@ -435,7 +448,12 @@ fn vfx_is_deterministic_on_arbitrary_seek_and_compositor_renders_cutlist() {
     // Immutable cutlist snapshot + refusal on duplicate version + diff on v2
     let snap1 = save_versioned_cutlist(&dir, &cutlist, "initial rough cut").unwrap();
     assert_eq!(snap1["version"], 1);
-    assert!(save_versioned_cutlist(&dir, &cutlist, "overwrite attempt").is_err());
+    let overwrite_err = save_versioned_cutlist(&dir, &cutlist, "overwrite attempt").unwrap_err();
+    assert_eq!(overwrite_err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(
+        overwrite_err.to_string().contains("increment version to 2"),
+        "{overwrite_err}"
+    );
 
     let mut cutlist_v2 = cutlist.clone();
     cutlist_v2.version = 2;
@@ -482,7 +500,7 @@ fn vfx_is_deterministic_on_arbitrary_seek_and_compositor_renders_cutlist() {
     assert!(png_bytes.starts_with(b"\x89PNG"));
     assert!(meta["output_width"].as_u64().unwrap() <= 128);
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
 }
 
 #[test]
@@ -571,6 +589,10 @@ fn audio_stem_analysis_yin_pitch_and_score_render_work_pure_rust() {
                 highpass_hz: Some(40.0),
                 lowpass_hz: None,
                 reverb_send: 0.25,
+                duck_by_bus: None,
+                duck_db: -10.0,
+                duck_attack_s: 0.08,
+                duck_release_s: 0.35,
             },
             BusSpec {
                 name: "sub".into(),
@@ -579,6 +601,10 @@ fn audio_stem_analysis_yin_pitch_and_score_render_work_pure_rust() {
                 highpass_hz: None,
                 lowpass_hz: Some(180.0),
                 reverb_send: 0.0,
+                duck_by_bus: None,
+                duck_db: -10.0,
+                duck_attack_s: 0.08,
+                duck_release_s: 0.35,
             },
         ],
         events: vec![
@@ -629,7 +655,7 @@ fn audio_stem_analysis_yin_pitch_and_score_render_work_pure_rust() {
             >= 0.5
     );
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
 }
 
 #[test]
@@ -668,9 +694,29 @@ fn budget_quote_approval_token_and_ledger_gate_enforce_caps() {
     let qhash = quote["quote_hash"].as_str().unwrap();
 
     let token = issue_approval_token(qhash, "user:1", 0.50);
-    assert!(verify_approval_token(&token, qhash, 0.35).is_ok());
-    assert!(verify_approval_token(&token, qhash, 0.75).is_err());
-    assert!(verify_approval_token(&token, "wrong-hash", 0.10).is_err());
+    assert_eq!(verify_approval_token(&token, qhash, 0.35), Ok(()));
+    let over_cap = verify_approval_token(&token, qhash, 0.75).unwrap_err();
+    assert_eq!(
+        over_cap,
+        "estimated spend $0.7500 exceeds approved cap $0.5000"
+    );
+    let wrong_hash = verify_approval_token(&token, "wrong-hash", 0.10).unwrap_err();
+    assert!(
+        wrong_hash.starts_with("approval token quote_hash mismatch (expected wrong-hash, got "),
+        "{wrong_hash}"
+    );
+    let mut tampered = token.clone();
+    tampered.max_usd = 50.0;
+    assert_eq!(
+        verify_approval_token(&tampered, qhash, 0.10),
+        Err("approval token signature verification failed".to_string())
+    );
+    let mut no_approver = token.clone();
+    no_approver.approved_by = "   ".to_string();
+    assert_eq!(
+        verify_approval_token(&no_approver, qhash, 0.10),
+        Err("approval token missing approved_by identity".to_string())
+    );
 
     // Durable approval persistence round-trip
     let approval_path = save_approval_record(&dir, &token).unwrap();
@@ -750,5 +796,524 @@ fn budget_quote_approval_token_and_ledger_gate_enforce_caps() {
         dispatch_cinema_op("cinema_taste_summary", &json!({ "ratings": ratings })).unwrap();
     assert_eq!(dispatched["ok"], true);
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
+}
+
+#[test]
+fn cutlist_validation_and_diff_catch_structural_violations_and_summarize_edits() {
+    use super::cutlist::validate_cutlist;
+
+    let bad = CinemaCutList {
+        contract_version: "wrong-v0".into(),
+        version: 0,
+        fps: 240.0,
+        width: 1921,
+        height: 1080,
+        anchor_mode: AnchorMode::ConvexArc,
+        target_x: 0.5,
+        target_y: 0.5,
+        sag_target: 0.14,
+        max_scale: 1.5,
+        grade: GradeConfig::default(),
+        title_overlay: None,
+        credit_overlay: None,
+        audio_path: None,
+        narration_path: None,
+        bgm_path: None,
+        bgm_gain_db: -12.0,
+        duck_bgm_db: -10.0,
+        subtitle_path: None,
+        burn_subtitles: false,
+        shots: vec![
+            CutShot {
+                id: "s1".into(),
+                modality: ShotModality::Still,
+                plate_name: None,
+                source_path: "".into(),
+                frames: 0,
+                source_start_frame: 0,
+                zoom_rate: 0.0,
+                zoom_start_scale: 1.0,
+                dc_offset: 0.0,
+                moving: false,
+                is_locked_first_frame: false,
+                transition: ShotTransition::Cut,
+                transition_frames: 0,
+                vfx: vec![],
+                tags: vec![],
+                notes: None,
+            },
+            CutShot {
+                id: "s1".into(),
+                modality: ShotModality::Video,
+                plate_name: None,
+                source_path: "clip.mp4".into(),
+                frames: 24,
+                source_start_frame: 0,
+                zoom_rate: 0.0,
+                zoom_start_scale: 1.0,
+                dc_offset: 0.0,
+                moving: true,
+                is_locked_first_frame: false,
+                transition: ShotTransition::Cut,
+                transition_frames: 0,
+                vfx: vec![],
+                tags: vec![],
+                notes: None,
+            },
+        ],
+    };
+    let findings = validate_cutlist(&bad).join("\n");
+    for expected in [
+        "unsupported contract_version 'wrong-v0'",
+        "cutlist version must be >= 1",
+        "must be positive even integers",
+        "fps 240 must be in [1.0, 120.0]",
+        "duplicate shot id 's1'",
+        "shot 's1' has frames == 0",
+        "shot 's1' has empty source_path",
+    ] {
+        assert!(
+            findings.contains(expected),
+            "missing `{expected}` in:\n{findings}"
+        );
+    }
+
+    let mk_shot = |id: &str, frames: usize, modality: ShotModality| CutShot {
+        id: id.into(),
+        modality,
+        plate_name: None,
+        source_path: format!("{id}.png"),
+        frames,
+        source_start_frame: 0,
+        zoom_rate: 0.0,
+        zoom_start_scale: 1.0,
+        dc_offset: 0.0,
+        moving: false,
+        is_locked_first_frame: false,
+        transition: ShotTransition::Cut,
+        transition_frames: 0,
+        vfx: vec![],
+        tags: vec![],
+        notes: None,
+    };
+    let base = CinemaCutList {
+        contract_version: CUTLIST_CONTRACT_VERSION.into(),
+        version: 1,
+        fps: 24.0,
+        width: 1920,
+        height: 1080,
+        anchor_mode: AnchorMode::ConvexArc,
+        target_x: 0.5,
+        target_y: 0.5,
+        sag_target: 0.14,
+        max_scale: 1.5,
+        grade: GradeConfig::default(),
+        title_overlay: None,
+        credit_overlay: None,
+        audio_path: None,
+        narration_path: None,
+        bgm_path: None,
+        bgm_gain_db: -12.0,
+        duck_bgm_db: -10.0,
+        subtitle_path: None,
+        burn_subtitles: false,
+        shots: vec![
+            mk_shot("a", 24, ShotModality::Still),
+            mk_shot("b", 48, ShotModality::Still),
+        ],
+    };
+    assert!(validate_cutlist(&base).is_empty());
+    let mut next = base.clone();
+    next.version = 2;
+    next.shots = vec![
+        mk_shot("b", 36, ShotModality::Video),
+        mk_shot("c", 24, ShotModality::Frames),
+    ];
+    let diff = diff_cutlists(&base, &next);
+    assert_eq!(diff["added"], json!(["c"]));
+    assert_eq!(diff["removed"], json!(["a"]));
+    assert_eq!(diff["frame_delta"], json!(-12));
+    let b_changes = diff["modified"][0]["changes"].as_array().unwrap();
+    assert!(b_changes.iter().any(|c| c == "order:1->0"), "{b_changes:?}");
+    assert!(
+        b_changes.iter().any(|c| c == "frames:48->36"),
+        "{b_changes:?}"
+    );
+    assert!(
+        b_changes.iter().any(|c| c == "modality:Still->Video"),
+        "{b_changes:?}"
+    );
+}
+
+#[test]
+fn optical_flow_warping_clamps_boundaries_and_consistency_measures_cancellation() {
+    use super::flow::{compute_dense_flow, forward_backward_error, warp_rgb_by_flow, FlowField};
+    use super::image_ops::GrayF32;
+
+    // Tiny or mismatched inputs fail safely to zero flow field without panicking.
+    let small = GrayF32::zeros(4, 4);
+    let f_small = compute_dense_flow(&small, &small);
+    assert!(f_small.u.iter().all(|&v| v == 0.0) && f_small.v.iter().all(|&v| v == 0.0));
+
+    // Known pixel grid warped with alpha=0 (identity), alpha=1 (shift by +2px in x), and extreme out-of-bounds flow.
+    let mut src = RgbF32::zeros(16, 12);
+    for y in 0..12 {
+        for x in 0..16 {
+            src.set(x, y, [x as f32 / 15.0, y as f32 / 11.0, 0.5]);
+        }
+    }
+    let mut flow = FlowField::zeros(16, 12);
+    for y in 0..12 {
+        for x in 0..16 {
+            flow.set(x, y, 2.0, 0.0);
+        }
+    }
+    let id = warp_rgb_by_flow(&src, &flow, 0.0);
+    assert_eq!(id.get(7, 5), src.get(7, 5));
+
+    let shifted = warp_rgb_by_flow(&src, &flow, 1.0);
+    // dst(7, 5) = src(7 - 2, 5) = src(5, 5).
+    assert!((shifted.get(7, 5)[0] - src.get(5, 5)[0]).abs() < 1e-5);
+
+    // Extreme flow reflects cleanly at boundaries and produces finite pixels in [0, 1].
+    let mut huge = FlowField::zeros(16, 12);
+    for y in 0..12 {
+        for x in 0..16 {
+            huge.set(x, y, 500.0, -500.0);
+        }
+    }
+    let warped_huge = warp_rgb_by_flow(&src, &huge, 1.0);
+    assert!(warped_huge
+        .data
+        .iter()
+        .all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+
+    // Exact inverse flow gives zero forward-backward error; identical forward flows give 2*|u|.
+    let mut rev = FlowField::zeros(16, 12);
+    for y in 0..12 {
+        for x in 0..16 {
+            rev.set(x, y, -2.0, 0.0);
+        }
+    }
+    let zero_err = forward_backward_error(&flow, &rev);
+    assert!(zero_err.data.iter().all(|&e| e < 1e-5));
+    let double_err = forward_backward_error(&flow, &flow);
+    assert!((double_err.get(6, 6) - 4.0).abs() < 1e-5);
+}
+
+#[test]
+fn voiceover_sidechain_ducking_narration_stitch_and_transitions_work_pure_rust() {
+    let dir = temp_test_dir("av-studio");
+    let sr = 16000u32;
+
+    // 1. Synthesize two narration segments (0.6s and 0.8s) + steady BGM tone (2.5s)
+    let make_sine_wav = |path: &std::path::Path, dur_s: f32, freq_hz: f32, amp: f32| {
+        let frames = (dur_s * sr as f32).round() as usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            let v = amp * (2.0 * PI * freq_hz * t).sin();
+            samples.push(v);
+            samples.push(v);
+        }
+        write_wav_file(
+            &AudioBuffer {
+                sample_rate: sr,
+                channels: 2,
+                samples,
+            },
+            path,
+        )
+        .unwrap();
+    };
+
+    let seg1_path = dir.join("seg1.wav");
+    let seg2_path = dir.join("seg2.wav");
+    let bgm_path = dir.join("bgm.wav");
+    make_sine_wav(&seg1_path, 0.6, 320.0, 0.55);
+    make_sine_wav(&seg2_path, 0.8, 360.0, 0.55);
+    make_sine_wav(&bgm_path, 2.5, 180.0, 0.45);
+
+    // 2. Stitch narration segments -> 48kHz stereo WAV + aligned SRT + WebVTT
+    let narr_wav = dir.join("narration.wav");
+    let srt_path = dir.join("narration.srt");
+    let vtt_path = dir.join("narration.vtt");
+    let stitch = stitch_narration_segments(
+        &[
+            NarrationSegmentInput {
+                id: "s01".into(),
+                text: "第一幕：开启产品新纪元。".into(),
+                audio_path: seg1_path.clone(),
+                pause_after_s: 0.4,
+            },
+            NarrationSegmentInput {
+                id: "s02".into(),
+                text: "第二幕：数据驱动高增长。".into(),
+                audio_path: seg2_path.clone(),
+                pause_after_s: 0.2,
+            },
+        ],
+        &narr_wav,
+        Some(&srt_path),
+        Some(&vtt_path),
+        None,
+    )
+    .unwrap();
+    assert_eq!(stitch["ok"], true);
+    assert_eq!(stitch["segment_count"], 2);
+    assert!((stitch["total_duration_s"].as_f64().unwrap() - 2.0).abs() < 0.05);
+    assert_eq!(stitch["recommended_total_frames_24fps"], 48);
+    assert_eq!(stitch["recommended_total_frames_30fps"], 60);
+    let cues = stitch["timeline_cues"].as_array().unwrap();
+    assert_eq!(cues[0]["id"], "s01");
+    assert!((cues[1]["start_s"].as_f64().unwrap() - 1.0).abs() < 0.03);
+    assert!(narr_wav.is_file() && srt_path.is_file() && vtt_path.is_file());
+    let srt_text = std::fs::read_to_string(&srt_path).unwrap();
+    let vtt_text = std::fs::read_to_string(&vtt_path).unwrap();
+    assert!(vtt_text.starts_with("WEBVTT"));
+    assert!(vtt_text.contains("第一幕：开启产品新纪元。"));
+    let converted_vtt = srt_to_vtt(&srt_text);
+    assert!(converted_vtt.contains("00:00:01.000 -->"));
+
+    // 3. Sidechain ducking: voice active during [0.8s, 1.4s], silent during [0.0s, 0.6s].
+    // Verify BGM stem RMS drops measurably (> 6 dB) while voice is speaking.
+    let duck_spec = ScoreSpec {
+        contract_version: "motion-audio-v2".into(),
+        sample_rate: sr,
+        duration_s: 2.2,
+        target_lufs: -14.0,
+        true_peak_db: -1.0,
+        soft_clip_drive: 1.05,
+        reverb_decay_s: 0.0,
+        bpm_ramp: vec![],
+        buses: vec![
+            BusSpec {
+                name: "voice".into(),
+                gain_db: 0.0,
+                pan: 0.0,
+                highpass_hz: None,
+                lowpass_hz: None,
+                reverb_send: 0.0,
+                duck_by_bus: None,
+                duck_db: 0.0,
+                duck_attack_s: 0.05,
+                duck_release_s: 0.25,
+            },
+            BusSpec {
+                name: "bgm".into(),
+                gain_db: -6.0,
+                pan: 0.0,
+                highpass_hz: None,
+                lowpass_hz: None,
+                reverb_send: 0.0,
+                duck_by_bus: Some("voice".into()),
+                duck_db: -12.0,
+                duck_attack_s: 0.04,
+                duck_release_s: 0.25,
+            },
+        ],
+        events: vec![
+            ScoreEvent::Voiceover {
+                bus: "voice".into(),
+                source_path: seg1_path.to_string_lossy().into_owned(),
+                at_s: 0.8,
+                gain_db: 0.0,
+                fade_s: 0.01,
+            },
+            ScoreEvent::LoopBed {
+                bus: "bgm".into(),
+                source_path: bgm_path.to_string_lossy().into_owned(),
+                start_s: 0.0,
+                end_s: 2.2,
+                src_start_s: 0.0,
+                src_end_s: None,
+                crossfade_s: 0.1,
+                gain_db: 0.0,
+            },
+        ],
+        cut_timestamps_s: vec![],
+        fps: 24.0,
+        title_drop_s: None,
+    };
+    let (_master, stems, receipt) = render_score_buffer(&duck_spec, &dir, None).unwrap();
+    let bgm_stem = stems.get("bgm").expect("bgm stem rendered").to_mono();
+    let rms_window = |t0: f64, t1: f64| -> f64 {
+        let i0 = (t0 * sr as f64) as usize;
+        let i1 = ((t1 * sr as f64) as usize).min(bgm_stem.len());
+        let sum: f64 = bgm_stem[i0..i1]
+            .iter()
+            .map(|&s| (s as f64) * (s as f64))
+            .sum();
+        (sum / (i1 - i0).max(1) as f64).sqrt()
+    };
+    let rms_idle = rms_window(0.1, 0.5);
+    let rms_ducked = rms_window(0.95, 1.3);
+    let attenuation_db = 20.0 * (rms_ducked / rms_idle.max(1e-9)).log10();
+    assert!(
+        attenuation_db < -8.0,
+        "expected BGM to duck by >8 dB under voiceover, got {attenuation_db:.2} dB (idle={rms_idle:.4}, ducked={rms_ducked:.4})"
+    );
+    assert_eq!(receipt["audio_qa"]["ok"], true);
+    assert_eq!(
+        receipt["audio_qa"]["ducked_buses"],
+        json!(["bgm<-voice(-12.0dB)"])
+    );
+
+    // 4. High-level mix_narration_with_bgm helper produces playable 48kHz master WAV
+    let mixed_wav = dir.join("mixed.wav");
+    let mix_receipt = mix_narration_with_bgm(
+        Some(&narr_wav),
+        Some(&bgm_path),
+        2.0,
+        -12.0,
+        -10.0,
+        &mixed_wav,
+        &dir,
+        None,
+    )
+    .unwrap();
+    assert!(mixed_wav.is_file());
+    assert_eq!(mix_receipt["audio_qa"]["ok"], true);
+
+    // 5. Speech budget quoting works cleanly with MediaSpendKind::Speech
+    let speech_quote = build_cost_quote(&CostQuoteRequest {
+        items: vec![CostQuoteItem {
+            kind: MediaSpendKind::Speech,
+            creator_id: "openai".into(),
+            model_id: "gpt-4o-mini-tts".into(),
+            tier: None,
+            count: 3,
+            duration_s: Some(30.0),
+            explicit_unit_price_usd: Some(0.015),
+        }],
+        retry_multiplier: 1.0,
+        budget_cap_usd: Some(1.0),
+        project_dir: None,
+    })
+    .unwrap();
+    assert_eq!(speech_quote["pricing_known"], true);
+    assert!((speech_quote["base_total_usd"].as_f64().unwrap() - 0.045).abs() < 1e-6);
+
+    // 6. Crossfade & FadeBlack transitions blend frames deterministically
+    let bright_plate = synthetic_parabola_plate(
+        80,
+        46,
+        0.5,
+        0.0,
+        0.0,
+        [0.90, 0.90, 0.90],
+        [0.90, 0.90, 0.90],
+    );
+    let dark_plate = synthetic_parabola_plate(
+        80,
+        46,
+        0.5,
+        0.0,
+        0.0,
+        [0.10, 0.10, 0.10],
+        [0.10, 0.10, 0.10],
+    );
+    let bright_path = dir.join("bright.png");
+    let dark_path = dir.join("dark.png");
+    save_rgb_f32(&bright_plate, &bright_path, 95).unwrap();
+    save_rgb_f32(&dark_plate, &dark_path, 95).unwrap();
+
+    let trans_cutlist = CinemaCutList {
+        contract_version: CUTLIST_CONTRACT_VERSION.to_string(),
+        version: 1,
+        fps: 24.0,
+        width: 80,
+        height: 46,
+        anchor_mode: AnchorMode::default(),
+        target_x: 0.5,
+        target_y: 0.5,
+        sag_target: 0.0,
+        max_scale: 1.0,
+        grade: GradeConfig {
+            enabled: false,
+            soften: false,
+            chroma_scale: 1.0,
+        },
+        title_overlay: None,
+        credit_overlay: None,
+        audio_path: None,
+        narration_path: None,
+        bgm_path: None,
+        bgm_gain_db: -12.0,
+        duck_bgm_db: -10.0,
+        subtitle_path: None,
+        burn_subtitles: false,
+        shots: vec![
+            CutShot {
+                id: "t1".into(),
+                modality: ShotModality::Still,
+                plate_name: None,
+                source_path: bright_path.to_string_lossy().into_owned(),
+                frames: 6,
+                source_start_frame: 0,
+                zoom_rate: 0.0,
+                zoom_start_scale: 1.0,
+                dc_offset: 0.0,
+                moving: false,
+                is_locked_first_frame: false,
+                transition: ShotTransition::Cut,
+                transition_frames: 0,
+                vfx: vec![],
+                tags: vec![],
+                notes: None,
+            },
+            CutShot {
+                id: "t2".into(),
+                modality: ShotModality::Still,
+                plate_name: None,
+                source_path: dark_path.to_string_lossy().into_owned(),
+                frames: 6,
+                source_start_frame: 0,
+                zoom_rate: 0.0,
+                zoom_start_scale: 1.0,
+                dc_offset: 0.0,
+                moving: false,
+                is_locked_first_frame: false,
+                transition: ShotTransition::Crossfade,
+                transition_frames: 4,
+                vfx: vec![],
+                tags: vec![],
+                notes: None,
+            },
+            CutShot {
+                id: "t3".into(),
+                modality: ShotModality::Still,
+                plate_name: None,
+                source_path: bright_path.to_string_lossy().into_owned(),
+                frames: 6,
+                source_start_frame: 0,
+                zoom_rate: 0.0,
+                zoom_start_scale: 1.0,
+                dc_offset: 0.0,
+                moving: false,
+                is_locked_first_frame: false,
+                transition: ShotTransition::FadeBlack,
+                transition_frames: 4,
+                vfx: vec![],
+                tags: vec![],
+                notes: None,
+            },
+        ],
+    };
+    let (frames, _) =
+        render_cutlist_frames(&trans_cutlist, &BTreeMap::new(), &dir, None, None).unwrap();
+    assert_eq!(frames.len(), 18);
+    let mid_crossfade_luma = frames[7].get(40, 23)[0];
+    assert!(
+        mid_crossfade_luma > 0.30 && mid_crossfade_luma < 0.70,
+        "expected crossfade intermediate luminance, got {mid_crossfade_luma}"
+    );
+    let mid_fade_black_luma = frames[13].get(40, 23)[0];
+    assert!(
+        mid_fade_black_luma < 0.15,
+        "expected dip-to-black near midpoint of FadeBlack transition, got {mid_fade_black_luma}"
+    );
+
+    std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
 }

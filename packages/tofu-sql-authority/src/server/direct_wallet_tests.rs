@@ -116,3 +116,52 @@ fn paid_direct_wallet_scope_binds_owner_hold_invoice_and_replay() {
     assert_eq!(call("billing.wallet.settle", Some("direct-settle"), &settlement).unwrap(), settled);
     backend.close();
 }
+
+#[test]
+fn system_backup_accepts_command_and_maintenance_and_native_only_errors_are_accurate() {
+    let directory = tempfile::tempdir().unwrap();
+    let backend = Arc::new(Backend::start(crate::backend::Config::for_data_dir(directory.path().into())).unwrap());
+    let authority = Server::new(backend.clone(), AUTH.to_owned(), false);
+    let dispatch = |kind: &str, operation: &str, command_id: Option<&str>| {
+        let mut authenticated = false;
+        authority.dispatch(
+            &json!({
+                "protocol": PROTOCOL_VERSION,
+                "auth": AUTH,
+                "deadline_unix_ms": unix_now_ms() as u64 + 10_000,
+                "kind": kind,
+                "operation": operation,
+                "payload": {},
+                "command_id": command_id,
+            }),
+            "backup-and-native-only-fixture",
+            &mut authenticated,
+        )
+    };
+
+    // Both command (storage.v2 contract) and maintenance (legacy) work for system.backup.
+    let project_root = directory.path().parent().unwrap();
+    let cmd_backup = dispatch("command", "system.backup", Some("backup-cmd-1")).unwrap();
+    assert_eq!(cmd_backup["ok"], true, "{cmd_backup}");
+    assert!(project_root.join(cmd_backup["backup"].as_str().unwrap()).is_file(), "{cmd_backup}");
+
+    let maint_backup = dispatch("maintenance", "system.backup", None).unwrap();
+    assert_eq!(maint_backup["ok"], true, "{maint_backup}");
+    assert!(project_root.join(maint_backup["backup"].as_str().unwrap()).is_file(), "{maint_backup}");
+
+    // Retired tofusql.query is no longer in the catalog or registry.
+    let retired = dispatch("query", "tofusql.query", None).unwrap_err();
+    assert_eq!(retired.code, "database_protocol_error");
+    assert_eq!(retired.message, "Unknown storage operation");
+
+    // Every native-only unified context ledger operation returns accurate database_unsupported.
+    for (op, owner) in crate::ops::NATIVE_ONLY_OPERATIONS {
+        let err = dispatch("query", op, None).unwrap_err();
+        assert_eq!(err.code, "database_unsupported", "{op}");
+        assert!(err.message.contains("requires the native TofuDB authority"), "{op}: {}", err.message);
+        assert!(err.message.contains(owner), "{op}: {}", err.message);
+        assert!(!err.message.contains("not yet ported"), "{op}: {}", err.message);
+    }
+
+    backend.close();
+}

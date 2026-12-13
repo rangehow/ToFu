@@ -6,6 +6,7 @@
 //! and runs one `engine::session` attempt. A scripted test uses the same path;
 //! there is no test-only execution branch and no subprocess fallback.
 
+use std::any::Any;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,6 +64,14 @@ pub trait EnginePortsFactory: Send + Sync {
 
     fn ports(&self, task: &StartRequest) -> Result<EnginePorts, HostError>;
 
+    /// Validate and construct ports once (unlocked) before task admission.
+    /// Factories that construct provider/store ports as part of validation
+    /// override this to avoid duplicate setup.
+    fn prepare(&self, task: &StartRequest) -> Result<EnginePorts, HostError> {
+        self.validate(task)?;
+        self.ports(task)
+    }
+
     /// Registry shared by command tools and the host's owner-scoped control port.
     fn command_registry(&self) -> Option<&Arc<ActiveTurnRegistry>> {
         None
@@ -78,11 +87,23 @@ pub trait EnginePortsFactory: Send + Sync {
     }
 }
 
+/// Opaque prepared launch payload built unlocked before admission locks are
+/// taken, then handed straight to [`SessionLauncher::launch_prepared`].
+pub type PreparedLaunch = Box<dyn Any + Send>;
+
 /// Execute one accepted task and return its settled report.
 pub trait SessionLauncher: Send + Sync {
     /// Admission check the host runs before registering a live task.
     fn validate(&self, _task: &StartRequest) -> Result<(), HostError> {
         Ok(())
+    }
+
+    /// Perform request validation and expensive port setup **unlocked** before
+    /// the host acquires table locks. Defaults to [`Self::validate`] with no
+    /// prepared payload.
+    fn prepare(&self, task: &StartRequest) -> Result<PreparedLaunch, HostError> {
+        self.validate(task)?;
+        Ok(Box::new(()))
     }
 
     fn launch(
@@ -92,6 +113,19 @@ pub trait SessionLauncher: Send + Sync {
         cancel: CancelToken,
         sink: Arc<dyn EventSink>,
     ) -> Result<SessionReport, HostError>;
+
+    /// Execute one accepted task using the payload returned by
+    /// [`Self::prepare`]. Defaults to [`Self::launch`].
+    fn launch_prepared(
+        &self,
+        task: &StartRequest,
+        _prepared: PreparedLaunch,
+        control: Arc<TaskControl>,
+        cancel: CancelToken,
+        sink: Arc<dyn EventSink>,
+    ) -> Result<SessionReport, HostError> {
+        self.launch(task, control, cancel, sink)
+    }
 }
 
 /// Drives `tofu-core-rs::engine::session` for every accepted task.
@@ -103,21 +137,15 @@ impl CoreSessionLauncher {
     pub fn new(factory: Arc<dyn EnginePortsFactory>) -> Self {
         Self { factory }
     }
-}
 
-impl SessionLauncher for CoreSessionLauncher {
-    fn validate(&self, task: &StartRequest) -> Result<(), HostError> {
-        self.factory.validate(task)
-    }
-
-    fn launch(
+    fn run_with_ports(
         &self,
         task: &StartRequest,
+        ports: EnginePorts,
         control: Arc<TaskControl>,
         cancel: CancelToken,
         sink: Arc<dyn EventSink>,
     ) -> Result<SessionReport, HostError> {
-        let ports = self.factory.ports(task)?;
         let _active_turn = self
             .factory
             .command_registry()
@@ -199,6 +227,7 @@ impl SessionLauncher for CoreSessionLauncher {
             approval_gate: None,
             ledger,
             require_action_on_open_work,
+            omit_trace_history: true,
             ..Default::default()
         };
         let mut messages = task.messages.clone();
@@ -219,6 +248,43 @@ impl SessionLauncher for CoreSessionLauncher {
             &cancel,
         );
         Ok(report_from_outcome(task, &outcome, control.event_count()))
+    }
+}
+
+impl SessionLauncher for CoreSessionLauncher {
+    fn validate(&self, task: &StartRequest) -> Result<(), HostError> {
+        self.factory.validate(task)
+    }
+
+    fn prepare(&self, task: &StartRequest) -> Result<PreparedLaunch, HostError> {
+        let ports = self.factory.prepare(task)?;
+        Ok(Box::new(ports))
+    }
+
+    fn launch(
+        &self,
+        task: &StartRequest,
+        control: Arc<TaskControl>,
+        cancel: CancelToken,
+        sink: Arc<dyn EventSink>,
+    ) -> Result<SessionReport, HostError> {
+        let ports = self.factory.ports(task)?;
+        self.run_with_ports(task, ports, control, cancel, sink)
+    }
+
+    fn launch_prepared(
+        &self,
+        task: &StartRequest,
+        prepared: PreparedLaunch,
+        control: Arc<TaskControl>,
+        cancel: CancelToken,
+        sink: Arc<dyn EventSink>,
+    ) -> Result<SessionReport, HostError> {
+        let ports = match prepared.downcast::<EnginePorts>() {
+            Ok(ports) => *ports,
+            Err(_) => self.factory.ports(task)?,
+        };
+        self.run_with_ports(task, ports, control, cancel, sink)
     }
 }
 
@@ -259,7 +325,7 @@ fn report_from_outcome(
         content: outcome.content.clone(),
         error_kind: outcome.error_kind.clone(),
         error_detail,
-        requests: outcome.requests.len() as u32,
+        requests: outcome.request_count,
         tools: outcome
             .tools
             .iter()

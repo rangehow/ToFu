@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::sync::OnceLock;
 
+use super::components::expand_page_components;
 use super::pptd::{
     cell_content, chart_series_palette, element_backdrop_color, readable_text_colors,
     resolve_color, resolve_media, shared_value_max, table_rows, table_style, text_style,
@@ -34,7 +35,7 @@ fn token_in_style_re() -> &'static Regex {
 fn font_family_in_html_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"font-family:\s*'?([A-Za-z0-9 _-]+?)'?\s*(?:;|$)").expect("valid regex")
+        Regex::new(r#"font-family:\s*'?([A-Za-z0-9 _-]+?)'?\s*(?:;|"|$)"#).expect("valid regex")
     })
 }
 
@@ -1739,12 +1740,18 @@ pub fn render_page_html(
     } else {
         DEFAULT_HEIGHT
     };
-    let elements = page
-        .get("elements")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let page_bg = page.get("background").unwrap_or(&Value::Null);
+    let expanded_elements = expand_page_components(page).unwrap_or_else(|_| {
+        page.get("elements")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    });
+    let elements = expanded_elements.as_slice();
+    let default_bg = json!({"type": "solid", "color": "$bg"});
+    let page_bg = page
+        .get("background")
+        .filter(|v| v.is_object())
+        .unwrap_or(&default_bg);
     let mut parts: Vec<String> = Vec::with_capacity(elements.len());
     let mut warnings: Vec<String> = Vec::new();
 
@@ -1785,7 +1792,7 @@ pub fn render_page_html(
 {fonts_css}\n\
 html, body {{ width:{w}px; height:{h}px; overflow:hidden; }}\n\
 .page {{ position:relative; width:{w}px; height:{h}px;\n\
-  overflow:hidden; {bg} }}\n\
+  overflow:hidden; font-family:\"MiSans\",\"PingFang SC\",\"Noto Sans CJK SC\",\"Microsoft YaHei\",system-ui,-apple-system,sans-serif; {bg} }}\n\
 .el {{ position:absolute; }}\n\
 p {{ margin:0; }}\n\
 ul, ol {{ margin:0; padding-left:1.2em; }}\n\
@@ -1798,4 +1805,149 @@ a {{ color:inherit; }}\n\
         "html": html,
         "warnings": warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rich_html_escapes_plain_text_xss_and_resolves_theme_tokens() {
+        let theme = json!({"colors": {"accent": "#C0652B"}});
+
+        // Plain text with script payload has no allowed rich markup -> escaped safely.
+        let escaped = rich_html("<script>alert(\"xss\")</script>\nLine & 2", &theme);
+        assert_eq!(
+            escaped,
+            "<p>&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;</p><p>Line &amp; 2</p>"
+        );
+
+        // Rich markup preserves allowed tags and resolves $accent token inline.
+        let rich = rich_html(
+            "<p>Gain <span style=\"color:$accent\">+12%</span></p>",
+            &theme,
+        );
+        assert_eq!(
+            rich,
+            "<p>Gain <span style=\"color:#C0652B\">+12%</span></p>"
+        );
+    }
+
+    #[test]
+    fn css_hygiene_rejects_injected_font_names_and_formats_gradients_cleanly() {
+        let font_map = HashMap::from([("Inter".to_string(), "InterDisplay".to_string())]);
+        assert_eq!(lookup_canonical_font("Inter", &font_map), "InterDisplay");
+        // CSS injection attempt falls back to MiSans.
+        assert_eq!(
+            lookup_canonical_font("Arial'; background:url(evil)", &font_map),
+            "MiSans"
+        );
+
+        let theme = json!({"colors": {"primary": "#16283C", "accent": "#C0652B80"}});
+        let grad = gradient_css(
+            &json!({
+                "gradientType": "linear",
+                "angle": 45,
+                "stops": [
+                    {"color": "$primary", "position": 0.0},
+                    {"color": "$accent", "position": 1.0}
+                ]
+            }),
+            &theme,
+        );
+        assert_eq!(
+            grad,
+            "linear-gradient(135.0deg, #16283C 0.0%, rgba(192,101,43,0.502) 100.0%)"
+        );
+
+        let radial = gradient_css(
+            &json!({"gradientType": "radial", "stops": [{"color": "#000000", "position": 0.5}]}),
+            &theme,
+        );
+        assert_eq!(radial, "radial-gradient(circle, #000000 50.0%)");
+    }
+
+    #[test]
+    fn collect_raw_families_and_render_page_html_handle_elements_and_refuse_media_escape() {
+        let deck = json!({
+            "theme": {
+                "colors": {"bg": "#FFFFFF", "ink": "#111111"},
+                "textStyles": {
+                    "title": {"fontFamily": "Source Han Sans"},
+                    "evil": {"fontFamily": "Bad\"; } body { display:none"}
+                }
+            },
+            "pages": [{
+                "elements": [
+                    {
+                        "elementId": "t1",
+                        "elementType": "text",
+                        "bounds": [40, 40, 500, 80],
+                        "content": {
+                            "text": "<p><span style=\"font-family:'JetBrains Mono'\">x</span></p>",
+                            "fontFamily": {"ea": "Noto Sans SC", "latin": "Inter"}
+                        }
+                    }
+                ]
+            }]
+        });
+        let families = collect_raw_families(&deck);
+        assert_eq!(
+            families,
+            vec![
+                "JetBrains Mono",
+                "MiSans",
+                "Noto Sans SC",
+                "Source Han Sans"
+            ]
+        );
+
+        let page = json!({
+            "background": {"type": "solid", "color": "$bg"},
+            "elements": [
+                {
+                    "elementId": "txt\"<x>",
+                    "elementType": "text",
+                    "bounds": [40, 40, 400, 60],
+                    "content": {"text": "Safe <img src=x onerror=alert(1)>"}
+                },
+                {
+                    "elementId": "bad-img",
+                    "elementType": "image",
+                    "bounds": [40, 120, 200, 200],
+                    "src": "../../etc/passwd"
+                }
+            ]
+        });
+        let deck_root = std::env::temp_dir().to_string_lossy().to_string();
+        let rendered = render_page_html(
+            1280,
+            720,
+            &deck_root,
+            &deck["theme"],
+            &page,
+            &HashMap::new(),
+            "MiSans",
+            "",
+        );
+        let html = rendered["html"].as_str().expect("html");
+        assert!(
+            html.contains("data-element-id=\"txt&quot;&lt;x&gt;\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("&lt;img src=x onerror=alert(1)&gt;"),
+            "{html}"
+        );
+        assert!(!html.contains("<img src=x onerror=alert(1)>"), "{html}");
+        let warnings = rendered["warnings"].as_array().expect("warnings");
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0]
+                .as_str()
+                .unwrap()
+                .contains("escapes the deck directory"),
+            "{warnings:?}"
+        );
+    }
 }

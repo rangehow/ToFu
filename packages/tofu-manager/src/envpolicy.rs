@@ -5,11 +5,13 @@
 //! keys (`SERVER_ENV_KEYS`) is defined alongside the resource contract in
 //! [`crate::resource_policy`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 pub type Env = BTreeMap<String, String>;
 
@@ -45,11 +47,45 @@ pub fn parse_dotenv(text: &str) -> Env {
     values
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DotenvWitness {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    modified: SystemTime,
+}
+
+fn dotenv_witness(metadata: &fs::Metadata) -> Option<DotenvWitness> {
+    Some(DotenvWitness {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        size: metadata.len(),
+        modified: metadata.modified().ok()?,
+    })
+}
+
+fn dotenv_cache() -> &'static Mutex<HashMap<PathBuf, (DotenvWitness, Env)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (DotenvWitness, Env)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_dotenv_cache(path: &Path) {
+    dotenv_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path);
+}
+
 /// `tofu_dotenv.read_dotenv_values`; `Err` carries the warning text.
+/// Cached by exact file witness `(dev, ino, size, mtime)` so periodic 5s
+/// reconciliation ticks never re-open or re-parse an unchanged `.env`.
 pub fn read_dotenv(path: &Path) -> Result<Env, String> {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Env::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            invalidate_dotenv_cache(path);
+            return Ok(Env::new());
+        }
         Err(error) => return Err(error.to_string()),
     };
     if metadata.len() > MAX_DOTENV_BYTES {
@@ -58,10 +94,26 @@ pub fn read_dotenv(path: &Path) -> Result<Env, String> {
             path.display()
         ));
     }
+    let witness = dotenv_witness(&metadata);
+    if let Some(w) = witness {
+        let guard = dotenv_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_witness, cached_env)) = guard.get(path) {
+            if *cached_witness == w {
+                return Ok(cached_env.clone());
+            }
+        }
+    }
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("{}: .env must be valid UTF-8", path.display()))?;
-    Ok(parse_dotenv(&text))
+    let parsed = parse_dotenv(&text);
+    if let Some(w) = witness {
+        dotenv_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_path_buf(), (w, parsed.clone()));
+    }
+    Ok(parsed)
 }
 
 fn has_forbidden_dotenv_char(value: &str) -> bool {
@@ -157,6 +209,8 @@ pub fn update_dotenv_file(path: &Path, updates: &Env, remove: &[&str]) -> Result
     })();
     if write_res.is_err() {
         let _ = fs::remove_file(&temporary);
+    } else {
+        invalidate_dotenv_cache(path);
     }
     write_res.map_err(|e| e.to_string())
 }
@@ -334,5 +388,33 @@ mod tests {
         assert_eq!(server_port(&["--port=18000".into()], &env), 18000);
         assert_eq!(server_port(&[], &env), 16000);
         assert_eq!(server_port(&[], &Env::new()), DEFAULT_SERVER_PORT);
+    }
+
+    #[test]
+    fn read_dotenv_caches_by_exact_file_witness_and_invalidates_on_change_or_delete() {
+        let dir =
+            std::env::temp_dir().join(format!("tofu-dotenv-witness-cache-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let env_path = dir.join(".env");
+        fs::write(&env_path, "PORT=15100\n").unwrap();
+
+        let first = read_dotenv(&env_path).unwrap();
+        assert_eq!(first.get("PORT").map(String::as_str), Some("15100"));
+        assert!(dotenv_cache().lock().unwrap().contains_key(&env_path));
+
+        // Update via atomic helper invalidates immediately (even within the same mtime tick).
+        let mut updates = Env::new();
+        updates.insert("PORT".into(), "15200".into());
+        update_dotenv_file(&env_path, &updates, &[]).unwrap();
+        let second = read_dotenv(&env_path).unwrap();
+        assert_eq!(second.get("PORT").map(String::as_str), Some("15200"));
+
+        // Deleting .env invalidates the cache and returns empty Env.
+        fs::remove_file(&env_path).unwrap();
+        let third = read_dotenv(&env_path).unwrap();
+        assert!(third.is_empty());
+        assert!(!dotenv_cache().lock().unwrap().contains_key(&env_path));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

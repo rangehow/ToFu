@@ -99,17 +99,64 @@ pub(super) async fn handle_autopilot_arm(
             request_id,
         ));
     }
+    let queue_id = format!(
+        "ap_{}",
+        random_hex(8).unwrap_or_else(|_| now_millis().to_string())
+    );
+    let mut arm_payload = Map::new();
+    arm_payload.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
+    arm_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    arm_payload.insert("queue_id".to_owned(), Value::String(queue_id.clone()));
+    arm_payload.insert("config".to_owned(), json!({ "source": "http_arm" }));
+    let arm_cmd_id = http_idempotency_command_id(
+        "queue.autopilot.arm",
+        owner_id,
+        &conv_id,
+        headers,
+        request_id,
+    );
+    let (marker_added, continuation_queued, resolved_queue_id, marker_error): (
+        bool,
+        bool,
+        Value,
+        Value,
+    ) = match routes
+        .command("queue.autopilot.arm", arm_payload, Some(arm_cmd_id))
+        .await
+    {
+        Ok(val) => {
+            let added = val
+                .get("armed")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| val.get("ok").and_then(Value::as_bool) == Some(true));
+            let qid = val
+                .get("queueId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| added.then(|| queue_id.clone()));
+            let queued = qid.is_some();
+            (
+                added,
+                queued,
+                qid.map(Value::String).unwrap_or(Value::Null),
+                Value::Null,
+            )
+        }
+        Err(err) => (false, false, Value::Null, Value::String(err.code)),
+    };
+    routes.notify_conv_changed(owner_id, &conv_id, None, false);
     Some(v4_json_response(
         method,
         StatusCode::OK,
         &json!({
             "armed": true,
             "taskIds": [],
-            "deferred": true,
-            "continuationQueued": false,
-            "queueId": Value::Null,
-            "error": Value::Null,
-            "markerAdded": false,
+            "deferred": !continuation_queued,
+            "continuationQueued": continuation_queued,
+            "queueId": resolved_queue_id,
+            "error": marker_error,
+            "markerAdded": marker_added,
             "markerCleared": false,
             "settingPersisted": true,
             "modeEnabled": true,
@@ -143,9 +190,7 @@ pub(super) async fn handle_autopilot_disarm(
             request_id,
         ));
     }
-    if conversation_has_active_worker_job(routes, owner_id, &conv_id).await
-        || queue_has_goal_or_autopilot_items(routes, owner_id, &conv_id).await
-    {
+    if conversation_has_active_worker_job(routes, owner_id, &conv_id).await {
         return Some(v4_problem_with_code(
             method,
             StatusCode::CONFLICT,
@@ -155,6 +200,44 @@ pub(super) async fn handle_autopilot_disarm(
             request_id,
         ));
     }
+    let mut clear_marker_payload = Map::new();
+    clear_marker_payload.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
+    clear_marker_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let clear_marker_cmd_id = http_idempotency_command_id(
+        "queue.autopilot.clear",
+        owner_id,
+        &conv_id,
+        headers,
+        request_id,
+    );
+    let marker_cleared = routes
+        .command(
+            "queue.autopilot.clear",
+            clear_marker_payload,
+            Some(clear_marker_cmd_id),
+        )
+        .await
+        .ok()
+        .and_then(|v| v.get("cleared").and_then(Value::as_bool))
+        .unwrap_or(false);
+
+    let mut clear_kind_payload = Map::new();
+    clear_kind_payload.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
+    clear_kind_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    clear_kind_payload.insert("kind".to_owned(), Value::String("autopilot".to_owned()));
+    let clear_kind_cmd_id =
+        http_idempotency_command_id("queue.kind.clear", owner_id, &conv_id, headers, request_id);
+    let queued_continuations_cleared = routes
+        .command(
+            "queue.kind.clear",
+            clear_kind_payload,
+            Some(clear_kind_cmd_id),
+        )
+        .await
+        .ok()
+        .and_then(|v| v.get("cleared").and_then(Value::as_u64))
+        .unwrap_or(0);
+
     let mut payload = Map::new();
     payload.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
     payload.insert("user_id".to_owned(), Value::from(owner_id));
@@ -188,13 +271,17 @@ pub(super) async fn handle_autopilot_disarm(
     } else {
         Value::Null
     };
+    let disarmed = setting_persisted || marker_cleared || queued_continuations_cleared > 0;
+    if disarmed {
+        routes.notify_conv_changed(owner_id, &conv_id, None, false);
+    }
     Some(v4_json_response(
         method,
         StatusCode::OK,
         &json!({
-            "disarmed": false,
-            "markerCleared": false,
-            "queuedContinuationsCleared": 0,
+            "disarmed": disarmed,
+            "markerCleared": marker_cleared,
+            "queuedContinuationsCleared": queued_continuations_cleared,
             "taskIds": [],
             "legacyConfigTaskIds": [],
             "settingPersisted": setting_persisted,

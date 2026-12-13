@@ -256,7 +256,11 @@ pub(crate) async fn handle(
 // ── Shared helpers ──────────────────────────────────────────────────────
 
 fn decode_proxy_path_arg(query: Option<&str>, name: &str) -> Option<String> {
-    let mut raw = query_param(query, name)?.trim().to_owned();
+    decode_proxy_path_raw(query_param(query, name))
+}
+
+fn decode_proxy_path_raw(raw_opt: Option<String>) -> Option<String> {
+    let mut raw = raw_opt?.trim().to_owned();
     if raw.is_empty() {
         return None;
     }
@@ -360,13 +364,13 @@ async fn handle_list(
     let Some(owner_user_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    let project_path = decode_proxy_path_arg(query, "project_path");
+    let raw_project_path = query_param(query, "project_path");
     let scope_filter = query_param(query, "scope").unwrap_or_else(|| "all".to_owned());
     let include_shadowed = query_param(query, "include_shadowed").as_deref() == Some("1");
     let data_dir = routes.data_dir();
-    let project_path_clone = project_path.clone();
 
     let Some(payload) = tokio::task::spawn_blocking(move || {
+        let project_path_clone = decode_proxy_path_raw(raw_project_path);
         let rows = scan_skills(
             &data_dir,
             project_path_clone.as_deref(),
@@ -452,10 +456,11 @@ async fn handle_catalog(
     let Some(owner_user_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    let project_path = decode_proxy_path_arg(query, "project_path");
+    let raw_project_path = query_param(query, "project_path");
     let data_dir = routes.data_dir();
 
     let Some(payload) = tokio::task::spawn_blocking(move || {
+        let project_path = decode_proxy_path_raw(raw_project_path);
         let packages = scan_skills(&data_dir, project_path.as_deref(), owner_user_id, false)?;
         let mut installed_ids: BTreeSet<String> = BTreeSet::new();
         let mut by_catalog_id: HashMap<String, String> = HashMap::new();
@@ -526,7 +531,7 @@ async fn handle_files(
     let Some(owner_user_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    let project_path = decode_proxy_path_arg(query, "project_path");
+    let raw_project_path = query_param(query, "project_path");
     let skill_ref = query_param(query, "skill_ref").filter(|s| !s.is_empty());
     let data_dir = routes.data_dir();
     let sid = skill_id.to_owned();
@@ -538,6 +543,7 @@ async fn handle_files(
     }
 
     let Ok(outcome) = tokio::task::spawn_blocking(move || {
+        let project_path = decode_proxy_path_raw(raw_project_path);
         let Some(found) = find_skill(
             &data_dir,
             &sid,
@@ -616,7 +622,7 @@ async fn handle_toggle(
         .get("enabled")
         .filter(|v| !v.is_null())
         .map(py_truthy);
-    let project_path = decode_proxy_path_arg(query, "project_path");
+    let raw_project_path = query_param(query, "project_path");
     let skill_ref = query_param(query, "skill_ref").filter(|s| !s.is_empty());
     let data_dir = routes.data_dir();
     let sid = skill_id.to_owned();
@@ -628,6 +634,7 @@ async fn handle_toggle(
     }
 
     let Ok(outcome) = tokio::task::spawn_blocking(move || {
+        let project_path = decode_proxy_path_raw(raw_project_path);
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         let Some(found) = find_skill(
             &data_dir,
@@ -694,7 +701,7 @@ async fn handle_delete(
     let Some(owner_user_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    let project_path = decode_proxy_path_arg(query, "project_path");
+    let raw_project_path = query_param(query, "project_path");
     let skill_ref = query_param(query, "skill_ref").filter(|s| !s.is_empty());
     let data_dir = routes.data_dir();
     let sid = skill_id.to_owned();
@@ -706,6 +713,7 @@ async fn handle_delete(
     }
 
     let Ok(outcome) = tokio::task::spawn_blocking(move || {
+        let project_path = decode_proxy_path_raw(raw_project_path);
         let Some(found) = find_skill(
             &data_dir,
             &sid,
@@ -816,9 +824,7 @@ async fn handle_scope(
     }
     let target_project_path = if scope == "project" {
         match parsed.get("target_project_path").and_then(Value::as_str) {
-            Some(target) if Path::new(target).is_absolute() && Path::new(target).is_dir() => {
-                Some(target.to_owned())
-            }
+            Some(target) if Path::new(target).is_absolute() => Some(target.to_owned()),
             _ => {
                 return Some(v4_bad_request(
                     method,
@@ -832,7 +838,7 @@ async fn handle_scope(
         None
     };
 
-    let project_path = decode_proxy_path_arg(query, "project_path");
+    let raw_project_path = query_param(query, "project_path");
     let skill_ref = query_param(query, "skill_ref").filter(|s| !s.is_empty());
     let data_dir = routes.data_dir();
     let sid = skill_id.to_owned();
@@ -845,6 +851,14 @@ async fn handle_scope(
     }
 
     let Ok(outcome) = tokio::task::spawn_blocking(move || {
+        if let Some(ref target) = target_project_path {
+            if !Path::new(target).is_dir() {
+                return Outcome::BadRequest(
+                    "Select an existing absolute project directory".to_owned(),
+                );
+            }
+        }
+        let project_path = decode_proxy_path_raw(raw_project_path);
         let Some(found) = find_skill(
             &data_dir,
             &sid,

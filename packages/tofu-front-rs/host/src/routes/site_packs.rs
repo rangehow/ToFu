@@ -68,18 +68,16 @@ fn is_valid_pack_id(pack_id: &str) -> bool {
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-fn repo_root_for(routes: &NativeRoutes) -> PathBuf {
+pub(crate) fn repo_root_from(data: &Path, cwd: &Path) -> PathBuf {
     // Derive checkout root from `<data_dir>/..` when `lib/site_packs/data` exists
     // there, otherwise fall back to `project_root()`.
-    let data = routes.data_dir();
     if let Some(parent) = data.parent() {
         if parent.join("lib").join("site_packs").join("data").is_dir() {
             return parent.to_path_buf();
         }
     }
-    let cwd = routes.project_root();
     if cwd.join("lib").join("site_packs").join("data").is_dir() {
-        return cwd;
+        return cwd.to_path_buf();
     }
     // Compile-time fallback to this checkout's root (5 levels above routes/).
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -87,7 +85,11 @@ fn repo_root_for(routes: &NativeRoutes) -> PathBuf {
         .and_then(Path::parent)
         .and_then(Path::parent)
         .map(Path::to_path_buf)
-        .unwrap_or(cwd)
+        .unwrap_or_else(|| cwd.to_path_buf())
+}
+
+fn repo_root_for(routes: &NativeRoutes) -> PathBuf {
+    repo_root_from(&routes.data_dir(), &routes.project_root())
 }
 
 fn bundle_site_pack_dirs(repo_root: &Path) -> Vec<PathBuf> {
@@ -337,8 +339,12 @@ fn project_operation_input_schema(authored: &Value, raw_steps: &[Value]) -> Valu
 
 /// Project loaded site packs into `SiteAdapter.public_dict()` rows sorted by `id`
 /// with offline health (mirrors `packages/tofu-browser/src(client_id="")`).
-pub(crate) fn load_offline_adapter_rows(routes: &NativeRoutes) -> Vec<Value> {
-    let mut packs = load_packs(routes);
+pub(crate) fn load_offline_adapter_rows_from(
+    data_dir: &Path,
+    project_root: &Path,
+    config_dir: &Path,
+) -> Vec<Value> {
+    let mut packs = load_packs_from(data_dir, project_root, config_dir);
     packs.sort_by(|a, b| a.id.cmp(&b.id));
     let mut rows = Vec::with_capacity(packs.len());
     for pack in packs {
@@ -442,10 +448,18 @@ pub(crate) fn load_offline_adapter_rows(routes: &NativeRoutes) -> Vec<Value> {
 }
 
 pub(crate) fn load_packs(routes: &NativeRoutes) -> Vec<LoadedSitePack> {
-    let repo_root = repo_root_for(routes);
+    load_packs_from(
+        &routes.data_dir(),
+        &routes.project_root(),
+        &routes.config_dir(),
+    )
+}
+
+fn load_packs_from(data_dir: &Path, project_root: &Path, config_dir: &Path) -> Vec<LoadedSitePack> {
+    let repo_root = repo_root_from(data_dir, project_root);
     let core_dir = repo_root.join("lib").join("site_packs").join("data");
     let bundle_dirs = bundle_site_pack_dirs(&repo_root);
-    let user_dir = routes.config_dir().join("site_packs");
+    let user_dir = config_dir.join("site_packs");
 
     let mut layers: Vec<(PathBuf, &'static str)> = Vec::new();
     layers.push((core_dir, "core"));

@@ -646,20 +646,26 @@ mod tests {
         let event = json!({"type":"round_end","roundNum":2,"reason":"complete"});
         let both = json!({"round":2,"blocks":[acknowledged,unrelated]});
         let mut candidate = Map::new();
-        assert!(confirm_records(
-            previous,
-            &mut candidate,
-            &Delivery::from_event(Some(&both), &event).unwrap().unwrap()
-        )
-        .is_err());
+        assert_eq!(
+            confirm_records(
+                previous,
+                &mut candidate,
+                &Delivery::from_event(Some(&both), &event).unwrap().unwrap()
+            )
+            .unwrap_err(),
+            "Steer delivery does not match the Turn's committed pending blocks"
+        );
         assert!(candidate.is_empty());
 
         let exact = json!({"round":2,"blocks":[acknowledged]});
-        assert!(Delivery::from_event(
-            Some(&exact),
-            &json!({"type":"round_end","roundNum":2,"reason":"error"})
-        )
-        .is_err());
+        assert_eq!(
+            Delivery::from_event(
+                Some(&exact),
+                &json!({"type":"round_end","roundNum":2,"reason":"error"})
+            )
+            .unwrap_err(),
+            "Steer delivery requires an accepted provider round"
+        );
         let exact = Delivery::from_event(Some(&exact), &event).unwrap().unwrap();
         confirm_records(previous, &mut candidate, &exact).unwrap();
         let records = &candidate[COMMITTED_STEER_RECORDS];
@@ -693,7 +699,10 @@ mod tests {
         );
         let malformed =
             json!({"round":1,"blocks":[format!("{REPORT_BLOCK_PREFIX}router-relay:fake")]});
-        assert!(Delivery::from_event(Some(&malformed), &event).is_err());
+        assert_eq!(
+            Delivery::from_event(Some(&malformed), &event).unwrap_err(),
+            "Steer delivery requires an accepted provider round"
+        );
     }
 
     #[test]

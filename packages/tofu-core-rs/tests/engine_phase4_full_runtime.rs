@@ -1414,6 +1414,7 @@ fn context_l1_artifact_offload_and_l2_summary_compaction_with_real_tofudb() {
             approval_gate: None,
             ledger: None,
             require_action_on_open_work: false,
+            omit_trace_history: false,
             ..Default::default()
         },
         &CancelToken::new(),
@@ -1575,6 +1576,7 @@ fn tool_input_repair_salvages_malformed_json_and_blocks_schema_violation_before_
             approval_gate: None,
             ledger: None,
             require_action_on_open_work: false,
+            omit_trace_history: false,
             ..Default::default()
         },
         &CancelToken::new(),
@@ -1763,6 +1765,7 @@ fn concurrent_streaming_executes_readonly_during_stream_and_barriers_mutating() 
             approval_gate: None,
             ledger: None,
             require_action_on_open_work: false,
+            omit_trace_history: false,
             ..Default::default()
         },
         &CancelToken::new(),

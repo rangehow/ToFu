@@ -16,7 +16,7 @@ use crate::routes::{
 use crate::{full_body, BoxBody};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -24,6 +24,108 @@ use std::time::{Duration, Instant};
 
 use tofu_browser::protocol::PROTOCOL_VERSION;
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Default, Clone)]
+struct OwnerBrowserTelemetry {
+    total_commands: u64,
+    incompatible_clients: HashMap<String, Value>,
+    locked_out_clients: HashMap<String, Value>,
+    last_fallback: Option<Value>,
+}
+
+fn browser_telemetry() -> &'static Mutex<HashMap<u64, OwnerBrowserTelemetry>> {
+    static STATE: OnceLock<Mutex<HashMap<u64, OwnerBrowserTelemetry>>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn record_browser_command(owner: u64, count: u64) {
+    if count == 0 {
+        return;
+    }
+    if let Ok(mut map) = browser_telemetry().lock() {
+        let entry = map.entry(owner).or_default();
+        entry.total_commands = entry.total_commands.saturating_add(count);
+    }
+}
+
+pub(crate) fn record_browser_fallback(owner: u64, host: &str, ok: bool, detail: &str) {
+    if let Ok(mut map) = browser_telemetry().lock() {
+        let entry = map.entry(owner).or_default();
+        entry.last_fallback = Some(json!({
+            "host": host,
+            "ok": ok,
+            "detail": detail,
+            "at": now_seconds(),
+        }));
+    }
+}
+
+fn record_locked_out_client(owner: u64, client_id: &str, reason: &str) {
+    if client_id.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = browser_telemetry().lock() {
+        let entry = map.entry(owner).or_default();
+        entry.locked_out_clients.insert(
+            client_id.to_owned(),
+            json!({
+                "client_id": client_id,
+                "reason": reason,
+                "lastSeen": now_seconds(),
+            }),
+        );
+    }
+}
+
+fn record_incompatible_client(owner: u64, body: &Map<String, Value>) {
+    let client_id = body
+        .get("clientId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if client_id.is_empty() {
+        return;
+    }
+    let profile = body
+        .get("profile")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let protocol_version = body
+        .get("protocolVersion")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let ext_version = body
+        .get("extVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if let Ok(mut map) = browser_telemetry().lock() {
+        let entry = map.entry(owner).or_default();
+        entry.incompatible_clients.insert(
+            client_id.to_owned(),
+            json!({
+                "client_id": client_id,
+                "profile": profile,
+                "protocolVersion": protocol_version,
+                "requiredProtocolVersion": PROTOCOL_VERSION,
+                "extVersion": ext_version,
+                "lastSeen": now_seconds(),
+            }),
+        );
+    }
+}
+
+fn record_poll_success(owner: u64, client_id: &str, dispatched_commands: u64) {
+    if let Ok(mut map) = browser_telemetry().lock() {
+        let entry = map.entry(owner).or_default();
+        if !client_id.is_empty() {
+            entry.incompatible_clients.remove(client_id);
+            entry.locked_out_clients.remove(client_id);
+        }
+        entry.total_commands = entry.total_commands.saturating_add(dispatched_commands);
+    }
+}
 
 #[derive(Clone)]
 struct LocalBrowserInfo {
@@ -365,6 +467,16 @@ pub(crate) async fn handle(
             ));
         };
         if !principal.is_some_and(|principal| principal.scopes.contains("agents:bridge")) {
+            if let Ok(parsed) = parse_json_body(body, headers, true, false, None) {
+                if let Some(cid) = parsed
+                    .get("clientId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    record_locked_out_client(owner, cid, "bridge_auth_required");
+                }
+            }
             return Some(raw_json_response(
                 method,
                 StatusCode::UNAUTHORIZED,
@@ -372,19 +484,41 @@ pub(crate) async fn handle(
                 request_id,
             ));
         }
-        let Some(bridge) = routes.browser_bridge.clone() else {
+        let Some(bridge) = routes.browser_bridge().cloned() else {
             return Some(bridge_error(method, PollError::Unavailable, request_id));
         };
         let Ok(body) = parse_json_body(body, headers, true, false, None) else {
             return Some(bridge_error(method, PollError::Invalid, request_id));
         };
+        let poll_body_for_telemetry = body.clone();
         let response =
             tokio::task::spawn_blocking(move || bridge.poll(owner, &Value::Object(body)))
                 .await
                 .unwrap_or(Err(PollError::Unavailable));
         return Some(match response {
-            Ok(value) => raw_json_response(method, StatusCode::OK, &value, request_id),
-            Err(error) => bridge_error(method, error, request_id),
+            Ok(value) => {
+                let cid = value
+                    .get("client_id")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        poll_body_for_telemetry
+                            .get("clientId")
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("");
+                let dispatched = value
+                    .get("commands")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len) as u64;
+                record_poll_success(owner, cid, dispatched);
+                raw_json_response(method, StatusCode::OK, &value, request_id)
+            }
+            Err(error) => {
+                if error == PollError::Upgrade {
+                    record_incompatible_client(owner, &poll_body_for_telemetry);
+                }
+                bridge_error(method, error, request_id)
+            }
         });
     }
     if path == "/api/v4/browser/open-extensions" {
@@ -467,10 +601,12 @@ pub(crate) async fn handle(
                     .total_cmp(&right["lastPoll"].as_f64().unwrap_or(0.0))
             })
             .unwrap_or(&Value::Null);
-        let repo_root = site_packs::repo_root_dir(routes);
+        let data_dir = routes.data_dir();
+        let project_root = routes.project_root();
         let is_loopback = peer_ip.is_none_or(|ip| ip.is_loopback());
         let Ok((local_browser, served_ext_version, extension_path)) =
             tokio::task::spawn_blocking(move || {
+                let repo_root = site_packs::repo_root_from(&data_dir, &project_root);
                 let lb = detect_local_browser_cached();
                 let ver = served_ext_version_cached(&repo_root);
                 let ext_dir = repo_root.join("browser_extension");
@@ -497,6 +633,103 @@ pub(crate) async fn handle(
                 "extensionsUrl": lb.extensions_url,
             })
         });
+        let owner_u64 = u64::try_from(owner).ok();
+        let telemetry = owner_u64
+            .and_then(|uid| {
+                browser_telemetry()
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&uid).cloned())
+            })
+            .unwrap_or_default();
+        let pending_commands = live["pendingCommands"].as_u64().unwrap_or(0);
+        let total_commands = live
+            .get("totalCommands")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| telemetry.total_commands.max(pending_commands));
+        let connected_ids: HashSet<&str> = clients
+            .iter()
+            .filter_map(|c| c.get("client_id").and_then(Value::as_str))
+            .collect();
+        let mut locked_out_clients: Vec<Value> = live
+            .get("lockedOutClients")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut seen_locked: HashSet<String> = locked_out_clients
+            .iter()
+            .filter_map(|c| {
+                c.get("client_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        for (cid, entry) in &telemetry.locked_out_clients {
+            if !connected_ids.contains(cid.as_str()) && seen_locked.insert(cid.clone()) {
+                locked_out_clients.push(entry.clone());
+            }
+        }
+        let mut incompatible_clients: Vec<Value> = live
+            .get("incompatibleClients")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut seen_incompat: HashSet<String> = incompatible_clients
+            .iter()
+            .filter_map(|c| {
+                c.get("client_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        for client in &clients {
+            let proto = client
+                .get("protocolVersion")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if proto < PROTOCOL_VERSION {
+                if let Some(cid) = client.get("client_id").and_then(Value::as_str) {
+                    if seen_incompat.insert(cid.to_owned()) {
+                        incompatible_clients.push(json!({
+                            "client_id": cid,
+                            "profile": client.get("profile").and_then(Value::as_str).unwrap_or(""),
+                            "protocolVersion": proto,
+                            "requiredProtocolVersion": PROTOCOL_VERSION,
+                            "extVersion": client.get("extVersion").and_then(Value::as_str).unwrap_or(""),
+                        }));
+                    }
+                }
+            }
+        }
+        for (cid, entry) in &telemetry.incompatible_clients {
+            if !connected_ids.contains(cid.as_str()) && seen_incompat.insert(cid.clone()) {
+                incompatible_clients.push(entry.clone());
+            }
+        }
+        let leases: Vec<Value> = live
+            .get("leases")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_else(|| {
+                clients
+                    .iter()
+                    .map(|c| {
+                        json!({
+                            "client_id": c["client_id"],
+                            "profile": c["profile"],
+                            "protocolVersion": c["protocolVersion"],
+                            "lastPoll": c["lastPoll"],
+                            "capabilities": c["capabilities"],
+                        })
+                    })
+                    .collect()
+            });
+        let last_fallback = live
+            .get("lastFallback")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .or(telemetry.last_fallback)
+            .unwrap_or(Value::Null);
         return Some(v4_conditional_read_response(
             method,
             headers,
@@ -505,20 +738,20 @@ pub(crate) async fn handle(
                 "lastPoll": freshest["lastPoll"],
                 "secondsAgo": freshest["lastPoll"].as_f64().map(|last| (now_seconds() - last).max(0.0)),
                 "clients": clients,
-                "pendingCommands": live["pendingCommands"],
-                "totalCommands": 0,
+                "pendingCommands": pending_commands,
+                "totalCommands": total_commands,
                 "extensionPath": extension_path,
                 "chromeMajor": freshest["chromeMajor"].as_u64().unwrap_or(0),
                 "servedExtVersion": served_ext_version,
-                "lockedOutClients": [],
-                "incompatibleClients": [],
+                "lockedOutClients": locked_out_clients,
+                "incompatibleClients": incompatible_clients,
                 "localBrowser": local_browser_json,
                 "protocolVersion": PROTOCOL_VERSION,
                 "clientProtocolVersion": freshest["protocolVersion"].as_i64().unwrap_or(0),
                 "capabilities": freshest["capabilities"].as_array().cloned().unwrap_or_default(),
                 "profile": freshest["profile"].as_str().unwrap_or(""),
-                "leases": [],
-                "lastFallback": Value::Null,
+                "leases": leases,
+                "lastFallback": last_fallback,
             }),
             request_id,
         ));
@@ -527,20 +760,100 @@ pub(crate) async fn handle(
         if !matches!(method, &Method::GET | &Method::HEAD) {
             return None;
         }
-        if require_owner_id(principal).is_none() {
+        let Some(owner) = require_owner_id(principal) else {
             return Some(v4_unauthorized(method, path, request_id));
-        }
-        if let Some(cid) = query_param(query, "clientId") {
-            if !cid.is_empty() {
-                return Some(v4_bad_request(
-                    method,
-                    "clientId is not connected for this user",
-                    path,
-                    request_id,
-                ));
+        };
+        let live = match bridge_status_for_read(routes, owner).await {
+            Ok(status) => status,
+            Err(error) => return Some(bridge_error(method, error, request_id)),
+        };
+        let clients = live["clients"].as_array().cloned().unwrap_or_default();
+        let requested_cid = query_param(query, "clientId")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let selected_client = if let Some(ref cid) = requested_cid {
+            match clients
+                .iter()
+                .find(|c| c.get("client_id").and_then(Value::as_str) == Some(cid.as_str()))
+            {
+                Some(client) => Some(client),
+                None => {
+                    return Some(v4_bad_request(
+                        method,
+                        "clientId is not connected for this user",
+                        path,
+                        request_id,
+                    ));
+                }
+            }
+        } else {
+            clients.iter().max_by(|left, right| {
+                left["lastPoll"]
+                    .as_f64()
+                    .unwrap_or(0.0)
+                    .total_cmp(&right["lastPoll"].as_f64().unwrap_or(0.0))
+            })
+        };
+        let data_dir = routes.data_dir();
+        let project_root = routes.project_root();
+        let config_dir = routes.config_dir();
+        let mut rows = tokio::task::spawn_blocking(move || {
+            site_packs::load_offline_adapter_rows_from(&data_dir, &project_root, &config_dir)
+        })
+        .await
+        .unwrap_or_default();
+        let mut available_count = 0usize;
+        if let Some(client) = selected_client {
+            let client_id = client
+                .get("client_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let proto = client
+                .get("protocolVersion")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let client_caps: HashSet<&str> = client
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            for row in &mut rows {
+                let mut required = BTreeSet::new();
+                if let Some(cmds) = row.get("commands").and_then(Value::as_array) {
+                    for cmd in cmds {
+                        if let Some(req_caps) =
+                            cmd.get("required_capabilities").and_then(Value::as_array)
+                        {
+                            for cap in req_caps.iter().filter_map(Value::as_str) {
+                                required.insert(cap.to_owned());
+                            }
+                        }
+                    }
+                }
+                let missing: Vec<String> = required
+                    .into_iter()
+                    .filter(|cap| !client_caps.contains(cap.as_str()))
+                    .collect();
+                let healthy = proto >= PROTOCOL_VERSION && missing.is_empty();
+                if healthy {
+                    available_count += 1;
+                }
+                if let Some(obj) = row.as_object_mut() {
+                    obj.insert(
+                        "health".to_owned(),
+                        json!({
+                            "status": if healthy { "ready" } else { "degraded" },
+                            "healthy": healthy,
+                            "missing_capabilities": missing,
+                            "client_id": client_id,
+                            "protocol_version": proto,
+                        }),
+                    );
+                }
             }
         }
-        let rows = site_packs::load_offline_adapter_rows(routes);
         let count = rows.len();
         return Some(v4_conditional_read_response(
             method,
@@ -548,7 +861,7 @@ pub(crate) async fn handle(
             &json!({
                 "adapters": rows,
                 "count": count,
-                "available_count": 0,
+                "available_count": available_count,
             }),
             request_id,
         ));

@@ -7,8 +7,8 @@ provider cloaking, Codex device/login/catalog/usage, personal Antigravity CLI
 account checks, accounts, flow manager, quota and provider adapters.
 
 Entry points: `src/pkce.rs`, `jwt.rs`, `flow_manager.rs`, `accounts.rs`,
-`codex_native.rs`, `codex_catalog.rs`, `codex_usage.rs`, `cloaking.rs`,
-`antigravity.rs`, `providers.rs`, `rpc.rs`.
+`account_usage.rs`, `plan_usage.rs`, `subscriptions.rs`, `token_store.rs`,
+`codex_native.rs`, `cloaking.rs`, `antigravity.rs`, `opencode.rs`, `providers.rs`.
 
 ## Boundaries
 

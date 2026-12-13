@@ -106,7 +106,7 @@ fn real_codex_app_server_handshake_and_model_catalog() {
             ),
         ]),
     };
-    let mut runtime = CodexRuntime::new(binding).unwrap();
+    let runtime = CodexRuntime::new(binding).unwrap();
     let probe = runtime.probe();
     assert_eq!(probe.state, "ready", "probe issue: {}", probe.issue);
     assert!(!probe.models.is_empty());

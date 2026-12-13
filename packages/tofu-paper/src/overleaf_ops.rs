@@ -1265,10 +1265,16 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(duplicate);
-        assert!(discover_cached_overleaf_sources(&settings, &catalog).is_err());
+        let dup_err = discover_cached_overleaf_sources(&settings, &catalog).unwrap_err();
+        assert_eq!(dup_err.error_type, "BuildError");
+        assert_eq!(dup_err.code.as_deref(), Some("overleaf_binding"));
+
         let mut malformed = saved_settings(&catalog);
         malformed["paperOverleafSources"][0]["main_file"] = json!("sections/./main.tex");
-        assert!(discover_cached_overleaf_sources(&malformed, &catalog).is_err());
+        let path_err = discover_cached_overleaf_sources(&malformed, &catalog).unwrap_err();
+        assert_eq!(path_err.error_type, "BuildError");
+        assert_eq!(path_err.code.as_deref(), Some("overleaf_binding"));
+
         malformed["paperOverleafSources"][0]["main_file"] = Value::Null;
         malformed["paperOverleafSources"][0]["project_id"] = json!("other-project");
         assert!(discover_cached_overleaf_sources(&malformed, &catalog)
@@ -1283,8 +1289,22 @@ mod tests {
             normalize_overleaf_main_file(&json!({"value": "sections/main.tex"})).unwrap(),
             "sections/main.tex"
         );
-        assert!(normalize_overleaf_main_file(&json!({"value": "../main.tex"})).is_err());
-        assert!(normalize_overleaf_main_file(&json!({"value": "main.pdf"})).is_err());
+        assert_eq!(
+            normalize_overleaf_main_file(&json!({"value": null})).unwrap(),
+            Value::Null
+        );
+        for bad in [
+            json!({"value": "../main.tex"}),
+            json!({"value": "/abs/main.tex"}),
+            json!({"value": "sections\\main.tex"}),
+            json!({"value": "main.pdf"}),
+            json!({"value": 42}),
+        ] {
+            let err = normalize_overleaf_main_file(&bad).unwrap_err();
+            assert_eq!(err.error_type, "BuildError");
+            assert_eq!(err.code.as_deref(), Some("overleaf_main_file"));
+            assert_eq!(err.message, "Choose a relative Overleaf main document");
+        }
 
         let plan = plan_overleaf_chunk_reads(&json!({
             "artifacts": [{"name": "document.pdf", "size_bytes": 10}],
@@ -1314,6 +1334,28 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(verified["decoded_len"], 5);
+
+        // Wrong owner identity in chunk fails closed with typed BuildError.
+        let wrong_owner = verify_overleaf_chunk(&json!({
+            "chunk": {
+                "schema_version": 1,
+                "owner_user_id": 99,
+                "project_id": "p1",
+                "request_id": "r1",
+                "artifact": "document.pdf",
+                "offset": 0,
+                "eof": true,
+                "data": "SGVsbG8="
+            },
+            "identity": {"schema_version": 1, "owner_user_id": 7, "project_id": "p1", "request_id": "r1"},
+            "artifact_name": "document.pdf",
+            "artifact_size": 5,
+            "offset": 0,
+            "transfer_chunk_bytes": 65536,
+        }))
+        .unwrap_err();
+        assert_eq!(wrong_owner.error_type, "BuildError");
+        assert_eq!(wrong_owner.code.as_deref(), Some("build_identity"));
     }
 
     #[test]

@@ -1455,22 +1455,225 @@ mod tests {
     }
 
     #[test]
-    fn static_tables_exclude_retired_deepseek_names() {
+    fn static_tables_satisfy_pricing_invariants_and_exclude_retired_deepseek_names() {
         let tables = static_tables_json(None).expect("static tables");
+
+        // Display rates must include USD baseline and CNY matching default_usd_cny_rate.
+        let usd_cny = tables["default_usd_cny_rate"].as_f64().expect("usd_cny");
+        assert!(usd_cny.is_finite() && usd_cny > 0.0);
+        let display_rates = tables["default_usd_display_rates"]
+            .as_object()
+            .expect("display rates");
+        assert_eq!(display_rates["USD"], json!(1.0));
+        assert_eq!(display_rates["CNY"], json!(usd_cny));
+        for (currency, rate) in display_rates {
+            let v = rate.as_f64().expect("rate f64");
+            assert!(
+                v.is_finite() && v > 0.0,
+                "invalid display rate for {currency}: {v}"
+            );
+        }
+
+        // Retired DeepSeek aliases must never appear in static pricing tables.
         let models = tables["model_pricing"].as_object().expect("models object");
+        assert!(!models.is_empty());
         assert!(!models.contains_key("deepseek-chat"));
         assert!(!models.contains_key("deepseek-reasoner"));
-        assert_eq!(models.len(), 218);
+
+        // Every model row must carry finite non-negative pricing rates, a display name,
+        // and (where present) valid monotonic context tiers and peak schedules.
+        for (model_id, row) in models {
+            assert!(!model_id.is_empty());
+            let obj = row.as_object().expect("model row object");
+            assert!(
+                !obj["name"].as_str().unwrap_or("").is_empty(),
+                "{model_id} missing name"
+            );
+            for rate_field in ["input", "output", "cacheWriteMul", "cacheReadMul"] {
+                let val = obj
+                    .get(rate_field)
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| panic!("{model_id} missing numeric {rate_field}"));
+                assert!(
+                    val.is_finite() && val >= 0.0,
+                    "{model_id}.{rate_field} invalid: {val}"
+                );
+            }
+            if let Some(tiers) = obj.get("contextTiers") {
+                let tier_arr = tiers
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{model_id}.contextTiers must be array"));
+                assert!(
+                    tier_arr.len() >= 2,
+                    "{model_id} contextTiers should define multiple bands"
+                );
+                let mut prev_max = 0_i64;
+                let mut prev_input = -1.0_f64;
+                for tier in tier_arr {
+                    assert!(
+                        !tier["id"].as_str().unwrap_or("").is_empty(),
+                        "{model_id} tier missing id"
+                    );
+                    let max_tok = tier["maxPromptTokens"].as_i64().expect("maxPromptTokens");
+                    assert!(
+                        max_tok > prev_max,
+                        "{model_id} contextTiers not strictly monotonic: {max_tok} <= {prev_max}"
+                    );
+                    prev_max = max_tok;
+                    for rf in ["input", "output", "cacheWriteMul", "cacheReadMul"] {
+                        let rv = tier[rf].as_f64().expect("tier rate");
+                        assert!(rv.is_finite() && rv >= 0.0);
+                    }
+                    let tier_in = tier["input"].as_f64().unwrap();
+                    assert!(
+                        tier_in >= prev_input,
+                        "{model_id} higher context tier input price decreased: {tier_in} < {prev_input}"
+                    );
+                    prev_input = tier_in;
+                }
+            }
+            if let Some(peak) = obj.get("peak") {
+                let mul = peak["mul"].as_f64().expect("peak mul");
+                assert!(mul.is_finite() && mul > 1.0, "{model_id} peak mul={mul}");
+                let eff = peak["effective_from"].as_i64().expect("effective_from");
+                assert!(eff > 0);
+                let windows = peak["windows"].as_array().expect("windows");
+                assert!(!windows.is_empty());
+                for w in windows {
+                    let pair = w.as_array().expect("window pair");
+                    assert_eq!(pair.len(), 2);
+                    let start = pair[0].as_i64().unwrap();
+                    let end = pair[1].as_i64().unwrap();
+                    assert!((0..24).contains(&start) && (1..=24).contains(&end) && start < end);
+                }
+                let weekdays = peak["weekdays"].as_array().expect("weekdays");
+                assert!(!weekdays.is_empty());
+                for day in weekdays {
+                    let d = day.as_i64().unwrap();
+                    assert!((0..=6).contains(&d));
+                }
+            }
+        }
+
+        // Spot-check key structural entries without pinning brittle global counts.
         assert_eq!(
             models["deepseek-flash"]["peak"]["effective_from"],
             json!(1_786_900_800)
         );
-        assert_eq!(
-            models["gpt-5.5"]["contextTiers"].as_array().map(Vec::len),
-            Some(2)
-        );
+        assert!(models["gpt-5.5"]["contextTiers"]
+            .as_array()
+            .is_some_and(|tiers| tiers.len() >= 2));
+
+        // Every Qwen CNY pricing entry must have monotonic positive threshold bands and valid rates.
         let qwen = tables["qwen_pricing_cny"].as_object().expect("qwen object");
-        assert_eq!(qwen.len(), 25);
+        assert!(!qwen.is_empty());
         assert_eq!(qwen["_default"]["cacheWriteMul"], json!(1.0));
+        for (model_id, row) in qwen {
+            for side in ["input", "output"] {
+                let bands = row[side]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("qwen {model_id}.{side} missing array"));
+                assert!(!bands.is_empty());
+                let mut prev_threshold = 0_i64;
+                for band in bands {
+                    let pair = band.as_array().expect("band pair");
+                    assert_eq!(pair.len(), 2);
+                    let threshold = pair[0].as_i64().expect("threshold");
+                    let price = pair[1].as_f64().expect("price");
+                    assert!(
+                        threshold > prev_threshold,
+                        "qwen {model_id}.{side} threshold not monotonic: {threshold} <= {prev_threshold}"
+                    );
+                    assert!(price.is_finite() && price >= 0.0);
+                    prev_threshold = threshold;
+                }
+            }
+            if let Some(cwm) = row.get("cacheWriteMul") {
+                let v = cwm.as_f64().expect("cacheWriteMul");
+                assert!(v.is_finite() && v >= 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn gpt56_contract_rows_expand_tiered_pricing_and_reject_corrupt_contract() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let contract = tmp.path().join("openai.json");
+        fs::write(
+            &contract,
+            serde_json::to_vec(&json!({
+                "contract": {
+                    "context_window": 1_000_000,
+                    "long_context_threshold": 256_000,
+                    "cache_write_mul": 1.25,
+                    "cache_read_mul": 0.1,
+                    "models": {
+                        "gpt-5.6-pro": {
+                            "name": "GPT-5.6 Pro",
+                            "input": 4.0,
+                            "output": 20.0,
+                            "cached_input": 0.4
+                        },
+                        "gpt-5.6-free": {
+                            "name": "GPT-5.6 Free",
+                            "input": 0.0,
+                            "output": 0.0
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let tables = static_tables_json(Some(contract.to_str().unwrap())).expect("loaded");
+        let models = tables["model_pricing"].as_object().unwrap();
+        let pro = models
+            .get("gpt-5.6-pro")
+            .expect("gpt-5.6-pro should be loaded");
+        assert_eq!(pro["input"], json!(4.0));
+        assert_eq!(pro["output"], json!(20.0));
+        assert_eq!(pro["cacheReadMul"], json!(0.1));
+        assert_eq!(pro["cacheWriteMul"], json!(1.25));
+        let tiers = pro["contextTiers"].as_array().expect("contextTiers");
+        assert_eq!(tiers.len(), 2);
+        assert_eq!(tiers[0]["id"], json!("ctx_le_256000"));
+        assert_eq!(tiers[0]["maxPromptTokens"], json!(256_000));
+        assert_eq!(tiers[0]["input"], json!(4.0));
+        assert_eq!(tiers[1]["id"], json!("ctx_gt_256000"));
+        assert_eq!(tiers[1]["maxPromptTokens"], json!(1_000_000));
+        assert_eq!(tiers[1]["input"], json!(8.0));
+        assert_eq!(tiers[1]["output"], json!(30.0));
+
+        // Zero-input model falls back to default_cache_read_mul without division by zero.
+        let free = models
+            .get("gpt-5.6-free")
+            .expect("gpt-5.6-free should be loaded");
+        assert_eq!(free["cacheReadMul"], json!(0.1));
+
+        // Missing `contract` key fails with ValueError.
+        let missing_contract = tmp.path().join("no_contract.json");
+        fs::write(&missing_contract, b"{}").unwrap();
+        let no_contract_err =
+            static_tables_json(Some(missing_contract.to_str().unwrap())).unwrap_err();
+        assert_eq!(no_contract_err.error_type, "ValueError");
+        assert!(no_contract_err
+            .message
+            .contains("missing `contract` object"));
+
+        // Corrupt JSON contract must surface an explicit ValueError.
+        let bad = tmp.path().join("broken.json");
+        fs::write(&bad, b"{not valid json").unwrap();
+        let err = static_tables_json(Some(bad.to_str().unwrap())).unwrap_err();
+        assert_eq!(err.error_type, "ValueError");
+        assert!(err.message.contains("invalid OpenAI contract JSON"));
+
+        // Missing contract file must surface OSError.
+        let missing = tmp.path().join("nope.json");
+        let missing_err = static_tables_json(Some(missing.to_str().unwrap())).unwrap_err();
+        assert_eq!(missing_err.error_type, "OSError");
+        assert!(missing_err
+            .message
+            .contains("failed to read OpenAI contract"));
     }
 }

@@ -1063,7 +1063,7 @@ fn run_subagent_session(args: SubagentExecArgs<'_>) -> SubagentExecOutcome {
                 append_initial: true,
                 cold_resume: false,
             }),
-        capture_trace: false,
+        omit_trace_history: true,
         ..Default::default()
     };
     if use_tools {

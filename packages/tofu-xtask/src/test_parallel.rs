@@ -1046,10 +1046,18 @@ mod tests {
     #[test]
     fn rejects_empty_groups_around_then() {
         let leading: Vec<String> = vec!["--then".into(), "-p".into(), "tofu-db".into()];
-        assert!(parse_cli_args(&leading).is_err());
+        let leading_err = parse_cli_args(&leading).unwrap_err();
+        assert_eq!(
+            leading_err,
+            "test-parallel: empty cargo group before --then"
+        );
 
         let trailing: Vec<String> = vec!["-p".into(), "tofu-db".into(), "--then".into()];
-        assert!(parse_cli_args(&trailing).is_err());
+        let trailing_err = parse_cli_args(&trailing).unwrap_err();
+        assert_eq!(
+            trailing_err,
+            "test-parallel: trailing --then without cargo arguments"
+        );
     }
 
     #[test]

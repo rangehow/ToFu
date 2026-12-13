@@ -5871,12 +5871,12 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 .channel-settings .channel-steps li + li {
   margin-top: var(--space-1);
 }
-/* Subscription directory, provider detail and account inventory.
+/* Subscription directory, onboarding guides, provider detail, and account inventory.
  *
- * One visual language for every subscription: an OAuth sign-in and a plan key
- * are two methods of the same account model, so tiles, status chips and
- * account rows share one hierarchy. All color comes from the Settings paper
- * tokens; no literal status palette is introduced here.
+ * One visual language for every subscription: OAuth sign-ins, local CLIs, and
+ * coding/token plan keys share a single sibling-card stack, filterable grouped
+ * overview, adaptive onboarding guide, and unified account/quota/credit hierarchy.
+ * All colors and spacing come strictly from Settings design tokens.
  */
 #settingsTab_oauth {
   --text-primary: var(--s-ink);
@@ -5891,15 +5891,19 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   --text-on-accent: var(--s-white);
 }
 
-/* ── Directory ─────────────────────────────────────────────────────── */
+/* ── Directory Intro & Filters ─────────────────────────────────────── */
 .oauth-subscription-intro { margin-block-end: var(--space-4); }
 .oauth-subscription-intro-row {
   display: flex;
-  align-items: baseline;
+  align-items: flex-start;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: var(--space-2);
-  margin-block-end: var(--space-1);
+  gap: var(--space-3);
+}
+.oauth-subscription-intro-text {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
 }
 .oauth-subscription-intro h2 {
   margin: 0;
@@ -5911,36 +5915,128 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 .oauth-subscription-subtitle {
   margin: 0;
   color: var(--s-ink-soft);
-  font-size: var(--font-size-xs);
-  line-height: var(--leading-tight);
-}
-.oauth-subscription-intro p,
-.oauth-subscription-group > p {
-  margin: 0;
-  color: var(--s-ink-soft);
   font-size: var(--font-size-sm);
   line-height: var(--leading-body);
 }
 .oauth-directory-summary {
   margin: 0;
-  padding: var(--space-0) var(--space-2);
+  padding: var(--space-1) var(--space-3);
   border: var(--s-border-sm);
+  border-color: var(--s-gold-dim);
   border-radius: var(--s-radius-lg);
   background: color-mix(in srgb, var(--s-gold) 14%, var(--s-white));
   color: var(--s-gold-deep, var(--s-ink));
   font-size: var(--font-size-xs);
   font-weight: var(--weight-semibold);
+  white-space: nowrap;
 }
 .oauth-directory-summary:empty { display: none; }
+
+.oauth-directory-filters {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1);
+  margin-block-end: var(--space-4);
+  border: var(--s-border-sm);
+  border-radius: var(--s-radius-lg);
+  background: color-mix(in srgb, var(--s-cream) 60%, var(--s-white));
+}
+.oauth-filter-pill {
+  appearance: none;
+  border: 1px solid transparent;
+  border-radius: var(--s-radius);
+  padding: var(--space-1) var(--space-3);
+  background: transparent;
+  color: var(--s-ink-soft);
+  font-family: inherit;
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+  cursor: pointer;
+  transition: background-color var(--motion-fast), color var(--motion-fast),
+    border-color var(--motion-fast), box-shadow var(--motion-fast);
+}
+.oauth-filter-pill:hover {
+  color: var(--s-ink);
+  background: color-mix(in srgb, var(--s-white) 70%, transparent);
+}
+.oauth-filter-pill.is-active {
+  background: var(--s-white);
+  color: var(--s-ink);
+  border-color: var(--s-line-strong);
+  box-shadow: var(--s-shadow-xs);
+}
+.oauth-filter-pill:focus-visible {
+  outline: 2px solid var(--s-gold-dim);
+  outline-offset: 1px;
+}
+
+/* ── Grouped Directory Sections & Tiles ────────────────────────────── */
+.oauth-subscription-directory {
+  display: grid;
+  gap: var(--space-5);
+}
+.oauth-directory-group {
+  display: grid;
+  gap: var(--space-3);
+}
+.oauth-directory-group[hidden] { display: none; }
+.oauth-directory-group-head {
+  display: grid;
+  gap: var(--space-1);
+}
+.oauth-directory-group-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.oauth-directory-group-title {
+  margin: 0;
+  color: var(--s-ink);
+  font-size: var(--font-size-base);
+  font-weight: var(--weight-bold);
+  line-height: var(--leading-title);
+}
+.oauth-directory-group-count {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0) var(--space-2);
+  border: var(--s-border-sm);
+  border-radius: var(--s-radius-lg);
+  background: var(--s-cream);
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+}
+.oauth-directory-group-count:empty { display: none; }
+.oauth-directory-group-desc {
+  margin: 0;
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-xs);
+  line-height: var(--leading-body);
+}
+.oauth-filter-empty {
+  margin: 0;
+  padding: var(--space-6);
+  border: var(--s-border-sm);
+  border-radius: var(--s-radius-lg);
+  background: color-mix(in srgb, var(--s-cream) 32%, var(--s-white));
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-sm);
+  text-align: center;
+}
+.oauth-filter-empty[hidden] { display: none; }
 
 .oauth-subscription-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-3);
-  margin-block-start: var(--space-3);
 }
-.oauth-subscription-cell-group { display: contents; }
-.oauth-subscription-grid:empty { margin: 0; }
+.oauth-subscription-grid:empty { display: none; }
 @media (max-width: 640px) {
   .oauth-subscription-grid { grid-template-columns: minmax(0, 1fr); }
 }
@@ -5948,14 +6044,14 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 .oauth-subscription-grid .oauth-subscription-tile {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
-  grid-template-areas: 'icon name arrow' 'icon meta arrow';
-  align-content: center;
+  grid-template-areas: 'icon head arrow' 'icon caption arrow' 'icon meta arrow';
+  align-content: start;
   column-gap: var(--space-3);
   row-gap: var(--space-1);
-  min-height: 84px;
+  min-height: 92px;
   height: auto;
   min-width: 0;
-  padding: var(--space-4);
+  padding: var(--space-3) var(--space-4);
   border: var(--s-border);
   border-radius: var(--s-radius-lg);
   background: var(--s-white);
@@ -5964,6 +6060,11 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   overflow-wrap: anywhere;
   transition: border-color var(--motion-fast), background-color var(--motion-fast),
     box-shadow var(--motion-fast), transform var(--motion-fast);
+}
+.oauth-subscription-grid .oauth-subscription-tile[hidden] { display: none; }
+.oauth-subscription-grid .oauth-subscription-tile.is-connected {
+  border-inline-start: 3px solid var(--success-border);
+  background: color-mix(in srgb, var(--success-bg) 18%, var(--s-white));
 }
 .oauth-subscription-grid .oauth-subscription-tile:hover {
   border-color: var(--s-gold-dim);
@@ -5980,24 +6081,57 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   align-self: center;
   display: grid;
   place-items: center;
-  width: 44px;
-  height: 44px;
-  background: color-mix(in srgb, var(--s-cream) 70%, var(--s-white));
+  width: 42px;
+  height: 42px;
+  background: color-mix(in srgb, var(--s-cream) 72%, var(--s-white));
   border: var(--s-border-sm);
   border-radius: var(--s-radius);
 }
+.oauth-subscription-head {
+  grid-area: head;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
 .oauth-subscription-name {
-  grid-area: name;
   color: var(--s-ink);
+  font-size: var(--font-size-sm);
   font-weight: var(--weight-bold);
   line-height: var(--leading-title);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
+.oauth-subscription-price {
+  flex: 0 0 auto;
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.oauth-subscription-price[hidden] { display: none; }
+.oauth-subscription-caption {
+  grid-area: caption;
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-xs);
+  line-height: var(--leading-tight);
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.oauth-subscription-caption[hidden] { display: none; }
 .oauth-subscription-meta {
   grid-area: meta;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-1) var(--space-2);
+  gap: var(--space-1);
+  margin-block-start: var(--space-1);
   min-width: 0;
 }
 .oauth-subscription-arrow {
@@ -6009,9 +6143,14 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   border-inline-end: 2px solid currentColor;
   transform: rotate(45deg);
   color: var(--s-ink-soft);
+  opacity: 0.65;
+}
+.oauth-subscription-tile:hover .oauth-subscription-arrow {
+  color: var(--s-ink);
+  opacity: 1;
 }
 
-/* ── Shared chips ──────────────────────────────────────────────────── */
+/* ── Shared Chips ──────────────────────────────────────────────────── */
 .oauth-account-method {
   display: inline-flex;
   align-items: center;
@@ -6028,10 +6167,12 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 }
 .oauth-subscription-tile .oauth-status-badge,
 #oauthSubscriptionDetail .oauth-status-badge {
-  padding: var(--space-1) var(--space-2);
+  padding: var(--space-0) var(--space-2);
   border-radius: var(--s-radius-lg);
+  font-size: var(--font-size-xs);
   font-weight: var(--weight-semibold);
   line-height: var(--leading-tight);
+  white-space: nowrap;
 }
 .settings-panel .oauth-status-badge {
   background: var(--s-cream);
@@ -6054,16 +6195,23 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   border-color: var(--error-border);
 }
 
-/* ── Detail ────────────────────────────────────────────────────────── */
+/* ── Unified Detail Stack (Sibling Cards) ──────────────────────────── */
 .oauth-subscription-back { margin-block-end: var(--space-3); }
 #oauthSubscriptionDetail [data-subscription-brand][hidden] { display: none; }
+.oauth-detail-stack {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.oauth-detail-stack[hidden] { display: none; }
 #oauthSubscriptionDetail .oauth-provider-card {
   padding: var(--space-4);
-  margin-block-end: var(--space-3);
+  margin: 0;
   border: var(--s-border);
   border-radius: var(--s-radius-lg);
   background: var(--s-white);
   box-shadow: var(--s-shadow-xs);
+  min-width: 0;
 }
 #oauthSubscriptionDetail .oauth-provider-header {
   display: flex;
@@ -6078,7 +6226,7 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   flex: 0 0 auto;
   width: 40px;
   height: 40px;
-  background: color-mix(in srgb, var(--s-cream) 70%, var(--s-white));
+  background: color-mix(in srgb, var(--s-cream) 72%, var(--s-white));
   border: var(--s-border-sm);
   border-radius: var(--s-radius);
 }
@@ -6093,8 +6241,28 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 #oauthSubscriptionDetail .oauth-provider-name:focus { outline: none; }
 #oauthSubscriptionDetail .oauth-provider-actions {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: var(--space-2);
+}
+.oauth-header-link-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-1) var(--space-3);
+  border: var(--s-border-sm);
+  border-radius: var(--s-radius);
+  background: color-mix(in srgb, var(--s-cream) 55%, var(--s-white));
+  color: var(--s-ink);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+  text-decoration: none;
+  white-space: nowrap;
+  transition: border-color var(--motion-fast), background-color var(--motion-fast);
+}
+.oauth-header-link-pill:hover {
+  border-color: var(--s-gold-dim);
+  background: color-mix(in srgb, var(--s-gold) 14%, var(--s-white));
 }
 #oauthSubscriptionDetail .oauth-provider-desc {
   margin: 0 0 var(--space-2);
@@ -6102,16 +6270,11 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   font-size: var(--font-size-sm);
   line-height: var(--leading-body);
 }
+#oauthSubscriptionDetail .oauth-provider-desc:last-child { margin-block-end: 0; }
 #oauthSubscriptionDetail .oauth-provider-desc a {
   color: var(--s-ink);
   font-weight: var(--weight-semibold);
   text-underline-offset: 2px;
-}
-#oauthSubscriptionDetail .oauth-provider-desc a + a::before {
-  content: '·';
-  margin-inline: var(--space-2);
-  color: var(--s-ink-soft);
-  font-weight: var(--weight-regular);
 }
 @media (max-width: 640px) {
   #oauthSubscriptionDetail .oauth-provider-actions { flex-basis: 100%; }
@@ -6120,28 +6283,194 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 #oauthSubscriptionDetail .oauth-provider-info,
 #oauthSubscriptionDetail .oauth-egress-line { min-width: 0; overflow-wrap: anywhere; }
 #oauthSubscriptionDetail .oauth-egress-line { flex-basis: 0; }
+
+/* ── Adaptive Onboarding Guide ─────────────────────────────────────── */
+.oauth-guide-host {
+  display: grid;
+  gap: var(--space-2);
+  margin-block-start: var(--space-2);
+}
+.oauth-guide-host:empty,
+.oauth-guide-host[hidden] { display: none; }
+.oauth-guide-summary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.oauth-guide-subtitle {
+  margin: 0;
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-sm);
+  line-height: var(--leading-body);
+}
+.oauth-guide-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+.oauth-guide-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0) var(--space-2);
+  border: var(--s-border-sm);
+  border-radius: var(--s-radius-lg);
+  background: var(--s-cream);
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+  white-space: nowrap;
+}
+.oauth-guide-chip-live_api {
+  background: var(--success-bg);
+  color: var(--success-text);
+  border-color: var(--success-border);
+}
+.oauth-guide-disclosure {
+  border: var(--s-border-sm);
+  border-radius: var(--s-radius);
+  background: color-mix(in srgb, var(--s-cream) 38%, var(--s-white));
+}
+.oauth-guide-disclosure-summary {
+  cursor: pointer;
+  padding: var(--space-2) var(--space-3);
+  color: var(--s-ink);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-title);
+}
+.oauth-guide-body {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3) var(--space-3);
+  border-block-start: var(--s-border-sm);
+}
+.oauth-guide-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+.oauth-guide-step {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  color: var(--s-ink);
+  font-size: var(--font-size-xs);
+  line-height: var(--leading-body);
+}
+.oauth-guide-step-num {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  margin-block-start: var(--space-0);
+  border-radius: var(--s-radius-lg);
+  background: color-mix(in srgb, var(--s-gold) 26%, var(--s-white));
+  border: var(--s-border-sm);
+  border-color: var(--s-gold-dim);
+  color: var(--s-ink);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-bold);
+  font-variant-numeric: tabular-nums;
+}
+.oauth-guide-step-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.oauth-guide-tip {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-inline-start: 3px solid var(--s-gold);
+  border-radius: var(--s-radius-sm);
+  background: color-mix(in srgb, var(--s-gold) 10%, var(--s-white));
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-xs);
+  line-height: var(--leading-body);
+}
+.oauth-guide-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.oauth-guide-link-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-1) var(--space-2);
+  border: var(--s-border-sm);
+  border-radius: var(--s-radius);
+  background: var(--s-white);
+  color: var(--s-ink);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  text-decoration: none;
+}
+.oauth-guide-link-pill:hover {
+  border-color: var(--s-gold-dim);
+  background: var(--bg-hover);
+}
+
+/* ── Live Quota Meters ─────────────────────────────────────────────── */
 #oauthSubscriptionDetail .oauth-quota {
+  margin-block-start: var(--space-3);
   padding: var(--space-3);
   border: var(--s-border-sm);
   border-radius: var(--s-radius);
-  background: var(--s-cream);
+  background: color-mix(in srgb, var(--s-cream) 45%, var(--s-white));
   box-shadow: none;
 }
+.oauth-quota-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-block-end: var(--space-2);
+}
+.oauth-quota-head .oauth-quota-title { margin: 0; }
+.oauth-quota-refresh-btn {
+  appearance: none;
+  border: var(--s-border-sm);
+  border-radius: var(--s-radius);
+  padding: var(--space-0) var(--space-2);
+  background: var(--s-white);
+  color: var(--s-ink-soft);
+  font-family: inherit;
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+  cursor: pointer;
+}
+.oauth-quota-refresh-btn:hover {
+  color: var(--s-ink);
+  border-color: var(--s-gold-dim);
+}
+.oauth-quota-refresh-btn:disabled { opacity: 0.55; cursor: default; }
 #oauthSubscriptionDetail .oauth-quota-track {
   border-radius: var(--s-radius-sm);
 }
 #oauthSubscriptionDetail .oauth-quota-reset { white-space: normal; }
-#oauthSubscriptionDetail .oauth-quota-track > span { transition-duration: var(--motion-base); }
+#oauthSubscriptionDetail .oauth-quota-track > span {
+  transition-duration: var(--motion-base);
+  background: var(--s-gold);
+}
+#oauthSubscriptionDetail .oauth-quota-track > span.is-healthy { background: var(--success-text); }
+#oauthSubscriptionDetail .oauth-quota-track > span.is-caution { background: var(--warning-text); }
+#oauthSubscriptionDetail .oauth-quota-track > span.is-low { background: var(--error-text); }
+.oauth-quota-pct.is-healthy { color: var(--success-text); }
+.oauth-quota-pct.is-caution { color: var(--warning-text); }
+.oauth-quota-pct.is-low { color: var(--error-text); }
 #oauthPlanFeedback:empty { position: absolute; }
 
-/* ── Account inventory ─────────────────────────────────────────────── */
+/* ── Account Inventory ─────────────────────────────────────────────── */
 .oauth-account-inventory {
   display: grid;
   gap: var(--space-2);
   min-width: 0;
-  margin-block-start: var(--space-3);
-  padding-block-start: var(--space-3);
-  border-block-start: var(--s-border-sm);
 }
 .oauth-account-toolbar {
   display: flex;
@@ -6152,14 +6481,15 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 }
 .oauth-account-inventory .oauth-account-toolbar h4 {
   margin: 0;
-  font-size: var(--font-size-lg);
+  font-size: var(--font-size-base);
+  font-weight: var(--weight-bold);
   color: var(--s-ink);
 }
 .oauth-account-inventory h4,
 .oauth-account-notice { margin: 0; }
 .oauth-account-notice {
   color: var(--s-ink-soft);
-  font-size: var(--font-size-sm);
+  font-size: var(--font-size-xs);
   line-height: var(--leading-body);
 }
 .oauth-account-notice:empty { position: absolute; margin: 0; }
@@ -6208,18 +6538,18 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   padding: var(--space-4);
   border: var(--s-border-sm);
   border-radius: var(--s-radius);
+  background: color-mix(in srgb, var(--s-cream) 28%, var(--s-white));
   color: var(--s-ink-soft);
   font-size: var(--font-size-sm);
 }
 .oauth-account-empty[hidden] { display: none; }
 .oauth-account-help {
-  margin: var(--space-3) 0 0;
+  margin: var(--space-2) 0 0;
   color: var(--s-ink-soft);
-  font-size: var(--font-size-sm);
+  font-size: var(--font-size-xs);
   line-height: var(--leading-title);
 }
 
-/* Plan-key creation is an inline account action, not a second card form. */
 .oauth-account-key-form {
   display: grid;
   gap: var(--space-2);
@@ -6229,19 +6559,19 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   background: color-mix(in srgb, var(--s-cream) 45%, var(--s-white));
 }
 .oauth-account-key-form .oauth-account-help { margin: 0; }
-.oauth-account-quota { margin: 0; }
+#oauthSubscriptionDetail .oauth-account-quota { margin-block-start: 0; }
 .oauth-account-quota .oauth-quota-title { margin-block-end: var(--space-1); }
 
-/* ── Legacy flow surfaces ──────────────────────────────────────────── */
+/* ── Legacy Flow Surfaces ──────────────────────────────────────────── */
 #oauthCodexAccounts:empty,
 #oauthKimiPlanAccounts:empty,
 .oauth-credit-host:empty { display: none; }
-#oauthCodexAccounts > .oauth-account-notice { margin-bottom: var(--space-2); }
+#oauthCodexAccounts > .oauth-account-notice { margin-block-end: var(--space-2); }
 .oauth-account-flow {
   display: grid;
   justify-items: start;
   gap: var(--space-2);
-  margin-top: var(--space-3);
+  margin-block-start: var(--space-3);
   padding: var(--space-3);
   border: var(--s-border);
   border-radius: var(--s-radius);
@@ -6275,18 +6605,11 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 }
 .oauth-link-button { text-decoration: none; }
 
-/* ── Plan detail ───────────────────────────────────────────────────── */
+/* ── Plan Detail ───────────────────────────────────────────────────── */
 #oauthPlanKeyCards { display: contents; }
-.oauth-plan-detail .oauth-provider-header { align-items: flex-start; }
 .oauth-plan-accounts { min-width: 0; }
-.oauth-plan-detail .oauth-account-inventory,
-.oauth-account-panel .oauth-account-inventory {
-  margin-block-start: 0;
-  padding-block-start: 0;
-  border-block-start: 0;
-}
 
-/* ── Companion API credit ("API 增金") ───────────────────────────────── */
+/* ── Companion API Credit ("API 增金") ───────────────────────────────── */
 .oauth-tile-credit-badge {
   display: inline-flex;
   align-items: center;
@@ -6322,21 +6645,11 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 .oauth-cli-host {
   display: block;
   min-width: 0;
-  margin-block-start: var(--space-3);
-}
-.oauth-plan-detail .oauth-cli-host {
-  padding-block-start: var(--space-3);
-  border-block-start: var(--s-border-sm);
 }
 
 .oauth-credit-host {
   display: block;
   min-width: 0;
-  margin-block-start: var(--space-3);
-}
-.oauth-plan-detail .oauth-credit-host {
-  padding-block-start: var(--space-3);
-  border-block-start: var(--s-border-sm);
 }
 .oauth-credit-card {
   display: grid;
@@ -6346,12 +6659,8 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   border: var(--s-border);
   border-inline-start: 3px solid var(--s-gold);
   border-radius: var(--s-radius-lg);
-  background: color-mix(in srgb, var(--s-cream) 28%, var(--s-white));
+  background: color-mix(in srgb, var(--s-cream) 24%, var(--s-white));
   box-shadow: var(--s-shadow-xs);
-}
-.oauth-plan-detail .oauth-credit-card {
-  padding: var(--space-3);
-  box-shadow: none;
 }
 .oauth-credit-header {
   display: flex;
@@ -6373,6 +6682,12 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   font-size: var(--font-size-base);
   font-weight: var(--weight-bold);
   line-height: var(--leading-title);
+}
+.oauth-credit-explainer {
+  margin: 0;
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-xs);
+  line-height: var(--leading-body);
 }
 .oauth-credit-preset {
   display: inline-flex;
@@ -6500,6 +6815,7 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   color: var(--s-ink-soft);
   font-family: var(--font-mono, monospace);
   font-size: var(--font-size-xs);
+  white-space: nowrap;
 }
 .oauth-credit-row-host {
   color: var(--s-ink-soft);
@@ -6524,10 +6840,14 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 }
 .oauth-credit-rename > :first-child { flex: 1 1 12rem; min-width: 0; }
 
-/* ── Legacy quota / reset blocks keep their existing renderer ──────── */
-#oauthSubscriptionDetail .oauth-reset-offer { border-radius: var(--s-radius); }/* Local usage record on the subscription directory tiles and detail cards. */
+/* ── Reset Offers ──────────────────────────────────────────────────── */
+#oauthSubscriptionDetail .oauth-reset-offer {
+  margin-block-start: var(--space-3);
+  border-radius: var(--s-radius);
+}
+/* Local usage record on the subscription directory tiles and detail cards. */
 .oauth-subscription-grid .oauth-subscription-tile:has(.oauth-subscription-usage) {
-  grid-template-areas: 'icon name arrow' 'icon meta arrow' 'icon usage arrow';
+  grid-template-areas: 'icon head arrow' 'icon caption arrow' 'icon meta arrow' 'icon usage arrow';
 }
 .oauth-subscription-usage {
   grid-area: usage;
@@ -6543,6 +6863,13 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   border-radius: var(--s-radius);
   background: color-mix(in srgb, var(--s-cream) 26%, var(--s-white));
   overflow: hidden;
+}
+.oauth-plan-detail > .oauth-usage {
+  margin-block-start: 0;
+  border: var(--s-border);
+  border-radius: var(--s-radius-lg);
+  background: var(--s-white);
+  box-shadow: var(--s-shadow-xs);
 }
 .oauth-usage-head {
   padding: var(--space-2) var(--space-3);
@@ -6693,6 +7020,20 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 .oauth-value-status[hidden] { display: none; }
 .oauth-value-status[data-state="failed"] { color: var(--error-text); }
 .oauth-value-status-text { min-width: 0; overflow-wrap: anywhere; }
+.oauth-value-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) repeat(3, minmax(0, 1fr)) var(--space-6);
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  border-block-end: var(--s-border-sm);
+  background: color-mix(in srgb, var(--s-cream) 24%, var(--s-white));
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+}
+.oauth-value-columns[hidden] { display: none; }
 .oauth-value-list { list-style: none; margin: 0; padding: 0; }
 .oauth-value-row + .oauth-value-row,
 .oauth-value-group { border-block-start: var(--s-border-sm); }
@@ -6796,7 +7137,11 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   margin: 0;
   font-family: inherit;
 }
+@container subscription-value (min-width: 36.01rem) {
+  .oauth-value-metric > .oauth-value-label { display: none; }
+}
 @container subscription-value (max-width: 36rem) {
+  .oauth-value-columns { display: none; }
   .oauth-value-headline {
     grid-template-columns: repeat(3, minmax(0, 1fr));
     column-gap: var(--space-2);

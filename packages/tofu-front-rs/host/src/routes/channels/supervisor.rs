@@ -25,7 +25,8 @@ use super::inbound_delivery::{
     set_account_status_if_matches, update_thread_bot_reply, SendOutcome,
 };
 use super::{
-    qq_bridge, store_get_with, store_put_with, store_scan_with, wechat_bridge, wecom_bridge,
+    qq_bridge, store_get_with, store_put_with, store_scan_keys_with, store_scan_with,
+    wechat_bridge, wecom_bridge,
 };
 
 /// Existing channel supervision cadence (matches docs/CHANNELS.md C6/C12).
@@ -135,18 +136,18 @@ pub(crate) fn parse_account_key(key: &str) -> Option<(i64, String)> {
 }
 
 async fn discover_accounts(routes: &NativeRoutes) -> Vec<DiscoveredAccount> {
-    let Ok(rows) = store_scan_with(&routes.store, "u").await else {
+    // List keys with `include_value: false` first so channel events, threads,
+    // outbox records, and audit entries are never deserialized during account
+    // discovery; fetch full values ONLY for matching `u{owner}/account/{ch}` keys.
+    let Ok(keys) = store_scan_keys_with(&routes.store, "u").await else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for row in rows {
-        let Some(key) = row.get("key").and_then(Value::as_str) else {
+    for key in keys {
+        let Some((owner, channel)) = parse_account_key(&key) else {
             continue;
         };
-        let Some((owner, channel)) = parse_account_key(key) else {
-            continue;
-        };
-        let Some(record) = row.get("value").and_then(Value::as_object).cloned() else {
+        let Ok((Some(record), _)) = store_get_with(&routes.store, &key).await else {
             continue;
         };
         out.push(DiscoveredAccount {
@@ -167,6 +168,19 @@ fn account_is_terminal_stopped(account: &Map<String, Value>) -> bool {
     matches!(state, "needs_login" | "kicked")
 }
 
+fn has_enabled_accounts(
+    sessions: &HashMap<(i64, String), ActiveSession>,
+    accounts: &[DiscoveredAccount],
+) -> bool {
+    !sessions.is_empty()
+        || accounts.iter().any(|a| {
+            a.record
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+}
+
 async fn run_supervisor(
     routes: Arc<NativeRoutes>,
     overrides: SupervisorOverrides,
@@ -184,11 +198,11 @@ async fn run_supervisor(
     outbox_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     // Immediate startup pass.
-    let accounts = discover_accounts(&routes).await;
+    let mut current_accounts = discover_accounts(&routes).await;
     reconcile_sessions(
         &routes,
         &overrides,
-        &accounts,
+        &current_accounts,
         &mut sessions,
         &mut qq_token_caches,
     )
@@ -196,7 +210,7 @@ async fn run_supervisor(
     let mut next_retry_at_ms = drain_all_owners(
         &routes,
         &overrides,
-        &accounts,
+        &current_accounts,
         &mut sessions,
         &mut qq_token_caches,
     )
@@ -206,13 +220,7 @@ async fn run_supervisor(
         if stopped.load(Ordering::Acquire) {
             break;
         }
-        let has_enabled = !sessions.is_empty()
-            || accounts.iter().any(|a| {
-                a.record
-                    .get("enabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            });
+        let has_enabled = has_enabled_accounts(&sessions, &current_accounts);
 
         enum Trigger {
             Stop,
@@ -234,9 +242,9 @@ async fn run_supervisor(
             break;
         }
 
-        let current_accounts = discover_accounts(&routes).await;
         match trigger {
             Trigger::Reconcile => {
+                current_accounts = discover_accounts(&routes).await;
                 reconcile_sessions(
                     &routes,
                     &overrides,
@@ -255,10 +263,32 @@ async fn run_supervisor(
                 .await;
             }
             Trigger::Outbox => {
-                // Reap any crashed/ended sessions before draining so stale
-                // handles are never advertised, and restart non-terminal ones
-                // if needed.
-                reap_finished_sessions(&mut sessions).await;
+                // Reuse live `current_accounts` on periodic outbox ticks when an
+                // account is already known to be enabled; if an outbox wake arrives
+                // while `has_enabled` is still false (e.g., an account was enabled
+                // after startup and outbox woke before reconcile ran), refresh
+                // `current_accounts` immediately so delivery is never delayed.
+                let reaped = reap_finished_sessions(&mut sessions).await;
+                if !has_enabled {
+                    current_accounts = discover_accounts(&routes).await;
+                    reconcile_sessions(
+                        &routes,
+                        &overrides,
+                        &current_accounts,
+                        &mut sessions,
+                        &mut qq_token_caches,
+                    )
+                    .await;
+                } else if reaped > 0 {
+                    reconcile_sessions(
+                        &routes,
+                        &overrides,
+                        &current_accounts,
+                        &mut sessions,
+                        &mut qq_token_caches,
+                    )
+                    .await;
+                }
                 next_retry_at_ms = drain_all_owners(
                     &routes,
                     &overrides,
@@ -288,17 +318,19 @@ async fn wait_until(target_ms: Option<i64>) {
     }
 }
 
-async fn reap_finished_sessions(sessions: &mut HashMap<(i64, String), ActiveSession>) {
+async fn reap_finished_sessions(sessions: &mut HashMap<(i64, String), ActiveSession>) -> usize {
     let finished_keys: Vec<(i64, String)> = sessions
         .iter()
         .filter(|&(_k, s)| s.task.is_finished())
         .map(|(k, _s)| k.clone())
         .collect();
+    let count = finished_keys.len();
     for key in finished_keys {
         if let Some(session) = sessions.remove(&key) {
             let _ = session.task.await;
         }
     }
+    count
 }
 
 async fn reconcile_sessions(

@@ -7,8 +7,11 @@
 #
 #  Usage:
 #    make status        — check running vs disk drift (server, manager, frontend)
+#    make verify-live   — isolated ephemeral live server + restart + smoke + probes (safe in worktrees)
+#    make ship          — smart Cargo-graph minimal build, publish, reload & post-restart live probes
+#    make ship-plan     — dry-run: show exact minimal build vs reuse plan against the live server
 #    make deploy        — one-command incremental build, publish, reload & verify
-#    make deploy-frontend — fast frontend-only rebuild (no Rust compile, no restart)
+#    make deploy-frontend — fast frontend-only rebuild + live attestation (no Rust compile, no downtime)
 #    make build-native  — build all production binaries into target/release/
 #    make test          — run fast core workspace suites
 #    make test-full     — run ALL crates in the unified Cargo workspace
@@ -23,7 +26,7 @@ CARGO ?= cargo
 TOFU ?= $(CARGO) run --quiet --locked -p tofu-cli --bin tofu --
 RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 
-.PHONY: help status deploy deploy-frontend build-native build-dist desktop-bundle check-rust-locks test test-behavior test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-contract-wiring test-tool-presentation-contract test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check retired-tests-check
+.PHONY: help status verify-live ship ship-plan deploy deploy-frontend build-native build-dist desktop-bundle check-rust-locks test test-behavior test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-contract-wiring test-tool-presentation-contract test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -32,10 +35,19 @@ help: ## Show this help
 status: ## Check running server/manager/frontend vs current Git checkout
 	@bash scripts/deploy_local.sh --status
 
+verify-live: ## Boot isolated ephemeral live server, run smoke + restart continuity + probes (safe in worktrees)
+	@$(CARGO) run --quiet --locked --offline -p tofu-xtask -- verify-live $(VERIFY_ARGS)
+
+ship: ## Smart minimal Cargo-graph build, publish, restart, post-restart smoke & live probes (auto-rollback)
+	@$(CARGO) run --quiet --locked --offline -p tofu-xtask -- ship $(SHIP_ARGS)
+
+ship-plan: ## Dry-run: print exact minimal build vs reuse plan against the live server
+	@$(CARGO) run --quiet --locked --offline -p tofu-xtask -- ship --plan $(SHIP_ARGS)
+
 deploy: ## Build frontend + incremental Rust binaries, publish, reload & smoke-test
 	@bash scripts/deploy_local.sh
 
-deploy-frontend: ## Rebuild only the frontend bundle (no Rust compile, no downtime)
+deploy-frontend: ## Rebuild & attest only the frontend bundle (no Rust compile, no downtime)
 	@bash scripts/deploy_local.sh --frontend-only
 
 build-native: ## Build all production Rust binaries into unified target/release/
@@ -137,7 +149,7 @@ test-contract-wiring: ## Verify indexed routes resolve through authz, strict sto
 
 test-tool-presentation-contract: ## Verify real Rust engine events through LiveProjection into frontend tool-round presentation
 	$(RUST_TEST_PARALLEL) -p tofu-core-rs --test engine_loop -- execute_batch_children_reach_the_live_projection_as_real_rounds
-	$(RUST_TEST_PARALLEL) -p tofu-core-rs --lib -- execute_batch_publishes_child_live_events execute_program_publishes_synthetic_parent_and_children readonly_tool_start_and_complete_project_one_preserved_row mutating_settlement_preserves_announced_presentation_fields gateway_child_and_synthetic_program_rows_project_separately
+	$(RUST_TEST_PARALLEL) -p tofu-core-rs --lib -- execute_batch_publishes_child_live_events execute_program_publishes_synthetic_parent_and_children live_projection_folds_readonly_tool_lifecycle_into_one_rich_row live_projection_folds_mutating_effect_and_guidance_gates_without_duplication live_projection_preserves_narration_on_non_discard_reset_and_folds_programs
 	npx vitest run frontend/src/conversation/presentation/view-model/rust-projection.fixture.test.ts frontend/src/conversation/presentation/view-model/program-blocks.test.ts frontend/src/conversation/presentation/execution-gateway.test.ts
 
 test-mcp: ## Verify the native MCP client and recorded stdio sessions

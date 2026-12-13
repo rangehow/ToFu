@@ -6,8 +6,8 @@ license = "Apache-2.0"
 description = "Native SQL storage authority (storage.v1) for SQLite and PostgreSQL deployments."
 publish = false
 
-# Standalone like packages/tofu-db: own lock and build. tofu-db may not link
-# SQLite outside its read-only TofuSQL front (packages/tofu-db/AGENTS.md), so
+# SQL authority crate in the unified workspace; tofu-db never links rusqlite
+# (packages/tofu-db/AGENTS.md), so SQLite/PostgreSQL storage lives here.
 [lib]
 path = "src/lib.rs"
 

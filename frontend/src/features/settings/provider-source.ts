@@ -26,6 +26,8 @@ const PLAN_PROVIDER_IDS = new Set([
   'ark_coding_plan',
   'bailian_coding_plan',
   'bailian_token_plan',
+  'baidu_token_plan',
+  'glm_coding_plan',
   'tencent_coding_plan',
   'minimax_mplan',
   'opencode_go',

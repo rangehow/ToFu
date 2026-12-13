@@ -84,15 +84,21 @@ export function deliverableAge(createdAt: number, now: number, locale?: string):
 /** What a row looks like: a report by its own kind, a file by its format. */
 export type DeliverableVisual =
   | 'delivery' | 'progress' | 'decision' | 'blocked' | 'report'
-  | 'deck' | 'pdf' | 'sheet' | 'image' | 'document' | 'file' | 'merge' | 'completion';
+  | 'deck' | 'video' | 'audio' | 'pdf' | 'sheet' | 'image' | 'document' | 'file' | 'merge' | 'completion';
 
 const SHEET_FORMATS = new Set(['xlsx', 'xls', 'csv', 'tsv']);
 const IMAGE_FORMATS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg']);
+const DECK_FORMATS = new Set(['pptx', 'ppt', 'key']);
+const VIDEO_FORMATS = new Set(['mp4', 'webm', 'mov', 'mkv']);
+const AUDIO_FORMATS = new Set(['wav', 'mp3', 'm4a', 'aac', 'flac', 'ogg']);
 
 export function deliverableVisual(item: LeadDeliverable): DeliverableVisual {
   if (item.kind === 'report') return item.reportKind || 'report';
   if (item.kind !== 'file') return item.kind;
   const format = (item.format || /\.([a-z0-9]+)$/i.exec(item.title)?.[1] || '').toLowerCase();
+  if (DECK_FORMATS.has(format)) return 'deck';
+  if (VIDEO_FORMATS.has(format)) return 'video';
+  if (AUDIO_FORMATS.has(format)) return 'audio';
   if (format === 'pdf') return 'pdf';
   if (SHEET_FORMATS.has(format)) return 'sheet';
   if (IMAGE_FORMATS.has(format)) return 'image';

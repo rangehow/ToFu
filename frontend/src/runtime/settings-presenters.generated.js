@@ -4767,19 +4767,98 @@ function _oauthQuotaAgeLabel(ageSeconds) {
   return t('settings.oauthQuotaAgeHours', { n: Math.floor(s / 3600) });
 }
 
+function _oauthQuotaFillClass(remaining) {
+  if (remaining < 20) return 'is-low';
+  if (remaining < 50) return 'is-caution';
+  return 'is-healthy';
+}
+
+function _oauthRefreshQuota(provider) {
+  if (provider !== 'codex' && provider !== 'claude') return;
+  var capProvider = provider === 'codex' ? 'Codex' : 'Claude';
+  var btn = document.querySelector('#oauth' + capProvider + 'Quota .oauth-quota-refresh-btn');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = t('settings.oauthQuotaRefreshing');
+  }
+  Api.oauth.status({ query: { provider: provider, refresh: '1' } })
+    .then(function(status) {
+      if (status) _updateOAuthCard(provider, status);
+      if (typeof subscriptionUsage !== 'undefined' && subscriptionUsage && typeof subscriptionUsage.ensureQuotas === 'function') {
+        subscriptionUsage.ensureQuotas(true);
+      }
+    })
+    .catch(function() {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = t('settings.oauthQuotaRefresh');
+      }
+    });
+}
+
+function _planQuotaToStatusQuota(planQuota) {
+  if (!planQuota || planQuota.status !== 'ok' || !Array.isArray(planQuota.windows) || !planQuota.windows.length) {
+    return null;
+  }
+  var out = { source: 'usage_api', captured_at: planQuota.captured_at || 0, age_seconds: 0 };
+  var rolling = planQuota.windows.find(function(w) { return w && w.name === 'rolling'; });
+  var weekly = planQuota.windows.find(function(w) { return w && w.name === 'weekly'; });
+  var primary = rolling || planQuota.windows[0];
+  var secondary = (weekly && weekly !== primary)
+    ? weekly
+    : (planQuota.windows.find(function(w) { return w && w !== primary; }) || null);
+  if (primary) {
+    out.primary = {
+      used_percent: Number(primary.used_percent),
+      remaining_percent: Number(primary.remaining_percent),
+      window_minutes: Number(primary.window_minutes) || (primary.name === 'weekly' ? 10080 : 300),
+      resets_at: primary.resets_at || null,
+    };
+  }
+  if (secondary) {
+    out.secondary = {
+      used_percent: Number(secondary.used_percent),
+      remaining_percent: Number(secondary.remaining_percent),
+      window_minutes: Number(secondary.window_minutes) || (secondary.name === 'rolling' ? 300 : 10080),
+      resets_at: secondary.resets_at || null,
+    };
+  }
+  return out;
+}
+
+if (typeof window !== 'undefined' && !window._tofuOAuthQuotasSyncBound) {
+  window._tofuOAuthQuotasSyncBound = true;
+  window.addEventListener('tofu:oauth-quotas-updated', function(event) {
+    var planQuotas = event && event.detail && event.detail.planQuotas;
+    if (!planQuotas) return;
+    ['codex', 'claude'].forEach(function(provider) {
+      var converted = _planQuotaToStatusQuota(planQuotas[provider]);
+      if (!converted) return;
+      var capProvider = provider === 'codex' ? 'Codex' : 'Claude';
+      var badge = document.getElementById('oauth' + capProvider + 'Status');
+      var isAuth = Boolean(badge && badge.classList.contains('authenticated'));
+      if (isAuth) _renderOAuthQuota(provider, converted, true, false);
+    });
+  });
+}
+
 function _renderOAuthQuota(provider, quota, authenticated, refreshing) {
   var capProvider = provider === 'codex' ? 'Codex' : 'Claude';
   var el = document.getElementById('oauth' + capProvider + 'Quota');
   if (!el) return;
-  if (provider !== 'codex' || !authenticated) {
+  if ((provider !== 'codex' && provider !== 'claude') || !authenticated) {
     el.style.display = 'none';
     el.innerHTML = '';
     return;
   }
   el.style.display = '';
+  var refreshAction = '_oauthRefreshQuota(\'' + provider + '\')';
+  var headHtml = '<div class="oauth-quota-head">' +
+    '<div class="oauth-quota-title">' + escapeHtml(t('settings.oauthQuotaTitle')) + '</div>' +
+    '<button type="button" class="oauth-quota-refresh-btn" data-tofu-action="' + refreshAction + '">' +
+    escapeHtml(t('settings.oauthQuotaRefresh')) + '</button></div>';
   if (!quota || (!quota.primary && !quota.secondary)) {
-    el.innerHTML = '<div class="oauth-quota-title">' +
-      escapeHtml(t('settings.oauthQuotaTitle')) + '</div>' +
+    el.innerHTML = headHtml +
       '<div class="oauth-quota-pending">' +
       escapeHtml(t(refreshing
         ? 'settings.oauthQuotaChecking'
@@ -4787,10 +4866,15 @@ function _renderOAuthQuota(provider, quota, authenticated, refreshing) {
     return;
   }
   var rows = [];
+  var seenWindows = {};
   ['primary', 'secondary'].forEach(function(name) {
     var win = quota[name];
     if (!win || !Number.isFinite(Number(win.remaining_percent))) return;
+    var dedupeKey = String(win.window_minutes || '') + '|' + String(win.resets_at || '') + '|' + String(win.remaining_percent);
+    if (seenWindows[dedupeKey]) return;
+    seenWindows[dedupeKey] = true;
     var remaining = Math.max(0, Math.min(100, Number(win.remaining_percent)));
+    var fillClass = _oauthQuotaFillClass(remaining);
     var label = _oauthQuotaWindowLabel(win.window_minutes);
     var resetTime = _oauthQuotaResetLabel(win.resets_at);
     var resetCopy = resetTime
@@ -4800,17 +4884,16 @@ function _renderOAuthQuota(provider, quota, authenticated, refreshing) {
     rows.push('<div class="oauth-quota-row">' +
       '<div class="oauth-quota-row-head"><span class="oauth-quota-window">' +
       escapeHtml(label) + resetCopy + '</span>' +
-      '<span>' + escapeHtml(t('settings.oauthQuotaRemaining', {
+      '<span class="oauth-quota-pct ' + fillClass + '">' + escapeHtml(t('settings.oauthQuotaRemaining', {
         remaining: _oauthQuotaPct(remaining) })) + '</span></div>' +
-      '<div class="oauth-quota-track"><span style="width:' + remaining + '%"></span></div>' +
+      '<div class="oauth-quota-track"><span class="' + fillClass + '" style="width:' + remaining + '%"></span></div>' +
       '</div>');
   });
   var sourceLabel = t(quota.source === 'usage_api'
     ? 'settings.oauthQuotaSourceLive'
     : 'settings.oauthQuotaSource');
   var ageLabel = _oauthQuotaAgeLabel(quota.age_seconds);
-  el.innerHTML = '<div class="oauth-quota-title">' +
-    escapeHtml(t('settings.oauthQuotaTitle')) + '</div>' + rows.join('') +
+  el.innerHTML = headHtml + rows.join('') +
     '<div class="oauth-quota-source">' +
     escapeHtml(ageLabel ? sourceLabel + ' · ' + ageLabel : sourceLabel) +
     '</div>';
@@ -6631,6 +6714,7 @@ runtimeScope._collectProxyBypassDomains = _collectProxyBypassDomains;
 runtimeScope._collectProxyPool = _collectProxyPool;
 runtimeScope._collectResponsesExperimentControls = _collectResponsesExperimentControls;
 runtimeScope._loadOAuthStatus = _loadOAuthStatus;
+runtimeScope._oauthRefreshQuota = _oauthRefreshQuota;
 runtimeScope._populateAdvancedTab = _populateAdvancedTab;
 runtimeScope._populateFeishuTab = _populateFeishuTab;
 runtimeScope._populateMcpTab = _populateMcpTab;

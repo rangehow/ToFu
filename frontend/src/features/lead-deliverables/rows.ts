@@ -26,13 +26,14 @@ export interface DeliverableRowOptions {
 
 const GLYPHS: Readonly<Record<DeliverableVisual, string>> = {
   delivery: 'checkCircle', progress: 'chart', decision: 'messageCircle', blocked: 'alertTriangle', report: 'inbox',
-  deck: 'slides', pdf: 'file', sheet: 'fileSheet', image: 'image', document: 'file', file: 'fileCode', merge: 'gitMerge',
+  deck: 'slides', video: 'film', audio: 'volume', pdf: 'file', sheet: 'fileSheet', image: 'image', document: 'file', file: 'fileCode', merge: 'gitMerge',
   completion: 'checkCircle',
 };
 
 function badgeKey(item: LeadDeliverable, visual: DeliverableVisual) {
   if (item.kind === 'report' && item.reportKind) return `leadDeliverables.reportKind.${item.reportKind}` as const;
   if (visual === 'pdf') return 'leadDeliverables.kind.pdf' as const;
+  if (visual === 'deck') return 'leadDeliverables.kind.deck' as const;
   return `leadDeliverables.kind.${item.kind}` as const;
 }
 

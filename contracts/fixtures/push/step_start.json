@@ -1,0 +1,10 @@
+{
+  "emits": "s",
+  "isolation": "s",
+  "name": "s",
+  "node_id": "s",
+  "requestId": "s",
+  "role": "s",
+  "seq": 1,
+  "type": "step_start"
+}

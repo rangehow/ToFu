@@ -1934,10 +1934,15 @@ fn execute_conversation_attempt(
             .unwrap_or(0);
         let surface_profile =
             super::super::tools::SurfaceProfile::resolve(session_role, &attempt_config);
-        let mut deferred_deliverables = if session_role
+        let mut deferred_deliverables = if (session_role
             == super::super::tools::SessionRole::Unspecified
-            && !has_project_workspace
-        {
+            && !has_project_workspace)
+            || matches!(
+                session_role,
+                super::super::tools::SessionRole::GlobalRouterL0
+                    | super::super::tools::SessionRole::AttendedCoordinator
+                    | super::super::tools::SessionRole::ProjectCoordinatorL1
+            ) {
             super::super::tools::surface::deferred_deliverable_tool_specs(session_role)
         } else {
             Vec::new()

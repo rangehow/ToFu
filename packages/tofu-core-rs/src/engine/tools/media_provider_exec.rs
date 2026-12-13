@@ -1,5 +1,5 @@
 //! Resident-engine owner-scoped paid media generation adapter
-//! (`generate_image`, `generate_video`, `generate_audio_stem`).
+//! (`generate_image`, `generate_video`, `generate_audio_stem`, `generate_speech`).
 //!
 //! Resolves the authenticated owner's configured media provider & Fernet-sealed
 //! credentials directly via `StorageProviderResolver` and executes outbound
@@ -17,6 +17,11 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tofu_media_studio::motion::cinema::{
+    resolve_binary,
+    score::{stitch_narration_segments, NarrationSegmentInput},
+};
 use tofu_storage_client::StorageV2Client;
 
 use crate::engine::cancel::CancelToken;
@@ -137,6 +142,7 @@ pub fn build_ark_seedance_body(
     resolution: &str,
     ratio: &str,
     duration_s: i64,
+    generate_audio: bool,
 ) -> Value {
     let mut content = vec![json!({"type": "text", "text": prompt})];
     if let Some(ff) = first_frame_uri {
@@ -159,7 +165,7 @@ pub fn build_ark_seedance_body(
         "resolution": if resolution.is_empty() { "720p" } else { resolution },
         "ratio": if ratio.is_empty() { "adaptive" } else { ratio },
         "duration": duration_s.clamp(2, 12),
-        "generate_audio": false,
+        "generate_audio": generate_audio,
         "watermark": false,
     })
 }
@@ -620,6 +626,11 @@ fn generate_video_sync(
         .get("ratio")
         .and_then(Value::as_str)
         .unwrap_or("adaptive");
+    let generate_audio = args
+        .get("generate_audio")
+        .or_else(|| args.get("with_audio"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let timeout_s = args.get("timeout_s").and_then(Value::as_u64).unwrap_or(420);
 
     let flavor = detect_provider_flavor(&route.base_url, &route.wire_model_id, &route.provider_id);
@@ -637,6 +648,7 @@ fn generate_video_sync(
                 resolution,
                 ratio,
                 duration_s,
+                generate_audio,
             );
             let raw = post_json_sync(
                 web_cfg,
@@ -667,9 +679,13 @@ fn generate_video_sync(
                     instance["image"] = json!({"bytesBase64Encoded": b64, "mimeType": mime});
                 }
             }
+            let mut params = json!({"durationSeconds": duration_s.clamp(3, 15)});
+            if generate_audio {
+                params["generateAudio"] = json!(true);
+            }
             let body = json!({
                 "instances": [instance],
-                "parameters": {"durationSeconds": duration_s.clamp(3, 15)},
+                "parameters": params,
             });
             let g_headers = vec![("Content-Type".into(), "application/json".into())];
             let raw = post_json_sync(
@@ -696,6 +712,9 @@ fn generate_video_sync(
                 "prompt": prompt,
                 "duration": duration_s.clamp(2, 12),
             });
+            if generate_audio {
+                body["generate_audio"] = json!(true);
+            }
             if let Some(ff) = &first_frame_uri {
                 body["image_url"] = json!(ff);
             }
@@ -744,6 +763,7 @@ fn generate_video_sync(
         "provider": route.provider_id,
         "model": route.wire_model_id,
         "mode": if first_frame_uri.is_some() { "i2v" } else { "t2v" },
+        "generate_audio": generate_audio,
         "output_path": output_path_str,
         "bytes": bytes.len(),
         "request_id": task_id,
@@ -881,6 +901,418 @@ fn generate_audio_stem_sync(
     Ok(receipt)
 }
 
+/// Wrap raw 16-bit little-endian PCM bytes (e.g. Gemini TTS `audio/L16;rate=24000`)
+/// into a standards-compliant RIFF/WAVE container.
+pub fn pcm_s16le_to_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let data_len = pcm.len() as u32;
+    let byte_rate = sample_rate
+        .saturating_mul(channels as u32)
+        .saturating_mul(2);
+    let block_align = channels.saturating_mul(2);
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&36u32.saturating_add(data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
+fn parse_pcm_sample_rate(mime: &str) -> u32 {
+    for part in mime.split(';') {
+        if let Some(val) = part.trim().strip_prefix("rate=") {
+            if let Ok(sr) = val.trim().parse::<u32>() {
+                if (8000..=192000).contains(&sr) {
+                    return sr;
+                }
+            }
+        }
+    }
+    24000
+}
+
+fn synthesize_speech_clip_bytes(
+    route: &ResolvedProviderRoute,
+    web_cfg: &WebToolConfig,
+    text: &str,
+    voice: &str,
+    speed: Option<f64>,
+    instructions: Option<&str>,
+) -> Result<(Vec<u8>, &'static str, Option<String>), String> {
+    let flavor = detect_provider_flavor(&route.base_url, &route.wire_model_id, &route.provider_id);
+    let base = route.base_url.trim_end_matches('/');
+
+    match flavor {
+        MediaProviderFlavor::GoogleGemini => {
+            let endpoint = format!(
+                "{base}/models/{}:generateContent?key={}",
+                route.wire_model_id, route.api_key
+            );
+            let prompt_text = match instructions.filter(|s| !s.trim().is_empty()) {
+                Some(inst) => format!("{inst}\n\n{text}"),
+                None => text.to_string(),
+            };
+            let voice_name = if voice.trim().is_empty() {
+                "Kore"
+            } else {
+                voice.trim()
+            };
+            let body = json!({
+                "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {
+                        "voiceConfig": {
+                            "prebuiltVoiceConfig": {
+                                "voiceName": voice_name
+                            }
+                        }
+                    }
+                }
+            });
+            let headers = vec![("Content-Type".into(), "application/json".into())];
+            let raw = post_json_sync(
+                web_cfg,
+                &endpoint,
+                &headers,
+                &body,
+                180,
+                AUDIO_RESPONSE_BYTES,
+            )?;
+            let data: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            let inline = data["candidates"][0]["content"]["parts"]
+                .as_array()
+                .and_then(|parts| {
+                    parts
+                        .iter()
+                        .find_map(|p| p.get("inlineData").or_else(|| p.get("inline_data")))
+                })
+                .ok_or_else(|| "Gemini TTS response contained no inlineData audio".to_string())?;
+            let b64 = inline["data"]
+                .as_str()
+                .ok_or_else(|| "Gemini TTS inlineData missing base64 data".to_string())?;
+            let mime = inline
+                .get("mimeType")
+                .or_else(|| inline.get("mime_type"))
+                .and_then(Value::as_str)
+                .unwrap_or("audio/L16;rate=24000");
+            let decoded = decode_base64_flex(b64)?;
+            let wav = if decoded.starts_with(b"RIFF") && decoded.get(8..12) == Some(b"WAVE") {
+                decoded
+            } else {
+                pcm_s16le_to_wav(&decoded, parse_pcm_sample_rate(mime), 1)
+            };
+            let req_id = data
+                .get("responseId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Ok((wav, "wav", req_id))
+        }
+        MediaProviderFlavor::OpenAiCompat
+        | MediaProviderFlavor::OpenRouter
+        | MediaProviderFlavor::VolcengineArk => {
+            let endpoint = if base.ends_with("/audio/speech") {
+                base.to_owned()
+            } else {
+                format!("{base}/audio/speech")
+            };
+            let eff_voice = if voice.trim().is_empty() {
+                "alloy"
+            } else {
+                voice.trim()
+            };
+            let mut body = json!({
+                "model": route.wire_model_id,
+                "input": text,
+                "voice": eff_voice,
+                "response_format": "wav",
+            });
+            if let Some(spd) = speed.filter(|s| s.is_finite() && *s >= 0.25 && *s <= 4.0) {
+                body["speed"] = json!(spd);
+            }
+            if let Some(inst) = instructions.filter(|s| !s.trim().is_empty()) {
+                body["instructions"] = json!(inst);
+            }
+            let headers = bearer_headers(route);
+            let raw = post_json_sync(
+                web_cfg,
+                &endpoint,
+                &headers,
+                &body,
+                180,
+                AUDIO_RESPONSE_BYTES,
+            )?;
+            if raw.starts_with(b"RIFF") && raw.get(8..12) == Some(b"WAVE") {
+                return Ok((raw, "wav", None));
+            }
+            if raw.first() == Some(&b'{') {
+                if let Ok(data) = serde_json::from_slice::<Value>(&raw) {
+                    if let Some(b64) = data
+                        .get("audio")
+                        .or_else(|| data.get("b64_json"))
+                        .or_else(|| data.get("data"))
+                        .and_then(Value::as_str)
+                    {
+                        let decoded = decode_base64_flex(b64)?;
+                        let ext = if decoded.starts_with(b"RIFF")
+                            && decoded.get(8..12) == Some(b"WAVE")
+                        {
+                            "wav"
+                        } else {
+                            "mp3"
+                        };
+                        return Ok((
+                            decoded,
+                            ext,
+                            data.get("id").and_then(Value::as_str).map(str::to_owned),
+                        ));
+                    }
+                }
+            }
+            // Some OpenAI-compatible gateways ignore response_format=wav and return MP3/FLAC/OGG.
+            let ext = if raw.starts_with(b"ID3") || raw.starts_with(&[0xFF, 0xFB]) {
+                "mp3"
+            } else if raw.starts_with(b"fLaC") {
+                "flac"
+            } else if raw.starts_with(b"OggS") {
+                "ogg"
+            } else {
+                "wav"
+            };
+            Ok((raw, ext, None))
+        }
+    }
+}
+
+fn generate_speech_sync(
+    resolver: &StorageProviderResolver,
+    web_cfg: &WebToolConfig,
+    owner_user_id: u64,
+    tenant_id: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let requested_model = args.get("model_id").and_then(Value::as_str);
+    let preferred_provider = args.get("creator_id").and_then(Value::as_str);
+
+    let route = ["tts", "audio_speech", "speech"]
+        .iter()
+        .find_map(|cap| {
+            resolver
+                .resolve_media_capability(
+                    owner_user_id,
+                    tenant_id,
+                    cap,
+                    requested_model,
+                    preferred_provider,
+                )
+                .ok()
+        })
+        .ok_or_else(|| {
+            "no TTS / speech provider configured for owner (configure a model with capability 'tts' in ToFu Settings)".to_string()
+        })?;
+
+    let default_voice = args.get("voice").and_then(Value::as_str).unwrap_or("");
+    let default_speed = args.get("speed").and_then(Value::as_f64);
+    let default_instructions = args.get("instructions").and_then(Value::as_str);
+    let default_pause = args
+        .get("pause_after_s")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.35);
+
+    struct SegReq {
+        id: String,
+        text: String,
+        voice: String,
+        speed: Option<f64>,
+        instructions: Option<String>,
+        pause_after_s: f64,
+    }
+
+    let mut seg_reqs: Vec<SegReq> = Vec::new();
+    if let Some(arr) = args.get("segments").and_then(Value::as_array) {
+        for (idx, item) in arr.iter().enumerate() {
+            let text = item
+                .get("text")
+                .or_else(|| item.get("input"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if text.is_empty() {
+                continue;
+            }
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("seg-{:02}", idx + 1));
+            let voice = item
+                .get("voice")
+                .and_then(Value::as_str)
+                .unwrap_or(default_voice)
+                .to_owned();
+            let speed = item.get("speed").and_then(Value::as_f64).or(default_speed);
+            let instructions = item
+                .get("instructions")
+                .and_then(Value::as_str)
+                .or(default_instructions)
+                .map(str::to_owned);
+            let pause_after_s = item.get("pause_after_s").and_then(Value::as_f64).unwrap_or(
+                if idx + 1 == arr.len() {
+                    0.2
+                } else {
+                    default_pause
+                },
+            );
+            seg_reqs.push(SegReq {
+                id,
+                text: text.to_owned(),
+                voice,
+                speed,
+                instructions,
+                pause_after_s,
+            });
+        }
+    } else if let Some(text) = args
+        .get("text")
+        .or_else(|| args.get("prompt"))
+        .or_else(|| args.get("input"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        seg_reqs.push(SegReq {
+            id: "seg-01".to_owned(),
+            text: text.to_owned(),
+            voice: default_voice.to_owned(),
+            speed: default_speed,
+            instructions: default_instructions.map(str::to_owned),
+            pause_after_s: args
+                .get("pause_after_s")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.2),
+        });
+    }
+
+    if seg_reqs.is_empty() {
+        return Err("generate_speech requires non-empty 'text' or 'segments'".to_string());
+    }
+
+    let out_str = args
+        .get("output_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "generate_speech requires 'output_path'".to_string())?;
+    let out_path = PathBuf::from(out_str);
+    let out_dir = out_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let cache_dir = out_dir.join(".tts_cache");
+    std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+
+    let mut stitched_inputs: Vec<NarrationSegmentInput> = Vec::with_capacity(seg_reqs.len());
+    let mut cache_hits = 0usize;
+    let mut last_req_id: Option<String> = None;
+
+    for seg in &seg_reqs {
+        let mut h = Sha256::new();
+        h.update(route.provider_id.as_bytes());
+        h.update(b"\0");
+        h.update(route.wire_model_id.as_bytes());
+        h.update(b"\0");
+        h.update(seg.voice.as_bytes());
+        h.update(b"\0");
+        h.update(format!("{:.3}", seg.speed.unwrap_or(1.0)).as_bytes());
+        h.update(b"\0");
+        h.update(seg.instructions.as_deref().unwrap_or("").as_bytes());
+        h.update(b"\0");
+        h.update(seg.text.as_bytes());
+        let key = hex::encode(&h.finalize()[..12]);
+
+        let cached_wav = cache_dir.join(format!("{key}.wav"));
+        let cached_mp3 = cache_dir.join(format!("{key}.mp3"));
+        let seg_path = if cached_wav.is_file() {
+            cache_hits += 1;
+            cached_wav
+        } else if cached_mp3.is_file() {
+            cache_hits += 1;
+            cached_mp3
+        } else {
+            let (bytes, ext, req_id) = synthesize_speech_clip_bytes(
+                &route,
+                web_cfg,
+                &seg.text,
+                &seg.voice,
+                seg.speed,
+                seg.instructions.as_deref(),
+            )?;
+            if req_id.is_some() {
+                last_req_id = req_id;
+            }
+            let target = cache_dir.join(format!("{key}.{ext}"));
+            std::fs::write(&target, &bytes).map_err(|e| e.to_string())?;
+            target
+        };
+
+        stitched_inputs.push(NarrationSegmentInput {
+            id: seg.id.clone(),
+            text: seg.text.clone(),
+            audio_path: seg_path,
+            pause_after_s: seg.pause_after_s,
+        });
+    }
+
+    let srt_path = args
+        .get("srt_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| out_path.with_extension("srt"));
+    let vtt_path = args
+        .get("vtt_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| out_path.with_extension("vtt"));
+    let ffmpeg = resolve_binary(None, "TOFU_FFMPEG_PATH", "ffmpeg");
+
+    let mut receipt = stitch_narration_segments(
+        &stitched_inputs,
+        &out_path,
+        Some(&srt_path),
+        Some(&vtt_path),
+        ffmpeg.as_deref(),
+    )
+    .map_err(|e| format!("failed to stitch synthesized narration segments: {e}"))?;
+
+    if let Some(obj) = receipt.as_object_mut() {
+        obj.insert("provider".into(), json!(route.provider_id));
+        obj.insert("model".into(), json!(route.wire_model_id));
+        obj.insert(
+            "voice".into(),
+            json!(if default_voice.is_empty() {
+                "default"
+            } else {
+                default_voice
+            }),
+        );
+        obj.insert("cache_hits".into(), json!(cache_hits));
+        obj.insert("request_id".into(), json!(last_req_id));
+    }
+    Ok(receipt)
+}
+
 /// Build an owner-scoped `MediaGenTool` backed directly by `StorageProviderResolver`
 /// and `web::http_fetch` for `tofu-engine serve`.
 pub fn build_storage_media_provider(
@@ -905,6 +1337,9 @@ pub fn build_storage_media_provider(
             }
             "generate_audio_stem" => {
                 generate_audio_stem_sync(&resolver, &web_cfg, owner_user_id, &tenant_id, args)
+            }
+            "generate_speech" => {
+                generate_speech_sync(&resolver, &web_cfg, owner_user_id, &tenant_id, args)
             }
             other => Err(format!("unsupported media provider tool '{other}'")),
         }
@@ -959,10 +1394,22 @@ mod tests {
             "720p",
             "16:9",
             5,
+            true,
         );
         assert_eq!(seedance["content"].as_array().unwrap().len(), 3);
         assert_eq!(seedance["content"][1]["role"], "first_frame");
         assert_eq!(seedance["content"][2]["role"], "last_frame");
+        assert_eq!(seedance["generate_audio"], true);
+
+        let wav = pcm_s16le_to_wav(&[0, 0, 1, 0, 2, 0, 3, 0], 24000, 1);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len(), 52);
+        assert_eq!(
+            parse_pcm_sample_rate("audio/L16;codec=pcm;rate=24000"),
+            24000
+        );
+        assert_eq!(parse_pcm_sample_rate("audio/L16;rate=16000"), 16000);
     }
 
     #[test]

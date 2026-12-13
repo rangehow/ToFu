@@ -1,0 +1,1751 @@
+//! In-process pure-Rust paper tools dispatcher backed by `tofu-paper`.
+//!
+//! Wires all catalog paper tools:
+//! `paper_scaffold`, `paper_check`, `paper_citation_audit` (`paper_cite_audit` / `paper_cite`),
+//! `paper_cite_search`, `paper_cite_insert`, `paper_import_arxiv`, `paper_layout`,
+//! `paper_propose_edits`, `paper_review`, `paper_search`, `paper_read`, and
+//! `paper_write` / `paper_compile` / `produce_paper`.
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use flate2::read::GzDecoder;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+
+use super::domain_cli::{DomainCliError, DomainKind};
+use super::fs_ops::resolve_confined_path;
+
+const MAX_ARXIV_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ARXIV_EXTRACTED_FILES: usize = 2048;
+const MAX_HTTP_METADATA_BYTES: usize = 4 * 1024 * 1024;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn paper_err(message: impl Into<String>) -> DomainCliError {
+    DomainCliError::Remote {
+        error_type: "PaperError".to_owned(),
+        message: message.into(),
+    }
+}
+
+fn paper_err_typed(code: &str, message: impl Into<String>) -> DomainCliError {
+    DomainCliError::Remote {
+        error_type: code.to_owned(),
+        message: message.into(),
+    }
+}
+
+fn workspace_from_payload(payload: &Value) -> Result<PathBuf, DomainCliError> {
+    let raw = payload
+        .get("workspace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| paper_err("a local project workspace is required for this paper tool"))?;
+    let p = PathBuf::from(raw);
+    if !p.is_dir() {
+        return Err(paper_err(format!(
+            "workspace directory does not exist: {}",
+            p.display()
+        )));
+    }
+    Ok(p)
+}
+
+fn resolve_paper_root_and_main(
+    workspace: &Path,
+    path_arg: Option<&str>,
+) -> Result<(PathBuf, String), DomainCliError> {
+    if let Some(raw) = path_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        let resolved = resolve_confined_path(workspace, raw).map_err(paper_err)?;
+        if resolved.is_file() {
+            let parent = resolved
+                .parent()
+                .unwrap_or(workspace)
+                .to_path_buf();
+            let file_name = resolved
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            return Ok((parent, file_name));
+        }
+        if resolved.is_dir() {
+            let found = tofu_paper::tex_diagnostics::find_compile_root_in_dir(
+                &resolved.to_string_lossy(),
+            )
+            .map_err(|e| paper_err(e.to_string()))?;
+            if found.get("found").and_then(Value::as_bool) == Some(true) {
+                let main_path = PathBuf::from(found["path"].as_str().unwrap_or(""));
+                let rel = main_path
+                    .strip_prefix(&resolved)
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    .or_else(|| main_path.file_name().and_then(|n| n.to_str()))
+                    .unwrap_or("main.tex")
+                    .to_owned();
+                return Ok((resolved, rel));
+            }
+            return Ok((resolved, String::new()));
+        }
+        return Err(paper_err(format!(
+            "paper path does not exist: {}",
+            resolved.display()
+        )));
+    }
+    let found = tofu_paper::tex_diagnostics::find_compile_root_in_dir(&workspace.to_string_lossy())
+        .map_err(|e| paper_err(e.to_string()))?;
+    if found.get("found").and_then(Value::as_bool) == Some(true) {
+        let main_path = PathBuf::from(found["path"].as_str().unwrap_or(""));
+        let parent = main_path.parent().unwrap_or(workspace).to_path_buf();
+        let file_name = main_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "main.tex".to_owned());
+        return Ok((parent, file_name));
+    }
+    Ok((workspace.to_path_buf(), String::new()))
+}
+
+fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, DomainCliError> {
+    let parsed = url::Url::parse(url).map_err(|e| paper_err(format!("invalid URL '{url}': {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(paper_err(format!(
+            "refusing non-HTTP(S) URL scheme '{}'",
+            parsed.scheme()
+        )));
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout(HTTP_TIMEOUT)
+        .user_agent("ToFu-Paper-Client/1.0")
+        .build();
+    let resp = agent
+        .get(url)
+        .call()
+        .map_err(|e| paper_err_typed("NetworkError", format!("HTTP GET {url} failed: {e}")))?;
+    let mut buf = Vec::new();
+    let mut limited = resp.into_reader().take((max_bytes + 1) as u64);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| paper_err_typed("NetworkError", format!("failed reading HTTP body: {e}")))?;
+    if buf.len() > max_bytes {
+        return Err(paper_err_typed(
+            "PayloadTooLarge",
+            format!("response from {url} exceeded {max_bytes}-byte limit"),
+        ));
+    }
+    Ok(buf)
+}
+
+fn http_get_json(url: &str) -> Result<Value, DomainCliError> {
+    let bytes = http_get_bytes(url, MAX_HTTP_METADATA_BYTES)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| paper_err(format!("invalid JSON from {url}: {e}")))
+}
+
+fn url_encode_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push_str("%20"),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+fn parse_tar_octal(field: &[u8]) -> Option<usize> {
+    if field.first().copied() == Some(0x80) {
+        let mut val: u64 = 0;
+        for &b in &field[1..] {
+            val = (val << 8) | u64::from(b);
+        }
+        return usize::try_from(val).ok();
+    }
+    let trimmed = std::str::from_utf8(field)
+        .ok()?
+        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    usize::from_str_radix(trimmed, 8).ok()
+}
+
+fn extract_tar_bytes(bytes: &[u8], dest: &Path) -> Result<Vec<String>, DomainCliError> {
+    let mut offset = 0usize;
+    let mut extracted = Vec::new();
+    let mut total_written = 0usize;
+    let mut long_name: Option<String> = None;
+
+    while offset + 512 <= bytes.len() {
+        let header = &bytes[offset..offset + 512];
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+        offset += 512;
+        let size = parse_tar_octal(&header[124..136])
+            .ok_or_else(|| paper_err("corrupt tar header size"))?;
+        let typeflag = header[156];
+        let padded = size.div_ceil(512) * 512;
+        if offset + size > bytes.len() {
+            return Err(paper_err("truncated tar archive entry"));
+        }
+        let data = &bytes[offset..offset + size];
+        offset = offset.saturating_add(padded);
+
+        if typeflag == b'L' {
+            let s = String::from_utf8_lossy(data)
+                .trim_end_matches('\0')
+                .to_owned();
+            long_name = Some(s);
+            continue;
+        }
+        if typeflag == b'x' || typeflag == b'g' {
+            // PAX extended header; ignore metadata block cleanly.
+            continue;
+        }
+
+        let raw_name = if let Some(ln) = long_name.take() {
+            ln
+        } else {
+            let name_part = String::from_utf8_lossy(&header[0..100])
+                .trim_end_matches('\0')
+                .to_owned();
+            let prefix_part = String::from_utf8_lossy(&header[345..500])
+                .trim_end_matches('\0')
+                .to_owned();
+            if prefix_part.is_empty() {
+                name_part
+            } else {
+                format!("{prefix_part}/{name_part}")
+            }
+        };
+
+        if raw_name.trim().is_empty() || raw_name == "." || raw_name == "./" {
+            continue;
+        }
+
+        // Reject symlinks, hardlinks, devices, FIFOs fail-closed.
+        if !matches!(typeflag, b'0' | b'\0' | b'5') {
+            return Err(paper_err_typed(
+                "archive_unsafe",
+                format!("refusing non-regular tar entry '{raw_name}' (type={typeflag})"),
+            ));
+        }
+
+        // Reject absolute paths, drive prefixes, and parent traversal fail-closed.
+        let normalized_raw = raw_name.replace('\\', "/");
+        if normalized_raw.starts_with('/')
+            || normalized_raw.contains('\0')
+            || normalized_raw.split('/').any(|seg| seg == "..")
+        {
+            return Err(paper_err_typed(
+                "archive_unsafe",
+                format!("refusing unsafe tar archive path '{raw_name}'"),
+            ));
+        }
+
+        let parts = tofu_paper::build_ops::archive_member_parts(&raw_name)
+            .map_err(|e| paper_err_typed("archive_unsafe", e.to_string()))?;
+        if parts.is_empty() {
+            continue;
+        }
+        let rel = parts.join("/");
+        let mut target = dest.to_path_buf();
+        for p in &parts {
+            target.push(p);
+        }
+
+        if typeflag == b'5' {
+            std::fs::create_dir_all(&target)
+                .map_err(|e| paper_err(format!("failed creating dir {}: {e}", target.display())))?;
+            continue;
+        }
+
+        if extracted.len() >= MAX_ARXIV_EXTRACTED_FILES {
+            return Err(paper_err_typed(
+                "archive_limit",
+                format!("arXiv archive exceeds {MAX_ARXIV_EXTRACTED_FILES} files"),
+            ));
+        }
+        total_written = total_written.saturating_add(data.len());
+        if total_written > MAX_ARXIV_ARCHIVE_BYTES {
+            return Err(paper_err_typed(
+                "archive_limit",
+                "arXiv archive unpacked size exceeded 64 MiB limit",
+            ));
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| paper_err(format!("failed creating dir {}: {e}", parent.display())))?;
+        }
+        std::fs::write(&target, data)
+            .map_err(|e| paper_err(format!("failed writing {}: {e}", target.display())))?;
+        extracted.push(rel);
+    }
+
+    Ok(extracted)
+}
+
+fn looks_like_tar(bytes: &[u8]) -> bool {
+    bytes.len() >= 512 && (&bytes[257..262] == b"ustar" || parse_tar_octal(&bytes[124..136]).is_some() && bytes[0] != b'\\' && bytes[0] != b'%')
+}
+
+fn extract_arxiv_payload(raw_bytes: &[u8], dest: &Path) -> Result<Vec<String>, DomainCliError> {
+    // Check gzip magic (0x1f, 0x8b)
+    let decompressed = if raw_bytes.len() >= 2 && raw_bytes[0] == 0x1f && raw_bytes[1] == 0x8b {
+        let mut decoder = GzDecoder::new(raw_bytes);
+        let mut out = Vec::new();
+        let mut limited = (&mut decoder).take((MAX_ARXIV_ARCHIVE_BYTES + 1) as u64);
+        limited
+            .read_to_end(&mut out)
+            .map_err(|e| paper_err(format!("failed decompressing gzip arXiv archive: {e}")))?;
+        if out.len() > MAX_ARXIV_ARCHIVE_BYTES {
+            return Err(paper_err_typed(
+                "archive_limit",
+                "decompressed arXiv archive exceeded 64 MiB limit",
+            ));
+        }
+        out
+    } else {
+        raw_bytes.to_vec()
+    };
+
+    if looks_like_tar(&decompressed) {
+        let files = extract_tar_bytes(&decompressed, dest)?;
+        if !files.is_empty() {
+            return Ok(files);
+        }
+    }
+
+    // Fallback: single TeX source file served directly or gzipped by arXiv.
+    let text = String::from_utf8_lossy(&decompressed);
+    if text.contains("\\documentclass") || text.contains("\\begin{document}") || text.contains("\\section") {
+        let main_tex = dest.join("main.tex");
+        std::fs::write(&main_tex, &decompressed)
+            .map_err(|e| paper_err(format!("failed writing main.tex: {e}")))?;
+        return Ok(vec!["main.tex".to_owned()]);
+    }
+
+    Err(paper_err(
+        "arXiv e-print payload is neither a valid tar archive nor a LaTeX source file",
+    ))
+}
+
+fn normalize_work_compat(work: &Value) -> Value {
+    if work.get("display_name").is_none() {
+        if let Some(title) = work.get("title").cloned() {
+            if let Some(mut obj) = work.as_object().cloned() {
+                obj.insert("display_name".into(), title);
+                return tofu_paper::bib_citations::normalize_work(&Value::Object(obj));
+            }
+        }
+    }
+    tofu_paper::bib_citations::normalize_work(work)
+}
+
+fn fetch_openalex_work(identifier_kind: &str, canonical: &str, api_base: &str) -> Result<Value, DomainCliError> {
+    let base = api_base.trim_end_matches('/');
+    let url = match identifier_kind {
+        "doi" => format!("{base}/works/https://doi.org/{}", url_encode_query(canonical)),
+        "openalex" => {
+            let id = canonical
+                .rsplit('/')
+                .next()
+                .unwrap_or(canonical);
+            format!("{base}/works/{}", url_encode_query(id))
+        }
+        "arxiv" => format!(
+            "{base}/works?search={}&per-page=5",
+            url_encode_query(canonical)
+        ),
+        other => {
+            return Err(paper_err(format!(
+                "unsupported citation identifier kind '{other}'"
+            )))
+        }
+    };
+    let resp = http_get_json(&url)?;
+    if identifier_kind == "arxiv" {
+        let first = resp
+            .get("results")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .cloned()
+            .ok_or_else(|| {
+                paper_err_typed(
+                    "citation_not_found",
+                    format!("no OpenAlex work found for arXiv:{canonical}"),
+                )
+            })?;
+        return Ok(tofu_paper::bib_citations::normalize_work(&first));
+    }
+    Ok(tofu_paper::bib_citations::normalize_work(&resp))
+}
+
+fn read_single_paper_file(workspace: &Path, raw_path: &str) -> Result<Value, DomainCliError> {
+    let resolved = resolve_confined_path(workspace, raw_path).map_err(paper_err)?;
+    if !resolved.is_file() {
+        return Err(paper_err(format!(
+            "paper file not found: {}",
+            resolved.display()
+        )));
+    }
+    let ext = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "pdf" {
+        let bytes = std::fs::read(&resolved)
+            .map_err(|e| paper_err(format!("failed reading PDF {}: {e}", resolved.display())))?;
+        let (page_count, text) = tofu_paper::pdf_text::extract_pdf_text(&bytes);
+        return Ok(json!({
+            "ok": true,
+            "path": resolved.to_string_lossy(),
+            "kind": "pdf",
+            "page_count": page_count,
+            "chars": text.chars().count(),
+            "text": text,
+        }));
+    }
+    let raw = std::fs::read_to_string(&resolved)
+        .map_err(|e| paper_err(format!("failed reading {}: {e}", resolved.display())))?;
+    if ext == "bib" {
+        let (entries, duplicates) = tofu_paper::bib_citations::parse_bib_entries(
+            &raw,
+            tofu_paper::bib_citations::MAX_BIB_ENTRIES,
+        );
+        let detailed = tofu_paper::bib_citations::collect_bib_entries(
+            &raw,
+            &resolved.to_string_lossy(),
+        );
+        return Ok(json!({
+            "ok": true,
+            "path": resolved.to_string_lossy(),
+            "kind": "bib",
+            "count": entries.len(),
+            "bib_entries": entries,
+            "entries": detailed,
+            "duplicate_keys": duplicates,
+        }));
+    }
+    let stripped = tofu_paper::bib_citations::strip_tex_comments(&raw);
+    let sections: Vec<Value> = tofu_paper::tex_diagnostics::iter_section_headings(&raw)
+        .into_iter()
+        .map(|(line, kind, title)| json!({"line": line, "type": kind, "title": title}))
+        .collect();
+    let syntax_issues = tofu_paper::document_engine::latex_syntax_audit(raw_path, &raw, true);
+    Ok(json!({
+        "ok": true,
+        "path": resolved.to_string_lossy(),
+        "kind": if ext == "tex" || ext == "ltx" { "tex" } else { "text" },
+        "text": raw,
+        "tex_chars_no_comments": stripped.len(),
+        "sections": sections,
+        "syntax_issues": syntax_issues,
+    }))
+}
+
+pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError> {
+    match op {
+        "paper_scaffold" => {
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| paper_err("paper_scaffold requires a non-empty 'title'"))?;
+            let sections: Vec<String> = payload
+                .get("sections")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| {
+                    vec![
+                        "Introduction".into(),
+                        "Related Work".into(),
+                        "Method".into(),
+                        "Experiments".into(),
+                        "Conclusion".into(),
+                    ]
+                });
+            let bib = payload
+                .get("bibliography")
+                .and_then(Value::as_str)
+                .unwrap_or("references");
+            let scaffold = tofu_paper::review::build_scaffold(title, &sections, bib);
+            Ok(json!({
+                "ok": true,
+                "written": false,
+                "target_path": payload.get("path").cloned().unwrap_or(Value::Null),
+                "title": title,
+                "sections": sections,
+                "scaffold": scaffold,
+            }))
+        }
+
+        "paper_check" => {
+            let scope = payload
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("all");
+            if !matches!(scope, "all" | "source" | "pdf") {
+                return Err(paper_err(format!(
+                    "paper_check scope must be 'all', 'source', or 'pdf' (got '{scope}')"
+                )));
+            }
+            let workspace = workspace_from_payload(payload)?;
+            let (root, main_file) =
+                resolve_paper_root_and_main(&workspace, payload.get("path").and_then(Value::as_str))?;
+
+            let mut source_rows: Vec<Value> = Vec::new();
+            let mut syntax_issues: Vec<String> = Vec::new();
+            if scope != "pdf" {
+                let checked = tofu_paper::tex_diagnostics::run_source_checks_dir(&json!({
+                    "root": root.to_string_lossy(),
+                    "main_file": main_file,
+                }))
+                .map_err(|e| paper_err(e.to_string()))?;
+                if let Some(arr) = checked.as_array() {
+                    source_rows = arr.clone();
+                }
+                if !main_file.is_empty() {
+                    let main_path = root.join(&main_file);
+                    if let Ok(tex) = std::fs::read_to_string(&main_path) {
+                        syntax_issues =
+                            tofu_paper::document_engine::latex_syntax_audit(&main_file, &tex, true);
+                    }
+                }
+            }
+
+            let mut pdf_rows: Vec<Value> = Vec::new();
+            let mut pdf_pages: Option<i64> = None;
+            if scope != "source" && !main_file.is_empty() {
+                let stem = Path::new(&main_file)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("main");
+                let pdf_path = root.join(format!("{stem}.pdf"));
+                if pdf_path.is_file() {
+                    if let Ok(bytes) = std::fs::read(&pdf_path) {
+                        let size_bytes = bytes.len();
+                        if let Ok(pg) = tofu_paper::tex_diagnostics::pages_from_pdf_bytes(
+                            &json!({"pdf_path": pdf_path.to_string_lossy()}),
+                        ) {
+                            pdf_pages = pg.as_i64();
+                        }
+                        if let Ok(size_row) = tofu_paper::tex_diagnostics::build_pdf_size_page_row(
+                            &json!({"size_bytes": size_bytes, "pages": pdf_pages}),
+                        ) {
+                            if !size_row.is_null() {
+                                pdf_rows.push(size_row);
+                            }
+                        }
+                        if let Ok(out) = Command::new("pdffonts").arg(&pdf_path).output() {
+                            if out.status.success() {
+                                let txt = String::from_utf8_lossy(&out.stdout);
+                                pdf_rows.extend(tofu_paper::tex_diagnostics::fonts_rows(Some(&txt)));
+                            }
+                        }
+                        if let Ok(out) = Command::new("pdfimages").arg("-list").arg(&pdf_path).output()
+                        {
+                            if out.status.success() {
+                                let txt = String::from_utf8_lossy(&out.stdout);
+                                pdf_rows.extend(tofu_paper::tex_diagnostics::image_dpi_rows(Some(
+                                    &txt,
+                                )));
+                            }
+                        }
+                    }
+                } else if scope == "pdf" {
+                    return Err(paper_err(format!(
+                        "no compiled PDF found at {}; run paper_build first",
+                        pdf_path.display()
+                    )));
+                }
+            }
+
+            let error_count = source_rows
+                .iter()
+                .chain(pdf_rows.iter())
+                .filter(|r| r.get("severity").and_then(Value::as_str) == Some("error"))
+                .count();
+            let warning_count = source_rows
+                .iter()
+                .chain(pdf_rows.iter())
+                .filter(|r| r.get("severity").and_then(Value::as_str) == Some("warning"))
+                .count();
+            let report = tofu_paper::tex_diagnostics::format_quality_report(&source_rows, &pdf_rows);
+
+            Ok(json!({
+                "ok": error_count == 0 && syntax_issues.is_empty(),
+                "scope": scope,
+                "root": root.to_string_lossy(),
+                "main_file": main_file,
+                "pdf_pages": pdf_pages,
+                "error_count": error_count,
+                "warning_count": warning_count,
+                "source_rows": source_rows,
+                "pdf_rows": pdf_rows,
+                "syntax_issues": syntax_issues,
+                "report": report,
+            }))
+        }
+
+        "paper_cite" | "paper_cite_audit" | "paper_citation_audit" => {
+            // Preserve inline modes (`identifier`, `{entry, work}`, `{tex_files, bib_files}`, `bib_text`).
+            if let Some(id) = payload.get("identifier").and_then(Value::as_str) {
+                let (kind, canonical) = tofu_paper::bib_citations::identifier_kind(id)
+                    .map_err(|e| paper_err(e.to_string()))?;
+                return Ok(json!({"ok": true, "kind": kind, "canonical": canonical}));
+            }
+            if let (Some(entry), Some(work)) = (payload.get("entry"), payload.get("work")) {
+                let norm = normalize_work_compat(work);
+                let e_title = entry.get("title").and_then(Value::as_str).unwrap_or("");
+                let w_title = norm.get("title").and_then(Value::as_str).unwrap_or("");
+                let sim = tofu_paper::bib_citations::title_similarity(e_title, w_title);
+                let verdict = tofu_paper::bib_citations::classify_citation(entry, Some(&norm), sim);
+                let (bibtex, key) = tofu_paper::bib_citations::synthesize_bibtex(&norm, "article");
+                return Ok(json!({
+                    "ok": true,
+                    "similarity": sim,
+                    "verdict": verdict,
+                    "synthesized_key": key,
+                    "bibtex": bibtex,
+                }));
+            }
+            let has_inline_texts = payload.get("tex_files").is_some()
+                || payload.get("bib_files").is_some()
+                || payload.get("bib_text").is_some();
+            if has_inline_texts {
+                let tex_files: Vec<(String, String)> = payload
+                    .get("tex_files")
+                    .and_then(Value::as_array)
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(|r| {
+                                Some((
+                                    r.get("path")?.as_str()?.to_owned(),
+                                    r.get("text")?.as_str()?.to_owned(),
+                                ))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut bib_files: Vec<(String, String)> = payload
+                    .get("bib_files")
+                    .and_then(Value::as_array)
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(|r| {
+                                Some((
+                                    r.get("path")?.as_str()?.to_owned(),
+                                    r.get("text")?.as_str()?.to_owned(),
+                                ))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(bib_text) = payload.get("bib_text").and_then(Value::as_str) {
+                    bib_files.push(("references.bib".into(), bib_text.to_owned()));
+                }
+                let findings = tofu_paper::bib_citations::audit_citations_from_texts(
+                    &tex_files,
+                    &bib_files,
+                    &[],
+                );
+                let entries: Vec<Value> = bib_files
+                    .iter()
+                    .flat_map(|(path, text)| {
+                        tofu_paper::bib_citations::collect_bib_entries(text, path)
+                    })
+                    .collect();
+                return Ok(json!({
+                    "ok": findings.is_empty(),
+                    "bib_entry_count": entries.len(),
+                    "entries": entries,
+                    "findings": findings,
+                }));
+            }
+
+            // Disk project-directory audit mode (`{path?, cursor?}`).
+            let workspace = workspace_from_payload(payload)?;
+            let (root, main_file) =
+                resolve_paper_root_and_main(&workspace, payload.get("path").and_then(Value::as_str))?;
+            let cursor = payload.get("cursor").and_then(Value::as_str).unwrap_or("");
+            let mut plan_req = json!({
+                "base": root.to_string_lossy(),
+                "main_file": main_file,
+                "cursor": cursor,
+            });
+            if let Some(me) = payload.get("max_entries") {
+                plan_req["max_entries"] = me.clone();
+            }
+            let plan = tofu_paper::bib_citations::plan_citation_audit_page(&plan_req)
+                .map_err(|e| paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string()))?;
+
+            let verify_remote = payload
+                .get("verify_remote")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || payload.get("openalex_base").is_some();
+            let openalex_base = payload
+                .get("openalex_base")
+                .and_then(Value::as_str)
+                .unwrap_or("https://api.openalex.org");
+
+            let batch = plan["batch"].as_array().cloned().unwrap_or_default();
+            let mut rows = Vec::with_capacity(batch.len());
+            for entry in &batch {
+                if verify_remote {
+                    let query_res = if let Some(doi) =
+                        entry.get("doi").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    {
+                        fetch_openalex_work("doi", doi, openalex_base)
+                    } else if let Some(title) =
+                        entry.get("title").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    {
+                        let url = format!(
+                            "{}/works?search={}&per-page=3",
+                            openalex_base.trim_end_matches('/'),
+                            url_encode_query(title)
+                        );
+                        http_get_json(&url).and_then(|resp| {
+                            let items = resp
+                                .get("results")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            let sel =
+                                tofu_paper::bib_citations::select_and_classify_openalex_results(
+                                    &json!({"entry": entry, "results": items}),
+                                )
+                                .map_err(|e| paper_err(e.to_string()))?;
+                            Ok(sel)
+                        })
+                    } else {
+                        Err(paper_err("entry lacks DOI and title"))
+                    };
+                    match query_res {
+                        Ok(val) if val.get("status").is_some() => rows.push(val),
+                        Ok(norm_work) => {
+                            let sim = tofu_paper::bib_citations::title_similarity(
+                                entry.get("title").and_then(Value::as_str).unwrap_or(""),
+                                norm_work.get("title").and_then(Value::as_str).unwrap_or(""),
+                            );
+                            rows.push(tofu_paper::bib_citations::classify_citation(
+                                entry,
+                                Some(&norm_work),
+                                sim,
+                            ));
+                        }
+                        Err(e) => {
+                            let skipped = tofu_paper::bib_citations::format_skipped_verify_row(
+                                &json!({"entry": entry, "reason": e.to_string()}),
+                            )
+                            .unwrap_or_else(|_| json!({"key": entry["key"], "status": "skipped", "reason": e.to_string()}));
+                            rows.push(skipped);
+                        }
+                    }
+                } else {
+                    let skipped = tofu_paper::bib_citations::format_skipped_verify_row(&json!({
+                        "entry": entry,
+                        "reason": "local_audit_only (pass verify_remote=true for live OpenAlex check)"
+                    }))
+                    .unwrap_or_else(|_| json!({"key": entry["key"], "status": "skipped"}));
+                    rows.push(skipped);
+                }
+            }
+
+            let finalized = tofu_paper::bib_citations::finalize_citation_audit_page(&json!({
+                "plan": plan,
+                "rows": rows,
+                "verify_snapshot": true,
+                "base": root.to_string_lossy(),
+                "main_file": main_file,
+            }))
+            .map_err(|e| paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string()))?;
+
+            let duplicates = plan["duplicates"].as_array().cloned().unwrap_or_default();
+            let undefined = plan["undefined"].as_array().cloned().unwrap_or_default();
+            let unused = plan["unused"].as_array().cloned().unwrap_or_default();
+            let has_local_errors = !duplicates.is_empty() || !undefined.is_empty();
+            let has_remote_errors = rows.iter().any(|r| {
+                matches!(
+                    r.get("status").and_then(Value::as_str),
+                    Some("not_found" | "mismatch" | "retracted")
+                )
+            });
+
+            Ok(json!({
+                "ok": !has_local_errors && !has_remote_errors,
+                "root": root.to_string_lossy(),
+                "main_file": main_file,
+                "source_digest": plan["source_digest"],
+                "entries_total": plan["entries_total"],
+                "duplicates": duplicates,
+                "undefined": undefined,
+                "unused": unused,
+                "bibliography": plan["bibliography"],
+                "rows": rows,
+                "audit_page": finalized,
+            }))
+        }
+
+        "paper_cite_search" => {
+            let query = payload
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| paper_err("paper_cite_search requires a non-empty 'query'"))?;
+            if query.chars().count() > 300 {
+                return Err(paper_err("paper_cite_search query exceeds 300 characters"));
+            }
+            let limit = payload
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(8)
+                .clamp(1, 25) as usize;
+            let arxiv_id = tofu_paper::bib_citations::extract_arxiv_id(query);
+            if arxiv_id.is_none() {
+                tofu_paper::bib_citations::validate_arxiv_free_text_query(query)
+                    .map_err(|e| paper_err(e.to_string()))?;
+            }
+
+            let raw_candidates: Vec<Value> = if let Some(cands) =
+                payload.get("candidates").and_then(Value::as_array)
+            {
+                cands.iter().map(normalize_work_compat).collect()
+            } else {
+                let api_base = payload
+                    .get("openalex_base")
+                    .or_else(|| payload.get("api_base"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("https://api.openalex.org");
+                let url = format!(
+                    "{}/works?search={}&per-page={}",
+                    api_base.trim_end_matches('/'),
+                    url_encode_query(query),
+                    limit
+                );
+                let resp = http_get_json(&url)?;
+                resp.get("results")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().map(normalize_work_compat).collect())
+                    .unwrap_or_default()
+            };
+
+            let mut reranked = tofu_paper::bib_citations::rerank_by_title(query, &raw_candidates);
+            reranked.truncate(limit);
+            Ok(json!({
+                "ok": true,
+                "query": query,
+                "arxiv_id": arxiv_id,
+                "count": reranked.len(),
+                "candidates": reranked,
+            }))
+        }
+
+        "paper_cite_insert" => {
+            let workspace = workspace_from_payload(payload)?;
+            let (root, main_file) =
+                resolve_paper_root_and_main(&workspace, payload.get("path").and_then(Value::as_str))?;
+
+            let doi = payload
+                .get("doi")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let openalex_id = payload
+                .get("openalex_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let arxiv = payload
+                .get("arxiv")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let inline_bibtex = payload
+                .get("bibtex")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let inline_work = payload.get("work").filter(|v| v.is_object());
+
+            let id_count = [doi.is_some(), openalex_id.is_some(), arxiv.is_some()]
+                .into_iter()
+                .filter(|b| *b)
+                .count();
+            if id_count > 1 {
+                return Err(paper_err(
+                    "paper_cite_insert accepts at most one of doi, openalex_id, or arxiv",
+                ));
+            }
+            if id_count == 0 && inline_bibtex.is_none() && inline_work.is_none() {
+                return Err(paper_err(
+                    "paper_cite_insert requires exactly one of doi, openalex_id, or arxiv (or inline work/bibtex)",
+                ));
+            }
+
+            let (mut bibtex, mut key) = if let Some(bib_raw) = inline_bibtex {
+                let k = tofu_paper::bib_citations::bibtex_key_of(bib_raw);
+                if k.is_empty() {
+                    return Err(paper_err("inline bibtex entry has no parseable cite key"));
+                }
+                (bib_raw.to_owned(), k)
+            } else if let Some(work_val) = inline_work {
+                let norm = normalize_work_compat(work_val);
+                tofu_paper::bib_citations::synthesize_bibtex(&norm, "article")
+            } else {
+                let raw_id = doi.or(openalex_id).or(arxiv).unwrap_or("");
+                let (kind, canonical) = tofu_paper::bib_citations::identifier_kind(raw_id)
+                    .map_err(|e| paper_err(e.to_string()))?;
+                let api_base = payload
+                    .get("openalex_base")
+                    .or_else(|| payload.get("api_base"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("https://api.openalex.org");
+                let work = fetch_openalex_work(&kind, &canonical, api_base)?;
+                tofu_paper::bib_citations::synthesize_bibtex(&work, "article")
+            };
+
+            if let Some(override_key) = payload
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let validated = tofu_paper::bib_citations::validate_key(override_key)
+                    .map_err(|e| paper_err(e.to_string()))?;
+                bibtex = tofu_paper::bib_citations::rewrite_bibtex_key(&bibtex, &validated)
+                    .map_err(|e| paper_err(e.to_string()))?;
+                key = validated;
+            } else {
+                tofu_paper::bib_citations::validate_key(&key)
+                    .map_err(|e| paper_err(e.to_string()))?;
+            }
+
+            // Resolve .bib file confined to workspace.
+            let bib_path = if let Some(cf) = payload
+                .get("cite_file")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                resolve_confined_path(&workspace, cf).map_err(paper_err)?
+            } else {
+                let default_bib = tofu_paper::bib_citations::citation_default_bib_path(&json!({
+                    "base": root.to_string_lossy(),
+                    "main_file": main_file,
+                }))
+                .ok()
+                .and_then(|v| {
+                    v.get("path")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| v.as_str().map(str::to_owned))
+                })
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "refs.bib".to_owned());
+                resolve_confined_path(&workspace, &root.join(default_bib).to_string_lossy())
+                    .map_err(paper_err)?
+            };
+
+            let existing_bib = if bib_path.is_file() {
+                std::fs::read_to_string(&bib_path)
+                    .map_err(|e| paper_err(format!("failed reading {}: {e}", bib_path.display())))?
+            } else {
+                String::new()
+            };
+            let append_plan = tofu_paper::bib_citations::plan_append_bib_entries(
+                &existing_bib,
+                &[(bibtex.clone(), key.clone())],
+                tofu_paper::bib_citations::MAX_BIB_ENTRIES,
+                tofu_paper::bib_citations::MAX_BIB_BYTES,
+            )
+            .map_err(|e| paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string()))?;
+
+            let addition = append_plan["addition"].as_str().unwrap_or("");
+            if !addition.is_empty() {
+                if let Some(parent) = bib_path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| paper_err(format!("failed creating bib dir: {e}")))?;
+                }
+                let mut updated_bib = existing_bib;
+                updated_bib.push_str(addition);
+                std::fs::write(&bib_path, updated_bib)
+                    .map_err(|e| paper_err(format!("failed writing {}: {e}", bib_path.display())))?;
+            }
+
+            let mut inserted = false;
+            let mut already_cited = false;
+            let mut tex_path_out: Option<String> = None;
+
+            if let Some(anchor) = payload
+                .get("anchor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let tex_path = if let Some(tf) = payload
+                    .get("tex_file")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    resolve_confined_path(&workspace, tf).map_err(paper_err)?
+                } else if !main_file.is_empty() {
+                    root.join(&main_file)
+                } else {
+                    return Err(paper_err(
+                        "paper_cite_insert anchor insertion requires 'tex_file' or a discoverable main .tex file",
+                    ));
+                };
+                let tex_raw = std::fs::read_to_string(&tex_path)
+                    .map_err(|e| paper_err(format!("failed reading {}: {e}", tex_path.display())))?;
+                let tex_rel = tex_path
+                    .strip_prefix(&workspace)
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    .unwrap_or_else(|| {
+                        tex_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("main.tex")
+                    })
+                    .to_owned();
+                let position = payload
+                    .get("anchor_position")
+                    .and_then(Value::as_str)
+                    .unwrap_or("after");
+                let insert_plan = tofu_paper::bib_citations::plan_insert_cite(
+                    &tex_raw, &tex_rel, anchor, &key, position,
+                )
+                .map_err(|e| paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string()))?;
+                already_cited = insert_plan["already_cited"].as_bool().unwrap_or(false);
+                if !already_cited {
+                    let replacement = insert_plan["replace"].as_str().unwrap_or("");
+                    let updated_tex = tex_raw.replacen(anchor, replacement, 1);
+                    std::fs::write(&tex_path, updated_tex).map_err(|e| {
+                        paper_err(format!("failed writing {}: {e}", tex_path.display()))
+                    })?;
+                    inserted = true;
+                }
+                tex_path_out = Some(tex_path.to_string_lossy().into_owned());
+            }
+
+            Ok(json!({
+                "ok": true,
+                "key": key,
+                "cite_file": bib_path.to_string_lossy(),
+                "added": append_plan["added"],
+                "skipped": append_plan["skipped"],
+                "bibtex": bibtex,
+                "tex_file": tex_path_out,
+                "inserted": inserted,
+                "already_cited": already_cited,
+            }))
+        }
+
+        "paper_import_arxiv" => {
+            let workspace = workspace_from_payload(payload)?;
+            let raw_arxiv = payload
+                .get("arxiv")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| paper_err("paper_import_arxiv requires 'arxiv' ID or URL"))?;
+
+            let plan = tofu_paper::build_ops::plan_arxiv_import_roots(&json!({
+                "arxiv": raw_arxiv,
+                "settings": {"projectPaths": [workspace.to_string_lossy()]},
+                "project_root": workspace.to_string_lossy(),
+            }))
+            .map_err(|e| paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string()))?;
+
+            let arxiv_id = plan["arxiv_id"].as_str().unwrap_or("").to_owned();
+            let name_hint = plan["name_hint"].as_str().unwrap_or("arxiv-paper");
+            let dest_dir = resolve_confined_path(&workspace, name_hint).map_err(paper_err)?;
+            if dest_dir.exists() {
+                return Err(paper_err_typed(
+                    "destination_exists",
+                    format!(
+                        "target import directory {} already exists; refusing to overwrite existing files",
+                        dest_dir.display()
+                    ),
+                ));
+            }
+
+            let raw_bytes = if let Some(archive_rel) = payload
+                .get("archive_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let archive_file =
+                    resolve_confined_path(&workspace, archive_rel).map_err(paper_err)?;
+                let meta = std::fs::metadata(&archive_file)
+                    .map_err(|e| paper_err(format!("cannot stat archive: {e}")))?;
+                if meta.len() as usize > MAX_ARXIV_ARCHIVE_BYTES {
+                    return Err(paper_err_typed(
+                        "archive_limit",
+                        "archive exceeds 64 MiB limit",
+                    ));
+                }
+                std::fs::read(&archive_file)
+                    .map_err(|e| paper_err(format!("cannot read archive: {e}")))?
+            } else {
+                let url = payload
+                    .get("eprint_url")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("https://arxiv.org/e-print/{arxiv_id}"));
+                http_get_bytes(&url, MAX_ARXIV_ARCHIVE_BYTES)?
+            };
+
+            let stage_dir = workspace.join(format!(
+                ".{name_hint}.stage.{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            std::fs::create_dir_all(&stage_dir)
+                .map_err(|e| paper_err(format!("failed creating staging dir: {e}")))?;
+
+            let extracted = match extract_arxiv_payload(&raw_bytes, &stage_dir) {
+                Ok(files) => files,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return Err(err);
+                }
+            };
+
+            if let Err(e) = std::fs::rename(&stage_dir, &dest_dir) {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return Err(paper_err(format!(
+                    "failed committing extracted arXiv directory {}: {e}",
+                    dest_dir.display()
+                )));
+            }
+
+            let root_scan =
+                tofu_paper::tex_diagnostics::find_compile_root_in_dir(&dest_dir.to_string_lossy())
+                    .ok();
+            let main_file = root_scan
+                .as_ref()
+                .filter(|v| v.get("found").and_then(Value::as_bool) == Some(true))
+                .and_then(|v| v.get("path").and_then(Value::as_str))
+                .and_then(|p| Path::new(p).strip_prefix(&dest_dir).ok())
+                .and_then(|p| p.to_str())
+                .map(str::to_owned);
+
+            Ok(json!({
+                "ok": true,
+                "arxiv_id": arxiv_id,
+                "import_dir": dest_dir.to_string_lossy(),
+                "main_file": main_file,
+                "file_count": extracted.len(),
+                "files_extracted": extracted,
+            }))
+        }
+
+        "paper_layout" => {
+            let workspace = workspace_from_payload(payload)?;
+            let (root, main_file) =
+                resolve_paper_root_and_main(&workspace, payload.get("path").and_then(Value::as_str))?;
+            if main_file.is_empty() {
+                return Err(paper_err(
+                    "no main .tex file with \\documentclass found; pass 'path' explicitly",
+                ));
+            }
+            let stem = Path::new(&main_file)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("main");
+
+            let synctex_raw: Option<String> = payload
+                .get("synctex_raw")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    let gz_path = root.join(format!("{stem}.synctex.gz"));
+                    if gz_path.is_file() {
+                        let bytes = std::fs::read(&gz_path).ok()?;
+                        let mut dec = GzDecoder::new(bytes.as_slice());
+                        let mut s = String::new();
+                        dec.read_to_string(&mut s).ok()?;
+                        return Some(s);
+                    }
+                    let plain_path = root.join(format!("{stem}.synctex"));
+                    if plain_path.is_file() {
+                        return std::fs::read_to_string(&plain_path).ok();
+                    }
+                    None
+                });
+
+            if let Some(raw_sync) = synctex_raw {
+                let mapped = tofu_paper::tex_diagnostics::section_page_map_from_dir(&json!({
+                    "workdir": root.to_string_lossy(),
+                    "root": main_file,
+                    "synctex_raw": raw_sync,
+                }))
+                .map_err(|e| paper_err(e.to_string()))?;
+                let formatted = tofu_paper::tex_diagnostics::format_section_page_map(&mapped);
+                return Ok(json!({
+                    "ok": mapped.get("error").is_none() || mapped["error"].is_null(),
+                    "has_synctex": true,
+                    "main_file": main_file,
+                    "layout": mapped,
+                    "formatted": formatted,
+                }));
+            }
+
+            let tex_path = root.join(&main_file);
+            let tex_raw = std::fs::read_to_string(&tex_path)
+                .map_err(|e| paper_err(format!("failed reading {}: {e}", tex_path.display())))?;
+            let sections: Vec<Value> = tofu_paper::tex_diagnostics::iter_section_headings(&tex_raw)
+                .into_iter()
+                .map(|(line, sec_type, title)| {
+                    json!({"line": line, "type": sec_type, "title": title, "page": Value::Null})
+                })
+                .collect();
+            let pdf_path = root.join(format!("{stem}.pdf"));
+            let pages = if pdf_path.is_file() {
+                tofu_paper::tex_diagnostics::pages_from_pdf_bytes(&json!({
+                    "pdf_path": pdf_path.to_string_lossy()
+                }))
+                .ok()
+                .and_then(|v| v.as_i64())
+            } else {
+                None
+            };
+            Ok(json!({
+                "ok": true,
+                "has_synctex": false,
+                "main_file": main_file,
+                "pages": pages,
+                "sections": sections,
+                "note": format!("No {stem}.synctex.gz found; compile with paper_build (-synctex=1) for exact line-to-page mapping."),
+            }))
+        }
+
+        "paper_propose_edits" => {
+            let workspace = workspace_from_payload(payload)?;
+            let (base_dir, _main_file) =
+                resolve_paper_root_and_main(&workspace, payload.get("path").and_then(Value::as_str))?;
+            let edits_raw = payload
+                .get("edits")
+                .and_then(Value::as_array)
+                .ok_or_else(|| paper_err("paper_propose_edits requires an 'edits' array"))?;
+            if edits_raw.is_empty() {
+                return Err(paper_err("paper_propose_edits requires at least one edit"));
+            }
+
+            let normalized = tofu_paper::build_ops::normalize_proposal_edits(&json!({
+                "base": base_dir.to_string_lossy(),
+                "edits": edits_raw,
+                "max_edits": 20,
+            }))
+            .map_err(|e| paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string()))?;
+
+            let mut file_contents: Map<String, Value> = Map::new();
+            let mut file_errors: Map<String, Value> = Map::new();
+            if let Some(arr) = normalized.as_array() {
+                for row in arr {
+                    let rel = row.get("path").and_then(Value::as_str).unwrap_or("");
+                    if rel.is_empty()
+                        || file_contents.contains_key(rel)
+                        || file_errors.contains_key(rel)
+                    {
+                        continue;
+                    }
+                    match resolve_confined_path(&base_dir, rel) {
+                        Ok(target) => match std::fs::read_to_string(&target) {
+                            Ok(text) => {
+                                file_contents.insert(rel.to_owned(), Value::String(text));
+                            }
+                            Err(e) => {
+                                file_errors.insert(
+                                    rel.to_owned(),
+                                    Value::String(format!("cannot read {rel}: {e}")),
+                                );
+                            }
+                        },
+                        Err(e) => {
+                            file_errors.insert(rel.to_owned(), Value::String(e));
+                        }
+                    }
+                }
+            }
+
+            let validated = tofu_paper::build_ops::prevalidate_proposal_edits(&json!({
+                "edits": normalized,
+                "file_contents": Value::Object(file_contents),
+                "file_errors": Value::Object(file_errors),
+            }))
+            .map_err(|e| paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string()))?;
+
+            let status_val = tofu_paper::build_ops::compute_proposal_status(&json!({
+                "edits": validated["edits"],
+            }))
+            .unwrap_or_else(|_| json!({"status": "pending"}));
+            let edits_out = validated["edits"].as_array().cloned().unwrap_or_default();
+            let valid_count = edits_out
+                .iter()
+                .filter(|e| e.get("status").and_then(Value::as_str) == Some("pending"))
+                .count();
+            let failed_count = edits_out
+                .iter()
+                .filter(|e| e.get("status").and_then(Value::as_str) == Some("failed"))
+                .count();
+
+            Ok(json!({
+                "ok": failed_count == 0,
+                "applied": false,
+                "status": status_val.get("status").cloned().unwrap_or_else(|| json!("pending")),
+                "base_dir": base_dir.to_string_lossy(),
+                "valid_count": valid_count,
+                "failed_count": failed_count,
+                "edits": edits_out,
+                "groups": validated["groups"],
+            }))
+        }
+
+        "paper_review" => {
+            if payload.get("action").is_none()
+                && (payload.get("path").is_some()
+                    || payload.get("focus").is_some()
+                    || payload.get("workspace").is_some())
+            {
+                if let Ok(workspace) = workspace_from_payload(payload) {
+                    if let Ok((root, main_file)) = resolve_paper_root_and_main(
+                        &workspace,
+                        payload.get("path").and_then(Value::as_str),
+                    ) {
+                        if !main_file.is_empty() {
+                            let scanned = tofu_paper::tex_diagnostics::scan_tex_sources_dir(&json!({
+                                "root": root.to_string_lossy(),
+                            }))
+                            .map_err(|e| paper_err(e.to_string()))?;
+                            let to_pairs = |key: &str| -> Vec<(String, String)> {
+                                scanned
+                                    .get(key)
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|row| {
+                                                let p = row
+                                                    .get("path")
+                                                    .or_else(|| row.get(0))
+                                                    .and_then(Value::as_str)?;
+                                                let t = row
+                                                    .get("text")
+                                                    .or_else(|| row.get(1))
+                                                    .and_then(Value::as_str)?;
+                                                Some((p.to_owned(), t.to_owned()))
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            let mut tex_sources = to_pairs("tex");
+                            let bib_sources = to_pairs("bibs");
+                            if tex_sources.is_empty() {
+                                if let Ok(raw) = std::fs::read_to_string(root.join(&main_file)) {
+                                    tex_sources.push((main_file.clone(), raw));
+                                }
+                            }
+                            let mut dossier = tofu_paper::review::build_review_dossier_from_sources(
+                                &tex_sources,
+                                &bib_sources,
+                                &main_file,
+                                24_000,
+                            );
+                            if let Some(focus) = payload
+                                .get("focus")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                dossier.push_str(&format!("\n\n## Requested review focus\n{focus}\n"));
+                            }
+                            return Ok(json!({
+                                "ok": true,
+                                "main_file": main_file,
+                                "tex_file_count": tex_sources.len(),
+                                "bib_file_count": bib_sources.len(),
+                                "dossier": dossier,
+                            }));
+                        }
+                    }
+                }
+            }
+
+            let action = payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("venues");
+            match action {
+                "venues" => Ok(json!({
+                    "ok": true,
+                    "venues": tofu_paper::review::list_venues(None),
+                })),
+                "finalize" => {
+                    let body = payload.get("body").and_then(Value::as_str).unwrap_or("");
+                    let lang = payload.get("lang").and_then(Value::as_str).unwrap_or("en");
+                    let title = payload.get("title").and_then(Value::as_str).unwrap_or("");
+                    let cleaned = tofu_paper::review::finalize_review_body(body, lang);
+                    let extracted = tofu_paper::review::extract_review_values(&cleaned, title);
+                    Ok(json!({"ok": true, "body": cleaned, "extracted": extracted}))
+                }
+                "classify_openreview" => {
+                    let elements = payload
+                        .get("elements")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let classified = tofu_paper::review::classify_review_form(elements);
+                    let plan = payload
+                        .get("values")
+                        .map(|vals| tofu_paper::review::build_fill_plan(&classified, vals));
+                    Ok(json!({"ok": true, "classified": classified, "fill_plan": plan}))
+                }
+                "scaffold" => {
+                    let title = payload
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Untitled Paper");
+                    let sections: Vec<String> = payload
+                        .get("sections")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_else(|| {
+                            vec![
+                                "Introduction".into(),
+                                "Related Work".into(),
+                                "Method".into(),
+                                "Experiments".into(),
+                                "Conclusion".into(),
+                            ]
+                        });
+                    let bib = payload
+                        .get("bibliography")
+                        .and_then(Value::as_str)
+                        .unwrap_or("references");
+                    Ok(json!({
+                        "ok": true,
+                        "scaffold": tofu_paper::review::build_scaffold(title, &sections, bib),
+                    }))
+                }
+                other => Err(paper_err(format!("unknown paper_review action {other:?}"))),
+            }
+        }
+
+        "paper_search" => {
+            let query = payload.get("query").and_then(Value::as_str).unwrap_or("");
+            let arxiv_id = tofu_paper::bib_citations::extract_arxiv_id(query);
+            if arxiv_id.is_none() && !query.is_empty() {
+                tofu_paper::bib_citations::validate_arxiv_free_text_query(query)
+                    .map_err(|e| paper_err(e.to_string()))?;
+            }
+            let reranked = payload
+                .get("candidates")
+                .and_then(Value::as_array)
+                .map(|c| tofu_paper::bib_citations::rerank_by_title(query, c));
+            Ok(json!({
+                "ok": true,
+                "query": query,
+                "arxiv_id": arxiv_id,
+                "reranked": reranked,
+            }))
+        }
+
+        "paper_read" => {
+            if let Some(raw_path) = payload
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let workspace = workspace_from_payload(payload)?;
+                return read_single_paper_file(&workspace, raw_path);
+            }
+            if let Some(paths) = payload.get("paths").and_then(Value::as_array) {
+                let workspace = workspace_from_payload(payload)?;
+                let mut files = Vec::with_capacity(paths.len());
+                for p in paths {
+                    let s = p
+                        .as_str()
+                        .ok_or_else(|| paper_err("paper_read paths entries must be strings"))?;
+                    files.push(read_single_paper_file(&workspace, s)?);
+                }
+                return Ok(json!({"ok": true, "count": files.len(), "files": files}));
+            }
+            let bib = payload
+                .get("bib_text")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let tex = payload
+                .get("tex_text")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let (entries, duplicates) = tofu_paper::bib_citations::parse_bib_entries(
+                bib,
+                tofu_paper::bib_citations::MAX_BIB_ENTRIES,
+            );
+            let stripped_tex = tofu_paper::bib_citations::strip_tex_comments(tex);
+            Ok(json!({
+                "ok": true,
+                "bib_entries": entries,
+                "duplicate_keys": duplicates,
+                "tex_chars_no_comments": stripped_tex.len(),
+            }))
+        }
+
+        "paper_write" | "paper_compile" | "produce_paper" => {
+            let target_rel = payload
+                .get("out_path")
+                .or_else(|| payload.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Untitled Paper");
+            let sections: Vec<String> = payload
+                .get("sections")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    vec![
+                        "Introduction".into(),
+                        "Method".into(),
+                        "Experiments".into(),
+                        "Conclusion".into(),
+                    ]
+                });
+            let bib = payload
+                .get("bibliography")
+                .and_then(Value::as_str)
+                .unwrap_or("references");
+
+            let Some(rel) = target_rel else {
+                let scaffold = tofu_paper::review::build_scaffold(title, &sections, bib);
+                return Ok(json!({
+                    "ok": true,
+                    "scaffold": scaffold,
+                    "next_step": "Pass out_path/path to write project-confined .tex sources or invoke paper_build to compile.",
+                }));
+            };
+
+            let workspace = workspace_from_payload(payload)?;
+            let target = resolve_confined_path(&workspace, rel).map_err(paper_err)?;
+            let mut written_files: Vec<String> = Vec::new();
+            let (project_root, main_rel) = if let Some(content) = payload
+                .get("content")
+                .or_else(|| payload.get("tex_text"))
+                .and_then(Value::as_str)
+            {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| paper_err(format!("failed creating dir: {e}")))?;
+                }
+                std::fs::write(&target, content)
+                    .map_err(|e| paper_err(format!("failed writing {}: {e}", target.display())))?;
+                written_files.push(target.to_string_lossy().into_owned());
+                let root = target.parent().unwrap_or(&workspace).to_path_buf();
+                let main = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "main.tex".to_owned());
+                (root, main)
+            } else if target.is_file()
+                && payload.get("title").is_none()
+                && payload.get("sections").is_none()
+            {
+                // Compile an existing .tex file without overwriting it.
+                let root = target.parent().unwrap_or(&workspace).to_path_buf();
+                let main = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "main.tex".to_owned());
+                (root, main)
+            } else {
+                let scaffold = tofu_paper::review::build_scaffold(title, &sections, bib);
+                let is_tex_file = target
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("tex") || e.eq_ignore_ascii_case("ltx"));
+                let (dir, main_name) = if is_tex_file {
+                    (
+                        target.parent().unwrap_or(&workspace).to_path_buf(),
+                        target
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "main.tex".to_owned()),
+                    )
+                } else {
+                    (target.clone(), "main.tex".to_owned())
+                };
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| paper_err(format!("failed creating paper dir: {e}")))?;
+                if let Some(files_map) = scaffold.get("files").and_then(Value::as_object) {
+                    for (fname, content_val) in files_map {
+                        let Some(content_str) = content_val.as_str() else {
+                            continue;
+                        };
+                        let dest_name = if fname == "main.tex" {
+                            main_name.as_str()
+                        } else {
+                            fname.as_str()
+                        };
+                        let dest = resolve_confined_path(&dir, dest_name).map_err(paper_err)?;
+                        if let Some(p) = dest.parent() {
+                            std::fs::create_dir_all(p)
+                                .map_err(|e| paper_err(format!("failed creating dir: {e}")))?;
+                        }
+                        std::fs::write(&dest, content_str).map_err(|e| {
+                            paper_err(format!("failed writing {}: {e}", dest.display()))
+                        })?;
+                        written_files.push(dest.to_string_lossy().into_owned());
+                    }
+                } else if let Some(main_tex) = scaffold.get("main_tex").and_then(Value::as_str) {
+                    let dest = dir.join(&main_name);
+                    std::fs::write(&dest, main_tex).map_err(|e| {
+                        paper_err(format!("failed writing {}: {e}", dest.display()))
+                    })?;
+                    written_files.push(dest.to_string_lossy().into_owned());
+                }
+                (dir, main_name)
+            };
+
+            let source_checks = tofu_paper::tex_diagnostics::run_source_checks_dir(&json!({
+                "root": project_root.to_string_lossy(),
+                "main_file": main_rel,
+            }))
+            .unwrap_or_else(|_| json!([]));
+
+            let main_text =
+                std::fs::read_to_string(project_root.join(&main_rel)).unwrap_or_default();
+            let engine_requested = payload
+                .get("engine")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+            let engine_info = tofu_paper::build_ops::detect_tex_engine_and_bin(&json!({
+                "preamble": main_text,
+                "engine": engine_requested,
+            }))
+            .unwrap_or_else(|_| json!({"engine": "pdflatex"}));
+
+            let should_compile = payload
+                .get("compile")
+                .and_then(Value::as_bool)
+                .unwrap_or(op == "paper_compile" && written_files.is_empty());
+
+            let mut compile_receipt = Value::Null;
+            let mut compile_error: Option<String> = None;
+            let mut compiled = false;
+
+            if should_compile {
+                let owner_id = payload
+                    .get("owner_user_id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(1);
+                let doc_digest = hex::encode(Sha256::digest(
+                    format!("{}:{main_rel}", project_root.display()).as_bytes(),
+                ));
+                let build_id: String = hex::encode(Sha256::digest(
+                    format!("{doc_digest}:{}", std::process::id()).as_bytes(),
+                ))
+                .chars()
+                .take(32)
+                .collect();
+                let engine_name = engine_info
+                    .get("engine")
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto");
+                match tofu_paper::build_runner::build_project_explicit(
+                    &project_root,
+                    &main_rel,
+                    owner_id,
+                    &doc_digest,
+                    &build_id,
+                    engine_name,
+                    &|| false,
+                ) {
+                    Ok(explicit) => {
+                        compiled = explicit.receipt.get("status").and_then(Value::as_str)
+                            == Some("success");
+                        let stem = Path::new(&main_rel)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("main");
+                        for (name, bytes) in &explicit.artifacts {
+                            if name == "document.pdf" {
+                                let _ = std::fs::write(
+                                    project_root.join(format!("{stem}.pdf")),
+                                    bytes,
+                                );
+                            }
+                        }
+                        compile_receipt = explicit.receipt;
+                    }
+                    Err(fault) => {
+                        compile_error = Some(format!("{fault:?}"));
+                    }
+                }
+            }
+
+            let mut files_by_name: HashMap<String, usize> = HashMap::new();
+            for wf in &written_files {
+                let len = std::fs::metadata(wf).map(|m| m.len() as usize).unwrap_or(0);
+                files_by_name.insert(wf.clone(), len);
+            }
+
+            Ok(json!({
+                "ok": compile_error.is_none() && (!should_compile || compiled),
+                "project_root": project_root.to_string_lossy(),
+                "main_file": main_rel,
+                "written_files": written_files,
+                "written_bytes": files_by_name,
+                "engine": engine_info,
+                "source_checks": source_checks,
+                "compiled": compiled,
+                "compile_receipt": compile_receipt,
+                "compile_error": compile_error,
+            }))
+        }
+
+        _ => Err(DomainCliError::UnknownOp {
+            domain: DomainKind::Paper,
+            op: op.to_owned(),
+        }),
+    }
+}

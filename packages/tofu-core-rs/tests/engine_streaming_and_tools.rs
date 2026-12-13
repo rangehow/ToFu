@@ -3161,7 +3161,8 @@ fn session_execute_json_batch_streams_parallel_sequential_and_mutating_child_bar
     assert_eq!(outer_par["_hiddenToolAdapter"], true);
     assert_eq!(outer_par["llmRound"], 0);
 
-    // Children carry human-readable query, toolArgs, execute_calls source, NO parentToolCallId!
+    // Children carry human-readable query, toolArgs, execute_calls source, and parentToolCallId
+    // pointing at their outer execute call (without programCallId, which is program-mode only).
     for cid in ["batch-read-a", "batch-read-b"] {
         let child = rounds
             .iter()
@@ -3171,7 +3172,8 @@ fn session_execute_json_batch_streams_parallel_sequential_and_mutating_child_bar
         assert_eq!(child["llmRound"], 0);
         assert_eq!(child["status"], "done");
         assert!(child["roundNum"].as_i64().unwrap() >= 8_700_000);
-        assert!(child.get("parentToolCallId").is_none());
+        assert_eq!(child["parentToolCallId"], "call-exec-par");
+        assert!(child.get("programCallId").is_none());
         assert!(!child["query"].as_str().unwrap().starts_with('{'));
     }
     let write_child = rounds
@@ -3181,7 +3183,8 @@ fn session_execute_json_batch_streams_parallel_sequential_and_mutating_child_bar
     assert_eq!(write_child["source"], "execute_calls");
     assert_eq!(write_child["llmRound"], 1);
     assert_eq!(write_child["status"], "done");
-    assert!(write_child.get("parentToolCallId").is_none());
+    assert_eq!(write_child["parentToolCallId"], "call-exec-seq");
+    assert!(write_child.get("programCallId").is_none());
 
     drop(client);
     drop(db);

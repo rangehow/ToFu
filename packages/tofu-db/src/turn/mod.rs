@@ -623,8 +623,16 @@ mod lane_state_tests {
             empty_tail
         );
         // Garbage is rejected, never coerced.
-        assert!(decode_lane_state(b"\xff\x00", "bad").is_err());
-        assert!(decode_lane_state(&encoded[..encoded.len() - 1], "truncated").is_err());
+        assert_eq!(
+            decode_lane_state(b"\xff\x00", "bad").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            decode_lane_state(&encoded[..encoded.len() - 1], "truncated")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }
 

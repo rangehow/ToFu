@@ -2458,7 +2458,7 @@ fn traversal_readers_share_the_current_published_location_table() {
 /// merged copy.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore]
+#[ignore = "opt-in cold packed-read benchmark; set TOFU_DB_COLD_READ_BENCH_DIR"]
 fn cold_packed_read_measurement() {
     let Some(root) = std::env::var_os("TOFU_DB_COLD_READ_BENCH_DIR") else {
         return;
@@ -2578,7 +2578,7 @@ fn cold_packed_read_measurement() {
 /// and so inherits any page-cache warmth of the shared indexes.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore]
+#[ignore = "opt-in location-table cold-read benchmark; set TOFU_DB_COLD_READ_BENCH_DIR"]
 fn published_location_table_cold_read_measurement() {
     let Some(root) = std::env::var_os("TOFU_DB_COLD_READ_BENCH_DIR") else {
         return;
@@ -2680,7 +2680,7 @@ fn published_location_table_cold_read_measurement() {
 /// (`getrusage`, terminated threads included) per pass.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore]
+#[ignore = "opt-in concurrent packed-read benchmark; set TOFU_DB_COLD_READ_BENCH_DIR"]
 fn concurrent_packed_read_measurement() {
     let Some(root) = std::env::var_os("TOFU_DB_COLD_READ_BENCH_DIR") else {
         return;
@@ -2778,7 +2778,7 @@ fn concurrent_packed_read_measurement() {
 /// ratio of `cold_packed_read_measurement`.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore]
+#[ignore = "opt-in cold loose-lookup benchmark; set TOFU_DB_COLD_READ_BENCH_DIR"]
 fn cold_loose_lookup_after_publication_measurement() {
     let Some(root) = std::env::var_os("TOFU_DB_COLD_READ_BENCH_DIR") else {
         return;
@@ -2907,7 +2907,7 @@ fn cold_loose_lookup_after_publication_measurement() {
 /// production ratio of `cold_packed_read_measurement`.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore]
+#[ignore = "opt-in traversal-reader benchmark; set TOFU_DB_TRAVERSAL_BENCH_DIR"]
 fn traversal_reader_measurement() {
     let Some(root) = std::env::var_os("TOFU_DB_TRAVERSAL_BENCH_DIR") else {
         return;
@@ -3001,7 +3001,7 @@ fn traversal_reader_measurement() {
 /// invalidation (docs/TOFUDB_BLOCK_READ_PATH.md). Deterministic VFS:
 /// a miss is exactly one payload read reaching the filesystem layer.
 #[test]
-#[ignore]
+#[ignore = "opt-in block-cache working-set benchmark across 160 segments"]
 fn block_cache_working_set_measurement() {
     let segments_total = 160_u8;
     let blocks_per_segment = 1_024_usize;

@@ -328,6 +328,7 @@ pub struct AuthorityDatabase {
     preparation: Option<Arc<preparation::PreparedBlobStore>>,
     entities: EntityDatabase,
     foreground_admissions: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    projection_checkpoint_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     authority_admission: std::sync::Arc<crate::authority_admission::AuthorityAdmission>,
     logical_outbox: Option<LogicalOutboxRuntime>,
     timer_live_capacity: usize,
@@ -408,6 +409,17 @@ impl AuthorityDatabase {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    pub(crate) fn note_projection_checkpoint_bytes(&self, bytes: usize) {
+        self.projection_checkpoint_bytes
+            .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn projection_checkpoint_bytes(&self) -> u64 {
+        self.projection_checkpoint_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn initialize(data_dir: &Path) -> io::Result<Self> {
         let entities = EntityDatabase::initialize(data_dir)?;
         Ok(Self {
@@ -417,6 +429,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::new(crate::worker_lease_clock::WorkerLeaseClock::new()?),
             worker_control: crate::worker_control::WorkerControl::new(),
             foreground_admissions: Default::default(),
+            projection_checkpoint_bytes: Default::default(),
             authority_admission: Default::default(),
             canonical_json_cache: Default::default(),
             decoded_chunk_cache: Default::default(),
@@ -442,6 +455,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::new(crate::worker_lease_clock::WorkerLeaseClock::new()?),
             worker_control: crate::worker_control::WorkerControl::new(),
             foreground_admissions: Default::default(),
+            projection_checkpoint_bytes: Default::default(),
             authority_admission: Default::default(),
             canonical_json_cache: Default::default(),
             decoded_chunk_cache: Default::default(),
@@ -478,6 +492,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::new(crate::worker_lease_clock::WorkerLeaseClock::new()?),
             worker_control: crate::worker_control::WorkerControl::new(),
             foreground_admissions: Default::default(),
+            projection_checkpoint_bytes: Default::default(),
             authority_admission: Default::default(),
             canonical_json_cache: Default::default(),
             decoded_chunk_cache: Default::default(),
@@ -508,6 +523,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::new(crate::worker_lease_clock::WorkerLeaseClock::new()?),
             worker_control: crate::worker_control::WorkerControl::new(),
             foreground_admissions: Default::default(),
+            projection_checkpoint_bytes: Default::default(),
             authority_admission: Default::default(),
             canonical_json_cache: Default::default(),
             decoded_chunk_cache: Default::default(),
@@ -533,6 +549,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::new(crate::worker_lease_clock::WorkerLeaseClock::new()?),
             worker_control: crate::worker_control::WorkerControl::new(),
             foreground_admissions: Default::default(),
+            projection_checkpoint_bytes: Default::default(),
             authority_admission: Default::default(),
             canonical_json_cache: Default::default(),
             decoded_chunk_cache: Default::default(),
@@ -567,6 +584,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::new(crate::worker_lease_clock::WorkerLeaseClock::new()?),
             worker_control: crate::worker_control::WorkerControl::new(),
             foreground_admissions: Default::default(),
+            projection_checkpoint_bytes: Default::default(),
             authority_admission: Default::default(),
             canonical_json_cache: Default::default(),
             decoded_chunk_cache: Default::default(),
@@ -634,6 +652,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::clone(&self.worker_lease_clock),
             worker_control: Arc::clone(&self.worker_control),
             foreground_admissions: std::sync::Arc::clone(&self.foreground_admissions),
+            projection_checkpoint_bytes: std::sync::Arc::clone(&self.projection_checkpoint_bytes),
             authority_admission: std::sync::Arc::clone(&self.authority_admission),
             canonical_json_cache: Arc::clone(&self.canonical_json_cache),
             decoded_chunk_cache: Arc::clone(&self.decoded_chunk_cache),

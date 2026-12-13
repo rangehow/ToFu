@@ -576,10 +576,20 @@ mod tests {
         for id in pages.keys().copied().filter(|id| *id != root) {
             let mut missing = pages.clone();
             missing.remove(&id);
-            assert!(load(root, &missing).is_err());
+            let missing_err = load(root, &missing).unwrap_err();
+            assert_eq!(missing_err.kind(), io::ErrorKind::NotFound, "{missing_err}");
             let mut corrupt = pages.clone();
             corrupt.get_mut(&id).unwrap()[0] ^= 1;
-            assert!(load(root, &corrupt).is_err());
+            let corrupt_err = load(root, &corrupt).unwrap_err();
+            assert_eq!(
+                corrupt_err.kind(),
+                io::ErrorKind::InvalidData,
+                "{corrupt_err}"
+            );
+            assert_eq!(
+                corrupt_err.to_string(),
+                "history manifest page identity or size mismatch"
+            );
         }
     }
 
@@ -588,27 +598,56 @@ mod tests {
         let mut source = manifest(5);
         let (root, pages) = encoded(&mut source, 2, 3);
         let original = &pages[&root];
-        let mut variants = Vec::new();
+        let mut variants: Vec<(&str, Vec<u8>, &str)> = Vec::new();
         let mut reordered = original.clone();
         reordered[PAGED_HEADER_BYTES..PAGED_HEADER_BYTES + 32]
             .copy_from_slice(&original[PAGED_HEADER_BYTES + 32..PAGED_HEADER_BYTES + 64]);
         reordered[PAGED_HEADER_BYTES + 32..PAGED_HEADER_BYTES + 64]
             .copy_from_slice(&original[PAGED_HEADER_BYTES..PAGED_HEADER_BYTES + 32]);
-        variants.push(reordered);
+        variants.push((
+            "reordered",
+            reordered,
+            "invalid paged history manifest chain",
+        ));
         let mut duplicate = original.clone();
         duplicate[PAGED_HEADER_BYTES + 32..PAGED_HEADER_BYTES + 64]
             .copy_from_slice(&original[PAGED_HEADER_BYTES..PAGED_HEADER_BYTES + 32]);
-        variants.push(duplicate);
-        for offset in [8, 12, 20, 52, 60, 93] {
+        variants.push((
+            "duplicate",
+            duplicate,
+            "history manifest page cycle, duplicate or depth overflow",
+        ));
+        for (label, offset, expected_message) in [
+            ("version", 8, "invalid history manifest header"),
+            (
+                "checkpoint_sequence",
+                12,
+                "invalid paged history manifest bounds",
+            ),
+            (
+                "checkpoint_hash",
+                20,
+                "invalid paged history manifest chain",
+            ),
+            ("segment_count", 52, "paged history child witness mismatch"),
+            (
+                "payload_root_presence",
+                60,
+                "invalid paged history payload root presence",
+            ),
+            ("child_count", 93, "invalid paged history manifest bounds"),
+        ] {
             let mut corrupted = original.clone();
             corrupted[offset] ^= 1;
-            variants.push(corrupted);
+            variants.push((label, corrupted, expected_message));
         }
-        for bytes in variants {
+        for (label, bytes, expected_message) in variants {
             let changed = BlockId::for_payload(&bytes);
             let mut candidate = pages.clone();
             candidate.insert(changed, bytes);
-            assert!(load(changed, &candidate).is_err());
+            let error = load(changed, &candidate).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{label}: {error}");
+            assert_eq!(error.to_string(), expected_message, "{label}");
         }
     }
 

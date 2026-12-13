@@ -3478,7 +3478,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "opt-in differential soak over 10,000 random payload pages; run explicitly with --ignored"]
     fn slice_lookups_equal_whole_page_lookups_on_10000_random_pages() {
         slice_differential(0..10_000);
     }
@@ -3508,7 +3508,7 @@ mod tests {
     /// root (`root.bin`) and about 1,000 present locations per level
     /// (`present.bin`, one encoded routing page).
     #[test]
-    #[ignore]
+    #[ignore = "opt-in routing benchmark fixture builder; set TOFU_DB_ROUTING_BENCH_DIR"]
     fn build_routing_bench_store() {
         let directory = bench_directory();
         let pages: Vec<usize> = std::env::var("TOFU_DB_ROUTING_BENCH_PAGES")
@@ -3578,7 +3578,7 @@ mod tests {
     /// `/proc/self/io` deltas and per-lookup wall time percentiles; then the
     /// resident-memory growth and `system.metrics.historyRouting`.
     #[test]
-    #[ignore]
+    #[ignore = "opt-in routing lookup benchmark; set TOFU_DB_ROUTING_BENCH_DIR and TOFU_DB_ROUTING_BENCH_ARM"]
     fn measure_routing_lookup_arm() {
         let directory = bench_directory();
         let arm = std::env::var("TOFU_DB_ROUTING_BENCH_ARM").expect("TOFU_DB_ROUTING_BENCH_ARM");

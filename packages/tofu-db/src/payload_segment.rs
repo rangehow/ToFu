@@ -3972,7 +3972,7 @@ mod tests {
     /// the round before derived, as the published table and its spare
     /// alternate; each round reports this process's minor page faults.
     #[test]
-    #[ignore]
+    #[ignore = "opt-in location-table derivation benchmark; run explicitly with --ignored"]
     fn location_table_derivation_measurement() {
         let env = |name: &str, default: usize| {
             std::env::var(name)
@@ -4406,7 +4406,7 @@ mod segment_read_bench {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "opt-in segment point-read benchmark; set TOFU_DB_SEGMENT_BENCH_DIR"]
     fn segment_point_read_bench() {
         let Some(root) = std::env::var_os("TOFU_DB_SEGMENT_BENCH_DIR") else {
             return;
@@ -4483,7 +4483,7 @@ mod segment_read_bench {
     /// `--ignored --nocapture`; `TOFU_DB_SEGMENT_SCAN_BENCH_FILES` sets the
     /// file count. Figures live in `docs/TOFUDB_BLOCK_READ_PATH.md`.
     #[test]
-    #[ignore]
+    #[ignore = "opt-in 2,000-segment open header-scan benchmark; run explicitly with --ignored"]
     fn segment_open_header_scan_bench() {
         let files = env_usize("TOFU_DB_SEGMENT_SCAN_BENCH_FILES", 2_000);
         let directory = tempfile::tempdir().unwrap();

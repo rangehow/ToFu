@@ -201,6 +201,10 @@ mod tests {
             decode_published_image(&row, 1, "project-conversation", "image/gif", Some(limit))
         };
         assert_eq!(read(original.len()).unwrap().bytes, original);
-        assert!(read(original.len() - 1).is_err());
+        let over_limit = read(original.len() - 1)
+            .err()
+            .expect("image exceeding max_bytes must fail");
+        assert_eq!(over_limit.error_type, "ArtifactNotFoundError");
+        assert_eq!(over_limit.message, "Response asset unavailable");
     }
 }

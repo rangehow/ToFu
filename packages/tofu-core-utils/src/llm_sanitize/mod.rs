@@ -178,4 +178,117 @@ mod tests {
         assert_eq!(res["expected"], json!(1));
         assert_eq!(res["unexpected"], json!(["#3/user text_chars=3"]));
     }
+
+    #[test]
+    fn reconstruct_snapshot_messages_repairs_full_pipeline_end_to_end() {
+        let raw = vec![
+            json!({"role": "system", "content": "You are helpful.", "_internal": 1}),
+            json!({"role": "user", "content": [{"type": "text", "text": "   "}]}),
+            json!({"role": "assistant", "content": "   ", "_internalFlag": true}),
+            json!({
+                "role": "assistant",
+                "content": "  ",
+                "tool_calls": [
+                    {"id": 12345, "function": {"name": "a".repeat(80), "arguments": {"k": "v"}}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "12345", "content": ""}),
+            json!({"role": "tool", "tool_call_id": "orphan-id", "content": "dropped orphan"}),
+            json!({"role": "user", "content": "part 1"}),
+            json!({"role": "user", "content": [{"type": "text", "text": "part 2"}]}),
+        ];
+
+        let clean = reconstruct_snapshot_messages(&raw);
+        // Expected roles: system, user (placeholder), assistant (with healed tool_call, no blank content),
+        // tool (with [empty tool result] placeholder, orphan dropped), merged user (array blocks).
+        let roles: Vec<&str> = clean.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, vec!["system", "user", "assistant", "tool", "user"]);
+        assert!(clean[0].get("_internal").is_none());
+        assert_eq!(clean[1]["content"], "[empty message]");
+        assert!(clean[2].get("content").is_none());
+        let tc = &clean[2]["tool_calls"][0];
+        assert_eq!(tc["id"], "12345");
+        assert_eq!(tc["type"], "function");
+        assert_eq!(tc["function"]["name"].as_str().unwrap().len(), 64);
+        assert_eq!(clean[3]["content"], "[empty tool result]");
+        // Merged consecutive user messages combine string + array content into array blocks
+        let merged_blocks = clean[4]["content"].as_array().unwrap();
+        assert_eq!(merged_blocks.len(), 2);
+        assert_eq!(merged_blocks[0]["text"], "part 1");
+        assert_eq!(merged_blocks[1]["text"], "part 2");
+    }
+
+    #[test]
+    fn strip_empty_text_blocks_updates_lineage_spans_and_ghost_drop_preserves_replay_fields() {
+        let msgs = vec![
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "   "},
+                    {"type": "text", "text": "hello"},
+                ],
+                "_contextLineageSpans": [
+                    {"part": 0, "start": 0, "end": 3, "spanHash": "old0"},
+                    {"part": 1, "start": 0, "end": 5, "spanHash": "keep1"},
+                ]
+            }),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "thought",
+            }),
+            json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": " \n "}],
+            }),
+        ];
+        let (updates, stripped, locations) = messages::plan_strip_empty_text_blocks(&msgs);
+        assert_eq!(stripped, 2);
+        assert_eq!(locations.len(), 2);
+        assert_eq!(updates[0]["action"], "set_content");
+        // Dropped span 0 gets cleared spanHash; span 1 is reindexed to part 0
+        assert_eq!(updates[0]["spans"][0]["spanHash"], "");
+        assert_eq!(updates[0]["spans"][1]["part"], 0);
+
+        let (kept, dropped) = messages::drop_empty_assistant_messages(&msgs);
+        assert_eq!(dropped, 1);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[1]["reasoning_content"], "thought");
+
+        // Adjacent assistant messages with replay fields or mismatched names do NOT merge
+        let barrier = messages::merge_consecutive_same_role(&[
+            json!({"role": "assistant", "content": "a", "thinking_signature": "sig"}),
+            json!({"role": "assistant", "content": "b"}),
+            json!({"role": "user", "name": "alice", "content": "hi"}),
+            json!({"role": "user", "name": "bob", "content": "yo"}),
+        ]);
+        assert_eq!(barrier.merged.len(), 4);
+
+        // plan_strip_non_api_fields descriptors mode & text_blocks invalid payload error
+        let plan = fields::op_strip_non_api_fields(&json!({
+            "descriptors": [
+                {"keys": ["role", "content", "_isObjectiveAnchor", "extra"], "private_truthy": ["_isObjectiveAnchor"]},
+                "bad-non-object",
+            ],
+            "carry_same_role_seam_hints": true,
+        }))
+        .unwrap();
+        assert_eq!(plan["entries"][0]["keep_keys"], json!(["role", "content"]));
+        assert_eq!(plan["entries"][0]["add_seam_hint"], true);
+        assert_eq!(
+            plan["stripped_keys"],
+            json!(["_isObjectiveAnchor", "extra"])
+        );
+        assert_eq!(plan["dropped_messages"], 1);
+
+        let err =
+            text_blocks::op_normalize_text_blocks(&json!({"blocks": "not-array"})).unwrap_err();
+        assert_eq!(err.error_type, "TypeError");
+
+        // py_compat::dumps_spaced_sorted sorts object keys deterministically
+        assert_eq!(
+            py_compat::dumps_spaced_sorted(&json!({"b": 1, "a": "x\n\"y"})),
+            r#"{"a": "x\n\"y", "b": 1}"#
+        );
+    }
 }

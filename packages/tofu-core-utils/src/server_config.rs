@@ -50,3 +50,53 @@ pub fn default_conversation_provider(saved: &Map<String, Value>) -> String {
         .unwrap_or("")
         .to_owned()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_saved_defaults_precedence_and_lock_acquire() {
+        let dir = tempfile::tempdir().unwrap();
+        // Missing file -> empty map, falls back to static document default model
+        let missing = read_saved(dir.path());
+        assert!(missing.is_empty());
+        assert!(!default_conversation_model(&missing).is_empty());
+        assert_eq!(default_conversation_provider(&missing), "");
+
+        // Corrupt JSON -> empty map
+        let cfg_path = dir.path().join("server_config.json");
+        std::fs::write(&cfg_path, "{broken").unwrap();
+        assert!(read_saved(dir.path()).is_empty());
+
+        // Legacy models.LLM_MODEL used when model_defaults.default_model absent
+        std::fs::write(&cfg_path, r#"{"models":{"LLM_MODEL":"  legacy-m  "}}"#).unwrap();
+        let saved_legacy = read_saved(dir.path());
+        assert_eq!(default_conversation_model(&saved_legacy), "legacy-m");
+
+        // model_defaults.default_model takes precedence over models.LLM_MODEL
+        std::fs::write(
+            &cfg_path,
+            r#"{"models":{"LLM_MODEL":"legacy-m"},"model_defaults":{"default_model":"  primary-m  ","default_provider_id":"  openai  "}}"#,
+        )
+        .unwrap();
+        let saved = read_saved(dir.path());
+        assert_eq!(default_conversation_model(&saved), "primary-m");
+        assert_eq!(default_conversation_provider(&saved), "openai");
+
+        // Lock acquisition creates sibling .json.lock regular file and rejects symlink lock
+        #[cfg(unix)]
+        {
+            let lock_file = lock::acquire(&cfg_path).unwrap();
+            assert!(cfg_path.with_extension("json.lock").is_file());
+            drop(lock_file);
+
+            let target = dir.path().join("real.lock");
+            std::fs::write(&target, b"").unwrap();
+            let sym_cfg = dir.path().join("sym.json");
+            std::os::unix::fs::symlink(&target, sym_cfg.with_extension("json.lock")).unwrap();
+            let err = lock::acquire(&sym_cfg).unwrap_err();
+            assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+}

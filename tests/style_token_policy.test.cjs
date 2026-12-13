@@ -58,3 +58,34 @@ test('invalid CSS fails admission instead of hiding declarations from the scanne
   const { styleTokenViolations } = await load();
   assert.throws(() => styleTokenViolations('.x { color:var(--text);', 'broken.css'), /Unclosed block/);
 });
+
+test('ghost-token gate rejects undefined fallback-less custom properties across files', async () => {
+  const { ghostTokenViolations } = await load();
+  const sources = [
+    { path: 'tokens.css', text: ':root { --accent: #fff; --text-primary: #111; }' },
+    {
+      path: 'feature.css',
+      text: [
+        '.ok { color: var(--accent); background: var(--missing, var(--text-primary)); }',
+        '.fallback-literal { border-color: var(--legacy-only, currentColor); }',
+        '.dynamic { width: var(--ok-pct); }',
+        '.broken { color: var(--ghost-ink); padding: 0 var(--space-7); }',
+        '.nested-broken { color: var(--text-primary, var(--ghost-inner)); }',
+      ].join('\n'),
+    },
+  ];
+  const violations = ghostTokenViolations(sources, { allowedDynamic: new Set(['--ok-pct']) });
+  assert.equal(violations.length, 3);
+  assert.ok(violations.some(v => v.includes('feature.css:4') && v.includes('--ghost-ink')));
+  assert.ok(violations.some(v => v.includes('feature.css:4') && v.includes('--space-7')));
+  assert.ok(violations.some(v => v.includes('feature.css:5') && v.includes('--ghost-inner')));
+});
+
+test('ghost-token gate admits dynamic runtime prefixes and cross-file definitions', async () => {
+  const { ghostTokenViolations } = await load();
+  const sources = [
+    { path: 'a.css', text: '.scope { --local-ink: var(--shared-ink); }' },
+    { path: 'b.css', text: ':root { --shared-ink: #000; } .bar { width: var(--bar-pct); color: var(--local-ink); }' },
+  ];
+  assert.deepEqual(ghostTokenViolations(sources, { allowedDynamicPrefixes: ['--bar-'] }), []);
+});

@@ -897,4 +897,214 @@ mod tests {
         assert_eq!(err.error_type, "ValueError");
         assert!(err.message.contains("100000"));
     }
+
+    #[test]
+    fn test_row_to_document_categories_public_asset_counts_and_key_error() {
+        let base_row = |kind: &str| {
+            json!({
+                "id": "doc-1",
+                "name": format!("file{kind}"),
+                "kind": kind,
+                "size_bytes": 128,
+                "method": "local",
+                "warnings_json": "[\"w1\"]",
+                "media_metadata_json": "{\"pages\":2}",
+                "text_chars": 50,
+                "chunk_count": 1,
+                "pages": 2,
+                "created_at": 100.0,
+                "updated_at": 101.0,
+            })
+        };
+
+        for (ext, expected_cat) in [
+            (".pdf", "pdf"),
+            (".docx", "document"),
+            (".xlsx", "spreadsheet"),
+            (".pptx", "presentation"),
+            (".png", "image"),
+            (".eml", "email"),
+            (".epub", "ebook"),
+            (".rs", "text"),
+            (".unknown", "other"),
+        ] {
+            let projected = op_row_to_document(&json!({"row": base_row(ext)})).unwrap();
+            assert_eq!(projected["category"], expected_cat, "ext={ext}");
+            assert_eq!(projected["scope"], "library");
+            assert_eq!(projected["warnings"], json!(["w1"]));
+        }
+
+        // public_document aggregates asset statuses
+        let mut doc = base_row(".pdf").as_object().unwrap().clone();
+        doc.insert("warnings_json".into(), json!("{corrupt"));
+        doc.insert(
+            "assets".into(),
+            json!([
+                {"enrichment_status": "pending"},
+                {"enrichment_status": "running"},
+                {"enrichment_status": "no_vision"},
+                {"enrichment_status": "failed"},
+                {"enrichment_status": "done"}
+            ]),
+        );
+        let pub_doc = public_document(&doc).unwrap();
+        assert_eq!(pub_doc["asset_count"], 5);
+        assert_eq!(pub_doc["pending_asset_count"], 2);
+        assert_eq!(pub_doc["asset_issue_count"], 2);
+        assert_eq!(pub_doc["warnings"], json!([]));
+
+        // Missing required key returns KeyError
+        let err = row_to_document(&Map::new()).unwrap_err();
+        assert_eq!(err.error_type, "KeyError");
+        assert_eq!(err.message, "id");
+    }
+
+    #[test]
+    fn test_media_planning_finalization_basenames_and_portable_receipts() {
+        // Scope enforcement on sanitize_display_name & plan_media_assets
+        let scope_err = op_sanitize_display_name(&json!({
+            "filename": "a.txt",
+            "scope": "invalid",
+            "allowed_scopes": ["library", "attachment"],
+            "scope_error": "scope disallowed",
+        }))
+        .unwrap_err();
+        assert_eq!(scope_err.error_type, "ValueError");
+        assert_eq!(scope_err.message, "scope disallowed");
+
+        let lib_err = op_plan_media_assets(&json!({
+            "scope": "library",
+            "document_id": "d1",
+            "assets": []
+        }))
+        .unwrap_err();
+        assert_eq!(
+            lib_err.message,
+            "media evidence can only replace an attachment source"
+        );
+
+        let planned = op_plan_media_assets(&json!({
+            "scope": "attachment",
+            "document_id": "doc9",
+            "now": 1234.5,
+            "assets": [
+                {"asset_id": "a1", "suffix": ".PNG", "width": 800, "height": 600},
+                {"asset_id": "a2", "suffix": ".bad/ext"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(planned[0]["stored_name"], "doc9-0000-a1.png");
+        assert_eq!(planned[1]["stored_name"], "doc9-0001-a2.bin");
+
+        // Finalize media evidence sets poster_asset_id and rejects out-of-bounds asset ordinal
+        let fin = op_finalize_media_evidence(&json!({
+            "display_name": "demo.mp4",
+            "asset_ids": ["a1", "a2"],
+            "chunks": [{"section": "Intro", "location": "00:01", "content": "Hello", "asset_ordinals": [1]}],
+            "media_metadata": {"warnings": ["muted"]}
+        }))
+        .unwrap();
+        assert_eq!(fin["text_chars"], 5);
+        assert_eq!(fin["indexed_chunks"][0]["assets"][0]["id"], "a2");
+        assert_eq!(fin["final_media_metadata"]["poster_asset_id"], "a1");
+        assert_eq!(fin["warnings"], json!(["muted"]));
+
+        let bad_ord = op_finalize_media_evidence(&json!({
+            "asset_ids": ["a1"],
+            "chunks": [{"content": "x", "asset_ordinals": [5]}]
+        }))
+        .unwrap_err();
+        assert_eq!(bad_ord.message, "media chunk references an unknown asset");
+
+        // Safe basename filter rejects traversal, slashes, NUL, empty
+        let safe = op_filter_safe_basenames(&json!({
+            "items": [
+                "ok.bin",
+                "..",
+                ".",
+                "a/b.bin",
+                r"a\b.bin",
+                "bad\0name",
+                {"stored_name": "nested-ok.pdf"},
+                {"stored_name": "../escape"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(safe, json!(["ok.bin", "nested-ok.pdf"]));
+
+        // Portable original verification (snapshot mismatch & metadata unsafe basename)
+        let snap_err = op_verify_portable_original(&json!({
+            "mode": "snapshot",
+            "snapshot_size": 10,
+            "size": 11,
+            "snapshot_sha256": "abc",
+            "digest": "abc"
+        }))
+        .unwrap_err();
+        assert_eq!(
+            snap_err.message,
+            "Imported original bytes do not match the archive"
+        );
+
+        let meta_err = op_verify_portable_original(&json!({
+            "mode": "metadata",
+            "document": {"id": "d1", "stored_name": "../evil.bin"}
+        }))
+        .unwrap_err();
+        assert_eq!(meta_err.message, "Imported original metadata is invalid");
+
+        // Portable receipt validation: unused IDs + duplicate/unknown refusal
+        let rcpt = op_validate_portable_receipt(&json!({
+            "staged_ids": ["d1", "d2", "d3"],
+            "retained": ["d2"]
+        }))
+        .unwrap();
+        assert_eq!(rcpt["unused_ids"], json!(["d1", "d3"]));
+
+        let dup_rcpt = op_validate_portable_receipt(&json!({
+            "staged_ids": ["d1", "d2"],
+            "retained": ["d1", "d1"]
+        }))
+        .unwrap_err();
+        assert_eq!(
+            dup_rcpt.message,
+            "Invalid portable original publication receipt"
+        );
+
+        let unknown_rcpt = op_validate_portable_receipt(&json!({
+            "staged_ids": ["d1"],
+            "retained": ["d9"]
+        }))
+        .unwrap_err();
+        assert_eq!(
+            unknown_rcpt.message,
+            "Invalid portable original publication receipt"
+        );
+
+        // Visual asset row and safe source name
+        assert_eq!(
+            op_safe_source_name(&json!({"digest": "abc", "kind": ".pdf", "document_id": "d1"}))
+                .unwrap(),
+            "abc-d1.pdf"
+        );
+        assert_eq!(
+            op_safe_source_name(&json!({"digest": "abc", "kind": "../sh", "document_id": "d1"}))
+                .unwrap(),
+            "abc-d1.bin"
+        );
+        let vis = op_build_visual_asset_row(&json!({
+            "document_id": "d1",
+            "asset_id": "a9",
+            "ordinal": 3,
+            "enrich_visuals": true,
+            "computed_sha256": "deadbeef",
+            "size_bytes": 512,
+            "extracted": {"suffix": ".png", "page": 4, "caption": ""}
+        }))
+        .unwrap();
+        assert_eq!(vis["stored_name"], "d1-0003-a9.png");
+        assert_eq!(vis["section"], "Visual evidence");
+        assert_eq!(vis["location"], "Page 4");
+        assert_eq!(vis["row"]["enrichment_status"], "pending");
+    }
 }

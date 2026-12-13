@@ -423,7 +423,7 @@ html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-qa-send-btn:activ
   border-radius:10px 10px 0 0;
   border-bottom:none;
   padding:10px 14px;
-  transition:all .15s cubic-bezier(.34,1.56,.64,1);
+  transition:color var(--motion-fast) var(--ease-standard),background-color var(--motion-fast) var(--ease-standard),border-color var(--motion-fast) var(--ease-standard),transform var(--motion-fast) var(--ease-spring);
   position:relative
 }
 [data-theme="tofu"] .paper-tab-btn:hover{
@@ -584,7 +584,7 @@ html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-qa-send-btn:activ
 }
 [data-theme="tofu"] .paper-lib-item{
   border:1.5px solid transparent;
-  transition:all .12s
+  transition:background-color var(--motion-fast) var(--ease-standard),border-color var(--motion-fast) var(--ease-standard)
 }
 [data-theme="tofu"] .paper-lib-item:hover{
   background:rgba(187,149,114,0.08);

@@ -288,9 +288,136 @@ mod tests {
             res["env"]["GIT_CONFIG_KEY_3"],
             "http.https://git.overleaf.com/.extraHeader"
         );
-        assert!(res["env"]["GIT_CONFIG_VALUE_3"]
-            .as_str()
-            .unwrap()
-            .starts_with("Authorization: Basic "));
+        assert_eq!(
+            res["env"]["GIT_CONFIG_VALUE_3"],
+            format!(
+                "Authorization: Basic {}",
+                base64::engine::general_purpose::STANDARD.encode("git:tok")
+            )
+        );
+    }
+
+    #[test]
+    fn workspace_marker_lifecycle_sweep_planning_result_limits_and_error_classification() {
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "tofu-overleaf-ws-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let job1 = root.join("job-1");
+        let job2 = root.join("job-2");
+        let ignored = root.join("not-a-job");
+        fs::create_dir_all(&job1).unwrap();
+        fs::create_dir_all(&job2).unwrap();
+        fs::create_dir_all(&ignored).unwrap();
+        let _cleanup = scopeguard_dir(root.clone());
+
+        // Create -> worker -> retire marker lifecycle on job-1.
+        assert_eq!(
+            git_workspace_update_marker(&json!({
+                "root": job1.to_string_lossy(),
+                "mode": "create",
+                "parent": {"pid": 111, "created": 10.0}
+            }))
+            .unwrap(),
+            json!({"ok": true})
+        );
+        assert_eq!(
+            git_workspace_update_marker(&json!({
+                "root": job1.to_string_lossy(),
+                "mode": "worker",
+                "worker": {"pid": 222, "created": 11.0}
+            }))
+            .unwrap(),
+            json!({"ok": true})
+        );
+        assert_eq!(
+            git_workspace_update_marker(&json!({
+                "root": job1.to_string_lossy(),
+                "mode": "retire"
+            }))
+            .unwrap(),
+            json!({"ok": true})
+        );
+        let bad_mode = git_workspace_update_marker(&json!({
+            "root": job1.to_string_lossy(),
+            "mode": "invalid"
+        }))
+        .unwrap_err();
+        assert_eq!(bad_mode.error_type, "ValueError");
+        assert_eq!(
+            bad_mode.message,
+            "unknown git_workspace_update_marker mode: invalid"
+        );
+
+        // job-2 with wrong schema is ignored by sweep; job-1 is surfaced with parent, worker, and retired=true.
+        fs::write(job2.join("owner.json"), br#"{"schema":99}"#).unwrap();
+        let plan = git_workspace_plan_sweep(&json!({"root": root.to_string_lossy()})).unwrap();
+        let candidates = plan["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0]["retired"], json!(true));
+        assert_eq!(candidates[0]["parent"]["pid"], json!(111));
+        assert_eq!(candidates[0]["worker"]["pid"], json!(222));
+
+        // Result writer enforces maximum byte bound.
+        let res_file = root.join("res.json");
+        let ok_w = git_worker_write_result(&json!({
+            "path": res_file.to_string_lossy(),
+            "value": {"ok": true},
+            "maximum": 64
+        }))
+        .unwrap();
+        assert_eq!(ok_w["bytes"], json!(11));
+        let over_w = git_worker_write_result(&json!({
+            "path": res_file.to_string_lossy(),
+            "value": {"ok": true, "blob": "x".repeat(100)},
+            "maximum": 32
+        }))
+        .unwrap_err();
+        assert_eq!(over_w.error_type, "WriteError");
+        assert_eq!(over_w.message, "git_response_limit");
+
+        // Base env sets non-interactive git prompt and pack limits.
+        let base_env = git_worker_base_env(&json!({"source_dir": "/tmp/src"})).unwrap();
+        assert_eq!(base_env["OVERLEAF_TEMP_DIR"], json!("/tmp/src"));
+        assert_eq!(base_env["GIT_TERMINAL_PROMPT"], json!("0"));
+        assert_eq!(base_env["GIT_CONFIG_COUNT"], json!("3"));
+
+        // Error classification precedence: memory > write > unconfirmed.
+        assert_eq!(
+            git_worker_classify_error(
+                &json!({"is_memory_error": true, "is_write_error": true, "message": "x"})
+            )
+            .unwrap(),
+            json!("git_memory_limit")
+        );
+        assert_eq!(
+            git_worker_classify_error(
+                &json!({"is_memory_error": false, "is_write_error": true, "message": "write_conflict"})
+            )
+            .unwrap(),
+            json!("write_conflict")
+        );
+        assert_eq!(
+            git_worker_classify_error(
+                &json!({"is_memory_error": false, "is_write_error": false, "message": "boom"})
+            )
+            .unwrap(),
+            json!("git_operation_unconfirmed")
+        );
+
+        fn scopeguard_dir(path: PathBuf) -> impl Drop {
+            struct Guard(PathBuf);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    fs::remove_dir_all(&self.0).ok();
+                }
+            }
+            Guard(path)
+        }
     }
 }

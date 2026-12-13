@@ -1446,7 +1446,7 @@ mod tests {
         assert!(rec);
         assert!(!warn);
 
-        assert!(plan_engine_selection(
+        let (err_code, err_msg) = plan_engine_selection(
             "site:x.com hello",
             Some(&["Xiaohongshu".into()]),
             "",
@@ -1454,9 +1454,11 @@ mod tests {
             &[],
             &[],
             true,
-            "fallback"
+            "fallback",
         )
-        .is_err());
+        .unwrap_err();
+        assert_eq!(err_code, "unsupported_site_query");
+        assert!(err_msg.contains("cannot enforce Web operators"));
 
         let html = r#"<article class="result"><h3><a href="https://example.org/a">Rust Guide</a></h3><p class="content">Fast systems language.</p></article>"#;
         let rows = searxng_parse_html(html, 5);

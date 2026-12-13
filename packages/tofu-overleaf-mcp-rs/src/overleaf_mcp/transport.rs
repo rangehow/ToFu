@@ -517,15 +517,113 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_csrf_from_meta_tag() {
+    fn extracts_csrf_from_meta_variants_and_rejects_missing_or_oversized() {
         let html = r#"<html><head><meta name="ol-csrfToken" content="abc&amp;123"></head></html>"#;
-        let tok = transport_extract_csrf_token(&json!({"html": html})).unwrap();
-        assert_eq!(tok, "abc&123");
-        assert!(transport_extract_csrf_token(&json!({"html": "<html></html>"})).is_err());
+        assert_eq!(
+            transport_extract_csrf_token(&json!({"html": html})).unwrap(),
+            "abc&123"
+        );
+
+        // Skips commented-out fake meta, handles uppercase tags, single quotes, unquoted attrs, and hex/dec entities.
+        let complex = concat!(
+            "<!-- <meta name=\"ol-csrfToken\" content=\"commented\"> -->",
+            "<META CONTENT='tok&#x2D;&#65;&quot;z&apos;' NAME=ol-csrfToken />"
+        );
+        assert_eq!(
+            transport_extract_csrf_token(&json!({"html": complex})).unwrap(),
+            "tok-A\"z'"
+        );
+
+        // Missing or oversized (>1024 chars) token rejected with overleaf_authentication.
+        let missing = transport_extract_csrf_token(&json!({"html": "<html></html>"})).unwrap_err();
+        assert_eq!(missing.error_type, "ExportError");
+        assert_eq!(missing.message, "overleaf_authentication");
+
+        let huge_html = format!(
+            "<meta name=\"ol-csrfToken\" content=\"{}\">",
+            "x".repeat(1025)
+        );
+        let huge = transport_extract_csrf_token(&json!({"html": huge_html})).unwrap_err();
+        assert_eq!(huge.error_type, "ExportError");
+        assert_eq!(huge.message, "overleaf_authentication");
     }
 
     #[test]
-    fn validates_compile_response_and_drops_pdf_on_failure() {
+    fn validates_origins_and_refuses_cross_origin_or_tampered_download_urls() {
+        let origins = transport_validate_origins(&json!({
+            "base_url": "https://Overleaf.Test/",
+            "output_origins": ["https://cdn.test:443", "https://overleaf.test"]
+        }))
+        .unwrap();
+        assert_eq!(origins["base_url"], "https://Overleaf.Test");
+        assert_eq!(origins["origin"], json!(["https", "overleaf.test", 443]));
+        // Deduplicates base_origin from output_origins.
+        assert_eq!(
+            origins["output_origins"],
+            json!([["https", "overleaf.test", 443], ["https", "cdn.test", 443]])
+        );
+
+        // Rejects non-http scheme, credentials, path/query on base_url, and >8 extra origins.
+        for bad in [
+            json!({"base_url": "ftp://overleaf.test"}),
+            json!({"base_url": "https://user:pass@overleaf.test"}),
+            json!({"base_url": "https://overleaf.test/sub"}),
+            json!({"base_url": "https://overleaf.test?a=1"}),
+            json!({"base_url": "https://overleaf.test", "output_origins": (0..9).map(|i| format!("https://c{i}.test")).collect::<Vec<_>>()}),
+        ] {
+            let err = transport_validate_origins(&bad).unwrap_err();
+            assert_eq!(err.error_type, "ExportError", "case {bad}");
+            assert_eq!(err.message, "export_origin", "case {bad}");
+        }
+
+        let proj = "a".repeat(24);
+        // Untrusted cross-origin download URL refused.
+        let cross_origin = transport_output_url(&json!({
+            "raw": format!("https://evil.test/project/{proj}/build/b1/output/output.pdf"),
+            "base_url": origins["base_url"],
+            "origin": origins["origin"],
+            "output_origins": origins["output_origins"],
+            "project_id": proj,
+            "build_id": "b1",
+            "name": "output.pdf",
+        }))
+        .unwrap_err();
+        assert_eq!(cross_origin.message, "export_output_identity");
+
+        // Wrong project/build path refused.
+        let wrong_path = transport_output_url(&json!({
+            "raw": format!("/project/{}/build/b1/output/output.pdf", "b".repeat(24)),
+            "base_url": origins["base_url"],
+            "origin": origins["origin"],
+            "output_origins": origins["output_origins"],
+            "project_id": proj,
+            "build_id": "b1",
+            "name": "output.pdf",
+        }))
+        .unwrap_err();
+        assert_eq!(wrong_path.message, "export_output_identity");
+
+        // Same-origin check distinguishes scheme, host, and port.
+        assert_eq!(
+            transport_check_same_origin(&json!({
+                "url": "https://overleaf.test/project/x",
+                "origin": origins["origin"]
+            }))
+            .unwrap(),
+            json!(true)
+        );
+        assert_eq!(
+            transport_check_same_origin(&json!({
+                "url": "https://cdn.test/project/x",
+                "origin": origins["origin"]
+            }))
+            .unwrap(),
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn validates_compile_response_edge_cases_and_drops_pdf_on_failure() {
         let origins = transport_validate_origins(&json!({
             "base_url": "https://overleaf.test/",
             "output_origins": ["https://cdn.test"]
@@ -537,7 +635,7 @@ mod tests {
             "clsiServerId": "clsi-1",
             "outputFiles": [
                 {"path": "output.pdf", "build": "b1", "url": format!("/project/{proj}/build/b1/output/output.pdf")},
-                {"path": "output.log", "build": "b1", "url": format!("https://cdn.test/project/{proj}/build/b1/output/output.log")}
+                {"path": "output.log", "build": "b1", "url": format!("https://cdn.test/project/{proj}/build/b1/output/output.log?clsiserverid=old&keep=1&blank=")}
             ]
         })
         .to_string();
@@ -557,6 +655,59 @@ mod tests {
         assert!(dls[0]["url"]
             .as_str()
             .unwrap()
-            .ends_with("clsiserverid=clsi-1"));
+            .ends_with("?keep=1&clsiserverid=clsi-1"));
+
+        // Edge cases: invalid JSON, bad status, missing PDF on success, mismatched build IDs, duplicate paths, invalid clsiServerId.
+        let bad_cases = [
+            ("{not-json", "overleaf_compile_result"),
+            (r#"{"status":"running","outputFiles":[]}"#, "overleaf_compile_result"),
+            (r#"{"status":"success","outputFiles":[]}"#, "overleaf_compile_outputs"),
+            (
+                &json!({
+                    "status": "success",
+                    "clsiServerId": "bad/clsi",
+                    "outputFiles": [{"path": "output.pdf", "build": "b1", "url": format!("/project/{proj}/build/b1/output/output.pdf")}]
+                }).to_string(),
+                "overleaf_compile_result",
+            ),
+            (
+                &json!({
+                    "status": "success",
+                    "outputFiles": [{"path": "output.log", "build": "b1", "url": format!("/project/{proj}/build/b1/output/output.log")}]
+                }).to_string(),
+                "overleaf_compile_outputs",
+            ),
+            (
+                &json!({
+                    "status": "success",
+                    "outputFiles": [
+                        {"path": "output.pdf", "build": "b1", "url": format!("/project/{proj}/build/b1/output/output.pdf")},
+                        {"path": "output.log", "build": "b2", "url": format!("/project/{proj}/build/b2/output/output.log")}
+                    ]
+                }).to_string(),
+                "export_output_identity",
+            ),
+            (
+                &json!({
+                    "status": "failure",
+                    "outputFiles": [
+                        {"path": "output.pdf", "build": "b1", "url": format!("/project/{proj}/build/b1/output/output.pdf")}
+                    ]
+                }).to_string(),
+                "overleaf_compile_outputs",
+            ),
+        ];
+        for (raw_json, expected_err) in bad_cases {
+            let err = transport_parse_compile_response(&json!({
+                "raw_json": raw_json,
+                "base_url": origins["base_url"],
+                "origin": origins["origin"],
+                "output_origins": origins["output_origins"],
+                "project_id": proj
+            }))
+            .unwrap_err();
+            assert_eq!(err.error_type, "ExportError");
+            assert_eq!(err.message, expected_err, "case {raw_json}");
+        }
     }
 }

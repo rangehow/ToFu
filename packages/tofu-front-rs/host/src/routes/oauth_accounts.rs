@@ -25,7 +25,7 @@ use std::sync::OnceLock;
 
 mod quota;
 mod usage;
-pub(crate) use usage::UsageCache;
+pub(crate) use usage::{UsageCache, TURN_USAGE_BATCH_SIZE};
 
 const OAUTH_SPECS_JSON: &str = include_str!("oauth_subscription_specs.json");
 const DEFAULT_USD_TO_CNY: f64 = 7.24;

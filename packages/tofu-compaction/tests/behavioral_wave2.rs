@@ -48,7 +48,10 @@ fn handoff_recognizes_only_well_formed_meta_carriers() {
         vec!["req-1"]
     );
     // Phase is a closed vocabulary.
-    assert!(handoff::make_compaction_handoff("s", "sideways", None, "", "").is_err());
+    assert_eq!(
+        handoff::make_compaction_handoff("s", "sideways", None, "", ""),
+        Err("Unknown compaction handoff phase".to_owned())
+    );
     // Impostors: missing meta flag, wrong version, non-string content.
     for mutate in [
         |m: &mut Value| m["_isMeta"] = json!(false),
@@ -190,13 +193,22 @@ fn compacted_observation_roundtrip_verifies_and_rejects_drift() {
         .unwrap()
         .expect("verified observation");
     assert_eq!(read["value"], json!("test output: 3 passed"));
-    // Foreign owner, drifted content, and drifted call all verify-fail.
-    assert!(evidence::read_compacted_observation(&stored, &the_call, "owner-2").is_err());
+    // Foreign owner, drifted content, and drifted call all verify-fail with exact diagnostic.
+    assert_eq!(
+        evidence::read_compacted_observation(&stored, &the_call, "owner-2"),
+        Err("Invalid compacted execution observation".to_owned())
+    );
     let mut drifted = stored.clone();
     drifted["content"] = json!("test output: 99 failed");
-    assert!(evidence::read_compacted_observation(&drifted, &the_call, "owner-1").is_err());
+    assert_eq!(
+        evidence::read_compacted_observation(&drifted, &the_call, "owner-1"),
+        Err("Invalid compacted execution observation".to_owned())
+    );
     let other_call = call("c2", "run_command");
-    assert!(evidence::read_compacted_observation(&stored, &other_call, "owner-1").is_err());
+    assert_eq!(
+        evidence::read_compacted_observation(&stored, &other_call, "owner-1"),
+        Err("Invalid compacted execution observation".to_owned())
+    );
     // No packet attached: quietly absent, never an error.
     assert_eq!(
         evidence::read_compacted_observation(&message, &the_call, "owner-1").unwrap(),
@@ -316,9 +328,22 @@ fn bounded_archive_plan_keeps_maximal_suffix_within_budget() {
         // the plan for start-1 must not also fit with the same notice size
         // class) — assert instead that start is the largest valid suffix
         // under the room the planner reserved.
+        assert_eq!(plan["notice"]["role"], "system");
+        assert_eq!(
+            plan["notice"]["_compactionArchiveBoundary"]["omittedMessages"],
+            json!(start)
+        );
+        assert_eq!(
+            plan["notice"]["_compactionArchiveBoundary"]["archivedMessages"],
+            json!(sizes.len() - start)
+        );
         assert!(
-            plan["notice"].is_object(),
-            "non-fitting plan needs a boundary notice"
+            plan["notice"]["content"]
+                .as_str()
+                .unwrap()
+                .contains(&start.to_string()),
+            "non-fitting plan notice must report omitted count {start}: {}",
+            plan["notice"]
         );
     }
     // Degenerate inputs never panic; an empty archive still needs its
@@ -330,7 +355,13 @@ fn bounded_archive_plan_keeps_maximal_suffix_within_budget() {
         layer2_helpers::bounded_archive_plan(&[], 2)["fits"],
         json!(true)
     );
-    let _ = layer2_helpers::bounded_archive_plan(&sizes, 0);
+    let zero_budget = layer2_helpers::bounded_archive_plan(&sizes, 0);
+    assert_eq!(zero_budget["fits"], json!(false));
+    assert_eq!(zero_budget["start"], json!(sizes.len()));
+    assert_eq!(
+        zero_budget["notice"]["_compactionArchiveBoundary"]["omittedMessages"],
+        json!(sizes.len())
+    );
 }
 
 #[test]

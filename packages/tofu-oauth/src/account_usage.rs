@@ -919,4 +919,83 @@ mod tests {
         assert_eq!(agg["accounts"]["oa_plan_1"]["tokens"], 4200);
         assert_eq!(agg["unknown"]["requests"], 0);
     }
+
+    #[test]
+    fn compile_and_aggregate_deduplicate_cross_conversation_receipts_and_track_days() {
+        let conv1_turns = vec![json!({
+            "apiRounds": [
+                {
+                    "subscriptionProvider": "codex",
+                    "accountId": "oa_1",
+                    "usageReceiptId": "rcpt-shared",
+                    "requestTimestampMs": 1_700_000_000_000_i64,
+                    "usage": {"prompt_tokens": 200, "completion_tokens": 50},
+                    "cost": {"costUsd": 0.05}
+                },
+                {
+                    "providerId": "opencode_go",
+                    "usageReceiptId": "rcpt-plan-1",
+                    "requestTimestampMs": 1_700_000_010_000_i64,
+                    "usage": {"input_tokens": 100, "output_tokens": 25, "cache_read_input_tokens": 300},
+                    "cost": {"costUsd": 0.01}
+                }
+            ]
+        })];
+        // Second conversation replays `rcpt-shared` (must NOT double count!) and adds a unique receipt.
+        let conv2_turns = vec![json!({
+            "apiRounds": [
+                {
+                    "subscriptionProvider": "codex",
+                    "accountId": "oa_1",
+                    "usageReceiptId": "rcpt-shared",
+                    "requestTimestampMs": 1_700_000_000_000_i64,
+                    "usage": {"prompt_tokens": 200, "completion_tokens": 50},
+                    "cost": {"costUsd": 0.05}
+                },
+                {
+                    "subscriptionProvider": "codex",
+                    "accountId": "oa_2",
+                    "usageReceiptId": "rcpt-unique",
+                    "requestTimestampMs": 1_700_086_400_000_i64,
+                    "usage": {"prompt_tokens": -50, "completion_tokens": 30},
+                    "cost": {"costUsd": -1.0}
+                }
+            ]
+        })];
+
+        let c1 = compile_conversation_turns(&conv1_turns);
+        let c2 = compile_conversation_turns(&conv2_turns);
+
+        let acct_agg = aggregate_account_usage(
+            &[c1.clone(), c2.clone()],
+            "codex",
+            &["oa_1".into(), "oa_2".into()],
+            2,
+        );
+        assert_eq!(acct_agg["accounts"]["oa_1"]["requests"], 1);
+        assert_eq!(acct_agg["accounts"]["oa_1"]["tokens"], 250);
+        assert_eq!(acct_agg["accounts"]["oa_2"]["requests"], 1);
+        // Negative prompt_tokens sanitized to 0, negative cost ignored (pricedRequests == 0).
+        assert_eq!(acct_agg["accounts"]["oa_2"]["tokens"], 30);
+        assert_eq!(acct_agg["accounts"]["oa_2"]["pricedRequests"], 0);
+        assert_eq!(acct_agg["truncated"], false);
+        assert_eq!(
+            acct_agg["window"],
+            json!({"fromMs": 1_700_000_000_000_i64, "toMs": 1_700_086_400_000_i64})
+        );
+
+        let sub_agg =
+            aggregate_subscription_usage(&[c1, c2], &["opencode_go".into()], MAX_CONVERSATIONS);
+        assert_eq!(sub_agg["providers"]["codex"]["requests"], 2);
+        assert_eq!(sub_agg["providers"]["codex"]["tokens"], 280);
+        assert_eq!(
+            sub_agg["providers"]["codex"]["days"]
+                .as_object()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(sub_agg["plans"]["opencode_go"]["tokens"], 425);
+        assert_eq!(sub_agg["truncated"], true);
+    }
 }

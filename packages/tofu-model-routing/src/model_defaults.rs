@@ -278,3 +278,306 @@ pub fn unique_spelling_row<'a>(
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_profile(default_effort: &str) -> Value {
+        json!({
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "reasoning_effort",
+                "supported_efforts": ["low", "medium", "high"],
+                "default_effort": default_effort,
+            }
+        })
+    }
+
+    #[test]
+    fn spelling_key_strips_separators_case_folds_and_normalizes_eszett() {
+        assert_eq!(spelling_key("GPT-5.4_Pro "), "gpt54pro");
+        assert_eq!(spelling_key("gpt_5-4.pro"), "gpt54pro");
+        assert_eq!(spelling_key("Groß-Modell ẞ"), "grossmodellss");
+        assert_eq!(
+            spelling_identity("openai", "gpt-5.4"),
+            ("openai".to_owned(), "gpt54".to_owned())
+        );
+    }
+
+    #[test]
+    fn parse_validates_version_size_groups_superseded_and_duplicates() {
+        // Oversized input refused.
+        let huge = " ".repeat(262_145);
+        let err = ModelDefaultsTable::parse(&huge).unwrap_err();
+        assert_eq!(err.error_type, "ValueError");
+        assert_eq!(err.message, "model inference defaults exceed 256 KiB");
+
+        // Bad JSON refused.
+        let err = ModelDefaultsTable::parse("{bad").unwrap_err();
+        assert_eq!(err.error_type, "ValueError");
+        assert!(err.message.starts_with("invalid defaults json:"));
+
+        // Wrong contract version refused.
+        let err =
+            ModelDefaultsTable::parse(&json!({"contract_version": "v0"}).to_string()).unwrap_err();
+        assert_eq!(err.message, "invalid model inference defaults version");
+
+        // > 128 groups refused.
+        let too_many_groups: Vec<Value> = (0..129)
+            .map(|i| {
+                json!({
+                    "creator_id": "openai",
+                    "model_ids": [format!("m-{i}")],
+                    "inference_profile": sample_profile("medium"),
+                })
+            })
+            .collect();
+        let err = ModelDefaultsTable::parse(
+            &json!({
+                "contract_version": "tofu.model-inference-defaults/v1",
+                "groups": too_many_groups,
+            })
+            .to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "too many model inference default groups");
+
+        // > 8 previous_profiles refused.
+        let err = ModelDefaultsTable::parse(
+            &json!({
+                "contract_version": "tofu.model-inference-defaults/v1",
+                "groups": [{
+                    "creator_id": "openai",
+                    "model_ids": ["gpt-5"],
+                    "inference_profile": sample_profile("high"),
+                    "previous_profiles": vec![sample_profile("low"); 9],
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "too many superseded model inference profiles");
+
+        // Current profile listed in previous_profiles refused.
+        let err = ModelDefaultsTable::parse(
+            &json!({
+                "contract_version": "tofu.model-inference-defaults/v1",
+                "groups": [{
+                    "creator_id": "openai",
+                    "model_ids": ["gpt-5"],
+                    "inference_profile": sample_profile("high"),
+                    "previous_profiles": [sample_profile("high")],
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.message,
+            "current model inference default is also listed as superseded"
+        );
+
+        // Duplicate exact identity refused.
+        let err = ModelDefaultsTable::parse(
+            &json!({
+                "contract_version": "tofu.model-inference-defaults/v1",
+                "groups": [
+                    {
+                        "creator_id": "openai",
+                        "model_ids": ["gpt-5"],
+                        "inference_profile": sample_profile("medium"),
+                    },
+                    {
+                        "creator_id": "openai",
+                        "model_ids": ["gpt-5"],
+                        "inference_profile": sample_profile("high"),
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.message,
+            "duplicate or excessive model inference default identities"
+        );
+    }
+
+    #[test]
+    fn resolve_matches_exact_and_agreeing_twins_but_rejects_conflicting_twins() {
+        let table = ModelDefaultsTable::parse(
+            &json!({
+                "contract_version": "tofu.model-inference-defaults/v1",
+                "groups": [
+                    {
+                        "creator_id": "openai",
+                        "model_ids": ["gpt-5.4", "gpt_5_4"],
+                        "inference_profile": sample_profile("medium"),
+                        "previous_profiles": [sample_profile("low")],
+                    },
+                    {
+                        "creator_id": "anthropic",
+                        "model_ids": ["claude-4.5"],
+                        "inference_profile": sample_profile("medium"),
+                    },
+                    {
+                        "creator_id": "anthropic",
+                        "model_ids": ["claude-4-5"],
+                        "inference_profile": sample_profile("high"),
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Exact lookup works even when spelling twins disagree.
+        let exact_ant = table.resolve("anthropic", "claude-4.5").unwrap();
+        assert_eq!(exact_ant.profile["reasoning"]["default_effort"], "medium");
+
+        // Respelling resolves when all spelling twins share the identical profile.
+        let twin_hit = table.resolve("openai", "gpt-5-4").unwrap();
+        assert_eq!(twin_hit.profile["reasoning"]["default_effort"], "medium");
+
+        // Respelling returns None when spelling twins disagree (ambiguity refusal).
+        assert_eq!(table.resolve("anthropic", "claude_4_5"), None);
+
+        // Unknown creator returns None.
+        assert_eq!(table.resolve("google", "gpt-5.4"), None);
+    }
+
+    #[test]
+    fn apply_model_defaults_upgrades_superseded_but_preserves_owner_overrides() {
+        let table = ModelDefaultsTable::parse(
+            &json!({
+                "contract_version": "tofu.model-inference-defaults/v1",
+                "groups": [{
+                    "creator_id": "openai",
+                    "model_ids": ["gpt-5.4"],
+                    "inference_profile": sample_profile("high"),
+                    "previous_profiles": [sample_profile("low")],
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Empty model receives defaults and reports changed=true; second apply is idempotent (false).
+        let mut fresh = json!({"creator_id": "openai", "model_id": "gpt-5.4"})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(apply_model_defaults(&mut fresh, None, &table).unwrap());
+        assert_eq!(
+            fresh["inference_profile"]["reasoning"]["default_effort"],
+            "high"
+        );
+        assert!(!apply_model_defaults(&mut fresh, None, &table).unwrap());
+
+        // Superseded previous profile upgrades automatically to the new default.
+        let mut legacy = json!({
+            "creator_id": "openai",
+            "model_id": "gpt-5.4",
+            "inference_profile": sample_profile("low"),
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(apply_model_defaults(&mut legacy, None, &table).unwrap());
+        assert_eq!(
+            legacy["inference_profile"]["reasoning"]["default_effort"],
+            "high"
+        );
+
+        // Owner custom edit (medium != previous low) is preserved intact.
+        let mut custom = json!({
+            "creator_id": "openai",
+            "model_id": "gpt-5.4",
+            "inference_profile": sample_profile("medium"),
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(!apply_model_defaults(&mut custom, None, &table).unwrap());
+        assert_eq!(
+            custom["inference_profile"]["reasoning"]["default_effort"],
+            "medium"
+        );
+
+        // Baseline merges on top of table defaults when present.
+        let mut with_baseline = json!({"creator_id": "openai", "model_id": "gpt-5.4"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let baseline = json!({
+            "inference_profile": {
+                "sampling": {"min_temperature": 0.0, "max_temperature": 1.0, "temperature": 0.2}
+            }
+        });
+        assert!(apply_model_defaults(&mut with_baseline, Some(&baseline), &table).unwrap());
+        assert_eq!(
+            with_baseline["inference_profile"]["reasoning"]["default_effort"],
+            "high"
+        );
+        assert_eq!(
+            with_baseline["inference_profile"]["sampling"]["temperature"],
+            0.2
+        );
+    }
+
+    #[test]
+    fn unique_spelling_row_accepts_matching_facts_and_rejects_divergent_facts() {
+        let rows = vec![
+            json!({
+                "creator_id": "openai",
+                "model_id": "gpt-5.4",
+                "capabilities": ["chat"],
+                "context_window": 128_000,
+                "display_name": "GPT 5.4",
+            }),
+            json!({
+                "creator_id": "openai",
+                "model_id": "gpt_5_4",
+                "capabilities": ["chat"],
+                "context_window": 128_000,
+                "display_name": "Alias spelling",
+            }),
+            // Duplicate exact identity ignored (first seen wins).
+            json!({
+                "creator_id": "openai",
+                "model_id": "gpt-5.4",
+                "capabilities": ["vision"],
+                "context_window": 999_999,
+            }),
+            // Divergent official facts for anthropic twins.
+            json!({
+                "creator_id": "anthropic",
+                "model_id": "claude-4.5",
+                "capabilities": ["chat"],
+                "context_window": 200_000,
+            }),
+            json!({
+                "creator_id": "anthropic",
+                "model_id": "claude-4-5",
+                "capabilities": ["chat"],
+                "context_window": 1_000_000,
+            }),
+        ];
+        let index = index_spelling_identities(&rows);
+
+        let resolved = unique_spelling_row(&index, Some("openai"), "gpt-5-4").unwrap();
+        assert_eq!(resolved["model_id"], "gpt-5.4");
+        assert_eq!(resolved["context_window"], 128_000);
+
+        // Conflicting official facts -> None.
+        assert_eq!(
+            unique_spelling_row(&index, Some("anthropic"), "claude_4_5"),
+            None
+        );
+        // Empty/missing creator -> None.
+        assert_eq!(unique_spelling_row(&index, None, "gpt-5.4"), None);
+        assert_eq!(unique_spelling_row(&index, Some(""), "gpt-5.4"), None);
+    }
+}

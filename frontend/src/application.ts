@@ -373,7 +373,7 @@ for (const method of ['applyLogClean', 'aiCompressLog', 'previewLogClean'] as co
 }
 /* Artifacts panel lazy runtime: loaded on demand when a conversation has
  * artifacts or the user opens an artifact/library view. */
-setRuntimeService('_loadArtifactsRuntime', () => import('./runtime/artifacts-runtime.generated.js'));
+setRuntimeService('_loadArtifactsRuntime', () => import('./features/artifacts'));
 /* Async translation lazy runtime: loaded on demand when a user translates a
  * turn or receives/resumes an active translation task. */
 setRuntimeService('_loadTranslationRuntime', () => import('./runtime/translation-runtime.generated.js'));

@@ -5,6 +5,7 @@
  * Entry points: OnboardingSurface, createOnboardingController, openOnboardingSurface.
  * Dependencies: ../runtime, ./view, ../../i18n, ../../feature-registry.
  */
+import '../../styles/application/07-settings-providers-onboarding.css';
 import { t as defaultT } from '../../i18n';
 import { getFeatureBinding } from '../../feature-registry';
 import { defineSurface, type SurfaceHandle } from '../runtime';

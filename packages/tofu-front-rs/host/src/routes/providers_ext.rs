@@ -232,9 +232,8 @@ async fn decrypt_credential_secret_from_store(
         Value::String(secret_reference.clone()),
     );
     let row =
-        tokio::task::spawn_blocking(move || store.query("model_routing.secret.get", &payload))
+        crate::routes::storage_port::port_query_async(&store, "model_routing.secret.get", payload)
             .await
-            .map_err(|e| format!("secret query task failed: {e}"))?
             .map_err(|e| format!("secret lookup failed: {}", e.message))?;
     let ciphertext = row
         .as_object()

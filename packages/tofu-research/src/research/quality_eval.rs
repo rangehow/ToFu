@@ -2031,38 +2031,158 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_project_progress_heartbeat_noop() {
+    fn test_project_progress_state_transitions_clamping_and_publish_readiness() {
+        // Heartbeat does not advance revision
         let p = project_progress(&json!(null), &json!({"type": "heartbeat"}), "r1", 100);
         assert_eq!(p["revision"], 0);
-        let p2 = project_progress(
+        assert_eq!(p["artifact_ready"], false);
+
+        // Stage progress advances revision, clamps counts to [0, 200], and keeps timestamp monotonic
+        let p1 = project_progress(
             &p,
+            &json!({
+                "type": "stage_start",
+                "stage": "survey",
+                "counts": {"discovered": 350, "candidates": -5}
+            }),
+            "r1",
+            250,
+        );
+        assert_eq!(p1["revision"], 1);
+        assert_eq!(p1["stage"], "survey");
+        assert_eq!(p1["activity"], "stage_start");
+        assert_eq!(p1["last_business_progress_at"], 250);
+        assert_eq!(p1["counts"]["discovered"], 200);
+        assert_eq!(p1["counts"]["candidates"], 0);
+
+        // Publish stage completion marks artifact_ready=true; older timestamp does not regress progress clock
+        let p2 = project_progress(
+            &p1,
+            &json!({"type": "stage_done", "stage": "publish"}),
+            "r1",
+            180,
+        );
+        assert_eq!(p2["revision"], 2);
+        assert_eq!(p2["artifact_ready"], true);
+        assert_eq!(p2["last_business_progress_at"], 250);
+
+        // Final event sets quality_state=passed vs degraded and computes candidate sum
+        let p3 = project_progress(
+            &p2,
             &json!({"type": "final", "accepted": 3, "rejected": 2, "degraded": false}),
             "r1",
-            200,
+            300,
         );
-        assert_eq!(p2["revision"], 1);
-        assert_eq!(p2["counts"]["candidates"], 5);
-        assert_eq!(p2["quality_state"], "passed");
+        assert_eq!(p3["revision"], 3);
+        assert_eq!(p3["counts"]["candidates"], 5);
+        assert_eq!(p3["quality_state"], "passed");
+
+        let p4 = project_progress(
+            &p3,
+            &json!({"type": "final", "accepted": 1, "rejected": 0, "degraded": true, "blocked_reason": "quota"}),
+            "r1",
+            350,
+        );
+        assert_eq!(p4["quality_state"], "degraded");
+        assert_eq!(p4["blocked_reason"], "quota");
     }
 
     #[test]
-    fn test_verify_quote_unicode() {
+    fn test_verify_quote_unicode_and_tamper_offset_version_rejection() {
         let text = "Hello 世界 test";
         let sha = sha256_hex(text.as_bytes());
-        let card = json!({
+        let valid_card = json!({
             "arxiv_id": "2401.00001",
             "source": "parsed_text",
             "start": 6,
             "end": 8,
             "quote": "世界",
             "snapshot_sha256": sha,
+            "source_version": "v2",
+            "paper_hash": "ph-1",
         });
         let sources = json!({
             "2401.00001": {
                 "source": "parsed_text",
                 "content": text,
+                "source_version": "v2",
+                "paper_hash": "ph-1",
             }
         });
-        assert!(verify_quote(&card, &sources));
+        assert!(verify_quote(&valid_card, &sources));
+
+        // Tampered quote text rejected
+        let mut bad_quote = valid_card.clone();
+        bad_quote["quote"] = json!("世a");
+        assert!(!verify_quote(&bad_quote, &sources));
+
+        // Tampered snapshot sha256 rejected
+        let mut bad_sha = valid_card.clone();
+        bad_sha["snapshot_sha256"] = json!("0".repeat(64));
+        assert!(!verify_quote(&bad_sha, &sources));
+
+        // Out-of-bounds / negative / empty offsets rejected
+        for (start, end) in [(-1, 2), (6, 6), (8, 6), (6, 99)] {
+            let mut bad_off = valid_card.clone();
+            bad_off["start"] = json!(start);
+            bad_off["end"] = json!(end);
+            assert!(
+                !verify_quote(&bad_off, &sources),
+                "offsets ({start}, {end})"
+            );
+        }
+
+        // Wrong source kind, mismatched source_version, or mismatched paper_hash rejected
+        let mut bad_src = valid_card.clone();
+        bad_src["source"] = json!("abstract_only");
+        assert!(!verify_quote(&bad_src, &sources));
+
+        let mut bad_ver = valid_card.clone();
+        bad_ver["source_version"] = json!("v1");
+        assert!(!verify_quote(&bad_ver, &sources));
+
+        let mut bad_ph = valid_card.clone();
+        bad_ph["paper_hash"] = json!("ph-2");
+        assert!(!verify_quote(&bad_ph, &sources));
+    }
+
+    #[test]
+    fn test_entailment_reduce_gap_verdicts_and_incompleteness_flags() {
+        let base_gap = json!({"id": "gap-1", "statement": "Scaling bottleneck"});
+
+        // Contradicted closes the gap even when supported is also present
+        let contra = entailment_reduce_gap(
+            &base_gap,
+            &[
+                json!({"status": "supported"}),
+                json!({"status": "contradicted"}),
+            ],
+            0,
+            false,
+        );
+        assert_eq!(contra["entailment"], "contradicted");
+        assert_eq!(contra["status"], "closed");
+        assert_eq!(contra["low_confidence"], false);
+
+        // Supported with complete batches keeps gap open with high confidence
+        let open = entailment_reduce_gap(&base_gap, &[json!({"status": "supported"})], 0, false);
+        assert_eq!(open["entailment"], "supported");
+        assert_eq!(open["status"], "open");
+        assert_eq!(open["assessment_incomplete"], false);
+        assert_eq!(open["low_confidence"], false);
+
+        // Supported with failed batches or dropped cards downgrades status to uncertain + low_confidence
+        let degraded =
+            entailment_reduce_gap(&base_gap, &[json!({"status": "supported"})], 1, false);
+        assert_eq!(degraded["entailment"], "supported");
+        assert_eq!(degraded["status"], "uncertain");
+        assert_eq!(degraded["assessment_incomplete"], true);
+        assert_eq!(degraded["low_confidence"], true);
+
+        // No decisive assessments yields insufficient + uncertain + low_confidence
+        let insuff = entailment_reduce_gap(&base_gap, &[], 0, false);
+        assert_eq!(insuff["entailment"], "insufficient");
+        assert_eq!(insuff["status"], "uncertain");
+        assert_eq!(insuff["low_confidence"], true);
     }
 }

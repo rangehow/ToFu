@@ -464,12 +464,14 @@ mod tests {
             proxy_jump: None,
             control_persist_s: None,
         };
-        assert!(bad.validate().is_err());
+        let err = bad.validate().unwrap_err();
+        assert_eq!(err.code, codes::INVALID);
+        assert!(err.message.contains("host_key_sha256"));
         let good = SshAccess {
             host_key_sha256: "SHA256:abcdefghijklmnop".into(),
             ..bad
         };
-        assert!(good.validate().is_ok());
+        assert_eq!(good.validate(), Ok(()));
     }
 
     #[test]
@@ -485,8 +487,12 @@ mod tests {
             proxy_jump: None,
             control_persist_s: None,
         };
-        assert!(host.validate().is_err());
+        let meta_err = host.validate().unwrap_err();
+        assert_eq!(meta_err.code, codes::INVALID);
+        assert!(meta_err.message.contains("hostname or bracketed IPv6"));
         host.host = "-oProxyCommand=evil".into();
-        assert!(host.validate().is_err());
+        let dash_err = host.validate().unwrap_err();
+        assert_eq!(dash_err.code, codes::INVALID);
+        assert!(dash_err.message.contains("must not start with '-'"));
     }
 }

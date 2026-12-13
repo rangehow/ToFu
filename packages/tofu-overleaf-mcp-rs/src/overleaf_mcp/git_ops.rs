@@ -401,36 +401,166 @@ pub fn git_push_argv(payload: &Value) -> RpcResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct ScopedDir(PathBuf);
+
+    impl ScopedDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tofu-overleaf-gitops-{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir).expect("create tempdir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScopedDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).ok();
+        }
+    }
 
     #[test]
     fn validates_git_arguments_and_control_schema() {
         let proj = "a".repeat(24);
-        assert!(git_ops_validate_arguments(&json!({
-            "arguments": {
-                "project_id": proj,
-                "file_path": "main.tex",
-                "tofu_write_receipt": {"owner_user_id": 7, "request_id": "b".repeat(32)}
-            }
-        }))
-        .is_ok());
+        assert_eq!(
+            git_ops_validate_arguments(&json!({
+                "arguments": {
+                    "project_id": proj,
+                    "file_path": "main.tex",
+                    "tofu_write_receipt": {"owner_user_id": 7, "request_id": "b".repeat(32)}
+                }
+            }))
+            .unwrap(),
+            json!({"ok": true})
+        );
 
-        assert!(git_ops_validate_arguments(&json!({
+        let bad_proj = git_ops_validate_arguments(&json!({
             "arguments": {"project_id": "../bad"}
         }))
-        .is_err());
+        .unwrap_err();
+        assert_eq!(bad_proj.error_type, "WriteError");
+        assert_eq!(bad_proj.message, "write_project_invalid");
 
-        assert!(git_ops_validate_arguments(&json!({
+        let nested = git_ops_validate_arguments(&json!({
             "arguments": {"project_id": proj, "nested": {"a": 1}}
         }))
-        .is_err());
+        .unwrap_err();
+        assert_eq!(nested.error_type, "WriteError");
+        assert_eq!(nested.message, "git_arguments_invalid");
 
-        assert!(git_ops_validate_arguments(&json!({
+        let bad_ctrl = git_ops_validate_arguments(&json!({
             "arguments": {
                 "project_id": proj,
                 "tofu_write_receipt": {"owner_user_id": 0, "request_id": "b".repeat(32)}
             }
         }))
-        .is_err());
+        .unwrap_err();
+        assert_eq!(bad_ctrl.error_type, "WriteError");
+        assert_eq!(bad_ctrl.message, "git_arguments_invalid");
+
+        let long_key = git_ops_validate_arguments(&json!({
+            "arguments": {"project_id": proj, "k".repeat(129): "v"}
+        }))
+        .unwrap_err();
+        assert_eq!(long_key.message, "git_arguments_invalid");
+    }
+
+    #[test]
+    fn validates_budget_workspace_usage_request_write_and_result_reading() {
+        let tools = git_ops_tools(&json!({})).unwrap();
+        let tool_list = tools.as_array().unwrap();
+        assert!(tool_list.contains(&json!("rewrite_file")));
+        assert!(tool_list.contains(&json!("read_file")));
+
+        let valid_budget = git_ops_validate_budget(&json!({
+            "memory_bytes": 256 * 1024 * 1024,
+            "workspace_bytes": 1024 * 1024,
+            "seconds": null,
+        }))
+        .unwrap();
+        assert_eq!(
+            valid_budget["seconds"],
+            json!(file_limit("overleaf_write_seconds"))
+        );
+
+        for bad_budget in [
+            json!({"memory_bytes": 64 * 1024 * 1024, "workspace_bytes": 1024}),
+            json!({"memory_bytes": 256 * 1024 * 1024, "workspace_bytes": -1}),
+            json!({"memory_bytes": 256 * 1024 * 1024, "workspace_bytes": 1024, "seconds": 0}),
+            json!({"memory_bytes": 256 * 1024 * 1024, "workspace_bytes": 1024, "seconds": true}),
+        ] {
+            let err = git_ops_validate_budget(&bad_budget).unwrap_err();
+            assert_eq!(err.error_type, "WriteError");
+            assert_eq!(err.message, "git_budget_invalid");
+        }
+
+        let dir = ScopedDir::new("io");
+        fs::write(dir.0.join("a.tex"), b"hello").unwrap();
+        fs::write(dir.0.join("b.tex"), b"world!").unwrap();
+        let usage = git_ops_workspace_usage(&json!({
+            "root": dir.0.to_string_lossy(),
+            "maximum_files": 10,
+        }))
+        .unwrap();
+        assert_eq!(usage["count"], json!(2));
+        assert_eq!(usage["size"], json!(11));
+
+        let too_many = git_ops_workspace_usage(&json!({
+            "root": dir.0.to_string_lossy(),
+            "maximum_files": 1,
+        }))
+        .unwrap_err();
+        assert_eq!(too_many.message, "git_workspace_file_limit");
+
+        let req_path = dir.0.join("req.json");
+        let written = git_ops_write_request(&json!({
+            "path": req_path.to_string_lossy(),
+            "value": {"hello": "world"},
+            "maximum": 64,
+        }))
+        .unwrap();
+        assert_eq!(written["bytes"], json!(17));
+
+        let too_big_req = git_ops_write_request(&json!({
+            "path": dir.0.join("req2.json").to_string_lossy(),
+            "value": {"hello": "world"},
+            "maximum": 4,
+        }))
+        .unwrap_err();
+        assert_eq!(too_big_req.message, "git_request_limit");
+
+        // Read result for read tool vs error result vs invalid non-string read result.
+        let ok_res = dir.0.join("ok.json");
+        fs::write(&ok_res, br#"{"ok":true,"result":"file contents"}"#).unwrap();
+        assert_eq!(
+            git_ops_read_result(&json!({"path": ok_res.to_string_lossy(), "name": "read_file"}))
+                .unwrap(),
+            json!("file contents")
+        );
+
+        let err_res = dir.0.join("err.json");
+        fs::write(&err_res, br#"{"ok":false,"error":"git_auth_failed"}"#).unwrap();
+        assert_eq!(
+            git_ops_read_result(&json!({"path": err_res.to_string_lossy(), "name": "read_file"}))
+                .unwrap_err()
+                .message,
+            "git_auth_failed"
+        );
+
+        let bad_shape = dir.0.join("bad_shape.json");
+        fs::write(&bad_shape, br#"{"ok":true,"result":123}"#).unwrap();
+        assert_eq!(
+            git_ops_read_result(&json!({"path": bad_shape.to_string_lossy(), "name": "read_file"}))
+                .unwrap_err()
+                .message,
+            "git_result_invalid"
+        );
     }
 
     #[test]

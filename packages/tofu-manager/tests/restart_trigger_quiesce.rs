@@ -939,6 +939,31 @@ fn a_booting_record_never_shortens_a_hold_over_attempts_a_source_can_see() {
 //
 // The positive control (`a_counted_zero_front_door_releases_the_boot_hold`) keeps
 // the fix from degenerating into "never release": a measured zero still releases.
+//
+// ### Sensitivity (each revert applied alone, then restored)
+//
+// * (a) `is_booting_with_nothing_to_settle` back to
+//   `self.front_door.count().unwrap_or(0) == 0` — "could not measure" is zero
+//   again: the `500` case releases at probe 2 as `engine-not-ready`
+//   (`front_door_at_start: Unknown`, `waited_s: 0.0208` of a 0.2 s budget), and
+//   `a_front_door_answering_500_never_releases_a_boot_hold`,
+//   `a_front_door_that_accepts_and_never_answers_is_unknown_and_never_releases`
+//   and `a_2xx_body_without_an_in_flight_integer_is_unknown_not_zero` all fail
+//   (18 passed / 3 failed).
+// * (b) `FrontDoorProof::proves_nothing_in_flight` back to
+//   `matches!(self, Counted(0))` — a refusal no longer proves anything: the
+//   unbound-port worker wedges its whole budget (`outcome: "deadline-unobserved"`,
+//   `probes: 21`, `front_door_at_start: Refused`) and
+//   `an_unbound_front_door_is_refused_and_releases_the_boot_hold` plus
+//   `a_booting_engine_is_released_under_a_name_that_says_nothing_could_be_settled`
+//   fail (19 passed / 2 failed).
+// * (c) `observe_front_door`'s missing-key arm back to
+//   `unwrap_or(FrontDoorProof::Counted(0))` — a `2xx` `{}` is a measured zero
+//   again: `a_2xx_body_without_an_in_flight_integer_is_unknown_not_zero` fails
+//   with `left: Counted(0) right: Unknown` (20 passed / 1 failed).
+//
+// All three are single-line reverts of the fix, and each one makes its own test
+// fail while the rest stay green — the change is load-bearing, not decoration.
 
 /// (12) The audit's shape (ii). A front door answering `500` is up and failing;
 /// its body's `in_flight:3` is not a measurement, and its real count may be above

@@ -1584,3 +1584,121 @@ fn parse_stages_arg(payload: &Value) -> ProjectResult<BTreeMap<u32, (String, Str
     }
     Ok(stages)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_op_routes_core_workspace_and_dispatch_ops_and_rejects_unknown_or_invalid() {
+        let mut state = RpcState::new();
+
+        // Core version endpoint
+        let ver = dispatch_op(&mut state, "version", &json!({})).unwrap();
+        assert_eq!(ver["crate"], "tofu-project");
+        assert_eq!(ver["engine"], "pure-rust");
+        assert_eq!(ver["libpython"], false);
+
+        // Stateful glob_compile -> glob_match -> glob_grep_includes
+        let compiled = dispatch_op(
+            &mut state,
+            "glob_compile",
+            &json!({"glob": "*.rs", "case_sensitive": true}),
+        )
+        .unwrap();
+        let handle = compiled["handle"].as_u64().unwrap();
+        assert_eq!(compiled["name_only"], true);
+        assert_eq!(
+            dispatch_op(
+                &mut state,
+                "glob_match",
+                &json!({"handle": handle, "path": "src/lib.rs"})
+            )
+            .unwrap(),
+            json!(true)
+        );
+        assert_eq!(
+            dispatch_op(
+                &mut state,
+                "glob_match",
+                &json!({"handle": handle, "path": "src/LIB.RS"})
+            )
+            .unwrap(),
+            json!(false)
+        );
+        let inc = dispatch_op(
+            &mut state,
+            "glob_grep_includes",
+            &json!({"handle": handle, "argv_budget": 1024}),
+        )
+        .unwrap();
+        assert_eq!(inc, json!(["*.rs"]));
+
+        // Workspace ops routing (rpc/workspace_ops.rs)
+        let diff = dispatch_op(
+            &mut state,
+            "ops_compute_diff",
+            &json!({
+                "content": "fn a() {}\n",
+                "rel_path": "src/lib.rs",
+                "search": "fn a()",
+                "replace": "fn b()",
+                "replace_all": false
+            }),
+        )
+        .unwrap();
+        assert_eq!(diff["ok"], true, "{diff}");
+
+        // Dispatch ops routing (rpc/dispatch.rs)
+        let rel = dispatch_op(
+            &mut state,
+            "pd_scope_relative",
+            &json!({"path": "packages/tofu-project/src/lib.rs", "project_grant": false}),
+        )
+        .unwrap();
+        assert_eq!(rel, json!("packages/tofu-project/src/lib.rs"));
+
+        let counts = dispatch_op(
+            &mut state,
+            "pd_acc_counts",
+            &json!({"checks_len": 2, "results": [{"check": 1, "verdict": "met"}]}),
+        )
+        .unwrap();
+        assert_eq!(counts, json!({"met": 1, "unmet": 0, "unknown": 1}));
+
+        // Unknown op returns exact ProjectError::Value
+        let unknown = dispatch_op(&mut state, "no_such_op", &json!({})).unwrap_err();
+        assert_eq!(
+            unknown,
+            ProjectError::Value("unknown tofu-project op: no_such_op".into())
+        );
+
+        // Missing required parameter across all three dispatch tables returns exact Value error
+        let missing_core = dispatch_op(&mut state, "glob_compile", &json!({})).unwrap_err();
+        assert_eq!(
+            missing_core,
+            ProjectError::Value("missing string field glob".into())
+        );
+        let missing_ws = dispatch_op(&mut state, "ops_compute_diff", &json!({})).unwrap_err();
+        assert_eq!(
+            missing_ws,
+            ProjectError::Value("missing string field content".into())
+        );
+        let missing_pd = dispatch_op(&mut state, "pd_acc_judged", &json!({})).unwrap_err();
+        assert_eq!(
+            missing_pd,
+            ProjectError::Value("missing string field decision".into())
+        );
+        // Invalid base64 rejected cleanly
+        let bad_b64 = dispatch_op(
+            &mut state,
+            "glob_match",
+            &json!({"handle": handle, "path_b64": "!!!not-base64!!!"}),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(bad_b64, ProjectError::Value(ref msg) if msg.contains("invalid base64")),
+            "{bad_b64:?}"
+        );
+    }
+}

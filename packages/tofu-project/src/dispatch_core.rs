@@ -1612,8 +1612,18 @@ mod tests {
             scope_relative(&json!("lib/foo.py"), false).unwrap(),
             "lib/foo.py"
         );
-        assert!(scope_relative(&json!("data/db.sqlite"), true).is_err());
-        assert!(scope_relative(&json!("pkg/target/out.py"), false).is_err());
+        let runtime_err = scope_relative(&json!("data/db.sqlite"), true)
+            .expect_err("root runtime tree must be refused");
+        assert!(
+            matches!(runtime_err, ProjectError::Value(ref msg) if msg.contains("runtime tree 'data/'")),
+            "unexpected error: {runtime_err:?}"
+        );
+        let build_err = scope_relative(&json!("pkg/target/out.py"), false)
+            .expect_err("build output tree without project grant must be refused");
+        assert!(
+            matches!(build_err, ProjectError::Value(ref msg) if msg.contains("target")),
+            "unexpected error: {build_err:?}"
+        );
         assert_eq!(
             scope_relative(&json!("pkg/target/out.py"), true).unwrap(),
             "pkg/target/out.py"

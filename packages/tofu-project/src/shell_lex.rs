@@ -1824,3 +1824,126 @@ pub fn dedupe_order(items: impl IntoIterator<Item = String>) -> Vec<String> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn shell_words_removed_quotes_and_mask_quoted_literals_preserve_boundaries() {
+        assert_eq!(removed_quotes("'hello world'").unwrap(), "hello world");
+        assert_eq!(removed_quotes("\"a\\\"b\"").unwrap(), "a\"b");
+        assert_eq!(removed_quotes("a\\ b").unwrap(), "a b");
+        assert!(matches!(
+            removed_quotes("'unterminated"),
+            Err(ProjectError::Value(ref msg)) if !msg.is_empty()
+        ));
+
+        let words = shell_words("echo 'a | b' > out.txt", true, true).unwrap();
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, vec!["echo", "a | b", ">", "out.txt"]);
+
+        let masked = mask_quoted_literals("echo 'a | b > c' && ls");
+        assert_eq!(
+            masked.chars().count(),
+            "echo 'a | b > c' && ls".chars().count()
+        );
+        assert!(!masked.contains('|'));
+        assert!(!masked.contains('>'));
+        assert!(masked.contains("&& ls"));
+
+        // Quoted pipe is not split; unquoted pipeline operators split cleanly
+        let segs = split_pipeline("echo 'a | b' | grep a && wc -l");
+        assert_eq!(segs, vec!["echo 'a | b'", "grep a", "wc -l"]);
+    }
+
+    #[test]
+    fn substitutions_dynamic_kinds_and_output_targets_are_extracted_precisely() {
+        let bodies =
+            command_substitution_bodies("echo $(git rev-parse HEAD) `pwd`", false).unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0].2, "git rev-parse HEAD");
+        assert_eq!(bodies[1].2, "pwd");
+
+        assert!(command_segment_executes_substitution("echo $(date)"));
+        assert!(!command_segment_executes_substitution("echo '$(date)'"));
+
+        let dyn_kinds = command_segment_dynamic_kinds("cat <<'EOF' | grep $(x)\nhi\nEOF");
+        assert!(dyn_kinds.contains("heredoc"), "{dyn_kinds:?}");
+        assert!(dyn_kinds.contains("substitution"), "{dyn_kinds:?}");
+        assert!(dyn_kinds.contains("control"), "{dyn_kinds:?}");
+
+        assert!(has_unquoted_shell_metachars("a && b"));
+        assert!(!has_unquoted_shell_metachars("echo 'a && b'"));
+
+        let out = command_segment_output_targets("echo hi > a.txt 2>> err.log");
+        assert!(out.complete);
+        assert_eq!(out.words, vec!["echo", "hi"]);
+        assert_eq!(out.targets, vec!["a.txt", "err.log"]);
+
+        let discard = command_segment_discardable_redirect_split("git status 2>/dev/null");
+        assert_eq!(
+            discard,
+            Some(("git status".to_owned(), "2>/dev/null".to_owned()))
+        );
+    }
+
+    #[test]
+    fn wrappers_env_and_shell_bindings_substitution_behave_consistently() {
+        assert_eq!(
+            privilege_wrapper_parse(&vec_s(&["sudo", "-u", "root", "git", "status"]), true),
+            Some((3, 3))
+        );
+        assert_eq!(
+            privilege_wrapper_parse(
+                &vec_s(&["sudo", "-u", "root", "FOO=1", "git", "status"]),
+                true
+            ),
+            Some((3, 4))
+        );
+        assert_eq!(
+            env_operand(&vec_s(&["env", "-u", "FOO", "BAR=1", "cargo", "test"]), 0),
+            Some(4)
+        );
+        assert_eq!(
+            unwrap_process_wrappers(&vec_s(&["timeout", "10", "nice", "-n", "5", "ls", "-la"])),
+            vec_s(&["ls", "-la"])
+        );
+        assert_eq!(
+            unwrap_command_parts(&vec_s(&["sudo", "-u", "root", "git", "diff"])),
+            vec_s(&["git", "diff"])
+        );
+        assert_eq!(
+            unwrap_command_parts(&vec_s(&["sudo", "env", "A=1", "git", "diff"])),
+            vec_s(&["env", "A=1", "git", "diff"])
+        );
+
+        let mut bindings = BTreeMap::new();
+        bindings = shell_bindings_after("DIR=packages/tofu-project", &bindings);
+        assert_eq!(
+            bindings.get("DIR").map(String::as_str),
+            Some("packages/tofu-project")
+        );
+        bindings = shell_bindings_after("export SUB=$DIR/src", &bindings);
+        assert_eq!(
+            bindings.get("SUB").map(String::as_str),
+            Some("packages/tofu-project/src")
+        );
+        assert_eq!(
+            substitute_shell_bindings("ls \"$SUB\" '$SUB'", &bindings),
+            "ls \"packages/tofu-project/src\" '$SUB'"
+        );
+        bindings = shell_bindings_after("unset DIR", &bindings);
+        assert!(!bindings.contains_key("DIR"));
+        assert!(bindings.contains_key("SUB"));
+
+        assert_eq!(
+            dedupe_order(["b", "a", "b", "c", "a"].into_iter().map(String::from)),
+            vec_s(&["b", "a", "c"])
+        );
+    }
+}

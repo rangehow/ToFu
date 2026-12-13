@@ -468,7 +468,14 @@ mod tests {
 
     #[test]
     fn rejects_non_http_urls_and_missing_keys() {
-        assert!(build_provider_request("tavily", "q", 5, "", false, "").is_err());
+        assert_eq!(
+            build_provider_request("tavily", "q", 5, "", false, "").unwrap_err(),
+            "missing API key for provider tavily"
+        );
+        assert_eq!(
+            build_provider_request("nonexistent", "q", 5, "", false, "k").unwrap_err(),
+            "unsupported BYOK search provider: nonexistent"
+        );
         let rows = parse_provider_response(
             "serper",
             r#"{"organic":[{"title":"Bad","link":"javascript:alert(1)","snippet":"x"}]}"#,

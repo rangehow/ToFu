@@ -460,10 +460,22 @@ mod tests {
 
     #[test]
     fn origin_validation_rejects_paths_and_credentials() {
-        assert!(validate_origin_url("http://user:pass@localhost:15000").is_err());
-        assert!(validate_origin_url("http://localhost:15000/api").is_err());
-        assert!(validate_origin_url("http://localhost:15000?a=1").is_err());
-        assert!(validate_origin_url("ftp://localhost:15000").is_err());
+        assert_eq!(
+            validate_origin_url("http://user:pass@localhost:15000").unwrap_err(),
+            "login base URL must not contain credentials, a query, or a fragment"
+        );
+        assert_eq!(
+            validate_origin_url("http://localhost:15000/api").unwrap_err(),
+            "login base URL must not contain a path"
+        );
+        assert_eq!(
+            validate_origin_url("http://localhost:15000?a=1").unwrap_err(),
+            "login base URL must not contain credentials, a query, or a fragment"
+        );
+        assert_eq!(
+            validate_origin_url("ftp://localhost:15000").unwrap_err(),
+            "login base URL must be an http(s) origin"
+        );
         assert_eq!(
             validate_origin_url("https://tofu.example.com:8443/").unwrap(),
             "https://tofu.example.com:8443"

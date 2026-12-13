@@ -35729,7 +35729,7 @@ paths:
         required: false
         schema:
           type: string
-          enum: [all, nodes, compute, network, storage, subscriptions]
+          enum: [all, nodes, compute, storage, knowledge, network, subscriptions]
       - name: q
         in: query
         required: false
@@ -35908,6 +35908,65 @@ paths:
       security:
       - bearerAuth: []
       x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/hub/discover:
+    get:
+      operationId: resources_hub_discover
+      tags:
+      - capabilities
+      summary: Discover locally available runtimes, inference servers, AList/rclone remotes, and cloud-drive sync folders
+      description: Read-only environment probe that surfaces opt-in resource candidates without auto-granting access or reading credentials.
+      parameters: []
+      responses:
+        '200':
+          description: Discovered local resource candidates
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/hub/probe-all:
+    post:
+      operationId: resources_hub_probe_all
+      tags:
+      - capabilities
+      summary: Concurrently probe connectivity, account health, and storage quotas across all enabled custom resources
+      parameters: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Batch probe summary and refreshed items
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
   /api/v4/resources/hub/items/{item_id}/probe:
     post:
       operationId: resources_hub_items_probe
@@ -35923,6 +35982,126 @@ paths:
       responses:
         '200':
           description: Updated resource item with probe snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/hub/items/{item_id}/files:
+    get:
+      operationId: resources_hub_items_files_list
+      tags:
+      - capabilities
+      summary: List or search files inside a connected native cloud drive (Baidu, Quark, Aliyun, 123Pan, AList, WebDAV, S3/OSS, OneDrive, Dropbox) or mounted directory
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: path
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: Cloud drive directory listing or search results
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/hub/items/{item_id}/files/read:
+    post:
+      operationId: resources_hub_items_files_read
+      tags:
+      - capabilities
+      summary: Read or preview a file inside a connected cloud drive or mounted storage resource
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: File metadata and bounded UTF-8 text preview
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/hub/items/{item_id}/files/write:
+    post:
+      operationId: resources_hub_items_files_write
+      tags:
+      - capabilities
+      summary: Write a file or create a folder inside a writable cloud drive or mounted storage resource
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Write or mkdir confirmation receipt
           content:
             application/json:
               schema:
@@ -57998,6 +58177,91 @@ paths:
         them
       description: ''
       parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/router/office/payroll:
+    get:
+      operationId: api_v1_router_v4_router_office_payroll_read_get
+      tags:
+      - router
+      summary: Read the owner's real daily project & staff payroll breakdown for the office
+      description: ''
+      parameters:
+      - name: date
+        in: query
+        required: false
+        schema:
+          type: string
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
       responses:
         '200':
           description: OK

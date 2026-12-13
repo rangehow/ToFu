@@ -19,6 +19,8 @@ pub mod host;
 pub mod host_cli;
 pub mod launcher;
 #[cfg(feature = "native-network")]
+mod managed_cloud_drive;
+#[cfg(feature = "native-network")]
 mod managed_colab;
 #[cfg(feature = "native-network")]
 mod managed_gdrive;

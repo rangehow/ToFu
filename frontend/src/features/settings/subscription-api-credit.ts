@@ -56,6 +56,12 @@ function cleanLabel(value: string): string {
   return value.replace(/[\p{Cc}\p{Bidi_Control}]/gu, '').trim();
 }
 
+function compactKeyHint(hint: string): string {
+  const clean = hint.trim();
+  if (clean.length <= 20) return clean;
+  return `${clean.slice(0, 8)}…${clean.slice(-6)}`;
+}
+
 function notifyModelRoutingChanged(): void {
   const registry = featureRegistry as unknown as {
     _loadModelRoutingAuthority?: (preserveDraft?: boolean) => Promise<unknown>;
@@ -129,6 +135,10 @@ export function mountSubscriptionApiCredit(
   actions.className = 'oauth-credit-actions';
   header.append(headingGroup, actions);
 
+  const explainer = doc.createElement('p');
+  explainer.className = 'oauth-credit-explainer';
+  explainer.textContent = t('settings.subscriptionApiCreditDesc');
+
   const notice = doc.createElement('p');
   notice.className = 'oauth-credit-notice';
   notice.setAttribute('role', 'status');
@@ -139,7 +149,7 @@ export function mountSubscriptionApiCredit(
   const list = doc.createElement('div');
   list.className = 'oauth-credit-list';
 
-  card.append(header, notice, formHost, list);
+  card.append(header, explainer, notice, formHost, list);
   root.replaceChildren(card);
 
   function setStatus(message: string, tone: 'neutral' | 'error' = 'neutral') {
@@ -365,7 +375,8 @@ export function mountSubscriptionApiCredit(
     if (row.key_hint) {
       const hint = doc.createElement('code');
       hint.className = 'oauth-credit-row-code';
-      hint.textContent = row.key_hint;
+      hint.textContent = compactKeyHint(row.key_hint);
+      hint.title = row.key_hint;
       main.append(hint);
     }
 

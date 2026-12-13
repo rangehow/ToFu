@@ -532,4 +532,208 @@ mod tests {
         assert!(!incomplete);
         assert_eq!(messages, Some(vec![m0, m1]));
     }
+
+    #[test]
+    fn rejects_unsupported_formats_corrupt_deltas_missing_tools_and_restores_lineage() {
+        let mut replay = SnapshotRebuilder::default();
+        // Non-snapshot event returns None.
+        assert_eq!(replay.rebuild("other_event", &Map::new()), None);
+
+        // Establish baseline with two messages and context lineage sources.
+        let m0 = json!({"role": "user", "content": "u0"});
+        let m1 = json!({"role": "assistant", "content": "a0"});
+        let s0 = json!({"id": "src-0", "kind": "file"});
+        let s1 = json!({"id": "src-1", "kind": "memory"});
+        let full = json!({
+            "turn": "t1",
+            "messages": [m0.clone(), m1.clone()],
+            "contextLineage": {"stage": "pre", "sources": [s0.clone()]}
+        });
+        let r0 = replay
+            .rebuild(SNAPSHOT_TYPE, full.as_object().unwrap())
+            .unwrap();
+        assert_eq!(r0["contextLineage"]["sources"], json!([s0.clone()]));
+
+        // Valid context lineage delta v1 appends s1.
+        let lph = short_list_prefix_hash(std::slice::from_ref(&s0), 1);
+        let wire_proj = json!({
+            "turn": "t1",
+            "contextLineage": {
+                "stage": "pre",
+                "sourceDeltaVersion": 1,
+                "prefixLen": 0,
+                "prefixHash": short_list_prefix_hash(&[], 0),
+                "sourceCount": 1,
+                "newSources": [s0.clone()]
+            }
+        });
+        let wp = replay
+            .rebuild(WIRE_PROJECTION_TYPE, wire_proj.as_object().unwrap())
+            .unwrap();
+        assert_eq!(wp["contextLineage"]["sources"], json!([s0.clone()]));
+        assert!(!wp["contextLineage"]
+            .as_object()
+            .unwrap()
+            .contains_key("degraded"));
+
+        // Corrupt lineage deltas fail with specific degradedReason.
+        for (mut cl, expected_reason) in [
+            (
+                json!({"stage": "pre", "sourceDeltaVersion": 99, "prefixLen": 0, "sourceCount": 0}),
+                "unsupported context source delta version",
+            ),
+            (
+                json!({"stage": "pre", "sourceDeltaVersion": 1, "prefixLen": 5, "sourceCount": 5}),
+                "context source baseline missing or invalid",
+            ),
+            (
+                json!({"stage": "pre", "sourceDeltaVersion": 1, "prefixLen": 1, "prefixHash": "bad", "sourceCount": 1}),
+                "context source prefix hash mismatch",
+            ),
+            (
+                json!({"stage": "pre", "sourceDeltaVersion": 1, "prefixLen": 1, "prefixHash": lph, "newSources": ["not-obj"], "sourceCount": 2}),
+                "invalid context source tail",
+            ),
+            (
+                json!({"stage": "pre", "sourceDeltaVersion": 1, "prefixLen": 1, "prefixHash": lph, "newSources": [s1.clone()], "sourceCount": 99}),
+                "context source count mismatch",
+            ),
+        ] {
+            // Re-seed clean source baseline before each negative check.
+            replay
+                .rebuild(
+                    WIRE_PROJECTION_TYPE,
+                    json!({"turn": "t1", "contextLineage": {"stage": "pre", "sources": [s0.clone()]}})
+                        .as_object()
+                        .unwrap(),
+                )
+                .unwrap();
+            let out = replay
+                .rebuild(
+                    WIRE_PROJECTION_TYPE,
+                    json!({"turn": "t1", "contextLineage": cl.take()})
+                        .as_object()
+                        .unwrap(),
+                )
+                .unwrap();
+            assert_eq!(out["contextLineage"]["degraded"], true);
+            assert_eq!(out["contextLineage"]["degradedReason"], expected_reason);
+        }
+
+        // Unsupported snapshotDeltaVersion, prefixLen > base, messageCount mismatch, missing toolsHash, toolsRef.
+        let reseed = |r: &mut SnapshotRebuilder| {
+            r.rebuild(SNAPSHOT_TYPE, full.as_object().unwrap()).unwrap();
+        };
+
+        reseed(&mut replay);
+        let bad_ver = replay
+            .rebuild(
+                SNAPSHOT_TYPE,
+                json!({"turn": "t1", "snapshotDeltaVersion": 99, "prefixLen": 1, "newMessages": []})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(bad_ver["degraded"], true);
+        assert!(bad_ver["degradedReason"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported snapshot delta version 99"));
+
+        reseed(&mut replay);
+        let over_prefix = replay
+            .rebuild(
+                SNAPSHOT_TYPE,
+                json!({"turn": "t1", "snapshotDeltaVersion": 2, "prefixLen": 10, "newMessages": []})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(over_prefix["degraded"], true);
+        assert!(over_prefix["degradedReason"]
+            .as_str()
+            .unwrap()
+            .contains("claims a 10-message shared prefix"));
+
+        reseed(&mut replay);
+        let bad_count = replay
+            .rebuild(
+                SNAPSHOT_TYPE,
+                json!({
+                    "turn": "t1",
+                    "snapshotDeltaVersion": 2,
+                    "prefixLen": 2,
+                    "prefixHash": short_list_prefix_hash(&[m0.clone(), m1.clone()], 2),
+                    "messageCount": 5,
+                    "newMessages": []
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(bad_count["degraded"], true);
+        assert_eq!(
+            bad_count["degradedReason"],
+            "rebuilt 2 message(s) but the row recorded 5"
+        );
+
+        reseed(&mut replay);
+        let missing_tools = replay
+            .rebuild(
+                SNAPSHOT_TYPE,
+                json!({
+                    "turn": "t1",
+                    "snapshotDeltaVersion": 2,
+                    "prefixLen": 1,
+                    "prefixHash": short_list_prefix_hash(std::slice::from_ref(&m0), 1),
+                    "messageCount": 1,
+                    "newMessages": [],
+                    "toolsHash": "deadbeef00000000"
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(missing_tools["degraded"], true);
+        assert_eq!(missing_tools["tools"], json!([]));
+        assert_eq!(
+            missing_tools["degradedReason"],
+            "the row carrying tools hash deadbeef00000000 is missing"
+        );
+
+        reseed(&mut replay);
+        let ref_degraded = replay
+            .rebuild(
+                SNAPSHOT_TYPE,
+                json!({"turn": "t1", "toolsRef": "ext://1"})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(ref_degraded["degraded"], true);
+        assert_eq!(
+            ref_degraded["degradedReason"],
+            "Unsupported snapshot reference or delta format"
+        );
+
+        // Legacy v1 delta with deltaMessages recovers and advances baseline.
+        reseed(&mut replay);
+        let legacy = replay
+            .rebuild(
+                SNAPSHOT_TYPE,
+                json!({
+                    "turn": "t1",
+                    "prefixLen": 1,
+                    "deltaMessages": [{"role": "assistant", "content": "v1-reply"}]
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(!legacy.contains_key("degraded"));
+        assert_eq!(
+            legacy["messages"],
+            json!([m0, {"role": "assistant", "content": "v1-reply"}])
+        );
+    }
 }

@@ -26,7 +26,6 @@ use super::fs_ops::{resolve_confined_path, workspace_relative_display};
 use super::repo_map::extract_file_definitions;
 use super::search::tool_grep_search;
 
-const MAX_ACTIVE_LSP_SESSIONS: usize = 6;
 const LSP_REQUEST_TIMEOUT: Duration = Duration::from_millis(1800);
 const LSP_DIAGNOSTIC_WAIT: Duration = Duration::from_millis(450);
 
@@ -93,7 +92,7 @@ struct LspSharedState {
 }
 
 struct LspSession {
-    stdin: Mutex<ChildStdin>,
+    stdin: Arc<Mutex<ChildStdin>>,
     child: Mutex<Child>,
     next_id: AtomicI64,
     doc_versions: Mutex<HashMap<String, i64>>,
@@ -101,9 +100,66 @@ struct LspSession {
     initialized: Mutex<bool>,
 }
 
+fn write_lsp_frame(stdin: &Mutex<ChildStdin>, msg: &Value) -> Result<(), String> {
+    let body = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
+    let header = format!("Content-Length: {}\r\n\r\n", body.len());
+    let mut guard = stdin
+        .lock()
+        .map_err(|_| "LSP stdin lock poisoned".to_owned())?;
+    guard
+        .write_all(header.as_bytes())
+        .and_then(|_| guard.write_all(&body))
+        .and_then(|_| guard.flush())
+        .map_err(|e| format!("LSP write failed: {e}"))
+}
+
+fn build_server_request_reply(method: &str, params: Option<&Value>, id: Value) -> Value {
+    match method {
+        "workspace/configuration" => {
+            let count = params
+                .and_then(|p| p.get("items"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": vec![Value::Null; count],
+            })
+        }
+        "client/registerCapability"
+        | "client/unregisterCapability"
+        | "window/workDoneProgress/create"
+        | "workspace/semanticTokens/refresh"
+        | "workspace/codeLens/refresh"
+        | "workspace/inlayHint/refresh"
+        | "workspace/diagnostic/refresh" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": Value::Null,
+        }),
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not found: {method}"),
+            }
+        }),
+    }
+}
+
 impl LspSession {
     fn spawn(workspace: &Path, lang: LspLang) -> Result<Arc<Self>, String> {
         let (bin, args) = lang.server_command();
+        Self::spawn_command(workspace, bin, args, lang.language_id())
+    }
+
+    fn spawn_command(
+        workspace: &Path,
+        bin: &str,
+        args: &[&str],
+        lang_id: &str,
+    ) -> Result<Arc<Self>, String> {
         let mut child = Command::new(bin)
             .args(args)
             .current_dir(workspace)
@@ -121,6 +177,7 @@ impl LspSession {
             .take()
             .ok_or_else(|| format!("{bin} stdout unavailable"))?;
 
+        let stdin = Arc::new(Mutex::new(stdin));
         let state = Arc::new((
             Mutex::new(LspSharedState {
                 pending: HashMap::new(),
@@ -131,13 +188,14 @@ impl LspSession {
             Condvar::new(),
         ));
         let reader_state = Arc::clone(&state);
+        let reader_stdin = Arc::clone(&stdin);
         thread::Builder::new()
-            .name(format!("tofu-lsp-{}", lang.language_id()))
-            .spawn(move || read_lsp_loop(stdout, reader_state))
+            .name(format!("tofu-lsp-{lang_id}"))
+            .spawn(move || read_lsp_loop(stdout, reader_stdin, reader_state))
             .map_err(|e| format!("failed spawning LSP reader thread: {e}"))?;
 
         let session = Arc::new(Self {
-            stdin: Mutex::new(stdin),
+            stdin,
             child: Mutex::new(child),
             next_id: AtomicI64::new(1),
             doc_versions: Mutex::new(HashMap::new()),
@@ -149,17 +207,7 @@ impl LspSession {
     }
 
     fn send_json(&self, msg: &Value) -> Result<(), String> {
-        let body = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
-        let header = format!("Content-Length: {}\r\n\r\n", body.len());
-        let mut stdin = self
-            .stdin
-            .lock()
-            .map_err(|_| "LSP stdin lock poisoned".to_owned())?;
-        stdin
-            .write_all(header.as_bytes())
-            .and_then(|_| stdin.write_all(&body))
-            .and_then(|_| stdin.flush())
-            .map_err(|e| format!("LSP write failed: {e}"))
+        write_lsp_frame(&self.stdin, msg)
     }
 
     fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
@@ -261,6 +309,13 @@ impl LspSession {
                     }
                 }),
             )?;
+            let _ = self.notify(
+                "textDocument/didSave",
+                json!({
+                    "textDocument": {"uri": uri},
+                    "text": text,
+                }),
+            );
         }
         Ok(uri)
     }
@@ -308,7 +363,11 @@ impl Drop for LspSession {
     }
 }
 
-fn read_lsp_loop(stdout: std::process::ChildStdout, state: Arc<(Mutex<LspSharedState>, Condvar)>) {
+fn read_lsp_loop(
+    stdout: std::process::ChildStdout,
+    stdin: Arc<Mutex<ChildStdin>>,
+    state: Arc<(Mutex<LspSharedState>, Condvar)>,
+) {
     let mut reader = BufReader::new(stdout);
     loop {
         let mut content_length: Option<usize> = None;
@@ -349,14 +408,25 @@ fn read_lsp_loop(stdout: std::process::ChildStdout, state: Arc<(Mutex<LspSharedS
         let Ok(msg) = serde_json::from_slice::<Value>(&buf) else {
             continue;
         };
+        let method = msg.get("method").and_then(Value::as_str);
+        let has_id = msg.get("id").is_some_and(|v| !v.is_null());
+        if let (Some(method), true) = (method, has_id) {
+            // Server-initiated JSON-RPC request: answer cleanly without holding
+            // `state` lock and NEVER route into `guard.pending` (which would
+            // collide with client-issued request IDs).
+            let req_id = msg.get("id").cloned().unwrap_or(Value::Null);
+            let reply = build_server_request_reply(method, msg.get("params"), req_id);
+            let _ = write_lsp_frame(&stdin, &reply);
+            continue;
+        }
         let (lock, cv) = &*state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(id) = msg.get("id").and_then(Value::as_i64) {
-            guard.pending.insert(id, msg);
-            cv.notify_all();
-        } else if msg.get("method").and_then(Value::as_str)
-            == Some("textDocument/publishDiagnostics")
-        {
+        if method.is_none() {
+            if let Some(id) = msg.get("id").and_then(Value::as_i64) {
+                guard.pending.insert(id, msg);
+                cv.notify_all();
+            }
+        } else if method == Some("textDocument/publishDiagnostics") {
             if let Some(params) = msg.get("params") {
                 if let Some(uri) = params.get("uri").and_then(Value::as_str) {
                     let mut parsed = Vec::new();
@@ -426,37 +496,166 @@ fn file_uri_to_rel(canonical_root: &Path, uri: &str) -> String {
     workspace_relative_display(canonical_root, path)
 }
 
-fn lsp_pool() -> &'static Mutex<HashMap<(PathBuf, LspLang), Arc<LspSession>>> {
-    static POOL: OnceLock<Mutex<HashMap<(PathBuf, LspLang), Arc<LspSession>>>> = OnceLock::new();
+type SpawnWaiter = Arc<(Mutex<Option<Option<Arc<LspSession>>>>, Condvar)>;
+
+enum PoolSlot {
+    Spawning(SpawnWaiter),
+    Ready(Arc<LspSession>),
+}
+
+fn lsp_pool() -> &'static Mutex<HashMap<(PathBuf, LspLang), PoolSlot>> {
+    static POOL: OnceLock<Mutex<HashMap<(PathBuf, LspLang), PoolSlot>>> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct SpawnFlightGuard {
+    key: (PathBuf, LspLang),
+    waiter: SpawnWaiter,
+    completed: bool,
+}
+
+impl Drop for SpawnFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            if let Ok(mut pool) = lsp_pool().lock() {
+                if matches!(pool.get(&self.key), Some(PoolSlot::Spawning(w)) if Arc::ptr_eq(w, &self.waiter))
+                {
+                    pool.remove(&self.key);
+                }
+            }
+            let (lock, cv) = &*self.waiter;
+            if let Ok(mut guard) = lock.lock() {
+                if guard.is_none() {
+                    *guard = Some(None);
+                }
+                cv.notify_all();
+            }
+        }
+    }
 }
 
 fn get_warm_session(canonical_root: &Path, lang: LspLang) -> Option<Arc<LspSession>> {
     let mut pool = lsp_pool().lock().ok()?;
     let key = (canonical_root.to_path_buf(), lang);
-    if let Some(sess) = pool.get(&key) {
-        if !sess.is_closed() {
-            return Some(Arc::clone(sess));
+    match pool.get(&key) {
+        Some(PoolSlot::Ready(sess)) if !sess.is_closed() => Some(Arc::clone(sess)),
+        Some(PoolSlot::Ready(_)) => {
+            pool.remove(&key);
+            None
         }
-        pool.remove(&key);
+        Some(PoolSlot::Spawning(_)) | None => None,
     }
-    None
 }
 
 fn get_or_spawn_session(canonical_root: &Path, lang: LspLang) -> Option<Arc<LspSession>> {
-    if let Some(warm) = get_warm_session(canonical_root, lang) {
-        return Some(warm);
-    }
-    let spawned = LspSession::spawn(canonical_root, lang).ok()?;
-    if let Ok(mut pool) = lsp_pool().lock() {
-        if pool.len() >= MAX_ACTIVE_LSP_SESSIONS {
-            if let Some(first_key) = pool.keys().next().cloned() {
-                pool.remove(&first_key);
+    let key = (canonical_root.to_path_buf(), lang);
+    let waiter_to_join: Option<SpawnWaiter>;
+    let my_waiter: SpawnWaiter;
+    {
+        let mut pool = lsp_pool().lock().ok()?;
+        match pool.get(&key) {
+            Some(PoolSlot::Ready(sess)) if !sess.is_closed() => {
+                return Some(Arc::clone(sess));
+            }
+            Some(PoolSlot::Spawning(existing)) => {
+                waiter_to_join = Some(Arc::clone(existing));
+                my_waiter = Arc::clone(existing);
+            }
+            Some(PoolSlot::Ready(_)) | None => {
+                waiter_to_join = None;
+                my_waiter = Arc::new((Mutex::new(None), Condvar::new()));
+                pool.insert(key.clone(), PoolSlot::Spawning(Arc::clone(&my_waiter)));
             }
         }
-        pool.insert((canonical_root.to_path_buf(), lang), Arc::clone(&spawned));
     }
-    Some(spawned)
+    if let Some(waiter) = waiter_to_join {
+        let (lock, cv) = &*waiter;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        return guard.as_ref().and_then(|res| res.clone());
+    }
+
+    let mut flight = SpawnFlightGuard {
+        key: key.clone(),
+        waiter: Arc::clone(&my_waiter),
+        completed: false,
+    };
+    let spawned = LspSession::spawn(canonical_root, lang).ok();
+    if let Ok(mut pool) = lsp_pool().lock() {
+        match &spawned {
+            Some(sess) => {
+                pool.insert(key, PoolSlot::Ready(Arc::clone(sess)));
+            }
+            None => {
+                if matches!(pool.get(&key), Some(PoolSlot::Spawning(w)) if Arc::ptr_eq(w, &my_waiter))
+                {
+                    pool.remove(&key);
+                }
+            }
+        }
+    }
+    {
+        let (lock, cv) = &*my_waiter;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(spawned.clone());
+        cv.notify_all();
+    }
+    flight.completed = true;
+    spawned
+}
+
+fn binary_on_path(bin: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{bin}.exe"));
+            if exe.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Non-blocking LSP warm-up invoked after a file edit when no warm server is
+/// running yet for `(workspace, lang)`. Never stalls the edit and deduplicates
+/// via the single-flight pool.
+pub fn warm_session_async(workspace: &Path, edited_file: &Path) {
+    let Some(lang) = LspLang::from_path(edited_file) else {
+        return;
+    };
+    let Ok(canonical_root) = fs::canonicalize(workspace) else {
+        return;
+    };
+    {
+        let Ok(pool) = lsp_pool().lock() else {
+            return;
+        };
+        let key = (canonical_root.clone(), lang);
+        match pool.get(&key) {
+            Some(PoolSlot::Ready(sess)) if !sess.is_closed() => return,
+            Some(PoolSlot::Spawning(_)) => return,
+            _ => {}
+        }
+    }
+    let (bin, _) = lang.server_command();
+    if !binary_on_path(bin) {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name(format!("tofu-lsp-warm-{}", lang.language_id()))
+        .spawn(move || {
+            let _ = get_or_spawn_session(&canonical_root, lang);
+        });
 }
 
 /// If a warm LSP server exists for this `(workspace, file_language)`, sync the
@@ -898,6 +1097,140 @@ mod tests {
         assert!(!err2, "{refs}");
         assert!(refs.contains("src/sample.py:1:"), "{refs}");
         assert!(refs.contains("src/sample.py:5:"), "{refs}");
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_requests_with_colliding_ids_are_answered_without_breaking_definition_and_did_save_runs(
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ws = std::env::temp_dir().join(format!(
+            "tofu-lsp-proto-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        let file = ws.join("src/demo.rs");
+        fs::write(&file, "fn target() {}\nfn caller() { target(); }\n").unwrap();
+        let transcript = ws.join("server_received.log");
+        let server_script = ws.join("mock_lsp.sh");
+
+        // Pure POSIX sh mock LSP server (zero Python!):
+        // 1. Reads Content-Length framed JSON-RPC messages from stdin.
+        // 2. On `initialize`: replies to client id, then sends server-initiated
+        //    `workspace/configuration` (colliding `id: 1`!) and
+        //    `client/registerCapability` (colliding `id: 2`!).
+        // 3. Records every received frame to `server_received.log`.
+        // 4. On `textDocument/definition`: sends colliding server request `id: 2`
+        //    AGAIN before answering the definition request cleanly!
+        let script = format!(
+            r#"#!/bin/sh
+LOG="{log}"
+send_msg() {{
+  body="$1"
+  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
+}}
+read_msg() {{
+  cl=""
+  while IFS= read -r line; do
+    line=$(printf '%s' "$line" | tr -d '\r')
+    if [ -z "$line" ]; then
+      break
+    fi
+    case "$line" in
+      Content-Length:*|content-length:*)
+        cl=$(printf '%s' "${{line#*:}}" | tr -d ' ')
+        ;;
+    esac
+  done
+  if [ -z "$cl" ]; then
+    return 1
+  fi
+  dd bs=1 count="$cl" 2>/dev/null
+}}
+while body=$(read_msg); do
+  printf '%s\n' "$body" >> "$LOG"
+  case "$body" in
+    *'"method":"initialize"'*)
+      send_msg '{{"jsonrpc":"2.0","id":1,"result":{{"capabilities":{{}}}}}}'
+      send_msg '{{"jsonrpc":"2.0","id":1,"method":"workspace/configuration","params":{{"items":[{{"section":"rust"}},{{"section":"check"}}]}}}}'
+      send_msg '{{"jsonrpc":"2.0","id":2,"method":"client/registerCapability","params":{{"registrations":[]}}}}'
+      ;;
+    *'"method":"textDocument/definition"'*)
+      # Send another colliding server-initiated request right before the real response!
+      send_msg '{{"jsonrpc":"2.0","id":2,"method":"window/workDoneProgress/create","params":{{"token":"t1"}}}}'
+      send_msg '{{"jsonrpc":"2.0","id":2,"result":[{{"uri":"file://{file_uri}","range":{{"start":{{"line":0,"character":3}},"end":{{"line":0,"character":9}}}}}}]}}'
+      ;;
+  esac
+done
+"#,
+            log = transcript.display(),
+            file_uri = file.to_string_lossy(),
+        );
+        fs::write(&server_script, script).unwrap();
+        fs::set_permissions(&server_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let canonical_ws = fs::canonicalize(&ws).unwrap();
+        let canonical_file = fs::canonicalize(&file).unwrap();
+        let sess =
+            LspSession::spawn_command(&canonical_ws, server_script.to_str().unwrap(), &[], "rust")
+                .expect("mock LSP server initialized");
+
+        let uri = sess
+            .sync_document(
+                &canonical_file,
+                LspLang::Rust,
+                "fn target() {}\nfn caller() { target(); }\n",
+            )
+            .expect("sync_document");
+
+        let def = sess
+            .request(
+                "textDocument/definition",
+                json!({
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 1, "character": 15}
+                }),
+                Duration::from_secs(3),
+            )
+            .expect("definition response must not collide with server-initiated requests");
+        let locs = format_locations(&canonical_ws, &def);
+        assert!(
+            locs.contains("src/demo.rs:1:4"),
+            "expected definition location, got: {locs} (raw={def})"
+        );
+
+        // Give the server a brief moment to flush the last server-request reply to its log.
+        thread::sleep(Duration::from_millis(80));
+        drop(sess);
+
+        let log = fs::read_to_string(&transcript).unwrap_or_default();
+        assert!(
+            log.contains(r#""method":"textDocument/didOpen""#),
+            "missing didOpen: {log}"
+        );
+        assert!(
+            log.contains(r#""method":"textDocument/didSave""#),
+            "didSave must be sent after didOpen: {log}"
+        );
+        assert!(
+            log.contains(r#""id":1,"result":[null,null]"#)
+                || log.contains(r#""result":[null,null],"id":1"#)
+                || (log.contains(r#""id":1"#) && log.contains(r#"[null,null]"#)),
+            "client must answer workspace/configuration with array of nulls matching items.len(): {log}"
+        );
+        assert!(
+            log.contains(r#""id":2"#) && log.contains(r#""result":null"#),
+            "client must answer client/registerCapability & workDoneProgress/create with null: {log}"
+        );
 
         let _ = fs::remove_dir_all(&ws);
     }

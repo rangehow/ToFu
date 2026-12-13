@@ -193,7 +193,10 @@ fn persist_receipt_strips_packet_and_reports_retained_evidence() {
         packet_and_after.replacen("2 passed", "99 failed", 1)
     );
     tampered["messages"][0]["content"] = json!(text);
-    assert!(wave2_compact::compact_build_persist_receipt(&tampered).is_err());
+    assert_eq!(
+        wave2_compact::compact_build_persist_receipt(&tampered),
+        Err("Invalid compaction continuity evidence".to_owned())
+    );
 }
 
 // ── Unadopted / head-truncate / done settlements ─────────────────────
@@ -224,7 +227,10 @@ fn unadopted_and_head_truncate_settlements_report_honest_receipts() {
     }));
     assert_eq!(adopted["receipt"]["status"], "completed");
     assert_eq!(adopted["outcomeReason"], "economic_declined_over_window");
-    assert!(adopted["requestSizeEntry"].is_object());
+    assert_eq!(
+        adopted["requestSizeEntry"],
+        json!({"archiveId": "arch-9", "tokensBefore": 1000})
+    );
 
     let refused = wave2_compact::compact_head_truncate_settlement(&json!({
         "messages": msgs, "adopted": false, "tokens_before": 1000, "msgs_before": 5,
@@ -250,11 +256,18 @@ fn done_event_payload_gates_event_and_request_size_entry_on_archive() {
         wave2_compact::compact_done_event_payload(&payload)
     };
     let full = base(Some("arch-1"), 1200);
-    assert!(full["eventKwargs"].is_object());
+    assert_eq!(full["eventKwargs"]["archiveId"], json!("arch-1"));
+    assert_eq!(full["eventKwargs"]["msgsBefore"], json!(4));
+    assert_eq!(full["eventKwargs"]["msgsAfter"], json!(1));
+    assert_eq!(full["eventKwargs"]["trigger"], json!("window"));
     assert_eq!(full["requestSizeEntry"]["tokensBefore"], json!(1200));
     assert_eq!(full["continuityError"], Value::Null);
     let no_request_before = base(Some("arch-1"), 0);
-    assert!(no_request_before["eventKwargs"].is_object());
+    assert_eq!(
+        no_request_before["eventKwargs"]["archiveId"],
+        json!("arch-1")
+    );
+    assert_eq!(no_request_before["eventKwargs"]["msgsAfter"], json!(1));
     assert_eq!(no_request_before["requestSizeEntry"], Value::Null);
     let no_archive = base(None, 1200);
     assert_eq!(no_archive["eventKwargs"], Value::Null);
@@ -622,8 +635,14 @@ fn policy_helpers_cover_triggers_modes_and_route_requalification() {
         summary_policy::summary_dispatch_output_budget(Some(&json!(99_999)), 4_096).unwrap(),
         4_096
     );
-    assert!(summary_policy::summary_dispatch_output_budget(Some(&json!(0)), 4_096).is_err());
-    assert!(summary_policy::summary_dispatch_output_budget(Some(&json!(1.5)), 4_096).is_err());
+    assert_eq!(
+        summary_policy::summary_dispatch_output_budget(Some(&json!(0)), 4_096),
+        Err("summary output budget must be a positive integer".to_owned())
+    );
+    assert_eq!(
+        summary_policy::summary_dispatch_output_budget(Some(&json!(1.5)), 4_096),
+        Err("summary output budget must be a positive integer".to_owned())
+    );
     // Requalification: policy pin + route revision/parents must all match.
     let initial = json!({"policy": "p1", "routeIdentity": {"revision": 7}, "_parentRouteIdentities": [{"id": "a"}]});
     let owned_same = json!({"policy": "p1", "requestOwned": true, "routeIdentity": {"revision": 7}, "_parentRouteIdentities": [{"id": "a"}]});

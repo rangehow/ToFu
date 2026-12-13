@@ -299,6 +299,12 @@ fn classify_transport(error: TransportError, operation: &str) -> StorageError {
             error.connection_closed = true;
             error
         }
+        TransportError::NotDispatched => StorageError::retryable(
+            "database_unavailable",
+            "storage.v2 transport closed before dispatch",
+            25,
+        )
+        .not_dispatched(),
         TransportError::Protocol(detail) => StorageError::new(
             "database_protocol_error",
             format!("storage.v2 protocol violation: {detail}"),
@@ -364,6 +370,8 @@ pub struct StorageV2Client {
     observer: RwLock<Arc<dyn StorageObserver>>,
     service_observations: StorageServiceObservations,
     checkpoint: CheckpointPort,
+    #[cfg(feature = "async")]
+    mux: Option<Arc<crate::async_mux::AsyncMuxClient>>,
 }
 
 pub(crate) fn validate_config(config: &ClientConfig) -> StorageResult<()> {
@@ -396,7 +404,26 @@ impl StorageV2Client {
                 Arc::new(crate::sql_session::SqlConnector::new(&config)?)
             }
         };
-        Ok(Self::with_connector(config, connector))
+        #[cfg(feature = "async")]
+        let mux = (config.backend == StorageBackend::TofuDb).then(|| {
+            crate::async_mux::AsyncMuxClient::new(crate::async_mux::AsyncMuxConfig {
+                host: config.host.clone(),
+                port: config.port,
+                unix_socket: config.unix_socket.clone(),
+                secret: config.secret.clone(),
+                owner_id: config.owner_id,
+                tenant_id: config.tenant_id,
+            })
+        });
+        #[cfg(feature = "async")]
+        let mut client = Self::with_connector(config, connector);
+        #[cfg(not(feature = "async"))]
+        let client = Self::with_connector(config, connector);
+        #[cfg(feature = "async")]
+        {
+            client.mux = mux;
+        }
+        Ok(client)
     }
 
     /// A validated client whose sessions come from an installed connector.
@@ -427,6 +454,8 @@ impl StorageV2Client {
             observer: RwLock::new(Arc::new(SilentObserver)),
             service_observations: StorageServiceObservations::new(),
             checkpoint: CheckpointPort::new(timeout),
+            #[cfg(feature = "async")]
+            mux: None,
         }
     }
 
@@ -535,6 +564,10 @@ impl StorageV2Client {
     /// Close every idle session and the health lane; in-flight sessions
     /// retire on release. Idempotent; a closed client answers classified errors.
     pub fn close(&self) {
+        #[cfg(feature = "async")]
+        if let Some(ref mux) = self.mux {
+            mux.close();
+        }
         self.pool.close();
         self.checkpoint.close();
         let session = self
@@ -1092,18 +1125,11 @@ impl StorageV2Client {
             .collect()
     }
 
-    /// One command; its payload passes the installed write redaction first.
-    ///
-    /// Python's `command()` always redacts. With no redactor installed a
-    /// command that carries a payload is refused before anything is sent,
-    /// rather than stored unredacted.
-    pub fn command(
+    fn prepare_command_payload<'a>(
         &self,
         operation: &str,
-        payload: Option<&Map<String, Value>>,
-        command_id: Option<&str>,
-        deadline: Option<Duration>,
-    ) -> StorageResult<Value> {
+        payload: Option<&'a Map<String, Value>>,
+    ) -> StorageResult<Option<Cow<'a, Map<String, Value>>>> {
         let redactor = self
             .redactor
             .read()
@@ -1188,6 +1214,22 @@ impl StorageV2Client {
             )
             .not_dispatched());
         }
+        Ok(redacted)
+    }
+
+    /// One command; its payload passes the installed write redaction first.
+    ///
+    /// Python's `command()` always redacts. With no redactor installed a
+    /// command that carries a payload is refused before anything is sent,
+    /// rather than stored unredacted.
+    pub fn command(
+        &self,
+        operation: &str,
+        payload: Option<&Map<String, Value>>,
+        command_id: Option<&str>,
+        deadline: Option<Duration>,
+    ) -> StorageResult<Value> {
+        let redacted = self.prepare_command_payload(operation, payload)?;
         self.command_pre_redacted(operation, redacted.as_deref(), command_id, deadline)
     }
 
@@ -1597,6 +1639,620 @@ impl StorageV2Client {
             deadline_unix_ms,
             response_bytes,
         )
+    }
+}
+
+#[cfg(feature = "async")]
+impl StorageV2Client {
+    /// True when this client has an active async multiplexed `storage.v2`
+    /// transport (TofuDB); `false` for SQLite/Postgres or custom test connectors.
+    pub fn has_async_mux(&self) -> bool {
+        self.mux.is_some()
+    }
+
+    async fn request_once_bytes_async(
+        &self,
+        operation: &str,
+        body_bytes: &[u8],
+        timeout: Duration,
+        command_id: Option<&str>,
+        deadline_unix_ms: u64,
+        cancellation: Option<&Cancellation>,
+    ) -> StorageResult<Value> {
+        let Some(ref mux) = self.mux else {
+            return Err(StorageError::new(
+                "database_protocol_error",
+                "async mux transport is unavailable on this backend",
+            ));
+        };
+        let wire = mux
+            .request_bytes(
+                operation,
+                body_bytes,
+                command_id,
+                timeout,
+                deadline_unix_ms,
+                cancellation,
+            )
+            .await
+            .map_err(|err| classify_transport(err, operation))?;
+        match decode_response(wire, operation) {
+            Decoded::Value(value) => Ok(value),
+            Decoded::Failure(error) => Err(error),
+            Decoded::Codec(detail) => Err(StorageError::new(
+                "database_protocol_error",
+                format!("storage.v2 codec failure: {detail}"),
+            )),
+        }
+    }
+
+    async fn attempt_async(
+        &self,
+        operation: &str,
+        payload: Option<&Map<String, Value>>,
+        timeout: Duration,
+        command_id: Option<&str>,
+        cancellation: Option<&Cancellation>,
+    ) -> StorageResult<Value> {
+        let body_bytes = request_payload_bytes(operation, payload, self.owner_id)?;
+        let deadline_unix_ms = unix_ms_after(timeout);
+        self.request_once_bytes_async(
+            operation,
+            &body_bytes,
+            timeout,
+            command_id,
+            deadline_unix_ms,
+            cancellation,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_async(
+        &self,
+        kind: Kind,
+        operation: &str,
+        payload: Option<&Map<String, Value>>,
+        deadline: Option<Duration>,
+        command_id: Option<&str>,
+        cancellation: Option<&Cancellation>,
+        wait_override: Option<bool>,
+    ) -> StorageResult<Value> {
+        validate_operation(operation)?;
+        let timeout = deadline_or(deadline, self.timeout);
+        let read_replay_safe = matches!(kind, Kind::Query | Kind::Metrics);
+        let attempts = if read_replay_safe || kind == Kind::Command {
+            self.read_attempts
+        } else {
+            1
+        };
+        let generated;
+        let wire_command_id = if kind == Kind::Query {
+            None
+        } else {
+            Some(match command_id {
+                Some(command_id) => command_id,
+                None => {
+                    generated = format!("{operation}:{}", uuid::Uuid::new_v4().simple());
+                    generated.as_str()
+                }
+            })
+        };
+        let observer = self.observer();
+        let started = Instant::now();
+        let mut active: Option<Arc<StorageV2Client>> = None;
+        let mut waits_while_alive: Option<bool> = None;
+        let mut attempt: u32 = 0;
+        loop {
+            let client = active.as_deref().unwrap_or(self);
+            let error = match client
+                .attempt_async(operation, payload, timeout, wire_command_id, cancellation)
+                .await
+            {
+                Ok(result) => {
+                    let elapsed = started.elapsed();
+                    observer.rpc(
+                        kind.name(),
+                        operation,
+                        elapsed,
+                        "success",
+                        "",
+                        wire_command_id,
+                        attempt + 1,
+                    );
+                    self.service_observations.observe(
+                        kind.name(),
+                        operation,
+                        elapsed.as_secs_f64(),
+                    );
+                    return Ok(result);
+                }
+                Err(error) => error,
+            };
+            if cancellation.is_some_and(Cancellation::is_cancelled) {
+                observer.rpc(
+                    kind.name(),
+                    operation,
+                    started.elapsed(),
+                    "cancelled",
+                    &error.code,
+                    wire_command_id,
+                    attempt + 1,
+                );
+                return Err(error);
+            }
+            let retry_classified = policy::transient_answer(&error.code, error.retryable);
+            let busy_command = kind == Kind::Command && error.code == "database_busy";
+            let command_replay_safe = kind == Kind::Command
+                && policy::command_replay_safe(
+                    &error.code,
+                    error.request_not_dispatched,
+                    error.connection_closed,
+                );
+            if !retry_classified || !(read_replay_safe || command_replay_safe) {
+                observer.rpc(
+                    kind.name(),
+                    operation,
+                    started.elapsed(),
+                    "error",
+                    &error.code,
+                    wire_command_id,
+                    attempt + 1,
+                );
+                return Err(error);
+            }
+            let waits = *waits_while_alive.get_or_insert_with(|| {
+                wait_override.unwrap_or(true) && self.waits_while_alive(kind)
+            });
+            let mut attempt_cap = None;
+            if !waits {
+                let cap = policy::attempt_cap(busy_command, attempts);
+                attempt_cap = Some(cap);
+                if attempt + 1 >= cap {
+                    observer.rpc(
+                        kind.name(),
+                        operation,
+                        started.elapsed(),
+                        "error",
+                        &error.code,
+                        wire_command_id,
+                        attempt + 1,
+                    );
+                    return Err(error);
+                }
+            }
+            let delay = policy::replay_delay_seconds(
+                attempt,
+                busy_command,
+                error.request_not_dispatched,
+                error.retry_after_ms,
+            );
+            let pause = Duration::from_secs_f64(policy::jittered_pause(delay, jitter_fraction()));
+            let waited = started.elapsed();
+            if waits
+                && !policy::live_authority_retry_fits(waited.as_secs_f64(), pause.as_secs_f64())
+            {
+                observer.rpc(
+                    kind.name(),
+                    operation,
+                    started.elapsed(),
+                    "error",
+                    &error.code,
+                    wire_command_id,
+                    attempt + 1,
+                );
+                let last: String = error.message.chars().take(160).collect();
+                let mut budget_error = StorageError::new(
+                    "database_timeout",
+                    format!(
+                        "storage.v2 {} {} stopped after {:.1}s and {} attempt(s) because \
+                         another replay would exceed its {:.0}s retry budget; last failure \
+                         {}: {}. The authority is alive but has not completed this \
+                         operation; retry the operation, or inspect storage health and logs.",
+                        kind.name(),
+                        operation,
+                        waited.as_secs_f64(),
+                        attempt + 1,
+                        policy::LIVE_AUTHORITY_RETRY_BUDGET_SECONDS,
+                        error.code,
+                        last,
+                    ),
+                )
+                .with_operation(operation);
+                budget_error.retryable = true;
+                budget_error.wire_code = "retry_budget_exhausted".to_owned();
+                return Err(budget_error);
+            }
+            observer.retry(&RetryNotice {
+                kind: kind.name(),
+                operation,
+                next_attempt: attempt + 2,
+                attempt_cap,
+                pause,
+                error: &error,
+                waited,
+            });
+            attempt += 1;
+            if !waits {
+                if let Some(cancel) = cancellation {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            observer.rpc(
+                                kind.name(),
+                                operation,
+                                started.elapsed(),
+                                "cancelled",
+                                &error.code,
+                                wire_command_id,
+                                attempt,
+                            );
+                            return Err(error);
+                        }
+                        _ = tokio::time::sleep(pause) => {}
+                    }
+                } else {
+                    tokio::time::sleep(pause).await;
+                }
+                continue;
+            }
+            if waited >= SLOW_RPC_WARN {
+                observer.slow_wait(&error);
+            }
+            let recovery = self
+                .recovery
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let Some(recovery) = recovery else {
+                observer.rpc(
+                    kind.name(),
+                    operation,
+                    started.elapsed(),
+                    "error",
+                    &error.code,
+                    wire_command_id,
+                    attempt,
+                );
+                return Err(error);
+            };
+            let resolved = tokio::task::spawn_blocking(move || recovery.resolve(pause)).await;
+            let candidate = match resolved {
+                Ok(Ok(candidate)) => candidate,
+                Ok(Err(failure)) => {
+                    observer.rpc(
+                        kind.name(),
+                        operation,
+                        started.elapsed(),
+                        "error",
+                        &failure.code,
+                        wire_command_id,
+                        attempt,
+                    );
+                    return Err(failure);
+                }
+                Err(_) => {
+                    return Err(StorageError::retryable(
+                        "database_unavailable",
+                        "storage recovery task panicked",
+                        50,
+                    ));
+                }
+            };
+            if (candidate.owner_id, candidate.tenant_id) != (self.owner_id, self.tenant_id) {
+                observer.rpc(
+                    kind.name(),
+                    operation,
+                    started.elapsed(),
+                    "error",
+                    "database_integrity",
+                    wire_command_id,
+                    attempt,
+                );
+                return Err(StorageError::new(
+                    "database_integrity",
+                    "Storage recovery changed the authenticated authority scope",
+                ));
+            }
+            active = Some(candidate);
+        }
+    }
+
+    /// Async read over the multiplexed `storage.v2` transport (zero
+    /// `spawn_blocking` on TofuDB; falls back cleanly on SQLite/Postgres or
+    /// custom connectors).
+    pub async fn query_async(
+        self: &Arc<Self>,
+        operation: &str,
+        payload: Option<&Map<String, Value>>,
+        deadline: Option<Duration>,
+        cancellation: Option<&Arc<Cancellation>>,
+    ) -> StorageResult<Value> {
+        if self.mux.is_some() {
+            let result = self
+                .call_async(
+                    Kind::Query,
+                    operation,
+                    payload,
+                    deadline,
+                    None,
+                    cancellation.map(Arc::as_ref),
+                    Some(true),
+                )
+                .await?;
+            return application_result(operation, result);
+        }
+        let client = Arc::clone(self);
+        let operation = operation.to_owned();
+        let payload = payload.cloned();
+        let cancel = cancellation.cloned();
+        tokio::task::spawn_blocking(move || {
+            client.query(&operation, payload.as_ref(), deadline, cancel.as_deref())
+        })
+        .await
+        .map_err(|_| {
+            StorageError::retryable("database_unavailable", "storage query worker panicked", 50)
+        })?
+    }
+
+    /// Async pipelined batch reads dispatched concurrently over one multiplexed
+    /// `storage.v2` connection (single coalesced flush + server-side parallel
+    /// execution, with independent per-element retry on transient failure).
+    pub async fn query_many_async(
+        self: &Arc<Self>,
+        requests: &[(String, Option<Map<String, Value>>)],
+        deadline: Option<Duration>,
+    ) -> Vec<StorageResult<Value>> {
+        let Some(ref mux) = self.mux else {
+            let client = Arc::clone(self);
+            let requests = requests.to_vec();
+            return tokio::task::spawn_blocking(move || client.query_many(&requests, deadline))
+                .await
+                .unwrap_or_else(|_| {
+                    vec![Err(StorageError::retryable(
+                        "database_unavailable",
+                        "storage query_many worker panicked",
+                        50,
+                    ))]
+                });
+        };
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        if requests.len() == 1 {
+            let (op, payload) = &requests[0];
+            return vec![self.query_async(op, payload.as_ref(), deadline, None).await];
+        }
+        for (operation, _) in requests {
+            if let Err(error) = validate_operation(operation) {
+                return requests.iter().map(|_| Err(error.clone())).collect();
+            }
+        }
+        let bodies: StorageResult<Vec<(String, Vec<u8>)>> = requests
+            .iter()
+            .map(|(operation, payload)| {
+                request_payload_bytes(operation, payload.as_ref(), self.owner_id)
+                    .map(|body| (operation.clone(), body))
+            })
+            .collect();
+        let bodies = match bodies {
+            Ok(bodies) => bodies,
+            Err(error) => return requests.iter().map(|_| Err(error.clone())).collect(),
+        };
+        let observer = self.observer();
+        let timeout = deadline_or(deadline, self.timeout);
+        let started = Instant::now();
+        let deadline_unix_ms = unix_ms_after(timeout);
+        let batch_outcomes = mux
+            .request_many_bytes(&bodies, timeout, deadline_unix_ms)
+            .await
+            .ok();
+
+        let mut outcomes: Vec<Option<StorageResult<Value>>> =
+            (0..requests.len()).map(|_| None).collect();
+        if let Some(responses) = batch_outcomes {
+            for (index, wire_res) in responses.into_iter().enumerate() {
+                let operation = &requests[index].0;
+                let outcome = match wire_res {
+                    Ok(response) => match decode_response(response, operation) {
+                        Decoded::Value(value) => application_result(operation, value),
+                        Decoded::Failure(error) => Err(error),
+                        Decoded::Codec(detail) => Err(StorageError::new(
+                            "database_protocol_error",
+                            format!("storage.v2 codec failure: {detail}"),
+                        )),
+                    },
+                    Err(err) => Err(classify_transport(err, operation)),
+                };
+                match outcome {
+                    Ok(value) => {
+                        let elapsed = started.elapsed();
+                        observer.rpc("query", operation, elapsed, "success", "", None, 1);
+                        self.service_observations.observe(
+                            "query",
+                            operation,
+                            elapsed.as_secs_f64(),
+                        );
+                        outcomes[index] = Some(Ok(value));
+                    }
+                    Err(error) if policy::transient_answer(&error.code, error.retryable) => {}
+                    Err(error) => {
+                        observer.rpc(
+                            "query",
+                            operation,
+                            started.elapsed(),
+                            "error",
+                            &error.code,
+                            None,
+                            1,
+                        );
+                        outcomes[index] = Some(Err(error));
+                    }
+                }
+            }
+        }
+        let mut final_results = Vec::with_capacity(requests.len());
+        for (index, outcome) in outcomes.into_iter().enumerate() {
+            match outcome {
+                Some(res) => final_results.push(res),
+                None => {
+                    let (operation, payload) = &requests[index];
+                    final_results.push(
+                        self.query_async(operation, payload.as_ref(), deadline, None)
+                            .await,
+                    );
+                }
+            }
+        }
+        final_results
+    }
+
+    /// Async mutating command with write-time redaction and replay policy over
+    /// the multiplexed `storage.v2` transport.
+    pub async fn command_async(
+        self: &Arc<Self>,
+        operation: &str,
+        payload: Option<&Map<String, Value>>,
+        command_id: Option<&str>,
+        deadline: Option<Duration>,
+    ) -> StorageResult<Value> {
+        if self.mux.is_some() {
+            let redacted = self.prepare_command_payload(operation, payload)?;
+            let result = self
+                .call_async(
+                    Kind::Command,
+                    operation,
+                    redacted.as_deref(),
+                    deadline,
+                    command_id,
+                    None,
+                    Some(true),
+                )
+                .await?;
+            return self.finish_committed(operation, result);
+        }
+        let client = Arc::clone(self);
+        let operation = operation.to_owned();
+        let payload = payload.cloned();
+        let command_id = command_id.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            client.command(
+                &operation,
+                payload.as_ref(),
+                command_id.as_deref(),
+                deadline,
+            )
+        })
+        .await
+        .map_err(|_| {
+            StorageError::retryable(
+                "database_unavailable",
+                "storage command worker panicked",
+                50,
+            )
+        })?
+    }
+
+    /// Async long-poll commit watch for conversation updates without parking an
+    /// OS thread or blocking sibling RPCs on the shared multiplexed socket.
+    pub async fn conversation_watch_async(
+        self: &Arc<Self>,
+        cursor: Value,
+        deadline_unix_ms: u64,
+        cancellation: Option<&Arc<Cancellation>>,
+    ) -> StorageResult<Value> {
+        self.commit_watch_async(
+            &contract().conversation_watch_operation,
+            cursor,
+            deadline_unix_ms,
+            cancellation,
+            false,
+        )
+        .await
+    }
+
+    /// Async long-poll commit watch for timer schedule updates without parking
+    /// an OS thread.
+    pub async fn timer_schedule_watch_async(
+        self: &Arc<Self>,
+        cursor: Value,
+        deadline_unix_ms: u64,
+        cancellation: &Arc<Cancellation>,
+    ) -> StorageResult<Value> {
+        self.commit_watch_async(
+            &contract().worker_watch_operation,
+            cursor,
+            deadline_unix_ms,
+            Some(cancellation),
+            self.backend != StorageBackend::TofuDb,
+        )
+        .await
+        .and_then(|reply| {
+            reply["cursor"]
+                .as_object()
+                .cloned()
+                .map(Value::Object)
+                .ok_or_else(|| {
+                    StorageError::new("database_protocol_error", "Timer watch returned no cursor")
+                })
+        })
+    }
+
+    async fn commit_watch_async(
+        self: &Arc<Self>,
+        operation: &str,
+        cursor: Value,
+        deadline_unix_ms: u64,
+        cancellation: Option<&Arc<Cancellation>>,
+        sidecar_timer_schedule: bool,
+    ) -> StorageResult<Value> {
+        if self.mux.is_some() {
+            let remaining = deadline_unix_ms as f64 / 1000.0 - now_seconds();
+            if remaining <= 0.0 {
+                return Err(StorageError::new(
+                    "database_timeout",
+                    "Commit watch deadline elapsed",
+                ));
+            }
+            let mut body = Map::new();
+            body.insert("cursor".to_owned(), cursor);
+            if sidecar_timer_schedule {
+                body.insert("timer_schedule".to_owned(), Value::Bool(true));
+            }
+            let body_bytes = serde_json::to_vec(&body).map_err(|err| {
+                StorageError::new("database_protocol_error", format!("TypeError: {err}"))
+            })?;
+            return self
+                .request_once_bytes_async(
+                    operation,
+                    &body_bytes,
+                    Duration::from_secs_f64(remaining),
+                    None,
+                    deadline_unix_ms,
+                    cancellation.map(Arc::as_ref),
+                )
+                .await;
+        }
+        let client = Arc::clone(self);
+        let operation = operation.to_owned();
+        let cancel = cancellation.cloned();
+        tokio::task::spawn_blocking(move || {
+            client.commit_watch(
+                &operation,
+                cursor,
+                deadline_unix_ms,
+                cancel.as_deref(),
+                sidecar_timer_schedule,
+            )
+        })
+        .await
+        .map_err(|_| {
+            StorageError::retryable(
+                "database_unavailable",
+                "storage commit_watch worker panicked",
+                50,
+            )
+        })?
     }
 }
 

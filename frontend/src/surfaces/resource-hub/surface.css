@@ -292,10 +292,14 @@
 }
 .rh-card:hover {
   border-color: var(--border);
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-popover);
 }
 .rh-card--attention {
   border-color: var(--warning-border);
+}
+.rh-card--paused {
+  opacity: 0.72;
+  border-style: dashed;
 }
 
 .rh-card__head {
@@ -316,6 +320,7 @@
 .rh-card__icon--nodes { background: var(--bg-secondary); color: var(--text-primary); }
 .rh-card__icon--compute { background: var(--accent-subtle); color: var(--accent); }
 .rh-card__icon--storage { background: var(--info-bg); color: var(--info-text); }
+.rh-card__icon--knowledge { background: var(--accent-subtle); color: var(--accent); }
 .rh-card__icon--network { background: var(--success-bg); color: var(--success-text); }
 .rh-card__icon--subscriptions { background: var(--warning-bg); color: var(--warning-text); }
 
@@ -918,6 +923,156 @@
   border-color: var(--warning-border);
   background: var(--warning-bg);
   color: var(--warning-text);
+}
+
+/* Domestic Cloud Drive, Native API, Paused badges & Resource Hub v3 extensions */
+.rh-badge-cn,
+.rh-badge-native,
+.rh-badge-paused {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-pill);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+}
+.rh-badge-cn {
+  border-color: var(--info-border);
+  background: var(--info-bg);
+  color: var(--info-text);
+}
+.rh-badge-native {
+  border-color: var(--success-border);
+  background: var(--success-bg);
+  color: var(--success-text);
+}
+.rh-badge-paused {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+  color: var(--warning-text);
+}
+
+/* Supply Atlas collapsible header */
+.rh-atlas__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.rh-atlas--collapsed {
+  padding: var(--space-3) var(--space-4);
+}
+
+/* Searchable Resource Store Modal */
+.rh-store-bar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.rh-store-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+.rh-store-grid-wrap {
+  max-height: 52vh;
+  overflow-y: auto;
+  padding-inline-end: var(--space-1);
+}
+.rh-blueprint__badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+/* Provider Setup Guide Callout */
+.rh-setup-guide {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--info-border);
+  border-radius: var(--radius-lg);
+  background: var(--info-bg);
+}
+.rh-setup-guide__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.rh-setup-guide__title {
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--info-text);
+}
+.rh-setup-guide__link {
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  color: var(--accent);
+  text-decoration: none;
+}
+.rh-setup-guide__link:hover {
+  text-decoration: underline;
+}
+.rh-setup-guide__body {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-primary);
+  line-height: var(--leading-body);
+}
+
+/* Unified Cloud Drive Browser Composer */
+.rh-drive-composer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius);
+  background: var(--bg-secondary);
+}
+
+/* Zero-Config Local Discovery Modal */
+.rh-discover-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-height: 52vh;
+  overflow-y: auto;
+}
+.rh-discover-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius);
+  background: var(--bg-secondary);
+}
+.rh-discover-row__info {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  flex: 1;
+}
+.rh-discover-row__top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: var(--font-size-sm);
+}
+.rh-discover-row__act {
+  flex-shrink: 0;
 }
 
 @media (max-width: 720px) {

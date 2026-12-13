@@ -10,7 +10,7 @@
   align-items: center;
   justify-content: center;
   padding: var(--space-5);
-  background: color-mix(in srgb, var(--bg-canvas) 68%, transparent);
+  background: color-mix(in srgb, var(--bg-primary) 68%, transparent);
   backdrop-filter: blur(10px);
   animation: studio-gate-fade 180ms ease-out;
 }
@@ -25,7 +25,7 @@
   width: min(700px, 100%);
   max-height: 90vh;
   overflow-y: auto;
-  border-radius: var(--radius-xl);
+  border-radius: var(--radius-lg);
   border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
   background:
     radial-gradient(
@@ -34,7 +34,7 @@
       transparent 60%
     ),
     var(--bg-surface);
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-modal);
   padding: var(--space-6);
   display: flex;
   flex-direction: column;
@@ -92,7 +92,7 @@
 .studio-gate-receipt {
   font-family: var(--font-mono);
   font-size: 11px;
-  color: var(--text-muted);
+  color: var(--text-tertiary);
 }
 
 .studio-gate-title {
@@ -291,11 +291,11 @@
 }
 
 .studio-gate-vault-msg[data-tone='error'] {
-  color: var(--status-error);
+  color: var(--error-text);
 }
 
 .studio-gate-vault-msg[data-tone='ok'] {
-  color: var(--status-ok);
+  color: var(--success-text);
 }
 
 .studio-gate-foot {
@@ -307,7 +307,7 @@
   padding-top: var(--space-3);
   border-top: 1px solid var(--border);
   font-size: 12px;
-  color: var(--text-muted);
+  color: var(--text-tertiary);
 }
 
 .studio-gate-link {

@@ -448,3 +448,268 @@ pub(crate) async fn execute(
         ))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::callback::BindingCalls;
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+
+    /// Fail-closed authority stub: returns a controlled route-authority refusal
+    /// or a dead loopback proxy so zero external network I/O can ever occur.
+    struct HermeticAuthority {
+        mode: AuthorityMode,
+        requested_urls: Mutex<Vec<String>>,
+    }
+
+    enum AuthorityMode {
+        RefuseAuthority(&'static str),
+        DeadLoopbackProxy(u16),
+    }
+
+    impl HermeticAuthority {
+        fn refusing(message: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                mode: AuthorityMode::RefuseAuthority(message),
+                requested_urls: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn dead_proxy() -> Arc<Self> {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+            let dead_port = listener.local_addr().expect("local addr").port();
+            drop(listener);
+            Arc::new(Self {
+                mode: AuthorityMode::DeadLoopbackProxy(dead_port),
+                requested_urls: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl BindingCalls for HermeticAuthority {
+        async fn ask(&self, method: &str, params: Value) -> Result<Value, CallError> {
+            match method {
+                "network.route_candidates" => {
+                    if let Some(url) = params.get("url").and_then(Value::as_str) {
+                        self.requested_urls.lock().unwrap().push(url.to_owned());
+                    }
+                    match self.mode {
+                        AuthorityMode::RefuseAuthority(msg) => {
+                            Err(CallError::Unavailable(msg.into()))
+                        }
+                        AuthorityMode::DeadLoopbackProxy(port) => Ok(json!([{
+                            "route_id": "dead-proxy",
+                            "mode": "proxy",
+                            "proxy_url": format!("http://127.0.0.1:{port}"),
+                        }])),
+                    }
+                }
+                "network.report" => Ok(Value::Null),
+                other => Err(CallError::Unavailable(format!("unexpected {other}"))),
+            }
+        }
+    }
+
+    fn client(authority: Arc<HermeticAuthority>) -> Arc<NetworkClient> {
+        Arc::new(NetworkClient::exact(authority, None))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn execute_rejects_missing_fields_unsupported_actions_and_unsafe_paths_before_network() {
+        let auth = HermeticAuthority::refusing("must not touch network");
+        let net = client(auth.clone());
+
+        // Missing or empty bearer/action fails closed with Invalid.
+        let missing_bearer = execute(net.clone(), &json!({"action": "list"}))
+            .await
+            .unwrap_err();
+        assert_eq!(missing_bearer.kind(), "invalid");
+        assert_eq!(
+            missing_bearer.message(),
+            "Missing Google Drive field 'bearer'."
+        );
+
+        let empty_bearer = execute(net.clone(), &json!({"bearer": "", "action": "list"}))
+            .await
+            .unwrap_err();
+        assert_eq!(empty_bearer.kind(), "invalid");
+        assert_eq!(
+            empty_bearer.message(),
+            "Missing Google Drive field 'bearer'."
+        );
+
+        let missing_action = execute(net.clone(), &json!({"bearer": "tok"}))
+            .await
+            .unwrap_err();
+        assert_eq!(missing_action.kind(), "invalid");
+        assert_eq!(
+            missing_action.message(),
+            "Missing Google Drive field 'action'."
+        );
+
+        // Unsupported action fails closed naming the action.
+        let bad_action = execute(net.clone(), &json!({"bearer": "tok", "action": "delete"}))
+            .await
+            .unwrap_err();
+        assert_eq!(bad_action.kind(), "invalid");
+        assert_eq!(
+            bad_action.message(),
+            "Unsupported Google Drive action 'delete'."
+        );
+
+        // Search refuses empty or "." query.
+        for params in [
+            json!({"bearer": "tok", "action": "search"}),
+            json!({"bearer": "tok", "action": "search", "query": "   "}),
+            json!({"bearer": "tok", "action": "search", "path": "."}),
+        ] {
+            let err = execute(net.clone(), &params).await.unwrap_err();
+            assert_eq!(err.kind(), "invalid");
+            assert_eq!(err.message(), "search requires a non-empty query or path.");
+        }
+
+        // Write refuses missing content and root path.
+        let no_content = execute(
+            net.clone(),
+            &json!({"bearer": "tok", "action": "write", "path": "notes.txt"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(no_content.kind(), "invalid");
+        assert_eq!(no_content.message(), "write requires string 'content'.");
+
+        let root_write = execute(
+            net.clone(),
+            &json!({"bearer": "tok", "action": "write", "path": ".", "content": "hi"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(root_write.kind(), "invalid");
+        assert_eq!(
+            root_write.message(),
+            "Specify a file path inside Google Drive to write."
+        );
+
+        // Path traversal ("..") and invalid id: references are refused before any HTTP call.
+        for bad_path in ["../secret.txt", "docs/../../etc/passwd"] {
+            let err = execute(
+                net.clone(),
+                &json!({"bearer": "tok", "action": "read", "path": bad_path}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), "invalid", "path={bad_path}");
+            assert!(
+                err.message().contains(".."),
+                "expected traversal error for {bad_path}, got: {}",
+                err.message()
+            );
+        }
+
+        for bad_id in ["id:", "id:   ", "id:bad/id", "id:has spaces"] {
+            let err = execute(
+                net.clone(),
+                &json!({"bearer": "tok", "action": "stat", "path": bad_id}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), "invalid", "id={bad_id}");
+            assert_eq!(err.message(), "Invalid Google Drive file ID.");
+        }
+
+        // Reading root "." (which resolves locally to My Drive folder) fails without network.
+        let read_root = execute(
+            net.clone(),
+            &json!({"bearer": "tok", "action": "read", "path": "."}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(read_root.kind(), "invalid");
+        assert_eq!(
+            read_root.message(),
+            "'.' is a Google Drive folder; use action='list' instead."
+        );
+
+        // Stat on root "." resolves locally without hitting the network.
+        let stat_root = execute(
+            net.clone(),
+            &json!({"bearer": "tok", "action": "stat", "path": "."}),
+        )
+        .await
+        .expect("stat on root succeeds locally");
+        assert_eq!(stat_root["exists"], json!(true));
+        assert_eq!(stat_root["id"], json!("root"));
+        assert_eq!(stat_root["kind"], json!("dir"));
+        assert_eq!(stat_root["name"], json!("My Drive"));
+
+        // Prove none of the validation/root paths attempted any network route lookup.
+        assert!(
+            auth.requested_urls.lock().unwrap().is_empty(),
+            "unexpected network attempts: {:?}",
+            auth.requested_urls.lock().unwrap()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn refresh_and_api_operations_classify_transport_and_authority_failures_as_unavailable() {
+        let auth = HermeticAuthority::dead_proxy();
+        let net = client(auth.clone());
+
+        // Token refresh failure over unreachable loopback proxy reports exact CallError::Unavailable.
+        let refresh_err = refresh(net.clone(), "grant_type=refresh_token&refresh_token=r")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refresh_err, CallError::Unavailable(_)),
+            "expected CallError::Unavailable, got {refresh_err:?}"
+        );
+        assert_eq!(
+            refresh_err.message(),
+            "Could not reach Google OAuth token endpoint."
+        );
+        // NetworkClient queries route candidates initially and once on failover refresh.
+        assert_eq!(
+            auth.requested_urls.lock().unwrap().as_slice(),
+            &[TOKEN_ENDPOINT.to_owned(), TOKEN_ENDPOINT.to_owned()]
+        );
+
+        // List / search / id-stat map unreachable API failures to Unavailable without leaking bearer.
+        let secret_bearer = "ya29.super-secret-bearer-token";
+        for (action, params) in [
+            (
+                "list",
+                json!({"bearer": secret_bearer, "action": "list", "path": "."}),
+            ),
+            (
+                "search",
+                json!({"bearer": secret_bearer, "action": "search", "query": "budget"}),
+            ),
+            (
+                "stat-id",
+                json!({"bearer": secret_bearer, "action": "stat", "path": "id:file123"}),
+            ),
+            (
+                "write",
+                json!({"bearer": secret_bearer, "action": "write", "path": "dir/file.txt", "content": "x"}),
+            ),
+        ] {
+            let err = execute(net.clone(), &params).await.unwrap_err();
+            assert!(
+                matches!(err, CallError::Unavailable(_)),
+                "action={action}: expected CallError::Unavailable, got {err:?}"
+            );
+            assert_eq!(
+                err.message(),
+                "Could not reach Google Drive API.",
+                "action={action}"
+            );
+            assert!(
+                !err.message().contains(secret_bearer),
+                "bearer token leaked into error: {}",
+                err.message()
+            );
+        }
+    }
+}

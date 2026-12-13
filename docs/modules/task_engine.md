@@ -113,6 +113,21 @@ that registry returns a typed refusal; it never fabricates a background id.
 - A handler error settles the tool round as an error and preserves the typed
   cause; schema errors belong to admission, runtime authority failures keep
   their own error class.
+- When a provider turn ends with `finish_reason == "length"`,
+  `packages/tofu-core-rs/src/engine/session.rs` and
+  `packages/tofu-core-rs/src/engine/tool_repair.rs` discard speculative tool runs,
+  disable delimiter-balancing JSON salvage, and refuse incomplete tool calls
+  before entry (`RefusedBeforeEntry`) with a recovery hint rather than executing
+  truncated writes or commands.
+- Prompt-too-long responses (HTTP 413, HTTP 400 `context_length_exceeded`, and
+  `PromptTooLongError`) are preserved as `ProviderOutcome::ContextOverflow` in
+  `packages/tofu-core-rs/src/engine/provider_wire.rs`, never switch fallback
+  models in `packages/tofu-core-rs/src/engine/fallback.rs`, and trigger reactive
+  synchronous compaction in `packages/tofu-core-rs/src/engine/session.rs` guarded
+  by a strict token-reduction progress invariant (failing cleanly with
+  `context_limit` if the prompt cannot shrink). Token estimation in
+  `packages/tofu-core-rs/src/engine/context.rs` accounts for text, images,
+  videos, reasoning blocks, and tool schemas without per-call heap churn.
 - Stop withdraws new work but lets the entered owner drain accepted evidence.
 - A late callback from a retired worker cannot finish a new carrier that
   reuses its id.

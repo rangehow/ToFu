@@ -1886,3 +1886,550 @@ fn settle_lost_claims_plan(payload: &Value) -> OpsResult<Value> {
         .collect();
     Ok(json!({ "settled_commands": settled }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_pending_plan_prioritizes_control_enforces_ttl_tiers_batch_and_ack_dedup() {
+        let payload = json!({
+            "agent_id": "a1",
+            "user_id": "7",
+            "home_tiers": {"read": true, "write": false, "exec": false, "gui": false, "egress": false, "codex_login": false},
+            "now": 200.0,
+            "connected_window_s": 15.0,
+            "command_ttl_s": 90.0,
+            "command_batch_limit": 3,
+            "protocol_version": 3,
+            "agents": {
+                "a1": {
+                    "user_id": "7",
+                    "last_seen": 195.0,
+                    "protocol_version": 3,
+                    "active_command_ids": ["c_active_ttl", "c_active_skip"],
+                }
+            },
+            "commands": [
+                // Normal read command with TTL
+                {"id": "c_read", "type": "desktop_list_files", "params": {}, "user_id": "7", "target_agent_id": "a1", "created_at": 180.0, "ttl": 60.0, "event_set": false},
+                // Expired inactive command (fire_and_forget -> pop=true)
+                {"id": "c_expired", "type": "desktop_list_files", "params": {}, "user_id": "7", "target_agent_id": "a1", "created_at": 100.0, "ttl": 50.0, "fire_and_forget": true, "event_set": false},
+                // Past TTL BUT actively running on live a1 -> must NOT expire (and skipped for redelivery as active)
+                {"id": "c_active_ttl", "type": "desktop_list_files", "params": {}, "user_id": "7", "claimed_agent_id": "a1", "created_at": 100.0, "ttl": 50.0, "event_set": false},
+                // Already delivery_acknowledged -> skipped on protocol v3
+                {"id": "c_acked", "type": "desktop_list_files", "params": {}, "user_id": "7", "target_agent_id": "a1", "created_at": 199.0, "delivery_acknowledged": true, "event_set": false},
+                // desktop_system_info with type=kill requires exec -> withdrawn!
+                {"id": "c_kill_denied", "type": "desktop_system_info", "params": {"type": "kill"}, "user_id": "7", "target_agent_id": "a1", "created_at": 199.0, "event_set": false},
+                // Control cancel sorts FIRST and delivers even when active/other tiers disabled
+                {"id": "c_cancel", "type": "egress_cancel", "params": {}, "user_id": "7", "target_agent_id": "a1", "created_at": 199.0, "event_set": false},
+                // Unaddressed command deliverable when sole online agent
+                {"id": "c_sole", "type": "desktop_read_file", "params": {}, "user_id": "7", "created_at": 199.0, "event_set": false},
+                // Exceeds batch_limit (3)
+                {"id": "c_overflow", "type": "desktop_read_file", "params": {}, "user_id": "7", "target_agent_id": "a1", "created_at": 199.0, "event_set": false},
+                // Different user -> ignored
+                {"id": "c_other_user", "type": "desktop_list_files", "params": {}, "user_id": "99", "target_agent_id": "a1", "created_at": 199.0, "event_set": false},
+            ]
+        });
+
+        let plan = dispatch("desktop_bridge_take_pending_plan", &payload).unwrap();
+        let pending_ids: Vec<&str> = plan["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(pending_ids, vec!["c_cancel", "c_read", "c_sole"]);
+        assert_eq!(plan["pending"][1]["deadline_enforced"], json!(true));
+        assert_eq!(plan["pending"][1]["expires_at"], json!(240.0));
+        assert_eq!(plan["pending"][2]["deadline_enforced"], json!(false));
+        assert_eq!(plan["pending"][2]["expires_at"], json!(290.0));
+
+        assert_eq!(plan["expired"], json!([{"id": "c_expired", "pop": true}]));
+        assert_eq!(plan["withdrawn"].as_array().unwrap().len(), 1);
+        assert_eq!(plan["withdrawn"][0]["id"], json!("c_kill_denied"));
+        assert!(plan["withdrawn"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("needs the exec permission"));
+    }
+
+    #[test]
+    fn stream_limits_resolution_sweep_consume_and_reassembly() {
+        // Validate stream limits boundaries.
+        assert_eq!(
+            dispatch(
+                "desktop_bridge_validate_stream_limits",
+                &json!({"stream_limits": null})
+            )
+            .unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            dispatch(
+                "desktop_bridge_validate_stream_limits",
+                &json!({"stream_limits": {"bytes": 1024, "frames": 10, "frame_bytes": 256}}),
+            )
+            .unwrap(),
+            Value::Null
+        );
+        for bad in [
+            json!("nope"),
+            json!({"bytes": 0, "frames": 10, "frame_bytes": 256}),
+            json!({"bytes": 1024, "frames": 4097, "frame_bytes": 256}),
+            json!({"bytes": 1024, "frames": 10}),
+        ] {
+            assert_eq!(
+                dispatch(
+                    "desktop_bridge_validate_stream_limits",
+                    &json!({"stream_limits": bad})
+                )
+                .unwrap(),
+                json!("Invalid desktop stream limits")
+            );
+        }
+
+        // Validate timeout rejects negative, boolean, and non-numeric values.
+        assert_eq!(
+            dispatch("desktop_bridge_validate_timeout", &json!({"timeout": null})).unwrap(),
+            json!(true)
+        );
+        assert_eq!(
+            dispatch("desktop_bridge_validate_timeout", &json!({"timeout": 0.0})).unwrap(),
+            json!(true)
+        );
+        for bad_t in [json!(-1.0), json!(true), json!("10")] {
+            assert!(dispatch(
+                "desktop_bridge_validate_timeout",
+                &json!({"timeout": bad_t})
+            )
+            .unwrap_err()
+            .message
+            .contains("nonnegative and finite"));
+        }
+
+        // Resolve streams enforces ownership, stale sweep, dedup, frame_bytes/total bytes/max frames, and done.
+        let plan = dispatch(
+            "desktop_bridge_resolve_streams_plan",
+            &json!({
+                "frames": [
+                    {"cmd_id": "s_ok", "seq": 1, "stream": "stdout", "data": "ab"},
+                    {"cmd_id": "s_ok", "seq": 1, "stream": "stdout", "data": "ab"},
+                    {"cmd_id": "s_ok", "seq": 2, "stream": "stderr", "data": "cd", "done": true},
+                    {"cmd_id": "s_frame_cap", "seq": 1, "stream": "stdout", "data": "a"},
+                    {"cmd_id": "s_frame_cap", "seq": 2, "stream": "stdout", "data": "b"},
+                    {"cmd_id": "s_byte_cap", "seq": 1, "stream": "stdout", "data": "123"},
+                    {"cmd_id": "s_byte_cap", "seq": 2, "stream": "stdout", "data": "456"},
+                    {"cmd_id": "s_unowned", "seq": 1, "stream": "stdout", "data": "x"},
+                ],
+                "agent_id": "a1",
+                "user_id": "7",
+                "now": 300.0,
+                "connected_window_s": 15.0,
+                "command_ttl_s": 90.0,
+                "streams": {
+                    "s_stale": {"updated_at": 100.0, "bytes": 4, "chunk_seqs": [1]},
+                },
+                "commands": {
+                    "s_ok": {"id": "s_ok", "type": "desktop_run_command", "user_id": "7", "claimed_agent_id": "a1", "event_set": false, "stream_limits": {"bytes": 10, "frames": 4, "frame_bytes": 4}},
+                    "s_frame_cap": {"id": "s_frame_cap", "type": "desktop_run_command", "user_id": "7", "claimed_agent_id": "a1", "event_set": false, "stream_limits": {"bytes": 100, "frames": 1, "frame_bytes": 10}},
+                    "s_byte_cap": {"id": "s_byte_cap", "type": "desktop_run_command", "user_id": "7", "claimed_agent_id": "a1", "event_set": false, "stream_limits": {"bytes": 5, "frames": 10, "frame_bytes": 4}},
+                    "s_unowned": {"id": "s_unowned", "type": "desktop_run_command", "user_id": "7", "claimed_agent_id": "a2", "event_set": false},
+                    "s_stale": {"id": "s_stale", "type": "desktop_run_command", "user_id": "7", "claimed_agent_id": "a1", "event_set": true},
+                },
+                "agents": {},
+            }),
+        )
+        .unwrap();
+        assert_eq!(plan["count"], json!(4));
+        assert_eq!(plan["stale_ids"], json!(["s_stale"]));
+        assert_eq!(plan["unowned_ids"], json!(["s_unowned"]));
+        assert_eq!(plan["stream_errors"], json!(["s_frame_cap", "s_byte_cap"]));
+        assert_eq!(plan["mutations"]["s_ok"]["done"], json!(true));
+        assert_eq!(plan["mutations"]["s_ok"]["done_seq"], json!(2));
+        assert_eq!(plan["mutations"]["s_ok"]["bytes"], json!(4));
+
+        // Consume contiguous frames stops at gap and tracks remaining bytes.
+        let consumed = dispatch(
+            "desktop_bridge_consume_command",
+            &json!({
+                "stream": {
+                    "consumed_seq": 0,
+                    "bytes": 7,
+                    "done_seq": 3,
+                    "chunks": {"1": ["stdout", "hi"], "2": ["stderr", "!!"], "4": ["stdout", "gap"]},
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(consumed["consumed_seq"], json!(2));
+        assert_eq!(consumed["bytes"], json!(3));
+        assert_eq!(consumed["stream_done"], json!(false));
+        assert_eq!(consumed["popped_seqs"], json!([1, 2]));
+
+        let reassembled = dispatch(
+            "desktop_bridge_reassemble_stream",
+            &json!({"frames": consumed["frames"], "done": true}),
+        )
+        .unwrap();
+        assert_eq!(
+            reassembled,
+            json!({"stdout": "hi", "stderr": "!!", "done": true, "last_seq": 2})
+        );
+
+        // Standalone sweep_streams_plan preserves active streams and sweeps inactive expired ones.
+        let sweep = dispatch(
+            "desktop_bridge_sweep_streams_plan",
+            &json!({
+                "now": 500.0,
+                "connected_window_s": 15.0,
+                "command_ttl_s": 60.0,
+                "streams": {
+                    "active_s": {"updated_at": 100.0},
+                    "dead_s": {"updated_at": 100.0},
+                },
+                "commands": {
+                    "active_s": {"id": "active_s", "user_id": "7", "claimed_agent_id": "a1", "ttl": 60.0, "event_set": false},
+                    "dead_s": {"id": "dead_s", "user_id": "7", "claimed_agent_id": "a1", "ttl": 60.0, "event_set": false},
+                },
+                "agents": {
+                    "a1": {"user_id": "7", "last_seen": 495.0, "active_command_ids": ["active_s"]},
+                },
+            }),
+        )
+        .unwrap();
+        assert_eq!(sweep["stale_ids"], json!(["dead_s"]));
+    }
+
+    #[test]
+    fn device_matching_addressing_permissions_registration_and_recovery_plans() {
+        let agents = json!([
+            {"agent_id": "a1", "name": "Studio", "online": true, "user_id": "7", "system": {"os": "macos", "release": "14", "arch": "arm64", "shells": {"available": ["sh"], "default": "sh"}}},
+            {"agent_id": "a2", "name": "studio", "online": false, "user_id": "7", "platform": "linux"},
+            {"agent_id": "a3", "name": "Build", "online": true, "user_id": "7"},
+        ]);
+
+        // Exact agent_id wins over casefolded name ambiguity.
+        assert_eq!(
+            dispatch(
+                "desktop_bridge_match_devices",
+                &json!({"agents": agents, "selector": "a1"})
+            )
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+            1
+        );
+        assert_eq!(
+            dispatch(
+                "desktop_bridge_match_devices",
+                &json!({"agents": agents, "selector": "STUDIO"})
+            )
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+            2
+        );
+
+        let ambig = dispatch(
+            "desktop_bridge_resolve_device_target",
+            &json!({"agents": agents, "selector": "studio"}),
+        )
+        .unwrap();
+        assert!(ambig["error"]
+            .as_str()
+            .unwrap()
+            .contains("Several of your devices match"));
+
+        let offline = dispatch(
+            "desktop_bridge_resolve_device_target",
+            &json!({"agents": agents, "selector": "a2"}),
+        )
+        .unwrap();
+        assert!(offline["error"].as_str().unwrap().contains("is offline"));
+
+        let missing = dispatch(
+            "desktop_bridge_resolve_device_target",
+            &json!({"agents": agents, "selector": "nope"}),
+        )
+        .unwrap();
+        assert!(missing["error"]
+            .as_str()
+            .unwrap()
+            .contains("None of your devices"));
+
+        let ok_target = dispatch(
+            "desktop_bridge_resolve_device_target",
+            &json!({"agents": agents, "selector": "Build"}),
+        )
+        .unwrap();
+        assert_eq!(ok_target["error"], Value::Null);
+        assert_eq!(ok_target["agent"]["agent_id"], json!("a3"));
+
+        // Addressing enqueue error refuses ambiguous multi-online without target or offline target.
+        let online_pair = json!([
+            {"agent_id": "a1", "name": "Studio", "user_id": "7"},
+            {"agent_id": "a3", "name": "Build", "user_id": "7"},
+        ]);
+        assert!(dispatch(
+            "desktop_bridge_addressing_enqueue_error",
+            &json!({"user_id": "7", "online_agents": online_pair}),
+        )
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains("2 of your desktop devices are online"));
+        assert!(dispatch(
+            "desktop_bridge_addressing_enqueue_error",
+            &json!({"user_id": "7", "target_agent_id": "a9", "online_agents": online_pair}),
+        )
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains("is not online"));
+        assert_eq!(
+            dispatch(
+                "desktop_bridge_addressing_enqueue_error",
+                &json!({"user_id": "7", "target_agent_id": "a1", "online_agents": online_pair}),
+            )
+            .unwrap(),
+            Value::Null
+        );
+
+        // Permission refusal checks both device capabilities AND home ceiling.
+        let dev_denied = dispatch(
+            "desktop_bridge_permission_refusal",
+            &json!({
+                "cmd_type": "desktop_write_file",
+                "agent": {"agent_id": "a1", "name": "Studio", "capabilities": {"write": false}},
+                "home_tiers": {"read": true, "write": true},
+            }),
+        )
+        .unwrap();
+        assert!(dev_denied
+            .as_str()
+            .unwrap()
+            .contains("which device Studio (agent a1) has not granted"));
+
+        let home_denied = dispatch(
+            "desktop_bridge_permission_refusal",
+            &json!({
+                "cmd_type": "desktop_write_file",
+                "agent": {"agent_id": "a1", "name": "Studio", "capabilities": {"write": true}},
+                "home_tiers": {"read": true, "write": false},
+            }),
+        )
+        .unwrap();
+        assert!(home_denied
+            .as_str()
+            .unwrap()
+            .contains("which this Home does not allow"));
+
+        assert_eq!(
+            dispatch(
+                "desktop_bridge_permission_refusal",
+                &json!({
+                    "cmd_type": "desktop_write_file",
+                    "agent": {"agent_id": "a1", "name": "Studio", "capabilities": {"write": true}},
+                    "home_tiers": {"read": true, "write": true},
+                }),
+            )
+            .unwrap(),
+            Value::Null
+        );
+
+        // Register agent merge increments connection_epoch on reconnect and filters foreign observations.
+        let reg = dispatch(
+            "desktop_bridge_register_agent_merge",
+            &json!({
+                "agent_id": "a1",
+                "user_id": "7",
+                "key_id": "k1",
+                "now": 100.0,
+                "connected_window_s": 15.0,
+                "prev": {"user_id": "7", "last_seen": 50.0, "connection_epoch": 2, "registered_at": 10.0, "name": "Old"},
+                "meta": {
+                    "protocol_version": 3,
+                    "kind": "computer",
+                    "network_observations": [
+                        {"source_node_id": "a1", "rtt_ms": 4},
+                        {"source_node_id": "spoofed", "rtt_ms": 1},
+                    ],
+                    "system": {"os": "linux", "shells": {"available": ["sh"], "default": "sh"}},
+                },
+            }),
+        )
+        .unwrap();
+        assert_eq!(reg["reconnected"], json!(true));
+        assert_eq!(reg["record"]["connection_epoch"], json!(3));
+        assert_eq!(reg["record"]["registered_at"], json!(10.0));
+        assert_eq!(reg["record"]["name"], json!("Old"));
+        assert_eq!(
+            reg["record"]["network_observations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Attach existing check, expire lost agents, disconnect credential, and settle lost claims.
+        assert_eq!(
+            dispatch(
+                "desktop_bridge_attach_existing_check",
+                &json!({"cmd": {"user_id": "7", "type": "desktop_read_file", "target_agent_id": "a1"}, "user_id": "7", "cmd_type": "desktop_write_file", "target_agent_id": "a1"}),
+            )
+            .unwrap()["ok"],
+            json!(false)
+        );
+        let lost = dispatch(
+            "desktop_bridge_expire_lost_agents_plan",
+            &json!({
+                "now": 200.0,
+                "connected_window_s": 15,
+                "agents": {
+                    "a1": {"user_id": "7", "name": "Studio", "last_seen": 100.0, "connection_epoch": 2},
+                },
+                "commands": [
+                    {"id": "c_held", "user_id": "7", "claimed_agent_id": "a1", "event_set": false},
+                    {"id": "c_queued", "user_id": "7", "target_agent_id": "a1", "event_set": false},
+                ],
+            }),
+        )
+        .unwrap();
+        assert_eq!(lost["lost_agents"].as_array().unwrap().len(), 1);
+        assert_eq!(lost["settled_commands"].as_array().unwrap().len(), 2);
+        assert!(lost["settled_commands"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("while it held this command"));
+        assert!(lost["settled_commands"][1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("went offline before it took this command"));
+
+        let disc = dispatch(
+            "desktop_bridge_disconnect_credential_plan",
+            &json!({
+                "key_id": "k1",
+                "user_id": "7",
+                "agents": {"a1": {"key_id": "k1", "user_id": "7"}, "a2": {"key_id": "k2", "user_id": "7"}},
+                "commands": [{"id": "c1", "user_id": "7", "claimed_agent_id": "a1", "event_set": false}],
+            }),
+        )
+        .unwrap();
+        assert_eq!(disc["removed_agents"], json!(["a1"]));
+        assert_eq!(disc["settled_commands"], json!(["c1"]));
+
+        let claims = dispatch(
+            "desktop_bridge_settle_lost_claims_plan",
+            &json!({
+                "agent_id": "a1",
+                "user_id": "7",
+                "active_command_ids": ["c_keep"],
+                "commands": [
+                    {"id": "c_keep", "user_id": "7", "claimed_agent_id": "a1", "event_set": false},
+                    {"id": "c_drop", "user_id": "7", "claimed_agent_id": "a1", "event_set": false},
+                ],
+            }),
+        )
+        .unwrap();
+        assert_eq!(claims["settled_commands"], json!(["c_drop"]));
+    }
+
+    #[test]
+    fn format_result_system_facts_and_device_summaries_render_all_variants() {
+        // System facts rejects default shell absent from available list.
+        assert_eq!(
+            dispatch(
+                "desktop_bridge_system_facts",
+                &json!({"value": {"os": "linux", "shells": {"available": ["sh"], "default": "powershell"}}}),
+            )
+            .unwrap(),
+            Value::Null
+        );
+        let projected = dispatch(
+            "desktop_bridge_system_facts",
+            &json!({"value": {"os": "linux", "release": "6.8", "extra": "dropped", "shells": {"available": ["sh"], "default": "sh"}}}),
+        )
+        .unwrap();
+        assert_eq!(projected["os"], json!("linux"));
+        assert!(projected.get("extra").is_none());
+
+        // Sanitize protocol features keeps only contract-declared nonnegative integers.
+        let feats = dispatch(
+            "desktop_bridge_sanitize_protocol_features",
+            &json!({"value": {"unknown_feature": 1, "bad": -1}}),
+        )
+        .unwrap();
+        assert_eq!(feats, json!({}));
+
+        // Format result variants: null, error, screenshot, desktop_run_command, project_list_dir, array.
+        assert_eq!(
+            dispatch(
+                "desktop_bridge_format_result",
+                &json!({"cmd_type": "x", "result": null})
+            )
+            .unwrap(),
+            json!("(no output)")
+        );
+        assert_eq!(
+            dispatch(
+                "desktop_bridge_format_result",
+                &json!({"cmd_type": "x", "result": {"error": "boom"}})
+            )
+            .unwrap(),
+            json!("Error: boom")
+        );
+        let shot = dispatch(
+            "desktop_bridge_format_result",
+            &json!({"cmd_type": "desktop_screenshot", "result": {"base64": "AAAA", "format": "png", "width": 800, "height": 600, "real_width": 1600, "real_height": 1200, "size_bytes": 4096}}),
+        )
+        .unwrap();
+        assert_eq!(shot["__screenshot__"], json!(true));
+        assert_eq!(shot["dataUrl"], json!("data:image/png;base64,AAAA"));
+        assert!(shot["_text_fallback"]
+            .as_str()
+            .unwrap()
+            .contains("screen 1600×1200"));
+
+        let cmd_out = dispatch(
+            "desktop_bridge_format_result",
+            &json!({"cmd_type": "desktop_run_command", "result": {"stdout": "ok", "stdout_truncated": 150000, "stderr": "warn", "stderr_truncated": 25000, "exit_code": 0}}),
+        )
+        .unwrap();
+        let text = cmd_out.as_str().unwrap();
+        assert!(text.contains("stdout: ok"));
+        assert!(text.contains("150,000 chars total"));
+        assert!(text.contains("25,000 chars total"));
+        assert!(text.contains("exit_code: 0"));
+
+        let dir_out = dispatch(
+            "desktop_bridge_format_result",
+            &json!({"cmd_type": "project_list_dir", "result": {"path": "src", "entries": [{"name": "sub", "type": "dir"}, {"name": "lnk", "type": "symlink"}, {"name": "f.rs", "type": "file", "size": 42}], "truncated": true}}),
+        )
+        .unwrap();
+        assert!(dir_out.as_str().unwrap().contains("lnk [symlink]"));
+        assert!(dir_out.as_str().unwrap().contains("listing truncated"));
+
+        let arr_out = dispatch(
+            "desktop_bridge_format_result",
+            &json!({"cmd_type": "x", "result": [{"name": "dir", "is_dir": true}, {"name": "file", "size": 10}]}),
+        )
+        .unwrap();
+        assert_eq!(arr_out, json!("[DIR] dir\n[FILE] file  (10 bytes)"));
+
+        // Device summary & listing.
+        assert_eq!(
+            dispatch("desktop_bridge_devices_listing", &json!({"agents": []})).unwrap(),
+            json!("None of your devices is online.")
+        );
+        let summary = dispatch(
+            "desktop_bridge_device_summary",
+            &json!({"agent": {"agent_id": "a1", "name": "Box", "platform": "linux"}}),
+        )
+        .unwrap();
+        assert!(summary.as_str().unwrap().contains("older agent"));
+    }
+}

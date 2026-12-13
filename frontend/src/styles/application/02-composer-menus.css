@@ -2,7 +2,7 @@
 
 /* ── Toolbar Sub-menus ── */
 .toolbar-submenu{position:relative;flex-shrink:0}
-.submenu-trigger{display:flex;align-items:center;gap:var(--space-1);padding:var(--space-1) calc(var(--space-1) * 2.5);min-height:32px;box-sizing:border-box;background:none;border:1px solid transparent;border-radius:10px;cursor:pointer;color:var(--text-tertiary);font-size:var(--font-size-sm);font-weight:600;font-family:'Jakarta Toolbar','Plus Jakarta Sans','Jakarta Fallback',sans-serif;transition:all .15s ease;white-space:nowrap;line-height:1}
+.submenu-trigger{display:flex;align-items:center;gap:var(--space-1);padding:var(--space-1) calc(var(--space-1) * 2.5);min-height:32px;box-sizing:border-box;background:none;border:1px solid transparent;border-radius:10px;cursor:pointer;color:var(--text-tertiary);font-size:var(--font-size-sm);font-weight:600;font-family:'Jakarta Toolbar','Plus Jakarta Sans','Jakarta Fallback',sans-serif;transition:background-color var(--motion-fast) var(--ease-standard),color var(--motion-fast) var(--ease-standard),border-color var(--motion-fast) var(--ease-standard);white-space:nowrap;line-height:1}
 .submenu-trigger:hover{color:var(--text-primary);background:var(--bg-hover);border-color:var(--border-light)}
 .submenu-trigger.open{color:var(--text-primary);background:var(--bg-hover);border-color:var(--border)}
 .submenu-trigger.has-active{color:var(--accent);border-color:var(--accent-subtle);background:var(--accent-subtle)}
@@ -45,7 +45,7 @@
 .submenu-item:hover .submenu-item-icon{color:var(--text-primary)}
 .submenu-item.active{background:var(--accent-subtle)}
 .submenu-item.active .submenu-item-name{color:var(--accent)}
-.submenu-item-icon{width:26px;height:26px;display:flex;align-items:center;justify-content:center;border-radius:8px;background:transparent;color:var(--text-tertiary);flex-shrink:0;transition:all .15s ease}
+.submenu-item-icon{width:26px;height:26px;display:flex;align-items:center;justify-content:center;border-radius:8px;background:transparent;color:var(--text-tertiary);flex-shrink:0;transition:background-color var(--motion-fast) var(--ease-standard),color var(--motion-fast) var(--ease-standard)}
 .submenu-item.active .submenu-item-icon{background:var(--accent-subtle);color:var(--accent)}
 .submenu-item-text{display:flex;flex-direction:column;gap:calc(var(--space-1) * 0.25);flex:1;min-width:0}
 .submenu-item-name{font-size:var(--font-size-md);font-weight:600;color:var(--text-primary);line-height:1.2}

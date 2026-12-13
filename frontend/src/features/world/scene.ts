@@ -36,15 +36,24 @@ import {
   CLUTTER_CHOICES, drawFloor, drawFurniture, drawInside, drawWall, FLOOR_TILE, PALETTE, paintFloorTile,
   paintPod, paintWindow, POD_BLEED, rr, seeded, windowSlots, type Atlas,
 } from './paint';
-import { drawCommons, drawGrade, drawRoom, drawRoomDecor, gradeAt, paintRoomTile, roomLights, roomMaterial, wallClock } from './diorama';
-import { alarmRing, createParticles, flicker, glow, nameTag, packLines, steam, tagBox, tagLabels, thinking, type Status } from './life';
+import { drawCommons, drawGrade, drawRoom, drawRoomDecor, gradeAt, paintRoomTile, roomLights, roomMaterial, wallClock, type Light } from './diorama';
+import {
+  alarmRing, createParticles, drawPayrollWallBoard, drawRoomBoard, drawSwarmOrbs, drawTerminalBadge,
+  drawWageStack, drawWatchdogMonitor, flicker, glow, nameTag, packLines, steam, tagBox, tagLabels,
+  thinking, type Status,
+} from './life';
+import { formatWageCny, wageTier } from './payroll';
 import { fitLabel } from './label-fit';
 import { createRoomSigns, paintPlaceSign, roomSignHeight } from './signs';
 import { LEAD_SLOT, samePlace, seatAt, type Place } from './routes';
 import { FEET, sheetFor } from './sprites';
 import { advanceChange, easeOutBack, settledBlend, showChange, type Blend, type FloorChange } from './tween';
 
-export type OpenTarget = { kind: 'person'; id: string } | { kind: 'document'; id: string };
+export type OfficeFacility = 'owner-desk' | 'payroll' | 'coffee-bar' | 'printer' | 'lounge';
+export type OpenTarget =
+  | { kind: 'person'; id: string; mode?: 'brief' | 'chat' }
+  | { kind: 'document'; id: string }
+  | { kind: 'facility'; facility: OfficeFacility };
 export interface WalkPlan { person: string; document: DeskDocument; leaves: boolean }
 
 export interface WorldSceneText {
@@ -59,6 +68,18 @@ export interface WorldSceneText {
   trophyDetail: string;
   trophyMore(count: number): string;
   routine(count: number, more: boolean): string;
+  payrollBoardTitle?: string;
+  payrollBoardDetail?: (wage: string, saved: string) => string;
+  ownerDeskLabel?: string;
+  ownerDeskDetail?: string;
+  coffeeBarLabel?: string;
+  coffeeBarDetail?: (idle: number) => string;
+  printerLabel?: string;
+  printerDetail?: string;
+  loungeLabel?: string;
+  loungeDetail?: (swarms: number, commands: number) => string;
+  personWageDetail?: (wage: string, saved: string) => string;
+  personHarnessDetail?: (swarms: number, commands: number) => string;
 }
 export interface WorldScenePorts {
   open(target: OpenTarget): void;
@@ -79,7 +100,12 @@ const TIP_MS = 140;
 const DROP_MS = 450;
 const HOUR_MS = 3_600_000;
 
-interface HitBox { id: string; kind: 'person' | 'document' | 'extra'; x: number; y: number; w: number; h: number; label: string; detail: string; data: Record<string, string> }
+interface HitBox { id: string; kind: 'person' | 'document' | 'extra' | 'facility'; x: number; y: number; w: number; h: number; label: string; detail: string; data: Record<string, string> }
+const IDLE_TICK_MS = 250;
+const DOUBLE_TAP_MS = 360;
+const payrollWallRect = (layout: OfficeLayout): Rect => ({
+  x: layout.owner.room.x + 14, y: layout.owner.room.y + 62, w: 92, h: 42,
+});
 /** `room`: the opacity of the room or pod the person sits in while it arrives or leaves in a floor-plan blend,
  * and the room's box to clip to while their pod fades (null: no clip). */
 interface Drawn { actor: Actor; pose: Pose; sheet: CanvasImageSource | null; fade: number; room: { alpha: number; clip: Rect | null };
@@ -149,9 +175,18 @@ export function createWorldScene(ports: WorldScenePorts) {
   let furniture = 0;
   let tip = { id: '', alpha: 0 };
   let hits: HitBox[] = [];
+  let hitsById = new Map<string, HitBox>();
   let targetList: StageTarget[] = [];
   let targetsDirty = true;
   let disposed = false;
+  let actorsVersion = 0;
+  let teamsByKey = new Map<string, Team>();
+  let zoneCacheLayout: OfficeLayout | null = null;
+  let zoneByKey = new Map<string, ZoneLayout>();
+  let lightsCache: { key: string; lights: Light[] } = { key: '', lights: [] };
+  let tagLinesCache: { key: string; lines: Map<string, number> } = { key: '', lines: new Map() };
+  let lastActivateId = '';
+  let lastActivateAt = 0;
   // Caches keyed by everything they depend on.
   const podLayers = new Map<string, HTMLCanvasElement>();
   const windowLayers = new Map<string, HTMLCanvasElement>();
@@ -164,6 +199,19 @@ export function createWorldScene(ports: WorldScenePorts) {
   const particles = createParticles();
 
   const layoutNow = () => shown?.layout ?? null;
+  function zonesMap(layout: OfficeLayout): ReadonlyMap<string, ZoneLayout> {
+    if (zoneCacheLayout !== layout) {
+      zoneCacheLayout = layout;
+      zoneByKey = new Map(layout.zones.map(zone => [zone.key, zone]));
+    }
+    return zoneByKey;
+  }
+  function cachedLights(layout: OfficeLayout): ReadonlyArray<Light> {
+    if (lightsCache.key !== shapeKey || !lightsCache.lights.length && layout.zones.length) {
+      lightsCache = { key: shapeKey, lights: roomLights(layout) };
+    }
+    return lightsCache.lights;
+  }
 
   /* ------------------------------------------------------------------ floor plan */
 
@@ -243,6 +291,7 @@ export function createWorldScene(ports: WorldScenePorts) {
       setRest(actor, { kind: 'gone' }, shown?.layout ?? layout, still ? 'instant' : quiet ? 'fade' : 'walk');
     }
     for (const [id, actor] of actors) if (actor.gone) { actors.delete(id); drawnSheet.delete(id); }
+    actorsVersion += 1;
   }
 
   /** Desk slots and the grow-only capacity of every team: a person keeps their desk while they are on the floor,
@@ -304,8 +353,26 @@ export function createWorldScene(ports: WorldScenePorts) {
           x: Math.min(body.x, tag.x), y: Math.min(body.y, tag.y),
           w: Math.max(body.x + body.w, tag.x + tag.w) - Math.min(body.x, tag.x), h: Math.max(body.y + body.h, tag.y + tag.h) - Math.min(body.y, tag.y),
         } : body;
+        const detailParts: string[] = [];
+        if (actor.person.detail) detailParts.push(actor.person.detail);
+        detailParts.push(words.state);
+        const teamWage = actor.person.role === 'lead' || actor.person.role === 'router'
+          ? teamsByKey.get(actor.person.team)?.wageCny : undefined;
+        const wageVal = teamWage ?? actor.person.wageCny;
+        if (wageVal && wageVal > 0) {
+          const wStr = formatWageCny(wageVal, true);
+          const sVal = (actor.person.role === 'lead' ? teamsByKey.get(actor.person.team)?.cacheSavingsCny : actor.person.cacheSavingsCny) ?? 0;
+          const sStr = sVal >= 0.01 ? formatWageCny(sVal, true) : '';
+          detailParts.push(text.personWageDetail ? text.personWageDetail(wStr, sStr) : sStr ? `${wStr} (-${sStr})` : wStr);
+        }
+        const h = actor.person.harness;
+        if (h && (h.swarmsRunning + h.swarmsQueued + h.commandsRunning > 0)) {
+          const swarms = h.swarmsRunning + h.swarmsQueued;
+          detailParts.push(text.personHarnessDetail ? text.personHarnessDetail(swarms, h.commandsRunning)
+            : [swarms ? `⚡${swarms}` : '', h.commandsRunning ? `>_${h.commandsRunning}` : ''].filter(Boolean).join(' '));
+        }
         next.push({ id: actor.id, kind: 'person', ...box, label: words.label,
-          detail: `${actor.person.detail ? `${actor.person.detail} · ` : ''}${words.state}`,
+          detail: detailParts.join(' · '),
           data: { person: actor.id, role: actor.person.role, ...(actor.person.emphasis ? { emphasis: actor.person.emphasis } : {}) } });
       }
       const { results, fan } = deskDocuments();
@@ -335,18 +402,48 @@ export function createWorldScene(ports: WorldScenePorts) {
         next.push({ id: trophy.id, kind: 'extra', x: shelf[index].x, y: shelf[index].y, w: TROPHY_W, h: TROPHY_H,
           label: `${text.trophy(trophy.title)} · ${detail}`, detail, data: { extra: trophy.id } });
       });
+      // Interactive office facilities (lower hit priority than documents/trophies/people).
+      const payRect = payrollWallRect(layout);
+      const companyWage = formatWageCny(office.companyWageCny ?? 0);
+      const companySaved = (office.companyCacheSavingsCny ?? 0) >= 0.01 ? formatWageCny(office.companyCacheSavingsCny ?? 0) : '';
+      const payTitle = text.payrollBoardTitle || 'Payroll';
+      const payDetail = text.payrollBoardDetail ? text.payrollBoardDetail(companyWage, companySaved) : companyWage;
+      next.push({ id: 'facility:payroll', kind: 'facility', ...payRect, label: `${payTitle} · ${companyWage}`, detail: payDetail, data: { facility: 'payroll' } });
+
+      const ownerDesk = { x: layout.owner.desk.x, y: layout.owner.desk.y - 20, w: layout.owner.desk.w, h: layout.owner.desk.h + 20 };
+      const ownerDeskLabel = text.ownerDeskLabel || text.ownerPlate;
+      next.push({ id: 'facility:owner-desk', kind: 'facility', ...ownerDesk, label: ownerDeskLabel, detail: text.ownerDeskDetail || '', data: { facility: 'owner-desk' } });
+
+      const totalRoutine = office.teams.reduce((sum, team) => sum + team.routine, 0);
+      const coffeeLabel = text.coffeeBarLabel || 'Coffee bar';
+      next.push({ id: 'facility:coffee-bar', kind: 'facility', ...layout.bar, label: coffeeLabel,
+        detail: text.coffeeBarDetail ? text.coffeeBarDetail(totalRoutine) : '', data: { facility: 'coffee-bar' } });
+
+      const printerDecor = layout.decor.find(item => item.kind === 'printer');
+      if (printerDecor) {
+        next.push({ id: 'facility:printer', kind: 'facility', x: printerDecor.x - 24, y: printerDecor.y - 36, w: 48, h: 42,
+          label: text.printerLabel || 'Deliverables', detail: text.printerDetail || '', data: { facility: 'printer' } });
+      }
+      const loungeLabel = text.loungeLabel || 'Meeting lounge';
+      next.push({ id: 'facility:lounge', kind: 'facility', ...layout.lounge, label: loungeLabel,
+        detail: text.loungeDetail ? text.loungeDetail(office.totalSwarms ?? 0, office.totalCommands ?? 0) : '', data: { facility: 'lounge' } });
     }
     hits = next;
+    hitsById = new Map(next.map(hit => [hit.id, hit]));
     targetList = hits.map(hit => ({ id: hit.id, label: hit.label, x: hit.x, y: hit.y, width: hit.w, height: hit.h,
       current: hit.id === selected, data: hit.data }));
+  }
+
+  function hitRank(kind: HitBox['kind']): number {
+    return kind === 'document' || kind === 'extra' ? 3 : kind === 'person' ? 2 : 1;
   }
 
   function hitAt(point: { x: number; y: number }): HitBox | null {
     let best: HitBox | null = null;
     for (const hit of hits) {
       if (point.x < hit.x || point.x > hit.x + hit.w || point.y < hit.y || point.y > hit.y + hit.h) continue;
-      // Documents and the owner's things lie on top of people; among people the one nearer the viewer wins.
-      if (!best || (best.kind === 'person' && hit.kind !== 'person') || (best.kind === hit.kind && hit.y + hit.h > best.y + best.h)) best = hit;
+      // Documents/trophies win over people, people win over background facilities; among ties nearer viewer wins.
+      if (!best || hitRank(hit.kind) > hitRank(best.kind) || (hitRank(hit.kind) === hitRank(best.kind) && hit.y + hit.h > best.y + best.h)) best = hit;
     }
     return best;
   }
@@ -725,7 +822,7 @@ export function createWorldScene(ports: WorldScenePorts) {
     // room for two lines (layout.ts tagBands).
     const y = deskTagY(seat, lines.get(actor.id) ?? 0, pixel);
     if (actor.home.kind === 'seat' && actor.home.slot === LEAD_SLOT) {
-      const zone = layout.zones.find(each => each.key === actor.person.team);
+      const zone = zonesMap(layout).get(actor.person.team);
       // In the far overview, prefer one room name to two overlapping labels for the room and its lead.
       const tagTop = y - tagBox(ports.fontFamily, '', true, 0, 0, pixel).h / 2;
       if (zone && (tagTop - zone.banner.y) / pixel < roomSignHeight(1 / pixel) / 2 + TAG_GAP) return null;
@@ -733,11 +830,10 @@ export function createWorldScene(ports: WorldScenePorts) {
     return { x: seat.x, y, above: seat.facing === 'down' };
   }
 
-  /** The line each Worker's tag takes, outward from its desk row: the tags of a pod row are placed left to right,
-   * each on the innermost line where it clears the tags already there by a few pixels. A row of short names stays on
-   * one line; a Worker's tag is at most two desks wide (life.ts tagBox), so neighbours that would touch alternate
-   * between two lines and every tag stays centred on its person. */
+  /** The line each Worker's tag takes, outward from its desk row: cached by layout, zoom pixel & actor revision. */
   function tagLines(layout: OfficeLayout, pixel: number): Map<string, number> {
+    const key = `${shapeKey}|${pixel.toFixed(4)}|${actorsVersion}`;
+    if (tagLinesCache.key === key) return tagLinesCache.lines;
     const rows = new Map<string, { id: string; left: number; right: number }[]>();
     for (const actor of actors.values()) {
       const home = actor.home;
@@ -752,6 +848,7 @@ export function createWorldScene(ports: WorldScenePorts) {
     }
     const lines = new Map<string, number>();
     for (const row of rows.values()) packLines(row, TAG_GAP * pixel).forEach((line, index) => lines.set(row[index].id, line));
+    tagLinesCache = { key, lines };
     return lines;
   }
 
@@ -795,7 +892,8 @@ export function createWorldScene(ports: WorldScenePorts) {
     const blend = shown!;
     const zoneAlpha = (key: string) => blend.zoneAlpha.get(key) ?? 1;
     const beat = Math.floor(frame.now / BEAT_MS);
-    const teams = new Map(office.teams.map(team => [team.key, team]));
+    const teams = teamsByKey;
+    const zones = zonesMap(layout);
 
     frame.world();
     ctx.imageSmoothingEnabled = true;
@@ -806,10 +904,48 @@ export function createWorldScene(ports: WorldScenePorts) {
     const colors = office.teams.map(team => team.color).join();
     drawCached(ctx, floorLayer, settled ? `${view}|${Boolean(atlas)}|${level}|${hour}|${colors}` : '',
       target => paintFloor(target, layout, blend, atlas, look, level, hour, teams));
+    const hoverId = frame.hover, focusId = frame.focus;
     if (atlas) {
       ctx.globalAlpha = reveal * furniture;
       drawBoard(ctx, layout);
       drawTrophies(ctx, layout, office.trophies);
+      // In-room live back-wall mini Kanban boards & real Lead desk daily salary stacks.
+      for (const zone of layout.zones) {
+        const team = teams.get(zone.key);
+        if (!team) continue;
+        ctx.globalAlpha = reveal * furniture * zoneAlpha(zone.key);
+        if (team.board?.tasks.length) drawRoomBoard(ctx, zone, team.board.tasks, palette.daylight);
+        const tier = wageTier(team.wageCny ?? 0);
+        if (tier > 0) drawWageStack(ctx, zone.lead.desk.x + 8, zone.lead.desk.y + 8, tier, palette.daylight);
+      }
+      ctx.globalAlpha = reveal * furniture;
+      // Owner's Office live Company Payroll Wall Board (clickable -> Payroll Ledger).
+      const payTitle = text.payrollBoardTitle || 'PAYROLL';
+      const payAmt = formatWageCny(office.companyWageCny ?? 0);
+      const paySaved = (office.companyCacheSavingsCny ?? 0) >= 0.01 ? `-${formatWageCny(office.companyCacheSavingsCny ?? 0, true)}` : '';
+      drawPayrollWallBoard(
+        ctx, payrollWallRect(layout), payTitle, payAmt, paySaved, ports.fontFamily,
+        palette.daylight, hoverId === 'facility:payroll' || focusId === 'facility:payroll',
+      );
+      // Subtle brass orchestration links from Global Router to active project rooms when Router is focused/hovered/selected.
+      const routerTeam = office.teams.find(team => team.kind === 'router');
+      const routerZone = routerTeam ? zones.get(routerTeam.key) : undefined;
+      if (routerTeam && routerZone && (selected === routerTeam.lead.id || hoverId === routerTeam.lead.id)) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(232, 176, 74, 0.45)';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([4, 4]);
+        for (const team of office.teams) {
+          if (team.kind !== 'project' || (team.lead.state !== 'working' && !team.workers.some(w => w.state === 'working'))) continue;
+          const z = zones.get(team.key);
+          if (!z) continue;
+          ctx.beginPath();
+          ctx.moveTo(routerZone.lead.x, routerZone.lead.y);
+          ctx.quadraticCurveTo((routerZone.lead.x + z.lead.x) / 2, Math.min(routerZone.lead.y, z.lead.y) - 24, z.lead.x, z.lead.y);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
     }
     /** A person sitting at a desk that arrives or leaves with its room or pod shows with that desk. */
     const roomOf = (actor: Actor): Drawn['room'] => {
@@ -820,7 +956,7 @@ export function createWorldScene(ports: WorldScenePorts) {
       const pod = home.slot < 0 ? undefined : blend.podAlpha.get(`${home.zone}:${Math.floor(home.slot / SEATS_PER_POD)}`);
       const alpha = zoneAlpha(home.zone) * (pod ?? 1);
       if (alpha >= 1 && pod === undefined) return SETTLED_ROOM;
-      return { alpha, clip: pod === undefined ? null : layout.zones.find(zone => zone.key === home.zone) ?? null };
+      return { alpha, clip: pod === undefined ? null : zones.get(home.zone) ?? null };
     };
     // People, back to front, with their lit screens beneath them.
     const drawn: Drawn[] = [];
@@ -844,7 +980,6 @@ export function createWorldScene(ports: WorldScenePorts) {
         sprite(ctx, box.name, box.x, box.y, box.w, box.h, item.room.clip);
       }
     }
-    const hoverId = frame.hover, focusId = frame.focus;
     for (const item of drawn) {
       const status = statusOf(item.actor);
       if (status === 'exception' && item.sheet) {
@@ -863,11 +998,15 @@ export function createWorldScene(ports: WorldScenePorts) {
     }
     ctx.globalAlpha = reveal * furniture;
     if (atlas) drawDocuments(ctx, layout);
+    if (atlas && layout.watchdog) {
+      ctx.globalAlpha = reveal * furniture * blend.watchdogAlpha;
+      drawWatchdogMonitor(ctx, layout.watchdog.station, office.watchdogSignals ?? 0, t, ports.fontFamily);
+    }
     if (atlas) for (const zone of layout.zones) { ctx.globalAlpha = reveal * furniture * zoneAlpha(zone.key); wallClock(ctx, zone, date, palette.daylight); }
     ctx.globalAlpha = 1;
     drawGradeLayer(ctx, settled ? `${view}|${hour}` : '', target => {
       target.globalAlpha = reveal;
-      drawGrade(target, layout, palette, grade, roomLights(layout));
+      drawGrade(target, layout, palette, grade, cachedLights(layout));
       target.globalAlpha = 1;
     });
     // Once the evening dims the room, a working screen casts a faint glow on its desk; by day a lit screen is
@@ -884,8 +1023,7 @@ export function createWorldScene(ports: WorldScenePorts) {
       }
     }
     ctx.globalAlpha = 1;
-    particles.draw(ctx);
-    // Signals over the light: the Watchdog's beacon, tags, bubbles and the marks above heads.
+    // Signals over the light: Watchdog beacon, world-space steam/harness badges, thought bubbles, emblems, particles.
     const watchdog = office.teams.find(team => team.kind === 'watchdog')?.lead;
     if (layout.watchdog && watchdog?.emphasis === 'exception') {
       const [sx, sy] = PROPS['watchdog-station'].slots!.alarm;
@@ -894,24 +1032,32 @@ export function createWorldScene(ports: WorldScenePorts) {
       sprite(ctx, 'alarm', layout.watchdog.station.x + sx - beacon.anchor[0], layout.watchdog.station.y + sy - beacon.anchor[1], beacon.size[0], beacon.size[1]);
     }
     const tagsShown = new Map<string, { y: number; above: boolean }>();
+    const tagQueue: Array<{ item: Drawn; status: Status; anchor: TagAnchor }> = [];
     const lines = tagLines(layout, frame.pixel);
+    const leadTagH = tagBox(ports.fontFamily, '', true, 0, 0, frame.pixel).h;
+    const workerTagH = tagBox(ports.fontFamily, '', false, 0, 0, frame.pixel).h;
     for (const item of drawn) {
       if (!item.sheet) continue;
-      const anchor = tagAnchor(item.actor, item.pose, layout, lines);
-      if (!anchor) continue;
       const status = statusOf(item.actor);
       ctx.globalAlpha = reveal * item.pose.alpha * item.fade * item.room.alpha;
-      if (status === 'idle' && item.pose.kind === 'seated') {
-        const seat = seatAt(layout, item.actor.home);
-        if (seat) steam(ctx, seat.desk.x + seat.desk.w - 9, seat.desk.y + (seat.facing === 'up' ? 2 : 8), t + item.actor.phase * 300);
+      const seat = item.pose.kind === 'seated' ? seatAt(layout, item.actor.home) : null;
+      if (status === 'idle' && seat) {
+        steam(ctx, seat.desk.x + seat.desk.w - 9, seat.desk.y + (seat.facing === 'up' ? 2 : 8), t + item.actor.phase * 300);
       }
-      const pulse = status === 'decision' ? (t ? 0.5 + 0.5 * Math.sin(t / 420 + item.actor.phase) : 1) : 0;
-      const at = frame.project({ x: anchor.x + item.shake, y: anchor.y - item.pose.lift });
-      frame.screen();
-      nameTag(ctx, ports.fontFamily, labelOf(item.actor.person), status, item.actor.person.role !== 'worker', teams.get(item.actor.person.team)?.color ?? UI.gold,
-        at.x, at.y, pulse, frame.pixel, palette.daylight);
-      frame.world();
-      const height = tagBox(ports.fontFamily, '', item.actor.person.role !== 'worker', 0, 0, frame.pixel).h;
+      // Real live harness activity: orbiting Swarm orbs & running background terminal ">_" badge.
+      const harness = item.actor.person.harness;
+      if (harness && seat) {
+        if (harness.swarmsRunning + harness.swarmsQueued > 0) {
+          drawSwarmOrbs(ctx, seat.x, seat.desk.y - 2, harness.swarmsRunning, harness.swarmsQueued, t + item.actor.phase * 210, ports.fontFamily);
+        }
+        if (harness.commandsRunning > 0) {
+          drawTerminalBadge(ctx, seat.desk.x + seat.desk.w - 8, seat.desk.y + 4, harness.commandsRunning, t + item.actor.phase * 130, ports.fontFamily);
+        }
+      }
+      const anchor = tagAnchor(item.actor, item.pose, layout, lines);
+      if (!anchor) continue;
+      tagQueue.push({ item, status, anchor });
+      const height = item.actor.person.role !== 'worker' ? leadTagH : workerTagH;
       tagsShown.set(item.actor.id, { y: anchor.y - height / 2, above: anchor.above });
     }
     for (const item of drawn) {
@@ -929,15 +1075,31 @@ export function createWorldScene(ports: WorldScenePorts) {
       const bob = emphasis === 'decision' && t ? Math.sin(t / 380 + item.actor.phase) * 1.8 : 0;
       sprite(ctx, name, box.x + box.w / 2 - mark.anchor[0] + item.shake, top - mark.size[1] + bob, mark.size[0], mark.size[1]);
     }
-    drawSigns(frame, layout, teams, blend);
     ctx.globalAlpha = 1;
-    const focused = focusId ? hits.find(hit => hit.id === focusId) : undefined;
+    particles.draw(ctx, ports.fontFamily);
+    // Subtle focus bracket on hovered facility or keyboard-focused target (world space).
+    const hoveredFacility = hoverId.startsWith('facility:') ? hitsById.get(hoverId) : undefined;
+    if (hoveredFacility && hoveredFacility.id !== 'facility:payroll') {
+      frame.painter.hotspot(ctx, [hoveredFacility.x - 2, hoveredFacility.y - 2, hoveredFacility.w + 4, hoveredFacility.h + 4], frame.pixel, frame.now, 'hover');
+    }
+    const focused = focusId ? hitsById.get(focusId) : undefined;
     if (focused) frame.painter.hotspot(ctx, [focused.x - 3, focused.y - 3, focused.w + 6, focused.h + 6], frame.pixel, frame.now, 'focus');
     if (focusId !== lastFocus) {
       lastFocus = focusId;
       if (focused && !visible(focused)) followId = focused.id;
     }
-    const tipHit = hits.find(hit => hit.id === (hoverId || focusId));
+    // Single batched screen-space pass for ALL name tags, room signs, and tooltip.
+    frame.screen();
+    for (const { item, status, anchor } of tagQueue) {
+      ctx.globalAlpha = reveal * item.pose.alpha * item.fade * item.room.alpha;
+      const pulse = status === 'decision' ? (t ? 0.5 + 0.5 * Math.sin(t / 420 + item.actor.phase) : 1) : 0;
+      const at = frame.project({ x: anchor.x + item.shake, y: anchor.y - item.pose.lift });
+      nameTag(ctx, ports.fontFamily, labelOf(item.actor.person), status, item.actor.person.role !== 'worker', teams.get(item.actor.person.team)?.color ?? UI.gold,
+        at.x, at.y, pulse, frame.pixel, palette.daylight);
+    }
+    drawSigns(frame, layout, teams, blend);
+    ctx.globalAlpha = 1;
+    const tipHit = hitsById.get(hoverId || focusId);
     frame.screen();
     if (tipHit && tip.id === tipHit.id && tip.alpha > 0) tooltip(ctx, frame, tipHit, tip.alpha);
   }
@@ -994,29 +1156,46 @@ export function createWorldScene(ports: WorldScenePorts) {
       if (reveal < 1 || (art.theme() !== null && furniture < 1) || [...sheetFade.values()].some(value => value < 1)) return 0;
       if (moving || landed.size || (tip.id && tip.alpha < 1) || (lastHover || lastFocus) !== tip.id) return 0;
       if (particles.busy) return 0;
-      for (const actor of actors.values()) if (isMoving(actor)) return 0;
+      let anyActive = false;
+      let anySmoothSignal = false;
+      for (const actor of actors.values()) {
+        if (isMoving(actor)) return 0;
+        if (actor.person.emphasis === 'exception' || actor.person.emphasis === 'decision') anySmoothSignal = true;
+        if (actor.person.state === 'working' || actor.person.state === 'waiting' || actor.person.harness) anyActive = true;
+      }
       // Under reduced motion only the wall clocks change, once a minute.
       if (motionless || still) return Math.min(hour, MINUTE_MS - ((performance.timeOrigin + now) % MINUTE_MS));
-      // Otherwise the office is alive while anyone is in it: people type, bubbles think, steam rises.
-      return actors.size ? 0 : hour;
+      if (anySmoothSignal) return 0;
+      if (!actors.size) return hour;
+      // Beat-locked cadence: sprite typing cells only advance on BEAT_MS (125 ms) boundaries, so waking
+      // on exact beat boundaries delivers identical animation while avoiding redundant 60–144 Hz repaints.
+      const cadence = anyActive ? BEAT_MS : IDLE_TICK_MS;
+      return Math.min(hour, Math.max(16, cadence - ((performance.timeOrigin + now) % cadence)));
     },
     hit(point) { return hitAt(point)?.id ?? ''; },
     targets() {
       if (targetsDirty) rebuildTargets();
       return targetList;
     },
-    activate(id) {
-      const hit = hits.find(each => each.id === id);
+    activate(id, source) {
+      const hit = hitsById.get(id);
       if (!hit || !office) return;
-      if (hit.kind === 'person') ports.open({ kind: 'person', id });
-      else if (hit.kind === 'document') ports.open({ kind: 'document', id });
+      if (hit.kind === 'person') {
+        const nowTs = performance.now();
+        const isDouble = source === 'pointer' && lastActivateId === id && (nowTs - lastActivateAt) <= DOUBLE_TAP_MS;
+        lastActivateId = id;
+        lastActivateAt = nowTs;
+        ports.open({ kind: 'person', id, ...(isDouble ? { mode: 'chat' } : {}) });
+      } else if (hit.kind === 'facility') {
+        ports.open({ kind: 'facility', facility: hit.data.facility as OfficeFacility });
+      } else if (hit.kind === 'document') ports.open({ kind: 'document', id });
       else if (id === 'pile') ports.open({ kind: 'document', id: hit.data.document });
       else if (id === 'board' && office.whiteboard) ports.open({ kind: 'person', id: office.whiteboard.owner });
       else ports.open({ kind: 'document', id });
     },
     follow() {
       if (!followId) return undefined;
-      const hit = hits.find(each => each.id === followId);
+      const hit = hitsById.get(followId);
       if (!hit) { followId = ''; return undefined; }
       const goal = { x: hit.x + hit.w / 2, y: hit.y + hit.h / 2 };
       const probe = clampCamera({ ...camera, insets: { ...camera.insets }, x: goal.x, y: goal.y });
@@ -1047,6 +1226,7 @@ export function createWorldScene(ports: WorldScenePorts) {
       const firstSight = !office;
       const quiet = settling || isSettling;
       office = next;
+      teamsByKey = new Map(next.teams.map(team => [team.key, team]));
       settling = isSettling;
       for (const team of next.teams) {
         tagLabels(team.workers.map(worker => worker.name)).forEach((label, index) => labels.set(team.workers[index].id, label));
@@ -1096,6 +1276,18 @@ export function createWorldScene(ports: WorldScenePorts) {
       targetsDirty = true;
       ports.wake();
     },
+    /** Spawns a floating "+¥" receipt over the person's desk when real daily spend rises. */
+    popWage(personId: string, deltaCny: number) {
+      if (still || deltaCny < 0.01) return;
+      const layout = layoutNow();
+      const actor = actors.get(personId);
+      if (!layout || !actor) return;
+      const pose = actorPose(actor, layout, 0, true);
+      if (!pose) return;
+      const box = boxOf(pose);
+      particles.popWage(box.x + box.w / 2, box.y - 6, `+${formatWageCny(deltaCny, true)}`);
+      ports.wake();
+    },
     documentCounts() {
       const { results, fan } = deskDocuments();
       return { reports: results.length + fan.filter(document => document.kind === 'report').length,
@@ -1123,7 +1315,9 @@ export function createWorldScene(ports: WorldScenePorts) {
     dispose() {
       disposed = true;
       actors.clear(); podLayers.clear(); windowLayers.clear(); sheetLayers.clear(); roomPatterns.clear(); signs.clear(); particles.clear();
-      patterns = null; hits = []; targetList = [];
+      patterns = null; hits = []; hitsById.clear(); targetList = [];
+      teamsByKey.clear(); zoneByKey.clear(); zoneCacheLayout = null;
+      lightsCache = { key: '', lights: [] }; tagLinesCache = { key: '', lines: new Map() };
       floorLayer.canvas = lightLayer.canvas = null;
     },
   };

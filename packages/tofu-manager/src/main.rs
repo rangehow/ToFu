@@ -203,14 +203,35 @@ fn main() {
     }
     slog!(Info, "Supervisor stopped.");
     if let Some((request, image)) = server.pending_exec() {
+        // Name the requester on the exec's own line. On 2026-12-13 22:16:03 this
+        // line carried only a generation and a free-text `source`, so the
+        // process that re-exec'd onto a release build written 25.8s earlier
+        // could not be asked, then or later, who asked for it.
+        let record = server.pending_reload_record();
         slog!(
             Warning,
-            "Re-executing Supervisor for source generation {} (source={}).",
+            "Re-executing Supervisor for source generation {} (source={}, requestedBy={}, requestId={}, {} -> {}).",
             request
                 .get("expectedFingerprint")
                 .and_then(|v| v.as_str())
                 .unwrap_or(""),
-            request.get("source").and_then(|v| v.as_str()).unwrap_or("")
+            request.get("source").and_then(|v| v.as_str()).unwrap_or(""),
+            record
+                .as_ref()
+                .map(|record| record.requested_by.as_str())
+                .unwrap_or(tofu_manager::reload_request::ReloadRequester::Unknown.as_str()),
+            record
+                .as_ref()
+                .map(|record| record.request_id.as_str())
+                .unwrap_or(""),
+            record
+                .as_ref()
+                .map(|record| record.prev_sha256.as_str())
+                .unwrap_or(""),
+            record
+                .as_ref()
+                .map(|record| record.candidate_sha256.as_str())
+                .unwrap_or(""),
         );
         server.prepare_exec();
         use std::os::unix::process::CommandExt;

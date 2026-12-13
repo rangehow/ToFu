@@ -984,9 +984,10 @@ fn verified_rates_and_raw_pricing_validation_matrix() {
         json!({"input": 3.0}),
         json!({"input": 3.0, "output": 15.0, "cacheReadMul": "high"}),
     ] {
-        assert!(
-            summary_cost::verified_rates(&bad, None).is_err(),
-            "must reject {bad}"
+        assert_eq!(
+            summary_cost::verified_rates(&bad, None),
+            Err("pricing_unavailable".to_owned()),
+            "must reject {bad} as pricing_unavailable"
         );
     }
     // CNY requires a positive exchange rate and records it.
@@ -1007,7 +1008,10 @@ fn verified_rates_and_raw_pricing_validation_matrix() {
 
     // Raw pricing: tiers must be unique, cover the prompt, and agree on cache math.
     let raw_plain = json!({"currency": "USD", "input": 3.0, "output": 15.0});
-    assert!(summary_cost::validate_raw_pricing(&raw_plain, 10_000).is_ok());
+    assert_eq!(
+        summary_cost::validate_raw_pricing(&raw_plain, 10_000),
+        Ok(())
+    );
     let tiered = json!({
         "currency": "USD", "input": 3.0, "output": 15.0,
         "contextTiers": [
@@ -1015,7 +1019,7 @@ fn verified_rates_and_raw_pricing_validation_matrix() {
             {"maxPromptTokens": 200_000, "input": 6.0, "output": 20.0},
         ],
     });
-    assert!(summary_cost::validate_raw_pricing(&tiered, 150_000).is_ok());
+    assert_eq!(summary_cost::validate_raw_pricing(&tiered, 150_000), Ok(()));
     assert_eq!(
         summary_cost::validate_raw_pricing(&tiered, 300_000).unwrap_err(),
         "unqualified_context_tier"
@@ -1027,14 +1031,25 @@ fn verified_rates_and_raw_pricing_validation_matrix() {
             {"maxPromptTokens": 100_000, "input": 3.0, "output": 15.0},
         ],
     });
-    assert!(summary_cost::validate_raw_pricing(&dup_tiers, 10).is_err());
+    assert_eq!(
+        summary_cost::validate_raw_pricing(&dup_tiers, 10),
+        Err("unqualified_context_tier".to_owned())
+    );
+    let nonpos_tier = json!({
+        "currency": "USD", "input": 3.0, "output": 15.0,
+        "contextTiers": [{"maxPromptTokens": 0, "input": 3.0, "output": 15.0}],
+    });
+    assert_eq!(
+        summary_cost::validate_raw_pricing(&nonpos_tier, 10),
+        Err("invalid_context_tiers".to_owned())
+    );
     let bad_cache = json!({"currency": "USD", "input": 3.0, "output": 15.0, "cache_read": 99.0, "cacheReadMul": 0.1});
     assert_eq!(
         summary_cost::validate_raw_pricing(&bad_cache, 10).unwrap_err(),
         "unresolved_cache_rate"
     );
     let ok_cache = json!({"currency": "USD", "input": 3.0, "output": 15.0, "cache_read": 0.3, "cacheReadMul": 0.1});
-    assert!(summary_cost::validate_raw_pricing(&ok_cache, 10).is_ok());
+    assert_eq!(summary_cost::validate_raw_pricing(&ok_cache, 10), Ok(()));
 }
 
 #[test]
@@ -1287,7 +1302,11 @@ fn evidence_ledger_dedupes_modified_files_and_formats_ids() {
     let task = json!({"modifiedFiles": ["src/main.rs", "src/main.rs", "src/lib.rs"]});
     let ledger = evidence::build_evidence_ledger(&msgs, Some(&task), "conv-1").unwrap();
     let entries = ledger["entries"].as_array().unwrap();
-    assert!(!entries.is_empty());
+    assert_eq!(
+        entries.len(),
+        2,
+        "two distinct modified files emit two entries: {entries:?}"
+    );
     for entry in entries {
         let id = entry["id"].as_str().unwrap();
         assert!(
@@ -1392,11 +1411,14 @@ fn middle_and_superseded_turn_selection_protect_boundaries() {
     ));
     let plan = methods::plan_prune_hermes(&hmsgs, 10, 0, false);
     let muts = plan["mutations"].as_array().unwrap();
-    assert!(!muts.is_empty());
-    assert!(
-        muts.iter()
-            .all(|m| m["idx"].as_u64().unwrap() as usize != hmsgs.len() - 1),
-        "hot tail protected"
+    let mutated_idxs: Vec<usize> = muts
+        .iter()
+        .map(|m| m["idx"].as_u64().unwrap() as usize)
+        .collect();
+    assert_eq!(
+        mutated_idxs,
+        vec![2, 4, 6, 8],
+        "all 4 cold tool results prune while latest hot result at idx 9 stays verbatim"
     );
     for m in muts {
         hmsgs[m["idx"].as_u64().unwrap() as usize]["content"] = m["newContent"].clone();
@@ -1538,6 +1560,6 @@ fn initiator_and_request_message_precedence_matrix() {
     assert!(common::has_tool_calls(
         &json!({"role": "assistant", "tool_calls": [call("c", "read_file")]})
     ));
-    let _ = tokens::usable_context(100, 10, 10);
-    let _ = anchor::posix_normpath("/a//b/./c/");
+    assert_eq!(tokens::usable_context(100, 10, 10), 80);
+    assert_eq!(anchor::posix_normpath("/a//b/./c/"), "/a/b/c");
 }

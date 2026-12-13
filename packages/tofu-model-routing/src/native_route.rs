@@ -847,13 +847,22 @@ mod tests {
                 .kind,
             "native_route_endpoint"
         );
-        assert!(native_transport_validate("http://[::1]:8000/v1", &empty, &empty).is_ok());
-        assert!(native_transport_validate(
+        let (ipv6_url, ipv6_hdrs) =
+            native_transport_validate("http://[::1]:8000/v1", &empty, &empty).unwrap();
+        assert_eq!(ipv6_url, "http://[::1]:8000/v1");
+        assert!(ipv6_hdrs.is_empty());
+
+        let (spaced_url, spaced_hdrs) = native_transport_validate(
             "https://under_score.example/path with space/%3F/%23",
             &empty,
-            &empty
+            &empty,
         )
-        .is_ok());
+        .unwrap();
+        assert_eq!(
+            spaced_url,
+            "https://under_score.example/path with space/%3F/%23"
+        );
+        assert!(spaced_hdrs.is_empty());
 
         let mut bad_hdr = Map::new();
         bad_hdr.insert("X-Bad Name".into(), json!("val"));

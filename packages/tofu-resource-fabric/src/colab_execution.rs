@@ -286,3 +286,139 @@ _tofu_colab_inspect_output()
 "#
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_run(shared_files: bool) -> Run {
+        Run {
+            id: format!("crun-{}", "a".repeat(32)),
+            owner: 7,
+            conversation_id: "conv-1".into(),
+            task_id: "task-1".into(),
+            allocation_id: "alloc-1".into(),
+            grant_id: "grant-1".into(),
+            runtime: "gpu-t4".into(),
+            code_sha256: "b".repeat(64),
+            shared_files,
+            result: None,
+        }
+    }
+
+    #[test]
+    fn run_id_validation_execution_uuid_and_shared_directory_paths() {
+        let valid_id = format!("crun-{}", "0123456789abcdef".repeat(2));
+        assert!(valid_run_id(&valid_id));
+        assert_eq!(
+            shared_directory(&valid_id),
+            Some(format!("/content/tofu-runs/{valid_id}"))
+        );
+
+        for invalid in [
+            "crun-short",
+            &format!("crun-{}", "A".repeat(32)),
+            &format!("other-{}", "a".repeat(32)),
+            &format!("crun-{}", "g".repeat(32)),
+        ] {
+            assert!(!valid_run_id(invalid), "expected invalid: {invalid}");
+            assert_eq!(shared_directory(invalid), None);
+        }
+
+        // execution_id formats a valid RFC 4122 v4 UUID (version nibble '4', variant in 8/9/a/b).
+        let run = sample_run(true);
+        assert_eq!(run.session_id(), run.id);
+        let exec_id = run.execution_id();
+        let parts: Vec<&str> = exec_id.split('-').collect();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(
+            [
+                parts[0].len(),
+                parts[1].len(),
+                parts[2].len(),
+                parts[3].len(),
+                parts[4].len()
+            ],
+            [8, 4, 4, 4, 12]
+        );
+        assert!(parts[2].starts_with('4'));
+        assert!(matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'));
+    }
+
+    #[test]
+    fn input_and_remote_path_normalization_blocks_receipt_hidden_duplicates_and_dir_conflicts() {
+        assert_eq!(file_path("./data/train.csv").unwrap(), "data/train.csv");
+        assert!(file_path("").unwrap_err().contains("workspace-relative"));
+        assert!(file_path("../secret").unwrap_err().contains("escapes"));
+        assert!(remote_file_path(".receipt")
+            .unwrap_err()
+            .contains("reserved for the Colab run receipt"));
+        assert!(remote_file_path(".receipt.tmp/x")
+            .unwrap_err()
+            .contains("reserved for the Colab run receipt"));
+
+        // Valid inputs sort canonically by destination Colab name.
+        let inputs = normalize_inputs(json!([
+            {"path": "b/two.txt"},
+            {"path": "a/one.txt", "name": "alpha/one.txt"}
+        ]))
+        .unwrap();
+        assert_eq!(inputs[0].name.as_deref(), Some("alpha/one.txt"));
+        assert_eq!(inputs[1].name.as_deref(), Some("b/two.txt"));
+
+        // Hidden destination path rejected.
+        let hidden =
+            normalize_inputs(json!([{"path": "a.txt", "name": ".hidden/a.txt"}])).unwrap_err();
+        assert!(hidden.contains("visible Colab name"));
+
+        // Duplicate destination name rejected.
+        let dup = normalize_inputs(json!([
+            {"path": "a.txt", "name": "same.txt"},
+            {"path": "b.txt", "name": "same.txt"}
+        ]))
+        .unwrap_err();
+        assert!(dup.contains("same Colab name"));
+
+        // File/directory prefix collision rejected.
+        let prefix = normalize_inputs(json!([
+            {"path": "a.txt", "name": "dir"},
+            {"path": "b.txt", "name": "dir/sub.txt"}
+        ]))
+        .unwrap_err();
+        assert!(prefix.contains("cannot also be a Colab destination directory"));
+    }
+
+    #[test]
+    fn cell_probe_and_inspect_output_embed_safe_roots_and_validate_transfer_nonce() {
+        let shared_run = sample_run(true);
+        let cell = shared_run.cell("print(\"hi\")");
+        assert!(cell.contains("/content/tofu-runs/crun-"));
+        assert!(cell.contains("hashlib.file_digest"));
+        assert!(cell.contains("finish(\"succeeded\")"));
+        assert!(cell.contains("finish(\"failed\")"));
+
+        let private_run = sample_run(false);
+        let probe = private_run.probe();
+        assert!(probe.contains("pathlib.Path.home() / \".tofu-colab\""));
+        assert!(probe.contains("state in {\"failed\", \"succeeded\", \"running\"}"));
+
+        let nonce = format!("transfer-{}", "f".repeat(32));
+        let inspect = inspect_output(&shared_run.id, true, "out/model.bin", &nonce).unwrap();
+        assert!(inspect.contains("O_NOFOLLOW"));
+        assert!(inspect.contains(&nonce));
+        assert!(inspect.contains("\"out/model.bin\""));
+
+        assert_eq!(
+            inspect_output(&shared_run.id, true, "out/model.bin", "bad-nonce").unwrap_err(),
+            "Invalid Colab transfer ID."
+        );
+        assert_eq!(
+            inspect_output("bad-run", true, "out/model.bin", &nonce).unwrap_err(),
+            "Invalid Colab run ID."
+        );
+        assert!(inspect_output(&shared_run.id, true, ".receipt", &nonce)
+            .unwrap_err()
+            .contains("reserved"));
+    }
+}

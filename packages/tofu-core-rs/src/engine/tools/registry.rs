@@ -206,7 +206,8 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "generate_image"
         | "generate_video"
         | "generate_audio_stem"
-        | "generate_speech" => Some(ToolRoute::Native),
+        | "generate_speech"
+        | "slides_to_video" => Some(ToolRoute::Native),
 
         // ── Native filesystem, search, shell, patch, git, LSP, repo_map, PTC gateway ──
         "read_file" | "read_files" | "write_file" | "edit_file" | "multi_edit" | "delete_file"
@@ -380,6 +381,10 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         "restyle_slides" => Some(ToolRoute::DomainCli {
             domain: DomainKind::MediaStudio,
             op: "restyle_slides",
+        }),
+        "revert_slides" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::MediaStudio,
+            op: "revert_slides",
         }),
         "slides_qa" | "slides_inspect" => Some(ToolRoute::DomainCli {
             domain: DomainKind::MediaStudio,

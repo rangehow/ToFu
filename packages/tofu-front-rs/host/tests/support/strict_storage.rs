@@ -79,13 +79,28 @@ pub fn known_command_fallback(_operation: &str) -> Value {
 
 /// Environment-owned refusals are not route-registration failures. They are
 /// explicit service contracts for an unavailable optional surface; every other
-/// 5xx must fail the audit.
+/// 5xx must fail the audit. Each entry names the exact route template so an
+/// unexpected 5xx on a sibling route under the same prefix can never slip past.
 pub fn expected_environment_refusal(status: u16, path: &str) -> bool {
     matches!(
         (status, path),
-        (503, p) if p.starts_with("/api/v4/auth-sources/")
-            || p == "/api/v4/browser/test"
-            || p.starts_with("/api/v4/resources/colab/")
-            || p.starts_with("/api/v4/resources/remote-access/")
-    ) || matches!((status, path), (502, p) if p.starts_with("/api/v4/trading/"))
+        (
+            503,
+            "/api/v4/auth-sources/<domain>/login"
+                | "/api/v4/browser/test"
+                | "/api/v4/resources/colab/allocate"
+                | "/api/v4/resources/colab/oauth/authorize"
+                | "/api/v4/resources/remote-access/install"
+                | "/api/v4/resources/remote-access/start"
+        ) | (
+            502,
+            "/api/v4/trading/cash"
+                | "/api/v4/trading/holdings"
+                | "/api/v4/trading/transactions"
+                | "/api/v4/trading/sim/journal/<session_id>"
+                | "/api/v4/trading/sim/session/<session_id>"
+                | "/api/v4/trading/sim/sessions"
+                | "/api/v4/trading/sim/strategies"
+        )
+    )
 }

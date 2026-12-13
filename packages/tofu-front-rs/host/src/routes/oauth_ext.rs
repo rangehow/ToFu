@@ -847,6 +847,14 @@ pub(crate) async fn handle(
                 return Some(v4_storage_problem(method, &err, path, request_id, false));
             }
             routes.oauth_live_quota.invalidate(owner, "codex");
+            routes.notify_codex_reset_offer_updated(
+                owner,
+                &json!({
+                    "state": "consumed",
+                    "consumed": true,
+                    "consumed_at": consumed_at,
+                }),
+            );
             let bytes = serde_json::to_vec(&json!({
                 "ok": true,
                 "consumed": true,

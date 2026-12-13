@@ -457,8 +457,14 @@ mod tests {
 
     #[test]
     fn preflight_consumes_authority_capacity_without_allocating_capabilities() {
-        assert!(Registry::new(0).is_err());
-        assert!(Registry::new(usize::MAX).is_err());
+        assert_eq!(
+            Registry::new(0).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            Registry::new(usize::MAX).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
         for maximum in [1024usize, 8 << 20] {
             let registry = Registry::new(maximum).unwrap();
             let mut request = json!({"format":"tofu.native-checkpoint-control/v1", "parameters":{
@@ -471,9 +477,13 @@ mod tests {
                 maximum + headroom()
             );
             request["parameters"]["snapshot_bytes"] = json!(maximum + 1);
-            assert!(registry
-                .response_bound("create", &serde_json::to_vec(&request).unwrap())
-                .is_err());
+            assert_eq!(
+                registry
+                    .response_bound("create", &serde_json::to_vec(&request).unwrap())
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
             assert_eq!(registry.live_capabilities().unwrap(), 0);
         }
     }

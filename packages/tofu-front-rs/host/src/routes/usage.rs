@@ -14,13 +14,18 @@
 use crate::auth::{AuthContext, ADMIN_SCOPE};
 use crate::routes::{
     civil_from_unix_secs, query_param, sha256_hex, v4_conditional_read_response, v4_forbidden,
-    NativeRoutes,
+    NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(super) const COMPACTION_USAGE_NAMESPACE: &str = "compaction_usage_v1";
+pub(super) const TRANSLATION_USAGE_NAMESPACE: &str = "translation_usage_v1";
+/// Existing `record.list` protocol page bound (`packages/tofu-db/src/semantic_executor/compile_domains.rs`).
+const RECORD_LIST_PAGE_LIMIT: usize = 1000;
 
 const RETENTION_DAYS: i64 = 90;
 const MAX_KEYS_PER_DAY: usize = 1024;
@@ -29,6 +34,258 @@ const MAX_KEY_ID_CHARS: usize = 128;
 const MAX_MODEL_ID_CHARS: usize = 256;
 const OVERFLOW_KEY: &str = "_overflow";
 const OVERFLOW_MODEL: &str = "_other";
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct PersistedUsageRecord {
+    pub(super) recorded_at_ms: i64,
+    pub(super) model: String,
+    pub(super) provider_id: Option<String>,
+    pub(super) prompt_tokens: u64,
+    pub(super) completion_tokens: u64,
+    pub(super) cache_read_tokens: u64,
+    pub(super) cache_write_tokens: u64,
+    pub(super) total_tokens: u64,
+    pub(super) cost_cny: Option<f64>,
+    pub(super) cost_usd: Option<f64>,
+}
+
+impl PersistedUsageRecord {
+    pub(super) fn to_pricing_usage_map(&self) -> Map<String, Value> {
+        let mut usage = Map::new();
+        if self.prompt_tokens > 0 {
+            usage.insert("prompt_tokens".to_owned(), Value::from(self.prompt_tokens));
+        } else if self.total_tokens > 0 && self.completion_tokens == 0 {
+            usage.insert("prompt_tokens".to_owned(), Value::from(self.total_tokens));
+        }
+        if self.completion_tokens > 0 {
+            usage.insert(
+                "completion_tokens".to_owned(),
+                Value::from(self.completion_tokens),
+            );
+        }
+        if self.cache_read_tokens > 0 {
+            usage.insert(
+                "cache_read_tokens".to_owned(),
+                Value::from(self.cache_read_tokens),
+            );
+        }
+        if self.cache_write_tokens > 0 {
+            usage.insert(
+                "cache_write_tokens".to_owned(),
+                Value::from(self.cache_write_tokens),
+            );
+        }
+        usage
+    }
+}
+
+fn value_as_u64_nonneg(val: Option<&Value>) -> u64 {
+    match val {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_i64().filter(|&v| v >= 0).map(|v| v as u64))
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(|f| f as u64)
+            })
+            .unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn value_as_i64_any(val: Option<&Value>) -> Option<i64> {
+    match val {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn value_as_pos_f64(val: Option<&Value>) -> Option<f64> {
+    let f = match val {
+        Some(Value::Number(n)) => n.as_f64()?,
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    (f.is_finite() && f >= 0.0).then_some(f)
+}
+
+fn first_u64(obj: &Map<String, Value>, keys: &[&str]) -> u64 {
+    for key in keys {
+        let v = value_as_u64_nonneg(obj.get(*key));
+        if v > 0 {
+            return v;
+        }
+    }
+    0
+}
+
+fn normalize_ts_ms(raw: i64) -> i64 {
+    if raw <= 0 {
+        return 0;
+    }
+    if raw < 100_000_000_000 {
+        raw.saturating_mul(1000)
+    } else {
+        raw
+    }
+}
+
+fn parse_persisted_usage_record(owner_id: i64, row: &Value) -> Option<PersistedUsageRecord> {
+    let obj = row.as_object()?;
+    let val = obj.get("value").and_then(Value::as_object).unwrap_or(obj);
+    if let Some(rec_owner) = value_as_i64_any(
+        val.get("ownerUserId")
+            .or_else(|| val.get("owner_user_id"))
+            .or_else(|| val.get("userId"))
+            .or_else(|| val.get("user_id")),
+    ) {
+        if rec_owner != owner_id {
+            return None;
+        }
+    }
+    let recorded_at_ms = normalize_ts_ms(
+        value_as_i64_any(
+            val.get("recordedAtMs")
+                .or_else(|| val.get("recorded_at_ms"))
+                .or_else(|| val.get("timestampMs"))
+                .or_else(|| val.get("timestamp_ms"))
+                .or_else(|| val.get("timestamp")),
+        )
+        .unwrap_or(0),
+    );
+    if recorded_at_ms <= 0 {
+        return None;
+    }
+    let model = val
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let provider_id = val
+        .get("providerId")
+        .or_else(|| val.get("provider_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let prompt_tokens = first_u64(
+        val,
+        &[
+            "promptTokens",
+            "prompt_tokens",
+            "inputTokens",
+            "input_tokens",
+        ],
+    );
+    let completion_tokens = first_u64(
+        val,
+        &[
+            "completionTokens",
+            "completion_tokens",
+            "outputTokens",
+            "output_tokens",
+        ],
+    );
+    let cache_read_tokens = first_u64(
+        val,
+        &[
+            "cacheReadTokens",
+            "cache_read_tokens",
+            "cacheReadInputTokens",
+            "cache_read_input_tokens",
+        ],
+    );
+    let cache_write_tokens = first_u64(
+        val,
+        &[
+            "cacheWriteTokens",
+            "cache_write_tokens",
+            "cacheCreationInputTokens",
+            "cache_creation_input_tokens",
+        ],
+    );
+    let explicit_total = first_u64(val, &["totalTokens", "total_tokens"]);
+    let total_tokens = if explicit_total > 0 {
+        explicit_total
+    } else {
+        prompt_tokens.saturating_add(completion_tokens)
+    };
+    let cost_cny = value_as_pos_f64(val.get("costCny").or_else(|| val.get("cost_cny")));
+    let cost_usd = value_as_pos_f64(val.get("costUsd").or_else(|| val.get("cost_usd")));
+    if total_tokens == 0
+        && prompt_tokens == 0
+        && completion_tokens == 0
+        && cache_read_tokens == 0
+        && cache_write_tokens == 0
+        && cost_cny.is_none()
+        && cost_usd.is_none()
+    {
+        return None;
+    }
+    Some(PersistedUsageRecord {
+        recorded_at_ms,
+        model,
+        provider_id,
+        prompt_tokens,
+        completion_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        total_tokens,
+        cost_cny,
+        cost_usd,
+    })
+}
+
+/// Load all persisted owner-scoped usage records from a storage `record.list`
+/// namespace (such as `compaction_usage_v1` or `translation_usage_v1`),
+/// strictly isolated to `owner_id`.
+pub(super) async fn load_owner_namespace_usage_records(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    namespace: &str,
+) -> Result<Vec<PersistedUsageRecord>, RouteStorageError> {
+    let prefix = format!("u{owner_id}:");
+    let mut after_key = String::new();
+    let mut records = Vec::new();
+    loop {
+        let mut payload = Map::new();
+        payload.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
+        payload.insert("prefix".to_owned(), Value::String(prefix.clone()));
+        payload.insert("limit".to_owned(), Value::from(RECORD_LIST_PAGE_LIMIT));
+        payload.insert("include_value".to_owned(), Value::Bool(true));
+        if !after_key.is_empty() {
+            payload.insert("after_key".to_owned(), Value::String(after_key.clone()));
+        }
+        let raw = routes.query("record.list", payload).await?;
+        let rows = match raw {
+            Value::Array(items) => items,
+            Value::Null => break,
+            _ => break,
+        };
+        let page_len = rows.len();
+        let mut last_key = String::new();
+        for row in &rows {
+            if let Some(key) = row.get("key").and_then(Value::as_str) {
+                last_key = key.to_owned();
+            }
+            if let Some(parsed) = parse_persisted_usage_record(owner_id, row) {
+                records.push(parsed);
+            }
+        }
+        if page_len < RECORD_LIST_PAGE_LIMIT || last_key.is_empty() || last_key == after_key {
+            break;
+        }
+        after_key = last_key;
+    }
+    Ok(records)
+}
 
 #[derive(Default, Clone)]
 struct UsageRow {
@@ -207,6 +464,105 @@ fn parse_days(query: Option<&str>, default: i64) -> i64 {
         .unwrap_or(default)
 }
 
+fn add_model_tokens(by_model: &mut BTreeMap<String, i64>, raw_model: &str, tokens: i64) {
+    if tokens <= 0 {
+        return;
+    }
+    let model_cand = bounded_label(raw_model, MAX_MODEL_ID_CHARS, OVERFLOW_MODEL);
+    let model_key = if by_model.contains_key(&model_cand) || model_cand == OVERFLOW_MODEL {
+        model_cand
+    } else {
+        let regular = by_model
+            .keys()
+            .filter(|k| k.as_str() != OVERFLOW_MODEL)
+            .count();
+        if regular < MAX_MODELS_PER_KEY - 1 {
+            model_cand
+        } else {
+            OVERFLOW_MODEL.to_owned()
+        }
+    };
+    let cur = by_model.entry(model_key).or_insert(0);
+    *cur = cur.saturating_add(tokens);
+}
+
+#[derive(Default)]
+struct BackgroundUsageWindow {
+    available: bool,
+    daily: BTreeMap<String, UsageRow>,
+    compaction: UsageRow,
+    translation: UsageRow,
+}
+
+impl BackgroundUsageWindow {
+    fn to_json(&self) -> Value {
+        if !self.available {
+            return Value::Null;
+        }
+        let row_json = |row: &UsageRow| {
+            let by_model: Map<String, Value> = row
+                .by_model
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::from(*v)))
+                .collect();
+            json!({
+                "requests": row.requests,
+                "tokens": row.tokens,
+                "by_model": Value::Object(by_model),
+            })
+        };
+        json!({
+            "compaction": row_json(&self.compaction),
+            "translation": row_json(&self.translation),
+            "total": {
+                "requests": self.compaction.requests.saturating_add(self.translation.requests),
+                "tokens": self.compaction.tokens.saturating_add(self.translation.tokens),
+            },
+        })
+    }
+}
+
+async fn load_background_usage_window(
+    routes: &NativeRoutes,
+    owner_id: Option<i64>,
+    start_day: i64,
+    end_day: i64,
+) -> BackgroundUsageWindow {
+    let Some(owner_id) = owner_id.filter(|&id| id > 0) else {
+        return BackgroundUsageWindow::default();
+    };
+    let (comp_res, trans_res) = tokio::join!(
+        load_owner_namespace_usage_records(routes, owner_id, COMPACTION_USAGE_NAMESPACE),
+        load_owner_namespace_usage_records(routes, owner_id, TRANSLATION_USAGE_NAMESPACE),
+    );
+    let mut window = BackgroundUsageWindow {
+        available: comp_res.is_ok() || trans_res.is_ok(),
+        ..BackgroundUsageWindow::default()
+    };
+    for (records, target) in [
+        (comp_res.unwrap_or_default(), &mut window.compaction),
+        (trans_res.unwrap_or_default(), &mut window.translation),
+    ] {
+        for rec in records {
+            let day_num = rec.recorded_at_ms.div_euclid(86_400_000);
+            if day_num < start_day || day_num > end_day {
+                continue;
+            }
+            let tokens = rec.total_tokens.min(i64::MAX as u64) as i64;
+            target.requests = target.requests.saturating_add(1);
+            target.tokens = target.tokens.saturating_add(tokens);
+            add_model_tokens(&mut target.by_model, &rec.model, tokens);
+
+            let ds = format_utc_day(day_num);
+            let day_row = window.daily.entry(ds).or_default();
+            day_row.requests = day_row.requests.saturating_add(1);
+            day_row.tokens = day_row.tokens.saturating_add(tokens);
+            add_model_tokens(&mut day_row.by_model, &rec.model, tokens);
+        }
+    }
+    window
+}
+
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -222,6 +578,7 @@ pub(crate) async fn handle(
     if path != "/api/v4/usage" && path != "/api/v4/usage/summary" {
         return None;
     }
+    let owner_id = principal.and_then(|ctx| ctx.owner_user_id);
     if path == "/api/v4/usage" {
         let days = parse_days(query, 30);
         let requested_key = query_param(query, "key_id")
@@ -238,26 +595,42 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            requested_key
+            requested_key.clone()
         } else {
             principal
                 .map(|ctx| ctx.key_id.clone())
                 .unwrap_or_else(|| "_anon".to_owned())
         };
+        let include_background =
+            requested_key.is_empty() || principal.is_some_and(|ctx| ctx.key_id == requested_key);
         let target_key = bounded_label(&target_key, MAX_KEY_ID_CHARS, "_anon");
         let state = load_usage_state(routes);
         let end = utc_today_day_num();
         let start = end - (days - 1);
+        let background = if include_background {
+            load_background_usage_window(routes, owner_id, start, end).await
+        } else {
+            BackgroundUsageWindow::default()
+        };
         let mut out_days = Vec::with_capacity(days as usize);
         let mut total_req: i64 = 0;
         let mut total_tok: i64 = 0;
         for d in start..=end {
             let ds = format_utc_day(d);
-            let row = state
+            let mut row = state
                 .get(&ds)
                 .and_then(|b| b.get(&target_key))
                 .cloned()
                 .unwrap_or_default();
+            if include_background {
+                if let Some(bg_row) = background.daily.get(&ds) {
+                    row.requests = row.requests.saturating_add(bg_row.requests);
+                    row.tokens = row.tokens.saturating_add(bg_row.tokens);
+                    for (model, tokens) in &bg_row.by_model {
+                        add_model_tokens(&mut row.by_model, model, *tokens);
+                    }
+                }
+            }
             total_req = total_req.saturating_add(row.requests);
             total_tok = total_tok.saturating_add(row.tokens);
             let by_model: Map<String, Value> = row
@@ -272,18 +645,21 @@ pub(crate) async fn handle(
                 "by_model": Value::Object(by_model),
             }));
         }
+        let mut response = json!({
+            "key_id": target_key,
+            "days": out_days,
+            "total": {
+                "requests": total_req,
+                "tokens": total_tok,
+            },
+        });
+        if include_background {
+            if let Some(obj) = response.as_object_mut() {
+                obj.insert("background".to_owned(), background.to_json());
+            }
+        }
         return Some(v4_conditional_read_response(
-            method,
-            headers,
-            &json!({
-                "key_id": target_key,
-                "days": out_days,
-                "total": {
-                    "requests": total_req,
-                    "tokens": total_tok,
-                },
-            }),
-            request_id,
+            method, headers, &response, request_id,
         ));
     }
 
@@ -301,6 +677,7 @@ pub(crate) async fn handle(
     let state = load_usage_state(routes);
     let end = utc_today_day_num();
     let start = end - (days - 1);
+    let background = load_background_usage_window(routes, owner_id, start, end).await;
     let mut daily = Vec::with_capacity(days as usize);
     let mut per_key: BTreeMap<String, (i64, i64)> = BTreeMap::new();
     for d in start..=end {
@@ -315,6 +692,10 @@ pub(crate) async fn handle(
                 entry.0 = entry.0.saturating_add(row.requests);
                 entry.1 = entry.1.saturating_add(row.tokens);
             }
+        }
+        if let Some(bg_row) = background.daily.get(&ds) {
+            day_req = day_req.saturating_add(bg_row.requests);
+            day_tok = day_tok.saturating_add(bg_row.tokens);
         }
         daily.push(json!({
             "date": ds,
@@ -340,7 +721,249 @@ pub(crate) async fn handle(
             "daily": daily,
             "per_key": Value::Object(per_key_json),
             "active_keys": active_keys.len(),
+            "background": background.to_json(),
         }),
         request_id,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::ApiStoragePort;
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+
+    struct UsageMockStore {
+        records: BTreeMap<String, Vec<Value>>,
+        fail_records: bool,
+    }
+
+    impl ApiStoragePort for UsageMockStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            if operation != "record.list" {
+                return Ok(Value::Null);
+            }
+            if self.fail_records {
+                return Err(RouteStorageError::new(
+                    "database_unavailable",
+                    "storage offline",
+                    true,
+                    None,
+                    None,
+                ));
+            }
+            let ns = payload
+                .get("namespace")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let prefix = payload
+                .get("prefix")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let rows = self
+                .records
+                .get(ns)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|row| {
+                    row.get("key")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k.starts_with(prefix))
+                })
+                .collect();
+            Ok(Value::Array(rows))
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    fn admin_principal(owner_id: i64) -> AuthContext {
+        AuthContext {
+            key_id: "key-owner".to_owned(),
+            name: "Owner".to_owned(),
+            scopes: BTreeSet::from(["admin".to_owned(), "usage".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(owner_id),
+            account_user_id: "acct-1".to_owned(),
+            tenant_id: None,
+        }
+    }
+
+    async fn response_json(resp: Response<BoxBody>) -> Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn usage_routes_include_compaction_and_translation_records_and_isolate_owners() {
+        let tmp = tempfile::tempdir().unwrap();
+        let today = utc_today_day_num();
+        let today_str = format_utc_day(today);
+        let today_ms = today * 86_400_000 + 3_600_000;
+
+        // Seed existing API-key usage in config/usage.json.
+        std::fs::create_dir_all(tmp.path().join("config")).unwrap();
+        std::fs::write(
+            tmp.path().join("config").join("usage.json"),
+            serde_json::to_string(&json!({
+                "days": {
+                    &today_str: {
+                        "key-owner": {
+                            "requests": 2,
+                            "tokens": 500,
+                            "by_model": { "gpt-5.4": 500 }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut records = BTreeMap::new();
+        records.insert(
+            COMPACTION_USAGE_NAMESPACE.to_owned(),
+            vec![
+                json!({
+                    "key": format!("u7:conv-1:{today_ms}"),
+                    "value": {
+                        "ownerUserId": 7,
+                        "conversationId": "conv-1",
+                        "model": "qwen3.5-plus",
+                        "promptTokens": 300,
+                        "completionTokens": 100,
+                        "recordedAtMs": today_ms,
+                    }
+                }),
+                // Foreign owner must never leak into owner 7's totals.
+                json!({
+                    "key": format!("u8:conv-foreign:{today_ms}"),
+                    "value": {
+                        "ownerUserId": 8,
+                        "conversationId": "conv-foreign",
+                        "model": "qwen3.5-plus",
+                        "promptTokens": 9999,
+                        "completionTokens": 1,
+                        "recordedAtMs": today_ms,
+                    }
+                }),
+            ],
+        );
+        records.insert(
+            TRANSLATION_USAGE_NAMESPACE.to_owned(),
+            vec![json!({
+                "key": format!("u7:tr-1:{today_ms}"),
+                "value": {
+                    "ownerUserId": 7,
+                    "model": "gemini-3-flash-preview",
+                    "promptTokens": 150,
+                    "completionTokens": 50,
+                    "recordedAtMs": today_ms,
+                }
+            })],
+        );
+
+        let routes = NativeRoutes::with_store(Arc::new(UsageMockStore {
+            records,
+            fail_records: false,
+        }))
+        .with_data_dir(tmp.path());
+        let principal = admin_principal(7);
+        let headers = HeaderMap::new();
+
+        // 1. GET /api/v4/usage?days=1
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/usage",
+            Some("days=1"),
+            &headers,
+            Some(&principal),
+            "req-usage-1",
+        )
+        .await
+        .unwrap();
+        let body = response_json(resp).await;
+        let data = &body["data"];
+        assert_eq!(data["key_id"], "key-owner");
+        assert_eq!(data["total"]["requests"], 4); // 2 api + 1 compaction + 1 translation
+        assert_eq!(data["total"]["tokens"], 1100); // 500 + 400 + 200
+        assert_eq!(data["background"]["compaction"]["requests"], 1);
+        assert_eq!(data["background"]["compaction"]["tokens"], 400);
+        assert_eq!(
+            data["background"]["compaction"]["by_model"]["qwen3.5-plus"],
+            400
+        );
+        assert_eq!(data["background"]["translation"]["requests"], 1);
+        assert_eq!(data["background"]["translation"]["tokens"], 200);
+        assert_eq!(
+            data["background"]["translation"]["by_model"]["gemini-3-flash-preview"],
+            200
+        );
+        assert_eq!(data["background"]["total"]["requests"], 2);
+        assert_eq!(data["background"]["total"]["tokens"], 600);
+        let day_entry = &data["days"][0];
+        assert_eq!(day_entry["date"], today_str);
+        assert_eq!(day_entry["requests"], 4);
+        assert_eq!(day_entry["tokens"], 1100);
+        assert_eq!(day_entry["by_model"]["gpt-5.4"], 500);
+        assert_eq!(day_entry["by_model"]["qwen3.5-plus"], 400);
+        assert_eq!(day_entry["by_model"]["gemini-3-flash-preview"], 200);
+
+        // 2. GET /api/v4/usage/summary?days=1
+        let summary_resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/usage/summary",
+            Some("days=1"),
+            &headers,
+            Some(&principal),
+            "req-usage-2",
+        )
+        .await
+        .unwrap();
+        let summary_body = response_json(summary_resp).await;
+        let summary = &summary_body["data"];
+        assert_eq!(summary["active_keys"], 1);
+        assert_eq!(summary["per_key"]["key-owner"]["tokens"], 500);
+        assert_eq!(summary["daily"][0]["requests"], 4);
+        assert_eq!(summary["daily"][0]["tokens"], 1100);
+        assert_eq!(summary["background"]["compaction"]["tokens"], 400);
+        assert_eq!(summary["background"]["translation"]["tokens"], 200);
+
+        // 3. Storage failure surfaces `background: null` honestly instead of fabricating zeros.
+        let failing_routes = NativeRoutes::with_store(Arc::new(UsageMockStore {
+            records: BTreeMap::new(),
+            fail_records: true,
+        }))
+        .with_data_dir(tmp.path());
+        let fail_resp = handle(
+            &failing_routes,
+            &Method::GET,
+            "/api/v4/usage",
+            Some("days=1"),
+            &headers,
+            Some(&principal),
+            "req-usage-3",
+        )
+        .await
+        .unwrap();
+        let fail_body = response_json(fail_resp).await;
+        assert!(fail_body["data"]["background"].is_null());
+    }
 }

@@ -194,3 +194,170 @@ pub fn event_batch(payload: &Map<String, Value>, owner: u64) -> Option<(&str, u6
         })
         .then_some((task, start))
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn valid_task() -> String {
+        format!("{TASK_PREFIX}{}", "a".repeat(24))
+    }
+
+    fn base_record(task: &str, owner: u64, status: &str, completed_at: u64) -> Value {
+        json!({
+            RECORD_SCOPE: true,
+            super::super::headless_completion_sqlite::RECORD_SCOPE: true,
+            "task_id": task,
+            "user_id": owner,
+            "conv_id": "",
+            "created_at": 100,
+            "completed_at": completed_at,
+            "messages_snapshot": [],
+            "metadata": {"model": "gpt-5"},
+            "status": status,
+            "content": "final answer",
+            "error": null,
+        })
+    }
+
+    #[test]
+    fn replay_page_validation_and_cursor_clamping() {
+        let task = valid_task();
+        assert!(is_task_id(&task));
+        assert!(!is_task_id("agent_client_short"));
+        assert!(!is_task_id(&format!("{TASK_PREFIX}{}", "A".repeat(24))));
+
+        let page = ReplayPage {
+            key: task,
+            user_id: 7,
+            cursor: 5,
+            limit: 100,
+        };
+        assert!(page.valid_for(7));
+        assert!(!page.valid_for(8));
+        assert!(!page.valid_for(0));
+        assert!(!ReplayPage {
+            limit: 0,
+            ..page.clone()
+        }
+        .valid_for(7));
+        assert!(!ReplayPage {
+            limit: 1001,
+            ..page.clone()
+        }
+        .valid_for(7));
+
+        assert_eq!(
+            page.after_sequence(&json!({"base_cursor": 1, "next_cursor": 10})),
+            Some(4)
+        );
+        // Cursor below base_cursor clamps up to base_cursor.
+        assert_eq!(
+            page.after_sequence(&json!({"base_cursor": 8, "next_cursor": 10})),
+            Some(7)
+        );
+        // Cursor at/past next_cursor returns None (already caught up).
+        assert_eq!(
+            page.after_sequence(&json!({"base_cursor": 1, "next_cursor": 5})),
+            None
+        );
+        // Inverted bounds return None.
+        assert_eq!(
+            page.after_sequence(&json!({"base_cursor": 10, "next_cursor": 5})),
+            None
+        );
+    }
+
+    #[test]
+    fn ownership_and_checkpoint_rules_cover_start_running_and_terminal_transitions() {
+        let task = valid_task();
+        let rec = base_record(&task, 7, "running", 0);
+        assert!(owns_record(&rec, &task, 7));
+        assert!(!owns_record(&rec, &task, 8));
+
+        let tofudb_rec = json!({
+            "task_id": task,
+            "user_id": 7,
+            "conv_id": "",
+            "metadata": {STORAGE_TENANT_METADATA: 3},
+        });
+        assert!(owns_tofudb_record(&tofudb_rec, &task, 7, 3));
+        assert!(!owns_tofudb_record(&tofudb_rec, &task, 7, 4));
+
+        // 1. Initial start checkpoint (version 0).
+        let start_payload = json!({
+            CHECKPOINT_SCOPE: true,
+            "key": task,
+            "user_id": 7,
+            "tenant_id": "",
+            "guard_contract": "tofu.task-results.checkpoint.guard/v1",
+            "expected_version": 0,
+            "value": rec,
+            "headless_event": {"taskId": task, "type": "start", "seq": 1, "model": "gpt-5"},
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(checkpoint(&start_payload, 7));
+        assert!(!checkpoint(&start_payload, 8));
+
+        // 2. Intermediate running checkpoint (version >= 1, no event).
+        let mut mid = start_payload.clone();
+        mid.insert("expected_version".into(), json!(1));
+        mid.remove("headless_event");
+        assert!(checkpoint(&mid, 7));
+
+        // 3. Terminal done checkpoint requires completed_at > 0, seq >= 2, matching content.
+        let done_payload = json!({
+            CHECKPOINT_SCOPE: true,
+            "key": task,
+            "user_id": 7,
+            "tenant_id": "",
+            "guard_contract": "tofu.task-results.checkpoint.guard/v1",
+            "expected_version": 2,
+            "value": base_record(&task, 7, "done", 500),
+            "headless_event": {"taskId": task, "type": "done", "seq": 4, "content": "final answer"},
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(checkpoint(&done_payload, 7));
+
+        // Terminal checkpoint with completed_at == 0 is refused.
+        let mut bad_done = done_payload;
+        bad_done.insert("value".into(), base_record(&task, 7, "done", 0));
+        assert!(!checkpoint(&bad_done, 7));
+    }
+
+    #[test]
+    fn event_batch_validates_contiguous_sequences_and_rejects_lifecycle_events() {
+        let task = valid_task();
+        let batch = json!({
+            EVENT_BATCH_SCOPE: true,
+            "user_id": 7,
+            "tenant_id": "",
+            "events": [
+                {"task_id": task, "user_id": 7, "sequence": 2, "event": {"taskId": task, "seq": 2, "type": "delta"}},
+                {"task_id": task, "user_id": 7, "sequence": 3, "event": {"taskId": task, "seq": 3, "type": "tool_call"}},
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert_eq!(event_batch(&batch, 7), Some((task.as_str(), 2)));
+        assert_eq!(event_batch(&batch, 8), None);
+
+        // Non-contiguous sequence rejected.
+        let mut gap = batch.clone();
+        gap["events"][1]["sequence"] = json!(5);
+        gap["events"][1]["event"]["seq"] = json!(5);
+        assert_eq!(event_batch(&gap, 7), None);
+
+        // Terminal/start event inside event_batch rejected.
+        let mut bad_type = batch;
+        bad_type["events"][0]["event"]["type"] = json!("done");
+        assert_eq!(event_batch(&bad_type, 7), None);
+    }
+}

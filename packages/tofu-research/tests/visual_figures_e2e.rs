@@ -13,9 +13,12 @@ use std::path::PathBuf;
 use std::process::Command;
 use tofu_research::research::document as gates;
 use tofu_research::research::figures::{
-    self, BarChartSpec, BarDatum, BarSeries, ColumnGroup, DiagramBlock, HeatmapSpec, LineChartSpec,
-    LinePoint, LineSeries, MultiPanelSpec, PalettePreset, ParadigmContrastSpec, ParetoPlotSpec,
-    ParetoPoint, PipelineStage, StagedPipelineSpec, TableCell, TableColumn, TableRow, TableSpec,
+    self, AlgorithmSpec, AlgorithmStep, ArchitectureBranch, ArchitectureFlowSpec, BarChartSpec,
+    BarDatum, BarSeries, ColumnGroup, CompositeFigureSpec, CompositePanelSpec, DiagramBlock,
+    HeatmapSpec, LineAnnotation, LineChartSpec, LinePoint, LineSeries, MultiPanelSpec,
+    PalettePreset, ParadigmContrastSpec, ParetoPlotSpec, ParetoPoint, PipelineStage,
+    QualitativeCaseSpec, RadarChartSpec, RadarSeries, StackedBarSpec, StackedComponent,
+    StagedPipelineSpec, TableCell, TableColumn, TableRow, TableSpec, TakeawayBoxSpec,
 };
 use tofu_research::research::venue;
 use tofu_research::research::writing_craft;
@@ -55,12 +58,12 @@ fn sample_paradigm_contrast() -> ParadigmContrastSpec {
             },
             DiagramBlock {
                 title: "Dual-Norm Sketch".to_string(),
-                subtitle: Some("O(d) streaming basis".to_string()),
+                subtitle: Some("$\\mathcal{O}(d)$ streaming basis".to_string()),
                 role: Some("novel".to_string()),
             },
             DiagramBlock {
                 title: "Exact Rank Folding".to_string(),
-                subtitle: Some("Preserves Gram matrix".to_string()),
+                subtitle: Some("Preserves $\\mathbf{K}_e^\\top \\mathbf{V}_e$".to_string()),
                 role: Some("invariant".to_string()),
             },
             DiagramBlock {
@@ -102,6 +105,11 @@ fn sample_staged_pipeline() -> StagedPipelineSpec {
                         role: Some("invariant".to_string()),
                     },
                     DiagramBlock {
+                        title: "Mass Anchor".to_string(),
+                        subtitle: Some("Exact softmax mass".to_string()),
+                        role: Some("invariant".to_string()),
+                    },
+                    DiagramBlock {
                         title: "Energy Gauge".to_string(),
                         subtitle: Some("Closed-form bound".to_string()),
                         role: Some("novel".to_string()),
@@ -119,7 +127,7 @@ fn sample_staged_pipeline() -> StagedPipelineSpec {
                     },
                     DiagramBlock {
                         title: "Next Token".to_string(),
-                        subtitle: Some("2.9x throughput".to_string()),
+                        subtitle: Some("$2.9\\times$ throughput".to_string()),
                         role: Some("output".to_string()),
                     },
                 ],
@@ -139,6 +147,13 @@ fn sample_scaling_curve() -> LineChartSpec {
         title: None,
         log_x: true,
         reference_line: Some(("Full-KV Oracle".to_string(), 84.8)),
+        vertical_marker: Some(("64K cliff".to_string(), 64.0)),
+        annotations: vec![LineAnnotation {
+            x: 128.0,
+            y: 82.1,
+            text: "+18.7 pts".to_string(),
+            anchor: Some("north".to_string()),
+        }],
         series: vec![
             LineSeries {
                 name: "SpecFold (Ours)".to_string(),
@@ -334,6 +349,7 @@ fn sample_ablation_bar() -> BarChartSpec {
             },
         ],
         show_values: true,
+        horizontal: false,
         width_cm: None,
         height_cm: None,
         palette: Some("editorial".to_string()),
@@ -406,6 +422,8 @@ fn sample_multipanel() -> MultiPanelSpec {
             title: Some(title.to_string()),
             log_x: false,
             reference_line: None,
+            vertical_marker: None,
+            annotations: Vec::new(),
             width_cm: None,
             height_cm: None,
             palette: Some("editorial".to_string()),
@@ -495,7 +513,227 @@ fn sample_heatmap() -> HeatmapSpec {
         ],
         highlight_row: Some(2),
         decimals: Some(1),
+        show_colorbar: true,
+        higher_is_better: Some(true),
         palette: Some("editorial".to_string()),
+    }
+}
+
+fn sample_architecture_flow() -> ArchitectureFlowSpec {
+    ArchitectureFlowSpec {
+        input: DiagramBlock {
+            title: "Token Stream $\\mathbf{X}_t$".to_string(),
+            subtitle: Some("$\\mathbb{R}^{L \\times d}$".to_string()),
+            role: Some("input".to_string()),
+        },
+        branches: vec![
+            ArchitectureBranch {
+                name: "Branch 1: Spectral Fold".to_string(),
+                blocks: vec![
+                    DiagramBlock {
+                        title: "Subspace Sketch".to_string(),
+                        subtitle: Some("Rank-$r$ QR".to_string()),
+                        role: Some("novel".to_string()),
+                    },
+                    DiagramBlock {
+                        title: "Gram Folding".to_string(),
+                        subtitle: Some("$\\mathbf{K}_e^\\top \\mathbf{V}_e$".to_string()),
+                        role: Some("invariant".to_string()),
+                    },
+                ],
+                edge_label: Some("global".to_string()),
+            },
+            ArchitectureBranch {
+                name: "Branch 2: Recent Window".to_string(),
+                blocks: vec![
+                    DiagramBlock {
+                        title: "Sliding Cache".to_string(),
+                        subtitle: Some("Last $W$ tokens".to_string()),
+                        role: Some("frozen".to_string()),
+                    },
+                    DiagramBlock {
+                        title: "Exact Local Attn".to_string(),
+                        subtitle: Some("Zero approximation".to_string()),
+                        role: Some("frozen".to_string()),
+                    },
+                ],
+                edge_label: Some("local".to_string()),
+            },
+            ArchitectureBranch {
+                name: "Branch 3: Sink Anchors".to_string(),
+                blocks: vec![DiagramBlock {
+                    title: "Attention Sinks".to_string(),
+                    subtitle: Some("First $S=4$".to_string()),
+                    role: Some("frozen".to_string()),
+                }],
+                edge_label: Some("sink".to_string()),
+            },
+        ],
+        fusion_op: Some("$\\oplus$".to_string()),
+        fusion_label: Some("Exact Merge".to_string()),
+        post_blocks: vec![DiagramBlock {
+            title: "Fused Flash Decode".to_string(),
+            subtitle: Some("$2.9\\times$ speed".to_string()),
+            role: Some("novel".to_string()),
+        }],
+        output: DiagramBlock {
+            title: "Next Logits".to_string(),
+            subtitle: Some("Bounded error".to_string()),
+            role: Some("output".to_string()),
+        },
+        residual_label: Some("Query broadcast $\\mathbf{q}_t$".to_string()),
+        show_legend: true,
+        palette: Some("editorial".to_string()),
+    }
+}
+
+fn sample_stacked_bar() -> StackedBarSpec {
+    StackedBarSpec {
+        categories: vec![
+            "Full-KV".to_string(),
+            "H2O".to_string(),
+            "SnapKV".to_string(),
+            "SpecFold (Ours)".to_string(),
+        ],
+        ylabel: "Decode Latency (ms / tok)".to_string(),
+        title: None,
+        components: vec![
+            StackedComponent {
+                name: "KV HBM Load".to_string(),
+                values: vec![24.0, 12.1, 9.2, 4.1],
+            },
+            StackedComponent {
+                name: "Attention Kernel".to_string(),
+                values: vec![11.5, 6.9, 6.4, 4.3],
+            },
+            StackedComponent {
+                name: "FFN & Proj".to_string(),
+                values: vec![6.3, 5.8, 5.8, 5.8],
+            },
+        ],
+        show_totals: true,
+        horizontal: false,
+        width_cm: None,
+        height_cm: None,
+        palette: Some("editorial".to_string()),
+    }
+}
+
+fn sample_radar_chart() -> RadarChartSpec {
+    RadarChartSpec {
+        axes: vec![
+            "QA".to_string(),
+            "Code".to_string(),
+            "NIAH".to_string(),
+            "Multi-Hop".to_string(),
+            "Throughput".to_string(),
+            "Mem Eff.".to_string(),
+        ],
+        series: vec![
+            RadarSeries {
+                name: "SpecFold (Ours)".to_string(),
+                values: vec![82.1, 76.9, 97.6, 84.5, 91.0, 88.0],
+                is_ours: true,
+            },
+            RadarSeries {
+                name: "SnapKV".to_string(),
+                values: vec![63.4, 65.2, 79.4, 61.0, 62.0, 87.0],
+                is_ours: false,
+            },
+            RadarSeries {
+                name: "H2O".to_string(),
+                values: vec![54.6, 58.0, 66.8, 52.0, 54.0, 86.0],
+                is_ours: false,
+            },
+        ],
+        min_val: Some(0.0),
+        max_val: Some(100.0),
+        radius_cm: None,
+        palette: Some("editorial".to_string()),
+    }
+}
+
+fn sample_qualitative_case() -> QualitativeCaseSpec {
+    QualitativeCaseSpec {
+        prompt_header: "128K Multi-Hop Retrieval Query (Document Span #41,200)".to_string(),
+        prompt_body: "Which treaty annex set the 1894 harbor tariff exemption referenced in Appendix C?".to_string(),
+        baseline_title: "(a) SnapKV (12.5% KV Hard Eviction)".to_string(),
+        baseline_body: "Evicted low-attention bridge clause at token 41K during prompt prefill; confused Annex IV with the 1888 customs schedule and fabricated a 12% duty rate.".to_string(),
+        baseline_verdict: "Incorrect -- bridge key irreversibly dropped at step 41K".to_string(),
+        ours_title: "(b) SpecFold (Ours, 12.5% Spectral-Folded KV)".to_string(),
+        ours_body: "Retained principal key-value Gram operator $\\mathbf{K}_e^\\top \\mathbf{V}_e$ over chunk 41K; retrieved Annex IX-b verbatim with exact 0% coastal transit exemption.".to_string(),
+        ours_verdict: "Exact match -- zero bridge-key retrieval cliff".to_string(),
+        width_cm: None,
+        palette: Some("editorial".to_string()),
+    }
+}
+
+fn sample_composite_teaser() -> CompositeFigureSpec {
+    let mut left_val = serde_json::to_value(sample_paradigm_contrast()).unwrap();
+    left_val["kind"] = json!("paradigm_contrast");
+    let mut right_val = serde_json::to_value(sample_scaling_curve()).unwrap();
+    right_val["kind"] = json!("line");
+    CompositeFigureSpec {
+        panels: vec![
+            CompositePanelSpec {
+                subcaption: "Hard eviction drops quiet bridge keys; SpecFold preserves $\\mathbf{K}_e^\\top \\mathbf{V}_e$.".to_string(),
+                spec: left_val,
+                width_fraction: Some(0.54),
+            },
+            CompositePanelSpec {
+                subcaption: "LongBench-128K accuracy vs. context length (12.5% KV budget).".to_string(),
+                spec: right_val,
+                width_fraction: Some(0.42),
+            },
+        ],
+    }
+}
+
+fn sample_algorithm() -> AlgorithmSpec {
+    AlgorithmSpec {
+        title: "Streaming Spectral-Invariant KV Folding (SpecFold)".to_string(),
+        label: "alg:specfold".to_string(),
+        inputs: vec![
+            "Incoming key-value stream $(\\mathbf{K}_t, \\mathbf{V}_t)$".to_string(),
+            "Rank $r$, chunk size $B$, window $W$".to_string(),
+        ],
+        outputs: vec!["Folded cache $(\\widehat{\\mathbf{K}}_r, \\widehat{\\mathbf{V}}_r)$".to_string()],
+        steps: vec![
+            AlgorithmStep {
+                kind: "for".to_string(),
+                text: "each evicted chunk $(\\mathbf{K}_e, \\mathbf{V}_e) \\in \\mathbb{R}^{B \\times d}$".to_string(),
+                comment: Some("$\\mathcal{O}(B d r)$".to_string()),
+            },
+            AlgorithmStep {
+                kind: "stmt".to_string(),
+                text: "Update rank-$r$ orthogonal basis $\\mathbf{Q}_r$ via streaming QR".to_string(),
+                comment: None,
+            },
+            AlgorithmStep {
+                kind: "stmt".to_string(),
+                text: "Compute $\\widehat{\\mathbf{K}}_r = \\mathbf{Q}_r \\mathbf{\\Sigma}_r^{1/2}$ and $\\widehat{\\mathbf{V}}_r = \\mathbf{\\Sigma}_r^{-1/2} \\mathbf{Q}_r^\\top \\mathbf{K}_e^\\top \\mathbf{V}_e$".to_string(),
+                comment: Some("Eq. (1)".to_string()),
+            },
+            AlgorithmStep {
+                kind: "endfor".to_string(),
+                text: String::new(),
+                comment: None,
+            },
+            AlgorithmStep {
+                kind: "return".to_string(),
+                text: "Concatenate sink anchors, $(\\widehat{\\mathbf{K}}_r, \\widehat{\\mathbf{V}}_r)$, and recent window $W$".to_string(),
+                comment: None,
+            },
+        ],
+        complexity: Some("$\\mathcal{O}(d r)$ per token, zero extra attention passes".to_string()),
+    }
+}
+
+fn sample_takeaway_box() -> TakeawayBoxSpec {
+    TakeawayBoxSpec {
+        title: "Key Insight".to_string(),
+        body: "Long-context retrieval collapse stems from breaking Gram conservation $\\mathbf{K}_e^\\top \\mathbf{V}_e$ rather than low local attention scores; by Theorem~\\ref{thm:gram}, \\textsc{SpecFold} preserves 96.8% of Full-KV accuracy at 12.5% memory.".to_string(),
+        tone: Some("insight".to_string()),
     }
 }
 
@@ -546,20 +784,24 @@ fn sample_booktabs_table() -> TableSpec {
                 method: "Full-KV (Oracle)".to_string(),
                 citation: None,
                 is_ours: false,
+                is_oracle: true,
                 rule_before: false,
+                group_header: None,
                 cells: vec![
-                    TableCell::Text("84.8".to_string()),
-                    TableCell::Text("80.4".to_string()),
-                    TableCell::Text("99.8".to_string()),
-                    TableCell::Text("16.00".to_string()),
-                    TableCell::Text("41.8".to_string()),
+                    TableCell::Number(84.8),
+                    TableCell::Number(80.4),
+                    TableCell::Number(99.8),
+                    TableCell::Number(16.00),
+                    TableCell::Number(41.8),
                 ],
             },
             TableRow {
                 method: "StreamingLLM".to_string(),
                 citation: Some("xiao2024".to_string()),
                 is_ours: false,
+                is_oracle: false,
                 rule_before: true,
+                group_header: Some("12.5% KV Cache Compression Baselines".to_string()),
                 cells: vec![
                     TableCell::Metric { value: 44.8, std: Some(1.6), delta: None },
                     TableCell::Metric { value: 51.2, std: Some(1.4), delta: None },
@@ -572,7 +814,9 @@ fn sample_booktabs_table() -> TableSpec {
                 method: "H2O".to_string(),
                 citation: Some("zhang2023".to_string()),
                 is_ours: false,
+                is_oracle: false,
                 rule_before: false,
+                group_header: None,
                 cells: vec![
                     TableCell::Metric { value: 54.6, std: Some(1.6), delta: None },
                     TableCell::Metric { value: 58.0, std: Some(1.2), delta: None },
@@ -585,7 +829,9 @@ fn sample_booktabs_table() -> TableSpec {
                 method: "SnapKV".to_string(),
                 citation: Some("li2024".to_string()),
                 is_ours: false,
+                is_oracle: false,
                 rule_before: false,
+                group_header: None,
                 cells: vec![
                     TableCell::Metric { value: 63.4, std: Some(1.5), delta: None },
                     TableCell::Metric { value: 65.2, std: Some(1.0), delta: None },
@@ -598,7 +844,9 @@ fn sample_booktabs_table() -> TableSpec {
                 method: "SpecFold (Ours)".to_string(),
                 citation: None,
                 is_ours: true,
+                is_oracle: false,
                 rule_before: true,
+                group_header: None,
                 cells: vec![
                     TableCell::Metric { value: 82.1, std: Some(0.8), delta: Some(18.7) },
                     TableCell::Metric { value: 76.9, std: Some(0.6), delta: Some(11.7) },
@@ -638,6 +886,13 @@ fn all_ccfa_figure_archetypes_tables_and_paper_frame_compile_cleanly() {
     let fig_pareto = figures::render_pareto_plot_tex(&sample_pareto_plot());
     let fig_multipanel = figures::render_multipanel_line_tex(&sample_multipanel());
     let fig_heatmap = figures::render_heatmap_tex(&sample_heatmap());
+    let fig_arch = figures::render_architecture_flow_tex(&sample_architecture_flow());
+    let fig_stacked = figures::render_stacked_bar_tex(&sample_stacked_bar());
+    let fig_radar = figures::render_radar_chart_tex(&sample_radar_chart());
+    let fig_case = figures::render_qualitative_case_tex(&sample_qualitative_case());
+    let fig_composite = figures::render_composite_tex(&sample_composite_teaser()).unwrap();
+    let algo_main = figures::render_algorithm_tex(&sample_algorithm());
+    let takeaway_box = figures::render_takeaway_box_tex(&sample_takeaway_box());
     let tab_main = figures::render_booktabs_table_tex(&sample_booktabs_table());
 
     // Verify JSON dispatcher works on every figure kind.
@@ -681,7 +936,7 @@ fn all_ccfa_figure_archetypes_tables_and_paper_frame_compile_cleanly() {
     let out_dir = PathBuf::from(out_dir_str);
     std::fs::create_dir_all(&out_dir).unwrap();
 
-    // 1. Compile all 7 standalone vector figures and render 200-DPI PNGs.
+    // 1. Compile all 12 standalone vector figures + takeaway box and render 200-DPI PNGs.
     let standalone_figs = [
         ("01_paradigm_contrast", &fig_paradigm),
         ("02_staged_pipeline", &fig_pipeline),
@@ -690,6 +945,11 @@ fn all_ccfa_figure_archetypes_tables_and_paper_frame_compile_cleanly() {
         ("05_pareto_frontier", &fig_pareto),
         ("06_multipanel_groupplot", &fig_multipanel),
         ("07_sensitivity_heatmap", &fig_heatmap),
+        ("08_architecture_flow", &fig_arch),
+        ("09_stacked_latency_bar", &fig_stacked),
+        ("10_radar_profile", &fig_radar),
+        ("11_qualitative_case", &fig_case),
+        ("12_composite_teaser", &fig_composite),
     ];
     for (name, body) in standalone_figs {
         let dir = out_dir.join(name);
@@ -719,32 +979,43 @@ fn all_ccfa_figure_archetypes_tables_and_paper_frame_compile_cleanly() {
     std::fs::write(figs_dir.join("fig_pareto.tex"), &fig_pareto).unwrap();
     std::fs::write(figs_dir.join("fig_multipanel.tex"), &fig_multipanel).unwrap();
     std::fs::write(figs_dir.join("fig_heatmap.tex"), &fig_heatmap).unwrap();
+    std::fs::write(figs_dir.join("fig_arch.tex"), &fig_arch).unwrap();
+    std::fs::write(figs_dir.join("fig_stacked.tex"), &fig_stacked).unwrap();
+    std::fs::write(figs_dir.join("fig_radar.tex"), &fig_radar).unwrap();
+    std::fs::write(figs_dir.join("fig_case.tex"), &fig_case).unwrap();
+    std::fs::write(figs_dir.join("fig_composite.tex"), &fig_composite).unwrap();
 
     let paper_body = format!(
         "\\section{{Introduction}}\n\
          Serving transformer language models over 128K-token contexts requires gigabytes of key-value (KV) memory per sequence, making memory bandwidth the primary decoding bottleneck~\\citep{{xiao2024,zhang2023}}. \
          Existing token-eviction methods such as H2O~\\citep{{zhang2023}} and SnapKV~\\citep{{li2024}} retain a small set of heavy-hitter tokens and permanently drop the remainder. \
          While effective at short horizons, hard eviction induces irreversible subspace drift whenever later queries attend to previously quiet semantic bridges.\n\n\
-         \\begin{{figure*}}[t]\n\
-         \\centering\n\
-         \\input{{figures/fig_paradigm.tex}}\n\
-         \\caption{{Paradigm contrast between hard token eviction and \\textsc{{SpecFold}}. Rather than irreversibly dropping low-attention keys, \\textsc{{SpecFold}} folds evicted chunks into a Gram-preserving spectral basis, eliminating first-order attention logit drift.}}\n\
-         \\label{{fig:overview}}\n\
-         \\end{{figure*}}\n\n\
-         Figure~\\ref{{fig:overview}} contrasts this eviction paradigm with our proposed \\textsc{{SpecFold}} operator. \
-         Our analysis reveals that exact attention retrieval depends on preserving the low-rank Gram operator $\\mathbf{{K}}_e^\\top \\mathbf{{V}}_e$ over evicted tokens rather than individual heavy-hitter coordinates. \
-         \\paragraph{{Contributions.}} We (1)~derive an exact streaming spectral-folding invariant (Theorem~\\ref{{thm:gram}}) with $O(d)$ update overhead, \
-         (2)~build a fused decode pipeline (Figure~\\ref{{fig:pipeline}}) compatible with standard FlashAttention kernels, and \
-         (3)~demonstrate +18.7 points QA gain over SnapKV at 12.5\\% KV memory with 2.9$\\times$ faster decoding.\n\n\
-         \\section{{Method: Spectral-Invariant Folding}}\n\
-         Let $\\mathbf{{K}}_t, \\mathbf{{V}}_t \\in \\mathbb{{R}}^{{t \\times d}}$ denote cached keys and values at step $t$. \
-         When the cache exceeds budget $M$, we partition historical keys into a recent sliding window and an evicted block $(\\mathbf{{K}}_e, \\mathbf{{V}}_e) \\in \\mathbb{{R}}^{{B \\times d}}$.\n\n\
-         \\begin{{figure*}}[t]\n\
-         \\centering\n\
-         \\input{{figures/fig_pipeline.tex}}\n\
-         \\caption{{Three-stage \\textsc{{SpecFold}} architecture. Historical chunks undergo rank-$r$ QR subspace tracking and Gram-preserving folding while a residual path preserves the recent local window.}}\n\
-         \\label{{fig:pipeline}}\n\
-         \\end{{figure*}}\n\n\
+          \\begin{{figure*}}[t]\n\
+          \\centering\n\
+          \\begin{{adjustbox}}{{max width=\\linewidth}}\n\
+          \\input{{figures/fig_composite.tex}}\n\
+          \\end{{adjustbox}}\n\
+          \\caption{{Overview of \\textsc{{SpecFold}}. (a)~Hard eviction breaks Gram conservation on low-attention bridge keys, whereas \\textsc{{SpecFold}} folds evicted chunks into a rank-$r$ spectral basis. (b)~On LongBench-128K at 12.5\\% KV memory, \\textsc{{SpecFold}} tracks Full-KV closely (+18.7 points over SnapKV at 128K).}}\n\
+          \\label{{fig:overview}}\n\
+          \\end{{figure*}}\n\n\
+          {takeaway_box}\n\n\
+          Figure~\\ref{{fig:overview}} contrasts this eviction paradigm with our proposed \\textsc{{SpecFold}} operator. \
+          Our analysis reveals that exact attention retrieval depends on preserving the low-rank Gram operator $\\mathbf{{K}}_e^\\top \\mathbf{{V}}_e$ over evicted tokens rather than individual heavy-hitter coordinates. \
+          \\paragraph{{Contributions.}} We (1)~derive an exact streaming spectral-folding invariant (Theorem~\\ref{{thm:gram}}, Algorithm~\\ref{{alg:specfold}}) with $\\mathcal{{O}}(d r)$ update overhead, \
+          (2)~build a multi-branch fused decode architecture (Figure~\\ref{{fig:pipeline}}) compatible with standard FlashAttention kernels, and \
+          (3)~demonstrate +18.7 points QA gain over SnapKV at 12.5\\% KV memory with $2.9\\times$ faster decoding.\n\n\
+          \\section{{Method: Spectral-Invariant Folding}}\n\
+          Let $\\mathbf{{K}}_t, \\mathbf{{V}}_t \\in \\mathbb{{R}}^{{t \\times d}}$ denote cached keys and values at step $t$. \
+          When the cache exceeds budget $M$, we partition historical keys into a recent sliding window and an evicted block $(\\mathbf{{K}}_e, \\mathbf{{V}}_e) \\in \\mathbb{{R}}^{{B \\times d}}$.\n\n\
+          \\begin{{figure*}}[t]\n\
+          \\centering\n\
+          \\begin{{adjustbox}}{{max width=\\linewidth}}\n\
+          \\input{{figures/fig_arch.tex}}\n\
+          \\end{{adjustbox}}\n\
+          \\caption{{Multi-branch \\textsc{{SpecFold}} architecture. Historical chunks undergo rank-$r$ spectral folding in parallel with the exact recent sliding window and attention sinks before fused Flash decoding.}}\n\
+          \\label{{fig:pipeline}}\n\
+          \\end{{figure*}}\n\n\
+          {algo_main}\n\n\
          \\begin{{equation}}\n\
          \\widehat{{\\mathbf{{K}}}}_r = \\mathbf{{Q}}_r \\mathbf{{\\Sigma}}_r^{{1/2}}, \\qquad \\widehat{{\\mathbf{{V}}}}_r = \\mathbf{{\\Sigma}}_r^{{-1/2}} \\mathbf{{Q}}_r^\\top \\mathbf{{K}}_e^\\top \\mathbf{{V}}_e.\n\
          \\label{{eq:fold}}\n\
@@ -783,12 +1054,39 @@ fn all_ccfa_figure_archetypes_tables_and_paper_frame_compile_cleanly() {
          \\caption{{KV budget scaling across three benchmark families with a unified legend. \\textsc{{SpecFold}} preserves accuracy even at 5\\% KV memory.}}\n\
          \\label{{fig:multipanel}}\n\
          \\end{{figure*}}\n\n\
-         \\begin{{figure}}[t]\n\
-         \\centering\n\
-         \\input{{figures/fig_heatmap.tex}}\n\
-         \\caption{{Sensitivity of 128K RULER accuracy to subspace rank $r$ and folding chunk size $B$.}}\n\
-         \\label{{fig:heatmap}}\n\
-         \\end{{figure}}\n\n\
+          \\begin{{figure}}[t]\n\
+          \\centering\n\
+          \\begin{{adjustbox}}{{max width=\\linewidth}}\n\
+          \\input{{figures/fig_heatmap.tex}}\n\
+          \\end{{adjustbox}}\n\
+          \\caption{{Sensitivity of 128K RULER accuracy to subspace rank $r$ and folding chunk size $B$.}}\n\
+          \\label{{fig:heatmap}}\n\
+          \\end{{figure}}\n\n\
+          \\paragraph{{Latency Breakdown, Capability Profile, and Qualitative Analysis.}} Figure~\\ref{{fig:stacked}} decomposes decoding latency into KV HBM load, attention kernel, and FFN compute: \\textsc{{SpecFold}} reduces KV HBM load by 5.8$\\times$ relative to Full-KV. Figure~\\ref{{fig:radar}} summarizes our multi-axis capability profile, and Figure~\\ref{{fig:case}} illustrates a 128K multi-hop retrieval trace where SnapKV evicts the critical bridge clause while \\textsc{{SpecFold}} retrieves it verbatim.\n\n\
+          \\begin{{figure}}[t]\n\
+          \\centering\n\
+          \\begin{{adjustbox}}{{max width=\\linewidth}}\n\
+          \\input{{figures/fig_stacked.tex}}\n\
+          \\end{{adjustbox}}\n\
+          \\caption{{Per-token decode latency breakdown at 128K context. KV HBM transfer drops from 24.0~ms to 4.1~ms.}}\n\
+          \\label{{fig:stacked}}\n\
+          \\end{{figure}}\n\n\
+          \\begin{{figure}}[t]\n\
+          \\centering\n\
+          \\begin{{adjustbox}}{{max width=\\linewidth}}\n\
+          \\input{{figures/fig_radar.tex}}\n\
+          \\end{{adjustbox}}\n\
+          \\caption{{Normalized six-axis capability profile across QA, Code, NIAH, Multi-Hop, Throughput, and Memory Efficiency.}}\n\
+          \\label{{fig:radar}}\n\
+          \\end{{figure}}\n\n\
+          \\begin{{figure*}}[t]\n\
+          \\centering\n\
+          \\begin{{adjustbox}}{{max width=\\linewidth}}\n\
+          \\input{{figures/fig_case.tex}}\n\
+          \\end{{adjustbox}}\n\
+          \\caption{{Qualitative 128K multi-hop error analysis. Hard eviction discards the quiet bridge clause at token 41K, whereas \\textsc{{SpecFold}} preserves its Gram subspace and retrieves Annex IX-b verbatim.}}\n\
+          \\label{{fig:case}}\n\
+          \\end{{figure*}}\n\n\
          \\section{{Limitations and Conclusion}}\n\
          Our spectral invariant assumes approximate low-rank key energy over evicted chunks; synthetic uniform-random key sequences degrade linearly with $r/B$. \
          In natural language, however, key spectra decay rapidly, allowing \\textsc{{SpecFold}} to preserve long-range retrieval at a fraction of Full-KV cost.\n"
@@ -832,6 +1130,11 @@ fn all_ccfa_figure_archetypes_tables_and_paper_frame_compile_cleanly() {
         qa["undefined_citations"],
         json!([]),
         "undefined cites in paper: {qa}"
+    );
+    let body_pages = qa["body_pages"].as_u64().unwrap_or(0);
+    assert!(
+        body_pages >= 2,
+        "FloatBarrier must report true multi-page body_pages (>= 2), got: {qa}"
     );
 
     let status = Command::new("pdftoppm")

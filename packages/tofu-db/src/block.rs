@@ -13,7 +13,10 @@ use uuid::Uuid;
 
 use crate::generated_tofudb_ir::BLOCK_PAYLOAD_CACHE_ENTRY_OVERHEAD_BYTES;
 use crate::payload_manifest::{PayloadManifest, PayloadSegmentReference};
-use crate::payload_segment::{CatalogLocationTable, PayloadSegment, PayloadSegmentStore};
+use crate::payload_segment::{
+    CatalogLocationTable, PayloadSegment, PayloadSegmentStore, MAX_SEGMENT_BLOCKS,
+    MAX_SEGMENT_PAYLOAD_BYTES,
+};
 #[cfg(test)]
 use crate::vfs::VfsPositionedReader;
 use crate::vfs::{
@@ -1041,6 +1044,10 @@ pub struct BlockStore {
     bytes_staged: AtomicU64,
     relink_fence: Mutex<RelinkFence>,
     publication_windows: Mutex<PublicationWindows>,
+    /// Pre-built payload segments created outside the authority mutex (DB-5
+    /// deferred spills and off-lock overlay merges) before catalog adoption.
+    /// Included in `protected_segment_ids()` so online GC never sweeps them.
+    external_protected_segments: Mutex<BTreeSet<Uuid>>,
     /// Hash shards (one per first content-ID byte) this store created whose
     /// root barrier has not succeeded yet. The next writer into such a shard
     /// repeats the barrier even though the directory already exists.
@@ -1953,6 +1960,7 @@ impl BlockStore {
             bytes_staged: AtomicU64::new(0),
             relink_fence: Mutex::new(RelinkFence::default()),
             publication_windows: Mutex::new(PublicationWindows::default()),
+            external_protected_segments: Mutex::new(BTreeSet::new()),
             unpublished_shards: [const { AtomicBool::new(false) }; 256],
             overflow_root: data_dir.join(OVERFLOW_DIRECTORY),
             overflowed_shards,
@@ -2055,6 +2063,7 @@ impl BlockStore {
             bytes_staged: AtomicU64::new(0),
             relink_fence: Mutex::new(RelinkFence::default()),
             publication_windows: Mutex::new(PublicationWindows::default()),
+            external_protected_segments: Mutex::new(BTreeSet::new()),
             unpublished_shards: [const { AtomicBool::new(false) }; 256],
             overflow_root: data_dir.join(OVERFLOW_DIRECTORY),
             overflowed_shards,
@@ -3777,14 +3786,137 @@ impl BlockStore {
                 .collect::<Vec<_>>()
         };
         self.flush_pending_selection(references, false, None)?;
+        self.cache_shared_payloads(&payloads)?;
+        Ok(())
+    }
+
+    /// Collects staged payloads and sync-only marks matching `references` so
+    /// an off-lock deferred spill can pack multi-block payloads into a single
+    /// `TDBSEG01` payload segment (DB-5 Route 2) without holding the authority
+    /// mutex.
+    pub(crate) fn collect_deferred_spill_payloads(
+        &self,
+        references: &BTreeSet<BlockId>,
+    ) -> io::Result<(Vec<(BlockId, Arc<Vec<u8>>)>, BTreeSet<BlockId>)> {
+        let pending = self
+            .pending
+            .lock()
+            .map_err(|_| io::Error::other("pending block set poisoned"))?;
+        let payloads = references
+            .iter()
+            .filter_map(|id| {
+                pending
+                    .payloads
+                    .get(id)
+                    .or_else(|| pending.rotation_draining.get(id))
+                    .map(|payload| (*id, Arc::clone(payload)))
+            })
+            .collect();
+        let sync_only = pending
+            .sync_only
+            .iter()
+            .copied()
+            .filter(|id| references.contains(id))
+            .collect();
+        Ok((payloads, sync_only))
+    }
+
+    /// Admits already-durable payloads into the shared block cache so replayed
+    /// commits hit cache, record relinks, and skip staging/carrying them.
+    pub(crate) fn cache_shared_payloads(
+        &self,
+        payloads: &[(BlockId, Arc<Vec<u8>>)],
+    ) -> io::Result<()> {
         let mut cache = self
             .cache
             .write()
             .map_err(|_| io::Error::other("block cache lock was poisoned"))?;
         for (id, payload) in payloads {
-            cache.insert_shared(id, payload);
+            cache.insert_shared(*id, Arc::clone(payload));
         }
         Ok(())
+    }
+
+    /// Packs `payloads` (>1 unique block) into bounded `TDBSEG01` payload
+    /// segment(s) completely off the authority mutex. Every created segment is
+    /// registered in `external_protected_segments` before creation so online GC
+    /// never sweeps it; dropping an unadopted batch defers segment retirement.
+    pub(crate) fn pack_payloads_into_segments(
+        self: &Arc<Self>,
+        mut payloads: Vec<(BlockId, Arc<Vec<u8>>)>,
+    ) -> io::Result<Option<PackedSegmentBatch>> {
+        if payloads.len() <= 1 {
+            return Ok(None);
+        }
+        let Ok(segment_store) = self.payload_segment_store() else {
+            return Ok(None);
+        };
+        payloads.sort_unstable_by_key(|(id, _)| *id);
+        payloads.dedup_by_key(|(id, _)| *id);
+        if payloads.len() <= 1 {
+            return Ok(None);
+        }
+        let mut lookup = HashMap::with_capacity(payloads.len());
+        for (id, bytes) in &payloads {
+            lookup.insert(*id, Arc::clone(bytes));
+        }
+        let mut batch = PackedSegmentBatch {
+            blocks: Arc::clone(self),
+            references: Vec::new(),
+            packed_ids: BTreeSet::new(),
+            payloads: Vec::new(),
+            segment_ids: Vec::new(),
+            adopted: false,
+        };
+        let mut chunk_ids: Vec<BlockId> = Vec::new();
+        let mut chunk_bytes = 0_u64;
+        let flush_chunk = |batch: &mut PackedSegmentBatch,
+                           chunk_ids: &mut Vec<BlockId>|
+         -> io::Result<()> {
+            if chunk_ids.is_empty() {
+                return Ok(());
+            }
+            let ids = std::mem::take(chunk_ids);
+            let segment_id = Uuid::new_v4();
+            {
+                let mut protected = self
+                    .external_protected_segments
+                    .lock()
+                    .map_err(|_| io::Error::other("external protected segments lock poisoned"))?;
+                protected.insert(segment_id);
+            }
+            batch.segment_ids.push(segment_id);
+            let segment = segment_store.create(segment_id, ids.clone(), |block_id| {
+                lookup
+                    .get(&block_id)
+                    .map(|bytes| bytes.as_ref().clone())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing spill block"))
+            })?;
+            let reference = PayloadSegmentReference::new(
+                segment.metadata(),
+                segment.first_block_id(),
+                segment.last_block_id(),
+            )?;
+            self.verify_payload_segment(&reference)?;
+            batch.packed_ids.extend(ids);
+            batch.references.push(reference);
+            Ok(())
+        };
+        for (id, bytes) in &payloads {
+            let len = bytes.len() as u64;
+            if !chunk_ids.is_empty()
+                && (chunk_ids.len() >= MAX_SEGMENT_BLOCKS
+                    || chunk_bytes.saturating_add(len) > MAX_SEGMENT_PAYLOAD_BYTES)
+            {
+                flush_chunk(&mut batch, &mut chunk_ids)?;
+                chunk_bytes = 0;
+            }
+            chunk_ids.push(*id);
+            chunk_bytes = chunk_bytes.saturating_add(len);
+        }
+        flush_chunk(&mut batch, &mut chunk_ids)?;
+        batch.payloads = payloads;
+        Ok(Some(batch))
     }
 
     fn flush_pending_selection(
@@ -6256,9 +6388,17 @@ impl BlockStore {
     }
 
     /// Segment files no manifest references that must still survive orphan
-    /// reclamation: unpublished background builds plus deferred retirements.
+    /// reclamation: unpublished background builds, external pre-packed batches,
+    /// plus deferred retirements.
     pub(crate) fn protected_segment_ids(&self) -> io::Result<Vec<Uuid>> {
         let mut ids = self.unpublished_background_segment_ids()?;
+        {
+            let external = self
+                .external_protected_segments
+                .lock()
+                .map_err(|_| io::Error::other("external protected segments lock poisoned"))?;
+            ids.extend(external.iter().copied());
+        }
         if let Some(store) = self.payload_segments.as_ref() {
             ids.extend(store.deferred_retirement_ids()?);
         }
@@ -6783,6 +6923,42 @@ impl BlockStore {
             return Ok((HEADER_BYTES + payload.len() + FOOTER_BYTES) as u64);
         }
         self.open_loose_file(block_id)?.len()
+    }
+}
+
+/// Off-lock pre-built `TDBSEG01` payload segment batch awaiting 3-phase
+/// catalog adoption (DB-5 deferred spill and off-lock overlay merge). Protected
+/// against online GC for its full lifetime; dropping an unadopted batch defers
+/// segment retirement so zero orphan segment files accumulate.
+pub(crate) struct PackedSegmentBatch {
+    blocks: Arc<BlockStore>,
+    pub(crate) references: Vec<PayloadSegmentReference>,
+    pub(crate) packed_ids: BTreeSet<BlockId>,
+    pub(crate) payloads: Vec<(BlockId, Arc<Vec<u8>>)>,
+    segment_ids: Vec<Uuid>,
+    adopted: bool,
+}
+
+impl PackedSegmentBatch {
+    pub(crate) fn mark_adopted(&mut self) {
+        self.adopted = true;
+    }
+}
+
+impl Drop for PackedSegmentBatch {
+    fn drop(&mut self) {
+        if !self.adopted {
+            if let Ok(store) = self.blocks.payload_segment_store() {
+                for segment_id in &self.segment_ids {
+                    let _ = store.defer_segment_retirement(*segment_id);
+                }
+            }
+        }
+        if let Ok(mut protected) = self.blocks.external_protected_segments.lock() {
+            for segment_id in &self.segment_ids {
+                protected.remove(segment_id);
+            }
+        }
     }
 }
 

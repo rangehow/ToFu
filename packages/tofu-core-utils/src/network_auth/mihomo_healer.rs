@@ -1494,9 +1494,28 @@ mod tests {
 
     #[test]
     fn refuses_non_loopback_controller_url() {
-        assert!(ControllerEndpoint::parse_loopback("http://192.168.1.5:9090", None).is_err());
-        assert!(ControllerEndpoint::parse_loopback("http://evil.example:9090", None).is_err());
-        assert!(ControllerEndpoint::parse_loopback("127.0.0.1:9090", None).is_ok());
+        let lan_err = ControllerEndpoint::parse_loopback("http://192.168.1.5:9090", None)
+            .expect_err("LAN IP must be refused");
+        assert!(
+            lan_err.to_lowercase().contains("loopback") || lan_err.to_lowercase().contains("local"),
+            "unexpected LAN rejection message: {lan_err}"
+        );
+
+        let remote_err = ControllerEndpoint::parse_loopback("http://evil.example:9090", None)
+            .expect_err("remote hostname must be refused");
+        assert!(
+            remote_err.to_lowercase().contains("loopback")
+                || remote_err.to_lowercase().contains("local"),
+            "unexpected remote host rejection message: {remote_err}"
+        );
+
+        let ep =
+            ControllerEndpoint::parse_loopback("127.0.0.1:9090", Some("  secret-token  ".into()))
+                .expect("loopback controller must succeed");
+        assert_eq!(ep.host, "127.0.0.1");
+        assert_eq!(ep.port, 9090);
+        assert_eq!(ep.base_url, "http://127.0.0.1:9090");
+        assert_eq!(ep.secret.as_deref(), Some("  secret-token  "));
     }
 
     #[test]
@@ -1643,7 +1662,7 @@ rules:
         assert_eq!(st.configs_patch[0]["mode"], "rule");
         // Verify disk config was never modified.
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), yaml);
-        let _ = std::fs::remove_dir_all(cfg_path.parent().unwrap());
+        std::fs::remove_dir_all(cfg_path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1777,7 +1796,7 @@ rules:
             .contains(&("🐟 漏网之鱼".to_owned(), "🔰 选择节点".to_owned())));
         // Disk config must remain untouched.
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), yaml);
-        let _ = std::fs::remove_dir_all(cfg_path.parent().unwrap());
+        std::fs::remove_dir_all(cfg_path.parent().unwrap()).unwrap();
     }
 
     #[test]

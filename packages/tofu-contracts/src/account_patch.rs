@@ -244,3 +244,215 @@ impl AdminUserCreate {
         serde_json::to_vec(&("tofu.sqlite.admin-user-create/v1", command_id, self))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Map, Value};
+
+    use super::*;
+
+    fn cred_actor(owner: u64, tenant: &str) -> AccountPatchActor {
+        AccountPatchActor::Credential {
+            owner_user_id: owner,
+            credential_id: "cred-1".into(),
+            tenant_id: tenant.into(),
+        }
+    }
+
+    #[test]
+    fn account_patch_validation_sqlite_actor_and_proof_message() {
+        let valid = AccountPatch {
+            user_id: "usr-1".into(),
+            target_owner_user_id: 7,
+            actor: cred_actor(1, ""),
+            role: Some("admin".into()),
+            status: None,
+        };
+        assert!(valid.valid());
+        assert_eq!(valid.sqlite_actor_owner(), Some(1));
+        let proof: Value =
+            serde_json::from_slice(&valid.sqlite_proof_message("cmd-1").unwrap()).unwrap();
+        assert_eq!(proof[0], "tofu.sqlite.admin-user-patch/v1");
+        assert_eq!(proof[1], "cmd-1");
+
+        // PersonalOpen is valid in general but has no SQLite actor owner; non-empty tenant has none.
+        let personal = AccountPatch {
+            actor: AccountPatchActor::PersonalOpen,
+            ..valid.clone()
+        };
+        assert!(personal.valid());
+        assert_eq!(personal.sqlite_actor_owner(), None);
+
+        let tenanted = AccountPatch {
+            actor: cred_actor(1, "tenant-a"),
+            ..valid.clone()
+        };
+        assert!(tenanted.valid());
+        assert_eq!(tenanted.sqlite_actor_owner(), None);
+
+        // Rejects missing both role/status, invalid role/status, zero owner, blank user_id.
+        assert!(!AccountPatch {
+            role: None,
+            status: None,
+            ..valid.clone()
+        }
+        .valid());
+        assert!(!AccountPatch {
+            role: Some("root".into()),
+            ..valid.clone()
+        }
+        .valid());
+        assert!(!AccountPatch {
+            status: Some("banned".into()),
+            ..valid.clone()
+        }
+        .valid());
+        assert!(!AccountPatch {
+            target_owner_user_id: 0,
+            ..valid.clone()
+        }
+        .valid());
+        assert!(!AccountPatch {
+            user_id: "   ".into(),
+            ..valid
+        }
+        .valid());
+    }
+
+    #[test]
+    fn operator_key_mutation_enforces_exact_field_sets_per_operation() {
+        let update_map: Map<String, Value> = json!({
+            "owner_user_id": 7,
+            "tenant_id": "",
+            "credential_id": "k_1",
+            "updates": {"name": "New"}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let mutation = OperatorKeyMutation {
+            requester_owner_user_id: 7,
+            actor: cred_actor(7, ""),
+            operator_key: update_map.clone(),
+        };
+        assert_eq!(mutation.sqlite_actor_owner("credential.update"), Some(7));
+        assert_eq!(mutation.sqlite_actor_owner("credential.create"), None);
+        assert_eq!(mutation.sqlite_actor_owner("credential.delete"), None);
+
+        // Requester mismatch or extra key rejected.
+        let mut extra = update_map;
+        extra.insert("extra".into(), json!(1));
+        assert_eq!(
+            OperatorKeyMutation {
+                requester_owner_user_id: 7,
+                actor: cred_actor(7, ""),
+                operator_key: extra,
+            }
+            .sqlite_actor_owner("credential.update"),
+            None
+        );
+
+        let create_map: Map<String, Value> = json!({
+            "owner_user_id": 7,
+            "tenant_id": "",
+            "credential_id": "k_2",
+            "account_user_id": "u-7",
+            "name": "CLI",
+            "prefix": "tofu_live_",
+            "secret_hash": "abc",
+            "scopes": ["chat:read"],
+            "rate_limit_rpm": 60,
+            "rate_limit_tpd": 1000,
+            "created_at": 1700.0,
+            "expires_at": null,
+            "metadata": {}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let create_mut = OperatorKeyMutation {
+            requester_owner_user_id: 7,
+            actor: cred_actor(7, ""),
+            operator_key: create_map,
+        };
+        assert_eq!(create_mut.sqlite_actor_owner("credential.create"), Some(7));
+        let proof: Value = serde_json::from_slice(
+            &create_mut
+                .sqlite_proof_message("credential.create", "cmd-2")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(proof[0], "tofu.sqlite.operator-key/v1");
+        assert_eq!(proof[1], "credential.create");
+    }
+
+    #[test]
+    fn admin_user_key_mint_and_user_create_enforce_actor_and_field_bounds() {
+        let mint = AdminUserKeyMint {
+            requester_owner_user_id: 1,
+            target_owner_user_id: 7,
+            actor: cred_actor(1, ""),
+            credential: AdminUserKey {
+                account_user_id: "usr-7".into(),
+                credential_id: "k_7".into(),
+                name: "Key".into(),
+                prefix: "tofu_live_".into(),
+                secret_hash: "hash".into(),
+                scopes: vec!["chat:read".into()],
+                rate_limit_rpm: 60,
+                rate_limit_tpd: 1000,
+                created_at: 1700.0,
+            },
+        };
+        assert_eq!(mint.sqlite_actor_owner(), Some(1));
+        assert_eq!(
+            AdminUserKeyMint {
+                target_owner_user_id: 0,
+                ..mint.clone()
+            }
+            .sqlite_actor_owner(),
+            None
+        );
+        assert_eq!(
+            AdminUserKeyMint {
+                requester_owner_user_id: 2,
+                ..mint.clone()
+            }
+            .sqlite_actor_owner(),
+            None
+        );
+        let mint_proof: Value =
+            serde_json::from_slice(&mint.sqlite_proof_message("cmd-3").unwrap()).unwrap();
+        assert_eq!(mint_proof[0], "tofu.sqlite.admin-user-key-mint/v1");
+
+        let create = AdminUserCreate {
+            actor: cred_actor(1, ""),
+            user_id: "usr-9".into(),
+            email: "u9@example.com".into(),
+            password_hash: "argon2...".into(),
+            display_name: "Alice".into(),
+            role: "user".into(),
+            created_at: 1_700_000_000,
+        };
+        assert_eq!(create.sqlite_actor_owner(), Some(1));
+        assert_eq!(
+            AdminUserCreate {
+                role: "superadmin".into(),
+                ..create.clone()
+            }
+            .sqlite_actor_owner(),
+            None
+        );
+        assert_eq!(
+            AdminUserCreate {
+                created_at: -1,
+                ..create.clone()
+            }
+            .sqlite_actor_owner(),
+            None
+        );
+        let create_proof: Value =
+            serde_json::from_slice(&create.sqlite_proof_message("cmd-4").unwrap()).unwrap();
+        assert_eq!(create_proof[0], "tofu.sqlite.admin-user-create/v1");
+    }
+}

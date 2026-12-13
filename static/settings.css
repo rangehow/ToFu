@@ -6101,6 +6101,9 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   font-weight: var(--weight-bold);
   line-height: var(--leading-title);
   min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .oauth-subscription-price {
   flex: 0 0 auto;

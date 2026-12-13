@@ -6,7 +6,10 @@
 //! `configOptions` instead of `models.availableModels`. The vendor CLI owns its
 //! login and never hands Tofu a token.
 
-use crate::approval::{ApprovalMode, ApprovalSpec, ServerReply};
+use crate::approval::{
+    ApprovalMode, ApprovalSpec, ExternalInteractionKind, ExternalInteractionRequest,
+    ExternalRuntimeInteractionBridge, ServerReply,
+};
 use crate::contracts::{
     ContextAuthority, EventKind, RuntimeBinding, RuntimeCapabilities, RuntimeError, RuntimeEvent,
     RuntimeModel, RuntimeProbe, RuntimeSession, RuntimeTurnResult, RuntimeUsage, TurnRequest,
@@ -16,7 +19,7 @@ use crate::process::{CancelHandle, Incoming, JsonLineProcess};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 pub const DRIVER: &str = "acp";
@@ -93,6 +96,7 @@ struct Handshake {
 }
 
 type CancelObserver = dyn Fn(CancelHandle) -> Box<dyn Send> + Send;
+type SharedBridge = Arc<dyn ExternalRuntimeInteractionBridge>;
 
 pub struct AcpRuntime {
     binding: RuntimeBinding,
@@ -105,6 +109,7 @@ pub struct AcpRuntime {
     sequence: u64,
     cancel_observer: Option<Box<CancelObserver>>,
     cancel_registration: Option<Box<dyn Send>>,
+    interaction_bridge: Arc<RwLock<Option<SharedBridge>>>,
 }
 
 impl AcpRuntime {
@@ -124,7 +129,23 @@ impl AcpRuntime {
             sequence: 0,
             cancel_observer: None,
             cancel_registration: None,
+            interaction_bridge: Arc::new(RwLock::new(None)),
         })
+    }
+
+    pub fn with_interaction_bridge(self, bridge: SharedBridge) -> Self {
+        *self
+            .interaction_bridge
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(bridge);
+        self
+    }
+
+    pub fn set_interaction_bridge(&self, bridge: Option<SharedBridge>) {
+        *self
+            .interaction_bridge
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = bridge;
     }
 
     pub fn binding(&self) -> &RuntimeBinding {
@@ -361,9 +382,45 @@ impl AcpRuntime {
         if cwd.is_empty() {
             return Err(RuntimeError::invalid("runtime cwd is unavailable"));
         }
+        let bridge_slot = Arc::clone(&self.interaction_bridge);
+        let driver_name = self.binding.driver.clone();
         let handler = Arc::new(move |method: &str, params: &Value| {
             if method != "session/request_permission" {
-                return Err(RuntimeError::protocol("unsupported ACP server request"));
+                let bridge = bridge_slot
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let Some(bridge) = bridge else {
+                    return Err(RuntimeError::protocol("unsupported ACP server request"));
+                };
+                let req = ExternalInteractionRequest {
+                    driver: driver_name.clone(),
+                    kind: ExternalInteractionKind::Custom,
+                    method: method.to_string(),
+                    session_id: params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    turn_id: params
+                        .get("turnId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    item_id: params
+                        .get("toolCallId")
+                        .or_else(|| params.get("itemId"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    params: params.clone(),
+                };
+                return Ok(ServerReply::Deferred(Box::new(move || {
+                    match bridge.handle_interaction(&req)? {
+                        Some(reply) => Ok(reply),
+                        None => Err(RuntimeError::protocol("unsupported ACP server request")),
+                    }
+                })));
             }
             let summary = BTreeMap::from([
                 (

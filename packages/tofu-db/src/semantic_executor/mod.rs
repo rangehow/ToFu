@@ -253,9 +253,39 @@ fn execute_admitted_request_inner(
     let operation = admitted.operation.name;
     let ir = compile_admitted_transaction(admitted, now_unix_ms)
         .map_err(|error| error.with_operation_context(operation))?;
+    execute_compiled_ir_inner(database, admitted, &ir, deadline_budget, notices)
+}
+
+pub(crate) fn execute_compiled_ir_with_notices(
+    database: &mut AuthorityDatabase,
+    admitted: AdmittedRequest<'_>,
+    ir: &TransactionIr,
+    now_unix_ms: u64,
+    notices: &mut Vec<crate::authority::ConversationCommitNotice>,
+) -> Result<crate::transaction_ir::IrResponse, SemanticExecutionError> {
+    if now_unix_ms >= admitted.request.deadline_unix_ms {
+        return Err(SemanticExecutionError::DeadlineElapsed);
+    }
+    let deadline_budget = Duration::from_millis(
+        admitted
+            .request
+            .deadline_unix_ms
+            .saturating_sub(now_unix_ms),
+    );
+    execute_compiled_ir_inner(database, admitted, ir, deadline_budget, notices)
+}
+
+fn execute_compiled_ir_inner(
+    database: &mut AuthorityDatabase,
+    admitted: AdmittedRequest<'_>,
+    ir: &TransactionIr,
+    deadline_budget: Duration,
+    notices: &mut Vec<crate::authority::ConversationCommitNotice>,
+) -> Result<crate::transaction_ir::IrResponse, SemanticExecutionError> {
+    let operation = admitted.operation.name;
     let mut response = crate::transaction_ir::execute_transaction_ir_with_json_proof(
         database,
-        &ir,
+        ir,
         notices,
         deadline_budget,
     )
@@ -277,7 +307,7 @@ fn execute_admitted_request_inner(
         crate::response_json::validate(&response)
             .map_err(|_| integrity_failure("transaction response is not valid JSON"))?;
     }
-    response.certify_snapshot_stable(&ir);
+    response.certify_snapshot_stable(ir);
     Ok(response)
 }
 
@@ -402,14 +432,20 @@ fn compile_admitted_transaction(
 /// head falls back through ordinary OCC. Range-retiring
 /// maintenance is structural: any concurrent commit refuses it after the
 /// commit-time overlay merge, so it and future IR variants stay exclusive.
-pub(crate) fn compile_parallel_transaction(
+/// Compile an admitted command once off the authority lock together with
+/// whether all of its steps are certified for optimistic parallel preparation.
+/// Returns `Ok(None)` for queries and special operations handled directly by
+/// `execute_admitted_request_with_notices` (`system.reclaim`,
+/// `conversation.diagnostic`).
+pub(crate) fn compile_admitted_command_once(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
-) -> Result<Option<TransactionIr>, SemanticExecutionError> {
+) -> Result<Option<(TransactionIr, bool)>, SemanticExecutionError> {
     if now_unix_ms >= admitted.request.deadline_unix_ms {
         return Err(SemanticExecutionError::DeadlineElapsed);
     }
     if admitted.operation.name == "system.reclaim"
+        || admitted.operation.name == "conversation.diagnostic"
         || admitted.operation.kind
             == crate::generated_storage_operations::StorageOperationKind::Query
     {
@@ -422,8 +458,15 @@ pub(crate) fn compile_parallel_transaction(
     {
         return Ok(None);
     }
-    let ir = compile_admitted_transaction(admitted, now_unix_ms)?;
-    let safe = ir.steps.iter().all(|step| {
+    let operation = admitted.operation.name;
+    let ir = compile_admitted_transaction(admitted, now_unix_ms)
+        .map_err(|error| error.with_operation_context(operation))?;
+    let safe = is_parallel_safe(&ir);
+    Ok(Some((ir, safe)))
+}
+
+fn is_parallel_safe(ir: &TransactionIr) -> bool {
+    ir.steps.iter().all(|step| {
         matches!(
             step,
             TransactionIrStep::EntityRead { .. }
@@ -479,30 +522,16 @@ pub(crate) fn compile_parallel_transaction(
                 }
         ) || matches!(step, TransactionIrStep::IntegrationWorkspace { request, .. }
             if request.operation == "integration.workspace.set_meta")
-    });
-    Ok(safe.then_some(ir))
+    })
 }
 
-/// The transaction the exclusive lane will execute for `admitted`, compiled
-/// so its reads can be rehearsed off the writer first (`server.rs`). None
-/// where execution is not one compiled transaction or compilation fails; the
-/// exclusive execution then reports its own outcome.
-pub(crate) fn compile_exclusive_rehearsal(
+#[cfg(test)]
+pub(crate) fn compile_parallel_transaction(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
-) -> Option<TransactionIr> {
-    if now_unix_ms >= admitted.request.deadline_unix_ms
-        || admitted.operation.name == "system.reclaim"
-        || admitted.operation.kind
-            == crate::generated_storage_operations::StorageOperationKind::Query
-        || (EXECUTABLE_STORAGE_OPERATIONS
-            .binary_search(&admitted.operation.name)
-            .is_err()
-            && !crate::semantic::is_plugin_row_operation(admitted.operation.name))
-    {
-        return None;
-    }
-    compile_admitted_transaction(admitted, now_unix_ms).ok()
+) -> Result<Option<TransactionIr>, SemanticExecutionError> {
+    Ok(compile_admitted_command_once(admitted, now_unix_ms)?
+        .and_then(|(ir, safe)| safe.then_some(ir)))
 }
 
 #[cfg(test)]

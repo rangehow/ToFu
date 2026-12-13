@@ -64,6 +64,7 @@ struct Wave3MockStore {
     paper_library: Mutex<HashMap<(i64, String), Value>>,
     paper_notes: Mutex<HashMap<(i64, String), Value>>,
     activity_counts: Mutex<HashMap<i64, Vec<i64>>>,
+    record_put_notify: tokio::sync::Notify,
 }
 
 impl Wave3MockStore {
@@ -622,6 +623,8 @@ impl ApiStoragePort for Wave3MockStore {
                 }
                 let next_ver = current_ver + 1;
                 guard.insert((ns, key), (val, next_ver));
+                drop(guard);
+                self.record_put_notify.notify_waiters();
                 if matches!(fault, Some(WorkingFactWriteFault::AfterCommit)) {
                     return Err(unavailable());
                 }
@@ -1379,7 +1382,7 @@ async fn folders_crud_revision_cas_owner_isolation_and_project_fallthrough() {
     .await;
     assert_eq!(del.status, 200);
 
-    // Project-root create is native.
+    // Project-root create is native (201 Created) and persists on read-back with owner isolation.
     let fall = send_req(
         server.addr,
         "POST",
@@ -1388,8 +1391,37 @@ async fn folders_crud_revision_cas_owner_isolation_and_project_fallthrough() {
         br#"{"name":"Repo","projectPath":"/tmp/my-repo"}"#,
     )
     .await;
-    assert!(matches!(fall.status, 200 | 201));
+    assert_eq!(
+        fall.status,
+        201,
+        "POST project folder: {}",
+        String::from_utf8_lossy(&fall.body)
+    );
     assert_eq!(fall.headers.get("x-proxied-by"), None);
+    let repo_data = fall.json()["data"].clone();
+    let repo_id = repo_data["id"].as_str().expect("repo folder id").to_owned();
+    assert!(repo_id.starts_with("f_"), "id={repo_id}");
+    assert_eq!(repo_data["name"], "Repo");
+    assert_eq!(repo_data["projectPath"], "/tmp/my-repo");
+    assert_eq!(repo_data["projectPaths"], json!(["/tmp/my-repo"]));
+    assert_eq!(repo_data["revision"], 1);
+
+    let list_after = send_req(server.addr, "GET", "/api/v4/folders", auth1, b"").await;
+    assert_eq!(list_after.status, 200);
+    let persisted = list_after.json()["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == repo_id)
+        .cloned()
+        .expect("newly created project folder must persist on GET");
+    assert_eq!(persisted["name"], "Repo");
+    assert_eq!(persisted["projectPath"], "/tmp/my-repo");
+    assert_eq!(persisted["projectPaths"], json!(["/tmp/my-repo"]));
+
+    let list_owner2 = send_req(server.addr, "GET", "/api/v4/folders", auth2, b"").await;
+    assert_eq!(list_owner2.status, 200);
+    assert_eq!(list_owner2.json()["data"]["items"], json!([]));
 }
 
 // ── Test 2: Conversations CRUD, Preview, Activity, Compactions, Queue, Wake
@@ -2307,7 +2339,7 @@ async fn wechat_qr_login_starts_and_confirms_natively() {
             }),
         ],
     );
-    let (server, data_dir, _) = start_wave3_server_with_wechat(store, network).await;
+    let (server, data_dir, _) = start_wave3_server_with_wechat(Arc::clone(&store), network).await;
     let auth = &[
         ("Authorization", "Bearer tofu_live_channel_admin"),
         ("Content-Type", "application/json"),
@@ -2330,15 +2362,14 @@ async fn wechat_qr_login_starts_and_confirms_natively() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let account = loop {
+        let notified = store.record_put_notify.notified();
         let account = read_wechat_account(&server, auth).await;
         if account["login"].is_null() && account["status"]["state"] == "connected" {
             break account;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "login did not settle: {account}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout_at(deadline, notified)
+            .await
+            .unwrap_or_else(|_| panic!("login did not settle: {account}"));
     };
     assert_eq!(account["identity"]["uid"], "fixture-user");
     assert_eq!(account["appId"], "fixture-bot");
@@ -2399,7 +2430,7 @@ async fn wechat_qr_refresh_failure_preserves_the_previous_login() {
 async fn wechat_qr_expiry_is_reported_as_refreshable() {
     let store = Wave3MockStore::new();
     let network = FakeWeChatNetwork::new(false, vec![json!({"status": "expired"})]);
-    let (server, _, _) = start_wave3_server_with_wechat(store, network).await;
+    let (server, _, _) = start_wave3_server_with_wechat(Arc::clone(&store), network).await;
     let auth = &[
         ("Authorization", "Bearer tofu_live_channel_admin"),
         ("Content-Type", "application/json"),
@@ -2416,15 +2447,14 @@ async fn wechat_qr_expiry_is_reported_as_refreshable() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let account = loop {
+        let notified = store.record_put_notify.notified();
         let account = read_wechat_account(&server, auth).await;
         if account["login"]["state"] == "expired" {
             break account;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "expiry was not observed: {account}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout_at(deadline, notified)
+            .await
+            .unwrap_or_else(|_| panic!("expiry was not observed: {account}"));
     };
     assert_eq!(account["status"]["state"], "needs_login");
     assert_eq!(account["login"]["qrDataUri"], Value::Null);

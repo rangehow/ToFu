@@ -698,6 +698,12 @@ mod tests {
         assert!(err.contains("unreferenced component schemas"), "{err}");
 
         let dup = format!("{contract_yaml}\nopenapi: 3.1.0\n");
-        assert!(load(&dup, &entity_json, &recipe_json).is_err());
+        let dup_err = load(&dup, &entity_json, &recipe_json)
+            .err()
+            .expect("duplicate top-level key must be rejected");
+        assert!(
+            dup_err.contains("duplicate entry with key \"openapi\""),
+            "unexpected duplicate-key error: {dup_err}"
+        );
     }
 }

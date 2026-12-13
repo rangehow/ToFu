@@ -1006,3 +1006,799 @@ impl Drop for Session {
         self.close();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::BufReader;
+    use std::net::TcpListener;
+    use std::sync::{mpsc, Arc};
+    use std::thread;
+
+    use serde_json::json;
+    use tofu_contracts::storage_protocol::{
+        read_frame_or_eof_with_admission, write_frame, Message, Response, ResponseChunk,
+    };
+
+    use super::*;
+
+    const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+    const SCHEMA_ID: u32 = 42;
+
+    fn read_msg(reader: &mut BufReader<TcpStream>) -> Option<Message> {
+        read_frame_or_eof_with_admission(reader, |_| Ok(())).expect("peer read frame")
+    }
+
+    fn ok_response(correlation_id: [u8; 16], schema_id: u32, payload: Vec<u8>) -> Message {
+        Message::Response(Response {
+            correlation_id,
+            schema_id,
+            status: 0,
+            payload,
+            error_code: None,
+            error_message: None,
+            retryable: false,
+        })
+    }
+
+    fn accept_and_hello(
+        stream: &mut TcpStream,
+        reader: &mut BufReader<TcpStream>,
+        selected_schema: u32,
+    ) -> Hello {
+        let Some(Message::Hello(hello)) = read_msg(reader) else {
+            panic!("expected Hello frame");
+        };
+        let ack = ok_response(hello.correlation_id, selected_schema, Vec::new());
+        write_frame(stream, &ack).expect("write hello ack");
+        hello
+    }
+
+    fn spawn_tcp_peer<F>(handler: F) -> (u16, thread::JoinHandle<()>)
+    where
+        F: FnOnce(TcpStream) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept client");
+            handler(stream);
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn wire_response_json_handles_override_empty_valid_and_invalid_payloads() {
+        let predecoded = WireResponse {
+            status: 0,
+            payload: b"not-json".to_vec(),
+            error_code: None,
+            error_message: None,
+            retryable: false,
+            payload_value: Some(json!({"cached": true})),
+        };
+        assert_eq!(predecoded.json().unwrap(), json!({"cached": true}));
+
+        let empty = WireResponse {
+            status: 0,
+            payload: Vec::new(),
+            error_code: None,
+            error_message: None,
+            retryable: false,
+            payload_value: None,
+        };
+        assert_eq!(empty.json().unwrap(), Value::Null);
+
+        let valid = WireResponse {
+            status: 0,
+            payload: br#"{"n":7}"#.to_vec(),
+            error_code: None,
+            error_message: None,
+            retryable: false,
+            payload_value: None,
+        };
+        assert_eq!(valid.json().unwrap(), json!({"n": 7}));
+
+        let broken = WireResponse {
+            status: 0,
+            payload: b"{broken".to_vec(),
+            error_code: None,
+            error_message: None,
+            retryable: false,
+            payload_value: None,
+        };
+        let err = broken.json().unwrap_err();
+        assert!(err.starts_with("JSONDecodeError:"), "{err}");
+    }
+
+    #[test]
+    fn tcp_handshake_roundtrip_liveness_probe_and_eof_detection() {
+        let (unsolicited_tx, unsolicited_rx) = mpsc::channel::<()>();
+        let (sent_tx, sent_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let (port, peer) = spawn_tcp_peer(move |mut stream| {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let hello = accept_and_hello(&mut stream, &mut reader, SCHEMA_ID);
+            assert_eq!(hello.schema_ids, vec![7, SCHEMA_ID]);
+
+            let Some(Message::Request(req)) = read_msg(&mut reader) else {
+                panic!("expected Request");
+            };
+            assert_eq!(req.operation, "conversation.get");
+            assert_eq!(req.owner_id, 9);
+            assert_eq!(req.tenant_id, Some(3));
+            assert_eq!(req.command_id.as_deref(), Some("cmd-42"));
+            assert_eq!(req.schema_id, SCHEMA_ID);
+
+            let resp = ok_response(req.correlation_id, SCHEMA_ID, br#"{"ok":true}"#.to_vec());
+            write_frame(&mut stream, &resp).unwrap();
+
+            // Wait until client confirms idle liveness, then send unsolicited bytes immediately.
+            unsolicited_rx.recv().unwrap();
+            stream.set_nodelay(true).unwrap();
+            stream.write_all(b"X").unwrap();
+            stream.flush().unwrap();
+            sent_tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+        });
+
+        let mut session = Session::connect(
+            "127.0.0.1",
+            port,
+            SECRET,
+            9,
+            Some(3),
+            &[SCHEMA_ID, 7, SCHEMA_ID],
+            Duration::from_secs(5),
+            None,
+        )
+        .expect("tcp connect");
+
+        assert!(session.probe_liveness(), "fresh idle session is live");
+
+        let mut payload = Map::new();
+        payload.insert("id".into(), json!("c1"));
+        let answer = session
+            .request("conversation.get", &payload, Some("cmd-42"), 999_999)
+            .expect("request succeeds");
+        assert_eq!(answer.status, 0);
+        assert_eq!(answer.json().unwrap(), json!({"ok": true}));
+        assert!(session.probe_liveness(), "aligned idle session stays live");
+
+        // Unsolicited bytes from peer must fail liveness probe.
+        unsolicited_tx.send(()).unwrap();
+        sent_rx.recv().unwrap();
+        // Wait until kernel delivers the 1-byte loopback write to the socket receive queue.
+        let mut observed_unlive = false;
+        for _ in 0..10_000 {
+            if !session.probe_liveness() {
+                observed_unlive = true;
+                break;
+            }
+            thread::yield_now();
+        }
+        assert!(
+            observed_unlive,
+            "unsolicited bytes must mark session unlive"
+        );
+        done_tx.send(()).unwrap();
+        peer.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_handshake_and_request_roundtrip() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("storage.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind unix");
+
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept unix");
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let Some(Message::Hello(hello)) =
+                read_frame_or_eof_with_admission(&mut reader, |_| Ok(())).unwrap()
+            else {
+                panic!("expected Hello");
+            };
+            write_frame(
+                &mut stream,
+                &ok_response(hello.correlation_id, SCHEMA_ID, Vec::new()),
+            )
+            .unwrap();
+            let Some(Message::Request(req)) =
+                read_frame_or_eof_with_admission(&mut reader, |_| Ok(())).unwrap()
+            else {
+                panic!("expected Request");
+            };
+            write_frame(
+                &mut stream,
+                &ok_response(req.correlation_id, SCHEMA_ID, br#"{"unix":1}"#.to_vec()),
+            )
+            .unwrap();
+        });
+
+        let mut session = Session::connect_unix(
+            &sock_path,
+            SECRET,
+            1,
+            None,
+            &[SCHEMA_ID],
+            Duration::from_secs(5),
+            None,
+        )
+        .expect("unix connect");
+        assert!(session.probe_liveness());
+        let resp = session
+            .request_payload_bytes("ping", b"{}", None, 1000)
+            .expect("unix request");
+        assert_eq!(resp.json().unwrap(), json!({"unix": 1}));
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn handshake_classifies_codec_wire_protocol_eof_and_truncated_errors() {
+        // 1. Short secret fails locally with Codec error.
+        let (port_unused, peer_unused) = spawn_tcp_peer(|_s| {});
+        match Session::connect(
+            "127.0.0.1",
+            port_unused,
+            b"too-short",
+            1,
+            None,
+            &[SCHEMA_ID],
+            Duration::from_secs(5),
+            None,
+        ) {
+            Err(TransportError::Codec(msg)) => {
+                assert_eq!(msg, "TOFU_STORAGE_TOKEN must contain 32..256 ASCII bytes")
+            }
+            Err(other) => panic!("expected Codec error, got {other:?}"),
+            Ok(_) => panic!("expected Codec error, got Ok"),
+        }
+        peer_unused.join().unwrap();
+
+        // 2. Peer refuses Hello with non-zero status -> TransportError::Wire.
+        let (port_wire, peer_wire) = spawn_tcp_peer(|mut stream| {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let Some(Message::Hello(hello)) = read_msg(&mut reader) else {
+                panic!("expected Hello");
+            };
+            let err_resp = Message::Response(Response {
+                correlation_id: hello.correlation_id,
+                schema_id: SCHEMA_ID,
+                status: 1,
+                payload: Vec::new(),
+                error_code: Some("auth_failed".into()),
+                error_message: Some("bad token".into()),
+                retryable: true,
+            });
+            write_frame(&mut stream, &err_resp).unwrap();
+        });
+        match Session::connect(
+            "127.0.0.1",
+            port_wire,
+            SECRET,
+            1,
+            None,
+            &[SCHEMA_ID],
+            Duration::from_secs(5),
+            None,
+        ) {
+            Err(TransportError::Wire {
+                code,
+                message,
+                retryable,
+            }) => {
+                assert_eq!(code, "auth_failed");
+                assert_eq!(message, "bad token");
+                assert!(retryable);
+            }
+            Err(other) => panic!("expected Wire error, got {other:?}"),
+            Ok(_) => panic!("expected Wire error, got Ok"),
+        }
+        peer_wire.join().unwrap();
+
+        // 3. Wrong correlation ID on Hello ack -> Protocol mismatch.
+        let (port_corr, peer_corr) = spawn_tcp_peer(|mut stream| {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            assert!(matches!(read_msg(&mut reader), Some(Message::Hello(_))));
+            let bad = ok_response([0x55; 16], SCHEMA_ID, Vec::new());
+            write_frame(&mut stream, &bad).unwrap();
+        });
+        match Session::connect(
+            "127.0.0.1",
+            port_corr,
+            SECRET,
+            1,
+            None,
+            &[SCHEMA_ID],
+            Duration::from_secs(5),
+            None,
+        ) {
+            Err(TransportError::Protocol(msg)) => {
+                assert_eq!(msg, "storage.v2 hello acknowledgement mismatch");
+            }
+            Err(other) => panic!("expected Protocol error, got {other:?}"),
+            Ok(_) => panic!("expected Protocol error, got Ok"),
+        }
+        peer_corr.join().unwrap();
+
+        // 4. Unoffered schema ID -> Protocol error.
+        let (port_schema, peer_schema) = spawn_tcp_peer(|mut stream| {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            accept_and_hello(&mut stream, &mut reader, 999);
+        });
+        match Session::connect(
+            "127.0.0.1",
+            port_schema,
+            SECRET,
+            1,
+            None,
+            &[SCHEMA_ID],
+            Duration::from_secs(5),
+            None,
+        ) {
+            Err(TransportError::Protocol(msg)) => {
+                assert_eq!(msg, "storage.v2 hello selected an unoffered schema");
+            }
+            Err(other) => panic!("expected unoffered schema error, got {other:?}"),
+            Ok(_) => panic!("expected unoffered schema error, got Ok"),
+        }
+        peer_schema.join().unwrap();
+
+        // 5. Peer closes immediately at frame boundary -> ConnectionClosed.
+        let (port_eof, peer_eof) = spawn_tcp_peer(|stream| {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            assert!(matches!(read_msg(&mut reader), Some(Message::Hello(_))));
+            drop(stream);
+        });
+        match Session::connect(
+            "127.0.0.1",
+            port_eof,
+            SECRET,
+            1,
+            None,
+            &[SCHEMA_ID],
+            Duration::from_secs(5),
+            None,
+        ) {
+            Err(TransportError::ConnectionClosed) => {}
+            Err(other) => panic!("expected ConnectionClosed, got {other:?}"),
+            Ok(_) => panic!("expected ConnectionClosed, got Ok"),
+        }
+        peer_eof.join().unwrap();
+
+        // 6. Peer sends truncated frame bytes and closes -> Protocol (not ConnectionClosed).
+        let (port_trunc, peer_trunc) = spawn_tcp_peer(|mut stream| {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            assert!(matches!(read_msg(&mut reader), Some(Message::Hello(_))));
+            stream.write_all(&[0x00, 0x00, 0x00, 0x10, 0xaa]).unwrap();
+            stream.flush().unwrap();
+            drop(stream);
+        });
+        match Session::connect(
+            "127.0.0.1",
+            port_trunc,
+            SECRET,
+            1,
+            None,
+            &[SCHEMA_ID],
+            Duration::from_secs(5),
+            None,
+        ) {
+            Err(TransportError::Protocol(_)) => {}
+            Err(other) => panic!("expected Protocol on truncated frame, got {other:?}"),
+            Ok(_) => panic!("expected Protocol on truncated frame, got Ok"),
+        }
+        peer_trunc.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_request_streams_blob_chunks_and_reassembles_streamed_response() {
+        let large_len = MAX_PAYLOAD_BYTES + 1024;
+        let large_payload = vec![b'a'; large_len];
+        let expected_payload = large_payload.clone();
+
+        let (port, peer) = spawn_tcp_peer(move |mut stream| {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            accept_and_hello(&mut stream, &mut reader, SCHEMA_ID);
+
+            // Receive all BlobChunks until Request terminator.
+            let mut reassembled = Vec::new();
+            let mut expected_idx = 0u32;
+            let mut stream_corr = None;
+            let req = loop {
+                match read_msg(&mut reader).expect("frame") {
+                    Message::BlobChunk(chunk) => {
+                        assert_eq!(chunk.chunk_index, expected_idx);
+                        assert_eq!(chunk.stream_id, chunk.correlation_id);
+                        assert_eq!(chunk.total_payload_bytes, expected_payload.len() as u64);
+                        stream_corr = Some(chunk.correlation_id);
+                        reassembled.extend_from_slice(&chunk.payload);
+                        expected_idx += 1;
+                    }
+                    Message::Request(req) => break req,
+                    other => panic!("unexpected frame {other:?}"),
+                }
+            };
+            assert!(expected_idx >= 2, "must span multiple BlobChunks");
+            assert_eq!(stream_corr, Some(req.correlation_id));
+            assert!(
+                req.payload.is_empty(),
+                "terminator Request has empty payload"
+            );
+            assert_eq!(reassembled, expected_payload);
+
+            // Reply with two ResponseChunks + empty terminator Response.
+            let sid = [7u8; 16];
+            write_frame(
+                &mut stream,
+                &Message::ResponseChunk(ResponseChunk {
+                    correlation_id: req.correlation_id,
+                    schema_id: SCHEMA_ID,
+                    payload: br#"{"parts":["#.to_vec(),
+                    stream_id: sid,
+                    chunk_index: 0,
+                    final_chunk: false,
+                }),
+            )
+            .unwrap();
+            write_frame(
+                &mut stream,
+                &Message::ResponseChunk(ResponseChunk {
+                    correlation_id: req.correlation_id,
+                    schema_id: SCHEMA_ID,
+                    payload: br#"1,2]}"#.to_vec(),
+                    stream_id: sid,
+                    chunk_index: 1,
+                    final_chunk: true,
+                }),
+            )
+            .unwrap();
+            write_frame(
+                &mut stream,
+                &ok_response(req.correlation_id, SCHEMA_ID, Vec::new()),
+            )
+            .unwrap();
+        });
+
+        let mut session = Session::connect(
+            "127.0.0.1",
+            port,
+            SECRET,
+            7,
+            None,
+            &[SCHEMA_ID],
+            Duration::from_secs(10),
+            None,
+        )
+        .expect("connect");
+
+        let answer = session
+            .request_payload_bytes("blob.put", &large_payload, Some("cmd-big"), 999_999)
+            .expect("streamed request and response succeed");
+        assert_eq!(answer.json().unwrap(), json!({"parts": [1, 2]}));
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn pipelined_request_many_demultiplexes_out_of_order_and_skips_oversized() {
+        let (port, peer) = spawn_tcp_peer(|mut stream| {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            accept_and_hello(&mut stream, &mut reader, SCHEMA_ID);
+
+            let Some(Message::Request(r0)) = read_msg(&mut reader) else {
+                panic!("expected r0");
+            };
+            let Some(Message::Request(r1)) = read_msg(&mut reader) else {
+                panic!("expected r1");
+            };
+            assert_eq!(r0.operation, "op.first");
+            assert_eq!(r1.operation, "op.third");
+
+            // Answer r1 BEFORE r0, interleaving streamed chunks for r0 and r1.
+            let sid0 = [1u8; 16];
+            let sid1 = [2u8; 16];
+            write_frame(
+                &mut stream,
+                &Message::ResponseChunk(ResponseChunk {
+                    correlation_id: r1.correlation_id,
+                    schema_id: SCHEMA_ID,
+                    payload: br#"{"which":"#.to_vec(),
+                    stream_id: sid1,
+                    chunk_index: 0,
+                    final_chunk: false,
+                }),
+            )
+            .unwrap();
+            write_frame(
+                &mut stream,
+                &Message::ResponseChunk(ResponseChunk {
+                    correlation_id: r0.correlation_id,
+                    schema_id: SCHEMA_ID,
+                    payload: br#"{"which":"first"}"#.to_vec(),
+                    stream_id: sid0,
+                    chunk_index: 0,
+                    final_chunk: true,
+                }),
+            )
+            .unwrap();
+            write_frame(
+                &mut stream,
+                &Message::ResponseChunk(ResponseChunk {
+                    correlation_id: r1.correlation_id,
+                    schema_id: SCHEMA_ID,
+                    payload: br#""third"}"#.to_vec(),
+                    stream_id: sid1,
+                    chunk_index: 1,
+                    final_chunk: true,
+                }),
+            )
+            .unwrap();
+            write_frame(
+                &mut stream,
+                &ok_response(r1.correlation_id, SCHEMA_ID, Vec::new()),
+            )
+            .unwrap();
+            write_frame(
+                &mut stream,
+                &ok_response(r0.correlation_id, SCHEMA_ID, Vec::new()),
+            )
+            .unwrap();
+        });
+
+        let mut session = Session::connect(
+            "127.0.0.1",
+            port,
+            SECRET,
+            7,
+            None,
+            &[SCHEMA_ID],
+            Duration::from_secs(5),
+            None,
+        )
+        .expect("connect");
+
+        let oversized = vec![b'x'; MAX_PAYLOAD_BYTES + 1];
+        let results = session
+            .request_many_bytes(
+                &[
+                    ("op.first".into(), b"{}".to_vec()),
+                    ("op.too_big".into(), oversized),
+                    ("op.third".into(), b"{}".to_vec()),
+                ],
+                999_999,
+            )
+            .expect("pipelined reads succeed");
+
+        assert_eq!(results.len(), 3);
+        assert_eq!(
+            results[0].as_ref().unwrap().json().unwrap(),
+            json!({"which": "first"})
+        );
+        assert!(results[1].is_none(), "oversized read must return None slot");
+        assert_eq!(
+            results[2].as_ref().unwrap().json().unwrap(),
+            json!({"which": "third"})
+        );
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn response_protocol_violations_are_classified_precisely() {
+        let cases: Vec<(&str, Box<dyn FnOnce([u8; 16], &mut TcpStream) + Send>, &str)> = vec![
+            (
+                "wrong_correlation",
+                Box::new(|_corr, stream| {
+                    write_frame(stream, &ok_response([0x99; 16], SCHEMA_ID, b"{}".to_vec()))
+                        .unwrap();
+                }),
+                "storage.v2 response correlation mismatch",
+            ),
+            (
+                "wrong_schema",
+                Box::new(|corr, stream| {
+                    write_frame(stream, &ok_response(corr, SCHEMA_ID + 1, b"{}".to_vec())).unwrap();
+                }),
+                "storage.v2 response schema mismatch",
+            ),
+            (
+                "non_response_frame",
+                Box::new(|corr, stream| {
+                    let req = Message::Request(Request {
+                        correlation_id: corr,
+                        deadline_unix_ms: 1,
+                        owner_id: 1,
+                        tenant_id: None,
+                        command_id: None,
+                        schema_id: SCHEMA_ID,
+                        operation: "x".into(),
+                        payload: Vec::new(),
+                    });
+                    write_frame(stream, &req).unwrap();
+                }),
+                "storage.v2 request answered by non-response",
+            ),
+            (
+                "chunk_wrong_index",
+                Box::new(|corr, stream| {
+                    write_frame(
+                        stream,
+                        &Message::ResponseChunk(ResponseChunk {
+                            correlation_id: corr,
+                            schema_id: SCHEMA_ID,
+                            payload: b"a".to_vec(),
+                            stream_id: [1; 16],
+                            chunk_index: 1,
+                            final_chunk: true,
+                        }),
+                    )
+                    .unwrap();
+                }),
+                "invalid storage.v2 response chunk sequence",
+            ),
+            (
+                "chunk_stream_id_changed",
+                Box::new(|corr, stream| {
+                    write_frame(
+                        stream,
+                        &Message::ResponseChunk(ResponseChunk {
+                            correlation_id: corr,
+                            schema_id: SCHEMA_ID,
+                            payload: b"a".to_vec(),
+                            stream_id: [1; 16],
+                            chunk_index: 0,
+                            final_chunk: false,
+                        }),
+                    )
+                    .unwrap();
+                    write_frame(
+                        stream,
+                        &Message::ResponseChunk(ResponseChunk {
+                            correlation_id: corr,
+                            schema_id: SCHEMA_ID,
+                            payload: b"b".to_vec(),
+                            stream_id: [2; 16],
+                            chunk_index: 1,
+                            final_chunk: true,
+                        }),
+                    )
+                    .unwrap();
+                }),
+                "storage.v2 response stream identity changed",
+            ),
+            (
+                "terminator_without_final_chunk",
+                Box::new(|corr, stream| {
+                    write_frame(
+                        stream,
+                        &Message::ResponseChunk(ResponseChunk {
+                            correlation_id: corr,
+                            schema_id: SCHEMA_ID,
+                            payload: b"a".to_vec(),
+                            stream_id: [1; 16],
+                            chunk_index: 0,
+                            final_chunk: false,
+                        }),
+                    )
+                    .unwrap();
+                    write_frame(stream, &ok_response(corr, SCHEMA_ID, Vec::new())).unwrap();
+                }),
+                "invalid storage.v2 streamed response terminator",
+            ),
+            (
+                "terminator_with_non_empty_payload",
+                Box::new(|corr, stream| {
+                    write_frame(
+                        stream,
+                        &Message::ResponseChunk(ResponseChunk {
+                            correlation_id: corr,
+                            schema_id: SCHEMA_ID,
+                            payload: b"a".to_vec(),
+                            stream_id: [1; 16],
+                            chunk_index: 0,
+                            final_chunk: true,
+                        }),
+                    )
+                    .unwrap();
+                    write_frame(stream, &ok_response(corr, SCHEMA_ID, b"extra".to_vec())).unwrap();
+                }),
+                "invalid storage.v2 streamed response terminator",
+            ),
+        ];
+
+        for (label, respond, expected_msg) in cases {
+            let (port, peer) = spawn_tcp_peer(move |mut stream| {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                accept_and_hello(&mut stream, &mut reader, SCHEMA_ID);
+                let Some(Message::Request(req)) = read_msg(&mut reader) else {
+                    panic!("expected request in case {label}");
+                };
+                respond(req.correlation_id, &mut stream);
+            });
+            let mut session = Session::connect(
+                "127.0.0.1",
+                port,
+                SECRET,
+                7,
+                None,
+                &[SCHEMA_ID],
+                Duration::from_secs(5),
+                None,
+            )
+            .expect("connect");
+            match session.request_payload_bytes("op.test", b"{}", None, 1000) {
+                Err(TransportError::Protocol(msg)) => {
+                    assert_eq!(msg, expected_msg, "case {label}");
+                }
+                other => panic!("case {label}: expected Protocol({expected_msg:?}), got {other:?}"),
+            }
+            peer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn timeout_and_cancellation_interrupt_wake_blocked_session_deterministically() {
+        // 1. Socket read timeout returns TransportError::Io without hanging.
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let (port_to, peer_to) = spawn_tcp_peer(move |mut stream| {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            accept_and_hello(&mut stream, &mut reader, SCHEMA_ID);
+            assert!(matches!(read_msg(&mut reader), Some(Message::Request(_))));
+            done_rx.recv().expect("client timed out");
+        });
+        let mut session = Session::connect(
+            "127.0.0.1",
+            port_to,
+            SECRET,
+            7,
+            None,
+            &[SCHEMA_ID],
+            Duration::from_secs(5),
+            None,
+        )
+        .expect("connect");
+        // Calling set_timeout twice with identical duration exercises the cached fast path.
+        session.set_timeout(Duration::from_millis(25)).unwrap();
+        session.set_timeout(Duration::from_millis(25)).unwrap();
+        match session.request_payload_bytes("slow.op", b"{}", None, 1000) {
+            Err(TransportError::Io) => {}
+            other => panic!("expected TransportError::Io on read timeout, got {other:?}"),
+        }
+        done_tx.send(()).unwrap();
+        peer_to.join().unwrap();
+
+        // 2. Interrupt handle via Cancellation wakes a long-timeout blocked read immediately.
+        let cancel = Arc::new(Cancellation::new());
+        let cancel_peer = Arc::clone(&cancel);
+        let (done2_tx, done2_rx) = mpsc::channel::<()>();
+        let (port_int, peer_int) = spawn_tcp_peer(move |mut stream| {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            accept_and_hello(&mut stream, &mut reader, SCHEMA_ID);
+            // Reading the Request guarantees client is blocked in receive_response().
+            assert!(matches!(read_msg(&mut reader), Some(Message::Request(_))));
+            cancel_peer.cancel();
+            done2_rx.recv().expect("client woke from interrupt");
+        });
+        let mut session = Session::connect(
+            "127.0.0.1",
+            port_int,
+            SECRET,
+            7,
+            None,
+            &[SCHEMA_ID],
+            Duration::from_secs(30),
+            None,
+        )
+        .expect("connect");
+        let _binding = cancel.bind(session.interrupt_handle().expect("interrupt handle"));
+        match session.request_payload_bytes("blocked.op", b"{}", None, 1000) {
+            Err(TransportError::ConnectionClosed | TransportError::Io) => {}
+            other => panic!("expected ConnectionClosed or Io on interrupt, got {other:?}"),
+        }
+        done2_tx.send(()).unwrap();
+        peer_int.join().unwrap();
+    }
+}

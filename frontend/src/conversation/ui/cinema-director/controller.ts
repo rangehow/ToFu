@@ -7,16 +7,27 @@
  *   or delegated Worker session) produces Cinema, Slides/PPTX, or Document deliverables.
  */
 import { escapeHtml } from "../../../html-safety";
-import { closeSlideStudio, openSlideStudio } from "./slide-studio";
+import type { SlideStudioApi } from "./studio-types";
 
-export interface CinemaApiFacade {
+export interface CinemaApiFacade extends SlideStudioApi {
   cinemaFileUrl(convId: string, filePath: string): string;
   cinemaWorkspace(convId: string, projectDir?: string): Promise<unknown>;
   cinemaApproveQuote(body: Record<string, unknown>): Promise<unknown>;
   cinemaSubmitTaste(body: Record<string, unknown>): Promise<unknown>;
-  cinemaSlidesManifest?(convId: string, filePath: string): Promise<unknown>;
-  cinemaSlidesPageHtmlUrl?(convId: string, filePath: string, page: number, rev?: number): string;
-  cinemaSlidesPatch?(body: Record<string, unknown>): Promise<unknown>;
+}
+
+function closeSlideStudioModal(doc: Document): void {
+  const existing = doc.getElementById("cinemaSlideStudioModal");
+  if (existing) {
+    const cleanup = (existing as HTMLElement & { __slideStudioCleanup?: () => void }).__slideStudioCleanup;
+    cleanup?.();
+    existing.remove();
+  }
+}
+
+function closeMediaLightboxModal(doc: Document): void {
+  const lb = doc.getElementById("cinemaLightbox");
+  if (lb) lb.remove();
 }
 
 export interface CinemaDirectorPorts {
@@ -42,6 +53,7 @@ interface WorkspaceArtifact {
   slide_count?: number;
   theme_preset?: string;
   subtitle_vtt?: string;
+  can_redub?: boolean;
 }
 
 interface WorkspaceSnapshot {
@@ -121,54 +133,37 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
   }
 
   function closeLightbox(doc: Document): void {
-    const lb = doc.getElementById("cinemaLightbox");
-    if (lb) lb.remove();
+    closeMediaLightboxModal(doc);
   }
 
   function openLightbox(
     doc: Document,
     src: string,
     caption: string,
-    opts?: { kind?: "image" | "video"; vttUrl?: string },
+    opts?: { kind?: "image" | "video"; vttUrl?: string; videoPath?: string; convId?: string },
   ): void {
-    if (!src) return;
-    closeLightbox(doc);
-    const isVideo = opts?.kind === "video";
-    const vttUrl = opts?.vttUrl || "";
-    const overlay = doc.createElement("div");
-    overlay.id = "cinemaLightbox";
-    overlay.className = "cinema-lightbox";
-    overlay.setAttribute("role", "dialog");
-    overlay.setAttribute("aria-modal", "true");
-    overlay.setAttribute("aria-label", caption || "Media Preview");
-    const speedBar = isVideo
-      ? `<div class="cinema-speed-group" role="group" aria-label="Playback speed">`
-        + [0.75, 1, 1.25, 1.5].map((spd) =>
-          `<button type="button" class="cinema-tag-chip${spd === 1 ? " active" : ""}" data-cinema-action="video-speed" data-speed="${spd}">${spd}×</button>`,
-        ).join("")
-        + `</div>`
-      : "";
-    const bodyHtml = isVideo
-      ? `<video class="cinema-lightbox-video" src="${escapeHtml(src)}" controls autoplay playsinline crossorigin="use-credentials">`
-        + (vttUrl ? `<track kind="subtitles" srclang="zh" label="字幕" src="${escapeHtml(vttUrl)}" default />` : "")
-        + `</video>`
-      : `<img class="cinema-lightbox-img" src="${escapeHtml(src)}" alt="${escapeHtml(caption)}" />`;
-    overlay.innerHTML =
-      `<div class="cinema-lightbox-backdrop" data-cinema-action="close-lightbox"></div>`
-      + `<div class="cinema-lightbox-sheet">`
-      + `<div class="cinema-lightbox-header">`
-      + `<span class="cinema-lightbox-caption">${escapeHtml(caption || "预览")}</span>`
-      + `<div class="cinema-lightbox-tools">`
-      + speedBar
-      + (isVideo && vttUrl
-        ? `<a class="cinema-btn cinema-btn-secondary" href="${escapeHtml(vttUrl)}" download>字幕 VTT</a>`
-        : "")
-      + `<a class="cinema-btn cinema-btn-secondary" href="${escapeHtml(src)}" download>${isVideo ? "下载视频" : "下载原图"}</a>`
-      + `<button type="button" class="cinema-btn cinema-btn-secondary" data-cinema-action="close-lightbox">关闭 (Esc)</button>`
-      + `</div></div>`
-      + `<div class="cinema-lightbox-body">${bodyHtml}</div>`
-      + `</div>`;
-    doc.body.appendChild(overlay);
+    const cid = opts?.convId || ports.getConvId() || "";
+    void import("./video-theater")
+      .then(({ openMediaLightbox }) =>
+        openMediaLightbox({
+          doc,
+          src,
+          caption,
+          kind: opts?.kind,
+          vttUrl: opts?.vttUrl,
+          convId: cid,
+          videoPath: opts?.videoPath,
+          api: ports.getApi(),
+          showToast: ports.showToast,
+          onVideoUpdated: () => {
+            void refresh(cid);
+          },
+        }),
+      )
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        ports.showToast?.(msg, "error");
+      });
   }
 
   function syncApprovedQuoteBars(doc: Document): void {
@@ -373,6 +368,7 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
             + `<div class="cinema-drawer-doc-actions">`
             + `<button type="button" class="cinema-link-btn" data-cinema-action="zoom-video"`
             + ` data-cinema-src="${escapeHtml(url)}"`
+            + ` data-video-path="${escapeHtml(p)}"`
             + (vttUrl ? ` data-cinema-vtt="${escapeHtml(vttUrl)}"` : "")
             + ` data-cinema-caption="${escapeHtml(p)}">⛶ 放大</button>`
             + `<a class="cinema-media-dl" href="${escapeHtml(url)}" download="${escapeHtml(name)}">⬇ 下载</a>`
@@ -556,6 +552,8 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
         openLightbox(doc, target.dataset.cinemaSrc || "", target.dataset.cinemaCaption || "", {
           kind: "video",
           vttUrl: target.dataset.cinemaVtt || "",
+          videoPath: target.dataset.videoPath || "",
+          convId: target.dataset.convId || ports.getConvId() || "",
         });
         return;
       }
@@ -579,16 +577,36 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
         const convId = target.dataset.convId || ports.getConvId() || "";
         const page = Number(target.dataset.slidePage || "1");
         if (api && deckPath && convId) {
-          void openSlideStudio({
-            doc,
-            convId,
-            deckPath,
-            initialPage: Number.isFinite(page) && page >= 1 ? page : 1,
-            api,
-            sendPrompt: ports.sendPrompt,
-            showToast: ports.showToast,
-            onDeckMutated: () => { void refresh(convId); },
-          });
+          void import("./slide-studio")
+            .then(({ openSlideStudio }) =>
+              openSlideStudio({
+                doc,
+                convId,
+                deckPath,
+                initialPage: Number.isFinite(page) && page >= 1 ? page : 1,
+                api,
+                sendPrompt: ports.sendPrompt,
+                showToast: ports.showToast,
+                onDeckMutated: () => { void refresh(convId); },
+                onOpenVideo: (videoPath, vttPath, caption) => {
+                  openLightbox(
+                    doc,
+                    api.cinemaFileUrl(convId, videoPath),
+                    caption || videoPath,
+                    {
+                      kind: "video",
+                      vttUrl: vttPath ? api.cinemaFileUrl(convId, vttPath) : "",
+                      videoPath,
+                      convId,
+                    },
+                  );
+                },
+              }),
+            )
+            .catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              ports.showToast?.(msg, "error");
+            });
         }
         return;
       }
@@ -699,7 +717,7 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
     doc.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
         closeLightbox(doc);
-        closeSlideStudio(doc);
+        closeSlideStudioModal(doc);
       }
     });
   }

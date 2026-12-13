@@ -1783,9 +1783,14 @@ mod tests {
         let token = derive_auth_token(&secret).unwrap();
         assert_ne!(token, secret);
         assert_eq!(token, derive_auth_token(&secret).unwrap());
-        assert!(derive_auth_token(&[b'x'; 31]).is_err());
-        assert!(derive_auth_token(&[b'x'; 257]).is_err());
-        assert!(derive_auth_token(&[0xff; 32]).is_err());
+        for bad in [&[b'x'; 31][..], &[b'x'; 257][..], &[0xff; 32][..]] {
+            let err = derive_auth_token(bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                err.to_string(),
+                "TOFU_STORAGE_TOKEN must contain 32..256 ASCII bytes"
+            );
+        }
     }
 
     #[test]
@@ -1840,13 +1845,18 @@ mod tests {
         write_frame(&mut encoded, &request()).unwrap();
         let mut corrupted = encoded.clone();
         *corrupted.last_mut().unwrap() ^= 1;
-        for frame in [corrupted, encoded[..encoded.len() - 5].to_vec()] {
-            assert!(
-                read_frame_or_eof_with_buffer_plan(&mut Cursor::new(frame), |bytes| {
-                    Ok(budget.plan_frame(bytes))
-                })
-                .is_err()
-            );
+        for (frame, expected_kind) in [
+            (corrupted, io::ErrorKind::InvalidData),
+            (
+                encoded[..encoded.len() - 5].to_vec(),
+                io::ErrorKind::InvalidData,
+            ),
+        ] {
+            let err = read_frame_or_eof_with_buffer_plan(&mut Cursor::new(frame), |bytes| {
+                Ok(budget.plan_frame(bytes))
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), expected_kind);
             assert_eq!(budget.metrics().file_buffer_bytes, 0);
             assert_eq!(budget.metrics().in_flight_bytes, MAX_FRAME_BODY_BYTES);
         }
@@ -2190,7 +2200,15 @@ mod tests {
         let mut frame = Vec::new();
         write_frame(&mut frame, &request()).unwrap();
         for length in 0..frame.len() {
-            assert!(read_frame(&mut Cursor::new(&frame[..length])).is_err());
+            let err = read_frame(&mut Cursor::new(&frame[..length])).unwrap_err();
+            assert!(
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+                ),
+                "unexpected error kind {:?} at length {length}",
+                err.kind()
+            );
         }
         let mut corrupt = frame.clone();
         let body_offset = 4;
@@ -2268,117 +2286,174 @@ mod tests {
 
     #[test]
     fn decoder_rejects_noncanonical_and_nonflat_messagepack() {
-        assert!(Decoder::new(&[0xcc, 2]).uint().is_err());
-        assert!(Decoder::new(&[0xcd, 0, 255]).uint().is_err());
-        assert!(Decoder::new(&[0xde, 0, 1]).map_length().is_err());
+        for bytes in [&[0xcc, 2][..], &[0xcd, 0, 255][..]] {
+            let err = Decoder::new(bytes).uint().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(err.to_string(), "non-canonical MessagePack integer");
+        }
+        let map_err = Decoder::new(&[0xde, 0, 1]).map_length().unwrap_err();
+        assert_eq!(map_err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            map_err.to_string(),
+            "storage.v2 requires a canonical flat MessagePack map"
+        );
 
         let mut duplicate = Vec::new();
         put_map(&mut duplicate, 2);
         put_field_uint(&mut duplicate, 0, KIND_REQUEST);
         put_field_uint(&mut duplicate, 0, KIND_REQUEST);
-        assert!(Message::decode_body(&duplicate).is_err());
+        let dup_err = Message::decode_body(&duplicate).unwrap_err();
+        assert_eq!(dup_err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            dup_err.to_string(),
+            "unknown, duplicate, or unordered storage.v2 field"
+        );
+
+        let mut unexpected = Vec::new();
+        put_map(&mut unexpected, 2);
+        put_field_uint(&mut unexpected, 0, KIND_REQUEST);
+        put_field_uint(&mut unexpected, 21, 1);
+        let unexp_err = Message::decode_body(&unexpected).unwrap_err();
+        assert_eq!(unexp_err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            unexp_err.to_string(),
+            "storage.v2 message field set mismatch"
+        );
 
         let mut unknown = Vec::new();
         put_map(&mut unknown, 2);
         put_field_uint(&mut unknown, 0, KIND_REQUEST);
-        put_field_uint(&mut unknown, 21, 1);
-        assert!(Message::decode_body(&unknown).is_err());
+        put_field_uint(&mut unknown, 22, 1);
+        let unk_err = Message::decode_body(&unknown).unwrap_err();
+        assert_eq!(unk_err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            unk_err.to_string(),
+            "unknown, duplicate, or unordered storage.v2 field"
+        );
     }
 
     #[test]
     fn response_success_and_failure_shapes_are_mutually_exclusive() {
         let invalid = [
-            Message::Response(Response {
-                correlation_id: [1; 16],
-                schema_id: 57,
-                payload: Vec::new(),
-                status: 0,
-                error_code: Some("error".to_owned()),
-                error_message: Some("message".to_owned()),
-                retryable: false,
-            }),
-            Message::Response(Response {
-                correlation_id: [1; 16],
-                schema_id: 57,
-                payload: b"must-be-empty".to_vec(),
-                status: 500,
-                error_code: Some("error".to_owned()),
-                error_message: Some("message".to_owned()),
-                retryable: false,
-            }),
+            (
+                Message::Response(Response {
+                    correlation_id: [1; 16],
+                    schema_id: 57,
+                    payload: Vec::new(),
+                    status: 0,
+                    error_code: Some("error".to_owned()),
+                    error_message: Some("message".to_owned()),
+                    retryable: false,
+                }),
+                "successful response carries error fields",
+            ),
+            (
+                Message::Response(Response {
+                    correlation_id: [1; 16],
+                    schema_id: 57,
+                    payload: b"must-be-empty".to_vec(),
+                    status: 500,
+                    error_code: Some("error".to_owned()),
+                    error_message: Some("message".to_owned()),
+                    retryable: false,
+                }),
+                "invalid failed response envelope",
+            ),
         ];
-        assert!(invalid
-            .into_iter()
-            .all(|message| message.encode_body().is_err()));
+        for (message, expected_msg) in invalid {
+            let err = message.encode_body().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(err.to_string(), expected_msg);
+        }
     }
 
     #[test]
     fn identity_text_blob_and_negotiation_bounds_are_enforced() {
         let invalid = [
-            Message::BlobChunk(BlobChunk {
-                correlation_id: [1; 16],
-                deadline_unix_ms: 1,
-                owner_id: 1,
-                tenant_id: None,
-                command_id: Some("command".to_owned()),
-                schema_id: 57,
-                payload: vec![0; MAX_BLOB_CHUNK_BYTES + 1],
-                stream_id: [2; 16],
-                chunk_index: 0,
-                final_chunk: false,
-                total_payload_bytes: (MAX_BLOB_CHUNK_BYTES + 1) as u64,
-            }),
-            Message::BlobChunk(BlobChunk {
-                correlation_id: [1; 16],
-                deadline_unix_ms: 1,
-                owner_id: 1,
-                tenant_id: None,
-                command_id: Some("command".to_owned()),
-                schema_id: 57,
-                payload: vec![1],
-                stream_id: [2; 16],
-                chunk_index: 0,
-                final_chunk: false,
-                total_payload_bytes: 0,
-            }),
-            Message::Hello(Hello {
-                correlation_id: [1; 16],
-                minimum_version: 2,
-                maximum_version: 2,
-                schema_ids: vec![57, 57],
-                auth_token: [9; AUTH_TOKEN_BYTES],
-            }),
-            Message::Hello(Hello {
-                correlation_id: [1; 16],
-                minimum_version: 2,
-                maximum_version: 2,
-                schema_ids: vec![57],
-                auth_token: [0; AUTH_TOKEN_BYTES],
-            }),
-            Message::Request(Request {
-                correlation_id: [0; 16],
-                deadline_unix_ms: 1,
-                owner_id: 1,
-                tenant_id: None,
-                command_id: None,
-                schema_id: 57,
-                operation: "query".to_owned(),
-                payload: Vec::new(),
-            }),
-            Message::Request(Request {
-                correlation_id: [1; 16],
-                deadline_unix_ms: 1,
-                owner_id: 0,
-                tenant_id: None,
-                command_id: None,
-                schema_id: 57,
-                operation: "query".to_owned(),
-                payload: Vec::new(),
-            }),
+            (
+                Message::BlobChunk(BlobChunk {
+                    correlation_id: [1; 16],
+                    deadline_unix_ms: 1,
+                    owner_id: 1,
+                    tenant_id: None,
+                    command_id: Some("command".to_owned()),
+                    schema_id: 57,
+                    payload: vec![0; MAX_BLOB_CHUNK_BYTES + 1],
+                    stream_id: [2; 16],
+                    chunk_index: 0,
+                    final_chunk: false,
+                    total_payload_bytes: (MAX_BLOB_CHUNK_BYTES + 1) as u64,
+                }),
+                "invalid storage.v2 blob chunk bound",
+            ),
+            (
+                Message::BlobChunk(BlobChunk {
+                    correlation_id: [1; 16],
+                    deadline_unix_ms: 1,
+                    owner_id: 1,
+                    tenant_id: None,
+                    command_id: Some("command".to_owned()),
+                    schema_id: 57,
+                    payload: vec![1],
+                    stream_id: [2; 16],
+                    chunk_index: 0,
+                    final_chunk: false,
+                    total_payload_bytes: 0,
+                }),
+                "invalid storage.v2 blob chunk bound",
+            ),
+            (
+                Message::Hello(Hello {
+                    correlation_id: [1; 16],
+                    minimum_version: 2,
+                    maximum_version: 2,
+                    schema_ids: vec![57, 57],
+                    auth_token: [9; AUTH_TOKEN_BYTES],
+                }),
+                "invalid storage.v2 hello negotiation",
+            ),
+            (
+                Message::Hello(Hello {
+                    correlation_id: [1; 16],
+                    minimum_version: 2,
+                    maximum_version: 2,
+                    schema_ids: vec![57],
+                    auth_token: [0; AUTH_TOKEN_BYTES],
+                }),
+                "invalid storage.v2 hello negotiation",
+            ),
+            (
+                Message::Request(Request {
+                    correlation_id: [0; 16],
+                    deadline_unix_ms: 1,
+                    owner_id: 1,
+                    tenant_id: None,
+                    command_id: None,
+                    schema_id: 57,
+                    operation: "query".to_owned(),
+                    payload: Vec::new(),
+                }),
+                "storage.v2 correlation ID may not be zero",
+            ),
+            (
+                Message::Request(Request {
+                    correlation_id: [1; 16],
+                    deadline_unix_ms: 1,
+                    owner_id: 0,
+                    tenant_id: None,
+                    command_id: None,
+                    schema_id: 57,
+                    operation: "query".to_owned(),
+                    payload: Vec::new(),
+                }),
+                "storage.v2 owner, tenant, and schema IDs must be positive",
+            ),
         ];
-        assert!(invalid
-            .into_iter()
-            .all(|message| message.encode_body().is_err()));
+        for (message, expected_msg) in invalid {
+            let err = message.encode_body().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(err.to_string(), expected_msg);
+        }
     }
 
     #[test]
@@ -2463,11 +2538,12 @@ mod tests {
 
         let calls = AtomicUsize::new(0);
         let prefix = ((MAX_FRAME_BODY_BYTES + 1) as u32).to_be_bytes();
-        assert!(read_frame_with_admission(&mut Cursor::new(prefix), |_| {
+        let oversized_err = read_frame_with_admission(&mut Cursor::new(prefix), |_| {
             calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })
-        .is_err());
+        .unwrap_err();
+        assert_eq!(oversized_err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
     struct CountingReader {
@@ -2628,7 +2704,9 @@ mod tests {
                 metrics.in_flight_bytes,
                 32 * request().encoded_body_length().unwrap()
             );
-            assert!(outcomes.into_iter().all(|r| r.is_ok()));
+            for outcome in outcomes {
+                outcome.expect("admitted write must complete without error");
+            }
         });
         assert_eq!(budget.metrics().in_flight_bytes, 0);
         assert_eq!(budget.metrics().in_flight_frames, 0);

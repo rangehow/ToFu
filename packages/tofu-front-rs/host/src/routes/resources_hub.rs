@@ -3013,7 +3013,7 @@ async fn handle_probe_all(
     let mut offline = 0usize;
     let mut results = Vec::with_capacity(enabled_records.len());
 
-    for ((mut rec, version), probe) in enabled_records.into_iter().zip(probes.into_iter()) {
+    for ((mut rec, version), probe) in enabled_records.into_iter().zip(probes) {
         if probe.status.is_available() {
             online += 1;
         } else if probe.status.needs_attention() {

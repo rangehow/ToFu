@@ -550,3 +550,104 @@ fn py_str_list_repr(items: &[&str]) -> String {
         .join(", ");
     format!("[{inner}]")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_and_font_role_validators_reject_invalid_slots_and_non_hex_colors() {
+        assert!(valid_palette_value(Some(&json!("#16283C"))));
+        assert!(valid_palette_value(Some(&json!("#16283CFF"))));
+        assert!(!valid_palette_value(Some(&json!("#123"))));
+        assert!(!valid_palette_value(Some(&json!("16283C"))));
+        assert!(!valid_palette_value(Some(&json!("#GGGGGG"))));
+        assert!(!valid_palette_value(Some(&json!(123456))));
+
+        assert!(
+            validate_palette_colors(Some(&json!({"bg": "#FFFFFF", "ink": "#111111"})), true)
+                .is_empty()
+        );
+        assert_eq!(
+            validate_palette_colors(Some(&json!({})), true),
+            vec!["colors must be a non-empty object"]
+        );
+        let unknown_slot = validate_palette_colors(Some(&json!({"neon": "#FF00FF"})), true);
+        assert_eq!(unknown_slot.len(), 1);
+        assert!(
+            unknown_slot[0].contains("unknown palette slots ['neon']"),
+            "{}",
+            unknown_slot[0]
+        );
+
+        let bad_hex = validate_palette_colors(Some(&json!({"accent": "red"})), true);
+        assert_eq!(
+            bad_hex,
+            vec!["palette values must be #RRGGBB[AA] hex; invalid: ['accent']"]
+        );
+
+        assert!(
+            validate_font_roles(Some(&json!({"title": "Inter", "body": "MiSans"})), true)
+                .is_empty()
+        );
+        assert_eq!(
+            validate_font_roles(Some(&json!({})), true),
+            vec!["fonts must be a non-empty object"]
+        );
+        let bad_role = validate_font_roles(Some(&json!({"sidebar": "Inter"})), false);
+        assert_eq!(bad_role.len(), 1);
+        assert!(
+            bad_role[0].contains("unknown font roles ['sidebar']"),
+            "{}",
+            bad_role[0]
+        );
+    }
+
+    #[test]
+    fn build_theme_tokens_and_apply_manifest_theme_mutation_update_slots_cleanly() {
+        let mut colors = Map::new();
+        colors.insert("bg".into(), json!("#F8F7F4"));
+        colors.insert("ink".into(), json!("#1B2430"));
+        colors.insert("primary".into(), json!("#16283C"));
+        colors.insert("accent".into(), json!("#C0652B"));
+        colors.insert("muted".into(), json!("#6B7280"));
+        colors.insert("hairline".into(), json!("#D8D5CE"));
+
+        let tokens = build_theme_tokens(&colors, "Playfair", "", "JetBrains Mono");
+        assert_eq!(
+            tokens["textStyles"]["title"]["fontFamily"],
+            json!("Playfair")
+        );
+        assert_eq!(tokens["textStyles"]["body"]["fontFamily"], json!("MiSans"));
+        assert_eq!(
+            tokens["textStyles"]["bignum"]["fontFamily"],
+            json!("JetBrains Mono")
+        );
+        assert_eq!(
+            tokens["tableStyles"]["default"]["firstRowStyle"]["color"],
+            json!("#F8F7F4")
+        );
+
+        let mut color_override = Map::new();
+        color_override.insert("accent".into(), json!("  #0055FF "));
+        let mut font_override = Map::new();
+        font_override.insert("body".into(), json!("Inter"));
+
+        let mutated = apply_manifest_theme_mutation(
+            &json!({"version": "v2"}),
+            Some(&tokens),
+            Some(&color_override),
+            Some(&font_override),
+        );
+        assert_eq!(mutated["theme"]["colors"]["accent"], json!("#0055FF"));
+        assert_eq!(mutated["theme"]["colors"]["primary"], json!("#16283C"));
+        assert_eq!(
+            mutated["theme"]["textStyles"]["body"]["fontFamily"],
+            json!("Inter")
+        );
+        assert_eq!(
+            mutated["theme"]["textStyles"]["title"]["fontFamily"],
+            json!("Playfair")
+        );
+    }
+}

@@ -235,3 +235,200 @@ fn oid(value: &Value) -> Option<&str> {
 fn commit_identity(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oid40(ch: char) -> String {
+        std::iter::repeat_n(ch, 40).collect()
+    }
+
+    fn sample_workspace(job_id: &str, state: &str) -> Value {
+        json!({
+            "id": 11,
+            "user_id": 7,
+            "project_root": "/repo",
+            "workspace_path": "/worktrees/w1",
+            "task_id": "work-1",
+            "base_sha": oid40('a'),
+            "checkpoint_sha": oid40('b'),
+            "state": state,
+            "origin": {
+                EXECUTION_FIELD: {"jobId": job_id}
+            }
+        })
+    }
+
+    #[test]
+    fn submission_checkpoint_applies_only_to_mutable_states_and_matching_oids() {
+        let cp = SubmissionCheckpoint {
+            base_sha: oid40('a'),
+            checkpoint_sha: oid40('b'),
+        };
+        let mut row = json!({"state": "running"});
+        cp.apply(&mut row).expect("running accepts checkpoint");
+        assert_eq!(row["base_sha"], oid40('a'));
+        assert_eq!(row["checkpoint_sha"], oid40('b'));
+
+        let mut merged = json!({"state": "merged"});
+        assert_eq!(
+            cp.apply(&mut merged).unwrap_err(),
+            "The workspace cannot capture a new submission"
+        );
+
+        let mismatched = SubmissionCheckpoint {
+            base_sha: oid40('a'),
+            checkpoint_sha: "c".repeat(64),
+        };
+        assert_eq!(
+            mismatched.apply(&mut row).unwrap_err(),
+            "Invalid submission checkpoint identity"
+        );
+    }
+
+    #[test]
+    fn integration_execution_from_workspace_and_full_advance_state_machine() {
+        let seed = sample_workspace("unused", "ready");
+        let exec = IntegrationExecution::from_workspace(&seed, "cmd-1", |bytes| {
+            format!("d{:x}", bytes.len())
+        })
+        .expect("builds execution from valid workspace");
+        assert_eq!(exec.contract, JOB_CONTRACT);
+        assert!(exec.job_id.starts_with("project-integration:"));
+
+        // Rejects project_root == workspace_path or empty command.
+        assert!(IntegrationExecution::from_workspace(&seed, "", |_| "x".into()).is_none());
+        let mut same_path = seed.clone();
+        same_path["workspace_path"] = json!("/repo");
+        assert!(
+            IntegrationExecution::from_workspace(&same_path, "cmd-1", |_| "x".into()).is_none()
+        );
+
+        // Advance: ready -> integrating (Begin), idempotent Begin, Prepared -> Merged, idempotent Merged.
+        let ready = sample_workspace(&exec.job_id, "ready");
+        assert!(exec.matches_workspace(&ready, 7));
+        assert!(!exec.matches_workspace(&ready, 8));
+
+        let integrating = exec
+            .advance(&ready, &IntegrationProgress::Begin)
+            .expect("ready -> integrating");
+        assert_eq!(integrating["state"], "integrating");
+        assert_eq!(
+            exec.advance(&integrating, &IntegrationProgress::Begin)
+                .unwrap()["state"],
+            "integrating"
+        );
+
+        let target = oid40('c');
+        let tree = oid40('d');
+        let acceptance = json!({
+            "baseRevision": oid40('a'),
+            "targetRevision": target,
+            "checkpointRevision": oid40('b'),
+            "targetTree": tree,
+            "outcome": "passed",
+        });
+        let intent = CandidateIntent {
+            base: oid40('a'),
+            target: target.clone(),
+            tree: tree.clone(),
+            acceptance: acceptance.clone(),
+        };
+
+        // Bad acceptance outcome rejected.
+        let mut bad_intent = intent.clone();
+        bad_intent.acceptance["outcome"] = json!("failed");
+        assert_eq!(
+            exec.advance(
+                &integrating,
+                &IntegrationProgress::Prepared { intent: bad_intent }
+            )
+            .unwrap_err(),
+            "Integration intent differs from its verification evidence"
+        );
+
+        let prepared = exec
+            .advance(
+                &integrating,
+                &IntegrationProgress::Prepared {
+                    intent: intent.clone(),
+                },
+            )
+            .expect("prepared intent stored");
+        // Idempotent repeat of identical intent succeeds; conflicting intent errors.
+        assert_eq!(
+            exec.advance(
+                &prepared,
+                &IntegrationProgress::Prepared {
+                    intent: intent.clone()
+                }
+            )
+            .expect("idempotent prepared repeat succeeds"),
+            prepared
+        );
+        let mut different = intent;
+        different.target = oid40('e');
+        different.acceptance["targetRevision"] = json!(oid40('e'));
+        assert_eq!(
+            exec.advance(
+                &prepared,
+                &IntegrationProgress::Prepared { intent: different }
+            )
+            .unwrap_err(),
+            "Integration candidate has already been prepared"
+        );
+
+        // Quarantining after intent is prepared is refused.
+        assert_eq!(
+            exec.advance(
+                &prepared,
+                &IntegrationProgress::Quarantined {
+                    reason: "conflict".into()
+                }
+            )
+            .unwrap_err(),
+            "Integration transition no longer owns the workspace"
+        );
+
+        // Merged commits candidate_sha, copies acceptanceRecord, and clears intent.
+        let merged_progress = IntegrationProgress::Merged {
+            target: target.clone(),
+        };
+        assert_eq!(
+            merged_progress.event(),
+            Some((
+                "merged",
+                "Checkpoint integrated into candidate",
+                target.as_str()
+            ))
+        );
+        let merged = exec.advance(&prepared, &merged_progress).expect("merged");
+        assert_eq!(merged["state"], "merged");
+        assert_eq!(merged["candidate_sha"], target);
+        assert_eq!(merged["origin"]["acceptanceRecord"], acceptance);
+        assert!(merged["origin"][EXECUTION_FIELD].get("intent").is_none());
+        // Idempotent Merged replay succeeds.
+        assert_eq!(
+            exec.advance(&merged, &merged_progress).unwrap()["state"],
+            "merged"
+        );
+
+        // Quarantining from clean integrating state succeeds and emits quarantined event.
+        let q_prog = IntegrationProgress::Quarantined {
+            reason: "merge conflict in src/lib.rs".into(),
+        };
+        assert_eq!(
+            q_prog.event(),
+            Some((
+                "quarantined",
+                "Checkpoint needs attention",
+                "merge conflict in src/lib.rs"
+            ))
+        );
+        let quarantined = exec.advance(&integrating, &q_prog).expect("quarantined");
+        assert_eq!(quarantined["state"], "quarantined");
+        assert_eq!(quarantined["error"], "merge conflict in src/lib.rs");
+        assert_eq!(IntegrationProgress::Begin.event(), None);
+    }
+}

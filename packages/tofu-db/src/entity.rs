@@ -295,6 +295,7 @@ pub(crate) struct OverlayMergePreparation {
     pin: Arc<SnapshotPin>,
     reclaim_below: u64,
     limit: usize,
+    allow_segment_publication: bool,
 }
 
 struct PrivateOverlayPages {
@@ -353,6 +354,7 @@ pub(crate) struct PreparedOverlayMerge {
     // Keep all preparation reservations alive through publication/discard.
     _pages: PrivateOverlayPages,
     payloads: Vec<(BlockId, crate::block::PreparedBlockPayload)>,
+    prepublished_in_segments: bool,
     boundary: OverlayPosition,
     root_with_tail: Option<BlockId>,
     root_without_tail: Option<BlockId>,
@@ -364,7 +366,44 @@ pub(crate) struct PreparedOverlayMerge {
     limit: usize,
 }
 
+impl PreparedOverlayMerge {
+    pub(crate) fn payload_count(&self) -> usize {
+        self.payloads.len()
+    }
+
+    pub(crate) fn carried_bytes(&self) -> usize {
+        self.carried_bytes
+    }
+
+    pub(crate) fn capture_root(&self) -> (Uuid, Option<BlockId>) {
+        (self.capture.database_instance_id, self.capture.root)
+    }
+
+    pub(crate) fn blocks_shared(&self) -> Arc<crate::block::BlockStore> {
+        Arc::clone(&self.capture.source.blocks)
+    }
+
+    pub(crate) fn segment_pack_payloads(&self) -> Vec<(BlockId, Arc<Vec<u8>>)> {
+        self.payloads
+            .iter()
+            .map(|(id, payload)| (*id, payload.shared()))
+            .collect()
+    }
+
+    pub(crate) fn mark_prepublished_in_segments(&mut self) {
+        self.prepublished_in_segments = true;
+    }
+}
+
 impl OverlayMergePreparation {
+    /// Permits slices whose COW pages exceed `MAX_CARRIED_PAYLOAD_BYTES` to be
+    /// returned for off-lock `TDBSEG01` segment publication instead of halving
+    /// and re-encoding the slice (DB-5 Route 3).
+    pub(crate) fn with_segment_publication(mut self) -> Self {
+        self.allow_segment_publication = true;
+        self
+    }
+
     /// Authenticated old-page reads and new-page encoding happen only here,
     /// with no authority mutex or physical publication lane held.
     pub(crate) fn encode(self) -> io::Result<PreparedOverlayMerge> {
@@ -450,9 +489,11 @@ impl OverlayMergePreparation {
                             .ok_or_else(|| invalid_data("private merge byte count overflow"))
                     })?
             };
-            if u32::try_from(written_ids.len()).is_ok()
-                && carried_bytes <= crate::transaction::MAX_CARRIED_PAYLOAD_BYTES
-            {
+            let fits_carried = carried_bytes <= crate::transaction::MAX_CARRIED_PAYLOAD_BYTES;
+            let may_publish_segments = self.allow_segment_publication
+                && written_ids.len() > 1
+                && self.source.blocks.payload_segment_store().is_ok();
+            if u32::try_from(written_ids.len()).is_ok() && (fits_carried || may_publish_segments) {
                 let payloads = {
                     let mut state = pages
                         .state
@@ -481,6 +522,7 @@ impl OverlayMergePreparation {
                     capture: self,
                     _pages: pages,
                     payloads,
+                    prepublished_in_segments: false,
                     boundary: chunk.position,
                     root_with_tail,
                     root_without_tail,
@@ -7067,7 +7109,12 @@ impl EntityDatabase {
             limit: self
                 .background_merge_chunk_entries_adaptive
                 .load(std::sync::atomic::Ordering::Acquire),
+            allow_segment_publication: false,
         }))
+    }
+
+    pub(crate) fn root_matches(&self, database_instance_id: Uuid, root: Option<BlockId>) -> bool {
+        self.database_instance_id == database_instance_id && self.root == root
     }
 
     pub(crate) fn finish_overlay_merge(
@@ -7101,11 +7148,19 @@ impl EntityDatabase {
             prepared.root_without_tail
         };
         // Root identity was checked before any private block enters shared
-        // staging. Normal engine relink accounting and WAL confirmation own
-        // publication; a stale prepare never pollutes shared payload storage.
+        // staging. When off-lock segment publication already persisted these
+        // COW pages into `TDBSEG01` and admitted them to the block cache
+        // (DB-5 Route 3), `write_block_prepared` hits cache, records GC
+        // relinks, and stages zero blocks so the WAL commit below stays
+        // identifier-only. Otherwise normal staging + WAL carry owns durability.
         {
             for (id, payload) in &prepared.payloads {
-                if self.writer_engine()?.write_block_fresh_prepared(payload)? != *id {
+                let written = if prepared.prepublished_in_segments {
+                    self.writer_engine()?.write_block_prepared(payload)?
+                } else {
+                    self.writer_engine()?.write_block_fresh_prepared(payload)?
+                };
+                if written != *id {
                     return Err(invalid_data("private merge page identity changed"));
                 }
             }
@@ -7142,12 +7197,23 @@ impl EntityDatabase {
         // The 25-ms AIMD target bounds serialized publication. Cold encoding
         // and waiting to reacquire authority do not justify starving a fast
         // publisher with single-entry slices.
-        let next = Self::next_adaptive_merge_chunk_entries(
-            prepared.limit,
-            prepared.actual_entries,
-            prepared.carried_bytes,
-            publication_started.elapsed(),
-        );
+        let next = if prepared.prepublished_in_segments
+            || self
+                .writer_engine()
+                .is_ok_and(|engine| engine.can_adopt_external_segments())
+        {
+            // Segment publication handles slices past `MAX_CARRIED_PAYLOAD_BYTES`
+            // off-lock with an identifier-only WAL commit, so growth follows
+            // publication hold latency rather than the carried-WAL byte ceiling.
+            Self::next_merge_chunk_entries(prepared.limit, publication_started.elapsed())
+        } else {
+            Self::next_adaptive_merge_chunk_entries(
+                prepared.limit,
+                prepared.actual_entries,
+                prepared.carried_bytes,
+                publication_started.elapsed(),
+            )
+        };
         self.background_merge_chunk_entries_adaptive
             .store(next, std::sync::atomic::Ordering::Release);
         drop(overlay);

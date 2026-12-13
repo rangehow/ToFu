@@ -182,6 +182,7 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
   const detailsSummary = createDisclosureSummary(doc);
   details.append(detailsSummary, list);
   details.open = true;
+  details.hidden = true;
   const toolbar = doc.createElement('div');
   const header = doc.createElement('div');
   const notice = doc.createElement('p');

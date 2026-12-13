@@ -315,17 +315,61 @@ fn drain_overlay_in_background_with_retry(
 }
 
 /// Capture and publication are short authority holds. The potentially cold
-/// page traversal/encoding runs between them with only an immutable pin.
+/// page traversal/encoding and multi-page `TDBSEG01` segment publication
+/// (DB-5 Route 3) run between them without holding the authority mutex so the
+/// final root commit writes an identifier-only WAL record instead of carrying
+/// megabytes of COW pages into the active WAL.
 fn merge_overlay_outside_authority(database: &Arc<Mutex<AuthorityDatabase>>) -> io::Result<bool> {
-    let prepared = {
+    let (prepared, may_publish_segments) = {
         let guard = crate::authority_admission::lock_authority_notifying(database)?;
         let _hold = crate::authority_watch::AuthorityHoldTimer::start("overlay.capture");
-        guard.prepare_entity_overlay_merge()?
+        let may_publish = guard.can_adopt_external_segments();
+        (guard.prepare_entity_overlay_merge()?, may_publish)
     };
     let Some(prepared) = prepared else {
         return Ok(false);
     };
-    let encoded = prepared.encode()?;
+    let prepared = if may_publish_segments {
+        prepared.with_segment_publication()
+    } else {
+        prepared
+    };
+    let mut encoded = prepared.encode()?;
+    if encoded.payload_count() > 1
+        && encoded.carried_bytes() > crate::transaction::MAX_CARRIED_PAYLOAD_BYTES
+    {
+        let blocks = encoded.blocks_shared();
+        let (instance_id, root) = encoded.capture_root();
+        if let Ok(Some(batch)) = blocks.pack_payloads_into_segments(encoded.segment_pack_payloads())
+        {
+            let prepared_adoption = {
+                let mut guard = crate::authority_admission::lock_authority_notifying(database)?;
+                if !guard.entity_root_matches(instance_id, root) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "prepared overlay root changed before publication",
+                    ));
+                }
+                guard.try_prepare_external_segment_adoption(batch)?
+            };
+            if let Ok(prepared_adoption) = prepared_adoption {
+                let outcome =
+                    crate::engine::publish_prepared_external_segment_adoption(&prepared_adoption);
+                let mut guard = crate::authority_admission::lock_authority_notifying(database)?;
+                let _hold = crate::authority_watch::AuthorityHoldTimer::start("overlay.publish");
+                guard.finish_external_segment_adoption(prepared_adoption, outcome)?;
+                encoded.mark_prepublished_in_segments();
+                return guard.finish_entity_overlay_merge(encoded);
+            }
+        }
+        // Physical publication lane was busy or catalog full while the slice
+        // exceeded `MAX_CARRIED_PAYLOAD_BYTES`: return WouldBlock so the caller
+        // retries cleanly without forcing an inline loose spill under authority.
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "physical publication lane busy for oversized overlay merge",
+        ));
+    }
     let mut guard = crate::authority_admission::lock_authority_notifying(database)?;
     let _hold = crate::authority_watch::AuthorityHoldTimer::start("overlay.publish");
     guard.finish_entity_overlay_merge(encoded)
@@ -3924,5 +3968,92 @@ mod tests {
             "event-driven overlay drain wake took {wake_latency:?}"
         );
         scheduler.stop_and_join().unwrap();
+    }
+
+    #[test]
+    fn oversized_background_overlay_merge_packs_into_payload_segment_without_wal_carry() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        database.set_write_overlay_for_test(true);
+        database.set_overlay_budget_for_test(256 << 20);
+        database.set_overlay_wal_watermark_for_test(u64::MAX);
+        // Write enough distinct overlay keys with ~7.5 KiB inline values
+        // (within MAX_ENTITY_INLINE_VALUE_BYTES) so as AIMD ramps up past
+        // MERGE_CHUNK_ENTRIES_INITIAL (64 -> 96 -> 144 -> 216 -> 324+), a COW
+        // B+Tree merge slice naturally exceeds `MAX_CARRIED_PAYLOAD_BYTES` (2 MiB).
+        let count = 950_u32;
+        let payload_for = |index: u32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(7_500);
+            let mut seed = index as u64 + 1;
+            while out.len() < 7_500 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                out.extend_from_slice(&seed.to_le_bytes());
+            }
+            out.truncate(7_500);
+            out
+        };
+        for chunk_start in (0..count).step_by(4) {
+            let mut tx = database.begin(7, 11).unwrap();
+            for i in chunk_start..(chunk_start + 4).min(count) {
+                let key =
+                    EntityKey::new(7, 11, "overlay_seg", format!("k-{i:04}").as_bytes()).unwrap();
+                database.entity_put(&mut tx, key, payload_for(i)).unwrap();
+            }
+            database.commit(tx).unwrap();
+        }
+        assert!(database.entity_overlay_entries_for_test() >= count as usize);
+        let segs_before = database.engine_mut_for_test().payload_segment_count();
+        let shared = Arc::new(Mutex::new(database));
+        let mut merged_slices = 0_usize;
+        let mut saw_segment_slice = false;
+        while {
+            let wal_before_slice = shared.lock().unwrap().wal_len().unwrap();
+            let segs_before_slice = shared
+                .lock()
+                .unwrap()
+                .engine_mut_for_test()
+                .payload_segment_count();
+            let merged = merge_overlay_outside_authority(&shared).unwrap();
+            if merged {
+                let wal_delta = shared.lock().unwrap().wal_len().unwrap() - wal_before_slice;
+                let segs_after_slice = shared
+                    .lock()
+                    .unwrap()
+                    .engine_mut_for_test()
+                    .payload_segment_count();
+                if segs_after_slice > segs_before_slice {
+                    assert!(
+                        wal_delta < 256 * 1024,
+                        "segment-backed overlay merge WAL commit must stay identifier-only (wal_delta={wal_delta})"
+                    );
+                    saw_segment_slice = true;
+                }
+            }
+            merged
+        } {
+            merged_slices += 1;
+        }
+        assert!(merged_slices >= 1);
+        let segs_after = {
+            let mut guard = shared.lock().unwrap();
+            assert_eq!(guard.entity_overlay_entries_for_test(), 0);
+            guard.engine_mut_for_test().payload_segment_count()
+        };
+        assert!(
+            saw_segment_slice && segs_after > segs_before,
+            "DB-5 Route 3 must pack oversized overlay merge COW pages into TDBSEG01 segment(s) (before={segs_before}, after={segs_after})"
+        );
+        drop(shared);
+        let reopened = AuthorityDatabase::open(directory.path()).unwrap();
+        for i in [0_u32, 550, count - 1] {
+            let mut rtx = reopened.begin(7, 11).unwrap();
+            let key = EntityKey::new(7, 11, "overlay_seg", format!("k-{i:04}").as_bytes()).unwrap();
+            assert_eq!(
+                reopened.entity_get(&mut rtx, &key).unwrap(),
+                Some(payload_for(i))
+            );
+        }
     }
 }

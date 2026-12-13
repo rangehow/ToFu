@@ -3468,3 +3468,379 @@ fn worker_settlement_wake_is_idempotent_per_attempt_and_watchdog_flags_idle_queu
         "idle lead with pending queued items must be flagged stalled: {lead_row}"
     );
 }
+
+#[test]
+fn review_loops_end_to_end_init_rework_pass_impasse_and_poll_discovery() {
+    let owner = 109u64;
+    let db = IsolatedTofuDb::start("review-loops", owner);
+    let client = db.client();
+    let root = temp_dir("review-loops-data");
+    let proj = root.join("repo-review");
+    init_git_repo(&proj);
+    let proj_str = normalize_project_path(&proj.to_string_lossy());
+    create_conv(
+        &client,
+        owner,
+        "coord-review",
+        &proj_str,
+        "project_coordinator_l1",
+    );
+    bind_project(&client, owner, &proj_str, "coord-review");
+
+    let coord_port = make_port(
+        Arc::clone(&client),
+        owner,
+        proj.clone(),
+        root.clone(),
+        "coord-review",
+        SessionRole::ProjectCoordinatorL1,
+    );
+
+    // 0. Invalid review spec (custom reviewer missing focus) fails cleanly before creating work.
+    let (bad_err, bad_out) = call_tool(
+        &coord_port,
+        "delegate_project_work",
+        json!({
+            "objective": "Write benchmark table",
+            "project_path": proj_str,
+            "review": {
+                "reviewers": [{"role": "custom"}]
+            }
+        }),
+    );
+    assert!(bad_err, "missing custom focus must fail: {bad_out}");
+    assert!(
+        bad_out.to_string().contains("focus"),
+        "expected focus error, got {bad_out}"
+    );
+
+    // 1. Delegate with independent review loop (2 reviewers: correctness + custom).
+    let (del_err, del_out) = call_tool(
+        &coord_port,
+        "delegate_project_work",
+        json!({
+            "objective": "Compute accuracy table in results.txt",
+            "title": "Accuracy table",
+            "project_path": proj_str,
+            "idempotency_key": "rl-idem-1",
+            "review": {
+                "reviewers": [
+                    {"role": "correctness"},
+                    {"role": "custom", "focus": "Verify units and totals"}
+                ],
+                "subject": "Audit results.txt numbers and units"
+            }
+        }),
+    );
+    assert!(
+        !del_err,
+        "delegate_project_work with review failed: {del_out}"
+    );
+    let loop_id = del_out["review_loop_id"]
+        .as_str()
+        .expect("review_loop_id returned")
+        .to_owned();
+    assert!(
+        loop_id.starts_with(tofu_turn_lifecycle::review_loops::LOOP_PREFIX),
+        "unexpected loop_id: {loop_id}"
+    );
+    let author_aid = del_out["assignment_id"].as_str().unwrap().to_owned();
+    let author_conv = del_out["worker_conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let author_ws = del_out["workspace"].as_str().unwrap().to_owned();
+    let author_branch = del_out["branch"].as_str().unwrap().to_owned();
+    let author_att_1 = del_out["attempt_id"].as_str().unwrap().to_owned();
+
+    // 2. `poll` without IDs surfaces pending `review_loops`!
+    let (p_err, p_snap) = call_tool(&coord_port, "poll", json!({}));
+    assert!(!p_err, "poll without IDs failed: {p_snap}");
+    let pending_loops = p_snap["review_loops"]
+        .as_array()
+        .expect("review_loops array");
+    assert_eq!(pending_loops.len(), 1, "expected 1 pending loop: {p_snap}");
+    assert_eq!(pending_loops[0]["loop_id"], json!(loop_id));
+    assert_eq!(pending_loops[0]["status"], json!("authoring"));
+
+    // 3. Mixing review-loop-* ID with assignment ID is rejected cleanly.
+    let (mix_err, mix_out) = call_tool(&coord_port, "poll", json!({"ids": [loop_id, author_aid]}));
+    assert!(mix_err);
+    assert_eq!(mix_out["error"], json!("mixed_poll_ids"));
+
+    // 4. Author commits initial work and settles; polling the loop advances to round 1 reviewing!
+    fs::write(
+        Path::new(&author_ws).join("results.txt"),
+        "row1=10\ntotal=99\n",
+    )
+    .unwrap();
+    assert!(Command::new("git")
+        .args(["-C", &author_ws, "add", "results.txt"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["-C", &author_ws, "commit", "-m", "initial results"])
+        .status()
+        .unwrap()
+        .success());
+    let author_scope = json!({
+        "owner": owner,
+        "assignmentId": author_aid,
+        "parentConversationId": "coord-review",
+        "projectPath": proj_str,
+        "workspace": author_ws,
+        "branch": author_branch,
+        "title": "Accuracy table",
+    });
+    settle_delegated_worker_attempt(
+        &client,
+        owner,
+        &author_conv,
+        Some(&author_att_1),
+        &author_scope,
+        "completed",
+        "Wrote results.txt",
+        None,
+        &root,
+        None,
+    );
+
+    let (r1_err, r1_out) = call_tool(&coord_port, "poll", json!({"id": loop_id}));
+    assert!(!r1_err, "poll round 1 start failed: {r1_out}");
+    assert_eq!(r1_out["review_loop"]["status"], json!("reviewing"));
+    assert_eq!(r1_out["review_loop"]["round"], json!(1));
+    let r1_reviewers = r1_out["review_loop"]["rounds"][0]["reviewers"]
+        .as_object()
+        .expect("round 1 reviewers map");
+    let rev_corr_aid = r1_reviewers["correctness"].as_str().unwrap().to_owned();
+    let rev_cust_aid = r1_reviewers["custom2"].as_str().unwrap().to_owned();
+    assert_ne!(rev_corr_aid, author_aid);
+    assert_ne!(rev_cust_aid, author_aid);
+
+    // 5. Reviewer 1 fails with finding, reviewer 2 passes with REVIEW_FACT -> poll dispatches rework!
+    let (_, rev_corr_doc, _) = find_assignment(&client, owner, &rev_corr_aid)
+        .unwrap()
+        .unwrap();
+    let (_, rev_cust_doc, _) = find_assignment(&client, owner, &rev_cust_aid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rev_corr_doc["read_only"], json!(true));
+    assert_eq!(rev_corr_doc["review_loop_id"], json!(loop_id));
+    settle_delegated_worker_attempt(
+        &client,
+        owner,
+        rev_corr_doc["worker_conversation_id"].as_str().unwrap(),
+        rev_corr_doc["attempt_id"].as_str(),
+        &json!({
+            "owner": owner,
+            "assignmentId": rev_corr_aid,
+            "parentConversationId": "coord-review",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Review correctness",
+        }),
+        "completed",
+        "Defect in results.txt:2: total=99 should be 10.\nREVIEW_VERDICT: fail",
+        None,
+        &root,
+        None,
+    );
+    settle_delegated_worker_attempt(
+        &client,
+        owner,
+        rev_cust_doc["worker_conversation_id"].as_str().unwrap(),
+        rev_cust_doc["attempt_id"].as_str(),
+        &json!({
+            "owner": owner,
+            "assignmentId": rev_cust_aid,
+            "parentConversationId": "coord-review",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Review custom2",
+        }),
+        "completed",
+        "Units verified.\nREVIEW_FACT: wf_units_1@1\nREVIEW_VERDICT: pass",
+        None,
+        &root,
+        None,
+    );
+
+    let (rw_err, rw_out) = call_tool(&coord_port, "poll", json!({"id": loop_id}));
+    assert!(!rw_err, "poll round 1 eval failed: {rw_out}");
+    assert_eq!(rw_out["review_loop"]["status"], json!("reworking"));
+    assert_eq!(
+        rw_out["review_loop"]["rounds"][0]["verdicts"]["correctness"],
+        json!("fail")
+    );
+    assert_eq!(
+        rw_out["review_loop"]["rounds"][0]["verdicts"]["custom2"],
+        json!("pass")
+    );
+
+    // 6. Author fixes the finding in a new commit and settles rework -> poll starts round 2!
+    let (_, author_rework_doc, _) = find_assignment(&client, owner, &author_aid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(author_rework_doc["status"], json!("running"));
+    let rework_attempt_id = author_rework_doc["attempt_id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && *s != author_att_1)
+        .unwrap_or("att-rework-2")
+        .to_owned();
+    fs::write(
+        Path::new(&author_ws).join("results.txt"),
+        "row1=10\ntotal=10\n",
+    )
+    .unwrap();
+    assert!(Command::new("git")
+        .args(["-C", &author_ws, "add", "results.txt"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["-C", &author_ws, "commit", "-m", "fix total"])
+        .status()
+        .unwrap()
+        .success());
+    settle_delegated_worker_attempt(
+        &client,
+        owner,
+        &author_conv,
+        Some(&rework_attempt_id),
+        &author_scope,
+        "completed",
+        "Fixed total=10 in results.txt",
+        None,
+        &root,
+        None,
+    );
+
+    let (r2_err, r2_out) = call_tool(&coord_port, "poll", json!({"id": loop_id}));
+    assert!(!r2_err, "poll round 2 start failed: {r2_out}");
+    assert_eq!(r2_out["review_loop"]["status"], json!("reviewing"));
+    assert_eq!(r2_out["review_loop"]["round"], json!(2));
+
+    // 7. All round 2 reviewers pass -> terminal `passed`, removed from pending list!
+    let r2_reviewers = r2_out["review_loop"]["rounds"][1]["reviewers"]
+        .as_object()
+        .expect("round 2 reviewers map");
+    for (lbl, rev_val) in r2_reviewers {
+        let aid = rev_val.as_str().unwrap();
+        let (_, rdoc, _) = find_assignment(&client, owner, aid).unwrap().unwrap();
+        settle_delegated_worker_attempt(
+            &client,
+            owner,
+            rdoc["worker_conversation_id"].as_str().unwrap(),
+            rdoc["attempt_id"].as_str(),
+            &json!({
+                "owner": owner,
+                "assignmentId": aid,
+                "parentConversationId": "coord-review",
+                "projectPath": proj_str,
+                "workspace": proj_str,
+                "title": format!("Round 2 {lbl}"),
+            }),
+            "completed",
+            "Re-verified results.txt total=10.\nREVIEW_FACT: wf_r2@1\nREVIEW_VERDICT: pass",
+            None,
+            &root,
+            None,
+        );
+    }
+    let (pass_err, pass_out) = call_tool(&coord_port, "poll", json!({"id": loop_id}));
+    assert!(!pass_err, "poll pass settlement failed: {pass_out}");
+    assert_eq!(pass_out["review_loop"]["status"], json!("passed"));
+    assert!(
+        pass_out["review_loop"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("passed round 2"),
+        "unexpected pass reason: {pass_out}"
+    );
+
+    let (_, after_pass_poll) = call_tool(&coord_port, "poll", json!({}));
+    assert_eq!(
+        after_pass_poll["review_loop_count"],
+        json!(0),
+        "settled loop must no longer appear in pending review_loops: {after_pass_poll}"
+    );
+
+    // 8. Author impasse terminates the loop cleanly with status = "impasse".
+    let (imp_del_err, imp_del_out) = call_tool(
+        &coord_port,
+        "delegate_project_work",
+        json!({
+            "objective": "Audit missing external source",
+            "title": "Impasse check",
+            "project_path": proj_str,
+            "idempotency_key": "rl-idem-impasse",
+            "review": {
+                "reviewers": [{"role": "references"}]
+            }
+        }),
+    );
+    assert!(!imp_del_err, "impasse delegation failed: {imp_del_out}");
+    let imp_loop_id = imp_del_out["review_loop_id"].as_str().unwrap().to_owned();
+    let imp_aid = imp_del_out["assignment_id"].as_str().unwrap().to_owned();
+    let imp_conv = imp_del_out["worker_conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    settle_delegated_worker_attempt(
+        &client,
+        owner,
+        &imp_conv,
+        imp_del_out["attempt_id"].as_str(),
+        &json!({
+            "owner": owner,
+            "assignmentId": imp_aid,
+            "parentConversationId": "coord-review",
+            "projectPath": proj_str,
+            "workspace": imp_del_out["workspace"],
+            "title": "Impasse check",
+        }),
+        "completed",
+        "Source dataset is unavailable.\nAUTHOR_VERDICT: impasse",
+        None,
+        &root,
+        None,
+    );
+    let (imp_poll_err, imp_poll_out) = call_tool(&coord_port, "poll", json!({"id": imp_loop_id}));
+    assert!(!imp_poll_err, "impasse poll failed: {imp_poll_out}");
+    assert_eq!(imp_poll_out["review_loop"]["status"], json!("impasse"));
+    assert!(
+        imp_poll_out["review_loop"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("AUTHOR_VERDICT: impasse"),
+        "expected author impasse reason: {imp_poll_out}"
+    );
+
+    // 9. delegate_project_work also admits `codex_app_server` and `claude_code` runtimes.
+    let (cx_err, cx_out) = call_tool(
+        &coord_port,
+        "delegate_project_work",
+        json!({
+            "objective": "Run Codex worker task",
+            "project_path": proj_str,
+            "runtime": "codex_app_server",
+            "idempotency_key": "ext-codex-1",
+        }),
+    );
+    assert!(!cx_err, "codex_app_server delegation failed: {cx_out}");
+    assert_eq!(cx_out["runtime"], json!("codex_app_server"));
+
+    let (cl_err, cl_out) = call_tool(
+        &coord_port,
+        "delegate_project_work",
+        json!({
+            "objective": "Run Claude worker task",
+            "project_path": proj_str,
+            "runtime": "claude_code",
+            "idempotency_key": "ext-claude-1",
+        }),
+    );
+    assert!(!cl_err, "claude_code delegation failed: {cl_out}");
+    assert_eq!(cl_out["runtime"], json!("claude_code"));
+}

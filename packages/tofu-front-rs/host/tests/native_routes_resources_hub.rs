@@ -32,6 +32,20 @@ mod strict_storage;
 struct HubMockStore {
     records: Mutex<BTreeMap<(String, String), (Value, i64)>>,
     credentials: Mutex<Vec<Value>>,
+    unexpected_ops: Mutex<Vec<String>>,
+}
+
+impl Drop for HubMockStore {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let unexpected = self.unexpected_ops.lock().unwrap().clone();
+        assert!(
+            unexpected.is_empty(),
+            "HubMockStore observed unexpected storage operations: {unexpected:?}"
+        );
+    }
 }
 
 impl ApiStoragePort for HubMockStore {
@@ -79,10 +93,35 @@ impl ApiStoragePort for HubMockStore {
             }
             "model_routing.get" => Ok(Value::Null),
             "credential.list" => {
-                let rows = self.credentials.lock().unwrap().clone();
+                let owner_filter = payload
+                    .get("owner_user_id")
+                    .or_else(|| payload.get("user_id"))
+                    .and_then(Value::as_i64);
+                let rows: Vec<Value> = self
+                    .credentials
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|row| {
+                        owner_filter.is_none_or(|want| {
+                            row.get("owner_user_id")
+                                .or_else(|| row.get("user_id"))
+                                .and_then(Value::as_i64)
+                                .is_none_or(|got| got == want)
+                        })
+                    })
+                    .cloned()
+                    .collect();
                 Ok(Value::Array(rows))
             }
-            _ => Ok(Value::Null),
+            "knowledge.catalog" => Ok(json!({ "total": 0, "documents": [] })),
+            other => {
+                self.unexpected_ops
+                    .lock()
+                    .unwrap()
+                    .push(format!("query:{other}"));
+                panic!("unexpected HubMockStore query operation: {other} payload={payload:?}")
+            }
         }
     }
 
@@ -141,7 +180,13 @@ impl ApiStoragePort for HubMockStore {
                 self.credentials.lock().unwrap().push(row);
                 Ok(json!({ "created": true }))
             }
-            _ => Ok(json!({})),
+            other => {
+                self.unexpected_ops
+                    .lock()
+                    .unwrap()
+                    .push(format!("command:{other}"));
+                panic!("unexpected HubMockStore command operation: {other} payload={payload:?}")
+            }
         }
     }
 }
@@ -177,14 +222,14 @@ fn principal(owner: i64, scopes: &[&str]) -> AuthContext {
     }
 }
 
-async fn send(
+async fn send_full(
     routes: &NativeRoutes,
     method: Method,
     path: &str,
     query: Option<&str>,
     auth: &AuthContext,
     body: Option<Value>,
-) -> (StatusCode, Value) {
+) -> (StatusCode, HeaderMap, Value) {
     let mut headers = HeaderMap::new();
     let bytes = match body {
         Some(v) => {
@@ -206,9 +251,47 @@ async fn send(
         .await
         .expect("hub route must match");
     let status = resp.status();
+    let resp_headers = resp.headers().clone();
     let raw = resp.into_body().collect().await.unwrap().to_bytes();
     let parsed: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    (status, resp_headers, parsed)
+}
+
+async fn send(
+    routes: &NativeRoutes,
+    method: Method,
+    path: &str,
+    query: Option<&str>,
+    auth: &AuthContext,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let (status, _headers, parsed) = send_full(routes, method, path, query, auth, body).await;
     (status, parsed)
+}
+
+fn assert_hub_problem(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &Value,
+    expected_status: StatusCode,
+    expected_code: &str,
+) {
+    assert_eq!(status, expected_status, "body={body}");
+    assert_eq!(
+        headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(""),
+        "application/problem+json",
+        "expected RFC 7807 content-type, body={body}"
+    );
+    assert_eq!(body["status"], expected_status.as_u16(), "body={body}");
+    assert_eq!(body["code"], expected_code, "body={body}");
+    assert!(
+        body["detail"].as_str().is_some_and(|s| !s.is_empty()),
+        "expected non-empty problem detail, body={body}"
+    );
+    assert_eq!(body["requestId"], "req-hub-test", "body={body}");
 }
 
 #[tokio::test]
@@ -242,8 +325,8 @@ async fn resource_hub_crud_probe_redaction_and_owner_isolation() {
     assert!(items.iter().any(|i| i["id"] == "colab:managed"));
     assert!(items.iter().any(|i| i["id"] == "storage:home-engine"));
 
-    // 2. Non-admin cannot create custom items.
-    let (status, _) = send(
+    // 2. Non-admin cannot create custom items (RFC 7807 403).
+    let (status, headers, body) = send_full(
         &routes,
         Method::POST,
         "/api/v4/resources/hub/items",
@@ -252,10 +335,16 @@ async fn resource_hub_crud_probe_redaction_and_owner_isolation() {
         Some(json!({ "category": "storage", "subtype": "webdav", "name": "Blocked" })),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_hub_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    );
 
-    // 3. Rejects embedded credentials in URL.
-    let (status, _) = send(
+    // 3. Rejects embedded credentials in URL (RFC 7807 400).
+    let (status, headers, body) = send_full(
         &routes,
         Method::POST,
         "/api/v4/resources/hub/items",
@@ -269,7 +358,13 @@ async fn resource_hub_crud_probe_redaction_and_owner_isolation() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_hub_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+    );
 
     // 4. Create WebDAV cloud drive with sealed secret — plaintext never echoed.
     let (status, created) = send(
@@ -362,7 +457,7 @@ async fn resource_hub_crud_probe_redaction_and_owner_isolation() {
     assert!(matched.iter().any(|m| m["id"] == "custom:gdrive-local"));
     assert!(matched.iter().any(|m| m["id"] == "gdrive:managed"));
 
-    // 8. Owner B cannot see or mutate Owner A's custom resources.
+    // 8. Owner B cannot see, probe, patch, or delete Owner A's custom resources (404 isolation).
     let (status, b_list) = send(
         &routes,
         Method::GET,
@@ -374,7 +469,37 @@ async fn resource_hub_crud_probe_redaction_and_owner_isolation() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(b_list["data"]["items"].as_array().unwrap().len(), 0);
-    let (status, _) = send(
+    let (status, headers, body) = send_full(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/hub/items/dav-work",
+        None,
+        &admin_b,
+        None,
+    )
+    .await;
+    assert_hub_problem(status, &headers, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, headers, body) = send_full(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items/dav-work/probe",
+        None,
+        &admin_b,
+        None,
+    )
+    .await;
+    assert_hub_problem(status, &headers, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, headers, body) = send_full(
+        &routes,
+        Method::PATCH,
+        "/api/v4/resources/hub/items/dav-work",
+        None,
+        &admin_b,
+        Some(json!({ "name": "Hijacked", "expected_version": 2 })),
+    )
+    .await;
+    assert_hub_problem(status, &headers, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, headers, body) = send_full(
         &routes,
         Method::DELETE,
         "/api/v4/resources/hub/items/dav-work",
@@ -383,10 +508,10 @@ async fn resource_hub_crud_probe_redaction_and_owner_isolation() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_hub_problem(status, &headers, &body, StatusCode::NOT_FOUND, "not_found");
 
-    // 9. CAS conflict on stale expected_version, then valid PATCH & DELETE.
-    let (status, _) = send(
+    // 9. CAS conflict on stale expected_version, then valid PATCH -> GET read-back -> DELETE -> GET read-back.
+    let (status, headers, body) = send_full(
         &routes,
         Method::PATCH,
         "/api/v4/resources/hub/items/dav-work",
@@ -395,7 +520,7 @@ async fn resource_hub_crud_probe_redaction_and_owner_isolation() {
         Some(json!({ "name": "Stale Update", "expected_version": 1 })),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    assert_hub_problem(status, &headers, &body, StatusCode::CONFLICT, "conflict");
 
     let (status, patched) = send(
         &routes,
@@ -410,6 +535,44 @@ async fn resource_hub_crud_probe_redaction_and_owner_isolation() {
     assert_eq!(patched["data"]["item"]["name"], "Nutstore Updated");
     assert_eq!(patched["data"]["item"]["has_secret"], false);
 
+    let (status, fetched_after_patch) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/hub/items/dav-work",
+        None,
+        &admin_a,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fetched_after_patch["data"]["item"]["id"], "custom:dav-work");
+    assert_eq!(
+        fetched_after_patch["data"]["item"]["name"],
+        "Nutstore Updated"
+    );
+    assert_eq!(fetched_after_patch["data"]["item"]["has_secret"], false);
+    assert_eq!(fetched_after_patch["data"]["item"]["version"], 3);
+
+    let (status, list_after_patch) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/hub/items",
+        None,
+        &admin_a,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let patched_row = list_after_patch["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "custom:dav-work")
+        .expect("custom:dav-work must exist after PATCH");
+    assert_eq!(patched_row["name"], "Nutstore Updated");
+    assert_eq!(patched_row["has_secret"], false);
+    assert_eq!(patched_row["version"], 3);
+
     let (status, deleted) = send(
         &routes,
         Method::DELETE,
@@ -421,6 +584,36 @@ async fn resource_hub_crud_probe_redaction_and_owner_isolation() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(deleted["data"]["deleted"], true);
+
+    let (status, headers, body) = send_full(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/hub/items/dav-work",
+        None,
+        &admin_a,
+        None,
+    )
+    .await;
+    assert_hub_problem(status, &headers, &body, StatusCode::NOT_FOUND, "not_found");
+
+    let (status, list_after_del) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/hub/items",
+        None,
+        &admin_a,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !list_after_del["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == "custom:dav-work"),
+        "custom:dav-work must be gone after DELETE"
+    );
 }
 
 struct FakeColabTransport;
@@ -455,7 +648,8 @@ impl tofu_front_host::routes::colab::ColabTransport for FakeColabTransport {
             } else if path == "/v1beta/runtimes" {
                 match request.body {
                     tofu_front_host::routes::colab::ColabBody::Empty => json!({ "runtimes": [] }),
-                    _ => json!({
+                    tofu_front_host::routes::colab::ColabBody::Json(_)
+                    | tofu_front_host::routes::colab::ColabBody::Form(_) => json!({
                         "done": true,
                         "response": {
                             "name": "runtimes/gpu-t4-direct",
@@ -1279,7 +1473,7 @@ async fn domestic_baidu_and_quark_cloud_drives_probe_browse_read_write_and_disco
     assert_eq!(st, StatusCode::OK);
     assert_eq!(qread["data"]["content"], "Quark notes!");
 
-    let (st, _) = send(
+    let (st, headers, body) = send_full(
         &routes,
         Method::POST,
         "/api/v4/resources/hub/items/quark-ro/files/write",
@@ -1288,7 +1482,13 @@ async fn domestic_baidu_and_quark_cloud_drives_probe_browse_read_write_and_disco
         Some(json!({ "action": "mkdir", "path": "/forbidden" })),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_hub_problem(
+        st,
+        &headers,
+        &body,
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    );
 
     // 6. Local resource discovery endpoint returns valid candidates array
     let (st, disc) = send(

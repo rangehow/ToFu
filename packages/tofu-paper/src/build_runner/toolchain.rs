@@ -343,3 +343,79 @@ pub(crate) fn prepare_toolchain(
         envs,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tex_bin_discovers_platform_directory_containing_latexmk() {
+        let dir = tempfile::tempdir().unwrap();
+        let arch_dir = dir
+            .path()
+            .join("bin")
+            .join(format!("{}-linux", std::env::consts::ARCH));
+        std::fs::create_dir_all(&arch_dir).unwrap();
+        // Absent latexmk returns None.
+        assert_eq!(tex_bin(dir.path()), None);
+        std::fs::write(arch_dir.join("latexmk"), "#!/bin/sh\n").unwrap();
+        assert_eq!(tex_bin(dir.path()), Some(arch_dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn which_requires_executable_bit_and_respects_search_order() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+
+        let non_exec = first.join("fake-tex");
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let exec = second.join("fake-tex");
+        std::fs::write(&exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let search = format!("{}:{}", first.display(), second.display());
+        assert_eq!(which("fake-tex", Some(&search)), Some(exec));
+        assert_eq!(which("missing-tex", Some(&search)), None);
+    }
+
+    #[test]
+    fn fonts_conf_xml_escapes_paths_includes_texroot_fonts_and_fallbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let texroot = dir.path().join("tex&root");
+        let otf = texroot.join("texmf-dist/fonts/opentype");
+        std::fs::create_dir_all(&otf).unwrap();
+        let xml = fonts_conf_text(
+            &dir.path().join("work<1>"),
+            &dir.path().join("cache"),
+            "/etc/fonts/fonts.conf",
+            Some(&texroot),
+        );
+        assert!(xml.contains("work&lt;1&gt;"), "{xml}");
+        assert!(
+            xml.contains("tex&amp;root/texmf-dist/fonts/opentype"),
+            "{xml}"
+        );
+        assert!(xml.contains("<string>Times New Roman</string>"));
+        assert!(xml.contains("<string>FandolSong</string>"));
+    }
+
+    #[test]
+    fn engine_detection_patterns_and_unicode_split_lines_work() {
+        let cap = program_pattern()
+            .captures("  % !TEX program = LuaLaTeX\n\\documentclass{article}")
+            .unwrap();
+        assert_eq!(cap[1].to_lowercase(), "lualatex");
+        assert!(unicode_pattern().is_match("\\usepackage[UTF8]{ctex}"));
+        assert!(unicode_pattern().is_match("\\usepackage{fontspec}"));
+        assert!(!unicode_pattern().is_match("\\usepackage{amsmath}"));
+        assert_eq!(split_lines("a\r\nb\rc\u{2028}d"), vec!["a", "b", "c", "d"]);
+    }
+}

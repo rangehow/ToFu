@@ -940,3 +940,95 @@ pub(crate) async fn handle(
         _ => None,
     }
 }
+
+/// Deterministic scheduled model-intelligence refresh invoked by the native
+/// scheduler's `model_intelligence_daily` runner. Reconciles cached OpenRouter
+/// list pricing into the owner's model-routing authority (committing only when
+/// missing prices are filled) and inspects Artificial Analysis cache status
+/// without blocking on external network calls.
+pub(crate) async fn run_scheduled_model_intelligence_refresh(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+) -> Value {
+    let tenant_id = String::new();
+    let (mut doc, mut revision) = load_owner_routing(routes, owner_user_id, &tenant_id).await;
+    let models = doc_models(&doc);
+    let data_dir = routes.data_dir();
+    let ttl = ttl_secs("TOFU_OPENROUTER_CACHE_TTL_SECONDS");
+    let openrouter_block = match read_openrouter_disk_cache(&data_dir) {
+        Some((fetched_at, rows)) => {
+            let age = now_seconds() - fetched_at;
+            let status = if age >= 0.0 && age < ttl {
+                "ok"
+            } else {
+                "stale"
+            };
+            project_openrouter_block(&models, status, Some(fetched_at), &rows)
+        }
+        None => project_openrouter_block(&models, "unavailable", None, &[]),
+    };
+
+    let mut applied = Vec::new();
+    if let Some(fillable) = openrouter_block.get("fillable").and_then(Value::as_object) {
+        if !fillable.is_empty() {
+            applied = fill_document_list_pricing(&mut doc, fillable);
+            if !applied.is_empty() {
+                let next_revision = revision + 1;
+                doc.entry("contract_version".to_owned())
+                    .or_insert_with(|| Value::String("tofu.model-routing/v2".to_owned()));
+                doc.insert("revision".to_owned(), Value::from(next_revision));
+                let commit_suffix = random_hex(8).unwrap_or_else(|_| "0".to_owned());
+                let mut commit_payload = Map::new();
+                commit_payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+                commit_payload.insert("tenant_id".to_owned(), Value::String(tenant_id.clone()));
+                commit_payload.insert("expected_revision".to_owned(), Value::from(revision));
+                commit_payload.insert("document".to_owned(), Value::Object(doc.clone()));
+                commit_payload.insert("updated_at".to_owned(), Value::from(now_seconds()));
+                match routes
+                    .command(
+                        "model_routing.commit",
+                        commit_payload,
+                        Some(format!(
+                            "model_routing.commit:{owner_user_id}:{commit_suffix}"
+                        )),
+                    )
+                    .await
+                {
+                    Ok(val) => {
+                        revision = val
+                            .get("revision")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(next_revision);
+                        routes.notify_model_routing_changed(owner_user_id);
+                    }
+                    Err(_) => {
+                        applied.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    let aa_secret = load_aa_secret_meta(routes, owner_user_id, &tenant_id).await;
+    let legacy_key = read_legacy_aa_key(routes);
+    let env_key = resolve_env_aa_key();
+    let aa_block = if let Some((_, hint)) = aa_secret {
+        read_aa_cached_block(routes, "settings", &hint)
+    } else if !legacy_key.is_empty() {
+        let h = secret_hint(&legacy_key);
+        read_aa_cached_block(routes, "legacy_config", &h)
+    } else if !env_key.is_empty() {
+        let h = secret_hint(&env_key);
+        read_aa_cached_block(routes, "env", &h)
+    } else {
+        aa_no_key_block()
+    };
+
+    json!({
+        "models_checked": models.len(),
+        "openrouter_status": openrouter_block.get("status").and_then(Value::as_str).unwrap_or("unavailable"),
+        "pricing_applied": applied,
+        "aa_status": aa_block.get("status").and_then(Value::as_str).unwrap_or("no_key"),
+        "revision": revision,
+    })
+}

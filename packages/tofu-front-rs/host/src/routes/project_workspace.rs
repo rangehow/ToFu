@@ -82,8 +82,8 @@ use crate::routes::multipart::{
 use crate::routes::{
     now_seconds, parse_json_body, query_param, random_hex, require_owner_id, require_principal,
     resolve_realpath_lexical, v4_bad_request, v4_conditional_read_response, v4_forbidden,
-    v4_internal_error, v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem,
-    v4_unauthorized, NativeRoutes,
+    v4_internal_error, v4_json_response, v4_not_found, v4_problem, v4_problem_with_code,
+    v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -98,6 +98,8 @@ const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RECENT_PATHS_BATCH: usize = 20;
 const MAX_RECENT_PATH_CHARS: usize = 4096;
 const MAX_HUMAN_GATE_REQUEST_ID_LENGTH: usize = 128;
+const GITIGNORE_REGISTRY_MAX_BASES: usize = 128;
+const GITIGNORE_REGISTRY_TTL_S: f64 = 86_400.0;
 
 const FORBIDDEN_RMDIR_ROOTS: [&str; 14] = [
     "/", "/etc", "/usr", "/bin", "/sbin", "/boot", "/sys", "/proc", "/dev", "/var", "/lib",
@@ -115,12 +117,37 @@ struct WorkspaceSnapshot {
     languages: BTreeMap<String, usize>,
     scanned_at: f64,
     session_id: Option<String>,
-    gitignore_suggestions: HashMap<PathBuf, Vec<String>>,
+    modifications_count: usize,
+}
+
+#[derive(Default)]
+struct OwnerGitignoreState {
+    registry: tofu_project::gitignore_suggest::GitignoreSuggestionRegistry,
+    dismissed: HashMap<String, HashSet<String>>,
 }
 
 fn workspace_state() -> &'static Mutex<WorkspaceSnapshot> {
     static STATE: OnceLock<Mutex<WorkspaceSnapshot>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(WorkspaceSnapshot::default()))
+}
+
+fn gitignore_state() -> &'static Mutex<HashMap<i64, OwnerGitignoreState>> {
+    static STATE: OnceLock<Mutex<HashMap<i64, OwnerGitignoreState>>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn owner_write_radar(owner_id: i64) -> std::sync::Arc<tofu_project::green_spine::IntegrationRadar> {
+    static RADARS: OnceLock<
+        Mutex<HashMap<i64, std::sync::Arc<tofu_project::green_spine::IntegrationRadar>>>,
+    > = OnceLock::new();
+    let map = RADARS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+    guard
+        .entry(owner_id)
+        .or_insert_with(|| {
+            std::sync::Arc::new(tofu_project::green_spine::IntegrationRadar::default())
+        })
+        .clone()
 }
 
 fn expand_user_abs(raw: &str) -> PathBuf {
@@ -171,6 +198,8 @@ fn lang_for_ext(ext: &str) -> Option<&'static str> {
 }
 
 fn scan_project_bounded(root: &Path) -> (usize, usize, u64, BTreeMap<String, usize>) {
+    let gitignored_top =
+        tofu_project::gitignore_suggest::gitignore_dir_names(&root.to_string_lossy());
     let mut file_count = 0usize;
     let mut dir_count = 0usize;
     let mut total_size = 0u64;
@@ -203,6 +232,9 @@ fn scan_project_bounded(root: &Path) -> (usize, usize, u64, BTreeMap<String, usi
                 continue;
             };
             if meta.is_dir() {
+                if depth == 0 && gitignored_top.contains(name_s.as_ref()) {
+                    continue;
+                }
                 dir_count += 1;
                 stack.push((entry.path(), depth + 1));
             } else if meta.is_file() {
@@ -222,6 +254,29 @@ fn scan_project_bounded(root: &Path) -> (usize, usize, u64, BTreeMap<String, usi
         }
     }
     (file_count, dir_count, total_size, langs)
+}
+
+fn count_project_modifications(root: &Path) -> usize {
+    let tofu_dir = root.join(".tofu");
+    let journal = tofu_dir.join("modifications.journal");
+    if let Ok(text) = fs::read_to_string(&journal) {
+        let count = text.lines().filter(|line| !line.trim().is_empty()).count();
+        if count > 0 {
+            return count;
+        }
+    }
+    let json_path = tofu_dir.join("modifications.json");
+    if let Ok(text) = fs::read_to_string(&json_path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&text) {
+            if let Some(arr) = val.as_array() {
+                return arr.len();
+            }
+            if let Some(arr) = val.get("modifications").and_then(Value::as_array) {
+                return arr.len();
+            }
+        }
+    }
+    0
 }
 
 fn snapshot_to_json(snap: &WorkspaceSnapshot) -> Value {
@@ -247,7 +302,7 @@ fn snapshot_to_json(snap: &WorkspaceSnapshot) -> Value {
         "scanProgress": "",
         "scanDetail": "",
         "sessionId": snap.session_id,
-        "modificationsCount": 0,
+        "modificationsCount": snap.modifications_count,
         "extraRoots": extra,
     })
 }
@@ -398,6 +453,7 @@ pub(crate) async fn handle(
                 guard.languages.clear();
                 guard.scanned_at = 0.0;
                 guard.session_id = None;
+                guard.modifications_count = 0;
             }
             Some(v4_json_response(
                 method,
@@ -413,10 +469,10 @@ pub(crate) async fn handle(
             handle_project_rmdir(method, path, headers, body, principal, request_id).await
         }
         (&Method::POST, "/api/v4/project/write") => {
-            handle_project_write(method, path, headers, body, principal, request_id).await
+            handle_project_write(routes, method, path, headers, body, principal, request_id).await
         }
         (&Method::POST, "/api/v4/project/write-approval") => {
-            handle_write_approval(routes, method, path, headers, body, principal, request_id)
+            handle_write_approval(routes, method, path, headers, body, principal, request_id).await
         }
         (&Method::POST, "/api/v4/project/undo" | "/api/v4/project/redo") => {
             #[cfg(unix)]
@@ -428,13 +484,13 @@ pub(crate) async fn handle(
             return Some(file_history_mutation_unsupported(method, path, request_id));
         }
         (&Method::GET | &Method::HEAD, "/api/v4/project/gitignore/suggestions") => {
-            handle_gitignore_suggestions(method, path, query, headers, principal, request_id)
+            handle_gitignore_suggestions(method, path, query, headers, principal, request_id).await
         }
         (&Method::POST, "/api/v4/project/gitignore/accept") => {
-            handle_gitignore_accept(method, path, headers, body, principal, request_id)
+            handle_gitignore_accept(method, path, headers, body, principal, request_id).await
         }
         (&Method::POST, "/api/v4/project/gitignore/dismiss") => {
-            handle_gitignore_dismiss(method, path, headers, body, principal, request_id)
+            handle_gitignore_dismiss(method, path, headers, body, principal, request_id).await
         }
         (&Method::POST, "/api/v4/project/upload") => {
             handle_project_upload(method, path, headers, body, principal, request_id).await
@@ -458,8 +514,10 @@ pub(crate) async fn handle(
                 .await,
         ),
         (&Method::POST, "/api/v4/project/integration/prune") => Some(
-            integration::repository::prune(method, path, headers, body, principal, request_id)
-                .await,
+            integration::repository::prune(
+                routes, method, path, headers, body, principal, request_id,
+            )
+            .await,
         ),
         (
             &Method::POST,
@@ -551,22 +609,47 @@ async fn handle_project_status(
             .skip(1)
             .map(|r| json!({"path": r, "readOnly": false}))
             .collect();
+        let (file_count, dir_count, total_size, languages, scanned_at, modifications_count) =
+            if let Some(ref primary_str) = primary {
+                let primary_path = expand_user_abs(primary_str);
+                let in_mem_mods = workspace_state()
+                    .lock()
+                    .ok()
+                    .filter(|g| g.primary.as_ref() == Some(&primary_path))
+                    .map(|g| g.modifications_count)
+                    .unwrap_or(0);
+                if primary_path.is_dir() {
+                    let scan_path = primary_path.clone();
+                    let (fc, dc, sz, langs, disk_mods) = tokio::task::spawn_blocking(move || {
+                        let (fc, dc, sz, langs) = scan_project_bounded(&scan_path);
+                        let disk_mods = count_project_modifications(&scan_path);
+                        (fc, dc, sz, langs, disk_mods)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    (fc, dc, sz, langs, now_seconds(), disk_mods.max(in_mem_mods))
+                } else {
+                    (0, 0, 0, BTreeMap::new(), 0.0, in_mem_mods)
+                }
+            } else {
+                (0, 0, 0, BTreeMap::new(), 0.0, 0)
+            };
         return Some(v4_conditional_read_response(
             method,
             headers,
             &json!({
                 "path": primary,
                 "tree": null,
-                "fileCount": 0,
-                "dirCount": 0,
-                "totalSize": 0,
-                "languages": {},
-                "scannedAt": 0,
+                "fileCount": file_count,
+                "dirCount": dir_count,
+                "totalSize": total_size,
+                "languages": languages,
+                "scannedAt": scanned_at,
                 "scanning": false,
                 "scanProgress": "",
                 "scanDetail": "",
                 "sessionId": null,
-                "modificationsCount": 0,
+                "modificationsCount": modifications_count,
                 "extraRoots": extras,
             }),
             request_id,
@@ -617,10 +700,14 @@ async fn handle_project_set(
         ));
     }
     let abs_clone = abs.clone();
-    let (file_count, dir_count, total_size, languages) =
-        tokio::task::spawn_blocking(move || scan_project_bounded(&abs_clone))
-            .await
-            .unwrap_or_default();
+    let (file_count, dir_count, total_size, languages, disk_mods) =
+        tokio::task::spawn_blocking(move || {
+            let (fc, dc, sz, langs) = scan_project_bounded(&abs_clone);
+            let disk_mods = count_project_modifications(&abs_clone);
+            (fc, dc, sz, langs, disk_mods)
+        })
+        .await
+        .unwrap_or_default();
     let sid = random_hex(8).ok();
     let snap = {
         let Ok(mut guard) = workspace_state().lock() else {
@@ -640,6 +727,7 @@ async fn handle_project_set(
         guard.languages = languages;
         guard.scanned_at = now_seconds();
         guard.session_id = sid;
+        guard.modifications_count = disk_mods;
         guard.clone()
     };
     Some(v4_json_response(
@@ -764,10 +852,14 @@ async fn handle_project_paths(
     let primary = resolved[0].clone();
     let extras = resolved[1..].to_vec();
     let primary_clone = primary.clone();
-    let (file_count, dir_count, total_size, languages) =
-        tokio::task::spawn_blocking(move || scan_project_bounded(&primary_clone))
-            .await
-            .unwrap_or_default();
+    let (file_count, dir_count, total_size, languages, disk_mods) =
+        tokio::task::spawn_blocking(move || {
+            let (fc, dc, sz, langs) = scan_project_bounded(&primary_clone);
+            let disk_mods = count_project_modifications(&primary_clone);
+            (fc, dc, sz, langs, disk_mods)
+        })
+        .await
+        .unwrap_or_default();
     let sid = random_hex(8).ok();
     let snap = {
         let Ok(mut guard) = workspace_state().lock() else {
@@ -787,6 +879,7 @@ async fn handle_project_paths(
         guard.languages = languages;
         guard.scanned_at = now_seconds();
         guard.session_id = sid;
+        guard.modifications_count = disk_mods;
         guard.clone()
     };
     Some(v4_json_response(
@@ -942,6 +1035,7 @@ async fn handle_project_rmdir(
 }
 
 async fn handle_project_write(
+    routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -949,9 +1043,9 @@ async fn handle_project_write(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
-    }
+    };
     let parsed = match parse_json_body(body, headers, false, false, Some(&["content", "path"])) {
         Ok(m) => m,
         Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
@@ -1013,17 +1107,46 @@ async fn handle_project_write(
     })
     .await;
     match write_res {
-        Ok(Ok(())) => Some(v4_json_response(
-            method,
-            StatusCode::OK,
-            &json!({
-                "ok": true,
-                "path": dest_str,
-                "created": created,
-                "lines": lines,
-            }),
-            request_id,
-        )),
+        Ok(Ok(())) => {
+            if let Ok(mut guard) = workspace_state().lock() {
+                if guard.primary.as_ref() == Some(&root) {
+                    guard.modifications_count = guard.modifications_count.saturating_add(1);
+                }
+            }
+            let conv_id_hdr = headers
+                .get("x-tofu-conversation-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let actor_id = conv_id_hdr
+                .or_else(|| {
+                    principal
+                        .map(|p| p.key_id.as_str())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("workspace");
+            let root_str = root.to_string_lossy().into_owned();
+            if let Some(alert) = owner_write_radar(owner_id).record_touch(&root_str, actor_id, &rel)
+            {
+                routes.notify_project_path_overlap(
+                    owner_id,
+                    &alert.project_root,
+                    &[alert.relative_path],
+                    conv_id_hdr,
+                );
+            }
+            Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "path": dest_str,
+                    "created": created,
+                    "lines": lines,
+                }),
+                request_id,
+            ))
+        }
         Ok(Err(err)) => Some(v4_bad_request(method, &err, path, request_id)),
         Err(_) => Some(v4_internal_error(
             method,
@@ -1034,8 +1157,8 @@ async fn handle_project_write(
     }
 }
 
-fn handle_write_approval(
-    _routes: &NativeRoutes,
+async fn handle_write_approval(
+    routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -1043,9 +1166,9 @@ fn handle_write_approval(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
-    }
+    };
     let parsed = match parse_json_body(
         body,
         headers,
@@ -1060,7 +1183,8 @@ fn handle_write_approval(
         .get("approvalId")
         .and_then(Value::as_str)
         .map(str::trim)
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_owned();
     if approval_id.is_empty() {
         return Some(v4_bad_request(method, "No approvalId", path, request_id));
     }
@@ -1071,6 +1195,50 @@ fn handle_write_approval(
             path,
             request_id,
         ));
+    }
+    let approved = match parsed.get("approved") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Some(v4_bad_request(
+                method,
+                "'approved' must be a boolean",
+                path,
+                request_id,
+            ));
+        }
+    };
+    if let Some(execution) = routes.task_execution().cloned() {
+        let decision_payload = json!({
+            "kind": "write_approval",
+            "approvalId": approval_id,
+            "approved": approved,
+        })
+        .to_string();
+        let result = tokio::task::spawn_blocking(move || {
+            execution.answer_human_guidance(owner_id, &approval_id, &decision_payload)
+        })
+        .await;
+        return Some(match result {
+            Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
+            Ok(Err(error)) => v4_problem(
+                method,
+                error.status,
+                &error.code,
+                &error.title,
+                &error.detail,
+                path,
+                request_id,
+            ),
+            Err(_) => v4_problem_with_code(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "execution_host_unavailable",
+                "The execution owner did not confirm the write approval.",
+                path,
+                request_id,
+            ),
+        });
     }
     Some(v4_not_found(
         method,
@@ -1095,7 +1263,7 @@ pub(super) fn file_history_mutation_unsupported(
     )
 }
 
-fn handle_gitignore_suggestions(
+async fn handle_gitignore_suggestions(
     method: &Method,
     path: &str,
     query: Option<&str>,
@@ -1103,9 +1271,9 @@ fn handle_gitignore_suggestions(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
-    }
+    };
     let explicit = query_param(query, "projectPath").unwrap_or_default();
     let Some(proj) = active_project_path_opt(&explicit) else {
         return Some(v4_bad_request(
@@ -1115,23 +1283,70 @@ fn handle_gitignore_suggestions(
             request_id,
         ));
     };
-    let suggestions = workspace_state()
-        .lock()
-        .ok()
-        .and_then(|g| g.gitignore_suggestions.get(&proj).cloned())
-        .unwrap_or_default();
+    let base_str = proj.to_string_lossy().into_owned();
+    let base_for_probe = base_str.clone();
+    let proj_for_probe = proj.clone();
+    let now = now_seconds();
+    let suggestions = tokio::task::spawn_blocking(move || {
+        let already_ignored: HashSet<String> =
+            tofu_project::gitignore_suggest::gitignore_dir_names(&base_for_probe)
+                .into_iter()
+                .collect();
+        let dismissed: HashSet<String> = gitignore_state()
+            .lock()
+            .ok()
+            .and_then(|map| {
+                map.get(&owner_id)
+                    .and_then(|st| st.dismissed.get(&base_for_probe))
+                    .cloned()
+            })
+            .unwrap_or_default();
+        let mut excluded = already_ignored.clone();
+        excluded.extend(dismissed.iter().cloned());
+        let candidates = if proj_for_probe.is_dir() {
+            tofu_project::gitignore_suggest::probe_top_dirs(&base_for_probe, &excluded)
+        } else {
+            Vec::new()
+        };
+        let Ok(mut states) = gitignore_state().lock() else {
+            return Vec::new();
+        };
+        let owner_state = states.entry(owner_id).or_default();
+        if !candidates.is_empty() {
+            owner_state.registry.record_candidates(
+                &base_for_probe,
+                &candidates,
+                "workspace_probe",
+                now,
+                GITIGNORE_REGISTRY_MAX_BASES,
+                GITIGNORE_REGISTRY_TTL_S,
+            );
+        }
+        let stale: Vec<String> = already_ignored.into_iter().collect();
+        if !stale.is_empty() {
+            owner_state.registry.dismiss(&base_for_probe, &stale);
+        }
+        owner_state
+            .registry
+            .get_suggestions(&base_for_probe, now, GITIGNORE_REGISTRY_TTL_S)
+            .into_iter()
+            .filter(|item| !dismissed.contains(&item.dir))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
     Some(v4_conditional_read_response(
         method,
         headers,
         &json!({
-            "projectPath": proj.to_string_lossy(),
+            "projectPath": base_str,
             "suggestions": suggestions,
         }),
         request_id,
     ))
 }
 
-fn handle_gitignore_accept(
+async fn handle_gitignore_accept(
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -1139,9 +1354,9 @@ fn handle_gitignore_accept(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
-    }
+    };
     let parsed = match parse_json_body(body, headers, false, false, Some(&["dirs", "projectPath"]))
     {
         Ok(m) => m,
@@ -1176,29 +1391,86 @@ fn handle_gitignore_accept(
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
-    let known = workspace_state()
-        .lock()
-        .ok()
-        .and_then(|g| g.gitignore_suggestions.get(&proj).cloned())
-        .unwrap_or_default();
-    let unknown: Vec<String> = req_dirs
-        .iter()
-        .filter(|d| !known.contains(d))
-        .cloned()
-        .collect();
+    if req_dirs.is_empty() {
+        return Some(v4_bad_request(
+            method,
+            "dirs must be a non-empty list",
+            path,
+            request_id,
+        ));
+    }
+    let base_str = proj.to_string_lossy().into_owned();
+    let now = now_seconds();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let already_ignored: HashSet<String> =
+            tofu_project::gitignore_suggest::gitignore_dir_names(&base_str)
+                .into_iter()
+                .collect();
+        let (valid, to_add, skipped_existing, unknown) = {
+            let Ok(mut states) = gitignore_state().lock() else {
+                return (Vec::new(), Vec::new(), Vec::new(), req_dirs);
+            };
+            let owner_state = states.entry(owner_id).or_default();
+            owner_state.registry.plan_accept(
+                &base_str,
+                &req_dirs,
+                now,
+                GITIGNORE_REGISTRY_TTL_S,
+                &already_ignored,
+            )
+        };
+        let added = if to_add.is_empty() {
+            Vec::new()
+        } else {
+            let entries: Vec<String> = to_add.iter().map(|d| format!("{d}/")).collect();
+            tofu_project::context_core::ensure_gitignored(
+                &base_str,
+                &entries,
+                "Added by ToFu (suggested ignored directories)",
+            )
+            .map(|written| {
+                written
+                    .into_iter()
+                    .map(|entry| entry.trim_end_matches('/').to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+        };
+        if !valid.is_empty() {
+            if let Ok(mut states) = gitignore_state().lock() {
+                if let Some(owner_state) = states.get_mut(&owner_id) {
+                    let mut settled = skipped_existing.clone();
+                    settled.extend(added.iter().cloned());
+                    if !settled.is_empty() {
+                        owner_state.registry.dismiss(&base_str, &settled);
+                    }
+                }
+            }
+        }
+        (valid, added, skipped_existing, unknown)
+    })
+    .await;
+    let Ok((_valid, added, skipped_existing, unknown)) = outcome else {
+        return Some(v4_internal_error(
+            method,
+            "internal_error",
+            path,
+            request_id,
+        ));
+    };
     Some(v4_json_response(
         method,
         StatusCode::OK,
         &json!({
-            "added": [],
-            "skipped_existing": [],
+            "added": added,
+            "skipped_existing": skipped_existing,
             "unknown": unknown,
         }),
         request_id,
     ))
 }
 
-fn handle_gitignore_dismiss(
+async fn handle_gitignore_dismiss(
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -1206,9 +1478,9 @@ fn handle_gitignore_dismiss(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
-    }
+    };
     let parsed = match parse_json_body(body, headers, false, false, Some(&["dirs", "projectPath"]))
     {
         Ok(m) => m,
@@ -1238,24 +1510,51 @@ fn handle_gitignore_dismiss(
             request_id,
         ));
     };
-    let req_set: HashSet<String> = dirs
+    let req_dirs: Vec<String> = dirs
         .iter()
         .filter_map(Value::as_str)
-        .map(str::to_owned)
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
         .collect();
-    let mut removed = Vec::new();
-    if let Ok(mut guard) = workspace_state().lock() {
-        if let Some(list) = guard.gitignore_suggestions.get_mut(&proj) {
-            list.retain(|d| {
-                if req_set.contains(d) {
-                    removed.push(d.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-        }
+    if req_dirs.is_empty() {
+        return Some(v4_bad_request(
+            method,
+            "dirs must be a non-empty list",
+            path,
+            request_id,
+        ));
     }
+    let base_str = proj.to_string_lossy().into_owned();
+    let now = now_seconds();
+    let removed = {
+        let Ok(mut states) = gitignore_state().lock() else {
+            return Some(v4_internal_error(
+                method,
+                "gitignore lock poisoned",
+                path,
+                request_id,
+            ));
+        };
+        let owner_state = states.entry(owner_id).or_default();
+        let before: HashSet<String> = owner_state
+            .registry
+            .get_suggestions(&base_str, now, GITIGNORE_REGISTRY_TTL_S)
+            .into_iter()
+            .map(|item| item.dir)
+            .collect();
+        let _ = owner_state.registry.dismiss(&base_str, &req_dirs);
+        let dismissed_entry = owner_state.dismissed.entry(base_str).or_default();
+        let mut removed_names = Vec::new();
+        for dir in req_dirs {
+            if before.contains(&dir) {
+                removed_names.push(dir.clone());
+            }
+            if !dir.contains('/') && !dir.starts_with('.') {
+                dismissed_entry.insert(dir);
+            }
+        }
+        removed_names
+    };
     Some(v4_json_response(
         method,
         StatusCode::OK,

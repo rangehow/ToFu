@@ -78,6 +78,18 @@ pub struct CreditWatermarkSpec {
     pub scale: i32,
 }
 
+/// Broadcast-grade frosted lower-third chapter/title overlay supporting CJK+Latin TrueType text.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LowerThirdSpec {
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    pub start_frame: usize,
+    pub end_frame: usize,
+    #[serde(default)]
+    pub accent_hex: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ShotTransition {
@@ -148,6 +160,8 @@ pub struct CinemaCutList {
     pub title_overlay: Option<CurvedTitleSpec>,
     #[serde(default)]
     pub credit_overlay: Option<CreditWatermarkSpec>,
+    #[serde(default)]
+    pub lower_thirds: Vec<LowerThirdSpec>,
     #[serde(default)]
     pub audio_path: Option<String>,
     /// Optional spoken narration audio track; when paired with `bgm_path` (and `audio_path`

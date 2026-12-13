@@ -1,9 +1,18 @@
 # Document writing pipeline
 
-> **Status (2026-12-12): restored & elevated as a full pure-Rust CCF-A paper
-> production chain; historical Python paths below remain retired.** The Python
-> implementation was removed in the Rust cutover (2026-12-04). What runs live
+> **Status (2026-12-13): full pure-Rust CCF-A Paper Studio & weak-model-bulletproof
+> autonomous document pipeline; historical Python paths below remain retired.**
+> The Python implementation was removed in the Rust cutover (2026-12-04). What runs live
 > in Rust today:
+> - **Interactive Modeless CCF-A Paper Studio** (`packages/tofu-core-rs/src/engine/tools/paper_studio.rs`,
+>   registered in `surface.rs`, `registry.rs`, `mod.rs` with auto-disclosed `PAPER_WORKFLOW_GUIDE`):
+>   six pure-Rust workspace tools (`paper_frame`, `paper_figure`, `paper_table`, `paper_algorithm`,
+>   `paper_compile`, `paper_audit`) enabling any model (including fast/lightweight thinking models)
+>   to scaffold venue-matched CCF-A projects, generate all **12 pure-vector TikZ/pgfplots archetypes**
+>   with standalone `pdflatex` + 200-DPI PNG auto-attached to vision, render zero-overhang `booktabs` +
+>   shrink-only `adjustbox` ranked tables, emit balanced pseudocode & takeaway callouts, auto-sanitize
+>   and compile locally with labeled multi-page PDF contact sheets (`pages_sheet.jpg`) auto-attached to
+>   vision, and run the complete CCF-A submission readiness audit.
 > - **Field-mastery literature discovery & breakthrough ideation** in
 >   [RESEARCH_CYCLE.md](RESEARCH_CYCLE.md) (`research_discovery_search.rs`,
 >   `research_survey_map.rs`, `research_ideate.rs`, `tofu-paper::novelty_engine`,
@@ -17,22 +26,27 @@
 >   `packages/tofu-core-rs/src/engine/serve/research_document.rs` + pure engines
 >   in `packages/tofu-research/src/research/{document,figures,venue,writing_craft}.rs`
 >   and `packages/tofu-paper/src/{document_engine,bib_citations}.rs`):
+>   thinking-model-safe output budgets & multi-protocol/multi-deployment failover +
+>   resilient LaTeX-aware JSON recovery (`parse_json_resilient`) ->
 >   intake (official pinned CCF-A venue archive verification & extraction via
->   `venue.rs`) -> dossier -> evidence -> novelty (arXiv 2025–2026 + OpenAlex) ->
->   outline (7-section CCF-A structure + unified notation glossary + Figure 1
->   `paradigm_contrast` spec) -> cross-section coherent draft (with CCF-A
->   blueprints, calibrated anti-AI-slop lint honoring `PAPER_STYLE_EVIDENCE.md`,
->   LaTeX syntax & balanced-tabular audit, LaTeX-aware numeric provenance, and
->   instant micro-repair) -> critique <-> monotonic revise -> render (7 pure-vector
->   TikZ/pgfplots figure archetypes with 2D label collision avoidance + `booktabs`
->   tables + official `venue::frame_main_tex` / publication-grade CCF-A fallback
->   + `.log`/`.aux` body-page QA + `pdffonts` + `pdftoppm` PNG previews) ->
->   strictly style-blind A/B -> 3-specialist CCF-A PC review + Senior Area Chair
->   closed-loop monotonic convergence (`document_engine::review_loop_convergence`) ->
->   deliver (provenance + ablation completeness + online OpenAlex/Crossref/arXiv
->   citation verification via `bib_citations`).
-> - Empirical high-citation CCF-A LaTeX corpus standards (127 papers, 1.16M
->   words) are documented in [CCFA_CORPUS_ANALYSIS.md](CCFA_CORPUS_ANALYSIS.md).
+>   `venue.rs` + `\FloatBarrier` true `body_pages`) -> self-healing dossier ->
+>   evidence -> novelty (arXiv 2025–2026 + OpenAlex + BibTeX offline fallback) ->
+>   outline -> **visuals** (auto-planned, provenance-checked, standalone-`pdflatex`-verified
+>   pure-vector figures across 12 archetypes + `booktabs` tables + algorithms) ->
+>   **scientist-order draft** (`method -> experiments -> introduction -> related_work ->
+>   limitations -> conclusion -> abstract`, live Symbol & Label Registry, zero-cost
+>   idempotent LaTeX sanitizer `sanitize_section_latex`, calibrated anti-AI-slop +
+>   transition-stuffing lint honoring `PAPER_STYLE_EVIDENCE.md`, smart structural/math-aware
+>   provenance, and 2 repair retries) -> critique <-> monotonic revise ->
+>   **closed-loop render** (auto-repairs compile errors & page overruns, shrink-only
+>   `adjustbox` floats, `.log`/`.aux` `FloatBarrier` body-page QA, `pdffonts`,
+>   `pdftoppm` previews + `pages_sheet.jpg`) -> strictly style-blind A/B (with clean-v0
+>   identity guard) -> 3-specialist CCF-A PC review + Senior Area Chair closed-loop
+>   monotonic convergence -> deliver (provenance + ablation completeness + online
+>   OpenAlex/Crossref/arXiv citation verification via `bib_citations`).
+> - Empirical high-citation CCF-A LaTeX corpus standards (127 high-citation papers +
+>   30 2023–2026 Best/Outstanding/Oral papers) are documented in
+>   [CCFA_CORPUS_ANALYSIS.md](CCFA_CORPUS_ANALYSIS.md).
 > Do not cite retired Python paths below (`lib.production.*` or historical
 > Python CLI scripts) as live entry points.
 

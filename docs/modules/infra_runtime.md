@@ -53,9 +53,11 @@ plaintext.
 
 The manager starts storage and the resident worker before HTTP readiness. An
 in-process `tofu manager` run and an external supervisor use the same library
-entrypoints; `TOFU_MANAGER_BINARY` is the explicit binary override. The server
-writes `<data root>/.server.lock`; a second live holder is refused unless
-`TOFU_SKIP_LOCK=1`.
+entrypoints; `TOFU_MANAGER_BINARY` is the explicit binary override and
+`TOFU_ALLOW_DEV_RELOAD=1` is the only way a dev host may re-exec a
+`target/debug` manager image on `/reload` (see "The serving image names
+itself"). The server writes `<data root>/.server.lock`; a second live holder is
+refused unless `TOFU_SKIP_LOCK=1`.
 
 ## Readiness liveness contract
 
@@ -854,10 +856,10 @@ that record either: `/proc/3683/exe` is EACCES to every reader that is not that
 process's parent (`manager_activation.sh` reports `procExeUnreadable: EACCES`
 on exactly this host).
 
-The mechanism is the reload ladder. `manager_reload_candidates()`
+The mechanism was the reload ladder. `manager_reload_candidates()`
 (`packages/tofu-manager/src/http.rs`) lists the published `manager-current`, the
 workspace release build, and **`target/debug/tofu-manager`**;
-`Server::reload_candidate_executable()` picks the first candidate whose
+`Server::reload_candidate_executable()` picked the first candidate whose
 `source-fingerprint` equals the requested generation. A `/reload` for a source
 generation that only the debug build had compiled re-execs the supervisor out of
 `target/debug/`, and `execve` preserves the pid, so `ps`/`cmdline` keep showing
@@ -865,12 +867,54 @@ the original launch (kernel start time) while the mapped image is the debug
 build. That is why a unit whose `ExecStart` names `target/release/tofu-manager`
 can end up with a debug image under its Main PID.
 
+### The ladder may not climb to a dev build (`select_reload_candidate`)
+
+`http::select_reload_candidate()` (the single decision point; the candidate list
+still comes from `manager_reload_candidates()`) applies two rules:
+
+1. **A `target/debug/…` candidate is never selectable** unless ALL of:
+   the SERVING process is itself a dev host — `SelfImage` reports a `debug`
+   profile or the `workspace-debug` path class — **and**
+   `TOFU_ALLOW_DEV_RELOAD=1` (also `true`, `yes`, `on`, trimmed) is set.
+   Unset is the safe default and refuses; a serving release host refuses even
+   with the opt-in set, so the variable's absence is never a fallback and its
+   presence is never a production bypass. The decision is made by each manager
+   for itself, from its own `/proc/self/exe`, so it cannot be influenced by the
+   caller.
+2. **No silent fallback.** If a requested generation matches no selectable
+   candidate, the manager refuses by name rather than re-execing the first
+   candidate on the ladder:
+   - `reload-refused: no published candidate for generation <id>` — nothing on
+     disk was built from that generation;
+   - `reload-refused: generation <id> is built only at <path> (debug build); set
+     TOFU_ALLOW_DEV_RELOAD=1 to select it on this dev host` — the only image is
+     a dev build on a dev host;
+   - `reload-refused: generation <id> is built only at <path> (debug build); a
+     serving manager never re-execs a target/debug image` — the only image is a
+     dev build and this process is not a dev host.
+
+   Each refusal also carries `rejected[]` (`path`, `why`:
+   `debug-build-without-opt-in` or `debug-build-never-serves-a-release-host`).
+   A request for the generation this process already executes, with unchanged
+   bytes at its own path, stays the `200` no-op — but only after the ladder has
+   refused, so a freshly published candidate reporting the same generation is
+   still adopted.
+
+The refusal is surfaced, not just returned: `POST /reload` answers `409` with
+`message` = the full sentence and a `refusal` object, and the same refusal stays
+readable on `/health` (`reload.lastRefusal`, plus `reload.devHost`,
+`reload.allowDevReload`, `reload.devCandidateSelectable`, `reload.refusedAt`) and
+on `/status` (`supervisorReload`). An operator who only sees "the deploy did not
+change the serving image" can now read why.
+
 So the manager reports on itself, and every reader compares that:
 
 | surface | field | says |
 | --- | --- | --- |
 | `/health` | `executable` | `path`, `sha256` (of `/proc/self/exe`), `profile` (`debug`/`release`), `flavour` (`dev-host`/`published-release`), `pathClass`, `published`, `mtime`, `size`, `pid` — measured once at startup and cached (`self_image::SelfImage::current`), so it describes the image that is executing, not the file that now sits at its path |
-| `/status` | `releaseVerification.serving` | the same object; `servingRelation`, `servingPathSwap`, `publishedManagerPath` and `trust` (see below) |
+| `/health` | `reload` | `devHost`, `allowDevReload`, `optIn` (`TOFU_ALLOW_DEV_RELOAD`), `devCandidateSelectable`, `lastRefusal` (the `reload-refused:` sentence, its `generation` and the `rejected[]` candidates) and `refusedAt` — what this manager would select and the last image it refused |
+| `/status` | `supervisorReload` | the same object |
+| `/status` | `releaseVerification.serving` | the same `executable` object; `servingRelation`, `servingPathSwap`, `publishedManagerPath` and `trust` (see below) |
 | `deploy_receipt.sh show` | `serving`, `servingRelation` | the same, re-measured by asking `${SUPERVISOR_URL}/health` — the one component that can name the image it executes |
 | `manager_activation.sh measure` | `servingImage` | the same, with `known: false` (digest only) for a manager built before the field existed |
 

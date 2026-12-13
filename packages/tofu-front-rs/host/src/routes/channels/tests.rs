@@ -1558,3 +1558,146 @@ async fn bot_batch_empty_messages_and_qq_probe_error_handling_are_clean() {
     assert!(InboundMessage::from_wecom_normalized(&json!({})).is_none());
     assert!(InboundMessage::from_qq_normalized(&json!({})).is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn supervisor_enables_periodic_outbox_tick_after_post_startup_account_enable() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let store = MockChannelStore::new();
+        let (_dir, routes) = setup_routes(Arc::clone(&store));
+        store.seed_router_and_conversation(&routes, 1, "router-u1");
+
+        crate::routes::fernet::vault_set_entry(
+            &routes.config_dir(),
+            "channel.u1.wechat.token.late",
+            "wx-late-token",
+            None,
+        )
+        .ok()
+        .expect("vault set");
+        let encoded_peer = tofu_channels_router::channels::model::bot_encode("wx-late").unwrap();
+        let cmd_thread = format!("wechat:uid:{encoded_peer}");
+
+        // Seed account DISABLED at supervisor startup so `has_enabled` starts `false`.
+        store.seed_record(
+            CHANNELS_NAMESPACE,
+            "u1/account/wechat",
+            json!({
+                "channel": "wechat",
+                "enabled": false,
+                "appId": "wx-bot-late",
+                "apiBaseUrl": "https://custom.weixin.qq.com",
+                "credential": { "name": "channel.u1.wechat.token.late", "managed": true },
+                "identity": { "uid": "wx-late", "name": "Owner" },
+                "commandChat": cmd_thread,
+                "status": { "state": "disabled" },
+            }),
+        );
+        store.seed_record(
+            CHANNELS_NAMESPACE,
+            &format!("u1/thread/{cmd_thread}"),
+            json!({
+                "thread": cmd_thread,
+                "botReply": { "contextToken": "ctx-late-1" },
+            }),
+        );
+
+        let sent_payloads = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sp = Arc::clone(&sent_payloads);
+        let (base_url, http_stop, http_task) =
+            spawn_mock_http_server(move |_method, path, body| {
+                let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                if path.ends_with("/ilink/bot/getupdates") {
+                    return (
+                        200,
+                        json!({ "ret": 0, "get_updates_buf": "cur-late", "msgs": [] }),
+                    );
+                }
+                if path.ends_with("/ilink/bot/sendmessage") {
+                    sp.lock().unwrap().push(parsed);
+                    return (200, json!({ "ret": 0 }));
+                }
+                (404, json!({}))
+            })
+            .await;
+
+        let supervisor = start_with_overrides(
+            Arc::clone(&routes),
+            SupervisorOverrides {
+                wechat_api_base: Some(base_url.clone()),
+                ..Default::default()
+            },
+        );
+        // Let startup pass complete with zero enabled accounts.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Enable WeChat AFTER supervisor startup via the HTTP route (triggers config_wake).
+        let principal = admin_principal(1);
+        let resp = super::handle(
+            &routes,
+            &Method::PUT,
+            "/api/v4/channels/wechat",
+            None,
+            &json_headers(),
+            br#"{"enabled":true}"#,
+            Some(&principal),
+            "req-enable-post-startup",
+        )
+        .await
+        .expect("handled");
+        let (status, _) = read_http_response(resp).await;
+        assert_eq!(status, 200);
+
+        // Wait briefly for the reconcile pass to apply live `current_accounts`.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // Simulate a cross-process outbox write WITHOUT calling `channel_outbox_wake()`:
+        // ONLY the periodic 1s `outbox_interval.tick()` (guarded by live `has_enabled`)
+        // will discover and drain this record.
+        let now = crate::routes::now_millis();
+        let ob_id = "ob-late-tick-1";
+        let outbox_key = format!("u1/outbox/{ob_id}");
+        let active_key = format!("u1/outbox-active/{cmd_thread}/{:020}-{ob_id}", 1);
+        store.seed_record(
+            CHANNELS_NAMESPACE,
+            &outbox_key,
+            json!({
+                "id": ob_id,
+                "thread": cmd_thread,
+                "state": "queued",
+                "text": "hello after post-startup enable",
+                "deliveryText": "hello after post-startup enable",
+                "deliveryTextReady": true,
+                "textChunks": ["hello after post-startup enable"],
+                "chunksSent": 0,
+                "queueSeq": 1,
+                "attempts": 0,
+                "createdAtMs": now,
+                "updatedAtMs": now,
+                "idempotencyKey": "idem-late-tick-1",
+                "origin": { "kind": "router_reply", "conversationId": "router-u1" },
+                "initiator": "owner",
+            }),
+        );
+        store.seed_record(
+            CHANNELS_NAMESPACE,
+            &active_key,
+            json!({
+                "itemId": ob_id,
+            }),
+        );
+
+        wait_until(Duration::from_secs(5), || {
+            store
+                .get_record(CHANNELS_NAMESPACE, &outbox_key)
+                .is_some_and(|v| v["state"] == "sent")
+                && !sent_payloads.lock().unwrap().is_empty()
+        })
+        .await;
+
+        supervisor.stop().await;
+        http_stop.store(true, Ordering::Release);
+        let _ = http_task.await;
+    })
+    .await
+    .expect("post-startup enable supervisor test timed out");
+}

@@ -160,6 +160,7 @@ pub(in crate::routes::project_workspace) async fn mutate(
             payload.insert("workspace_witness".into(), existing);
             match routes.command(operation, payload, Some(command)).await {
                 Ok(value) if value["ok"] == true && value["jobId"] == execution.job_id => {
+                    routes.notify_project_integration(owner, &context.to_string_lossy());
                     return queued_reply(method, &json!({"state":"ready"}), &execution, request_id);
                 }
                 Ok(_) => {
@@ -215,6 +216,7 @@ pub(in crate::routes::project_workspace) async fn mutate(
             {
                 return v4_storage_problem(method, &error, path, request_id, false);
             }
+            routes.notify_project_integration(owner, &context.to_string_lossy());
         }
         return v4_json_response(
             method,
@@ -337,6 +339,7 @@ pub(in crate::routes::project_workspace) async fn mutate(
             );
         }
     }
+    routes.notify_project_integration(owner, &context.to_string_lossy());
     v4_json_response(method, StatusCode::OK, &registration(&row), request_id)
 }
 
@@ -417,6 +420,11 @@ async fn save_checkpoint(
         .command("integration.workspace.save_checkpoint", payload, command)
         .await;
     if saved.as_ref().is_ok_and(|receipt| receipt["ok"] == true) {
+        if let Some(owner) = row["user_id"].as_i64() {
+            if let Some(project_root) = row["project_root"].as_str() {
+                routes.notify_project_integration(owner, project_root);
+            }
+        }
         return view();
     }
     let reread = routes.query("integration.workspace.get", key).await;

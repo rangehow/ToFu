@@ -469,6 +469,27 @@ impl ControlHandler for ResidentControlHandler {
             "active_turns" => Ok(json!({
                 "turns": self.registry.list_owned(request.owner_id),
             })),
+            "list_active_tasks" => {
+                let include_settled = request
+                    .params
+                    .get("includeSettled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let tasks = self
+                    .registry
+                    .list_tasks_owned(request.owner_id, include_settled);
+                let active_count = tasks.iter().filter(|t| t["active"] == true).count();
+                let settled_count = tasks.len().saturating_sub(active_count);
+                Ok(json!({
+                    "tasks": tasks,
+                    "activeCount": active_count,
+                    "settledCount": settled_count,
+                }))
+            }
+            "remove_settled_task" => Ok(self
+                .registry
+                .remove_settled_task_owned(request.owner_id, &request.task_id)
+                .unwrap_or(Value::Null)),
             "scheduled_compaction_hint" => {
                 let tenant = request.params["tenantId"]
                     .as_str()
@@ -1125,6 +1146,11 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                             && token.chars().count() <= 255
                             && !token.contains(char::is_whitespace)
                     })
+        }
+        "list_active_tasks" => {
+            params.is_empty()
+                || (params.len() == 1
+                    && params.get("includeSettled").is_some_and(Value::is_boolean))
         }
         "abort" | "shutdown" => {
             params.is_empty()

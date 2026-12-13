@@ -77,6 +77,40 @@ probe deadline, a timeout run and per-probe latency are recorded by
 `tofu-cli healthcheck` and the manager; they do not become product admission
 limits.
 
+### Quiescence answers with a count it measured, or says it cannot
+
+`GET /health/quiescence` used to serialize a constant
+`{"quiet":true,"quiescent":true,"in_flight":0}`. The front host does not own
+attempts, so that was a claim it could not make: the manager's deferred-restart
+gate releases its hold on it, and the Android local-kernel lifecycle stops the
+kernel when it reads idle, so both could act on an idle answer while the engine
+ran live attempts. A route that reports what it cannot see is a lie the whole
+system inherits.
+
+`routes/quiescence.rs` carries the manager's own rule (`FrontDoorProof` in
+`packages/tofu-manager/src/http.rs`): a reader may only release on a count it
+measured. The route asks the engine's live-attempt source attached to the
+front door (`NativeRoutes::with_live_attempts`, composed by
+`packages/tofu-server/src/composition.rs` from `live_attempts`):
+
+- the in-process `ActiveTurnRegistry` every attempt registers into, when this
+  process runs the engine (`engine_registry`); or
+- the resident execution host's registry over the `command_control_v1` `health`
+  call on the published `data/execution-service.json` endpoint, whose
+  `activeTurns` is that registry's `active_count` (`engine_control_health`),
+  read exactly as the manager reads it and bounded to 1.5 s against the route's
+  own 2 s backstop.
+
+The body carries `state: "measured"` with `quiet`/`quiescent`/`in_flight` when a
+source answered, and `state: "unknown"` with those three `null`, a `source` and
+the `reason` when none could (no attached source, no record, a record that is
+not `ready`, a dead incarnation, a failed control call, a probe past its
+deadline). `ok` stays `true`: the process is answering, about what it measured.
+The contract is authored in `contracts/api_v1.paths.yaml`; readers must treat
+anything but a measured zero as not-idle, which is what
+`LocalKernelPolicy.keepRunning`, `tofu-manager`'s gate and
+`HttpLocalKernelActivity` do.
+
 ## Restart
 
 The browser registers and decides a lifecycle approval before requesting a

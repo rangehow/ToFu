@@ -854,9 +854,10 @@ async fn handle_response_artifact(
 ///
 /// The shell check answers "can a page render at all" (the renderer's own
 /// fallback to `static/vite/previous-manifest.json` counts), so it cannot answer
-/// "is this the bundle the release shipped". `frontend` answers that: a fallback
-/// or an unexpected digest is a degradation and keeps the worker out of a ready
-/// lifecycle, named in the same document (`checks.frontend`).
+/// "is this the bundle the release shipped". `checks.frontend` answers that: a
+/// fallback or a graph that renders nothing fails readiness, and digest drift
+/// from the deployed bundle is named there as `degraded` without stopping a
+/// process that serves a real published graph.
 fn application_readiness(routes: &NativeRoutes) -> (bool, Value) {
     let root = crate::routes::pages::resolve_checkout_root(routes);
     let shell = crate::routes::pages::application_shell_health(&root);

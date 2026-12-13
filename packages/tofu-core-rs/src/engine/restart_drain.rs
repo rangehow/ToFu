@@ -12,15 +12,24 @@
 //!    dying one, accepts the work.
 //! 2. **Drain** — wait (bounded) for in-flight attempts to settle on their own.
 //! 3. **Force-settle** — every attempt still registered at the deadline is
-//!    cancelled with the explicit reason [`PLANNED_RESTART`], and the count is
+//!    cancelled with the explicit reason of the stop it belongs to
+//!    ([`StopKind`]: [`PLANNED_RESTART`] for a planned restart), and the count is
 //!    recorded so the loss is countable rather than invisible.
 //!
 //! A restart can never hang: the budget is a hard deadline and the post-cancel
 //! observation window is bounded too. `max_wait` defaults to a few seconds
 //! (`TOFU_RESTART_DRAIN_MAX_WAIT_S`).
 //!
-//! Entry point: [`drain_for_planned_restart`], called by the graceful shutdown
-//! path in `engine::serve` and by tests.
+//! The drain runs for **every** stop, so the label it publishes must say which
+//! stop it served instead of calling all of them a planned restart:
+//! [`StopKind::classify`] derives it from the evidence the process recorded (the
+//! stop signal, the recorded reason, whether a supervisor owns the process), and
+//! [`RestartDrainReport::settlement`] / [`RestartDrainReport::verdict`] publish the
+//! derived answer.
+//!
+//! Entry point: [`drain_for_stop`] (and [`drain_for_planned_restart`] for the
+//! planned-restart case), called by the graceful shutdown path in `engine::serve`
+//! and by tests.
 
 use crate::engine::abort::PLANNED_RESTART;
 use crate::engine::resident::ActiveTurnRegistry;
@@ -52,10 +61,99 @@ pub const DEFAULT_SETTLE_GRACE_S: f64 = 1.0;
 /// uncounted and unnamed.
 pub const PLANNED_RESTART_STOP: &str = "server_shutdown";
 
-/// True when this stop reason is settled by the planned-restart drain instead of
-/// the shutdown hook's immediate registry cancellation.
+/// True when this stop reason is settled by the drain instead of the shutdown
+/// hook's immediate registry cancellation.
 pub fn settles_through_the_drain(reason: &str) -> bool {
     reason == PLANNED_RESTART_STOP
+}
+
+/// Which stop a drain belongs to, derived from evidence — never assumed.
+///
+/// The drain runs on every stop path of `engine::serve`, so a constant label made
+/// a person's Ctrl-C and a process that ended without any observed request read
+/// as a planned restart in the restart record and in the settlement of every
+/// attempt they killed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopKind {
+    /// A supervisor stopped this process: it is being replaced onto a new build,
+    /// and the work here is interrupted-but-resumable by design.
+    PlannedRestart,
+    /// A person (or an explicit request) stopped this process: nothing about this
+    /// is a plan.
+    OperatorStop,
+    /// The serving loop ended without any observed request to stop.
+    Unobserved,
+}
+
+impl StopKind {
+    /// The abort reason this stop stamps on every attempt it force-settles.
+    ///
+    /// Both a person's stop and an unobserved stop use the closed set's
+    /// `server_shutdown` row ([`PLANNED_RESTART_STOP`]): the server did go down.
+    /// Only a supervisor's replacement earns [`PLANNED_RESTART`].
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::PlannedRestart => PLANNED_RESTART,
+            Self::OperatorStop | Self::Unobserved => PLANNED_RESTART_STOP,
+        }
+    }
+
+    /// The settlement label that says which stop this was.
+    pub fn settlement(&self) -> &'static str {
+        match self {
+            Self::PlannedRestart => "planned_restart",
+            Self::OperatorStop => "server_shutdown",
+            Self::Unobserved => "crash",
+        }
+    }
+
+    /// How the stop reads in the operator-facing restart line.
+    pub fn noun(&self) -> &'static str {
+        match self {
+            Self::PlannedRestart => "planned restart",
+            Self::OperatorStop => "operator stop",
+            Self::Unobserved => "unobserved stop",
+        }
+    }
+
+    /// The durable name of this stop kind (`stop` in the restart record).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PlannedRestart => "planned_restart",
+            Self::OperatorStop => "operator_stop",
+            Self::Unobserved => "unobserved",
+        }
+    }
+
+    /// Derive the stop from the evidence this process actually recorded.
+    ///
+    /// * `signal` — [`super::serve`]'s recorded stop signal, if any;
+    /// * `reason` — the first shutdown reason the serving loops recorded;
+    /// * `supervised` — whether the engine was started with `--manager-fd`, i.e.
+    ///   a supervisor owns this process and replaces it when it stops.
+    ///
+    /// A supervisor restarts an engine with `SIGTERM` or by closing the
+    /// `--manager-fd` lifecycle pipe, never with `SIGINT`; the reverse is not
+    /// true, so a bare `SIGTERM` is only a planned restart when something actually
+    /// supervises this process. Anything else that asks the engine to stop (the
+    /// resident control surface's `shutdown` method, whose reason the caller
+    /// chooses) is a person's or a tool's stop.
+    pub fn classify(signal: Option<i32>, reason: Option<&str>, supervised: bool) -> Self {
+        if signal == Some(libc::SIGINT) {
+            // A person interrupted a foreground engine.
+            return Self::OperatorStop;
+        }
+        match reason {
+            Some(PLANNED_RESTART_STOP) if supervised => Self::PlannedRestart,
+            // The same shutdown, with nothing supervising this process: no
+            // successor is replacing it, so nobody planned a restart.
+            Some(PLANNED_RESTART_STOP) => Self::OperatorStop,
+            // No reason was ever recorded: the serving loop ended without any
+            // observed request to stop. Say so instead of calling it a plan.
+            None | Some("") => Self::Unobserved,
+            Some(_) => Self::OperatorStop,
+        }
+    }
 }
 
 /// How long one planned restart may spend draining. Copied, never global.
@@ -122,11 +220,13 @@ impl Default for DrainBudget {
     }
 }
 
-/// What one planned restart's drain did. `reason` is stamped on every attempt
-/// the drain had to force-settle; `force_settled` is the countable loss.
+/// What one stop's drain did. `reason` is stamped on every attempt the drain had
+/// to force-settle; `force_settled` is the countable loss.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RestartDrainReport {
-    /// The abort reason force-settled attempts carry (`planned_restart`).
+    /// Which stop this drain served, as observed ([`StopKind::classify`]).
+    pub stop: StopKind,
+    /// The abort reason force-settled attempts carry ([`StopKind::reason`]).
     pub reason: String,
     /// New attempt admissions are closed for the rest of this process.
     pub quiesced: bool,
@@ -146,10 +246,38 @@ pub struct RestartDrainReport {
 }
 
 impl RestartDrainReport {
-    /// The report as the durable restart record (`verdict` names the plan).
+    /// The settlement label of the stop this drain served, derived from the
+    /// observed stop — `planned_restart`, `server_shutdown` (an operator's stop)
+    /// or `crash` (an unobserved stop).
+    pub fn settlement(&self) -> &'static str {
+        self.stop.settlement()
+    }
+
+    /// Did the plan (or the person's stop) settle what the drain found?
+    ///
+    /// `incomplete` wins whenever attempts were still registered after the bounded
+    /// observation window: the process is about to exit with work whose fate it
+    /// could not observe, and the record must not call that a completed plan.
+    pub fn verdict(&self) -> &'static str {
+        if self.still_running > 0 {
+            "incomplete"
+        } else {
+            match self.stop {
+                StopKind::PlannedRestart => "planned",
+                StopKind::OperatorStop => "stopped",
+                StopKind::Unobserved => "unclear",
+            }
+        }
+    }
+
+    /// The report as the durable restart record (`verdict` names how the stop
+    /// completed, `settlement`/`stop` name which stop it was, `cause` is the
+    /// reason stamped on the attempts it had to settle).
     pub fn to_json(&self) -> Value {
         json!({
-            "verdict": "planned",
+            "verdict": self.verdict(),
+            "settlement": self.settlement(),
+            "stop": self.stop.as_str(),
             "cause": self.reason,
             "quiesced": self.quiesced,
             "runningAtStart": self.running_at_start,
@@ -192,9 +320,10 @@ fn wait_until(count: impl Fn() -> usize, deadline: Instant, poll: Duration) -> u
 /// `budget.settle_grace` for the cancelled loops to unwind. The report is
 /// recorded on the registry (`ActiveTurnRegistry::last_drain_report`) so the
 /// settlement of the restart is coordinator-visible, and returned.
-pub fn drain_for_planned_restart(
+pub fn drain_for_stop(
     registry: &Arc<ActiveTurnRegistry>,
     budget: DrainBudget,
+    stop: StopKind,
 ) -> RestartDrainReport {
     let started = Instant::now();
     registry.begin_quiesce();
@@ -207,21 +336,22 @@ pub fn drain_for_planned_restart(
 
     let mut force_settled = 0;
     if timed_out {
-        // Every attempt still registered at the deadline is force-settled by the
-        // planned restart, so count the registry rather than only the tokens this
-        // one cancel newly fired: a token cancelled earlier by any other stop keeps
-        // its first reason, and `cancel_all` would report `0` for it while the work
-        // still died. The count is the loss; the reason is the plan.
+        // Every attempt still registered at the deadline is force-settled by this
+        // stop, so count the registry rather than only the tokens this one cancel
+        // newly fired: a token cancelled earlier by any other stop keeps its first
+        // reason, and `cancel_all` would report `0` for it while the work still
+        // died. The count is the loss; the reason is the stop.
         let at_deadline = registry.active_count();
-        // Explicit cause naming the planned restart, never an opaque abort.
-        registry.cancel_all(PLANNED_RESTART);
+        // Explicit cause naming this stop, never an opaque abort.
+        registry.cancel_all(stop.reason());
         force_settled = at_deadline;
         let grace_end = Instant::now() + budget.settle_grace;
         remaining = wait_until(|| registry.active_count(), grace_end, budget.poll);
     }
 
     let report = RestartDrainReport {
-        reason: PLANNED_RESTART.to_owned(),
+        stop,
+        reason: stop.reason().to_owned(),
         quiesced,
         running_at_start,
         settled_quietly: running_at_start.saturating_sub(force_settled + remaining),
@@ -234,25 +364,33 @@ pub fn drain_for_planned_restart(
     report
 }
 
+/// [`drain_for_stop`] for a supervisor's planned restart.
+pub fn drain_for_planned_restart(
+    registry: &Arc<ActiveTurnRegistry>,
+    budget: DrainBudget,
+) -> RestartDrainReport {
+    drain_for_stop(registry, budget, StopKind::PlannedRestart)
+}
+
 /// Settle the attempts a bounded drain could not observe unwinding, through the
 /// drain's own accounting.
 ///
-/// `engine::serve` calls this between [`drain_for_planned_restart`] and stopping
-/// the process: the leftovers are the attempts whose registration guards were
-/// still held past the settle grace. They are cancelled with [`PLANNED_RESTART`]
-/// — never the opaque `server_shutdown` stop stamp that no report counts — and
+/// `engine::serve` calls this between [`drain_for_stop`] and stopping the process:
+/// the leftovers are the attempts whose registration guards were still held past
+/// the settle grace. They are cancelled with the reason of the stop that owns the
+/// drain ([`StopKind::reason`]) — never an opaque stamp that no report counts — and
 /// they stay counted in `force_settled` even when an earlier stop already fired
 /// their token (`cancel_all` reports `0` newly cancelled there, which is exactly
 /// how the loss used to disappear). The report is recorded again so the restart
 /// record carries the final `still_running`.
-pub fn settle_leftovers_as_planned_restart(
+pub fn settle_leftovers_for_stop(
     registry: &Arc<ActiveTurnRegistry>,
     mut report: RestartDrainReport,
     settle_grace: Duration,
 ) -> RestartDrainReport {
     let started = Instant::now();
     let registered = registry.active_count();
-    registry.cancel_all(PLANNED_RESTART);
+    registry.cancel_all(report.stop.reason());
     let remaining = if registered == 0 {
         0
     } else {
@@ -363,6 +501,7 @@ mod tests {
         assert_eq!(report.force_settled, 1, "{report:?}");
         assert_eq!(report.settled_quietly, 0, "{report:?}");
         assert!(report.quiesced, "{report:?}");
+        assert_eq!(report.stop, StopKind::PlannedRestart);
         assert_eq!(report.reason, PLANNED_RESTART);
 
         // (b) the settlement reason names the planned restart, end to end.
@@ -493,8 +632,7 @@ mod tests {
         );
         assert_eq!(report.force_settled, 1, "{report:?}");
 
-        let report =
-            settle_leftovers_as_planned_restart(&registry, report, Duration::from_millis(10));
+        let report = settle_leftovers_for_stop(&registry, report, Duration::from_millis(10));
         assert_eq!(
             report.force_settled, 1,
             "counted once, not twice: {report:?}"
@@ -507,7 +645,11 @@ mod tests {
             "the leftover is named by the plan, not by an opaque stop stamp"
         );
         let durable = registry.last_drain_report().unwrap();
-        assert_eq!(durable["verdict"], json!("planned"));
+        // A leftover the drain could not observe settling is not a completed
+        // plan: the verdict is derived from `stillRunning`, never a constant.
+        assert_eq!(durable["verdict"], json!("incomplete"));
+        assert_eq!(durable["settlement"], json!("planned_restart"));
+        assert_eq!(durable["stop"], json!("planned_restart"));
         assert_eq!(durable["cause"], json!(PLANNED_RESTART));
         assert_eq!(durable["forceSettled"], json!(1));
         assert_eq!(durable["stillRunning"], json!(1));
@@ -532,8 +674,7 @@ mod tests {
             report.force_settled, 1,
             "a stop that fired the token first must not hide the loss: {report:?}"
         );
-        let report =
-            settle_leftovers_as_planned_restart(&earlier, report, Duration::from_millis(10));
+        let report = settle_leftovers_for_stop(&earlier, report, Duration::from_millis(10));
         assert_eq!(report.force_settled, 1, "{report:?}");
         assert_eq!(report.still_running, 1, "{report:?}");
         drop(held);
@@ -550,6 +691,110 @@ mod tests {
         assert!(!settles_through_the_drain(PLANNED_RESTART));
         assert!(!settles_through_the_drain("worker_lease_lost"));
         assert!(!settles_through_the_drain("control_shutdown"));
+    }
+
+    /// The drain runs for every stop, so the label it publishes says which stop it
+    /// served — derived from the recorded evidence, never a constant.
+    #[test]
+    fn the_stop_is_derived_from_the_evidence_not_assumed() {
+        // A supervisor stops the engine it owns to replace it.
+        assert_eq!(
+            StopKind::classify(Some(libc::SIGTERM), Some("server_shutdown"), true),
+            StopKind::PlannedRestart
+        );
+        // The same SIGTERM with nothing supervising this process: no successor is
+        // replacing it, so nobody planned a restart.
+        assert_eq!(
+            StopKind::classify(Some(libc::SIGTERM), Some("server_shutdown"), false),
+            StopKind::OperatorStop
+        );
+        // A person interrupted a foreground engine: a supervisor never sends this.
+        assert_eq!(
+            StopKind::classify(Some(libc::SIGINT), Some("server_shutdown"), true),
+            StopKind::OperatorStop
+        );
+        // An explicit control-surface stop request (its reason is the caller's).
+        assert_eq!(
+            StopKind::classify(None, Some("control_shutdown"), true),
+            StopKind::OperatorStop
+        );
+        // Nothing ever asked: the serving loop just ended.
+        assert_eq!(StopKind::classify(None, None, true), StopKind::Unobserved);
+
+        // Every kind names itself and the reason it stamps, and no kind claims a
+        // planned restart it did not observe.
+        assert_eq!(StopKind::PlannedRestart.settlement(), "planned_restart");
+        assert_eq!(StopKind::OperatorStop.settlement(), "server_shutdown");
+        assert_eq!(StopKind::Unobserved.settlement(), "crash");
+        assert_eq!(StopKind::PlannedRestart.reason(), PLANNED_RESTART);
+        assert_eq!(StopKind::OperatorStop.reason(), PLANNED_RESTART_STOP);
+        assert_eq!(StopKind::Unobserved.reason(), PLANNED_RESTART_STOP);
+        assert_ne!(StopKind::OperatorStop.reason(), PLANNED_RESTART);
+        // Both stamps are rows of the one abort table, so a person's stop settles
+        // as an interrupted attempt rather than as an unregistered reason.
+        for kind in [
+            StopKind::PlannedRestart,
+            StopKind::OperatorStop,
+            StopKind::Unobserved,
+        ] {
+            assert!(
+                !crate::engine::abort::abort_cause(kind.reason()).unregistered,
+                "{kind:?} stamps an unregistered reason"
+            );
+        }
+    }
+
+    /// An operator's stop drains through the same bounded path, counts the loss,
+    /// and settles it under its own name: the attempt is stamped
+    /// `server_shutdown`, never `planned_restart`, and the record says so.
+    #[test]
+    fn an_operator_stop_settles_under_its_own_name() {
+        let registry = ActiveTurnRegistry::new();
+        let cancel = CancelToken::new();
+        let guard = registry
+            .register(registration("task-operator-stop", &cancel))
+            .unwrap();
+        let report = drain_for_stop(
+            &registry,
+            DrainBudget::with_max_wait_s(0.05).with_poll_s(0.01),
+            StopKind::OperatorStop,
+        );
+        assert!(report.timed_out, "{report:?}");
+        assert_eq!(report.force_settled, 1, "{report:?}");
+        assert_eq!(report.reason, PLANNED_RESTART_STOP);
+        assert_eq!(
+            cancel.reason().as_deref(),
+            Some(PLANNED_RESTART_STOP),
+            "a person's stop must not be stamped as a planned restart"
+        );
+        assert_ne!(cancel.reason().as_deref(), Some(PLANNED_RESTART));
+        let report = settle_leftovers_for_stop(&registry, report, Duration::from_millis(10));
+        assert_eq!(report.still_running, 1, "{report:?}");
+        let durable = registry.last_drain_report().unwrap();
+        assert_eq!(durable["settlement"], json!("server_shutdown"));
+        assert_eq!(durable["stop"], json!("operator_stop"));
+        assert_eq!(durable["cause"], json!(PLANNED_RESTART_STOP));
+        assert_eq!(durable["verdict"], json!("incomplete"));
+        drop(guard);
+        assert_eq!(registry.active_count(), 0);
+    }
+
+    /// Nothing left to unwind is a completed stop of its own kind: an unobserved
+    /// stop is `crash`/`unclear`, never a planned restart.
+    #[test]
+    fn an_unobserved_stop_is_never_labelled_a_planned_restart() {
+        let registry = ActiveTurnRegistry::new();
+        let report = drain_for_stop(
+            &registry,
+            DrainBudget::with_max_wait_s(0.1),
+            StopKind::Unobserved,
+        );
+        assert_eq!(report.still_running, 0, "{report:?}");
+        assert_eq!(report.verdict(), "unclear");
+        let durable = registry.last_drain_report().unwrap();
+        assert_eq!(durable["settlement"], json!("crash"));
+        assert_eq!(durable["stop"], json!("unobserved"));
+        assert_ne!(durable["settlement"], json!("planned_restart"));
     }
 
     /// The budget is clamped so a restart can never block indefinitely.

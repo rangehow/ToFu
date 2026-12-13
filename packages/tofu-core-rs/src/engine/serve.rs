@@ -1443,19 +1443,32 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     // MCP host, close command control server, publish/clean state & control
     // files, close storage, then release lease fd.
     //
-    // Drain-before-restart: a planned restart quiesces admission (the successor
-    // owns new attempts), gives in-flight attempts a bounded window to settle,
-    // then force-settles the remainder with the explicit `planned_restart`
-    // cause, so an in-flight attempt's settlement names the plan instead of
-    // reading as an arbitrary cancellation, and the loss is countable.
+    // Drain-before-restart: a stop quiesces admission (the successor owns new
+    // attempts), gives in-flight attempts a bounded window to settle, then
+    // force-settles the remainder with the explicit cause of the stop it observed
+    // (`planned_restart` only when a supervisor is replacing this process), so an
+    // in-flight attempt's settlement names that stop instead of reading as an
+    // arbitrary cancellation, and the loss is countable.
     let budget = crate::engine::restart_drain::DrainBudget::from_env();
-    let drain = crate::engine::restart_drain::drain_for_planned_restart(&registry, budget);
+    // Which stop this is, from the evidence this process recorded — never
+    // assumed. The drain runs for every stop path, so a constant label made a
+    // person's Ctrl-C and a loop that just ended read as a planned restart in the
+    // restart record and in the settlement of every attempt they killed.
+    let stop = crate::engine::restart_drain::StopKind::classify(
+        signals::stop_signal(),
+        shutdown_reason
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_deref(),
+        config.manager_fd.is_some(),
+    );
+    let drain = crate::engine::restart_drain::drain_for_stop(&registry, budget, stop);
     // Attempts whose loops outlived even the drain's settle grace are settled
-    // through the drain's own accounting, not by an opaque `server_shutdown`
-    // cancel: they keep the `planned_restart` name and stay counted in
-    // `forceSettled`, and the recorded report is rewritten with what remains.
+    // through the drain's own accounting, not by an opaque cancel: they keep the
+    // name of the stop they belong to and stay counted in `forceSettled`, and the
+    // recorded report is rewritten with what remains.
     let drain = if drain.still_running > 0 {
-        crate::engine::restart_drain::settle_leftovers_as_planned_restart(
+        crate::engine::restart_drain::settle_leftovers_for_stop(
             &registry,
             drain,
             budget.settle_grace,
@@ -1464,7 +1477,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         drain
     };
     eprintln!(
-        "tofu-engine serve: planned restart drain reason={} quiesced={} runningAtStart={} settledQuietly={} forceSettled={} stillRunning={} timedOut={} waitedMs={}",
+        "tofu-engine serve: {} drain settlement={} verdict={} reason={} quiesced={} runningAtStart={} settledQuietly={} forceSettled={} stillRunning={} timedOut={} waitedMs={}",
+        drain.stop.noun(),
+        drain.settlement(),
+        drain.verdict(),
         drain.reason,
         drain.quiesced,
         drain.running_at_start,
@@ -1474,7 +1490,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         drain.timed_out,
         drain.waited_ms
     );
-    handler.swarms.cancel_all("server_shutdown");
+    // Swarms belong to the same stop the drain served: they are cancelled with its
+    // reason instead of a constant, and after the bounded drain instead of before
+    // it.
+    handler.swarms.cancel_all(drain.reason.as_str());
     for handle in worker_threads {
         let _ = handle.join();
     }

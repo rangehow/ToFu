@@ -152,8 +152,8 @@ fn sanitize_slug(raw: &str, fallback: &str) -> String {
 
 fn annual_price_estimate(tier: CommercialTier, seats: u32) -> (u64, u64) {
     match tier {
-        CommercialTier::Community => (0, 0),
-        CommercialTier::Pro => (199, 799),
+        CommercialTier::SelfHosted | CommercialTier::Community => (0, 0),
+        CommercialTier::Pro => (99, 199),
         CommercialTier::Lab => {
             let extra = seats.saturating_sub(25) as u64;
             (2_900 + extra * 89, 19_800 + extra * 590)
@@ -261,7 +261,7 @@ impl LicenseStore {
                     CommercialTier::Pro => active_pro += 1,
                     CommercialTier::Lab => active_lab += 1,
                     CommercialTier::Enterprise => active_enterprise += 1,
-                    CommercialTier::Community => {}
+                    CommercialTier::SelfHosted | CommercialTier::Community => {}
                 }
             }
         }
@@ -334,9 +334,12 @@ impl LicenseStore {
         req: AdminMintRequest,
         now_unix: u64,
     ) -> Result<AdminMintResult, AdminError> {
-        if req.tier == CommercialTier::Community {
+        if matches!(
+            req.tier,
+            CommercialTier::SelfHosted | CommercialTier::Community
+        ) {
             return Err(AdminError::InvalidInput(
-                "cannot mint a commercial token for Community tier".to_owned(),
+                "cannot mint a commercial token for Community or Self-Hosted tier".to_owned(),
             ));
         }
         let count = req.count.unwrap_or(1);
@@ -561,8 +564,8 @@ mod tests {
         let ov = store.admin_overview(1_700_000_040).expect("overview");
         assert_eq!(ov.stats.total_issued, 2);
         assert_eq!(ov.stats.active_pro, 2);
-        assert_eq!(ov.stats.estimated_arr_usd, 398);
-        assert_eq!(ov.stats.estimated_arr_cny, 1598);
+        assert_eq!(ov.stats.estimated_arr_usd, 198);
+        assert_eq!(ov.stats.estimated_arr_cny, 398);
         let serialized = serde_json::to_string(&ov).expect("json");
         assert!(!serialized.contains("private_pkcs8"));
 

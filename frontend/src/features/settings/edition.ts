@@ -34,6 +34,7 @@ const FEATURE_LABELS = [
 ] as const;
 
 const TIER_NAMES = {
+  self_hosted: 'settings.editionTierSelfHosted',
   community: 'settings.editionTierCommunity',
   pro: 'settings.editionTierPro',
   lab: 'settings.editionTierLab',
@@ -41,6 +42,7 @@ const TIER_NAMES = {
 } as const;
 
 const STATUS_LABELS = {
+  self_hosted: ['active', 'settings.editionStatusSelfHosted'],
   community_default: ['default', 'settings.editionStatusCommunity'],
   active: ['active', 'settings.editionStatusActive'],
   grace_period: ['grace', 'settings.editionStatusGrace'],
@@ -237,7 +239,7 @@ export function createEditionPanelController(
       name.append(node('h4', 'ed-plan-name', tierName(plan.tier)));
       if (isCurrent) name.append(node('span', 'ed-plan-pill', t('settings.editionBadgeCurrent')));
       detail.append(name);
-      if (plan.tier !== 'enterprise') {
+      if (plan.tier !== 'enterprise' && plan.tier !== 'self_hosted') {
         detail.append(node('p', 'ed-plan-note', t(descriptions[plan.tier])));
       }
       const capacity = [t('settings.editionPlanDevices', {

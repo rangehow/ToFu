@@ -1,62 +1,64 @@
-# ToFu Studio 零代码上线与收款运营手册
+# ToFu Studio 中国市场上线与商业化运营手册（ToC + ToB）
 
-这是一份**完全不需要写代码、也不需要敲发码命令**的操作手册。所有商业基础设施都已内置到仓库中，按下面 4 步点鼠标即可开卖。
-
----
-
-## 第 1 步：打开你专属的「零代码商业运营后台」（30 秒）
-
-1. 启动本地 ToFu Studio，浏览器打开：**`http://localhost:15000/admin`**
-2. 在页面下方的 **「ToFu Studio 零代码发码与上线控制台」** 中，点一下黄铜按钮：**「一键初始化 Ed25519 签名密钥」**。
-3. **立即做一件事：** 把本地生成的 `data/licensing/issuer_key.json` 复制到你的加密云盘或 U 盘冷备份（丢了私钥就无法用同一把密钥继续签发）。
-4. 以后收到任何客户付款，直接在这个页面选套餐预设 → 点「立即签发离线授权码」→ 点「复制中文微信发货话术」粘贴发给客户即可！
+所有离线授权、发码与收款前置能力均已内置在纯 Rust 后端与 `/admin` 控制台。**源码自建默认就是「自建完整版」（无功能锁、不限设备）**；对外商业发行包通过注入 `TOFU_LICENSE_PUBLIC_KEYS` 开启授权校验。
 
 ---
 
-## 第 2 步：零费用自动上线双语官网与课题组采购页（2 分钟）
+## 第 1 步：初始化签发密钥（30 秒，不影响本机自建完整版）
 
-仓库已经内置了 `.github/workflows/deploy-site.yml` 自动发布流水线，**完全免费、无需买服务器**：
-
-### 方式 A：GitHub Pages（最简单，点 3 下鼠标）
-1. 推送代码到 GitHub 后，打开仓库网页 → 点击顶部 **Settings** → 左侧 **Pages**。
-2. 在 **Build and deployment → Source** 下拉菜单选择 **`GitHub Actions`**。
-3. 顶部点 **Actions** → 选中 **Deploy ToFu Studio Website** → 点 **Run workflow**。
-4. 约 30 秒后，你的双语官网与课题组采购页就会自动上线：
-   - 主站：`https://rangehow.github.io/ToFu/`
-   - 1 页可打印课题组采购说明书：`https://rangehow.github.io/ToFu/lab-brief.html`
-   - （有自己域名的话，在 Pages 的 Custom domain 填入 `tofu.studio` 即可自动配好 HTTPS）
-
-### 方式 B：Cloudflare Pages / Vercel（国内访问更快，同样 $0/月）
-1. 打开 Cloudflare Dashboard → **Workers & Pages** → **Create** → **Pages** → 连接你的 GitHub 仓库。
-2. **Build output directory** 填 `site`，**Build command** 留空，点击 **Save and Deploy** 即可（仓库已配好 `site/wrangler.toml` 与 `site/vercel.json`）。
+1. 启动本地 ToFu，浏览器打开：**`http://localhost:15000/admin`**
+2. 在 **「ToFu Studio 零代码发码与上线控制台」** 中点击 **「一键初始化 Ed25519 签名密钥」**。
+3. **立刻冷备份私钥：** 把本地生成的 `data/licensing/issuer_key.json` 加密备份到 U 盘或私密网盘（严禁提交到 Git）。
+4. 复制控制台显示的 **公钥（`TOFU_LICENSE_PUBLIC_KEYS`）**——仅在对外发布的商业桌面包 / Docker 商业镜像里配置该公钥；你本机未配置该环境变量时，始终保持 **「自建完整版」**。
 
 ---
 
-## 第 3 步：接通国内外自动收款（10 分钟）
+## 第 2 步：上线双语官网与 1 页高校采购说明书（2 分钟，$0/月）
 
-### 国内用户（早鸟 Pro ¥799/年 · 月付 ¥129 · 24 小时自动发货）
-1. 在 **爱发电 (afdian.com)** 或 **面包多** 注册创作者账号，创建「ToFu Studio Pro 早鸟年卡 ¥799」商品，发货方式选「卡密/兑换码自动发货」。
-2. 打开你本地的 `http://localhost:15000/admin` → 选择预设「Pro 早鸟年卡」→ 批量数量填 **`50`** → 点「立即签发离线授权码」→ 点 **「导出 CSV 码池」**。
-3. 把 CSV 里的授权码粘贴进爱发电卡密池——以后你睡觉时客户下单也会自动收到正版 Ed25519 离线授权码！
-
-### 海外用户（Pro $199/年 · $29/月）
-1. 注册 **Creem.io** 或 **Paddle**（MoR 代理全球税务，支持个人开发者提现），创建 `ToFu Studio Pro ($199/yr)` 结账链接。
-2. 把结账链接贴到 `site/index.html` 的「Claim Pro / Early Bird」按钮即可收全球信用卡/Apple Pay。
-
-### 高校课题组大单（Research Lab ¥19,800/年 · $2,900/年）
-1. 打开你的官网 `lab-brief.html`，点右上角「打印 / 另存为 PDF」，得到一份高质感 1 页中文/英文采购说明书。
-2. 在 `/admin` 点「课题组 14 天试用」预设一键生成 25 席试用码，连同 PDF 一起发给导师/实验室博士生——实测通过后按报价单签年单！
+- **国内首选 Cloudflare Pages / Vercel（免备案、国内打开快，免费额度充足）：**
+  连接 GitHub 仓库 → **Build output directory** 填 `site` → **Build command** 留空（已内置 `site/wrangler.toml` 与 `site/vercel.json`）。
+- **GitHub Pages（点 3 下鼠标）：**
+  仓库 **Settings → Pages → Source** 选 **`GitHub Actions`** → 运行 Deploy workflow，即上线：
+  - 产品首页：`https://rangehow.github.io/ToFu/`
+  - 高校课题组 1 页采购说明书：`https://rangehow.github.io/ToFu/lab-brief.html`
 
 ---
 
-## 第 4 步：高校课题组或自有云主机一键带 HTTPS 部署
+## 第 3 步：中国 ToC 怎么卖（冲刺加油包破冰 + 省心年卡留存）
 
-如果客户或你自己需要把 ToFu Studio 部署到一台 Linux 服务器（自带自动申请 Let's Encrypt HTTPS 证书）：
+国内个人用户不爱为“还要自己折腾 API Key 的高价年费”买单，但非常愿意为 **“立刻搞定眼前任务”** 和 **“免折腾微信直连电脑”** 付费：
+
+1. **破冰引流款：按需冲刺加油包（¥19 体验 / ¥49 论文冲刺 / ¥199 深度交付）**
+   - 直接依托仓库内置钱包与兑换码体系（`packages/tofu-business-domains/`），让硕博生和职场用户免配 API Key、60 秒跑通第一篇论文体检 / 双栏 PDF 精译 / 答辩 PPT。
+2. **核心复购款：个人省心版 Pro（¥39/月 · ¥299/年 · 早鸟 ¥199/年 · 学生认证 ¥99/年）**
+   - 卖的是 **官方一键桌面端自动更新 + 免公网服务器微信/企微/飞书云中继 + 多机加密穿透（5 台）+ 年度顶会/汇报模板库**，且支持自带国内 Coding Plan（DeepSeek/Kimi/GLM）与海外订阅零加价聚合。
+   - 自动化发货：在 `/admin` 选择 **「Pro 早鸟年卡（¥199）」** → 批量签发 `50` 个 → **「导出 CSV 码池」** → 导入 **爱发电 / 微信小店 / 发卡平台** 实现 24 小时无人值守自动发码。
+3. **海外收款（同步覆盖）：** 注册 **Creem.io** 或 **Paddle**（MoR 代理全球税），上架 `$19/mo`、`$149/yr`（Early Bird `$99/yr`）。
+
+---
+
+## 第 4 步：中国 ToB 怎么卖（高校课题组直采 → 政企私有化 Overlay）
+
+### 梯队一：高校课题组 / 重点实验室 / 医院科研科（最易出单，首年核心现金流）
+- **标准年包 ¥19,800/年（25 席 · 折合 ¥66/人/月）** / 院系版 ¥49,800/年（100 席），精准卡在高校课题组 **免招投标小额直采红线** 内，走科研经费/技术服务费直接报销。
+- **成单打法（3 步）：**
+  1. 先让硕博生用免费/学生版在组会展示 **双栏保版式精译 + 0 幻觉引文/数值体检 + 答辩 Morph PPT**；
+  2. 打开 `site/lab-brief.html` 导出 **1 页中文科研经费采购说明书 PDF** 发给导师（PI）；
+  3. 在 `/admin` 点 **「课题组 14 天试用」** 一键签发 25 席断网离线试用码，部署在实验室现有 Linux/GPU 服务器实测通过后签年单、开增值税专票。
+
+### 梯队二：研发团队 / 投研咨询 / 政企私有化（高客单价）
+- **团队私有版 ¥58,000/年起** · **企业定制 Overlay ¥12万–¥30万/项目起**。
+- **核心杀手锏：** 纯 Rust 单二进制、**零 Python/Conda 环境依赖**（极易过内网与国产信创 Linux 验收）、原生 **企业微信 / 飞书** 派活入口、多用户 PostgreSQL 审计，以及基于 `tofu.bundles` 的无侵入私有插件包（SSO、内网网关、私有知识库）。
+
+---
+
+## 第 5 步：课题组 / 团队一键带 HTTPS 私有部署
 
 ```bash
-# 1. 从 /admin ->「零代码上线与部署」复制 .env 到 deploy/.env
-# 2. 一行命令启动（自动反代 + 自动 HTTPS）
+# 1. 在 /admin ->「零代码上线与部署」复制 .env 到 deploy/.env
+#    （对外商业部署填入 TOFU_LICENSE_PUBLIC_KEYS；纯内网自建留空即可）
+# 2. 一行命令启动（自动反代 + 自动 Let's Encrypt HTTPS）
 docker compose -f deploy/docker-compose.commercial.yml up -d
 ```
 
-启动后即可通过 `https://<你的域名>` 访问 ToFu Studio，通过 `https://<你的域名>/admin` 打开商业后台，通过 `https://<你的域名>/site/` 访问营销官网。
+启动后即可通过 `https://<你的域名>` 访问 ToFu 工作台，通过 `https://<你的域名>/admin` 打开商业控制台，通过 `https://<你的域名>/site/` 访问产品官网。

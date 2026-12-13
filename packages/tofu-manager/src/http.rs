@@ -242,9 +242,65 @@ impl RestartQuiesceBudget {
         }
     }
 
+    /// The budget for a door whose requester already has its answer
+    /// (`/restart-deferred` hands out its `202` before it waits), so there is no
+    /// caller patience to stay inside and nothing may be silently shortened: the
+    /// request *is* the budget.
+    ///
+    /// A non-finite or negative request is still `0`: a nonsense number is not a
+    /// licence to hold forever.
+    pub fn unclamped(requested_s: f64) -> Self {
+        let requested_s = if requested_s.is_finite() {
+            requested_s.max(0.0)
+        } else {
+            0.0
+        };
+        Self {
+            requested_s,
+            effective_s: requested_s,
+        }
+    }
+
     /// The ceiling shortened the owner's request, so the record must say so.
     pub fn clamped(&self) -> bool {
         self.effective_s < self.requested_s
+    }
+}
+
+/// Which door is asking, because the two doors answer to different callers.
+///
+/// The *rule* is one rule ([`restart_quiescence_at_door`], fed by the single
+/// observation [`Server::observe_worker_live_attempts`]); only the budget policy
+/// and what a deliberately skipped wait means differ, and both differences are
+/// recorded rather than assumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartTriggerDoor {
+    /// `POST /restart`: the requester is blocked on the answer, so the hold is
+    /// clamped below the callers' patience
+    /// ([`RESTART_QUIESCE_CEILING_MAX_WAIT_S`]) and a `0` budget means the owner
+    /// disabled the hold.
+    Blocking,
+    /// `POST /restart-deferred`: the requester already holds its `202`, so the hold
+    /// is bounded only by its own budget (never clamped — an unspent budget costs
+    /// the requester nothing) and a `0` budget is a *deliberate skip* that still
+    /// owes one observation and a record saying it did not look for settlement.
+    Deferred,
+}
+
+impl RestartTriggerDoor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocking => "blocking",
+            Self::Deferred => "deferred",
+        }
+    }
+
+    /// The budget this door may spend on the hold it was asked for.
+    fn budget(self, requested_s: f64) -> RestartQuiesceBudget {
+        match self {
+            Self::Blocking => RestartQuiesceBudget::for_request(requested_s),
+            Self::Deferred => RestartQuiesceBudget::unclamped(requested_s),
+        }
     }
 }
 
@@ -392,17 +448,32 @@ pub enum RestartProbe {
 /// different, named outcomes — never silence.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RestartTriggerDecision {
+    /// Which door asked, and therefore which of its budgets and skip rules apply
+    /// ([`RestartTriggerDoor`]).
+    pub door: RestartTriggerDoor,
     /// Why the restart was requested (`source`, e.g. `release-server`).
     pub cause: String,
     /// Who requested it (the same `source` string the restart record carries).
     pub actor: String,
     /// `disabled` | `not-serving` | `quiet-now` | `quiet` | `deadline` |
-    /// `deadline-unobserved` | `engine-not-ready`.
+    /// `deadline-unobserved` | `engine-not-ready` | `unobserved` | `not-waited`.
     ///
     /// `deadline-unobserved` is the failing-closed release: the gate held for its
     /// whole budget without ever reading the engine, so it proceeded on the
     /// admission that the worker was never *observed* quiet — never as
     /// `quiet-now`.
+    ///
+    /// `unobserved` is the same admission made *without* holding: the deferred
+    /// door has nobody waiting on the answer, so an engine it cannot read is named
+    /// on the spot (`settlement=engine_unobservable_restart_proceeded`) instead of
+    /// burning an hour of budget to end up in the same place. It is never `quiet`:
+    /// an unreadable engine is the incident, not a clearance.
+    ///
+    /// `not-waited` is the deferred door's deliberate skip: its budget was `0`
+    /// (the `application-restart` default), so it took the one observation it still
+    /// owes, recorded it, and says `observed:false` with the reason — so "we did
+    /// not look for settlement" is never mistakable for "we looked and it was
+    /// clear".
     ///
     /// `engine-not-ready` is the shortening release for an engine whose own record
     /// says it has not begun serving (`state == "starting"`/`"booting"`, published
@@ -441,12 +512,40 @@ pub struct RestartTriggerDecision {
     pub engine_record_at_release: Option<EngineRecordState>,
     /// Worker observations made.
     pub probes: usize,
+    /// The release rests on evidence about the worker: the engine was read (its
+    /// zero, its count, or its record), or the worker lock said there is no worker
+    /// to discard.
+    ///
+    /// `false` is the admitted absence of evidence — the deferred door's skipped
+    /// wait ([`Self::observed_skip_reason`]) — and it is a different fact from
+    /// `true` with `in_flight_at_start == 0`.
+    pub observed: bool,
+    /// Why the gate proceeded without observing settlement, when it deliberately
+    /// skipped its wait. `None` whenever [`Self::observed`] is `true`.
+    pub observed_skip_reason: Option<String>,
 }
 
 impl RestartTriggerDecision {
     /// The restart proceeds in every outcome: the hold is bounded, never fatal.
     pub fn proceeds(&self) -> bool {
         true
+    }
+
+    /// The gate observed that there is nothing left to settle: the engine said
+    /// zero, there was no serving worker, or the engine's own record said this
+    /// incarnation has not begun serving.
+    ///
+    /// Everything else — a count still in flight at the deadline, an engine that
+    /// could not be read, a wait that was deliberately skipped — is *not* a
+    /// clearance, and the deferred door's caller uses this to decide whether a
+    /// non-application source still has to be cancelled. The three states are kept
+    /// apart on purpose: `quiet` is evidence, `deadline`/`unobserved`/`not-waited`
+    /// are admissions, and `engine-not-ready` is a record-backed nothing.
+    pub fn settles_quietly(&self) -> bool {
+        matches!(
+            self.outcome.as_str(),
+            "quiet" | "quiet-now" | "not-serving" | "engine-not-ready"
+        )
     }
 
     /// The settlement this restart settles with, derived from what the gate
@@ -459,6 +558,12 @@ impl RestartTriggerDecision {
     ///   not begun serving (`starting`/`booting`), so it had published no attempt
     ///   for the restart to discard or for the drain to settle;
     /// * `hold_disabled` — the owner set the hold budget to `0`;
+    /// * `engine_unobservable_restart_proceeded` — the deferred door could not read
+    ///   the engine and proceeded anyway, on the record, because the requester was
+    ///   already answered; the restart went ahead **without evidence**;
+    /// * `planned_restart_without_waiting` — the deferred door's budget was `0` and
+    ///   it deliberately did not wait for settlement (one observation taken, and
+    ///   `observed:false` says so);
     /// * `planned_restart` — the engine was read: it reported zero (the restart
     ///   had nothing to wait for) or a count the drain will force-settle.
     pub fn settlement(&self) -> &'static str {
@@ -467,6 +572,8 @@ impl RestartTriggerDecision {
             "engine-not-ready" => "engine_booting_nothing_to_settle",
             "disabled" => "hold_disabled",
             "deadline-unobserved" => "planned_restart_engine_unobserved",
+            "unobserved" => "engine_unobservable_restart_proceeded",
+            "not-waited" => "planned_restart_without_waiting",
             _ => "planned_restart",
         }
     }
@@ -476,7 +583,10 @@ impl RestartTriggerDecision {
     /// A count is a measurement and is never invented: when the engine published
     /// no count but its own record said it had not begun serving, the record says
     /// `"not-ready"` instead of the `unknown` it would otherwise print, and
-    /// `engineRecordState` carries the record's literal state next to it.
+    /// `engineRecordState` carries the record's literal state next to it. When the
+    /// gate *named* the unobservable engine as its outcome (`unobserved`), the
+    /// record prints the literal `"unknown"` rather than falling back to `null`, so
+    /// the restart that went ahead without evidence carries the word for it.
     fn engine_repr(&self, at_release: bool) -> Value {
         let count = if at_release {
             self.engine_at_release
@@ -486,22 +596,25 @@ impl RestartTriggerDecision {
         match count {
             Some(count) => json!(count),
             None if self.outcome == "engine-not-ready" => json!("not-ready"),
+            None if self.outcome == "unobserved" => json!("unknown"),
             None => Value::Null,
         }
     }
 
-    /// The JSON record attached to the restart result (`triggerQuiesce`).
+    /// The JSON record attached to the restart result (`triggerQuiesce`) and to the
+    /// deferred door's `[audit]` line.
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut record = json!({
+            "door": self.door.as_str(),
             "cause": self.cause,
             "actor": self.actor,
             "outcome": self.outcome,
+            "observed": self.observed,
+            "observedSkipReason": self.observed_skip_reason,
             "deferred": self.deferred,
             "waitedS": (self.waited_s * 1000.0).round() / 1000.0,
             "maxWaitS": self.max_wait_s,
-            "maxWaitCeilingS": RESTART_QUIESCE_CEILING_MAX_WAIT_S,
             "maxWaitClampedFromS": self.max_wait_clamped_from,
-            "callerPatienceS": RESTART_QUIESCE_CALLER_PATIENCE_S,
             "inFlightAtStart": self.in_flight_at_start,
             "inFlightAtRelease": self.in_flight_at_release,
             "frontDoorAtStart": self.front_door_at_start,
@@ -511,7 +624,30 @@ impl RestartTriggerDecision {
             "engineRecordState": self.engine_record_at_release.map(EngineRecordState::as_str),
             "probes": self.probes,
             "settlement": self.settlement(),
-        })
+        });
+        // The ceiling and the callers' patience are the *blocking* door's facts.
+        // Printing them on a deferred record that spent 3600 s would be a
+        // contradiction on its face, so each door names only its own bounds.
+        if let Some(object) = record.as_object_mut() {
+            match self.door {
+                RestartTriggerDoor::Blocking => {
+                    object.insert(
+                        "maxWaitCeilingS".into(),
+                        json!(RESTART_QUIESCE_CEILING_MAX_WAIT_S),
+                    );
+                    object.insert(
+                        "callerPatienceS".into(),
+                        json!(RESTART_QUIESCE_CALLER_PATIENCE_S),
+                    );
+                }
+                RestartTriggerDoor::Deferred => {
+                    // The requester already has its `202`: nobody is waiting, so
+                    // there is no patience to clamp the hold to.
+                    object.insert("requesterAnswered".into(), json!(true));
+                }
+            }
+        }
+        record
     }
 
     /// The one-line record written to the supervisor log and the journal.
@@ -526,10 +662,13 @@ impl RestartTriggerDecision {
             None => "unknown".to_owned(),
         };
         format!(
-            "cause={} actor={} outcome={} frontDoor={} engine={} engineAtRelease={} engineRecordState={} inFlightAtStart={} inFlightAtRelease={} waitedS={:.1} heldForS={:.1} maxWaitS={:.1} maxWaitClampedFromS={} maxWaitCeilingS={:.1} settlement={}",
+            "door={} cause={} actor={} outcome={} observed={} observedSkipReason={} frontDoor={} engine={} engineAtRelease={} engineRecordState={} inFlightAtStart={} inFlightAtRelease={} waitedS={:.1} heldForS={:.1} maxWaitS={:.1} maxWaitClampedFromS={} maxWaitCeilingS={} settlement={}",
+            self.door.as_str(),
             self.cause,
             self.actor,
             self.outcome,
+            self.observed,
+            self.observed_skip_reason.as_deref().unwrap_or("none"),
             count(self.front_door_at_start),
             engine(self.engine_at_start),
             engine(self.engine_at_release),
@@ -545,7 +684,14 @@ impl RestartTriggerDecision {
                 Some(requested) => format!("{requested:.1}"),
                 None => "none".to_owned(),
             },
-            RESTART_QUIESCE_CEILING_MAX_WAIT_S,
+            // Only the blocking door has a ceiling: the deferred door's requester
+            // already has its answer, so `none` is the truthful word here.
+            match self.door {
+                RestartTriggerDoor::Blocking => {
+                    format!("{RESTART_QUIESCE_CEILING_MAX_WAIT_S:.1}")
+                }
+                RestartTriggerDoor::Deferred => "none".to_owned(),
+            },
             self.settlement()
         )
     }
@@ -585,6 +731,69 @@ pub fn await_restart_quiescence<F>(
     actor: &str,
     max_wait_s: f64,
     poll: std::time::Duration,
+    observe: F,
+) -> RestartTriggerDecision
+where
+    F: FnMut() -> RestartProbe,
+{
+    restart_quiescence_at_door(
+        RestartTriggerDoor::Blocking,
+        cause,
+        actor,
+        max_wait_s,
+        poll,
+        observe,
+    )
+}
+
+/// The `/restart-deferred` door's hold: the same rule and the same observation as
+/// [`await_restart_quiescence`], with the two differences its caller forces.
+///
+/// The deferred requester **already holds its `202`** — the supervisor answers
+/// "accepted, waits for quiescence" and restarts from a background thread — so:
+///
+/// * the budget is *not* clamped to the callers' patience
+///   ([`RestartQuiesceBudget::unclamped`]): there is no `curl -m 600` to outlive,
+///   and `DEFER_QUIESCE_DEFAULT_MAX_WAIT_S` (`3600`) keeps its meaning;
+/// * a `0` budget is a *deliberate skip*, not a disabled hold: it still costs one
+///   observation and records [`RestartTriggerDecision::observed`]`= false` with a
+///   reason ([`RestartTriggerDecision::observed_skip_reason`]), so "we did not look
+///   for settlement" can never be read as "we looked and it was clear";
+/// * an engine that cannot be read is named on the spot (`outcome=unobserved`,
+///   `settlement=engine_unobservable_restart_proceeded`) instead of holding a
+///   budget nobody is waiting for and then proceeding anyway — the record says the
+///   restart went ahead *without evidence*.
+///
+/// What it must never do is decide quiescence from the front-door constant: that
+/// is what made the deferred door approve `application-restart` with zero probes
+/// while the engine held live attempts.
+pub fn await_deferred_restart_quiescence<F>(
+    cause: &str,
+    actor: &str,
+    max_wait_s: f64,
+    poll: std::time::Duration,
+    observe: F,
+) -> RestartTriggerDecision
+where
+    F: FnMut() -> RestartProbe,
+{
+    restart_quiescence_at_door(
+        RestartTriggerDoor::Deferred,
+        cause,
+        actor,
+        max_wait_s,
+        poll,
+        observe,
+    )
+}
+
+/// The one gate both doors run: one rule, two budget policies.
+fn restart_quiescence_at_door<F>(
+    door: RestartTriggerDoor,
+    cause: &str,
+    actor: &str,
+    max_wait_s: f64,
+    poll: std::time::Duration,
     mut observe: F,
 ) -> RestartTriggerDecision
 where
@@ -593,11 +802,15 @@ where
     let started = std::time::Instant::now();
     // The ceiling is enforced here and not only where the environment is read: a
     // caller hand-feeding a budget cannot buy a hold the callers cannot wait for.
-    let budget = RestartQuiesceBudget::for_request(max_wait_s);
+    // The deferred door has no caller waiting, so its budget is spent as asked.
+    let budget = door.budget(max_wait_s);
     let mut decision = RestartTriggerDecision {
+        door,
         cause: cause.to_owned(),
         actor: actor.to_owned(),
         outcome: "disabled".into(),
+        observed: false,
+        observed_skip_reason: None,
         deferred: false,
         waited_s: 0.0,
         max_wait_s: budget.effective_s,
@@ -611,7 +824,12 @@ where
         engine_record_at_release: None,
         probes: 0,
     };
-    if decision.max_wait_s <= 0.0 {
+    // `POST /restart` with a `0` budget is the owner disabling the hold: it never
+    // observes and says `hold_disabled`. The deferred door with a `0` budget
+    // *deliberately skips the wait* and still owes its one observation — the two
+    // are different decisions and must not share a record.
+    let skip_wait = decision.max_wait_s <= 0.0;
+    if skip_wait && door == RestartTriggerDoor::Blocking {
         return decision;
     }
     let deadline = Deadline::after(decision.max_wait_s);
@@ -636,6 +854,7 @@ where
                 // reason to hang a cold start, a stop or a restart of a stopped
                 // worker. This is not "cannot observe" — it is "nothing to lose".
                 decision.outcome = "not-serving".into();
+                decision.observed = true;
                 break;
             }
             RestartProbe::Observed(observation) => {
@@ -651,6 +870,19 @@ where
                 decision.front_door_at_release = observation.front_door_in_flight;
                 decision.engine_at_release = observation.engine_in_flight;
                 decision.engine_record_at_release = observation.engine_record;
+                // The deferred door's `0` budget: the one observation it owes is
+                // taken above and recorded, and the skip is named. Whatever it saw
+                // is on the record (`engineAtStart`, `inFlightAtStart`); what it
+                // did *not* do is wait for settlement, and `observed: false` says
+                // exactly that instead of the old silent `approved`.
+                if skip_wait {
+                    decision.outcome = "not-waited".into();
+                    decision.observed_skip_reason = Some(format!(
+                        "{cause} waits {:.1}s for quiescence (TOFU_SUPERVISOR_DEFER_QUIESCE_MAX_WAIT_S / TOFU_SUPERVISOR_APPLICATION_DEFER_QUIESCE_MAX_WAIT_S), so the wait was deliberately skipped; one observation was taken and the restart proceeds without waiting for settlement",
+                        decision.max_wait_s
+                    ));
+                    break;
+                }
                 // A booting engine is not an unobserved one. The record published
                 // before `bind` says this incarnation has accepted no attempt, so
                 // the restart cannot discard anything and the drain has nothing to
@@ -663,6 +895,7 @@ where
                     && (booting_grace.expired() || deadline.expired())
                 {
                     decision.outcome = "engine-not-ready".into();
+                    decision.observed = true;
                     break;
                 }
                 if observation.quiet {
@@ -672,6 +905,17 @@ where
                         decision.deferred = true;
                         "quiet".into()
                     };
+                    decision.observed = true;
+                    break;
+                }
+                if observation.in_flight.is_none() && door == RestartTriggerDoor::Deferred {
+                    // Unobservable through the deferred door: nobody is waiting on
+                    // this answer, so there is nothing to hold for. Break at once
+                    // under a name that admits the restart goes ahead without
+                    // evidence — an unreadable engine is never "quiet", and an
+                    // hour of budget spent to proceed anyway would be a hold the
+                    // requester cannot even see.
+                    decision.outcome = "unobserved".into();
                     break;
                 }
                 if deadline.expired() {
@@ -681,6 +925,7 @@ where
                     // and says so — it proceeded on the admission that it could
                     // not observe the worker, never as evidence of quiescence.
                     decision.outcome = if decision.engine_at_release.is_some() {
+                        decision.observed = true;
                         "deadline".into()
                     } else {
                         "deadline-unobserved".into()
@@ -737,6 +982,16 @@ fn log_restart_trigger(decision: &RestartTriggerDecision) {
         "engine-not-ready" => slog!(
             Warning,
             "restart trigger released without waiting out its budget: the engine record says this incarnation has not begun serving, so it published no attempt to discard or settle; the restart proceeds and the record names not-ready: {}",
+            decision.log_line()
+        ),
+        "unobserved" => slog!(
+            Warning,
+            "deferred restart proceeds WITHOUT evidence: the engine could not be read (engineAtStart=unknown), so quiescence was never observed and nothing about this release is a clearance; the restart goes ahead because the requester already holds its 202: {}",
+            decision.log_line()
+        ),
+        "not-waited" => slog!(
+            Warning,
+            "deferred restart proceeds WITHOUT waiting for quiescence: the defer budget is 0s for this source, so the gate deliberately skipped the wait after exactly one observation (observed=false); what it saw is on the record, and what it did not do is wait for settlement: {}",
             decision.log_line()
         ),
         _ => slog!(
@@ -1121,7 +1376,12 @@ impl Server {
                 let accepted = self.schedule_deferred_restart(&project, &source, requested_at);
                 let wait_s = deferred_quiesce_max_wait_s(&source);
                 let payload = if accepted {
-                    json!({"ok": true, "accepted": true, "waitsForQuiescence": true, "maxWaitS": wait_s})
+                    // `waitsForQuiescence` is a promise, so it is only made when the
+                    // door will actually wait: a `0`s budget (the `application-restart`
+                    // default) still probes the engine once, and says so instead of
+                    // advertising a wait that never happens.
+                    json!({"ok": true, "accepted": true, "waitsForQuiescence": wait_s > 0.0,
+                           "observesEngine": true, "maxWaitS": wait_s})
                 } else {
                     json!({"ok": false, "accepted": false, "message": "A deferred worker restart is already pending."})
                 };
@@ -1174,6 +1434,47 @@ impl Server {
         decision
     }
 
+    /// The `/restart-deferred` door's hold, on the *same* observation and the same
+    /// rule as [`Self::hold_restart_for_live_attempts`].
+    ///
+    /// This is the door the incident came back through: it decided quiescence from
+    /// `GET /health/quiescence` — the front host's constant — approved
+    /// `application-restart` (`wait_s == 0`) with **zero** probes, and stopped a
+    /// worker that was mid-Turn. The defer budget is kept as it was
+    /// ([`deferred_quiesce_max_wait_s`], `DEFER_QUIESCE_DEFAULT_MAX_WAIT_S = 3600`
+    /// unclamped: nobody is waiting on a `202`), but the decision is now made from
+    /// the engine ([`crate::engine_control::live_attempts`] via
+    /// [`Self::observe_worker_live_attempts`]) and every release names what it saw:
+    ///
+    /// * `quiet`/`quiet-now` — the engine said zero (or there is no worker).
+    /// * `deadline` — held the whole budget with attempts still in flight.
+    /// * `unobserved` — the engine could not be read: the restart proceeds without
+    ///   evidence and says so (`engineAtStart=unknown`,
+    ///   `settlement=engine_unobservable_restart_proceeded`).
+    /// * `not-waited` — a `0`s budget skipped the wait: one observation is still
+    ///   taken, and `observed=false` plus the reason records the skip.
+    ///
+    /// `slog!` and an `[audit]` line carry the record, so the restart that went
+    /// ahead without evidence is findable afterwards.
+    fn deferred_restart_gate(
+        manager: &Arc<LifecycleManager>,
+        source: &str,
+    ) -> RestartTriggerDecision {
+        let decision = await_deferred_restart_quiescence(
+            source,
+            source,
+            deferred_quiesce_max_wait_s(source),
+            std::time::Duration::from_secs_f64(env_seconds(
+                "TOFU_SUPERVISOR_DEFER_QUIESCE_POLL_S",
+                DEFER_QUIESCE_DEFAULT_POLL_S,
+            )),
+            || Self::observe_worker_live_attempts(manager),
+        );
+        log_restart_trigger(&decision);
+        audit_log("deferred_restart_gate", decision.to_json());
+        decision
+    }
+
     /// One observation of the worker's live attempts, from both sources.
     ///
     /// The front door's `/health/quiescence` is asked first, because it is the
@@ -1181,7 +1482,13 @@ impl Server {
     /// the engine's registry and answers a constant. The engine itself is asked
     /// over its resident control surface ([`crate::engine_control`]), and
     /// [`RestartTriggerObservation::combine`] fails closed on the engine's count.
-    fn observe_worker_live_attempts(manager: &Arc<LifecycleManager>) -> RestartProbe {
+    ///
+    /// **Both** restart doors observe through this one function — `POST /restart`
+    /// through [`Self::hold_restart_for_live_attempts`], `/restart-deferred` through
+    /// [`Self::deferred_restart_gate`] — so there is no second, looser rule for the
+    /// deferred path to fall back to, and no path that decides quiescence from the
+    /// front-door constant.
+    pub fn observe_worker_live_attempts(manager: &Arc<LifecycleManager>) -> RestartProbe {
         let status = manager.status(false);
         let port = status
             .get("port")
@@ -1364,22 +1671,6 @@ impl Server {
         )
     }
 
-    fn worker_quiescence(manager: &LifecycleManager) -> Option<bool> {
-        let port = manager
-            .status(false)
-            .get("port")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as u16;
-        match probe::get_json(port, "/health/quiescence", 2.0) {
-            Ok((404, _)) => None,
-            Ok((_, payload)) => payload
-                .get("quiet")
-                .or_else(|| payload.get("quiescent"))
-                .and_then(Value::as_bool),
-            Err(_) => None,
-        }
-    }
-
     fn schedule_deferred_restart(
         self: &Arc<Self>,
         project: &str,
@@ -1417,36 +1708,39 @@ impl Server {
             if let Some(manager) = server.manager(&project) {
                 let wait_s = deferred_quiesce_max_wait_s(&source);
                 slog!(Info, "deferred worker restart interruption policy project={project} source={source} maxWaitS={wait_s:.1}");
-                let quiesce_started = std::time::Instant::now();
-                let outcome = if wait_s == 0.0 && APPLICATION_RESTART_SOURCES.contains(&source.as_str()) {
-                    "approved"
-                } else {
-                    let deadline = Deadline::after(wait_s);
-                    let poll = env_seconds("TOFU_SUPERVISOR_DEFER_QUIESCE_POLL_S", DEFER_QUIESCE_DEFAULT_POLL_S);
-                    loop {
-                        match Self::worker_quiescence(&manager) {
-                            Some(true) => break "quiet",
-                            None => break "unknown",
-                            Some(false) => {}
-                        }
-                        if deadline.expired() {
-                            break "timeout";
-                        }
-                        sleep(poll.min(deadline.remaining()));
-                    }
-                };
-                let elapsed = quiesce_started.elapsed().as_secs_f64();
-                let proceed = if outcome == "quiet" || outcome == "approved" {
-                    slog!(Info, "deferred worker restart: interruption={outcome} after {elapsed:.1}s, restarting project={project} source={source}");
+                // The same observation and the same rule as `POST /restart`
+                // ([`Self::deferred_restart_gate`]). This door used to decide
+                // quiescence from the front door's constant and approve
+                // `application-restart` with zero probes; the decision now names
+                // what the engine reported, and names the absence of a reading
+                // just as loudly.
+                let decision = Self::deferred_restart_gate(&manager, &source);
+                let proceed = if decision.settles_quietly() {
+                    slog!(
+                        Info,
+                        "deferred worker restart: nothing left to settle ({}) after {:.1}s, restarting project={project} source={source}",
+                        decision.outcome,
+                        decision.waited_s
+                    );
                     true
                 } else if !APPLICATION_RESTART_SOURCES.contains(&source.as_str()) {
                     slog!(
                         Warning,
-                        "deferred worker restart cancelled: quiescence={outcome} after {elapsed:.1}s project={project} source={source}; serving worker retained"
+                        "deferred worker restart cancelled: outcome={} settlement={} after {:.1}s project={project} source={source}; serving worker retained: {}",
+                        decision.outcome,
+                        decision.settlement(),
+                        decision.waited_s,
+                        decision.log_line()
                     );
                     false
                 } else {
-                    slog!(Warning, "deferred worker restart proceeding with worker quiescence={outcome} after {elapsed:.1}s project={project} source={source}");
+                    slog!(
+                        Warning,
+                        "deferred worker restart proceeding without observed quiescence: outcome={} settlement={} after {:.1}s project={project} source={source} (the requester already holds its 202; this line is the record of what the restart discarded)",
+                        decision.outcome,
+                        decision.settlement(),
+                        decision.waited_s
+                    );
                     true
                 };
                 if proceed {

@@ -895,3 +895,416 @@ impl Publication {
         Ok(Some(record))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::hash::{Hash, Hasher};
+
+    use super::*;
+
+    fn test_digest(bytes: &[u8]) -> String {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut h);
+        format!("{:016x}{:016x}", h.finish(), bytes.len())
+    }
+
+    fn valid_request(project: &str, deadline: f64) -> Value {
+        json!({
+            "name": "Nightly audit",
+            "projectPath": project,
+            "trigger": {"kind": "interval", "seconds": 3600},
+            "perRunSeconds": 120,
+            "allowance": {
+                "deadline": deadline,
+                "maxRuns": 2,
+                "maxTotalTokens": 2000,
+            },
+            "assignment": {
+                "projectPath": project,
+                "coordinatorId": "coordinator-1",
+                "recipientId": "worker-1",
+                "model": "gpt-5",
+                "brief": "Audit the repo cleanly",
+                "authorizationSource": {
+                    "conversationId": "coordinator-1",
+                    "turnId": "turn-1",
+                    "projectionRevision": 3,
+                },
+                "budget": {
+                    "deadline": deadline,
+                    "maxTokens": 1000,
+                    "maxModelRequests": 1,
+                },
+                "profile": {
+                    "mode": "consult",
+                    "tools": [],
+                    "readPaths": [],
+                    "writePaths": [],
+                }
+            }
+        })
+    }
+
+    fn valid_publication(project: &str, deadline: f64) -> Publication {
+        Publication {
+            project_path: project.into(),
+            expected_version: 0,
+            binding_revision: 4,
+            command_id: "cmd-pub-1".into(),
+            principal: json!({
+                "kind": "user",
+                "owner_user_id": 7,
+                "tenant_id": null,
+                "subject_id": "user-7",
+            }),
+            request: valid_request(project, deadline),
+        }
+    }
+
+    #[test]
+    fn allowance_publication_row_and_append_enforce_bounds_and_idempotency() {
+        let pub_req = valid_publication("/repo", 2_000_000.0);
+        let allowance = Allowance::from_request(&pub_req.request).expect("valid allowance");
+        assert_eq!(allowance.max_runs, 2);
+        assert_eq!(allowance.total_tokens, 2000);
+        assert_eq!(allowance.per_run_tokens, 1000);
+
+        // Mismatched assignment budget deadline or per_run > total rejected.
+        let mut bad_req = pub_req.request.clone();
+        bad_req["assignment"]["budget"]["deadline"] = json!(1_999_999.0);
+        assert!(Allowance::from_request(&bad_req).is_none());
+        bad_req = pub_req.request.clone();
+        bad_req["allowance"]["maxTotalTokens"] = json!(500);
+        assert!(Allowance::from_request(&bad_req).is_none());
+
+        // Row creation validates scope, path normalization, binding, and profile.
+        let row = pub_req
+            .row(7, "", "user-7", 1_000_000_000, test_digest)
+            .expect("valid publication row");
+        assert_eq!(row["view"]["state"], "active");
+        assert_eq!(row["view"]["revision"], 2);
+        assert!(pub_req
+            .row(8, "", "user-7", 1_000_000_000, test_digest)
+            .is_none());
+        assert!(pub_req
+            .row(7, "", "wrong-user", 1_000_000_000, test_digest)
+            .is_none());
+        assert!(pub_req
+            .row(7, "", "user-7", 2_500_000_000, test_digest)
+            .is_none());
+
+        // Binding check matches version, owner, path, coordinator, and availability.
+        let binding = json!({
+            "version": 4,
+            "value": {
+                "revision": 4,
+                "user_id": 7,
+                "projectPath": "/repo",
+                "conversationId": "coordinator-1",
+                "availability": "available",
+            }
+        });
+        assert!(pub_req.binding_matches(&binding, 7));
+        assert!(matches_binding(&row, &binding, 7, "/repo"));
+        assert!(!pub_req.binding_matches(&binding, 8));
+
+        // Append inserts fresh row, replay returns Ok(None), tampered replay errors.
+        let record = pub_req
+            .append(None, row.clone(), 7)
+            .expect("append succeeds")
+            .expect("new record returned");
+        let stored = json!({"version": 1, "value": record});
+        assert_eq!(
+            pub_req
+                .append(Some(&stored), row.clone(), 7)
+                .expect("exact replay is no-op"),
+            None
+        );
+
+        let mut tampered = row.clone();
+        tampered["commandId"] = json!("cmd-other");
+        assert_eq!(
+            pub_req.append(Some(&stored), tampered, 7).unwrap_err(),
+            "Responsibility publication evidence changed"
+        );
+
+        // Recovering an earlier publishing intent promotes it from revision 1 to active.
+        let mut publishing_record = stored.clone();
+        publishing_record["version"] = json!(0);
+        publishing_record["value"]["responsibilities"][0]["view"]["state"] = json!("publishing");
+        publishing_record["value"]["responsibilities"][0]["view"]["revision"] = json!(1);
+        let promoted = pub_req
+            .append(Some(&publishing_record), row, 7)
+            .expect("recover publishing intent")
+            .expect("promoted record returned");
+        assert_eq!(promoted["responsibilities"][0]["view"]["state"], "active");
+        assert_eq!(promoted["responsibilities"][0]["view"]["revision"], 2);
+    }
+
+    #[test]
+    fn occurrence_dispatch_allocation_admission_and_settlement_lifecycle() {
+        let pub_req = valid_publication("/repo", 2_000_000.0);
+        let row = pub_req
+            .row(7, "", "user-7", 1_000_000_000, test_digest)
+            .unwrap();
+        let id = row["view"]["responsibilityId"].as_str().unwrap().to_owned();
+        let rule = definition(&row["view"], "/repo");
+        let record = pub_req.append(None, row.clone(), 7).unwrap().unwrap();
+
+        let run = json!({
+            "id": "run-1",
+            "ownerId": 7,
+            "tenantId": null,
+            "definitionId": id,
+            "cancelCommand": null,
+            "principal": {
+                "kind": "system",
+                "owner_user_id": 7,
+                "tenant_id": null,
+                "subject_id": format!("automation:7:{id}"),
+            },
+            "actions": {"project.responsibility.run": {}},
+            "snapshot": rule,
+            "steps": {
+                "responsibility": {
+                    "status": "dispatching",
+                    "attempts": 1,
+                    "effectKey": "run-1:responsibility",
+                    "arguments": {
+                        "projectPath": "/repo",
+                        "responsibilityId": id,
+                    }
+                }
+            }
+        });
+
+        let occ = Occurrence::dispatch(&run, 7, "")
+            .expect("dispatch ok")
+            .expect("matching occurrence");
+        assert_eq!(occ.id, "run-1:responsibility");
+
+        // Cancelled run is refused.
+        let mut cancelled_run = run.clone();
+        cancelled_run["cancelCommand"] = json!("stop-1");
+        assert_eq!(
+            Occurrence::dispatch(&cancelled_run, 7, "").err(),
+            Some("Cancelled automation cannot reserve a responsibility occurrence")
+        );
+
+        let idx = occ
+            .record_index(&record, &run, 7, "")
+            .expect("finds matching responsibility row");
+        assert_eq!(idx, 0);
+
+        // Allocate grants first occurrence and updates reserved counters.
+        let Allocation::Grant {
+            record: after_first,
+            assignment,
+        } = occ
+            .allocate(
+                record.clone(),
+                idx,
+                false,
+                1_500_000.0,
+                1_500_500.0,
+                test_digest,
+            )
+            .expect("allocate succeeds")
+        else {
+            panic!("expected Allocation::Grant");
+        };
+        assert_eq!(
+            after_first["responsibilities"][0]["view"]["runsReserved"],
+            1
+        );
+        assert_eq!(
+            after_first["responsibilities"][0]["view"]["tokensReserved"],
+            1000
+        );
+        assert!(child_admitted(&after_first, &assignment, 1_500_010.0));
+        assert!(
+            !child_admitted(&after_first, &assignment, 1_500_200.0),
+            "expired deadline denies admission"
+        );
+
+        // Replaying the same occurrence returns Unchanged.
+        assert!(matches!(
+            occ.allocate(
+                after_first.clone(),
+                idx,
+                false,
+                1_500_005.0,
+                1_500_500.0,
+                test_digest
+            )
+            .unwrap(),
+            Allocation::Unchanged
+        ));
+
+        // Stopped scope terminates with cancelled state.
+        let occ2 = Occurrence {
+            project: "/repo",
+            responsibility_id: &id,
+            id: "run-2:responsibility",
+        };
+        let Allocation::Inactive(stopped_rec) = occ2
+            .allocate(
+                after_first.clone(),
+                idx,
+                true,
+                1_500_010.0,
+                1_500_500.0,
+                test_digest,
+            )
+            .unwrap()
+        else {
+            panic!("expected Inactive on stopped scope");
+        };
+        assert_eq!(
+            stopped_rec["responsibilities"][0]["view"]["state"],
+            "cancelled"
+        );
+
+        // Expired clock terminates with expired state.
+        let Allocation::Inactive(expired_rec) = occ2
+            .allocate(
+                after_first.clone(),
+                idx,
+                false,
+                2_000_001.0,
+                2_500_000.0,
+                test_digest,
+            )
+            .unwrap()
+        else {
+            panic!("expected Inactive on expired deadline");
+        };
+        assert_eq!(
+            expired_rec["responsibilities"][0]["view"]["state"],
+            "expired"
+        );
+
+        // Settlement transition, confirmation, and idempotent write.
+        let mut settled_run = run.clone();
+        settled_run["steps"]["responsibility"]["status"] = json!("succeeded");
+        settled_run["steps"]["responsibility"]["output"] = json!({
+            "status": "succeeded",
+            "responsibilityId": id,
+            "occurrenceId": "run-1:responsibility",
+        });
+        let settlement = Settlement::transition(&run, &settled_run, 7, "")
+            .expect("settlement ok")
+            .expect("settlement produced");
+        assert_eq!(settlement.status, "completed");
+
+        let child = json!({
+            "request": {"recipientId": "worker-1"},
+            "execution": {"attemptId": "att-1", "turnId": "turn-1"},
+            "grant": {"revoked": false},
+            "modelAttempts": [{"phase": "settled", "usage_complete": true}],
+            "toolAttempts": [{"phase": "executor_returned"}],
+        });
+        let attempt = json!({
+            "attemptId": "att-1",
+            "turnId": "turn-1",
+            "conversationId": "worker-1",
+            "status": "completed",
+        });
+        assert!(settlement.confirms(&child, &attempt));
+        assert_eq!(child_settlement(&child, &attempt, false), "completed");
+        assert_eq!(child_settlement(&child, &attempt, true), "cancelled");
+
+        let mut view = after_first["responsibilities"][0]["view"].clone();
+        assert!(settlement
+            .write(&mut view)
+            .expect("first settlement writes"));
+        assert!(
+            !settlement
+                .write(&mut view)
+                .expect("duplicate settlement is idempotent"),
+            "second identical write returns false"
+        );
+        let failed_settlement = Settlement {
+            occurrence: occ,
+            status: "failed",
+        };
+        assert_eq!(
+            failed_settlement.write(&mut view).unwrap_err(),
+            "Responsibility occurrence already settled"
+        );
+    }
+
+    #[test]
+    fn control_stop_detection_and_assignment_head_enforce_invariants() {
+        let pub_req = valid_publication("/repo", 2_000_000.0);
+        let row = pub_req
+            .row(7, "", "user-7", 1_000_000_000, test_digest)
+            .unwrap();
+        let rule = definition(&row["view"], "/repo");
+        let record = pub_req.append(None, row.clone(), 7).unwrap().unwrap();
+        let envelope = json!({"version": 1, "value": record});
+
+        let pause = Control {
+            project_path: "/repo".into(),
+            expected_version: 1,
+            expected_revision: 2,
+            target: "paused".into(),
+        };
+        assert!(pause.valid());
+        let paused = pause
+            .apply(&envelope, &rule, 7, "")
+            .expect("pause ok")
+            .expect("pause updates record");
+        assert_eq!(paused["responsibilities"][0]["view"]["state"], "paused");
+        assert_eq!(paused["responsibilities"][0]["view"]["revision"], 3);
+
+        // Disabling an active responsibility directly is rejected, but disabling a paused one succeeds as None.
+        let disable_active = Control {
+            project_path: "/repo".into(),
+            expected_version: 1,
+            expected_revision: 2,
+            target: "disabled".into(),
+        };
+        assert_eq!(
+            disable_active.apply(&envelope, &rule, 7, "").unwrap_err(),
+            "Active responsibility cannot be disabled without a state change"
+        );
+        let disable_paused = Control {
+            project_path: "/repo".into(),
+            expected_version: 2,
+            expected_revision: 3,
+            target: "disabled".into(),
+        };
+        assert_eq!(
+            disable_paused
+                .apply(&json!({"version": 2, "value": paused}), &rule, 7, "")
+                .unwrap(),
+            None
+        );
+
+        // Stop scope matching.
+        let stop_doc = json!({
+            "value": {
+                "record": {
+                    "owner": 7,
+                    "tenant": null,
+                    "createdAt": 1_000_001.0,
+                    "request": {
+                        "kind": "stop_project",
+                        "projectPath": "/repo",
+                        "coordinatorId": "coordinator-1",
+                    }
+                }
+            }
+        });
+        assert_eq!(scope_is_stopped(&row, &json!([stop_doc]), 1), Some(true));
+        assert_eq!(scope_is_stopped(&row, &json!([]), 0), Some(false));
+        assert_eq!(scope_is_stopped(&row, &json!([]), 1), None);
+
+        // Fresh assignment_head initializes ready cutover state and scope_change_count reads bounds.
+        let (ver, head) = assignment_head(None, 7, "/repo").expect("fresh head");
+        assert_eq!(ver, 0);
+        assert_eq!(head["phase"], "ready");
+        assert_eq!(scope_change_count(&head), Some(0));
+    }
+}

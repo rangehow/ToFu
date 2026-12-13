@@ -127,3 +127,147 @@ pub fn resolve_pointer<'a>(root: &'a Value, pointer: &str) -> Result<&'a Value, 
     }
     Ok(current)
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn projects_primitives_refs_consts_enums_and_unions() {
+        assert_eq!(ts_type(&json!({"type": "string"})).unwrap(), "string");
+        assert_eq!(ts_type(&json!({"type": "integer"})).unwrap(), "number");
+        assert_eq!(ts_type(&json!({"type": "number"})).unwrap(), "number");
+        assert_eq!(ts_type(&json!({"type": "boolean"})).unwrap(), "boolean");
+        assert_eq!(ts_type(&json!({"type": "null"})).unwrap(), "null");
+
+        assert_eq!(
+            ts_type(&json!({"$ref": "#/$defs/ArtifactReceipt"})).unwrap(),
+            "ArtifactReceipt"
+        );
+        assert_eq!(
+            ts_type(&json!({"const": "tofu.v1"})).unwrap(),
+            "\"tofu.v1\""
+        );
+        assert_eq!(ts_type(&json!({"const": 42})).unwrap(), "42");
+        assert_eq!(
+            ts_type(&json!({"enum": ["open", "closed", null]})).unwrap(),
+            "\"open\" | \"closed\" | null"
+        );
+        assert_eq!(
+            ts_type(&json!({"anyOf": [{"type": "string"}, {"type": "null"}]})).unwrap(),
+            "string | null"
+        );
+        assert_eq!(
+            ts_type(&json!({"oneOf": [{"$ref": "#/$defs/A"}, {"type": "integer"}]})).unwrap(),
+            "A | number"
+        );
+        assert_eq!(
+            ts_type(&json!({"type": ["string", "boolean", "null"]})).unwrap(),
+            "string | boolean | null"
+        );
+    }
+
+    #[test]
+    fn projects_arrays_objects_optionals_and_additional_properties() {
+        assert_eq!(
+            ts_type(&json!({"type": "array", "items": {"$ref": "#/$defs/Item"}})).unwrap(),
+            "Array<Item>"
+        );
+        assert_eq!(
+            ts_type(&json!({
+                "type": "object",
+                "additionalProperties": {"type": "integer"}
+            }))
+            .unwrap(),
+            "Record<string, number>"
+        );
+
+        let object_schema = json!({
+            "type": "object",
+            "required": ["id"],
+            "properties": {
+                "id": {"type": "string"},
+                "count": {"type": "integer"},
+                "tags": {"type": "array", "items": {"type": "string"}}
+            }
+        });
+        let rendered = ts_type(&object_schema).unwrap();
+        assert_eq!(
+            rendered,
+            "{\n  id: string;\n  count?: number;\n  tags?: Array<string>;\n}"
+        );
+    }
+
+    #[test]
+    fn refuses_malformed_and_unsupported_schemas() {
+        let non_obj = ts_type(&json!("string")).unwrap_err();
+        assert!(non_obj.contains("json schema rule"), "{non_obj}");
+
+        let unsupported = ts_type(&json!({"type": "binary"})).unwrap_err();
+        assert_eq!(unsupported, "unsupported JSON schema type \"binary\"");
+
+        let missing_type = ts_type(&json!({})).unwrap_err();
+        assert!(missing_type.contains("type"), "{missing_type}");
+
+        let missing_items = ts_type(&json!({"type": "array"})).unwrap_err();
+        assert!(missing_items.contains("items"), "{missing_items}");
+
+        let missing_props = ts_type(&json!({"type": "object"})).unwrap_err();
+        assert!(missing_props.contains("properties"), "{missing_props}");
+
+        let bad_ref = ts_type(&json!({"$ref": 123})).unwrap_err();
+        assert!(bad_ref.contains("$ref"), "{bad_ref}");
+
+        let bad_req = ts_type(&json!({
+            "type": "object",
+            "required": [123],
+            "properties": {}
+        }))
+        .unwrap_err();
+        assert!(bad_req.contains("required item"), "{bad_req}");
+    }
+
+    #[test]
+    fn resolves_json_pointers_and_reports_exact_traversal_errors() {
+        let root = json!({
+            "$defs": {
+                "Entry": {
+                    "items": [{"name": "first"}, {"name": "second"}]
+                }
+            }
+        });
+
+        assert_eq!(resolve_pointer(&root, "#").unwrap(), &root);
+        assert_eq!(resolve_pointer(&root, "#/").unwrap(), &root);
+        assert_eq!(
+            resolve_pointer(&root, "#/$defs/Entry/items/1/name").unwrap(),
+            &json!("second")
+        );
+
+        let missing = resolve_pointer(&root, "#/$defs/Unknown").unwrap_err();
+        assert_eq!(
+            missing,
+            "missing pointer key \"Unknown\" in \"#/$defs/Unknown\""
+        );
+
+        let bad_idx = resolve_pointer(&root, "#/$defs/Entry/items/foo").unwrap_err();
+        assert_eq!(
+            bad_idx,
+            "invalid array pointer segment \"foo\" in \"#/$defs/Entry/items/foo\""
+        );
+
+        let oob = resolve_pointer(&root, "#/$defs/Entry/items/9").unwrap_err();
+        assert_eq!(
+            oob,
+            "pointer index 9 out of range in \"#/$defs/Entry/items/9\""
+        );
+
+        let scalar = resolve_pointer(&root, "#/$defs/Entry/items/0/name/deep").unwrap_err();
+        assert_eq!(
+            scalar,
+            "cannot traverse pointer segment \"deep\" in \"#/$defs/Entry/items/0/name/deep\""
+        );
+    }
+}

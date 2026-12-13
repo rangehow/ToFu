@@ -196,7 +196,7 @@ mod tests {
         let annualized = report.annualized_return_pct.unwrap();
         assert_eq!((annualized * 100.0).round() / 100.0, 640.02);
         assert_eq!(report.profit_factor, None);
-        assert!(backtest_risk(&[], 0.0).is_err());
+        assert_eq!(backtest_risk(&[], 0.0).err(), Some(InvalidEquityHistory));
         let report = backtest_risk(&[100.0], 0.0).unwrap();
         assert_eq!(report.annualized_volatility_pct, 0.0);
         assert_eq!(report.sharpe_ratio, 0.0);

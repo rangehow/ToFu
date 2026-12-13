@@ -341,8 +341,12 @@ mod tests {
         }
         for bad in [json!(0), json!(true), json!("3")] {
             let payload = object(json!({"limit": bad}));
-            assert!(request_payload_bytes("turn.cleanup", Some(&payload), 1).is_err());
-            assert!(request_payload("turn.cleanup", Some(&payload), 1).is_err());
+            let bytes_err = request_payload_bytes("turn.cleanup", Some(&payload), 1).unwrap_err();
+            assert_eq!(bytes_err.code, "database_protocol_error");
+            assert_eq!(bytes_err.message, "Invalid turn.cleanup limit");
+            let map_err = request_payload("turn.cleanup", Some(&payload), 1).unwrap_err();
+            assert_eq!(map_err.code, "database_protocol_error");
+            assert_eq!(map_err.message, "Invalid turn.cleanup limit");
         }
     }
 
@@ -362,7 +366,13 @@ mod tests {
             application_result("turn.cleanup", json!({"deletedAttempts": 3})).unwrap(),
             json!(3)
         );
-        assert!(application_result("turn.cleanup", json!({"deletedAttempts": 65})).is_err());
+        let overflow_err =
+            application_result("turn.cleanup", json!({"deletedAttempts": 65})).unwrap_err();
+        assert_eq!(overflow_err.code, "database_protocol_error");
+        assert_eq!(
+            overflow_err.message,
+            "Malformed turn.cleanup progress response"
+        );
     }
 
     #[test]
@@ -377,10 +387,14 @@ mod tests {
 
     #[test]
     fn operation_names_follow_the_storage_v1_pattern() {
-        assert!(validate_operation("turn.sync.snapshot").is_ok());
-        assert!(validate_operation("plugin.ns:op-1").is_ok());
+        validate_operation("turn.sync.snapshot").expect("dot-separated operation is valid");
+        validate_operation("plugin.ns:op-1").expect("colon/hyphen/digit operation is valid");
+        validate_operation(&"a".repeat(192)).expect("192-byte operation name is at exact limit");
         for bad in ["", "Turn", "1x", "a b", &"a".repeat(193)] {
-            assert!(validate_operation(bad).is_err(), "{bad}");
+            let err = validate_operation(bad).unwrap_err();
+            assert_eq!(err.code, "database_protocol_error", "{bad}");
+            assert_eq!(err.message, "Invalid storage operation name", "{bad}");
+            assert!(!err.retryable, "{bad}");
         }
     }
 
@@ -405,10 +419,57 @@ mod tests {
             json!({"contract": "storage.conversation-commit/v1", "userId": 7,
                    "event": {"conversationId": "c1", "syncSeq": 3}})
         );
-        assert!(committed_result(json!({"_storageCommitContract": "other", "value": 1})).is_err());
-        assert!(committed_result(json!({
+        let version_err = committed_result(json!({"_storageCommitContract": "other", "value": 1}))
+            .err()
+            .expect("mismatched commit contract must be rejected");
+        assert_eq!(version_err.code, "database_protocol_error");
+        assert_eq!(
+            version_err.message,
+            "Storage committed-event envelope version mismatch"
+        );
+        let malformed_err = committed_result(json!({
             "_storageCommitContract": contract.committed_events_contract, "value": 1, "events": [1]
         }))
-        .is_err());
+        .err()
+        .expect("non-object event in envelope must be rejected");
+        assert_eq!(malformed_err.code, "database_protocol_error");
+        assert_eq!(
+            malformed_err.message,
+            "Malformed storage committed-event envelope"
+        );
+
+        // Notice owner mismatch and missing topic are rejected with exact codes.
+        let wrong_owner = application_notice(
+            object(json!({
+                "contract": contract.commit_notice_contract,
+                "topic": "conversation",
+                "userId": 8,
+                "key": "c1",
+                "sequence": 1,
+            })),
+            Some(7),
+        )
+        .unwrap_err();
+        assert_eq!(wrong_owner.code, "database_protocol_error");
+        assert_eq!(
+            wrong_owner.message,
+            "Malformed committed storage notification"
+        );
+
+        let missing_topic = application_notice(
+            object(json!({
+                "contract": contract.commit_notice_contract,
+                "userId": 7,
+                "key": "c1",
+                "sequence": 1,
+            })),
+            Some(7),
+        )
+        .unwrap_err();
+        assert_eq!(missing_topic.code, "database_protocol_error");
+        assert_eq!(
+            missing_topic.message,
+            "Malformed committed storage notification topic"
+        );
     }
 }

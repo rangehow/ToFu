@@ -246,11 +246,53 @@ pub fn read_storage_lease_status(data_dir: &Path) -> Object {
     result
 }
 
+/// Inspect `/proc/<pid>/fd` and return the subset of listening socket `inodes`
+/// held by `pid`.
+#[cfg(target_os = "linux")]
+fn pid_matching_inodes(
+    pid: i64,
+    inodes: &std::collections::HashSet<u64>,
+) -> std::collections::HashSet<u64> {
+    let mut matched = std::collections::HashSet::new();
+    let fd_dir = format!("/proc/{pid}/fd");
+    let Ok(fds) = std::fs::read_dir(fd_dir) else {
+        return matched;
+    };
+    for fd in fds.flatten() {
+        let Ok(link) = std::fs::read_link(fd.path()) else {
+            continue;
+        };
+        let Some(link_str) = link.to_str() else {
+            continue;
+        };
+        if let Some(rest) = link_str
+            .strip_prefix("socket:[")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            if let Ok(inode) = rest.parse::<u64>() {
+                if inodes.contains(&inode) {
+                    matched.insert(inode);
+                    if matched.len() == inodes.len() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    matched
+}
+
 /// Resolve listening socket inodes for `port` directly from Linux
 /// `/proc/net/tcp` and `/proc/net/tcp6` (state `0A` = `TCP_LISTEN`), then map
 /// those inodes to owning PIDs via `/proc/<pid>/fd` — zero subprocess forks.
+///
+/// When `expected_pid` is provided, `/proc/<expected_pid>/fd` is inspected
+/// first; if every listening socket inode for `port` is accounted for by that
+/// PID, the function returns immediately without walking `/proc` across every
+/// process on the host. Falls back to a full `/proc` walk whenever an
+/// unmatched listening inode remains.
 #[cfg(target_os = "linux")]
-fn listener_pids_procfs(port: u16) -> Option<Vec<i64>> {
+fn listener_pids_procfs_hinted(port: u16, expected_pid: Option<u32>) -> Option<Vec<i64>> {
     use std::collections::{BTreeSet, HashSet};
 
     let target_hex = format!("{port:04X}");
@@ -300,6 +342,17 @@ fn listener_pids_procfs(port: u16) -> Option<Vec<i64>> {
     }
 
     let mut found = BTreeSet::new();
+    let hinted_i64 = expected_pid.filter(|&p| p > 0).map(i64::from);
+    if let Some(hint_pid) = hinted_i64 {
+        let matched = pid_matching_inodes(hint_pid, &inodes);
+        if !matched.is_empty() {
+            found.insert(hint_pid);
+            if matched.len() == inodes.len() {
+                return Some(found.into_iter().collect());
+            }
+        }
+    }
+
     let Ok(proc_entries) = std::fs::read_dir("/proc") else {
         return None;
     };
@@ -314,41 +367,39 @@ fn listener_pids_procfs(port: u16) -> Option<Vec<i64>> {
         let Ok(pid) = pid_str.parse::<i64>() else {
             continue;
         };
-        let fd_dir = entry.path().join("fd");
-        let Ok(fds) = std::fs::read_dir(fd_dir) else {
+        if hinted_i64 == Some(pid) {
             continue;
-        };
-        for fd in fds.flatten() {
-            let Ok(link) = std::fs::read_link(fd.path()) else {
-                continue;
-            };
-            let Some(link_str) = link.to_str() else {
-                continue;
-            };
-            if let Some(rest) = link_str
-                .strip_prefix("socket:[")
-                .and_then(|s| s.strip_suffix(']'))
-            {
-                if let Ok(inode) = rest.parse::<u64>() {
-                    if inodes.contains(&inode) {
-                        found.insert(pid);
-                        break;
-                    }
-                }
-            }
+        }
+        if !pid_matching_inodes(pid, &inodes).is_empty() {
+            found.insert(pid);
         }
     }
     Some(found.into_iter().collect())
+}
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+fn listener_pids_procfs(port: u16) -> Option<Vec<i64>> {
+    listener_pids_procfs_hinted(port, None)
 }
 
 /// Resolve PIDs listening on TCP `port`. On Linux, reads `/proc/net/tcp{,6}`
 /// and `/proc/<pid>/fd` directly (avoiding ~17,280 `ss -ltnp` forks/day on the
 /// 5s reconcile tick); falls back to `ss -ltnp` if procfs is unavailable.
 pub fn listener_pids(port: u16) -> Vec<i64> {
+    listener_pids_hinted(port, None)
+}
+
+/// Hinted variant of [`listener_pids`]: checks `/proc/<expected_pid>/fd` first
+/// and skips walking the rest of `/proc` when every listening socket inode on
+/// `port` belongs to `expected_pid`.
+pub fn listener_pids_hinted(port: u16, expected_pid: Option<u32>) -> Vec<i64> {
     #[cfg(target_os = "linux")]
-    if let Some(pids) = listener_pids_procfs(port) {
+    if let Some(pids) = listener_pids_procfs_hinted(port, expected_pid) {
         return pids;
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = expected_pid;
     let Ok(output) = std::process::Command::new("ss").arg("-ltnp").output() else {
         return Vec::new();
     };
@@ -439,11 +490,24 @@ mod tests {
     fn procfs_listener_pids_finds_bound_loopback_socket_without_spawning_ss() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let pids = listener_pids_procfs(port).expect("procfs readable on Linux");
-        let self_pid = std::process::id() as i64;
+        let self_pid = std::process::id();
+        let self_pid_i64 = i64::from(self_pid);
+        // Fast path: hinted to owning PID accounts for all inodes directly.
+        let hinted =
+            listener_pids_procfs_hinted(port, Some(self_pid)).expect("procfs readable on Linux");
+        assert_eq!(hinted, vec![self_pid_i64]);
+        // Fallback path: wrong hint still discovers the true owner via `/proc`.
+        let wrong_hint =
+            listener_pids_procfs_hinted(port, Some(1)).expect("procfs fallback readable on Linux");
         assert!(
-            pids.contains(&self_pid),
-            "expected procfs listener_pids({port}) to contain {self_pid}, got {pids:?}"
+            wrong_hint.contains(&self_pid_i64),
+            "expected fallback procfs lookup to find {self_pid_i64}, got {wrong_hint:?}"
+        );
+        // Unhinted path remains compatible.
+        let pids = listener_pids_procfs(port).expect("procfs readable on Linux");
+        assert!(
+            pids.contains(&self_pid_i64),
+            "expected procfs listener_pids({port}) to contain {self_pid_i64}, got {pids:?}"
         );
         drop(listener);
     }

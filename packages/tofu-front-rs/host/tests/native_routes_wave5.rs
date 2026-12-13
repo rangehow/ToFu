@@ -5512,3 +5512,160 @@ async fn oauth_codex_browser_pkce_flow_and_browser_store_token_provision_model_r
         "sealed secret {acct_secret_ref} must exist before model_routing.commit"
     );
 }
+
+#[tokio::test]
+async fn oauth_plan_key_account_commands_preserve_sibling_providers_and_expose_new_plans() {
+    let store = Wave5MockStore::new();
+    let codex_account_id = "oa_11111111111111111111111111111111";
+    let seed = json!({
+        "contract_version": "tofu.model-routing/v2",
+        "revision": 1,
+        "creators": [],
+        "models": [],
+        "providers": [],
+        "provider_accesses": [],
+        "connections": [],
+        "credentials": [],
+        "offerings": [],
+        "deployments": [],
+        "subscription_accounts": [{
+            "provider": "codex",
+            "account_id": codex_account_id,
+            "subject_fingerprint": "a".repeat(64),
+            "secret_reference": "oauth_11111111111111111111111111111111",
+            "alias": "Existing Codex",
+            "is_default": true,
+            "expires_at": 4_102_444_800u64,
+            "method": "browser",
+            "credential_id": "",
+        }],
+    });
+    store.model_routing.lock().unwrap().insert(
+        1,
+        json!({"revision": 1, "updated_at": 1_700_000_000.0, "document": seed}),
+    );
+    let (server, _, _) = start_wave5_server(Arc::clone(&store)).await;
+
+    // 1. Directory exposes both new plans (glm_coding_plan & baidu_token_plan) and status exposes egress.state.
+    let dir = send(server.addr, "GET", "/api/v4/oauth/subscriptions", &[ADMIN]).await;
+    assert_eq!(dir.status, 200, "{}", dir.text());
+    let dir_json = dir.json();
+    let providers: Vec<&str> = dir_json["data"]["subscriptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["provider"].as_str())
+        .collect();
+    assert!(providers.contains(&"glm_coding_plan"), "{providers:?}");
+    assert!(providers.contains(&"baidu_token_plan"), "{providers:?}");
+
+    let status = send(
+        server.addr,
+        "GET",
+        "/api/v4/oauth/status?provider=codex",
+        &[ADMIN],
+    )
+    .await;
+    assert_eq!(status.status, 200, "{}", status.text());
+    assert_eq!(status.json()["data"]["egress"]["state"], "direct");
+
+    // 2. Add, rename, rekey, and remove a glm_coding_plan account without touching the sibling codex row.
+    let cmd_path = "/api/v4/oauth/accounts/commands";
+    let added = send_body(
+        server.addr,
+        "POST",
+        cmd_path,
+        &[ADMIN, JSON_CT],
+        &serde_json::to_vec(&json!({
+            "action": "add",
+            "provider": "glm_coding_plan",
+            "method": "api_key",
+            "api_key": "glm-key-synthetic-1",
+            "alias": "GLM Main",
+            "expected_revision": 1,
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(added.status, 200, "{}", added.text());
+    assert_eq!(added.json()["data"]["revision"], 2);
+    let glm_aid = added.json()["data"]["account_id"]
+        .as_str()
+        .expect("account_id")
+        .to_owned();
+
+    let renamed = send_body(
+        server.addr,
+        "POST",
+        cmd_path,
+        &[ADMIN, JSON_CT],
+        &serde_json::to_vec(&json!({
+            "action": "rename",
+            "provider": "glm_coding_plan",
+            "account_id": glm_aid,
+            "alias": "GLM Work",
+            "expected_revision": 2,
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(renamed.status, 200, "{}", renamed.text());
+    assert_eq!(renamed.json()["data"]["revision"], 3);
+
+    // Sibling codex account must remain untouched!
+    let mid_doc = store.model_routing.lock().unwrap()[&1]["document"].clone();
+    let mid_rows = mid_doc["subscription_accounts"].as_array().unwrap();
+    assert!(
+        mid_rows
+            .iter()
+            .any(|r| r["provider"] == "codex" && r["account_id"] == codex_account_id),
+        "sibling codex account was wiped: {mid_rows:?}"
+    );
+    assert!(
+        mid_rows
+            .iter()
+            .any(|r| r["provider"] == "glm_coding_plan" && r["alias"] == "GLM Work"),
+        "glm_coding_plan rename did not persist: {mid_rows:?}"
+    );
+
+    let rekeyed = send_body(
+        server.addr,
+        "POST",
+        cmd_path,
+        &[ADMIN, JSON_CT],
+        &serde_json::to_vec(&json!({
+            "action": "reauth",
+            "provider": "glm_coding_plan",
+            "method": "api_key",
+            "account_id": glm_aid,
+            "api_key": "glm-key-synthetic-2",
+            "expected_revision": 3,
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(rekeyed.status, 200, "{}", rekeyed.text());
+    assert_eq!(rekeyed.json()["data"]["revision"], 4);
+
+    let removed = send_body(
+        server.addr,
+        "POST",
+        cmd_path,
+        &[ADMIN, JSON_CT],
+        &serde_json::to_vec(&json!({
+            "action": "remove",
+            "provider": "glm_coding_plan",
+            "account_id": glm_aid,
+            "expected_revision": 4,
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(removed.status, 200, "{}", removed.text());
+    assert_eq!(removed.json()["data"]["revision"], 5);
+
+    let final_doc = store.model_routing.lock().unwrap()[&1]["document"].clone();
+    let final_rows = final_doc["subscription_accounts"].as_array().unwrap();
+    assert_eq!(final_rows.len(), 1, "{final_rows:?}");
+    assert_eq!(final_rows[0]["provider"], "codex");
+}

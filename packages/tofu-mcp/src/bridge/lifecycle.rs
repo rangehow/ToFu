@@ -420,10 +420,16 @@ impl Bridge {
     /// A timed-out owner request can retry under the same per-name lock.
     pub(crate) async fn disconnect_saved_server(&self, name: &str) -> bool {
         let Some(lock) = self.existing_saved_server_lock(name) else {
+            self.prune_reconnect_lock(name);
             return true;
         };
-        let _guard = lock.lock().await;
-        self.close_saved_server(name).await
+        let closed = {
+            let _guard = lock.lock().await;
+            self.close_saved_server(name).await
+        };
+        drop(lock);
+        self.prune_reconnect_lock(name);
+        closed
     }
 
     fn existing_saved_server_lock(&self, name: &str) -> Option<Arc<tokio::sync::Mutex<()>>> {
@@ -436,7 +442,7 @@ impl Bridge {
         } else {
             // A first connect may already hold a lock before it has a session.
             let locks = self.reconnect.lock().unwrap_or_else(|p| p.into_inner());
-            locks.get(name).cloned()
+            locks.get(name).and_then(std::sync::Weak::upgrade)
         }
     }
 
@@ -478,7 +484,7 @@ impl Bridge {
             return json!({"error":"mcp_disconnect_unconfirmed"});
         }
         // Do not hold the owner-wide file lock while a transport shuts down.
-        match McpSettingsFile::open(path) {
+        let outcome = match McpSettingsFile::open(path) {
             Ok(file) => match file.remove(name, expected.as_ref()) {
                 Ok(()) => json!({"removed":true}),
                 Err(error) => json!({"error":error.code()}),
@@ -486,7 +492,11 @@ impl Bridge {
             Err(McpSettingsError::Missing) if expected.is_none() => json!({"removed":true}),
             Err(McpSettingsError::Missing) => json!({"error":McpSettingsError::Changed.code()}),
             Err(error) => json!({"error":error.code()}),
-        }
+        };
+        drop(_guard);
+        drop(lock);
+        self.prune_reconnect_lock(name);
+        outcome
     }
 
     #[cfg(feature = "native-network")]
@@ -525,12 +535,11 @@ impl Bridge {
         }
         {
             let locks = self.reconnect.lock().unwrap_or_else(|p| p.into_inner());
-            names.extend(
-                locks
-                    .iter()
-                    .filter(|(_, lock)| lock.try_lock().is_err())
-                    .map(|(name, _)| name.clone()),
-            );
+            names.extend(locks.iter().filter_map(|(name, weak)| {
+                weak.upgrade()
+                    .filter(|lock| lock.try_lock().is_err())
+                    .map(|_| name.clone())
+            }));
         }
         // Each name retains its own close acknowledgement. Await them together
         // so a slow peer cannot delay initiating the other closes.
@@ -557,6 +566,9 @@ impl Bridge {
             return Err("forget and preserve_catalog are mutually exclusive".into());
         }
         let Some(session) = self.detach_server(name, forget, preserve_catalog) else {
+            if forget {
+                self.prune_reconnect_lock(name);
+            }
             return Ok(true);
         };
         if tokio::time::timeout(MCP_DISCONNECT_TIMEOUT, session.close())
@@ -570,7 +582,13 @@ impl Bridge {
                     crate::pyjson::float_repr(MCP_DISCONNECT_TIMEOUT.as_secs_f64())
                 ),
             );
+            if forget {
+                self.prune_reconnect_lock(name);
+            }
             return Ok(false);
+        }
+        if forget {
+            self.prune_reconnect_lock(name);
         }
         Ok(true)
     }
@@ -644,6 +662,7 @@ impl Bridge {
             state.started = false;
         }
         self.credential_clear();
+        self.prune_dead_reconnect_locks();
         self.hooks.log("info", "[MCP] All servers disconnected");
     }
 

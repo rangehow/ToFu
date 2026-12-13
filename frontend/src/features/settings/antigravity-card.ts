@@ -16,6 +16,7 @@ import {t} from '../../i18n';
 import {createLifecycleScope, type LifecycleScope} from '../../lifecycle';
 import {createButton} from '../../ui';
 import {currentSettingsReadSession, type SettingsReadSession} from './panel-read-session';
+import {renderSubscriptionGuide} from './subscription-guides';
 
 const LOGIN_COMMAND = 'agy acp --login';
 const stateLabels = {
@@ -77,6 +78,8 @@ function createCard() {
   const account = document.createElement('p');
   account.className = 'oauth-provider-desc';
   account.setAttribute('aria-live', 'polite');
+  const guideHost = document.createElement('div');
+  guideHost.className = 'oauth-guide-host';
   const quota = document.createElement('p');
   quota.className = 'oauth-provider-desc';
   const installNotice = document.createElement('p');
@@ -86,14 +89,14 @@ function createCard() {
   browserHint.className = 'oauth-provider-desc';
   const setup = document.createElement('p');
   setup.className = 'oauth-provider-desc';
-  card.append(header, account, quota, installNotice, browserHint, setup);
-  return {card, icon, status, method, account, quota, installNotice,
+  card.append(header, account, guideHost, quota, installNotice, browserHint, setup);
+  return {card, icon, status, method, account, guideHost, quota, installNotice,
     browserHint, setup, connect, cancel, logout, install, refresh, manageModels};
 }
 
 function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleScope {
   const scope = createLifecycleScope();
-  const {card, status, method, account, quota, installNotice,
+  const {card, status, method, account, guideHost, quota, installNotice,
     browserHint, setup, connect, cancel, logout, install, refresh, manageModels} = createCard();
   const current = () => !scope.signal.aborted && session.isCurrent() && card.isConnected;
   const api = () => (featureRegistry.Api as {oauth: ReturnType<typeof createOauthEndpoints>}).oauth;
@@ -145,6 +148,10 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
       : t('settings.oauthAntigravityAccountUnconnected');
     quota.hidden = state !== 'ready';
     quota.textContent = t('settings.oauthAntigravityQuotaCliOnly');
+    renderSubscriptionGuide(guideHost, {
+      provider: 'antigravity',
+      connected: state === 'ready',
+    });
   }
   function translate() {
     method.textContent = t('settings.subscriptionAccountMethodCli');

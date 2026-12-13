@@ -746,6 +746,17 @@ fn reasoning_from_finished_message(
     }]
 }
 
+fn classify_http_error_outcome(status: u16, detail: String) -> ProviderOutcome {
+    if status == 413 || (status == 400 && stream::errors::is_prompt_too_long_message(&detail)) {
+        return ProviderOutcome::ContextOverflow { detail };
+    }
+    ProviderOutcome::HttpError {
+        status,
+        partial_text: String::new(),
+        detail,
+    }
+}
+
 fn map_parsed_outcome(
     parsed: &canonical::Result<StreamOutcome>,
     partial_text: String,
@@ -757,6 +768,9 @@ fn map_parsed_outcome(
         },
         Ok(StreamOutcome::Raised(raised)) => {
             let detail = raised.to_json().to_string();
+            if raised.class == "PromptTooLongError" {
+                return ProviderOutcome::ContextOverflow { detail };
+            }
             if raised.class == "ContentFilterError" {
                 return ProviderOutcome::HttpError {
                     status: 450,
@@ -887,11 +901,10 @@ pub fn decode(
             detail: detail.clone(),
         },
         None => match response.status {
-            Some(status) if status != 200 => ProviderOutcome::HttpError {
+            Some(status) if status != 200 => classify_http_error_outcome(
                 status,
-                partial_text: String::new(),
-                detail: String::from_utf8_lossy(&response.body).into_owned(),
-            },
+                String::from_utf8_lossy(&response.body).into_owned(),
+            ),
             None => ProviderOutcome::Internal {
                 detail: "transport returned neither status nor failure".into(),
             },
@@ -3129,11 +3142,7 @@ pub fn stream_decode(
         }
         let detail = String::from_utf8_lossy(&body).into_owned();
         return ProviderReport {
-            outcome: ProviderOutcome::HttpError {
-                status,
-                partial_text: String::new(),
-                detail,
-            },
+            outcome: classify_http_error_outcome(status, detail),
             parsed: None,
             response: TransportResponse {
                 status: Some(status),
@@ -4580,5 +4589,38 @@ impl<T: StreamingTransportPort> ProviderPort for ResilientStreamingProvider<T> {
             output_cap,
             Some(authorize),
         )
+    }
+}
+
+#[cfg(test)]
+mod context_overflow_classification_tests {
+    use super::*;
+    use crate::stream::{Raised, StreamOutcome};
+
+    #[test]
+    fn classifies_413_400_context_length_and_prompt_too_long_as_context_overflow() {
+        assert!(matches!(
+            classify_http_error_outcome(413, "Payload Too Large".into()),
+            ProviderOutcome::ContextOverflow { .. }
+        ));
+        assert!(matches!(
+            classify_http_error_outcome(
+                400,
+                r#"{"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 128000 tokens"}}"#.into()
+            ),
+            ProviderOutcome::ContextOverflow { .. }
+        ));
+        assert!(matches!(
+            classify_http_error_outcome(400, r#"{"error":{"message":"invalid json"}}"#.into()),
+            ProviderOutcome::HttpError { status: 400, .. }
+        ));
+        let raised = Ok(StreamOutcome::Raised(Raised::plain(
+            "PromptTooLongError",
+            "prompt is too long: 210000 tokens > 200000 maximum".into(),
+        )));
+        assert!(matches!(
+            map_parsed_outcome(&raised, String::new(), true),
+            ProviderOutcome::ContextOverflow { .. }
+        ));
     }
 }

@@ -48,7 +48,6 @@ use tofu_search_native::json_lite;
 
 const SYNC_TRANSLATE_MAX_CHARS: usize = 8000;
 const TRANSLATE_CHUNK_MAX_CHARS: usize = 6000;
-const MAX_TRANSLATE_TASKS: usize = 512;
 const MAX_BROWSER_FETCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BROWSER_FETCH_CHARS: usize = 100_000;
 const NIUTRANS_V1_DEFAULT_URL: &str = "https://api.niutrans.com/NiuTransServer/translation";
@@ -611,6 +610,86 @@ fn translation_system_prompt(source_lang: &str, target_lang: &str) -> String {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct TranslationUsage {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+}
+
+impl TranslationUsage {
+    fn from_value(usage: &Value) -> Self {
+        let prompt_tokens = usage
+            .get("prompt_tokens")
+            .or_else(|| usage.get("input_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let completion_tokens = usage
+            .get("completion_tokens")
+            .or_else(|| usage.get("output_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        Self {
+            prompt_tokens,
+            completion_tokens,
+        }
+    }
+
+    fn accumulate(&mut self, other: &Self) {
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(other.completion_tokens);
+    }
+
+    fn is_non_zero(&self) -> bool {
+        self.prompt_tokens > 0 || self.completion_tokens > 0
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.prompt_tokens.saturating_add(self.completion_tokens),
+        })
+    }
+}
+
+async fn persist_translation_usage(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    task_id: &str,
+    model: &str,
+    usage: &TranslationUsage,
+) {
+    if !usage.is_non_zero() {
+        return;
+    }
+    let ts_ms = now_millis();
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String("translation_usage_v1".to_owned()),
+    );
+    payload.insert(
+        "key".to_owned(),
+        Value::String(format!("u{owner_id}:{task_id}:{ts_ms}")),
+    );
+    payload.insert(
+        "value".to_owned(),
+        json!({
+            "ownerUserId": owner_id,
+            "taskId": task_id,
+            "model": model,
+            "promptTokens": usage.prompt_tokens,
+            "completionTokens": usage.completion_tokens,
+            "totalTokens": usage.prompt_tokens.saturating_add(usage.completion_tokens),
+            "recordedAtMs": ts_ms,
+        }),
+    );
+    let cmd_id = format!("translation-usage:{task_id}:{ts_ms}");
+    let _ = routes.command("record.put", payload, Some(cmd_id)).await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn translate_chunk(
     routes: &NativeRoutes,
@@ -620,7 +699,7 @@ async fn translate_chunk(
     target_lang: &str,
     source_lang: &str,
     mt_cfg: Option<&MtProviderConfig>,
-) -> Result<(String, String), TranslateError> {
+) -> Result<(String, String, TranslationUsage), TranslateError> {
     if let Some(mt) = mt_cfg {
         return match niutrans_translate(
             &mt.api_url,
@@ -632,15 +711,25 @@ async fn translate_chunk(
         )
         .await
         {
-            Ok(translated) => Ok((translated, format!("mt:{}", mt.provider))),
+            Ok(translated) => Ok((
+                translated,
+                format!("mt:{}", mt.provider),
+                TranslationUsage::default(),
+            )),
             Err((true, msg)) => Err(TranslateError::Timeout(msg)),
             Err((false, msg)) => Err(TranslateError::Upstream(msg)),
         };
     }
 
-    let target = resolve_owner_provider_target(routes, owner_id, tenant, None, None, "chat")
-        .await
-        .map_err(TranslateError::NoSlot)?;
+    // Prefer the owner's configured "cheap" tier for translation when no
+    // explicit model was requested, falling back to the default "chat" route.
+    let target =
+        match resolve_owner_provider_target(routes, owner_id, tenant, None, None, "cheap").await {
+            Ok(target) => target,
+            Err(_) => resolve_owner_provider_target(routes, owner_id, tenant, None, None, "chat")
+                .await
+                .map_err(TranslateError::NoSlot)?,
+        };
     let sys_prompt = translation_system_prompt(source_lang, target_lang);
     let messages = vec![json!({ "role": "user", "content": chunk })];
     let (url, hdrs, req_body) = build_upstream_chat_request(
@@ -676,11 +765,15 @@ async fn translate_chunk(
         )));
     }
     let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|_| json!({}));
-    let (content, _, _) = extract_completion_parts(&target.protocol, &parsed);
-    Ok((content.trim().to_owned(), target.model_id))
+    let (content, usage, _) = extract_completion_parts(&target.protocol, &parsed);
+    Ok((
+        content.trim().to_owned(),
+        target.model_id,
+        TranslationUsage::from_value(&usage),
+    ))
 }
 
-// ── Bounded owner-scoped TranslateTaskRegistry ──────────────────────────
+// ── Owner-scoped TranslateTaskRegistry (no live-work eviction caps) ─────
 
 struct TranslateTaskRecord {
     task_id: String,
@@ -692,8 +785,11 @@ struct TranslateTaskRecord {
     model: String,
     status_message: String,
     error: Option<String>,
+    usage: TranslationUsage,
     abort_tx: tokio::sync::watch::Sender<bool>,
+    #[allow(dead_code)]
     seq: u64,
+    #[allow(dead_code)]
     created_at_ms: i64,
     updated_at_ms: i64,
 }
@@ -729,6 +825,9 @@ impl TranslateTaskRecord {
         if let Some(err) = &self.error {
             obj.insert("error".to_owned(), Value::String(err.clone()));
         }
+        if self.usage.is_non_zero() {
+            obj.insert("usage".to_owned(), self.usage.to_json());
+        }
         Value::Object(obj)
     }
 }
@@ -760,6 +859,7 @@ fn register_translate_task(
         model: String::new(),
         status_message: "Translating…".to_owned(),
         error: None,
+        usage: TranslationUsage::default(),
         abort_tx,
         seq: next_translate_seq(),
         created_at_ms: now,
@@ -768,24 +868,6 @@ fn register_translate_task(
     let mut guard = translate_task_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    while guard.len() >= MAX_TRANSLATE_TASKS {
-        let oldest_key = guard
-            .iter()
-            .min_by(|(ka, a), (kb, b)| {
-                let a_running = a.status == "running";
-                let b_running = b.status == "running";
-                a_running
-                    .cmp(&b_running)
-                    .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
-                    .then_with(|| a.seq.cmp(&b.seq))
-                    .then_with(|| ka.cmp(kb))
-            })
-            .map(|(k, _)| k.clone());
-        let Some(key) = oldest_key else {
-            break;
-        };
-        guard.remove(&key);
-    }
     guard.insert(task_id, rec);
     abort_rx
 }
@@ -862,7 +944,11 @@ fn update_translate_task_partial(
 }
 
 enum TranslateTaskOutcome {
-    Done { translated: String, model: String },
+    Done {
+        translated: String,
+        model: String,
+        usage: TranslationUsage,
+    },
     Error(String),
     Aborted,
 }
@@ -879,11 +965,16 @@ fn finish_translate_task(task_id: &str, outcome: TranslateTaskOutcome) {
     }
     rec.updated_at_ms = now_millis();
     match outcome {
-        TranslateTaskOutcome::Done { translated, model } => {
+        TranslateTaskOutcome::Done {
+            translated,
+            model,
+            usage,
+        } => {
             rec.status = "done".to_owned();
             rec.translated = translated.clone();
             rec.partial = translated;
             rec.model = model;
+            rec.usage = usage;
             rec.status_message.clear();
             rec.error = None;
         }
@@ -1075,6 +1166,7 @@ fn spawn_translate_background_task(
                 TranslateTaskOutcome::Done {
                     translated: final_text,
                     model: model.clone(),
+                    usage: TranslationUsage::default(),
                 },
             );
             push_translate_frame(
@@ -1096,6 +1188,7 @@ fn spawn_translate_background_task(
         let total_chunks = chunks.len();
         let mut accumulated_masked = String::new();
         let mut used_model = String::new();
+        let mut total_usage = TranslationUsage::default();
 
         for (idx, (chunk, sep_before)) in chunks.into_iter().enumerate() {
             if *abort_rx.borrow() {
@@ -1137,10 +1230,11 @@ fn spawn_translate_background_task(
             };
 
             match res {
-                Ok((translated_chunk, model)) => {
+                Ok((translated_chunk, model, chunk_usage)) => {
                     accumulated_masked.push_str(sep_before);
                     accumulated_masked.push_str(&translated_chunk);
                     used_model = model;
+                    total_usage.accumulate(&chunk_usage);
                     let partial_restored =
                         restore_notranslate_segments(&accumulated_masked, &segments);
                     let status_msg = if total_chunks > 1 {
@@ -1200,6 +1294,7 @@ fn spawn_translate_background_task(
             return;
         }
 
+        persist_translation_usage(&bg_routes, owner_id, &tid, &used_model, &total_usage).await;
         let final_text = restore_notranslate_segments(&accumulated_masked, &segments);
         if let Some(ref binding) = conv_binding {
             persist_turn_translation(
@@ -1218,18 +1313,25 @@ fn spawn_translate_background_task(
             TranslateTaskOutcome::Done {
                 translated: final_text,
                 model: used_model.clone(),
+                usage: total_usage.clone(),
             },
         );
+        let mut done_frame = json!({
+            "type": "done",
+            "status": "done",
+            "model": used_model,
+        });
+        if total_usage.is_non_zero() {
+            if let Some(obj) = done_frame.as_object_mut() {
+                obj.insert("usage".to_owned(), total_usage.to_json());
+            }
+        }
         push_translate_frame(
             hub.as_ref(),
             owner_id,
             &tid,
             conv_binding.as_ref(),
-            json!({
-                "type": "done",
-                "status": "done",
-                "model": used_model,
-            }),
+            done_frame,
         );
     });
 
@@ -1644,12 +1746,19 @@ pub(crate) async fn handle(
             )
             .await
             {
-                Ok((translated_masked, model_name)) => {
+                Ok((translated_masked, model_name, usage)) => {
+                    persist_translation_usage(routes, owner, request_id, &model_name, &usage).await;
                     let out = restore_notranslate_segments(&translated_masked, &segments);
+                    let mut resp_body = json!({ "translated": out, "model": model_name });
+                    if usage.is_non_zero() {
+                        if let Some(obj) = resp_body.as_object_mut() {
+                            obj.insert("usage".to_owned(), usage.to_json());
+                        }
+                    }
                     Some(v4_json_response(
                         method,
                         StatusCode::OK,
-                        &json!({ "translated": out, "model": model_name }),
+                        &resp_body,
                         request_id,
                     ))
                 }
@@ -2608,6 +2717,7 @@ mod tests {
             TranslateTaskOutcome::Done {
                 translated: "should not overwrite".to_owned(),
                 model: "test-model".to_owned(),
+                usage: TranslationUsage::default(),
             },
         );
         let still_aborted =
@@ -2758,6 +2868,46 @@ mod tests {
                 StatusCode::BAD_REQUEST,
                 "expected 400 SSRF refusal for {blocked_url}"
             );
+        }
+    }
+
+    #[test]
+    fn translate_registry_never_evicts_running_tasks_and_tracks_usage() {
+        let prefix = format!("tr_no_cap_{}_", now_millis());
+        let mut ids = Vec::with_capacity(520);
+        for idx in 0..520 {
+            let id = format!("{prefix}{idx}");
+            let _rx = register_translate_task(999, "t-cap".into(), id.clone());
+            ids.push(id);
+        }
+        // Every single registered running task must remain present (no 512 cap).
+        for id in &ids {
+            assert!(
+                get_translate_task(999, "t-cap", id).is_some(),
+                "live translate task {id} must never be evicted"
+            );
+        }
+        let usage = TranslationUsage::from_value(&json!({
+            "prompt_tokens": 120,
+            "completion_tokens": 45,
+        }));
+        finish_translate_task(
+            &ids[0],
+            TranslateTaskOutcome::Done {
+                translated: "ok".into(),
+                model: "cheap-1".into(),
+                usage,
+            },
+        );
+        let polled = get_translate_task(999, "t-cap", &ids[0]).unwrap();
+        assert_eq!(polled["usage"]["prompt_tokens"], json!(120));
+        assert_eq!(polled["usage"]["completion_tokens"], json!(45));
+        assert_eq!(polled["usage"]["total_tokens"], json!(165));
+
+        // Clean up test entries from process-wide registry.
+        let mut guard = translate_task_registry().lock().unwrap();
+        for id in &ids {
+            guard.remove(id);
         }
     }
 }

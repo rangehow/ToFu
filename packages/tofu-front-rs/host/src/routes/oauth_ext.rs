@@ -360,6 +360,7 @@ pub(super) fn unauthenticated_provider_status(provider: &str) -> Value {
             "egress".to_owned(),
             json!({
                 "mode": "direct",
+                "state": "direct",
                 "reachable": null,
                 "blocked": false,
                 "reason": "",
@@ -438,6 +439,7 @@ pub(crate) async fn handle(
             if !provider.is_empty() && !OAUTH_PROVIDERS.contains(&provider.as_str()) {
                 return Some(v4_bad_request(method, "Invalid provider", path, request_id));
             }
+            let force_refresh = query_param(query, "refresh").as_deref() == Some("1");
             let stored_rows: Vec<Map<String, Value>> =
                 list_stored_oauth_tokens(routes, owner, auth_ctx)
                     .await
@@ -478,6 +480,47 @@ pub(crate) async fn handle(
             } else {
                 Map::new()
             };
+            if force_refresh && routes.plan_quota_network.is_some() {
+                let targets: Vec<&str> = if provider.is_empty() {
+                    vec!["codex", "claude"]
+                } else if matches!(provider.as_str(), "codex" | "claude") {
+                    vec![provider.as_str()]
+                } else {
+                    Vec::new()
+                };
+                for target in targets {
+                    let _ = super::oauth_live_quota::refresh_live_oauth_quota(
+                        routes,
+                        owner,
+                        auth_ctx,
+                        target,
+                        routing_doc.as_ref(),
+                    )
+                    .await;
+                }
+            }
+            let consumed_reset_at: Option<f64> = if provider.is_empty() || provider == "codex" {
+                let mut get_payload = Map::new();
+                get_payload.insert(
+                    "namespace".to_owned(),
+                    Value::String(RESET_OFFER_NAMESPACE.to_owned()),
+                );
+                get_payload.insert("key".to_owned(), Value::String(format!("{owner}:codex")));
+                get_payload.insert("user_id".to_owned(), Value::from(owner));
+                routes
+                    .query("record.get", get_payload)
+                    .await
+                    .ok()
+                    .and_then(|row| row.get("value").cloned())
+                    .and_then(|val| {
+                        (val.get("consumed").and_then(Value::as_bool) == Some(true))
+                            .then(|| val.get("consumed_at").and_then(Value::as_f64))
+                            .flatten()
+                    })
+            } else {
+                None
+            };
+            let now = now_seconds();
             let enrich = |p: &str, mut st: Value| -> Value {
                 if let Some(obj) = st.as_object_mut() {
                     if p == "codex" {
@@ -500,6 +543,32 @@ pub(crate) async fn handle(
                             for key in ["status", "auth_url", "redirect_mode", "exchange", "error"]
                             {
                                 obj.insert(key.to_owned(), flow[key].clone());
+                            }
+                        }
+                    }
+                    if obj.get("authenticated") == Some(&Value::Bool(true))
+                        && matches!(p, "codex" | "claude")
+                    {
+                        let acct_key = obj.get("account_id").and_then(Value::as_str).unwrap_or("");
+                        if let Some(entry) = routes.oauth_live_quota.get(owner, p, acct_key) {
+                            obj.insert(
+                                "quota".to_owned(),
+                                super::oauth_live_quota::project_cached_status_quota(&entry, now),
+                            );
+                            if p == "codex" {
+                                if let Some(mut offer) = entry.reset_offer.clone() {
+                                    if let Some(consumed_ts) = consumed_reset_at {
+                                        if consumed_ts >= entry.captured_at {
+                                            if let Some(offer_obj) = offer.as_object_mut() {
+                                                offer_obj.insert(
+                                                    "state".to_owned(),
+                                                    Value::String("consumed".to_owned()),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    obj.insert("reset_offer".to_owned(), offer);
+                                }
                             }
                         }
                     }
@@ -563,7 +632,33 @@ pub(crate) async fn handle(
                 }
                 Value::Object(all)
             };
-            if data["device"].is_object() || data["codex"]["device"].is_object() {
+            // On cold cache, warm live OAuth quota in the background without blocking status.
+            if !force_refresh && routes.plan_quota_network.is_some() {
+                for p in ["codex", "claude"] {
+                    let entry = if provider.is_empty() {
+                        data.get(p)
+                    } else if provider == p {
+                        Some(&data)
+                    } else {
+                        None
+                    };
+                    if let Some(st) = entry {
+                        if st.get("authenticated") == Some(&Value::Bool(true))
+                            && st.get("quota").is_none_or(Value::is_null)
+                        {
+                            super::oauth_live_quota::spawn_background_refresh_if_needed(
+                                routes,
+                                owner,
+                                auth_ctx,
+                                p,
+                                routing_doc.as_ref(),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            if force_refresh || data["device"].is_object() || data["codex"]["device"].is_object() {
                 return Some(super::v4_json_response_with_headers(
                     method,
                     StatusCode::OK,
@@ -751,6 +846,7 @@ pub(crate) async fn handle(
             {
                 return Some(v4_storage_problem(method, &err, path, request_id, false));
             }
+            routes.oauth_live_quota.invalidate(owner, "codex");
             let bytes = serde_json::to_vec(&json!({
                 "ok": true,
                 "consumed": true,
@@ -979,7 +1075,7 @@ pub(crate) async fn handle(
             let provider = parsed.get("provider").and_then(Value::as_str).unwrap_or("");
             let tier_command = matches!(action, "select_tier" | "clear_tier");
             if !SUBSCRIPTION_PROVIDERS.contains(&provider)
-                && !(tier_command && super::oauth_accounts::find_spec(provider).is_some())
+                && super::oauth_accounts::find_spec(provider).is_none()
             {
                 return Some(v4_bad_request(
                     method,
@@ -1181,75 +1277,107 @@ pub(crate) async fn handle(
             }
             let mut candidate = current_document.clone();
             let account_mutation = true;
-            let mut cleanup: Vec<String> = Vec::new();
+            let mut retired_cleanup: Vec<String> = Vec::new();
+            let mut staged_to_rollback: Option<String> = None;
+            let mut added_account_id: Option<String> = None;
             match action {
                 "rename" | "default" | "remove" => {
-                    let rows: Vec<Value> = candidate
+                    let all_rows: Vec<Value> = candidate
                         .get("subscription_accounts")
                         .and_then(Value::as_array)
-                        .map(|rows| {
-                            rows.iter()
-                                .filter(|row| {
-                                    row.get("provider").and_then(Value::as_str) == Some(provider)
-                                })
-                                .cloned()
-                                .collect()
-                        })
+                        .cloned()
                         .unwrap_or_default();
                     let account_id = parsed
                         .get("account_id")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let row = rows
+                    let row = all_rows
                         .iter()
                         .filter_map(Value::as_object)
                         .find(|row| {
                             row.get("account_id").and_then(Value::as_str) == Some(account_id)
+                                && row.get("provider").and_then(Value::as_str) == Some(provider)
                         })
                         .cloned();
-                    if action != "remove" && row.is_none() {
+                    let credit_pid =
+                        tofu_oauth::subscriptions::companion_credit_provider_id(provider);
+                    let find_cred_by_id = |doc: &Value, cid: &str| -> Option<Map<String, Value>> {
+                        doc.get("credentials")
+                            .and_then(Value::as_array)?
+                            .iter()
+                            .find(|c| c.get("credential_id").and_then(Value::as_str) == Some(cid))
+                            .and_then(Value::as_object)
+                            .cloned()
+                    };
+                    let (branch, credential) = if let Some(ref row_obj) = row {
+                        let method_str = row_obj
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or("oauth");
+                        let branch = match method_str {
+                            "api_key" => "plan",
+                            "api_credit" => "credit",
+                            _ => "oauth",
+                        };
+                        let cred = row_obj
+                            .get("credential_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .and_then(|cid| find_cred_by_id(&candidate, cid))
+                            .or_else(|| {
+                                let target = if branch == "credit" {
+                                    credit_pid.as_str()
+                                } else {
+                                    provider
+                                };
+                                tofu_oauth::accounts::credential_for_account(
+                                    &candidate, target, account_id,
+                                )
+                                .and_then(|v| v.as_object().cloned())
+                            });
+                        (branch, cred)
+                    } else if let Some(plan_cred) = tofu_oauth::accounts::credential_for_account(
+                        &candidate, provider, account_id,
+                    )
+                    .and_then(|v| v.as_object().cloned())
+                    {
+                        ("plan", Some(plan_cred))
+                    } else if !credit_pid.is_empty()
+                        && tofu_oauth::accounts::credential_for_account(
+                            &candidate,
+                            &credit_pid,
+                            account_id,
+                        )
+                        .is_some()
+                    {
+                        let credit_cred = tofu_oauth::accounts::credential_for_account(
+                            &candidate,
+                            &credit_pid,
+                            account_id,
+                        )
+                        .and_then(|v| v.as_object().cloned());
+                        ("credit", credit_cred)
+                    } else {
                         return Some(v4_bad_request(
                             method,
                             "Subscription account unavailable",
                             path,
                             request_id,
                         ));
-                    }
-                    let method_str = row
-                        .as_ref()
-                        .and_then(|row| row.get("method"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("oauth");
-                    let branch = match method_str {
-                        "api_key" => "plan",
-                        "api_credit" => "credit",
-                        _ => "oauth",
                     };
-                    let credential = row
-                        .as_ref()
-                        .and_then(|row| row.get("credential_id"))
-                        .and_then(Value::as_str)
-                        .and_then(|credential_id| {
-                            candidate
-                                .get("credentials")
-                                .and_then(Value::as_array)
-                                .and_then(|credentials| {
-                                    credentials.iter().find(|credential| {
-                                        credential.get("credential_id").and_then(Value::as_str)
-                                            == Some(credential_id)
-                                    })
-                                })
-                        })
-                        .and_then(Value::as_object)
-                        .cloned();
                     let alias = parsed.get("alias");
                     let legacy_subject = row
                         .as_ref()
                         .and_then(|row| row.get("subject_fingerprint"))
-                        .and_then(Value::as_str);
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            tofu_oauth::accounts::subject_fingerprint(provider, account_id)
+                        });
                     let result = match tofu_oauth::accounts::accounts_apply_update(
                         &candidate,
-                        &rows,
+                        &all_rows,
                         provider,
                         provider,
                         account_id,
@@ -1257,7 +1385,7 @@ pub(crate) async fn handle(
                         alias,
                         branch,
                         credential.as_ref(),
-                        legacy_subject,
+                        Some(&legacy_subject),
                     ) {
                         Ok(result) => result,
                         Err(error) => {
@@ -1280,7 +1408,7 @@ pub(crate) async fn handle(
                             remove_provider,
                         );
                     }
-                    cleanup = result
+                    retired_cleanup = result
                         .get("cleanup_references")
                         .and_then(Value::as_array)
                         .map(|references| {
@@ -1294,7 +1422,7 @@ pub(crate) async fn handle(
                 }
                 "add" | "reauth" => {
                     let method_str = parsed.get("method").and_then(Value::as_str).unwrap_or("");
-                    if method_str == "oauth"
+                    if matches!(method_str, "oauth" | "browser" | "device")
                         || (method_str.is_empty() && matches!(provider, "codex" | "claude"))
                     {
                         if !matches!(provider, "codex" | "claude") {
@@ -1305,7 +1433,9 @@ pub(crate) async fn handle(
                                 request_id,
                             ));
                         }
-                        let mode = parsed.get("mode").and_then(Value::as_str);
+                        let mode = parsed.get("mode").and_then(Value::as_str).or_else(|| {
+                            matches!(method_str, "browser" | "device").then_some(method_str)
+                        });
                         if provider == "codex" && mode == Some("device") {
                             if !super::oauth::can_use_host_oauth_files(routes, auth_ctx)
                                 || !is_human_ui_provenance(auth_ctx, headers, query, owner)
@@ -1362,7 +1492,7 @@ pub(crate) async fn handle(
                             },
                         );
                     }
-                    if action == "reauth" || !matches!(method_str, "api_key" | "api_credit") {
+                    if !matches!(method_str, "api_key" | "api_credit") {
                         return Some(v4_bad_request(
                             method,
                             "Unsupported subscription credential method",
@@ -1383,6 +1513,81 @@ pub(crate) async fn handle(
                             request_id,
                         ));
                     };
+                    let is_credit = method_str == "api_credit";
+                    let effective_base_url = if is_credit {
+                        match tofu_oauth::subscriptions::resolve_companion_base_url(
+                            provider,
+                            parsed.get("base_url").and_then(Value::as_str),
+                        ) {
+                            Ok(url) => Some(url),
+                            Err(err) => {
+                                return Some(v4_bad_request(
+                                    method,
+                                    err.message(),
+                                    path,
+                                    request_id,
+                                ))
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let target_pid = if is_credit {
+                        tofu_oauth::subscriptions::companion_credit_provider_id(provider)
+                    } else {
+                        provider.to_owned()
+                    };
+                    let subject = if is_credit {
+                        tofu_oauth::accounts::credit_subject_fingerprint(
+                            provider,
+                            secret,
+                            effective_base_url.as_deref().unwrap_or(""),
+                        )
+                    } else {
+                        tofu_oauth::accounts::subject_fingerprint(provider, secret)
+                    };
+                    let all_rows: Vec<Value> = candidate
+                        .get("subscription_accounts")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let peers: Vec<Value> = all_rows
+                        .iter()
+                        .filter(|r| {
+                            r.get("provider").and_then(Value::as_str) == Some(provider)
+                                && (r.get("method").and_then(Value::as_str) == Some("api_credit"))
+                                    == is_credit
+                        })
+                        .cloned()
+                        .collect();
+                    let exclude_aid = (action == "reauth")
+                        .then(|| parsed.get("account_id").and_then(Value::as_str))
+                        .flatten();
+                    if let Err(err) = tofu_oauth::accounts::accounts_check_duplicate_subject(
+                        &peers,
+                        &subject,
+                        exclude_aid,
+                        &[],
+                        is_credit,
+                    ) {
+                        return Some(v4_conflict(method, err.message(), path, request_id));
+                    }
+                    if action == "add"
+                        && tofu_oauth::accounts::plan_access(&candidate, &target_pid).is_none()
+                    {
+                        match ensure_plan_or_credit_provider_bundle(
+                            &candidate,
+                            provider,
+                            &target_pid,
+                            is_credit,
+                            effective_base_url.as_deref(),
+                        ) {
+                            Ok(updated_doc) => candidate = updated_doc,
+                            Err(msg) => {
+                                return Some(v4_bad_request(method, &msg, path, request_id));
+                            }
+                        }
+                    }
                     let staged = match crate::routes::providers::stage_model_routing_secret(
                         routes,
                         owner,
@@ -1397,39 +1602,31 @@ pub(crate) async fn handle(
                         Ok(staged) => staged,
                         Err(response) => return Some(response),
                     };
-                    let is_credit = method_str == "api_credit";
-                    let subject = if is_credit {
-                        tofu_oauth::accounts::credit_subject_fingerprint(
-                            provider,
-                            secret,
-                            parsed.get("base_url").and_then(Value::as_str).unwrap_or(""),
-                        )
-                    } else {
-                        tofu_oauth::accounts::subject_fingerprint(provider, secret)
-                    };
-                    let credential_id = format!(
-                        "cred_{}",
-                        random_hex(16).unwrap_or_else(|_| "account".to_owned())
-                    );
-                    let rows: Vec<Value> = candidate
-                        .get("subscription_accounts")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let result = match tofu_oauth::accounts::accounts_apply_plan_add(
-                        &candidate,
-                        &rows,
-                        provider,
-                        provider,
-                        &subject,
-                        parsed.get("alias"),
-                        &credential_id,
-                        &staged.reference,
-                        &staged.key_hint,
-                        is_credit,
-                    ) {
-                        Ok(result) => result,
-                        Err(error) => {
+                    staged_to_rollback = Some(staged.reference.clone());
+
+                    if action == "reauth" {
+                        let account_id = parsed
+                            .get("account_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let credential_id = all_rows
+                            .iter()
+                            .find(|r| {
+                                r.get("account_id").and_then(Value::as_str) == Some(account_id)
+                                    && r.get("provider").and_then(Value::as_str) == Some(provider)
+                            })
+                            .and_then(|r| r.get("credential_id").and_then(Value::as_str))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                tofu_oauth::accounts::credential_for_account(
+                                    &candidate,
+                                    &target_pid,
+                                    account_id,
+                                )
+                                .and_then(|c| c["credential_id"].as_str().map(str::to_owned))
+                            });
+                        let Some(credential_id) = credential_id else {
                             delete_secret_refs(
                                 routes,
                                 owner,
@@ -1437,13 +1634,110 @@ pub(crate) async fn handle(
                                 &[staged.reference],
                             )
                             .await;
-                            return Some(v4_bad_request(method, error.message(), path, request_id));
+                            return Some(v4_bad_request(
+                                method,
+                                "Subscription account unavailable",
+                                path,
+                                request_id,
+                            ));
+                        };
+                        let result = match tofu_oauth::accounts::accounts_apply_plan_rekey(
+                            &candidate,
+                            &all_rows,
+                            provider,
+                            provider,
+                            account_id,
+                            &credential_id,
+                            &subject,
+                            parsed.get("alias"),
+                            parsed.contains_key("alias"),
+                            &staged.reference,
+                            &staged.key_hint,
+                            is_credit,
+                            effective_base_url.as_deref(),
+                        ) {
+                            Ok(result) => result,
+                            Err(error) => {
+                                delete_secret_refs(
+                                    routes,
+                                    owner,
+                                    &tenant_id_str(principal),
+                                    &[staged.reference],
+                                )
+                                .await;
+                                return Some(v4_bad_request(
+                                    method,
+                                    error.message(),
+                                    path,
+                                    request_id,
+                                ));
+                            }
+                        };
+                        candidate = result.get("document").cloned().unwrap_or(candidate);
+                        if let Some(rows) = result.get("rows") {
+                            if let Some(object) = candidate.as_object_mut() {
+                                object.insert("subscription_accounts".to_owned(), rows.clone());
+                            }
                         }
-                    };
-                    candidate = result.get("document").cloned().unwrap_or(candidate);
-                    if let Some(rows) = result.get("rows") {
-                        if let Some(object) = candidate.as_object_mut() {
-                            object.insert("subscription_accounts".to_owned(), rows.clone());
+                        if let Some(old_ref) = result
+                            .get("old_reference")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            retired_cleanup.push(old_ref.to_owned());
+                        }
+                    } else {
+                        let credential_id = format!(
+                            "cred_{}",
+                            random_hex(16).unwrap_or_else(|_| "account".to_owned())
+                        );
+                        let result = match tofu_oauth::accounts::accounts_apply_plan_add(
+                            &candidate,
+                            &peers,
+                            provider,
+                            provider,
+                            &subject,
+                            parsed.get("alias"),
+                            &credential_id,
+                            &staged.reference,
+                            &staged.key_hint,
+                            is_credit,
+                        ) {
+                            Ok(result) => result,
+                            Err(error) => {
+                                delete_secret_refs(
+                                    routes,
+                                    owner,
+                                    &tenant_id_str(principal),
+                                    &[staged.reference],
+                                )
+                                .await;
+                                return Some(v4_bad_request(
+                                    method,
+                                    error.message(),
+                                    path,
+                                    request_id,
+                                ));
+                            }
+                        };
+                        candidate = result.get("document").cloned().unwrap_or(candidate);
+                        added_account_id = result
+                            .get("account_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        if let Some(added) = result
+                            .get("rows")
+                            .and_then(Value::as_array)
+                            .and_then(|rows| rows.last())
+                        {
+                            let mut merged_rows = all_rows;
+                            merged_rows.push(added.clone());
+                            if let Some(object) = candidate.as_object_mut() {
+                                object.insert(
+                                    "subscription_accounts".to_owned(),
+                                    Value::Array(merged_rows),
+                                );
+                            }
                         }
                     }
                 }
@@ -1473,17 +1767,178 @@ pub(crate) async fn handle(
             {
                 Ok(value) => value,
                 Err(response) => {
-                    delete_secret_refs(routes, owner, &tenant_id_str(principal), &cleanup).await;
+                    if let Some(staged_ref) = staged_to_rollback {
+                        delete_secret_refs(routes, owner, &tenant_id_str(principal), &[staged_ref])
+                            .await;
+                    }
                     return Some(response);
                 }
             };
-            delete_secret_refs(routes, owner, &tenant_id_str(principal), &cleanup).await;
-            Some(v4_json_response(
-                method,
-                StatusCode::OK,
-                &json!({"revision": revision}),
-                request_id,
-            ))
+            delete_secret_refs(routes, owner, &tenant_id_str(principal), &retired_cleanup).await;
+            routes.notify_model_routing_changed(owner);
+            let mut resp = json!({"revision": revision});
+            if let Some(aid) = added_account_id {
+                resp["account_id"] = json!(aid);
+            }
+            Some(v4_json_response(method, StatusCode::OK, &resp, request_id))
         }
     }
+}
+
+fn ensure_plan_or_credit_provider_bundle(
+    document: &Value,
+    provider: &str,
+    target_pid: &str,
+    is_credit: bool,
+    effective_base_url: Option<&str>,
+) -> Result<Value, String> {
+    if is_credit {
+        let preset = tofu_oauth::subscriptions::companion_api_preset(provider);
+        let base_url = effective_base_url
+            .filter(|s| !s.is_empty())
+            .or_else(|| preset.get("default_base_url").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_owned();
+        if base_url.is_empty() {
+            return Err("Companion API credit base URL is required".to_owned());
+        }
+        let protocol = preset
+            .get("protocol")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("openai_chat");
+        let label = preset
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(target_pid);
+        let brand = super::oauth_accounts::find_spec(provider)
+            .and_then(|s| s.get("brand").and_then(Value::as_str))
+            .unwrap_or("generic");
+        let template_key = preset
+            .get("template_key")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut bundle = if let Some(mut compiled) = (!template_key.is_empty())
+            .then(|| super::providers_ext::find_provider_template(template_key))
+            .flatten()
+            .and_then(|tpl| {
+                super::providers_ext::compile_provider_template_bundle(tpl, document).ok()
+            }) {
+            if let Some(p) = compiled.get_mut("provider").and_then(Value::as_object_mut) {
+                p.insert("provider_id".to_owned(), json!(target_pid));
+                p.insert("name".to_owned(), json!(label));
+                p.insert("brand".to_owned(), json!(brand));
+            }
+            if let Some(pa) = compiled
+                .get_mut("provider_access")
+                .and_then(Value::as_object_mut)
+            {
+                pa.insert("provider_id".to_owned(), json!(target_pid));
+            }
+            if let Some(conns) = compiled
+                .get_mut("connections")
+                .and_then(Value::as_array_mut)
+            {
+                for conn in conns.iter_mut().filter_map(Value::as_object_mut) {
+                    conn.insert("base_url".to_owned(), json!(base_url));
+                    conn.insert("protocol".to_owned(), json!(protocol));
+                }
+            }
+            compiled
+        } else {
+            let access_id = format!(
+                "pa_{}",
+                random_hex(8).unwrap_or_else(|_| "credit".to_owned())
+            );
+            let conn_id = format!(
+                "conn_{}",
+                random_hex(8).unwrap_or_else(|_| "credit".to_owned())
+            );
+            json!({
+                "provider": {
+                    "provider_id": target_pid,
+                    "name": label,
+                    "brand": brand,
+                    "scope": "owner",
+                },
+                "provider_access": {
+                    "provider_access_id": access_id,
+                    "provider_id": target_pid,
+                    "enabled": true,
+                    "quota_policy": {},
+                },
+                "connections": [{
+                    "connection_id": conn_id,
+                    "provider_access_id": access_id,
+                    "base_url": base_url,
+                    "protocol": protocol,
+                    "enabled": true,
+                    "priority": 0,
+                    "extra_headers": {},
+                }],
+                "credentials": [],
+                "offerings": [],
+                "deployments": [],
+            })
+        };
+        if let Some(obj) = bundle.as_object_mut() {
+            obj.remove("creators");
+            obj.remove("models");
+        }
+        return Ok(
+            tofu_oauth::accounts::apply_bundle_to_document(document, &bundle, true)["document"]
+                .clone(),
+        );
+    }
+
+    let Some(tpl) = super::providers_ext::find_provider_template(provider) else {
+        return Err(format!("Unknown plan subscription template '{provider}'"));
+    };
+    let bundle = match super::providers_ext::compile_provider_template_bundle(tpl, document) {
+        Ok(compiled) => compiled,
+        Err(_) => {
+            let access_id = format!("pa_{}", random_hex(8).unwrap_or_else(|_| "plan".to_owned()));
+            let conn_id = format!(
+                "conn_{}",
+                random_hex(8).unwrap_or_else(|_| "plan".to_owned())
+            );
+            let base_url = tpl.get("base_url").and_then(Value::as_str).unwrap_or("");
+            let protocol = tpl
+                .get("protocol")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("openai");
+            json!({
+                "provider": {
+                    "provider_id": target_pid,
+                    "name": tpl.get("name").cloned().unwrap_or_else(|| json!(target_pid)),
+                    "brand": tpl.get("brand").cloned().unwrap_or_else(|| json!("generic")),
+                    "scope": "owner",
+                },
+                "provider_access": {
+                    "provider_access_id": access_id,
+                    "provider_id": target_pid,
+                    "enabled": true,
+                    "quota_policy": {},
+                },
+                "connections": [{
+                    "connection_id": conn_id,
+                    "provider_access_id": access_id,
+                    "base_url": base_url,
+                    "protocol": protocol,
+                    "enabled": true,
+                    "priority": 0,
+                    "extra_headers": {},
+                }],
+                "credentials": [],
+                "offerings": [],
+                "deployments": [],
+            })
+        }
+    };
+    Ok(
+        tofu_oauth::accounts::apply_bundle_to_document(document, &bundle, false)["document"]
+            .clone(),
+    )
 }

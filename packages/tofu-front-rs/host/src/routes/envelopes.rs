@@ -162,7 +162,7 @@ fn hash_json_str_ascii(hasher: &mut Sha256, s: &str) {
     let mut idx = 0usize;
     while idx < bytes.len() {
         let b = bytes[idx];
-        if b >= 0x20 && b <= 0x7f && b != b'"' && b != b'\\' {
+        if (0x20..=0x7f).contains(&b) && b != b'"' && b != b'\\' {
             idx += 1;
             continue;
         }
@@ -1260,7 +1260,7 @@ mod tests {
         let samples = vec![
             json!({
                 "zeta": "中文测试\n\t\"quote\"\\slash\u{0007}\u{0008}\u{000c}\u{001f}🚀",
-                "alpha": [1, -42, 3.14, true, false, null, {"b": 2, "a": 1}],
+                "alpha": [1, -42, 3.25, true, false, null, {"b": 2, "a": 1}],
                 "nested": {"中文key": "值😀", "m": {"z": 0, "a": 9}}
             }),
             json!({"ok": false, "b": "keep explicit ok", "a": 1}),

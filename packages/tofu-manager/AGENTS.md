@@ -34,6 +34,17 @@ process boundaries are in `docs/ARCHITECTURE.md`.
   records for draining. `TOFU_CORE_RS_BIN` overrides native execution discovery.
   Clean shutdown joins the process and waits for inherited lease references
   within the caller's drain deadline before retiring the record.
+- Reload image selection (`http::select_reload_candidate`) is the one place
+  that decides which `tofu-manager` image this process may `execve`. A
+  `target/debug` candidate is never selectable unless the SERVING process is
+  itself a dev host (`SelfImage` says debug build or debug path class) AND the
+  operator set `TOFU_ALLOW_DEV_RELOAD=1`; unset refuses, and a serving release
+  host refuses even when it is set. A requested generation no selectable
+  candidate reports is refused by name
+  (`reload-refused: no published candidate for generation <id>`), never
+  satisfied with the first candidate on the ladder. The reply carries the
+  refusal on `POST /reload` (409) and on `/health` `reload.lastRefusal` /
+  `/status` `supervisorReload`, so a prover can see it without reading logs.
 - Threads: never size anything from the host; requests get a thread each.
   `resource_policy.rs` never reads CPU count; only evict-only `retention`
   defaults in `personal` mode consult memory and disk observations.

@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use tofu_manager::engine_control::{CONTROL_FORMAT, EXECUTION_SERVICE_FORMAT};
 use tofu_manager::http::{
     await_deferred_restart_quiescence, await_restart_quiescence, deferred_quiesce_max_wait_s,
-    RestartProbe, RestartTriggerDoor, Server, RESTART_QUIESCE_CEILING_MAX_WAIT_S,
+    FrontDoorProof, RestartProbe, RestartTriggerDoor, Server, RESTART_QUIESCE_CEILING_MAX_WAIT_S,
 };
 use tofu_manager::json::Object;
 use tofu_manager::procfs;
@@ -58,6 +58,12 @@ const DEFER_DEFAULT_MAX_WAIT_S: f64 = 3600.0;
 /// A loopback HTTP server answering one JSON body to every request, so the gate's
 /// real probe (`probe::get_json`) — not a stub — is what reads it.
 fn front_door(body: &'static str) -> u16 {
+    front_door_answering(200, body)
+}
+
+/// The same door, answering with an explicit status: a `500` whose body still
+/// claims a count is the audit's second shape of an unmeasurable front door.
+fn front_door_answering(status: u16, body: &'static str) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = listener.local_addr().expect("addr").port();
     std::thread::spawn(move || {
@@ -73,7 +79,8 @@ fn front_door(body: &'static str) -> u16 {
                 }
             }
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                if status == 200 { "OK" } else { "Internal Server Error" },
                 body.len(),
                 body
             );
@@ -178,7 +185,11 @@ fn a_deferred_restart_over_live_attempts_is_not_released_by_the_front_door_const
     // reported next to it as the blind source it is.
     assert_eq!(decision.engine_at_start, Some(4), "{decision:?}");
     assert_eq!(decision.in_flight_at_start, Some(4), "{decision:?}");
-    assert_eq!(decision.front_door_at_start, Some(0), "{decision:?}");
+    assert_eq!(
+        decision.front_door_at_start,
+        FrontDoorProof::Counted(0),
+        "{decision:?}"
+    );
     // Held for the whole budget instead of releasing at the first probe, and it
     // says it released with the attempts still there.
     assert_eq!(decision.outcome, "deadline", "{decision:?}");
@@ -223,7 +234,11 @@ fn an_unreadable_engine_is_named_by_the_deferred_door_and_never_reads_as_quiet()
 
     assert_eq!(decision.outcome, "unobserved", "{decision:?}");
     assert_eq!(decision.engine_at_start, None, "{decision:?}");
-    assert_eq!(decision.front_door_at_start, Some(0), "{decision:?}");
+    assert_eq!(
+        decision.front_door_at_start,
+        FrontDoorProof::Counted(0),
+        "{decision:?}"
+    );
     assert_eq!(decision.probes, 1, "{decision:?}");
     assert!(!decision.observed, "nothing was observed: {decision:?}");
     assert!(!decision.settles_quietly(), "{decision:?}");
@@ -430,9 +445,15 @@ fn both_doors_reach_the_same_verdict_for_the_same_observation() {
     }
 }
 
-/// (6) The deferred door's reading is the engine's, not the front door's: with the
-/// front door refusing to answer at all (the pre-audit `None` that used to be
-/// treated as approval), the engine's own count still decides.
+/// (6) The deferred door's reading is the engine's, not the front door's: whether
+/// the front door cannot be read at all (the pre-audit `None` that used to be
+/// treated as approval), answers a `500` whose body still claims a count, or
+/// answers its quiet constant, the engine's own count still decides.
+///
+/// The three front-door outcomes are named apart on the record
+/// (`FrontDoorProof`: `counted`/`refused`/`unknown`) precisely so this test can
+/// assert *which* one it saw instead of the old `Option`, where `None` meant both
+/// "nothing listens" and "I could not look".
 #[test]
 fn a_front_door_that_cannot_be_read_does_not_hide_the_engines_count() {
     let front = front_door(FRONT_DOOR_CONSTANT);
@@ -447,10 +468,35 @@ fn a_front_door_that_cannot_be_read_does_not_hide_the_engines_count() {
         Duration::from_millis(20),
         || Server::observe_sources(true, unreachable_front, &record),
     );
-    assert_eq!(decision.front_door_at_start, None, "{decision:?}");
+    // An unbound port is a *refusal*, which is positive proof and still not a
+    // count: the engine's five attempts outrank it either way.
+    assert_eq!(
+        decision.front_door_at_start,
+        FrontDoorProof::Refused,
+        "{decision:?}"
+    );
     assert_eq!(decision.engine_at_start, Some(5), "{decision:?}");
     assert_eq!(decision.outcome, "deadline", "{decision:?}");
     assert!(!decision.settles_quietly(), "{decision:?}");
+
+    // A `500` whose body claims a count is `unknown`, never that count: the front
+    // door is up and the number it printed is not a measurement.
+    let broken_front = front_door_answering(500, r#"{"quiet": true, "in_flight": 0}"#);
+    let broken = await_deferred_restart_quiescence(
+        "http-deferred",
+        "http-deferred",
+        0.2,
+        Duration::from_millis(20),
+        || Server::observe_sources(true, broken_front, &record),
+    );
+    assert_eq!(
+        broken.front_door_at_start,
+        FrontDoorProof::Unknown,
+        "{broken:?}"
+    );
+    assert_eq!(broken.engine_at_start, Some(5), "{broken:?}");
+    assert_eq!(broken.outcome, "deadline", "{broken:?}");
+    assert!(!broken.settles_quietly(), "{broken:?}");
 
     // And the readable front door changes nothing: it never outranks the engine.
     let quiet_looking = await_deferred_restart_quiescence(
@@ -460,7 +506,10 @@ fn a_front_door_that_cannot_be_read_does_not_hide_the_engines_count() {
         Duration::from_millis(20),
         || Server::observe_sources(true, front, &record),
     );
-    assert_eq!(quiet_looking.front_door_at_start, Some(0));
+    assert_eq!(
+        quiet_looking.front_door_at_start,
+        FrontDoorProof::Counted(0)
+    );
     assert_eq!(quiet_looking.outcome, "deadline", "{quiet_looking:?}");
 }
 

@@ -474,13 +474,29 @@ pub fn compose_with_resident(
                             &settle_data_dir,
                         );
                     }
-                    // 2. Watchdog fault signal parity for failed embedded sessions.
+                    // 2. Watchdog fault signal parity + event-driven convergence for embedded sessions.
                     let is_watchdog = task
                         .context
                         .get("sessionRole")
                         .and_then(serde_json::Value::as_str)
                         == Some("watchdog");
-                    if report.terminal != "done" && !is_watchdog {
+                    if report.terminal == "done" {
+                        if is_watchdog {
+                            tofu_core_rs::engine::serve::record_watchdog_review_watermark(
+                                client,
+                                task.identity.owner_user_id,
+                                &task.identity.conversation_id,
+                                &task.identity.turn_id,
+                            );
+                        } else {
+                            tofu_core_rs::engine::serve::auto_resolve_conversation_fault_signals(
+                                client,
+                                task.identity.owner_user_id,
+                                &task.identity.conversation_id,
+                                "auto_resolved_on_succeeded_turn",
+                            );
+                        }
+                    } else if !is_watchdog {
                         let detail = report
                             .error_detail
                             .as_deref()

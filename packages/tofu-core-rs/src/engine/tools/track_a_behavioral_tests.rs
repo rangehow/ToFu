@@ -2198,6 +2198,163 @@ fn hardening_watchdog_dual_namespaces_delegation_gates_route_r2_r4_and_unattende
         Some(0),
         "{snap_after}"
     );
+    assert_eq!(snap_after["open_signals_summary"]["total"], json!(0));
+
+    // 1b. Event-driven fault convergence (`auto_resolve_conversation_fault_signals`),
+    //     batch `watchdog_resolve_signals` filters, and accurate `stalled` detection
+    //     (historical consumed workers must NOT cause false-positive `stalled: true`).
+    super::router_channel_watchdog::emit_watchdog_fault_signal(
+        &client,
+        owner,
+        "turn_failure",
+        "coord-gamma",
+        "generic",
+        "transient provider error",
+    );
+    super::router_channel_watchdog::emit_watchdog_fault_signal(
+        &client,
+        owner,
+        "outbox_failure",
+        "coord-gamma",
+        "channel_send_failed",
+        "wechat outbox failed",
+    );
+    let closed_auto = super::router_channel_watchdog::auto_resolve_conversation_fault_signals(
+        &client,
+        owner,
+        "coord-gamma",
+        "auto_resolved_on_succeeded_turn",
+    );
+    assert_eq!(
+        closed_auto, 1,
+        "auto-resolve must close turn_failure for coord-gamma without closing outbox_failure"
+    );
+    let (_, snap_conv) = call_tool(&watchdog_port, "watchdog_snapshot", json!({}));
+    assert_eq!(
+        snap_conv["open_signals_summary"]["total"],
+        json!(1),
+        "only outbox_failure should remain open: {snap_conv}"
+    );
+    assert_eq!(
+        snap_conv["open_signals"][0]["kind"],
+        json!("outbox_failure"),
+        "{snap_conv}"
+    );
+
+    // Empty selector to `watchdog_resolve_signals` must fail closed.
+    let (e_empty, empty_res) = call_tool(
+        &watchdog_port,
+        "watchdog_resolve_signals",
+        json!({"resolution": "should_fail"}),
+    );
+    assert!(
+        e_empty && empty_res["error"] == json!("missing_signal_selector"),
+        "empty selector must fail closed: {empty_res}"
+    );
+
+    // Batch filter by `conversation_id` + `kind` closes the remaining signal cleanly.
+    let (e_batch, batch_res) = call_tool(
+        &watchdog_port,
+        "watchdog_resolve_signals",
+        json!({
+            "conversation_id": "coord-gamma",
+            "kind": "outbox_failure",
+            "resolution": "verified_channel_ok"
+        }),
+    );
+    assert!(
+        !e_batch,
+        "batch watchdog_resolve_signals failed: {batch_res}"
+    );
+    assert_eq!(batch_res["resolved_count"], json!(1), "{batch_res}");
+
+    // Seed a historical completed worker BEFORE coord-gamma's conversation `updated_at`
+    // and clear the stalled board task: coord-gamma must NOT be falsely marked `stalled: true`!
+    record_put(
+        &client,
+        owner,
+        tofu_contracts::coordinator_board::namespace(),
+        &board_key,
+        json!({
+            "scope": scope,
+            "board": {
+                "revision": 2,
+                "updatedAt": 1_700_000_000_000u64,
+                "summary": "All done",
+                "tasks": [{"title": "Pending task", "status": "done"}],
+            },
+            "taskKeys": ["pending-task"],
+        }),
+        None,
+        "seed-done-board",
+    )
+    .unwrap();
+    record_put(
+        &client,
+        owner,
+        super::coordination_runtime::WORKER_ASSIGNMENT_NAMESPACE,
+        &format!("{owner}:asgn-old-readonly"),
+        json!({
+            "assignment_id": "asgn-old-readonly",
+            "owner": owner,
+            "parent_conversation_id": "coord-gamma",
+            "status": "completed",
+            "review_status": Value::Null,
+            "completed_at": "2020-01-01T00:00:00Z",
+        }),
+        None,
+        "seed-old-worker",
+    )
+    .unwrap();
+    let (_, snap_healthy) = call_tool(&watchdog_port, "watchdog_snapshot", json!({}));
+    let gamma_healthy = snap_healthy["leads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["conversation_id"] == json!("coord-gamma"))
+        .expect("coord-gamma in healthy snapshot");
+    assert_eq!(
+        gamma_healthy["stalled"],
+        json!(false),
+        "historical completed worker consumed by newer lead turn must NOT mark stalled: {gamma_healthy}"
+    );
+    assert_eq!(gamma_healthy["unreviewed_worker_results"], json!(0));
+    assert_eq!(
+        gamma_healthy["historical_unreviewed_worker_results"],
+        json!(1)
+    );
+
+    // Now seed a worker completed AFTER the lead's last activity: MUST mark `stalled: true`!
+    record_put(
+        &client,
+        owner,
+        super::coordination_runtime::WORKER_ASSIGNMENT_NAMESPACE,
+        &format!("{owner}:asgn-fresh-unconsumed"),
+        json!({
+            "assignment_id": "asgn-fresh-unconsumed",
+            "owner": owner,
+            "parent_conversation_id": "coord-gamma",
+            "status": "completed",
+            "review_status": Value::Null,
+            "completed_at": "2099-01-01T00:00:00Z",
+        }),
+        None,
+        "seed-fresh-worker",
+    )
+    .unwrap();
+    let (_, snap_unconsumed) = call_tool(&watchdog_port, "watchdog_snapshot", json!({}));
+    let gamma_unconsumed = snap_unconsumed["leads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["conversation_id"] == json!("coord-gamma"))
+        .expect("coord-gamma in unconsumed snapshot");
+    assert_eq!(
+        gamma_unconsumed["stalled"],
+        json!(true),
+        "unconsumed worker completed after lead's last activity MUST mark stalled: {gamma_unconsumed}"
+    );
+    assert_eq!(gamma_unconsumed["unreviewed_worker_results"], json!(1));
 
     // 2. Settings allowlist + standing delegation + audit on `owner_settings` & `router_project`.
     let (e, bad_owner_setting) = call_tool(

@@ -1499,6 +1499,38 @@ pub fn emit_watchdog_fault_signal(
     );
 }
 
+/// Auto-resolve open turn/attempt fault signals for `conversation_id` once a
+/// subsequent Turn succeeds on that conversation (shared by embedded host).
+pub fn auto_resolve_conversation_fault_signals(
+    client: &StorageV2Client,
+    owner: u64,
+    conversation_id: &str,
+    resolution: &str,
+) -> usize {
+    super::tools::router_channel_watchdog::auto_resolve_conversation_fault_signals(
+        client,
+        owner,
+        conversation_id,
+        resolution,
+    )
+}
+
+/// Record the latest completed Watchdog review watermark in `watchdog.meta.v1`
+/// (shared by embedded host).
+pub fn record_watchdog_review_watermark(
+    client: &StorageV2Client,
+    owner: u64,
+    conversation_id: &str,
+    turn_id: &str,
+) {
+    super::tools::router_channel_watchdog::record_watchdog_review_watermark(
+        client,
+        owner,
+        conversation_id,
+        turn_id,
+    );
+}
+
 /// Reconstruct prior conversation history turns for `turn_id` (works across
 /// TofuDB, SQLite, and Postgres so embedded wakes never run with zero history).
 pub fn load_turn_history_messages(

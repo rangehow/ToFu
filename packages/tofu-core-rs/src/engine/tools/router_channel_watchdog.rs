@@ -33,6 +33,7 @@ const WATCHDOG_SIGNALS_NAMESPACE: &str = "watchdog.signals.v1";
 const WATCHDOG_OPEN_SIGNALS_NAMESPACE: &str = "router.watchdog.open.v1";
 const WATCHDOG_RECHECKS_NAMESPACE: &str = "watchdog.rechecks.v1";
 const WATCHDOG_MESSAGES_NAMESPACE: &str = "watchdog.messages.v1";
+const WATCHDOG_META_NAMESPACE: &str = "watchdog.meta.v1";
 
 /// Explicit allowlist of reversible conversation/composer settings writable
 /// under the owner's standing delegation (`docs/ROUTER.md` R11 & R12).
@@ -3249,6 +3250,155 @@ fn format_once_schedule_utc(unix_ms: u64) -> String {
     format!("once:{date_hm}")
 }
 
+fn parse_iso_utc_to_ms(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let s = trimmed
+        .strip_suffix('Z')
+        .or_else(|| trimmed.strip_suffix("+00:00"))
+        .or_else(|| trimmed.strip_suffix("-00:00"))
+        .unwrap_or(trimmed);
+    let (date, time) = s.split_once('T').or_else(|| s.split_once(' '))?;
+    let mut d_parts = date.split('-');
+    let year: i64 = d_parts.next()?.parse().ok()?;
+    let month: i64 = d_parts.next()?.parse().ok()?;
+    let day: i64 = d_parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (time_no_frac, millis): (&str, u64) = match time.split_once('.') {
+        Some((t, frac)) => {
+            let digits: String = frac.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let ms = match digits.len() {
+                0 => 0,
+                1 => digits.parse::<u64>().unwrap_or(0) * 100,
+                2 => digits.parse::<u64>().unwrap_or(0) * 10,
+                _ => digits[..3].parse::<u64>().unwrap_or(0),
+            };
+            (t, ms)
+        }
+        None => (time, 0),
+    };
+    let mut t_parts = time_no_frac.split(':');
+    let hour: i64 = t_parts.next()?.parse().ok()?;
+    let minute: i64 = t_parts.next()?.parse().ok()?;
+    let second: i64 = t_parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    u64::try_from(secs)
+        .ok()
+        .map(|v| v.saturating_mul(1000).saturating_add(millis))
+}
+
+fn parse_timestamp_value_to_ms(value: Option<&Value>) -> Option<u64> {
+    let val = value?;
+    if let Some(n) = val.as_u64() {
+        return if n == 0 {
+            None
+        } else if n < 1_000_000_000_000 {
+            Some(n.saturating_mul(1000))
+        } else {
+            Some(n)
+        };
+    }
+    if let Some(f) = val.as_f64() {
+        if f > 0.0 && f.is_finite() {
+            return Some(if f < 1_000_000_000_000.0 {
+                (f * 1000.0) as u64
+            } else {
+                f as u64
+            });
+        }
+    }
+    val.as_str().and_then(parse_iso_utc_to_ms)
+}
+
+fn signal_last_seen_ms(val: &Value) -> u64 {
+    parse_timestamp_value_to_ms(val.get("last_seen_ms"))
+        .or_else(|| parse_timestamp_value_to_ms(val.get("updatedAtMs")))
+        .or_else(|| parse_timestamp_value_to_ms(val.get("createdAtMs")))
+        .or_else(|| parse_timestamp_value_to_ms(val.get("last_seen_at")))
+        .or_else(|| parse_timestamp_value_to_ms(val.get("updated_at")))
+        .or_else(|| parse_timestamp_value_to_ms(val.get("created_at")))
+        .unwrap_or(0)
+}
+
+fn signal_conversation_id(val: &Value) -> Option<&str> {
+    val.get("conversation_id")
+        .or_else(|| val.get("conversationId"))
+        .or_else(|| val.get("targetConversationId"))
+        .or_else(|| val.get("sourceConversationId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_conversation_turn_fault_signal(val: &Value) -> bool {
+    let kind = val
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        kind.as_str(),
+        "turn_failure"
+            | "embedded_turn_failure"
+            | "attempt_failure"
+            | "turn_failed"
+            | "provider_failure"
+    ) {
+        return true;
+    }
+    // Never auto-close channel-wide outbox/account faults on an unrelated turn success.
+    if kind.contains("outbox") || kind.contains("channel") || kind.contains("storage") {
+        return false;
+    }
+    let code = val
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if code.contains("outbox") || code.contains("channel") || code.contains("storage") {
+        return false;
+    }
+    kind.is_empty() || kind.contains("turn") || kind.contains("attempt")
+}
+
+fn compact_signal_projection(val: &Value) -> Value {
+    let mut obj = Map::new();
+    for key in [
+        "id",
+        "signalId",
+        "kind",
+        "conversation_id",
+        "conversationId",
+        "code",
+        "status",
+        "occurrences",
+        "last_seen_at",
+        "last_seen_ms",
+        "summary",
+        "detail",
+        "namespace",
+    ] {
+        if let Some(v) = val.get(key).filter(|v| !v.is_null()) {
+            obj.insert(key.to_owned(), v.clone());
+        }
+    }
+    Value::Object(obj)
+}
+
 pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
@@ -3434,6 +3584,54 @@ pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
             open_signals.push(enriched);
         }
     }
+    open_signals.sort_by_key(|a| std::cmp::Reverse(signal_last_seen_ms(a)));
+    let newest_signal_ms = open_signals.first().map(signal_last_seen_ms).unwrap_or(0);
+    let newest_signal_at = open_signals
+        .first()
+        .and_then(|s| {
+            s.get("last_seen_at")
+                .or_else(|| s.get("updated_at"))
+                .or_else(|| s.get("created_at"))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_owned);
+    let mut by_kind_code: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut by_conv: std::collections::BTreeMap<
+        String,
+        (usize, std::collections::BTreeSet<String>),
+    > = std::collections::BTreeMap::new();
+    for sig in &open_signals {
+        let kind = sig.get("kind").and_then(Value::as_str).unwrap_or("signal");
+        let code = sig.get("code").and_then(Value::as_str).unwrap_or("unknown");
+        *by_kind_code.entry(format!("{kind}:{code}")).or_insert(0) += 1;
+        if let Some(conv) = signal_conversation_id(sig) {
+            let entry = by_conv
+                .entry(conv.to_owned())
+                .or_insert_with(|| (0, std::collections::BTreeSet::new()));
+            entry.0 += 1;
+            entry.1.insert(code.to_owned());
+        }
+    }
+    let by_conversation: Vec<Value> = by_conv
+        .into_iter()
+        .map(|(conv, (count, codes))| {
+            json!({
+                "conversation_id": conv,
+                "count": count,
+                "codes": codes.into_iter().collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let open_signals_summary = json!({
+        "total": open_signals.len(),
+        "newest_last_seen_ms": newest_signal_ms,
+        "newest_last_seen_at": newest_signal_at,
+        "by_kind_code": by_kind_code,
+        "by_conversation": by_conversation,
+    });
+    let compact_open_signals: Vec<Value> =
+        open_signals.iter().map(compact_signal_projection).collect();
     let active_workers: Vec<Value> = workers
         .iter()
         .map(|(_, doc, _)| doc.clone())
@@ -3454,14 +3652,42 @@ pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
             let running = active_jobs
                 .iter()
                 .any(|j| job_conversation_id(j) == Some(conv_id));
-            let pending_workers = workers
-                .iter()
-                .filter(|(_, w, _)| {
-                    w["parent_conversation_id"].as_str() == Some(conv_id)
-                        && matches!(w["status"].as_str(), Some("completed" | "failed"))
-                        && w["review_status"].is_null()
-                })
-                .count();
+            let lead_last_active_ms =
+                read_conversation_doc(cc.storage.client, owner, conv_id, false)
+                    .ok()
+                    .and_then(|doc| {
+                        parse_timestamp_value_to_ms(doc.pointer("/metadata/updated_at"))
+                            .or_else(|| {
+                                parse_timestamp_value_to_ms(doc.pointer("/metadata/updatedAt"))
+                            })
+                            .or_else(|| {
+                                parse_timestamp_value_to_ms(doc.pointer("/metadata/updatedAtMs"))
+                            })
+                            .or_else(|| parse_timestamp_value_to_ms(doc.get("updated_at")))
+                            .or_else(|| parse_timestamp_value_to_ms(doc.get("updatedAt")))
+                            .or_else(|| parse_timestamp_value_to_ms(doc.get("updatedAtMs")))
+                    })
+                    .unwrap_or(0);
+            let mut historical_unreviewed = 0usize;
+            let mut actionable_unreviewed = 0usize;
+            for (_, w, _) in &workers {
+                if w["parent_conversation_id"].as_str() != Some(conv_id)
+                    || !matches!(w["status"].as_str(), Some("completed" | "failed"))
+                    || !w["review_status"].is_null()
+                {
+                    continue;
+                }
+                historical_unreviewed += 1;
+                let completed_ms = parse_timestamp_value_to_ms(w.get("completed_at"))
+                    .or_else(|| parse_timestamp_value_to_ms(w.get("updated_at")))
+                    .unwrap_or(0);
+                // A completed/failed worker is actionable only if it finished after
+                // the lead's last activity (meaning the lead has not yet consumed
+                // its settlement wake), or when lead activity is unknown.
+                if lead_last_active_ms == 0 || completed_ms > lead_last_active_ms {
+                    actionable_unreviewed += 1;
+                }
+            }
             let running_workers_for_lead = workers
                 .iter()
                 .filter(|(_, w, _)| {
@@ -3513,16 +3739,21 @@ pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
                 .unwrap_or(0);
             let stalled_board =
                 running_workers_for_lead == 0 && (board_in_progress > 0 || board_ready > 0);
+            let stalled = !running
+                && (queued_items > 0
+                    || (running_workers_for_lead == 0
+                        && (actionable_unreviewed > 0 || stalled_board)));
             Some(json!({
                 "project_path": proj,
                 "conversation_id": conv_id,
                 "running": running,
                 "running_workers": running_workers_for_lead,
-                "unreviewed_worker_results": pending_workers,
+                "unreviewed_worker_results": actionable_unreviewed,
+                "historical_unreviewed_worker_results": historical_unreviewed,
                 "queued_items": queued_items,
                 "board_in_progress_tasks": board_in_progress,
                 "board_ready_tasks": board_ready,
-                "stalled": !running && (pending_workers > 0 || stalled_board || queued_items > 0),
+                "stalled": stalled,
             }))
         })
         .collect();
@@ -3542,7 +3773,8 @@ pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
                 "outbox_active": outbox_active,
                 "outbox_issues": outbox_issues,
             },
-            "open_signals": open_signals,
+            "open_signals_summary": open_signals_summary,
+            "open_signals": compact_open_signals,
         })
         .to_string(),
         is_error: false,
@@ -3560,15 +3792,67 @@ pub(super) fn tool_watchdog_resolve_signals(cc: &CoordinationContext<'_>, args: 
         .map(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect()
         })
         .unwrap_or_default();
+    let filter_conv = args
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let filter_code = args
+        .get("code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let filter_kind = args
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let filter_before_ms = args
+        .get("before_iso")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            parse_iso_utc_to_ms(raw).ok_or_else(|| format!("Invalid before_iso timestamp: {raw}"))
+        })
+        .transpose();
+    let filter_before_ms = match filter_before_ms {
+        Ok(v) => v,
+        Err(msg) => {
+            return ToolRun::Finished {
+                output: json!({"ok": false, "error": "invalid_before_iso", "detail": msg})
+                    .to_string(),
+                is_error: true,
+            };
+        }
+    };
+    let has_filter = filter_conv.is_some()
+        || filter_code.is_some()
+        || filter_kind.is_some()
+        || filter_before_ms.is_some();
+    if ids.is_empty() && !has_filter {
+        return ToolRun::Finished {
+            output: json!({
+                "ok": false,
+                "error": "missing_signal_selector",
+                "detail": "Provide non-empty signal_ids or at least one filter (conversation_id, code, kind, before_iso).",
+            })
+            .to_string(),
+            is_error: true,
+        };
+    }
     let resolution = args
         .get("resolution")
         .and_then(Value::as_str)
         .unwrap_or("resolved");
     let mut resolved = Vec::new();
+    let mut resolved_set = std::collections::HashSet::new();
     for id in ids {
         let mut closed_any = false;
         // 1. Resolve in `watchdog.signals.v1` (accept both bare `sig:...` key and raw id).
@@ -3638,12 +3922,107 @@ pub(super) fn tool_watchdog_resolve_signals(cc: &CoordinationContext<'_>, args: 
                 }
             }
         }
-        if closed_any {
+        if closed_any && resolved_set.insert(id.clone()) {
             resolved.push(id);
         }
     }
+
+    if has_filter {
+        let matches_filter = |val: &Value| -> bool {
+            if val["status"].as_str() == Some("resolved") {
+                return false;
+            }
+            if let Some(conv) = filter_conv {
+                if signal_conversation_id(val) != Some(conv) {
+                    return false;
+                }
+            }
+            if let Some(code) = filter_code {
+                if val.get("code").and_then(Value::as_str) != Some(code) {
+                    return false;
+                }
+            }
+            if let Some(kind) = filter_kind {
+                if val.get("kind").and_then(Value::as_str) != Some(kind) {
+                    return false;
+                }
+            }
+            if let Some(before_ms) = filter_before_ms {
+                let seen_ms = signal_last_seen_ms(val);
+                if seen_ms == 0 || seen_ms > before_ms {
+                    return false;
+                }
+            }
+            true
+        };
+        let namespaces = [
+            (
+                WATCHDOG_SIGNALS_NAMESPACE,
+                "sig:".to_owned(),
+                "wd-resolve-batch",
+            ),
+            (
+                WATCHDOG_OPEN_SIGNALS_NAMESPACE,
+                format!("{owner}:"),
+                "wd-resolve-open-batch",
+            ),
+        ];
+        for (ns, prefix, cmd_prefix) in namespaces {
+            if let Ok(rows) = record_list_all(cc.storage.client, owner, ns, Some(&prefix)) {
+                for row in rows {
+                    let Some(val) = row.get("value").filter(|v| v.is_object()) else {
+                        continue;
+                    };
+                    if ns == WATCHDOG_OPEN_SIGNALS_NAMESPACE
+                        && val
+                            .get("owner")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|o| o != owner)
+                    {
+                        continue;
+                    }
+                    if !matches_filter(val) {
+                        continue;
+                    }
+                    let Some(key) = row
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let sig_id = val
+                        .get("id")
+                        .or_else(|| val.get("signalId"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(key)
+                        .to_owned();
+                    let mut doc = val.clone();
+                    doc["status"] = json!("resolved");
+                    doc["resolution"] = json!(resolution);
+                    doc["resolved_at"] = json!(now_iso());
+                    if record_put(
+                        cc.storage.client,
+                        owner,
+                        ns,
+                        key,
+                        doc,
+                        row.get("version").and_then(Value::as_u64),
+                        &cc.storage.cmd_id(&format!("{cmd_prefix}:{key}")),
+                    )
+                    .is_ok()
+                        && resolved_set.insert(sig_id.clone())
+                    {
+                        resolved.push(sig_id);
+                    }
+                }
+            }
+        }
+    }
+
     ToolRun::Finished {
-        output: json!({"ok": true, "resolved": resolved}).to_string(),
+        output: json!({"ok": true, "resolved_count": resolved.len(), "resolved": resolved})
+            .to_string(),
         is_error: false,
     }
 }
@@ -3856,6 +4235,123 @@ pub(crate) fn emit_watchdog_fault_signal(
         doc,
         expected_ver,
         &cmd_id,
+    );
+}
+
+/// Event-driven convergence: when a conversation subsequently completes a Turn
+/// successfully, automatically resolve its open turn/attempt failure signals in
+/// both `watchdog.signals.v1` and `router.watchdog.open.v1` (exact invalidation,
+/// zero TTL heuristics).
+pub(crate) fn auto_resolve_conversation_fault_signals(
+    client: &tofu_storage_client::StorageV2Client,
+    owner: u64,
+    conversation_id: &str,
+    resolution: &str,
+) -> usize {
+    if owner == 0 || conversation_id.is_empty() {
+        return 0;
+    }
+    let mut closed = 0usize;
+    let resolved_at = now_iso();
+    let now_ms = now_unix_ms();
+    let namespaces = [
+        (
+            WATCHDOG_SIGNALS_NAMESPACE,
+            "sig:".to_owned(),
+            "wd-auto-resolve",
+        ),
+        (
+            WATCHDOG_OPEN_SIGNALS_NAMESPACE,
+            format!("{owner}:"),
+            "wd-auto-resolve-open",
+        ),
+    ];
+    for (ns, prefix, cmd_prefix) in namespaces {
+        let Ok(rows) = record_list_all(client, owner, ns, Some(&prefix)) else {
+            continue;
+        };
+        for row in rows {
+            let Some(val) = row.get("value").filter(|v| v.is_object()) else {
+                continue;
+            };
+            if val["status"].as_str() == Some("resolved") {
+                continue;
+            }
+            if ns == WATCHDOG_OPEN_SIGNALS_NAMESPACE
+                && val
+                    .get("owner")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|o| o != owner)
+            {
+                continue;
+            }
+            if signal_conversation_id(val) != Some(conversation_id) {
+                continue;
+            }
+            if !is_conversation_turn_fault_signal(val) {
+                continue;
+            }
+            let Some(key) = row
+                .get("key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let mut doc = val.clone();
+            doc["status"] = json!("resolved");
+            doc["resolution"] = json!(resolution);
+            doc["resolved_at"] = json!(resolved_at);
+            doc["resolved_by"] = json!("auto_turn_recovery");
+            if record_put(
+                client,
+                owner,
+                ns,
+                key,
+                doc,
+                row.get("version").and_then(Value::as_u64),
+                &format!("{cmd_prefix}:{key}:{now_ms}"),
+            )
+            .is_ok()
+            {
+                closed += 1;
+            }
+        }
+    }
+    closed
+}
+
+/// Record the latest completed Watchdog review watermark in `watchdog.meta.v1`
+/// so periodic `router_watchdog_review` sweeps skip redundant wakes when no
+/// signal has appeared or recurred since the Watchdog's last completed review.
+pub(crate) fn record_watchdog_review_watermark(
+    client: &tofu_storage_client::StorageV2Client,
+    owner: u64,
+    conversation_id: &str,
+    turn_id: &str,
+) {
+    if owner == 0 || conversation_id.is_empty() {
+        return;
+    }
+    let key = format!("{owner}:last_review");
+    let existing = record_get(client, owner, WATCHDOG_META_NAMESPACE, &key).ok();
+    let expected_ver = existing.as_ref().and_then(|r| r["version"].as_u64());
+    let now_ms = now_unix_ms();
+    let doc = json!({
+        "owner": owner,
+        "conversation_id": conversation_id,
+        "turn_id": turn_id,
+        "reviewed_at_ms": now_ms,
+        "reviewed_at": now_iso(),
+    });
+    let _ = record_put(
+        client,
+        owner,
+        WATCHDOG_META_NAMESPACE,
+        &key,
+        doc,
+        expected_ver,
+        &format!("wd-review-watermark:{owner}:{turn_id}:{now_ms}"),
     );
 }
 

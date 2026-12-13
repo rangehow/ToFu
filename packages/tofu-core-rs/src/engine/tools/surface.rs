@@ -1231,14 +1231,18 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "watchdog_resolve_signals",
-        "Resolve verified watchdog fault signals.",
+        "Resolve verified watchdog fault signals by explicit signal_ids or batch filters (conversation_id, code, kind, before_iso).",
         json!({
             "type": "object",
             "properties": {
                 "signal_ids": {"type": "array", "items": {"type": "string"}},
+                "conversation_id": {"type": "string"},
+                "code": {"type": "string"},
+                "kind": {"type": "string"},
+                "before_iso": {"type": "string"},
                 "resolution": {"type": "string"}
             },
-            "required": ["signal_ids", "resolution"]
+            "required": ["resolution"]
         }),
     );
     add(

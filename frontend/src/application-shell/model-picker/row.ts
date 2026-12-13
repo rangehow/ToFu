@@ -26,7 +26,7 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
     ? model.model_id
     : (declared || ports.shortName(model.model_id));
   const coordinatorCliBlocked = Boolean(ports.isCoordinatorConversation?.()) && isExternalCliOnlyModel(model);
-  const disabled = (Boolean(model.external_runtime) && model.availability === 'no_route') || coordinatorCliBlocked;
+  const disabled = model.availability === 'no_route' || coordinatorCliBlocked;
   const choose = createButton({ label: '', variant: 'ghost', size: 'sm', disabled }, document);
   choose.classList.add('ps-dd-model-choice'); choose.removeAttribute('role'); choose.tabIndex = 0;
   const icon = document.createElement('span'); icon.className = 'ps-dd-icon'; icon.innerHTML = ports.icon(ports.brand(model), 14) || '✦';

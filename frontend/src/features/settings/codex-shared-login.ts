@@ -97,7 +97,8 @@ export function renderCodexSharedLogin(
     current.paint = () => {
       const s = current.status;
       const shared = s?.credential_source === 'local_codex' || s?.credential_source === 'desktop_codex';
-      const connected = !!s?.authenticated;
+      const expired = Boolean(s?.access_token_expired || s?.refresh_invalidated);
+      const connected = !!s?.authenticated && !expired;
       const pending = ['started', 'waiting_callback', 'exchanging'].includes(s?.status ?? '');
       title.textContent = t('settings.codexSharedTitle');
       benefit.textContent = t('settings.codexSharedBenefit');

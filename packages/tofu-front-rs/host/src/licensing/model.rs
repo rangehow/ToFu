@@ -29,6 +29,7 @@ pub enum LicenseError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommercialTier {
+    SelfHosted,
     Community,
     Pro,
     Lab,
@@ -38,6 +39,7 @@ pub enum CommercialTier {
 impl CommercialTier {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::SelfHosted => "self_hosted",
             Self::Community => "community",
             Self::Pro => "pro",
             Self::Lab => "lab",
@@ -51,7 +53,7 @@ impl CommercialTier {
         match self {
             Self::Community => Some(1),
             Self::Pro => Some(5),
-            Self::Lab | Self::Enterprise => None,
+            Self::SelfHosted | Self::Lab | Self::Enterprise => None,
         }
     }
 }
@@ -67,6 +69,7 @@ impl FromStr for CommercialTier {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "self_hosted" | "self-hosted" | "selfhosted" => Ok(Self::SelfHosted),
             "community" | "free" => Ok(Self::Community),
             "pro" | "studio" => Ok(Self::Pro),
             "lab" | "team" => Ok(Self::Lab),
@@ -144,6 +147,7 @@ impl FromStr for CommercialFeature {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LicenseStatus {
+    SelfHosted,
     CommunityDefault,
     Active,
     GracePeriod,

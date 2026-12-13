@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "tofu.commercial-entitlements/v1",
   "title": "ToFu commercial tier, signed offline license, and entitlement evaluation contract v1",
-  "description": "Single source of truth for ToFu commercial tiers (Community Open Core, Pro Studio, Research Lab/Team, Enterprise), Ed25519 offline-verifiable license payloads, and deterministic feature access verdicts. Entitlements are explicit commercial license policy, never hardware-derived limits.",
+  "description": "Single source of truth for ToFu editions (Self-Hosted unrestricted source builds, plus commercial Community, Pro Studio, Research Lab/Team, and Enterprise distributions), Ed25519 offline-verifiable license payloads, and deterministic feature access verdicts. Entitlements are explicit distribution/license policy, never hardware-derived limits.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "tier", "status", "subject", "features"],
@@ -26,11 +26,12 @@
   "$defs": {
     "commercialTier": {
       "type": "string",
-      "enum": ["community", "pro", "lab", "enterprise"]
+      "enum": ["self_hosted", "community", "pro", "lab", "enterprise"]
     },
     "licenseStatus": {
       "type": "string",
       "enum": [
+        "self_hosted",
         "community_default",
         "active",
         "grace_period",

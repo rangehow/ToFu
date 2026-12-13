@@ -211,12 +211,12 @@ fn plans_catalog() -> Value {
         },
         {
             "tier": "pro",
-            "priceUsdMonthly": 29,
-            "priceUsdYearly": 199,
-            "priceCnyMonthly": 129,
-            "priceCnyYearly": 899,
-            "earlyBirdUsd": 199,
-            "earlyBirdCny": 799,
+            "priceUsdMonthly": 19,
+            "priceUsdYearly": 149,
+            "priceCnyMonthly": 39,
+            "priceCnyYearly": 299,
+            "earlyBirdUsd": 99,
+            "earlyBirdCny": 199,
             "maxDevices": 5,
             "seats": 1,
             "recommended": true
@@ -244,6 +244,10 @@ fn status_payload(snapshot: &OwnerLicenseSnapshot) -> Value {
         map.insert(
             "trusted_keys_configured".to_owned(),
             Value::from(snapshot.trusted_keys_configured as u64),
+        );
+        map.insert(
+            "commercial_enforced".to_owned(),
+            Value::Bool(snapshot.commercial_enforced),
         );
         map.insert("plans".to_owned(), plans_catalog());
     }

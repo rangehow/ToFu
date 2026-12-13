@@ -60,16 +60,18 @@ export function createHud(ports: { classic(): void; openEdition?(): void }) {
 
   return {
     element: bar,
-    setEditionBadge(tier: 'community' | 'pro' | 'lab' | 'enterprise') {
+    setEditionBadge(tier: 'self_hosted' | 'community' | 'pro' | 'lab' | 'enterprise') {
       if (!editionBtn) return;
       editionBtn.dataset.tier = tier;
-      editionBtn.textContent = tier === 'pro'
-        ? 'Studio · PRO'
-        : tier === 'lab'
-          ? 'Studio · LAB'
-          : tier === 'enterprise'
-            ? 'Studio · ENT'
-            : t('world.hud.edition');
+      editionBtn.textContent = tier === 'self_hosted'
+        ? t('world.hud.editionSelfHosted')
+        : tier === 'pro'
+          ? 'Studio · PRO'
+          : tier === 'lab'
+            ? 'Studio · LAB'
+            : tier === 'enterprise'
+              ? 'Studio · ENT'
+              : t('world.hud.edition');
     },
     update(view: HudView) {
       dot.dataset.state = view.push;

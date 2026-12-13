@@ -27,7 +27,9 @@ pub use model::{
     LicensePayload, LicenseStatus, LicenseSubject, ENTITLEMENTS_SCHEMA, LICENSE_PAYLOAD_SCHEMA,
     LICENSE_TOKEN_PREFIX,
 };
-pub use policy::{community_report, evaluate_feature_for_tier, evaluate_features};
+pub use policy::{
+    community_report, evaluate_feature_for_tier, evaluate_features, self_hosted_report,
+};
 pub use store::{LicenseStore, OwnerLicenseSnapshot, StoreError};
 
 #[cfg(test)]

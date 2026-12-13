@@ -2892,6 +2892,14 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             None,
         );
         merge_extra_headers(&mut prepared.sealed, &target.extra_headers);
+        if target.protocol == Protocol::Anthropic
+            && target
+                .extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-claude-code-session-id"))
+        {
+            prepared.sealed.url = tofu_oauth::cloaking::claude_oauth_url(&prepared.sealed.url);
+        }
         if metered_protocol.is_some_and(|protocol| protocol != target.protocol) {
             return Err("The metered request protocol does not match the admitted route".into());
         }

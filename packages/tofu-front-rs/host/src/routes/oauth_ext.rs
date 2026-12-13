@@ -30,8 +30,6 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
-use tofu_oauth::flow_manager::project_oauth_status;
-use tofu_oauth::token_store::{codex_snapshot_expiry, read_owned_codex_record};
 
 mod account_key_storage;
 mod account_metadata;
@@ -223,6 +221,7 @@ async fn update_antigravity_binding(
                 Some(format!("oauth.antigravity.binding:{command_id}")),
             )
             .await?;
+        routes.notify_model_routing_changed(owner);
     }
 
     if ready {
@@ -307,7 +306,7 @@ async fn has_any_oauth_token(routes: &NativeRoutes, owner: i64, ctx: &AuthContex
     }
 }
 
-fn unauthenticated_provider_status(provider: &str) -> Value {
+pub(super) fn unauthenticated_provider_status(provider: &str) -> Value {
     let provider_id = match provider {
         "claude" => "oauth_claude",
         "codex" => "oauth_codex",
@@ -380,25 +379,7 @@ pub(super) async fn owned_host_codex_status(
     }
     let config = routes.config_dir();
     tokio::task::spawn_blocking(move || {
-        let (mut stored, proof) = read_owned_codex_record(&config, owner, "", Some(owner))?;
-        let expiry = codex_snapshot_expiry(&stored, &proof)?;
-        if expiry <= 0.0 {
-            return None;
-        }
-        let stored = stored.as_object_mut()?;
-        stored.insert("expire".to_owned(), json!(expiry));
-        let provider_fields = Map::from_iter([
-            ("logged_in".to_owned(), Value::Bool(true)),
-            ("expires_at".to_owned(), json!(expiry)),
-        ]);
-        let mut status = unauthenticated_provider_status("codex");
-        let Value::Object(projection) =
-            project_oauth_status("codex", None, Some(stored), &provider_fields, now_seconds())
-        else {
-            return None;
-        };
-        status.as_object_mut()?.extend(projection);
-        Some(status)
+        super::oauth_flow::read_host_codex_status_sync(&config, owner)
     })
     .await
     .ok()
@@ -461,6 +442,17 @@ pub(crate) async fn handle(
                 list_stored_oauth_tokens(routes, owner, auth_ctx)
                     .await
                     .unwrap_or_default();
+            let routing_doc: Option<Map<String, Value>> = {
+                let boundary =
+                    super::model_routing::model_routing_boundary(owner, &tenant_id_str(principal));
+                routes
+                    .query("model_routing.get", boundary)
+                    .await
+                    .ok()
+                    .and_then(|row| row.get("document").and_then(Value::as_object).cloned())
+            };
+            let codex_reuse_supported =
+                super::oauth_flow::shared_codex_reuse_supported(routes, auth_ctx);
             let local_codex = if (provider.is_empty() || provider == "codex")
                 && super::oauth::can_use_host_oauth_files(routes, auth_ctx)
             {
@@ -486,7 +478,40 @@ pub(crate) async fn handle(
             } else {
                 Map::new()
             };
+            let enrich = |p: &str, mut st: Value| -> Value {
+                if let Some(obj) = st.as_object_mut() {
+                    if p == "codex" {
+                        obj.insert(
+                            "shared_login_reuse_supported".to_owned(),
+                            Value::Bool(codex_reuse_supported),
+                        );
+                    }
+                    if let Some(doc) = routing_doc.as_ref() {
+                        let (ready, model_ids) =
+                            super::oauth_flow::routing_provider_readiness(doc, p);
+                        obj.insert("provider_ready".to_owned(), Value::Bool(ready));
+                        obj.insert("model_count".to_owned(), json!(model_ids.len()));
+                        obj.insert("model_ids".to_owned(), json!(model_ids));
+                    }
+                    if obj.get("authenticated") != Some(&Value::Bool(true))
+                        && obj.get("device").is_none_or(Value::is_null)
+                    {
+                        if let Some(flow) = routes.oauth_flows.status_projection(owner, p) {
+                            for key in ["status", "auth_url", "redirect_mode", "exchange", "error"]
+                            {
+                                obj.insert(key.to_owned(), flow[key].clone());
+                            }
+                        }
+                    }
+                }
+                st
+            };
             let status_for = |p: &str| -> Value {
+                if p == "codex" {
+                    if let Some(st) = local_codex.clone() {
+                        return enrich(p, st);
+                    }
+                }
                 if let Some(row) = stored_rows
                     .iter()
                     .find(|r| oauth_token_secret_provider(r) == Some(p))
@@ -494,6 +519,7 @@ pub(crate) async fn handle(
                     let mut st = unauthenticated_provider_status(p);
                     if let Some(obj) = st.as_object_mut() {
                         obj.insert("authenticated".to_owned(), Value::Bool(true));
+                        obj.insert("logged_in".to_owned(), Value::Bool(true));
                         if let Some(em) = row.get("email").and_then(Value::as_str) {
                             obj.insert("email".to_owned(), Value::String(em.to_owned()));
                         }
@@ -501,12 +527,7 @@ pub(crate) async fn handle(
                             obj.insert("expires_at".to_owned(), exp.clone());
                         }
                     }
-                    return st;
-                }
-                if p == "codex" {
-                    return local_codex
-                        .clone()
-                        .unwrap_or_else(|| unauthenticated_provider_status(p));
+                    return enrich(p, st);
                 }
                 // A local CLI login is a real login even when no managed
                 // `subscription_accounts` row exists: the token file is the
@@ -515,6 +536,7 @@ pub(crate) async fn handle(
                     let mut st = unauthenticated_provider_status(p);
                     if let Some(obj) = st.as_object_mut() {
                         obj.insert("authenticated".to_owned(), Value::Bool(true));
+                        obj.insert("logged_in".to_owned(), Value::Bool(true));
                         let subject = token_subject(token);
                         if !subject.is_empty() {
                             obj.insert("email".to_owned(), Value::String(subject));
@@ -528,9 +550,9 @@ pub(crate) async fn handle(
                             );
                         }
                     }
-                    return st;
+                    return enrich(p, st);
                 }
-                unauthenticated_provider_status(p)
+                enrich(p, unauthenticated_provider_status(p))
             };
             let data = if !provider.is_empty() {
                 status_for(&provider)
@@ -984,14 +1006,65 @@ pub(crate) async fn handle(
                         request_id,
                     ));
                 }
-                return Some(v4_problem_with_code(
-                    method,
-                    StatusCode::CONFLICT,
-                    "oauth_flow_unsupported",
-                    "Interactive OAuth authorization flows are not available in this build",
-                    path,
-                    request_id,
-                ));
+                if action == "poll" {
+                    if let Some(flow) = routes.oauth_flows.get_flow_for_owner(owner, fid) {
+                        return Some(v4_json_response(method, StatusCode::OK, &flow, request_id));
+                    }
+                    if provider == "codex" {
+                        if let Some(dev) = routes.oauth_device.projection() {
+                            return Some(v4_json_response(
+                                method,
+                                StatusCode::OK,
+                                &dev,
+                                request_id,
+                            ));
+                        }
+                    }
+                    return Some(v4_problem_with_code(
+                        method,
+                        StatusCode::NOT_FOUND,
+                        "oauth_flow_not_found",
+                        "Subscription account or flow unavailable",
+                        path,
+                        request_id,
+                    ));
+                }
+                let raw_code = parsed
+                    .get("code")
+                    .or_else(|| parsed.get("callback_input"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let raw_state = parsed.get("state").and_then(Value::as_str).unwrap_or("");
+                let manual = parsed
+                    .get("manual")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let tenant = tenant_id_str(principal);
+                return Some(
+                    match super::oauth_flow::complete_callback(
+                        routes,
+                        owner,
+                        &tenant,
+                        auth_ctx,
+                        provider,
+                        raw_code,
+                        raw_state,
+                        manual,
+                        Some(fid),
+                    )
+                    .await
+                    {
+                        Ok(val) => v4_json_response(method, StatusCode::OK, &val, request_id),
+                        Err((status, val)) => v4_problem_with_code(
+                            method,
+                            status,
+                            "oauth_exchange_failed",
+                            val["error"].as_str().unwrap_or("OAuth callback failed"),
+                            path,
+                            request_id,
+                        ),
+                    },
+                );
             }
             if parsed
                 .get("expected_revision")
@@ -1219,12 +1292,80 @@ pub(crate) async fn handle(
                         })
                         .unwrap_or_default();
                 }
-                "add" => {
+                "add" | "reauth" => {
                     let method_str = parsed.get("method").and_then(Value::as_str).unwrap_or("");
-                    if !matches!(method_str, "api_key" | "api_credit") {
+                    if method_str == "oauth"
+                        || (method_str.is_empty() && matches!(provider, "codex" | "claude"))
+                    {
+                        if !matches!(provider, "codex" | "claude") {
+                            return Some(v4_bad_request(
+                                method,
+                                "OAuth browser login is only supported for Codex and Claude",
+                                path,
+                                request_id,
+                            ));
+                        }
+                        let mode = parsed.get("mode").and_then(Value::as_str);
+                        if provider == "codex" && mode == Some("device") {
+                            if !super::oauth::can_use_host_oauth_files(routes, auth_ctx)
+                                || !is_human_ui_provenance(auth_ctx, headers, query, owner)
+                            {
+                                return Some(v4_forbidden(
+                                    method,
+                                    "Start Codex device login from your own Settings page.",
+                                    path,
+                                    request_id,
+                                ));
+                            }
+                            return Some(match super::oauth_device::start(routes, owner).await {
+                                Ok(started) => {
+                                    v4_json_response(method, StatusCode::OK, &started, request_id)
+                                }
+                                Err(error) => v4_problem_with_code(
+                                    method,
+                                    error.status,
+                                    error.reason,
+                                    error.message,
+                                    path,
+                                    request_id,
+                                ),
+                            });
+                        }
+                        let aid = parsed
+                            .get("account_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        return Some(
+                            match super::oauth_flow::start_browser_login(
+                                routes,
+                                owner,
+                                provider,
+                                mode,
+                                aid,
+                                action == "reauth",
+                            )
+                            .await
+                            {
+                                Ok(started) => {
+                                    v4_json_response(method, StatusCode::OK, &started, request_id)
+                                }
+                                Err((status, val)) => v4_problem_with_code(
+                                    method,
+                                    status,
+                                    "oauth_flow_failed",
+                                    val["error"]
+                                        .as_str()
+                                        .unwrap_or("Could not start OAuth login"),
+                                    path,
+                                    request_id,
+                                ),
+                            },
+                        );
+                    }
+                    if action == "reauth" || !matches!(method_str, "api_key" | "api_credit") {
                         return Some(v4_bad_request(
                             method,
-                            "OAuth authorization flows are not available in this build",
+                            "Unsupported subscription credential method",
                             path,
                             request_id,
                         ));

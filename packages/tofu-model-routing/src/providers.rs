@@ -41,8 +41,90 @@ fn provider_identifier(
     Ok(result.to_owned())
 }
 
-fn clean_capabilities(value: Option<&Value>) -> Vec<String> {
+/// Classify raw `/models` IDs that belong to non-chat APIs (image/video/audio/
+/// embedding/rerank/TTS/transcription) so provider discovery does not blindly
+/// tag them as `["text"]` chat models.
+pub fn infer_non_chat_capability(model_id: &str) -> Option<&'static str> {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let tail = lower.rsplit_once('/').map_or(lower.as_str(), |(_, t)| t);
+    if tail.is_empty() {
+        return None;
+    }
+    if [
+        "embedding",
+        "embed-",
+        "text-embedding",
+        "bge-m3",
+        "bge-large",
+        "bge-base",
+        "gte-",
+    ]
+    .iter()
+    .any(|p| tail.contains(p))
+    {
+        return Some("embedding");
+    }
+    if tail.contains("rerank") {
+        return Some("reranking");
+    }
+    if [
+        "image-gen",
+        "image_generation",
+        "gpt-image",
+        "dall-e",
+        "imagen",
+        "nano-banana",
+        "qwen-image",
+        "flux-",
+        "midjourney",
+        "stable-diffusion",
+    ]
+    .iter()
+    .any(|p| tail.contains(p))
+        || (tail.starts_with("wan") && tail.contains("image"))
+    {
+        return Some("image_gen");
+    }
+    if [
+        "sora", "veo", "kling", "genie-", "seedance", "hailuo", "pixverse", "vidu",
+    ]
+    .iter()
+    .any(|p| tail.contains(p))
+        || tail.ends_with("-video")
+        || tail.contains("-video-")
+    {
+        return Some("video_gen");
+    }
+    if ["lyria", "suno", "udio"].iter().any(|p| tail.contains(p)) || tail.starts_with("music-") {
+        return Some("audio_gen");
+    }
+    if ["-tts", "tts-", "text-to-speech", "cosyvoice", "fish-speech"]
+        .iter()
+        .any(|p| tail.contains(p))
+        || tail == "tts"
+    {
+        return Some("tts");
+    }
+    if [
+        "transcribe",
+        "whisper",
+        "-asr",
+        "speech-to-text",
+        "paraformer",
+    ]
+    .iter()
+    .any(|p| tail.contains(p))
+    {
+        return Some("transcription");
+    }
+    None
+}
+
+fn clean_capabilities_for_model(model_id: &str, value: Option<&Value>) -> Vec<String> {
     let Some(arr) = value.and_then(Value::as_array) else {
+        if let Some(cap) = infer_non_chat_capability(model_id) {
+            return vec![cap.to_owned()];
+        }
         return vec!["text".to_owned()];
     };
     let mut caps: BTreeSet<String> = BTreeSet::new();
@@ -55,6 +137,11 @@ fn clean_capabilities(value: Option<&Value>) -> Vec<String> {
             {
                 caps.insert(trimmed.to_owned());
             }
+        }
+    }
+    if caps.len() == 1 && caps.contains("text") {
+        if let Some(cap) = infer_non_chat_capability(model_id) {
+            return vec![cap.to_owned()];
         }
     }
     caps.into_iter().collect()
@@ -219,10 +306,11 @@ pub fn build_discovered_provider_bundle(
         }
         let rpm = robj.get("rpm").and_then(as_exact_i64).filter(|&v| v >= 0);
         let prof = Value::Object(profile_from_metadata(raw, "provider_catalog")?);
+        let caps = clean_capabilities_for_model(&mid, robj.get("capabilities"));
         normalized_models.insert(
             mid,
             json!({
-                "capabilities": clean_capabilities(robj.get("capabilities")),
+                "capabilities": caps,
                 "inherited_model_fields": robj.get("inherited_model_fields").cloned().unwrap_or_else(|| json!([])),
                 "inference_profile": prof,
                 "context_window": discovery_context_budget_val(raw),
@@ -427,11 +515,12 @@ pub fn build_local_provider_bundle(
         }
         let rpm = robj.get("rpm").and_then(as_exact_i64).filter(|&v| v >= 0);
         let prof = Value::Object(profile_from_metadata(raw, "configured")?);
+        let caps = clean_capabilities_for_model(&mid, robj.get("capabilities"));
         by_id.insert(
             mid.clone(),
             json!({
                 "model_id": mid,
-                "capabilities": clean_capabilities(robj.get("capabilities")),
+                "capabilities": caps,
                 "inherited_model_fields": robj.get("inherited_model_fields").cloned().unwrap_or_else(|| json!([])),
                 "inference_profile": prof,
                 "context_window": discovery_context_budget_val(raw),

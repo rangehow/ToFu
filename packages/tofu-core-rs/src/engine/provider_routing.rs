@@ -409,6 +409,21 @@ pub enum SecretKeySource {
 }
 
 impl SecretKeySource {
+    pub fn config_dir(&self) -> Option<PathBuf> {
+        match self {
+            Self::ConfigDir(dir) => {
+                if dir.join("oauth").is_dir() {
+                    Some(dir.clone())
+                } else if dir.join("config").is_dir() {
+                    Some(dir.join("config"))
+                } else {
+                    Some(dir.clone())
+                }
+            }
+            Self::Explicit(_) => None,
+        }
+    }
+
     pub fn resolve_key_bytes(&self) -> Result<Vec<u8>, RouteResolveError> {
         self.resolve_key()
     }

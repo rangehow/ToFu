@@ -1040,8 +1040,10 @@ pub(super) async fn submit(
                             if let Some(sel) = sel_opt {
                                 let protocols = vec![
                                     "openai".into(),
+                                    "openai_chat".into(),
                                     "openai_responses".into(),
                                     "anthropic".into(),
+                                    "anthropic_messages".into(),
                                     "local".into(),
                                     "local_serve".into(),
                                     "local_cli".into(),

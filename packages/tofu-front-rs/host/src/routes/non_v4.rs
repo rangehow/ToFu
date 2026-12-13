@@ -38,9 +38,8 @@ use crate::routes::paper_pipeline::inspect_pdf_bytes;
 use crate::routes::uploads::{register_vlm_task, VlmParseTask};
 use crate::routes::{
     attachment_content_disposition, guess_mime_type, now_millis, now_seconds, parse_json_body,
-    percent_decode_segment, percent_encode_component, query_param, random_hex, raw_json_response,
-    require_owner_id, serve_conditional_file, sha256_hex, tenant_id_str, update_json_file_atomic,
-    NativeRoutes,
+    percent_decode_segment, query_param, random_hex, raw_json_response, require_owner_id,
+    serve_conditional_file, tenant_id_str, update_json_file_atomic, NativeRoutes,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -122,12 +121,6 @@ struct FileTransferState {
 
 fn browser_transfers() -> &'static Mutex<HashMap<String, FileTransferState>> {
     static MAP: OnceLock<Mutex<HashMap<String, FileTransferState>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-#[allow(clippy::type_complexity)]
-fn oauth_pkce_states() -> &'static Mutex<HashMap<String, (i64, String, String, f64)>> {
-    static MAP: OnceLock<Mutex<HashMap<String, (i64, String, String, f64)>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1812,14 +1805,39 @@ pub(crate) async fn handle(
                     "Authentication required",
                 ));
             };
-            let provider = if *method == Method::POST && !body.is_empty() {
-                parse_json_body(body, headers, true, false, None)
-                    .ok()
-                    .and_then(|m| m.get("provider").and_then(Value::as_str).map(str::to_owned))
-                    .unwrap_or_default()
-            } else {
-                query_param(query, "provider").unwrap_or_default()
+            let Some(auth_ctx) = principal else {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "Authentication required",
+                ));
             };
+            let (provider, reuse_only, redirect_mode) =
+                if *method == Method::POST && !body.is_empty() {
+                    let m = parse_json_body(body, headers, true, false, None).unwrap_or_default();
+                    (
+                        m.get("provider")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned(),
+                        m.get("reuse_only")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        m.get("redirect_mode")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                    )
+                } else {
+                    (
+                        query_param(query, "provider").unwrap_or_default(),
+                        query_param(query, "reuse_only")
+                            .is_some_and(|v| matches!(v.as_str(), "1" | "true")),
+                        query_param(query, "redirect_mode").filter(|s| !s.is_empty()),
+                    )
+                };
             if !matches!(provider.as_str(), "claude" | "codex" | "kimi") {
                 return Some(plain_json_error(
                     method,
@@ -1827,46 +1845,48 @@ pub(crate) async fn handle(
                     "provider must be claude, codex, or kimi",
                 ));
             }
-            let state = random_hex(16).unwrap_or_else(|_| format!("{}", now_millis()));
-            let verifier = random_hex(32).unwrap_or_else(|_| "verifier".to_owned());
-            let challenge = sha256_hex(verifier.as_bytes());
-            {
-                let mut guard = oauth_pkce_states()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                guard.insert(
-                    state.clone(),
-                    (owner_id, provider.clone(), verifier, now_seconds()),
-                );
+            let tenant_id = tenant_id_str(principal);
+            if provider == "codex" && reuse_only {
+                let res = super::oauth_flow::reuse_local_codex_login(
+                    routes, owner_id, &tenant_id, auth_ctx,
+                )
+                .await;
+                return Some(match res {
+                    Ok(val) => raw_json_response(method, StatusCode::OK, &val),
+                    Err((status, val)) => raw_json_response(method, status, &val),
+                });
             }
-            let auth_base = match provider.as_str() {
-                "claude" => "https://claude.ai/oauth/authorize",
-                "codex" => "https://auth.openai.com/oauth/authorize",
-                _ => "https://platform.moonshot.cn/oauth/authorize",
+            if provider == "kimi" {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "Use Kimi Code API key under Settings -> Subscriptions",
+                ));
+            }
+            let started = match super::oauth_flow::start_browser_login(
+                routes,
+                owner_id,
+                &provider,
+                redirect_mode.as_deref(),
+                None,
+                false,
+            )
+            .await
+            {
+                Ok(val) => val,
+                Err((status, val)) => return Some(raw_json_response(method, status, &val)),
             };
-            let authorize_url = format!(
-                "{auth_base}?response_type=code&state={}&code_challenge={}&code_challenge_method=S256",
-                percent_encode_component(&state),
-                percent_encode_component(&challenge)
-            );
             if *method == Method::GET && query_param(query, "redirect").as_deref() == Some("1") {
                 let mut resp = Response::new(full_body(Bytes::new()));
                 *resp.status_mut() = StatusCode::FOUND;
-                if let Ok(hv) = HeaderValue::from_str(&authorize_url) {
-                    resp.headers_mut().insert(LOCATION, hv);
+                if let Some(url) = started["auth_url"].as_str() {
+                    if let Ok(hv) = HeaderValue::from_str(url) {
+                        resp.headers_mut().insert(LOCATION, hv);
+                    }
                 }
                 return Some(resp);
             }
-            return Some(raw_json_response(
-                method,
-                StatusCode::OK,
-                &json!({
-                    "ok": true,
-                    "provider": provider,
-                    "state": state,
-                    "authorize_url": authorize_url,
-                }),
-            ));
+            return Some(raw_json_response(method, StatusCode::OK, &started));
         }
         "/api/oauth/callback" if matches!(method, &Method::GET | &Method::POST) => {
             let Some(owner_id) = require_owner_id(principal) else {
@@ -1876,24 +1896,43 @@ pub(crate) async fn handle(
                     "Authentication required",
                 ));
             };
-            let (code, state) = if *method == Method::POST && !body.is_empty() {
-                let m = parse_json_body(body, headers, true, false, None).unwrap_or_default();
-                (
-                    m.get("code")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    m.get("state")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                )
-            } else {
-                (
-                    query_param(query, "code").unwrap_or_default(),
-                    query_param(query, "state").unwrap_or_default(),
-                )
+            let Some(auth_ctx) = principal else {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "Authentication required",
+                ));
             };
+            let (provider, code, state, manual, flow_id) =
+                if *method == Method::POST && !body.is_empty() {
+                    let m = parse_json_body(body, headers, true, false, None).unwrap_or_default();
+                    (
+                        m.get("provider")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned(),
+                        m.get("code")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        m.get("state")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        m.get("manual").and_then(Value::as_bool).unwrap_or(false),
+                        m.get("flow_id").and_then(Value::as_str).map(str::to_owned),
+                    )
+                } else {
+                    (
+                        query_param(query, "provider").unwrap_or_default(),
+                        query_param(query, "code").unwrap_or_default(),
+                        query_param(query, "state").unwrap_or_default(),
+                        query_param(query, "manual")
+                            .is_some_and(|v| matches!(v.as_str(), "1" | "true")),
+                        query_param(query, "flow_id"),
+                    )
+                };
             if code.trim().is_empty() {
                 return Some(plain_json_error(
                     method,
@@ -1901,35 +1940,23 @@ pub(crate) async fn handle(
                     "Missing OAuth authorization code",
                 ));
             }
-            let entry = {
-                let mut guard = oauth_pkce_states()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                guard.remove(&state)
-            };
-            let Some((st_owner, provider, _verifier, _)) = entry else {
-                return Some(plain_json_error(
-                    method,
-                    StatusCode::BAD_REQUEST,
-                    "Invalid or expired OAuth state",
-                ));
-            };
-            if st_owner != owner_id {
-                return Some(plain_json_error(
-                    method,
-                    StatusCode::FORBIDDEN,
-                    "OAuth state owner mismatch",
-                ));
-            }
-            return Some(raw_json_response(
-                method,
-                StatusCode::OK,
-                &json!({
-                    "ok": true,
-                    "provider": provider,
-                    "received": true,
-                }),
-            ));
+            let tenant_id = tenant_id_str(principal);
+            let res = super::oauth_flow::complete_callback(
+                routes,
+                owner_id,
+                &tenant_id,
+                auth_ctx,
+                &provider,
+                &code,
+                &state,
+                manual,
+                flow_id.as_deref(),
+            )
+            .await;
+            return Some(match res {
+                Ok(val) => raw_json_response(method, StatusCode::OK, &val),
+                Err((status, val)) => raw_json_response(method, status, &val),
+            });
         }
         "/api/oauth/logout" if matches!(method, &Method::GET | &Method::POST) => {
             let Some(owner_id) = require_owner_id(principal) else {
@@ -1987,6 +2014,16 @@ pub(crate) async fn handle(
                     &json!({"ok":true,"provider":provider,"logged_out":true}),
                 ));
             }
+            routes.oauth_flows.cancel(owner_id, &provider);
+            if let Some(ctx) = principal {
+                if super::oauth::can_use_host_oauth_files(routes, ctx) {
+                    let path = routes
+                        .config_dir()
+                        .join("oauth")
+                        .join(format!("{provider}.json"));
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+            }
             let tenant_id = tenant_id_str(principal);
             let secret_ref = super::oauth_ext::oauth_token_secret_reference(&provider);
             let mut del = super::model_routing::model_routing_boundary(owner_id, &tenant_id);
@@ -2007,6 +2044,7 @@ pub(crate) async fn handle(
                 ));
             }
             super::fernet::mark_model_routing_secrets_changed(&routes.config_dir(), owner_id);
+            routes.notify_model_routing_changed(owner_id);
             return Some(raw_json_response(
                 method,
                 StatusCode::OK,
@@ -2015,6 +2053,13 @@ pub(crate) async fn handle(
         }
         "/api/oauth/store-token" if *method == Method::POST => {
             let Some(owner_id) = require_owner_id(principal) else {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "Authentication required",
+                ));
+            };
+            let Some(auth_ctx) = principal else {
                 return Some(plain_json_error(
                     method,
                     StatusCode::UNAUTHORIZED,
@@ -2030,12 +2075,6 @@ pub(crate) async fn handle(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            let access_token = obj
-                .get("access_token")
-                .or_else(|| obj.get("token"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
             if !matches!(provider, "claude" | "codex" | "kimi") {
                 return Some(plain_json_error(
                     method,
@@ -2043,69 +2082,50 @@ pub(crate) async fn handle(
                     "provider must be claude, codex, or kimi",
                 ));
             }
-            if access_token.is_empty() {
-                return Some(plain_json_error(
-                    method,
-                    StatusCode::BAD_REQUEST,
-                    "access_token is required",
-                ));
-            }
-            let tenant_id = tenant_id_str(principal);
-            let secret_ref = super::oauth_ext::oauth_token_secret_reference(provider);
-            let mut secret_doc = json!({
-                "provider": provider,
-                "access_token": access_token,
-            });
-            if let Some(rt) = obj.get("refresh_token").and_then(Value::as_str) {
-                secret_doc["refresh_token"] = Value::String(rt.to_owned());
-            }
-            let payload_text = secret_doc.to_string();
-            let key_hint = super::fernet::secret_hint(access_token);
-            let config_dir = routes.config_dir();
-            let seal_ref = secret_ref.clone();
-            let Ok(Ok(ciphertext)) = tokio::task::spawn_blocking(move || {
-                super::fernet::seal_bound_secret(
-                    &config_dir,
-                    &payload_text,
-                    super::providers::MODEL_ROUTING_SECRET_PURPOSE,
-                    owner_id,
-                    &seal_ref,
-                )
-            })
-            .await
-            else {
-                return Some(plain_json_error(
-                    method,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Could not encrypt OAuth token",
-                ));
-            };
-            let mut put = super::model_routing::model_routing_boundary(owner_id, &tenant_id);
-            put.insert("secret_reference".to_owned(), Value::String(secret_ref));
-            put.insert("ciphertext".to_owned(), Value::String(ciphertext));
-            put.insert("key_hint".to_owned(), Value::String(key_hint));
-            put.insert("updated_at".to_owned(), Value::from(now_seconds()));
-            let suffix = random_hex(12).unwrap_or_else(|_| "0".to_owned());
-            if let Err(err) = routes
-                .command(
-                    "model_routing.secret.put",
-                    put,
-                    Some(format!("oauth.token.put:{owner_id}:{provider}:{suffix}")),
-                )
-                .await
+            // Accept both browser-exchange `{ provider, token: { access_token, ... } }`
+            // and direct `{ provider, access_token, refresh_token }` or `{ provider, token: "..." }`.
+            let payload: Value = if let Some(tok_obj) = obj.get("token").and_then(Value::as_object)
             {
-                return Some(plain_json_error(
-                    method,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    &err.message,
-                ));
-            }
-            super::fernet::mark_model_routing_secrets_changed(&routes.config_dir(), owner_id);
-            return Some(raw_json_response(
-                method,
-                StatusCode::OK,
-                &json!({ "ok": true, "provider": provider, "stored": true }),
-            ));
+                Value::Object(tok_obj.clone())
+            } else {
+                let access_token = obj
+                    .get("access_token")
+                    .or_else(|| obj.get("token"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if access_token.is_empty() {
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::BAD_REQUEST,
+                        "access_token is required",
+                    ));
+                }
+                let mut m = obj.clone();
+                m.insert(
+                    "access_token".to_owned(),
+                    Value::String(access_token.to_owned()),
+                );
+                Value::Object(m)
+            };
+            let tenant_id = tenant_id_str(principal);
+            let res = super::oauth_flow::persist_exchanged_token(
+                routes,
+                owner_id,
+                &tenant_id,
+                auth_ctx,
+                provider,
+                &payload,
+                obj.get("token").is_some_and(Value::is_object),
+                200,
+                None,
+                false,
+            )
+            .await;
+            return Some(match res {
+                Ok(val) => raw_json_response(method, StatusCode::OK, &val),
+                Err((status, val)) => raw_json_response(method, status, &val),
+            });
         }
         _ => {}
     }

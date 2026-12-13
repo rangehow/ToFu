@@ -253,11 +253,15 @@ pub fn load_provider_templates(
 /// Infer default capabilities for live model IDs absent from bundled metadata.
 pub fn infer_capabilities(model_id: &str) -> Vec<String> {
     let mid = model_id.to_ascii_lowercase();
+    let tail = mid.rsplit_once('/').map_or(mid.as_str(), |(_, t)| t);
     if ["embedding", "embed-", "text-embedding"]
         .iter()
-        .any(|x| mid.contains(x))
+        .any(|x| tail.contains(x))
     {
         return vec!["embedding".into()];
+    }
+    if tail.contains("rerank") {
+        return vec!["reranking".into()];
     }
     if [
         "image-gen",
@@ -265,15 +269,33 @@ pub fn infer_capabilities(model_id: &str) -> Vec<String> {
         "gpt-image",
         "dall-e",
         "imagen",
+        "nano-banana",
+        "qwen-image",
     ]
     .iter()
-    .any(|x| mid.contains(x))
+    .any(|x| tail.contains(x))
+        || (tail.starts_with("wan") && tail.contains("image"))
     {
         return vec!["image_gen".into()];
     }
-    if ["transcribe", "whisper", "speech-to-text"]
+    if ["sora", "veo", "kling", "genie-"]
         .iter()
-        .any(|x| mid.contains(x))
+        .any(|x| tail.contains(x))
+        || tail.ends_with("-video")
+        || tail.contains("-video-")
+    {
+        return vec!["video_gen".into()];
+    }
+    if ["-tts", "tts-", "text-to-speech"]
+        .iter()
+        .any(|x| tail.contains(x))
+        || tail == "tts"
+    {
+        return vec!["tts".into()];
+    }
+    if ["transcribe", "whisper", "-asr", "speech-to-text"]
+        .iter()
+        .any(|x| tail.contains(x))
     {
         return vec!["transcription".into()];
     }

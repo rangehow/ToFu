@@ -25,6 +25,7 @@ use std::sync::OnceLock;
 
 mod quota;
 mod usage;
+pub(crate) use usage::UsageCache;
 
 const OAUTH_SPECS_JSON: &str = include_str!("oauth_subscription_specs.json");
 const DEFAULT_USD_TO_CNY: f64 = 7.24;
@@ -442,9 +443,9 @@ pub async fn handle(
                             request_id,
                         ));
                     }
-                    if require_owner_id(principal).is_none() {
+                    let Some(owner) = require_owner_id(principal) else {
                         return Some(v4_unauthorized(method, path, request_id));
-                    }
+                    };
                     if !parse_query_pairs(query).is_empty() {
                         return Some(v4_bad_request(
                             method,
@@ -464,6 +465,11 @@ pub async fn handle(
                             "Invalid subscription identifier",
                             path,
                             request_id,
+                        ));
+                    }
+                    if let Some(flow) = routes.oauth_flows.get_flow_for_owner(owner, &flow_id) {
+                        return Some(v4_conditional_read_response(
+                            method, headers, &flow, request_id,
                         ));
                     }
                     return Some(v4_not_found(

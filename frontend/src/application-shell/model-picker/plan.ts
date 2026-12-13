@@ -4,7 +4,14 @@ import { isCurrentModel, type ModelPickerPorts, type PickerModel } from './types
 export interface PickerGroup { key: string; name: string; models: PickerModel[]; units: ModelDisplayUnit<PickerModel>[] }
 export function planModelPicker(models: readonly PickerModel[], ports: ModelPickerPorts) {
   const selection = ports.selection(), hidden = ports.hiddenModels();
-  const visible = models.filter(model => isCurrentModel(model, selection) || (!hidden.has(model.model_id) && ports.isChatModel(model)));
+  const visible = models.filter(model =>
+    isCurrentModel(model, selection)
+    || (
+      !hidden.has(model.model_id)
+      && ports.isChatModel(model)
+      && (model.availability !== 'no_route' || Boolean(model.external_runtime))
+    ),
+  );
   const groups = new Map<string, PickerGroup>(), firstById = new Map<string, PickerModel>();
   for (const model of visible) {
     if (!firstById.has(model.model_id)) firstById.set(model.model_id, model);

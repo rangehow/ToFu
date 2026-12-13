@@ -1002,5 +1002,19 @@ Ours & Stable & 91.2 \\
         let step2 = review_loop_convergence(&[r1], &r2);
         assert_eq!(step2["status"], "ccfa_accept_reached");
         assert_eq!(step2["accepted"], true);
+
+        // When round 2 fails to strictly improve over round 1, convergence halts as `stalled_keep_best`.
+        let r1_again = json!({
+            "decision": "borderline_reject",
+            "overall": 5,
+            "mean_overall": 5.3,
+            "mean_scores": {"novelty": 6.0, "soundness": 5.5, "clarity": 6.5, "evidence": 5.0},
+            "area_chair": {"meta": {"fatal_flaws": ["Missing ablation"], "revision_plan": []}}
+        });
+        let stalled = review_loop_convergence(std::slice::from_ref(&r1_again), &r1_again);
+        assert_eq!(stalled["status"], "stalled_keep_best");
+        assert_eq!(stalled["strictly_improved"], false);
+        assert_eq!(stalled["accepted"], false);
+        assert_eq!(stalled["round"], 2);
     }
 }

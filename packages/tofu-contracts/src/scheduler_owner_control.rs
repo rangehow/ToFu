@@ -122,3 +122,126 @@ pub fn has_project_grant(row: &Map<String, Value>) -> bool {
     }
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grant_json(role: &str, assignment_id: Option<&str>) -> Value {
+        let mut creator = json!({"role": role});
+        if let Some(aid) = assignment_id {
+            creator["assignmentId"] = json!(aid);
+        }
+        json!({
+            "version": 1,
+            "scope": "project",
+            "projectPath": "/repo",
+            "coordinatorId": "coord-1",
+            "reason": "periodic check",
+            "creator": creator,
+        })
+    }
+
+    #[test]
+    fn owner_delete_and_owner_control_parse_enforce_exact_shapes() {
+        let del = json!({"task_id": "t1", "user_id": 7, OWNER_DELETE: true})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(valid_owner_delete(&del));
+
+        let mut del_false = del.clone();
+        del_false.insert(OWNER_DELETE.into(), json!(false));
+        assert!(!valid_owner_delete(&del_false));
+
+        let mut del_extra = del;
+        del_extra.insert("extra".into(), json!(1));
+        assert!(!valid_owner_delete(&del_extra));
+
+        let ctrl_payload = json!({
+            "task_id": "t1",
+            "user_id": 7,
+            OWNER_CONTROL: {"enabled": false, "updated_at": "2026-12-01T00:00:00Z"},
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let parsed = OwnerControl::parse(&ctrl_payload).expect("valid owner control");
+        assert!(!parsed.enabled);
+        assert_eq!(parsed.updated_at, "2026-12-01T00:00:00Z");
+
+        // Blank updated_at or extra payload key refused.
+        let blank_ts = json!({
+            "task_id": "t1",
+            "user_id": 7,
+            OWNER_CONTROL: {"enabled": true, "updated_at": "   "},
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(OwnerControl::parse(&blank_ts).is_none());
+    }
+
+    #[test]
+    fn has_project_grant_and_updates_manage_owner_paused_flag_by_task_type() {
+        // Worker grant requires non-empty assignmentId; coordinator grant does not.
+        let prompt_worker = json!({
+            "task_type": "prompt",
+            "tools_config": json!({CREATOR_GRANT_KEY: grant_json("worker", Some("a-1"))}).to_string(),
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(has_project_grant(&prompt_worker));
+
+        let prompt_worker_no_aid = json!({
+            "task_type": "prompt",
+            "tools_config": {CREATOR_GRANT_KEY: grant_json("worker", None)},
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(!has_project_grant(&prompt_worker_no_aid));
+
+        // Pausing a granted prompt task sets tools_config.ownerPaused = true; resuming removes it.
+        let pause = OwnerControl {
+            enabled: false,
+            updated_at: "2026-12-01T01:00:00Z".into(),
+        };
+        let paused_updates = pause.updates(&prompt_worker);
+        assert_eq!(paused_updates["enabled"], 0);
+        assert_eq!(paused_updates["tools_config"][OWNER_PAUSE_KEY], true);
+
+        let mut paused_row = prompt_worker;
+        paused_row.insert(
+            "tools_config".into(),
+            paused_updates["tools_config"].clone(),
+        );
+        let resume = OwnerControl {
+            enabled: true,
+            updated_at: "2026-12-01T02:00:00Z".into(),
+        };
+        let resumed_updates = resume.updates(&paused_row);
+        assert_eq!(resumed_updates["enabled"], 1);
+        assert!(resumed_updates["tools_config"]
+            .get(OWNER_PAUSE_KEY)
+            .is_none());
+
+        // project_wake reads grant from command JSON and updates() does NOT mutate tools_config.
+        let wake_row = json!({
+            "task_type": PROJECT_WAKE_TYPE,
+            "command": grant_json("coordinator", None).to_string(),
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(has_project_grant(&wake_row));
+        let wake_updates = pause.updates(&wake_row);
+        assert!(wake_updates.get("tools_config").is_none());
+
+        // Non-granted / unsupported task type returns false and omits tools_config.
+        let plain = json!({"task_type": "timer"}).as_object().unwrap().clone();
+        assert!(!has_project_grant(&plain));
+        assert!(pause.updates(&plain).get("tools_config").is_none());
+    }
+}

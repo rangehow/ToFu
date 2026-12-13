@@ -522,3 +522,86 @@ pub fn is_synthetic_inbox_round(round: &Value) -> bool {
             | "swarm_inbox_inject"
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pycompat_primitives_equality_json_and_tool_round_helpers() {
+        assert_eq!(py_strip(" \t\u{3000}abc\u{00a0}\n"), "abc");
+        assert!(!py_truthy(&Value::Null));
+        assert!(!py_truthy(&json!(0)));
+        assert!(!py_truthy(&json!(0.0)));
+        assert!(!py_truthy(&json!("")));
+        assert!(!py_truthy(&json!([])));
+        assert!(!py_truthy(&json!({})));
+        assert!(py_truthy(&json!(1)));
+        assert!(py_truthy(&json!("x")));
+        assert_eq!(py_str(&Value::Null), "None");
+        assert_eq!(py_str(&json!(true)), "True");
+        assert_eq!(py_str(&json!(false)), "False");
+        assert_eq!(py_str(&json!(42)), "42");
+        assert_eq!(py_repr(&json!("a'b")), "\"a'b\"");
+        assert_eq!(py_repr(&json!("plain")), "'plain'");
+
+        // Python-style numeric equality (1 == 1.0 == true)
+        assert!(py_eq(&json!(1), &json!(1.0)));
+        assert!(py_eq(&json!(1), &json!(true)));
+        assert!(py_eq(&json!(0), &json!(false)));
+        assert!(!py_eq(&json!(1), &json!("1")));
+        assert_eq!(strict_int(&json!(true)), None);
+        assert_eq!(strict_int(&json!(7)), Some(7));
+        assert_eq!(strict_int(&json!(7.0)), None);
+
+        assert_eq!(py_round_i64(2.5), 2);
+        assert_eq!(py_round_i64(3.5), 4);
+        assert_eq!(
+            py_json_dumps(&json!({"b": 1, "a": "café"}), true, true, true),
+            r#"{"a":"caf\u00e9","b":1}"#
+        );
+
+        // execution_identity filters @dispatching: placeholders and falls back to _attemptId/_taskId
+        assert_eq!(
+            execution_identity(&json!({"_attemptId": "att-1", "taskId": "@dispatching:1"})),
+            ("att-1".to_owned(), String::new())
+        );
+        assert_eq!(execution_llm_round(&json!({"llmRound": 3})), Some(json!(3)));
+        assert_eq!(
+            execution_llm_round(&json!({"llmRound": "  r2  "})),
+            Some(json!("r2"))
+        );
+
+        // tool_rejection_descriptor recurses through result & results
+        assert!(is_unavailable_tool_rejection(&json!({
+            "results": [{"result": {"_rejected": {"kind": "hallucinated", "tool": "nope"}}}]
+        })));
+        assert!(!is_unavailable_tool_rejection(&json!({
+            "rejection": {"kind": "permission"}
+        })));
+
+        // canonical_image_ref & trim_tool_round_for_persist & is_synthetic_inbox_round
+        assert_eq!(
+            canonical_image_ref(&json!("https://host/api/images/abc.png?x=1")),
+            "/api/images/abc.png?x=1"
+        );
+        assert_eq!(canonical_image_ref(&json!("https://host/other.png")), "");
+
+        let (trimmed, changed) = trim_tool_round_for_persist(&json!({
+            "status": "done",
+            "_toolResultPublicationClosed": true,
+            "_partialOutput": "chunk",
+            "toolName": "bash",
+        }));
+        assert!(changed);
+        assert!(trimmed.get("_toolResultPublicationClosed").is_none());
+        assert!(trimmed.get("_partialOutput").is_none());
+        assert_eq!(trimmed["toolName"], "bash");
+
+        assert!(is_synthetic_inbox_round(&json!({"_inboxInject": true})));
+        assert!(is_synthetic_inbox_round(
+            &json!({"toolName": "user_steer_inject"})
+        ));
+        assert!(!is_synthetic_inbox_round(&json!({"toolName": "read_file"})));
+    }
+}

@@ -851,3 +851,55 @@ pub fn rescore_from_manifest(scenes: &[Value], manifest: &Value) -> Vec<Value> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_source_beats_provisional_scenes_and_rescore_maintain_contiguity_and_clamping() {
+        let reply = r#"```json
+        {"beats": [
+            {"text": "  First   beat  ", "on_screen": "Beat 1", "visual": "chart"},
+            {"text": "", "on_screen": "Skipped"},
+            {"text": "Second beat with more detail", "on_screen": "Beat 2", "visual": "flow"}
+        ]}
+        ```"#;
+        let beats = parse_source_beats_reply(reply, 10).expect("parsed beats");
+        assert_eq!(beats.len(), 2);
+        assert_eq!(beats[0]["text"], json!("First beat"));
+
+        let too_few =
+            parse_source_beats_reply(r#"{"beats":[{"text":"Only one"}]}"#, 10).unwrap_err();
+        assert_eq!(too_few.error_type, "ValueError");
+        assert_eq!(
+            too_few.message,
+            "source-beat reply yielded 1 usable beat(s)"
+        );
+
+        let segs = vec![
+            "First beat".to_string(),
+            "Second beat with more detail".to_string(),
+        ];
+        let scenes = provisional_scenes(&segs, "Sources: example.com", &beats);
+        assert_eq!(scenes.len(), 3);
+        assert_eq!(scenes[0]["start"], json!(0.0));
+        assert_eq!(scenes[0]["end"], scenes[1]["start"]);
+        assert_eq!(scenes[1]["end"], scenes[2]["start"]);
+        assert_eq!(scenes[2]["spoken"], json!(false));
+
+        let manifest = json!({
+            "scenes": [
+                {"scene_id": "scene-001", "target_duration": 4.25},
+                {"scene_id": "scene-002", "target_duration": 0.5}
+            ]
+        });
+        let rescored = rescore_from_manifest(&scenes, &manifest);
+        assert_eq!(rescored[0]["start"], json!(0.0));
+        assert_eq!(rescored[0]["end"], json!(4.25));
+        // scene-002 target_duration 0.5s clamps up to MIN_SCENE_S (2.5s).
+        assert_eq!(rescored[1]["start"], json!(4.25));
+        assert_eq!(rescored[1]["end"], json!(6.75));
+        assert_eq!(rescored[2]["start"], json!(6.75));
+    }
+}

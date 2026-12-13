@@ -2562,6 +2562,6 @@ mod tests {
         assert_eq!(segs.len(), 6);
         assert_eq!(segs[0]["text"], "Updated welcome narration.");
 
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
     }
 }

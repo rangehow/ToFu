@@ -1100,6 +1100,18 @@ pub async fn apply_transition_effects(
                     if !started.insert(command.spawn_idempotency_key.clone()) {
                         continue;
                     }
+                    if matches!(
+                        command.isolation,
+                        tofu_project::write_lease_arbiter::WriteIsolationMode::IsolatedTaskWorktree { .. }
+                    ) && !command.write_scopes.is_empty()
+                    {
+                        routes.notify_project_path_overlap(
+                            owner,
+                            &project,
+                            &command.write_scopes,
+                            Some(&command.node_id),
+                        );
+                    }
                     let project = project.clone();
                     let port = Arc::clone(&port);
                     jobs.spawn_blocking(move || {
@@ -1948,6 +1960,15 @@ async fn sweep_project(
                 if let DecisionLifecycleState::AutoResolvedOnTimeout { .. } = decision.state {
                     let slots = usize::MAX;
                     let mut active = snapshot.active_nodes();
+                    if active
+                        .get(&decision.task_node_id)
+                        .is_some_and(|node| node.state.is_terminal())
+                    {
+                        // Settled nodes are absorbing (e.g., an earlier expired decision in
+                        // the same sweep or an owner cancellation already settled this node).
+                        applied += 1;
+                        continue;
+                    }
                     let effects = apply_redline_resolution_to_dag(
                         project_path,
                         snapshot.dag_revision,
@@ -2164,7 +2185,7 @@ pub async fn sweep_active_projects(
 /// Claim and wake due built-in Router watchdog / portfolio cron tasks via the
 /// native storage scheduler (`scheduler.task.claim_due`), closing the post-Python
 /// scheduler execution gap.
-async fn run_bounded_scheduler_shell(
+pub(crate) async fn run_bounded_scheduler_shell(
     command: &str,
     cwd: &std::path::Path,
     timeout_secs: u64,
@@ -2257,6 +2278,436 @@ async fn resolve_conversation_project_path(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+}
+
+pub(crate) fn task_command_cwd(routes: &NativeRoutes, task: &Value) -> std::path::PathBuf {
+    let explicit = task
+        .get("project_path")
+        .or_else(|| task.get("projectPath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| task_creator_grant_project_path(task));
+    if let Some(raw) = explicit {
+        let candidate = std::path::PathBuf::from(raw);
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+    let root = routes.project_root();
+    if root.is_dir() {
+        return root;
+    }
+    let data = routes.data_dir();
+    let _ = std::fs::create_dir_all(&data);
+    data
+}
+
+async fn run_proactive_digest_task(
+    routes: &NativeRoutes,
+    user_id: i64,
+    now_iso: &str,
+    now_unix_ms: i64,
+) -> (bool, String) {
+    let raw_questions = record_list_all(routes, user_id, "router.proactive.questions.v1", "").await;
+    let questions: Vec<Value> = raw_questions
+        .into_iter()
+        .filter_map(|row| row.get("value").cloned())
+        .filter(|val| {
+            let owner_ok = val
+                .get("owner")
+                .or_else(|| val.get("user_id"))
+                .and_then(Value::as_i64)
+                .is_none_or(|o| o == user_id);
+            let status = val
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("open")
+                .to_ascii_lowercase();
+            owner_ok && matches!(status.as_str(), "" | "open" | "pending")
+        })
+        .collect();
+
+    let raw_signals = record_list_all(routes, user_id, "watchdog.signals.v1", "").await;
+    let faults: Vec<Value> = raw_signals
+        .into_iter()
+        .filter_map(|row| row.get("value").cloned())
+        .filter(|val| {
+            val.get("status")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.eq_ignore_ascii_case("open"))
+        })
+        .collect();
+
+    let raw_opps = record_list_all(routes, user_id, "router.portfolio.opportunity.v1", "").await;
+    let active_opps = raw_opps
+        .iter()
+        .filter_map(|row| row.get("value"))
+        .filter(|val| {
+            matches!(
+                val.get("status").and_then(Value::as_str).unwrap_or("open"),
+                "open" | "active" | "pending"
+            )
+        })
+        .count();
+
+    let date = now_iso.split('T').next().unwrap_or(now_iso);
+    let digest_input = json!({
+        "language": "en",
+        "now_ms": now_unix_ms,
+        "stamp": now_iso,
+        "date": date,
+        "questions": questions,
+        "overdue": [],
+        "faults": faults,
+        "deliveries": [],
+        "silent": [],
+        "error_titles": {},
+    });
+    match tofu_channels_router::router::digest::dispatch("render", &digest_input) {
+        Ok(rendered) => {
+            let empty = rendered
+                .get("empty")
+                .and_then(Value::as_bool)
+                .unwrap_or(questions.is_empty() && faults.is_empty());
+            let body = rendered
+                .get("body")
+                .or_else(|| rendered.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let mut put_payload = Map::new();
+            put_payload.insert(
+                "namespace".to_owned(),
+                Value::String("router.proactive.digest.v1".to_owned()),
+            );
+            put_payload.insert("key".to_owned(), Value::String(format!("{user_id}:{date}")));
+            put_payload.insert("user_id".to_owned(), Value::from(user_id));
+            put_payload.insert(
+                "value".to_owned(),
+                json!({
+                    "date": date,
+                    "generatedAt": now_iso,
+                    "generatedAtMs": now_unix_ms,
+                    "empty": empty,
+                    "questionCount": questions.len(),
+                    "faultCount": faults.len(),
+                    "opportunityCount": active_opps,
+                    "body": body,
+                }),
+            );
+            let _ = routes
+                .command(
+                    "record.put",
+                    put_payload,
+                    Some(format!("proactive.digest:{user_id}:{now_iso}")),
+                )
+                .await;
+            let summary = if empty {
+                format!(
+                    "Proactive digest checked ({date}): 0 open questions, 0 open faults, {active_opps} opportunities"
+                )
+            } else {
+                format!(
+                    "Proactive digest assembled ({date}): {} question(s), {} fault(s), {active_opps} opportunity(s)",
+                    questions.len(),
+                    faults.len()
+                )
+            };
+            (true, summary)
+        }
+        Err(err) => (false, format!("Proactive digest render failed: {err:?}")),
+    }
+}
+
+async fn run_proactive_quiet_release_task(
+    routes: &NativeRoutes,
+    user_id: i64,
+    now_iso: &str,
+    now_unix_ms: i64,
+) -> (bool, String) {
+    let held_prefix = format!("{user_id}:");
+    let raw_held = record_list_all(routes, user_id, "router.proactive.held.v1", &held_prefix).await;
+    let mut unreleased_entries: Vec<(String, i64, Value)> = Vec::new();
+    let mut render_rows: Vec<Value> = Vec::new();
+    for row in raw_held {
+        let Some(key) = row.get("key").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        let version = row.get("version").and_then(Value::as_i64).unwrap_or(0);
+        let Some(val) = row.get("value").cloned() else {
+            continue;
+        };
+        if val.get("released").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        render_rows.push(val.clone());
+        unreleased_entries.push((key, version, val));
+    }
+
+    match tofu_channels_router::router::owner_ops::dispatch_projects_misc(
+        "held.render_release",
+        &json!({
+            "owner": user_id,
+            "rows": render_rows,
+        }),
+    ) {
+        Ok(released) => {
+            let count = released.get("count").and_then(Value::as_u64).unwrap_or(0);
+            let summary = released
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("Nothing held.")
+                .to_owned();
+            if count > 0 {
+                for (key, version, mut val) in unreleased_entries {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("released".to_owned(), Value::Bool(true));
+                        obj.insert("releasedAt".to_owned(), Value::String(now_iso.to_owned()));
+                        obj.insert("releasedAtMs".to_owned(), Value::from(now_unix_ms));
+                    }
+                    let mut put = Map::new();
+                    put.insert(
+                        "namespace".to_owned(),
+                        Value::String("router.proactive.held.v1".to_owned()),
+                    );
+                    put.insert("key".to_owned(), Value::String(key.clone()));
+                    put.insert("user_id".to_owned(), Value::from(user_id));
+                    if version > 0 {
+                        put.insert("expected_version".to_owned(), Value::from(version));
+                    }
+                    put.insert("value".to_owned(), val);
+                    let _ = routes
+                        .command(
+                            "record.put",
+                            put,
+                            Some(format!("proactive.quiet-release.mark:{key}:{now_iso}")),
+                        )
+                        .await;
+                }
+                let mut receipt = Map::new();
+                receipt.insert(
+                    "namespace".to_owned(),
+                    Value::String("router.proactive.quiet_release.v1".to_owned()),
+                );
+                receipt.insert(
+                    "key".to_owned(),
+                    Value::String(format!("{user_id}:{now_iso}")),
+                );
+                receipt.insert("user_id".to_owned(), Value::from(user_id));
+                receipt.insert(
+                    "value".to_owned(),
+                    json!({
+                        "releasedAt": now_iso,
+                        "count": count,
+                        "summary": summary,
+                        "ownerMessage": released.get("owner_message").cloned().unwrap_or(Value::Null),
+                        "routerNotice": released.get("router_notice").cloned().unwrap_or(Value::Null),
+                        "outboxKey": released.get("outbox_key").cloned().unwrap_or(Value::Null),
+                    }),
+                );
+                let _ = routes
+                    .command(
+                        "record.put",
+                        receipt,
+                        Some(format!("proactive.quiet-release:{user_id}:{now_iso}")),
+                    )
+                    .await;
+            }
+            (true, format!("Quiet-hours release: {summary}"))
+        }
+        Err(err) => (false, format!("Quiet-hours release failed: {err:?}")),
+    }
+}
+
+async fn run_provider_probe_daily_task(
+    routes: &NativeRoutes,
+    user_id: i64,
+    now_iso: &str,
+) -> (bool, String) {
+    let boundary = crate::routes::model_routing::model_routing_boundary(user_id, "");
+    let routing_val = match routes.query("model_routing.get", boundary.clone()).await {
+        Ok(val) => val,
+        Err(err) => {
+            return (
+                false,
+                format!(
+                    "Provider probe failed to read model routing: {}",
+                    err.message
+                ),
+            );
+        }
+    };
+    let secrets_count = match routes.query("model_routing.secret.list", boundary).await {
+        Ok(Value::Array(arr)) => arr.len(),
+        Ok(Value::Object(obj)) => obj
+            .get("items")
+            .or_else(|| obj.get("secrets"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+        _ => 0,
+    };
+    let doc = routing_val
+        .get("document")
+        .and_then(Value::as_object)
+        .or_else(|| routing_val.as_object());
+    let providers = doc
+        .and_then(|d| d.get("providers"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let deployments = doc
+        .and_then(|d| d.get("deployments"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let enabled_providers = providers
+        .iter()
+        .filter(|p| p.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+        .count();
+    let enabled_deployments = deployments
+        .iter()
+        .filter(|d| d.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+        .count();
+    let probe_receipt = json!({
+        "probedAt": now_iso,
+        "providersTotal": providers.len(),
+        "providersEnabled": enabled_providers,
+        "deploymentsTotal": deployments.len(),
+        "deploymentsEnabled": enabled_deployments,
+        "storedSecrets": secrets_count,
+        "healthScopeSample": tofu_model_routing::health::classify_failure(None, "connection_error"),
+    });
+    let mut put = Map::new();
+    put.insert(
+        "namespace".to_owned(),
+        Value::String("model_routing.probe_audit.v1".to_owned()),
+    );
+    put.insert("key".to_owned(), Value::String(format!("{user_id}:latest")));
+    put.insert("user_id".to_owned(), Value::from(user_id));
+    put.insert("value".to_owned(), probe_receipt);
+    let _ = routes
+        .command(
+            "record.put",
+            put,
+            Some(format!("provider.probe.daily:{user_id}:{now_iso}")),
+        )
+        .await;
+    (
+        true,
+        format!(
+            "Provider health audit completed: {enabled_providers}/{} provider(s), {enabled_deployments}/{} deployment(s), {secrets_count} stored secret(s)",
+            providers.len(),
+            deployments.len()
+        ),
+    )
+}
+
+async fn run_model_intelligence_daily_task(routes: &NativeRoutes, user_id: i64) -> (bool, String) {
+    let receipt = crate::routes::model_intelligence::run_scheduled_model_intelligence_refresh(
+        routes, user_id,
+    )
+    .await;
+    let models_checked = receipt
+        .get("models_checked")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let applied_count = receipt
+        .get("pricing_applied")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let openrouter_status = receipt
+        .get("openrouter_status")
+        .and_then(Value::as_str)
+        .unwrap_or("unavailable");
+    let aa_status = receipt
+        .get("aa_status")
+        .and_then(Value::as_str)
+        .unwrap_or("no_key");
+    (
+        true,
+        format!(
+            "Model intelligence refresh completed: {models_checked} model(s), {applied_count} pricing update(s) applied, openrouter={openrouter_status}, aa={aa_status}"
+        ),
+    )
+}
+
+async fn run_daily_optimizer_task(
+    routes: &NativeRoutes,
+    user_id: i64,
+    now_iso: &str,
+) -> (bool, String) {
+    let metrics_observed = routes.query("system.metrics", Map::new()).await.is_ok();
+    let bindings = record_list_all(
+        routes,
+        user_id,
+        "project.coordination.binding.v1",
+        &format!("{user_id}:"),
+    )
+    .await;
+    let project_paths: Vec<std::path::PathBuf> = bindings
+        .into_iter()
+        .filter_map(|row| {
+            row.get("value")
+                .and_then(|v| v.get("projectPath").or_else(|| v.get("project_path")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(std::path::PathBuf::from)
+        })
+        .filter(|p| p.is_dir())
+        .collect();
+    let (projects_checked, memory_items_total, adopted_legacy) =
+        tokio::task::spawn_blocking(move || {
+            let mut checked = 0usize;
+            let mut total_items = 0usize;
+            let mut adopted = 0usize;
+            for dir in project_paths {
+                let store = tofu_memory::project_memory::ProjectMemoryStore::new(&dir);
+                if let Ok(report) = store.adopt_legacy_flat_memories() {
+                    adopted += report.adopted_ids.len();
+                }
+                if let Ok(snap) = store.snapshot(false) {
+                    checked += 1;
+                    total_items += snap.items.len();
+                }
+            }
+            (checked, total_items, adopted)
+        })
+        .await
+        .unwrap_or((0, 0, 0));
+
+    let mut put = Map::new();
+    put.insert(
+        "namespace".to_owned(),
+        Value::String("system.daily_optimizer.v1".to_owned()),
+    );
+    put.insert("key".to_owned(), Value::String(format!("{user_id}:latest")));
+    put.insert("user_id".to_owned(), Value::from(user_id));
+    put.insert(
+        "value".to_owned(),
+        json!({
+            "ranAt": now_iso,
+            "metricsObserved": metrics_observed,
+            "projectsChecked": projects_checked,
+            "memoryItemsTotal": memory_items_total,
+            "legacyAdopted": adopted_legacy,
+        }),
+    );
+    let _ = routes
+        .command(
+            "record.put",
+            put,
+            Some(format!("daily.optimizer:{user_id}:{now_iso}")),
+        )
+        .await;
+    (
+        true,
+        format!(
+            "Daily optimizer hygiene completed: {projects_checked} project(s) audited, {memory_items_total} memory item(s), {adopted_legacy} legacy adopted, storage_metrics={metrics_observed}"
+        ),
+    )
 }
 
 fn task_creator_grant_project_path(task: &Value) -> Option<String> {
@@ -2605,11 +3056,7 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
             .unwrap_or("agent");
         // Tasks with dedicated native host schedules in `tofu-server` are skipped here
         // so they never double-execute.
-        if matches!(
-            system_key,
-            "daily-optimizer" | "daily_optimizer" | "billing-reserve-reclaim"
-        ) || matches!(task_type, "reserve_reclaim" | "daily_optimizer")
-        {
+        if system_key == "billing-reserve-reclaim" || task_type == "reserve_reclaim" {
             continue;
         }
         // Support `@once:<unix_ms>` used by watchdog rechecks alongside canonical
@@ -2723,19 +3170,22 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                 system_key,
                 "daily-report-backfill" | "daily_report_backfill"
             );
-        let is_non_chat_builtin = matches!(
-            task_type,
-            "provider_probe_daily"
-                | "model_intelligence_daily"
-                | "proactive_digest"
-                | "proactive_quiet_release"
-        ) || matches!(
-            system_key,
-            "daily-provider-probe"
-                | "model-intelligence-update"
-                | "proactive-digest"
-                | "proactive-quiet-release"
-        );
+        let is_proactive_digest = task_type == "proactive_digest"
+            || matches!(system_key, "proactive-digest" | "proactive_digest");
+        let is_proactive_quiet_release = task_type == "proactive_quiet_release"
+            || matches!(
+                system_key,
+                "proactive-quiet-release" | "proactive_quiet_release"
+            );
+        let is_provider_probe_daily = task_type == "provider_probe_daily"
+            || matches!(system_key, "daily-provider-probe" | "provider_probe_daily");
+        let is_model_intelligence_daily = task_type == "model_intelligence_daily"
+            || matches!(
+                system_key,
+                "model-intelligence-update" | "model_intelligence_daily"
+            );
+        let is_daily_optimizer = task_type == "daily_optimizer"
+            || matches!(system_key, "daily-optimizer" | "daily_optimizer");
         let is_commitment_due = task_type == tofu_contracts::coordinator_deadline::TASK_TYPE;
         let is_conversational = matches!(task_type, "agent" | "prompt" | "project_wake");
         let max_exec = task
@@ -2852,16 +3302,58 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
             did_execute = true;
             executed += 1;
             (true, summary)
-        } else if is_non_chat_builtin {
-            // Non-conversational built-in maintenance tasks must never fall through into
-            // `wake_coordinator` and dump their description strings into Global Router chat.
-            exec_status = "skipped";
-            (
-                true,
-                format!(
-                    "System maintenance task '{task_type}' runs outside conversation wake; skipped chat dispatch"
-                ),
-            )
+        } else if is_proactive_digest {
+            exec_task_id = format!("sched-proactive-digest:{task_id}:{now_iso}");
+            let (ok, summary) =
+                run_proactive_digest_task(routes, user_id, now_iso, now_unix_ms).await;
+            did_execute = true;
+            if ok {
+                executed += 1;
+            } else {
+                exec_status = "error";
+            }
+            (ok, summary)
+        } else if is_proactive_quiet_release {
+            exec_task_id = format!("sched-quiet-release:{task_id}:{now_iso}");
+            let (ok, summary) =
+                run_proactive_quiet_release_task(routes, user_id, now_iso, now_unix_ms).await;
+            did_execute = true;
+            if ok {
+                executed += 1;
+            } else {
+                exec_status = "error";
+            }
+            (ok, summary)
+        } else if is_provider_probe_daily {
+            exec_task_id = format!("sched-provider-probe:{task_id}:{now_iso}");
+            let (ok, summary) = run_provider_probe_daily_task(routes, user_id, now_iso).await;
+            did_execute = true;
+            if ok {
+                executed += 1;
+            } else {
+                exec_status = "error";
+            }
+            (ok, summary)
+        } else if is_model_intelligence_daily {
+            exec_task_id = format!("sched-model-intelligence:{task_id}:{now_iso}");
+            let (ok, summary) = run_model_intelligence_daily_task(routes, user_id).await;
+            did_execute = true;
+            if ok {
+                executed += 1;
+            } else {
+                exec_status = "error";
+            }
+            (ok, summary)
+        } else if is_daily_optimizer {
+            exec_task_id = format!("sched-daily-optimizer:{task_id}:{now_iso}");
+            let (ok, summary) = run_daily_optimizer_task(routes, user_id, now_iso).await;
+            did_execute = true;
+            if ok {
+                executed += 1;
+            } else {
+                exec_status = "error";
+            }
+            (ok, summary)
         } else if matches!(task_type, "command" | "shell") && !is_watchdog && !is_portfolio {
             if command_text.is_empty() {
                 exec_status = "error";
@@ -3473,6 +3965,7 @@ mod tests {
         records: std::sync::Mutex<BTreeMap<(String, String), (i64, Value)>>,
         active_jobs: std::sync::Mutex<Vec<Value>>,
         commands: std::sync::Mutex<Vec<(String, Map<String, Value>)>>,
+        model_routing: std::sync::Mutex<Option<Value>>,
     }
 
     impl InMemoryDispatchStore {
@@ -3484,6 +3977,7 @@ mod tests {
                 records: Default::default(),
                 active_jobs: Default::default(),
                 commands: Default::default(),
+                model_routing: Default::default(),
             }
         }
     }
@@ -3573,7 +4067,14 @@ mod tests {
                         .collect();
                     Ok(Value::Array(rows))
                 }
-                "queue.list" | "conversation.list" => Ok(json!([])),
+                "queue.list" | "conversation.list" | "model_routing.secret.list" => Ok(json!([])),
+                "model_routing.get" => Ok(self
+                    .model_routing
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or(Value::Null)),
+                "system.metrics" => Ok(json!({ "ok": true, "tables": 12 })),
                 _ => Ok(Value::Null),
             }
         }
@@ -3616,6 +4117,26 @@ mod tests {
                         }
                     }
                     Ok(json!({"ok": true}))
+                }
+                "record.put" => {
+                    let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
+                    let key = payload["key"].as_str().unwrap_or("").to_owned();
+                    let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                    let mut guard = self.records.lock().unwrap();
+                    let next_ver = guard
+                        .get(&(ns.clone(), key.clone()))
+                        .map_or(1, |(v, _)| v + 1);
+                    guard.insert((ns, key), (next_ver, val));
+                    Ok(json!({"ok": true, "version": next_ver}))
+                }
+                "model_routing.commit" => {
+                    let doc = payload.get("document").cloned().unwrap_or(Value::Null);
+                    let rev = doc.get("revision").and_then(Value::as_i64).unwrap_or(1);
+                    *self.model_routing.lock().unwrap() = Some(json!({
+                        "revision": rev,
+                        "document": doc,
+                    }));
+                    Ok(json!({"ok": true, "revision": rev}))
                 }
                 "scheduler.task.claim_due" => Ok(json!({"claimed": true})),
                 "scheduler.task.record_result" | "scheduler.task.update" => Ok(json!({"ok": true})),
@@ -3941,6 +4462,266 @@ mod tests {
         assert!(!cmds
             .iter()
             .any(|(op, p)| op == "scheduler.task.claim_due" && p["task_id"] == "t-once-future"));
+
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn builtin_maintenance_tasks_execute_natively_and_never_wake_chat() {
+        let store = Arc::new(InMemoryDispatchStore::new());
+        let owner = 11i64;
+        let data_dir = std::env::temp_dir().join(format!(
+            "tofu-builtin-maint-test-{}",
+            crate::routes::random_hex(6).unwrap()
+        ));
+        let bound_project = data_dir.join("bound_proj");
+        std::fs::create_dir_all(&bound_project).unwrap();
+        let proj_store = tofu_memory::project_memory::ProjectMemoryStore::new(&bound_project);
+        proj_store.ensure_initialized().unwrap();
+
+        // Seed OpenRouter disk cache so `model_intelligence_daily` fills missing list pricing.
+        let or_dir = data_dir.join("openrouter");
+        std::fs::create_dir_all(&or_dir).unwrap();
+        let or_cache = or_dir.join("models.json");
+        std::fs::write(
+            &or_cache,
+            serde_json::to_vec(&json!({
+                "fetched_at": crate::routes::now_seconds(),
+                "models": [{
+                    "or_id": "acme/custom-mini",
+                    "or_author": "acme",
+                    "or_slug": "custom-mini",
+                    "input": 0.15,
+                    "output": 0.60,
+                    "cache_read": 0.075,
+                    "positive": true
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        *store.model_routing.lock().unwrap() = Some(json!({
+            "revision": 3,
+            "document": {
+                "contract_version": "tofu.model-routing/v2",
+                "revision": 3,
+                "providers": [{ "id": "openai", "enabled": true }],
+                "deployments": [{ "id": "dep-1", "provider": "openai", "enabled": true }],
+                "models": [{
+                    "id": "acme::custom-mini",
+                    "creator_id": "acme",
+                    "model_id": "custom-mini",
+                    "name": "Acme Custom Mini"
+                }]
+            }
+        }));
+
+        // Seed owner question, watchdog signal, quiet-hours held relay, and project binding.
+        {
+            let mut recs = store.records.lock().unwrap();
+            recs.insert(
+                (
+                    "router.proactive.questions.v1".into(),
+                    format!("{owner}:q1"),
+                ),
+                (
+                    1,
+                    json!({
+                        "owner": owner,
+                        "status": "open",
+                        "question": "Approve staging migration?",
+                        "blocking": true,
+                        "createdAt": 1_796_890_000_000i64,
+                        "coordinatorId": "coord-1"
+                    }),
+                ),
+            );
+            recs.insert(
+                ("watchdog.signals.v1".into(), "sig:m1".into()),
+                (
+                    1,
+                    json!({
+                        "id": "sig:m1",
+                        "status": "open",
+                        "createdAt": 1_796_890_000_000i64,
+                        "error": { "kind": "provider_timeout" },
+                        "subject": { "conversationId": "c-1", "role": "worker" }
+                    }),
+                ),
+            );
+            recs.insert(
+                ("router.proactive.held.v1".into(), format!("{owner}:held-1")),
+                (
+                    1,
+                    json!({
+                        "kind": "question",
+                        "held_at": 1_796_890_000_000i64,
+                        "released": false,
+                        "payload": {
+                            "question": "Ship hotfix?",
+                            "blocking": false
+                        }
+                    }),
+                ),
+            );
+            recs.insert(
+                (
+                    "project.coordination.binding.v1".into(),
+                    format!("{owner}:proj-bind-1"),
+                ),
+                (
+                    1,
+                    json!({
+                        "projectPath": bound_project.to_string_lossy(),
+                        "conversationId": "coord-1"
+                    }),
+                ),
+            );
+        }
+
+        *store.tasks.lock().unwrap() = vec![
+            json!({
+                "id": "sys-proactive-digest",
+                "user_id": owner,
+                "system_key": "proactive-digest",
+                "name": "Proactive Digest",
+                "schedule": "* * * * *",
+                "task_type": "proactive_digest",
+                "command": "Deterministic daily digest",
+                "enabled": true
+            }),
+            json!({
+                "id": "sys-quiet-release",
+                "user_id": owner,
+                "system_key": "proactive-quiet-release",
+                "name": "Quiet-Hours Release",
+                "schedule": "* * * * *",
+                "task_type": "proactive_quiet_release",
+                "command": "Release held relays",
+                "enabled": true
+            }),
+            json!({
+                "id": "sys-provider-probe",
+                "user_id": owner,
+                "system_key": "daily-provider-probe",
+                "name": "Daily Provider Detection",
+                "schedule": "* * * * *",
+                "task_type": "provider_probe_daily",
+                "command": "Probe configured providers",
+                "enabled": true
+            }),
+            json!({
+                "id": "sys-model-intel",
+                "user_id": owner,
+                "system_key": "model-intelligence-update",
+                "name": "Model Intelligence Update",
+                "schedule": "* * * * *",
+                "task_type": "model_intelligence_daily",
+                "command": "Refresh model pricing and scores",
+                "enabled": true
+            }),
+            json!({
+                "id": "sys-daily-optimizer",
+                "user_id": owner,
+                "system_key": "daily-optimizer",
+                "name": "Daily Optimizer",
+                "schedule": "* * * * *",
+                "task_type": "daily_optimizer",
+                "command": "Storage and memory hygiene",
+                "enabled": true
+            }),
+        ];
+
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+        let port = Arc::new(RecordingPort {
+            spawned: Default::default(),
+            wakes: Default::default(),
+            wake_error: None,
+        });
+
+        let executed = sweep_due_router_scheduler_tasks_at(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:05:00",
+            1_796_897_100_000,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(executed, 5, "all 5 built-in maintenance tasks must execute");
+        assert!(
+            port.wakes.lock().unwrap().is_empty(),
+            "built-in maintenance tasks must NEVER wake chat"
+        );
+
+        // Verify durable receipts persisted for each runner.
+        {
+            let recs = store.records.lock().unwrap();
+            let digest = recs
+                .get(&(
+                    "router.proactive.digest.v1".into(),
+                    format!("{owner}:2026-12-10"),
+                ))
+                .expect("proactive digest record must be written");
+            assert_eq!(digest.1["questionCount"], 1);
+            assert_eq!(digest.1["faultCount"], 1);
+            assert_eq!(digest.1["empty"], false);
+
+            let held = recs
+                .get(&("router.proactive.held.v1".into(), format!("{owner}:held-1")))
+                .expect("held record must remain updated");
+            assert_eq!(held.1["released"], true);
+            let release_receipt = recs
+                .get(&(
+                    "router.proactive.quiet_release.v1".into(),
+                    format!("{owner}:2026-12-10T10:05:00"),
+                ))
+                .expect("quiet-release receipt must be written");
+            assert_eq!(release_receipt.1["count"], 1);
+
+            let probe = recs
+                .get(&(
+                    "model_routing.probe_audit.v1".into(),
+                    format!("{owner}:latest"),
+                ))
+                .expect("provider probe audit must be written");
+            assert_eq!(probe.1["providersTotal"], 1);
+            assert_eq!(probe.1["deploymentsTotal"], 1);
+
+            let opt = recs
+                .get(&(
+                    "system.daily_optimizer.v1".into(),
+                    format!("{owner}:latest"),
+                ))
+                .expect("daily optimizer receipt must be written");
+            assert_eq!(opt.1["projectsChecked"], 1);
+            assert_eq!(opt.1["metricsObserved"], true);
+        }
+
+        // Verify every task recorded `last_execution_status == "ok"` (not `"skipped"`).
+        let cmds = store.commands.lock().unwrap();
+        for task_id in [
+            "sys-proactive-digest",
+            "sys-quiet-release",
+            "sys-provider-probe",
+            "sys-model-intel",
+            "sys-daily-optimizer",
+        ] {
+            let update = cmds
+                .iter()
+                .find(|(op, p)| {
+                    op == "scheduler.task.update"
+                        && p.get("task_id").and_then(Value::as_str) == Some(task_id)
+                })
+                .unwrap_or_else(|| panic!("missing scheduler.task.update for {task_id}"));
+            assert_eq!(
+                update.1["last_execution_status"], "ok",
+                "task {task_id} must record ok, got {:?}",
+                update.1
+            );
+        }
 
         let _ = std::fs::remove_dir_all(data_dir);
     }

@@ -9,9 +9,8 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    is_split_execution, optional_str, parse_json_body, percent_decode_segment, require_owner_id,
-    v4_bad_request, v4_internal_error, v4_json_response, v4_native_runtime_unavailable,
-    v4_not_found, v4_unauthorized, NativeRoutes,
+    optional_str, parse_json_body, v4_bad_request, v4_internal_error, v4_json_response,
+    NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -286,16 +285,7 @@ fn format_memory_matches(relevant: &[&Map<String, Value>], top_k: usize) -> Stri
 }
 
 pub fn claims_mutation(method: &Method, path: &str) -> bool {
-    if *method != Method::POST {
-        return false;
-    }
-    if path == "/api/v4/agents/memory/search" {
-        return true;
-    }
-    if let Some(rest) = path.strip_prefix("/api/v4/agents/swarm/abort/") {
-        return !rest.is_empty() && !rest.contains('/') && percent_decode_segment(rest).is_some();
-    }
-    false
+    *method == Method::POST && path == "/api/v4/agents/memory/search"
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -333,24 +323,6 @@ pub async fn handle(
             principal,
             request_id,
         );
-    }
-    if let Some(rest) = path.strip_prefix("/api/v4/agents/swarm/abort/") {
-        if *method == Method::POST && !rest.is_empty() && !rest.contains('/') {
-            let _ = percent_decode_segment(rest)?;
-            if require_owner_id(principal).is_none() {
-                return Some(v4_unauthorized(method, path, request_id));
-            }
-            if is_split_execution() {
-                return Some(v4_native_runtime_unavailable(
-                    method,
-                    "Resident execution host is required to abort a live swarm.",
-                    path,
-                    request_id,
-                ));
-            }
-            return Some(v4_not_found(method, "Swarm not found", path, request_id));
-        }
-        return None;
     }
     if *method != Method::POST || path != "/api/v4/agents/memory/search" {
         return None;

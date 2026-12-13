@@ -611,3 +611,59 @@ pub fn parse_rich_text_json(text: &Value, theme: &Value) -> Vec<Value> {
         .map(Paragraph::to_value)
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_plain_and_nested_rich_markup_with_tokens_links_and_lists() {
+        let theme = json!({"colors": {"accent": "#D9381E", "ink": "#1A1A1A"}});
+        assert!(!has_rich_markup("Plain sentence with 3 < 5 and x > 1"));
+        assert!(has_rich_markup("<p>Hello <strong>world</strong></p>"));
+
+        let plain = parse_rich_text(&json!("Line 1\nLine 2"), &theme);
+        assert_eq!(plain.len(), 2);
+        assert_eq!(plain[0].runs[0].text, "Line 1");
+        assert_eq!(plain[1].runs[0].text, "Line 2");
+
+        let html = r#"<p style="text-align: center">Normal <strong>bold <em>both</em></strong> <span style="color: $accent; font-size: 24px">hi &amp; ok</span> <a href="https://example.test/r">ref</a></p><ol><li>First</li><li>Second</li></ol>"#;
+        let paras = parse_rich_text(&json!(html), &theme);
+        assert_eq!(paras.len(), 3);
+        assert_eq!(paras[0].align, "center");
+        assert!(paras[0]
+            .runs
+            .iter()
+            .any(|r| r.text == "bold " && r.bold && !r.italic));
+        assert!(paras[0]
+            .runs
+            .iter()
+            .any(|r| r.text == "both" && r.bold && r.italic));
+        assert!(paras[0].runs.iter().any(|r| {
+            r.text == "hi & ok" && r.color == "#D9381E" && (r.font_size - 24.0).abs() < 0.01
+        }));
+        assert!(paras[0]
+            .runs
+            .iter()
+            .any(|r| r.text == "ref" && r.link == "https://example.test/r"));
+
+        assert_eq!(paras[1].list_kind, "ol");
+        assert_eq!(paras[1].list_index, 1);
+        assert_eq!(paras[1].runs[0].text, "First");
+        assert_eq!(paras[2].list_kind, "ol");
+        assert_eq!(paras[2].list_index, 2);
+        assert_eq!(paras[2].runs[0].text, "Second");
+
+        let as_json = parse_rich_text_json(
+            &json!("<p>A<u>B</u><s>C</s><sup>2</sup><sub>i</sub></p>"),
+            &theme,
+        );
+        let runs = as_json[0]["runs"].as_array().unwrap();
+        assert!(runs
+            .iter()
+            .any(|r| r["text"] == "B" && r["underline"] == true));
+        assert!(runs.iter().any(|r| r["text"] == "C" && r["strike"] == true));
+        assert!(runs.iter().any(|r| r["text"] == "2" && r["sup"] == true));
+        assert!(runs.iter().any(|r| r["text"] == "i" && r["sub"] == true));
+    }
+}

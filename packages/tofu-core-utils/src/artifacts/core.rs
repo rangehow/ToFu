@@ -236,17 +236,22 @@ mod tests {
         assert_eq!(ok["title"], "hello");
         assert!(ok["artifact_id"].as_str().unwrap().len() == 36);
 
-        assert!(op_prepare_create(&json!({
+        let missing_conv = op_prepare_create(&json!({
             "conv_id": "",
             "format": "markdown",
             "content_is_str": true
         }))
-        .is_err());
-        assert!(op_prepare_create(&json!({
+        .unwrap_err();
+        assert_eq!(missing_conv.error_type, "ValueError");
+        assert_eq!(missing_conv.message, "conv_id is required");
+
+        let bad_format = op_prepare_create(&json!({
             "conv_id": "c1",
             "format": "pdf",
             "content_is_str": true
         }))
-        .is_err());
+        .unwrap_err();
+        assert_eq!(bad_format.error_type, "ValueError");
+        assert!(bad_format.message.contains("Invalid format: 'pdf'"));
     }
 }

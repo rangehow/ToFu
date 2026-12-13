@@ -91,3 +91,91 @@ pub fn scope<'a>(
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn native_id_and_request_builder_enforce_prefix_and_lowercase_hex() {
+        let digest = "0123456789abcdef".repeat(4);
+        let artifact = format!("tool-{digest}");
+        assert!(is_native_id(&artifact));
+        assert!(!is_native_id(&digest));
+        assert!(!is_native_id(&format!("tool-{}", "A".repeat(64))));
+        assert!(!is_native_id("tool-short"));
+
+        let req = request(9, "conv-1", &artifact);
+        assert_eq!(req["namespace"], NAMESPACE);
+        assert_eq!(req["user_id"], 9);
+        assert_eq!(req["key"], format!("conv-1:{artifact}"));
+        assert_eq!(req[CONVERSATION], "conv-1");
+    }
+
+    #[test]
+    fn scope_validates_get_and_put_records_and_rejects_mismatches() {
+        let digest_hex = "a".repeat(64);
+        let artifact = format!("tool-{digest_hex}");
+        let fake_hash = |bytes: &[u8]| format!("sha256:{}", bytes.len());
+
+        let get_req = request(9, "conv-1", &artifact);
+        let got = scope(9, "record.get", &get_req, fake_hash).unwrap();
+        assert_eq!(got.kind, "query");
+        assert_eq!(got.conversation, "conv-1");
+        assert_eq!(got.task, None);
+
+        assert!(scope(0, "record.get", &get_req, fake_hash).is_none());
+        assert!(scope(8, "record.get", &get_req, fake_hash).is_none());
+        assert!(scope(9, "record.delete", &get_req, fake_hash).is_none());
+
+        let mut extra_get = get_req.clone();
+        extra_get.insert("value".into(), json!({}));
+        assert!(scope(9, "record.get", &extra_get, fake_hash).is_none());
+
+        let mut foreign_tenant = get_req.clone();
+        foreign_tenant.insert("tenant_id".into(), json!("t1"));
+        assert!(scope(9, "record.get", &foreign_tenant, fake_hash).is_none());
+
+        let mut bad_artifact = request(9, "conv-1", "not-native");
+        assert!(scope(9, "record.get", &bad_artifact, fake_hash).is_none());
+        bad_artifact.insert("key".into(), json!(format!("other-conv:{artifact}")));
+        assert!(scope(9, "record.get", &bad_artifact, fake_hash).is_none());
+
+        let mut put_req = get_req;
+        put_req.insert("expected_version".into(), json!(0));
+        put_req.insert(
+            "value".into(),
+            json!({
+                "owner_user_id": 9,
+                "conversation_id": "conv-1",
+                "key": artifact,
+                "task_id": "conversation-attempt:att-1",
+                "tool_call_id": "call-1",
+                "tool_name": "read_file",
+                "content": "hello",
+                "content_sha256": "sha256:5"
+            }),
+        );
+        let put = scope(9, "record.put", &put_req, fake_hash).unwrap();
+        assert_eq!(put.kind, "command");
+        assert_eq!(put.conversation, "conv-1");
+        assert_eq!(put.task, Some("conversation-attempt:att-1"));
+
+        let mut bad_ver = put_req.clone();
+        bad_ver.insert("expected_version".into(), json!(1));
+        assert!(scope(9, "record.put", &bad_ver, fake_hash).is_none());
+
+        let mut bad_digest = put_req.clone();
+        bad_digest["value"]["content_sha256"] = json!("sha256:999");
+        assert!(scope(9, "record.put", &bad_digest, fake_hash).is_none());
+
+        let mut bad_task = put_req.clone();
+        bad_task["value"]["task_id"] = json!("wrong-prefix:att-1");
+        assert!(scope(9, "record.put", &bad_task, fake_hash).is_none());
+
+        let mut empty_tool = put_req;
+        empty_tool["value"]["tool_name"] = json!("");
+        assert!(scope(9, "record.put", &empty_tool, fake_hash).is_none());
+    }
+}

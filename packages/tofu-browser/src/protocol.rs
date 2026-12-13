@@ -199,13 +199,118 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_protocol_and_caps() {
+    fn protocol_version_requires_exact_v2_and_rejects_other_types() {
         assert_eq!(normalize_protocol_version(Some(&json!(2))).unwrap(), 2);
-        assert!(normalize_protocol_version(Some(&json!(1))).is_err());
-        assert!(normalize_protocol_version(Some(&json!(true))).is_err());
-        let caps = normalize_capabilities(Some(&json!(["read", "tabs", "read"])), Some(&json!(2)))
-            .unwrap();
-        assert_eq!(caps, vec!["read".to_owned(), "tabs".to_owned()]);
-        assert!(normalize_capabilities(Some(&json!(["bogus"])), Some(&json!(2))).is_err());
+        assert_eq!(normalize_protocol_version(Some(&json!(2.0))).unwrap(), 2);
+        assert_eq!(normalize_protocol_version(Some(&json!(" 2 "))).unwrap(), 2);
+
+        for invalid in [
+            None,
+            Some(Value::Null),
+            Some(json!(1)),
+            Some(json!(3)),
+            Some(json!(true)),
+            Some(json!("two")),
+            Some(json!([2])),
+            Some(json!({"v": 2})),
+        ] {
+            let err = normalize_protocol_version(invalid.as_ref()).unwrap_err();
+            assert_eq!(err.error_type, "BrowserProtocolRejected");
+            assert_eq!(err.message, "Browser protocol 2 is required");
+        }
+    }
+
+    #[test]
+    fn capabilities_dedup_sort_and_reject_unknown_or_non_array() {
+        assert!(ALL_CAPABILITIES.windows(2).all(|w| w[0] < w[1]));
+        for cap in RESEARCH_CAPABILITIES {
+            assert!(is_known_capability(cap), "missing research cap {cap}");
+        }
+        assert!(!is_known_capability("nonexistent_cap"));
+
+        let caps = normalize_capabilities(
+            Some(&json!([" tabs ", "read", "", "read", "click"])),
+            Some(&json!(2)),
+        )
+        .unwrap();
+        assert_eq!(caps, vec!["click", "read", "tabs"]);
+
+        let non_arr = normalize_capabilities(Some(&json!("read")), Some(&json!(2))).unwrap_err();
+        assert_eq!(non_arr.error_type, "BrowserProtocolRejected");
+        assert_eq!(non_arr.message, "Browser capabilities must be an array");
+
+        let unknown = normalize_capabilities(
+            Some(&json!(["read", "zebra", "alpha", 9, true, null])),
+            Some(&json!(2)),
+        )
+        .unwrap_err();
+        assert_eq!(unknown.error_type, "BrowserProtocolRejected");
+        assert_eq!(
+            unknown.message,
+            "Unknown browser capabilities: 9, None, True, alpha, zebra"
+        );
+
+        let bad_ver = normalize_capabilities(Some(&json!(["read"])), Some(&json!(1))).unwrap_err();
+        assert_eq!(bad_ver.error_type, "BrowserProtocolRejected");
+        assert_eq!(bad_ver.message, "Browser protocol 2 is required");
+    }
+
+    #[test]
+    fn client_protocol_snapshot_and_check_capabilities_report_upgrade_required() {
+        let empty = client_protocol_snapshot("   ", Some(&json!({"protocol_version": 2}))).unwrap();
+        assert_eq!(
+            empty,
+            json!({"client_id": "", "protocol_version": 0, "capabilities": [], "profile": ""})
+        );
+        let no_row = client_protocol_snapshot("c1", None).unwrap();
+        assert_eq!(no_row["protocol_version"], 0);
+
+        let snap = client_protocol_snapshot(
+            " dev-1 ",
+            Some(&json!({
+                "protocol_version": 2,
+                "capabilities": ["tabs", "read", "tabs"],
+                "profile": "Work",
+            })),
+        )
+        .unwrap();
+        assert_eq!(
+            snap,
+            json!({
+                "client_id": "dev-1",
+                "protocol_version": 2,
+                "capabilities": ["read", "tabs"],
+                "profile": "Work",
+            })
+        );
+
+        assert_eq!(
+            check_capabilities(&snap, &["read".into(), "tabs".into()]).unwrap(),
+            ()
+        );
+
+        let upgrade =
+            check_capabilities(&snap, &["screenshot".into(), "click".into(), "read".into()])
+                .unwrap_err();
+        assert_eq!(upgrade.error_type, "BrowserUpgradeRequired");
+        let extra = upgrade.extra.as_ref().unwrap();
+        assert_eq!(
+            extra.missing.as_deref(),
+            Some(&["click".to_owned(), "screenshot".to_owned()][..])
+        );
+        assert_eq!(extra.client_id.as_deref(), Some("dev-1"));
+        assert_eq!(extra.protocol_version, Some(2));
+        assert_eq!(
+            upgrade.to_response_map()["missing"],
+            json!(["click", "screenshot"])
+        );
+
+        let bad_snap = client_protocol_snapshot(
+            "dev-1",
+            Some(&json!({"protocol_version": 1, "capabilities": ["read"]})),
+        )
+        .unwrap_err();
+        assert_eq!(bad_snap.error_type, "BrowserProtocolRejected");
+        assert_eq!(bad_snap.message, "Browser protocol 2 is required");
     }
 }

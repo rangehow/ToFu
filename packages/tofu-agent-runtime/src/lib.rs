@@ -23,6 +23,10 @@ pub mod scope;
 pub mod session;
 pub mod transition;
 
+pub use approval::{
+    ExternalInteractionKind, ExternalInteractionRequest, ExternalRuntimeInteractionBridge,
+};
+pub use claude::ClaudeSteerHandle;
 pub use contracts::{
     ContextAuthority, EventKind, ExecutionOrigin, RuntimeBinding, RuntimeCapabilities,
     RuntimeError, RuntimeEvent, RuntimeModel, RuntimeProbe, RuntimeSession, RuntimeTurnResult,

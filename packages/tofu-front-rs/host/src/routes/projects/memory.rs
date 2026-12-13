@@ -522,6 +522,7 @@ pub(super) async fn handle_project_memory_mutate(
     match mutation_res {
         Ok(Ok((result_val, snap, rule_mirror))) => {
             // Mirror owner rule edits into the live bound Coordinator's RuleBoard best-effort.
+            let mut rule_board_mirror: Option<Value> = None;
             if let (Some((rule_key, rule_val)), Some(conv_id)) =
                 (rule_mirror, bound_conv.as_deref())
             {
@@ -540,17 +541,38 @@ pub(super) async fn handle_project_memory_mutate(
                 payload.insert("updated_by_seq".to_owned(), json!(0));
                 let nonce = random_hex(6).unwrap_or_else(|_| now_millis().to_string());
                 let cmd_id = format!("pm-ui-rule:{owner}:{conv_id}:{nonce}");
-                let _ = routes
+                match routes
                     .command("turn.rule_board.mutate", payload, Some(cmd_id))
-                    .await;
+                    .await
+                {
+                    Ok(_) => {
+                        rule_board_mirror = Some(json!({ "status": "synced" }));
+                    }
+                    Err(err) if err.code == "database_unsupported" => {
+                        rule_board_mirror = Some(json!({
+                            "status": "unsupported",
+                            "code": "database_unsupported",
+                            "detail": "Live RuleBoard mirroring is unsupported by the active storage backend; rule saved in .tofu/memory/.",
+                        }));
+                    }
+                    Err(err) => {
+                        rule_board_mirror = Some(json!({
+                            "status": "degraded",
+                            "code": err.code,
+                            "detail": err.message,
+                        }));
+                    }
+                }
             }
             let snapshot_json = snapshot_to_json(&project_dir, true, bound_conv.as_deref(), &snap);
-            let body_json = json!({
-                "action": action,
-                "result": result_val,
-                "snapshot": snapshot_json,
-            });
-            v4_json_response(method, StatusCode::OK, &body_json, request_id)
+            let mut body_obj = Map::new();
+            body_obj.insert("action".to_owned(), json!(action));
+            body_obj.insert("result".to_owned(), result_val);
+            body_obj.insert("snapshot".to_owned(), snapshot_json);
+            if let Some(mirror) = rule_board_mirror {
+                body_obj.insert("ruleBoardMirror".to_owned(), mirror);
+            }
+            v4_json_response(method, StatusCode::OK, &Value::Object(body_obj), request_id)
         }
         Ok(Err(err)) => map_memory_error(method, path, request_id, err),
         Err(join_err) => v4_internal_error(method, &join_err.to_string(), path, request_id),
@@ -619,6 +641,7 @@ pub(super) async fn handle_project_memory_sync(
     let mut archive_snapshot: Option<ArchiveSnapshotInput> = None;
     let mut fallback_archives: Vec<(String, String)> = Vec::new();
     let mut should_seed_rules = false;
+    let mut storage_sync_status: Option<Value> = None;
 
     if let Some(ref cid) = conv_id {
         let mut load_payload = Map::new();
@@ -708,32 +731,61 @@ pub(super) async fn handle_project_memory_sync(
                     rule_board_revision,
                 });
             }
-            Err(_) => {
-                // Fallback for SQLite or older authority: read compaction_archive.list.
+            Err(load_err) => {
+                // Fallback for SQL Sidecar or older authority where
+                // `turn.compaction.load_slice` is unsupported: read `compaction_archive.list`.
+                let load_unsupported = load_err.code == "database_unsupported";
                 let mut list_payload = Map::new();
                 list_payload.insert("conversation_id".to_owned(), json!(cid));
                 list_payload.insert("limit".to_owned(), json!(5));
-                if let Ok(archives) = routes.query("compaction_archive.list", list_payload).await {
-                    let rows = archives
-                        .as_array()
-                        .or_else(|| archives.get("items").and_then(Value::as_array))
-                        .or_else(|| archives.get("archives").and_then(Value::as_array))
-                        .cloned()
-                        .unwrap_or_default();
-                    for row in rows {
-                        let summary = row
-                            .get("summary")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .unwrap_or("");
-                        if summary.chars().count() >= 20 {
-                            let aid = row
-                                .get("id")
+                match routes.query("compaction_archive.list", list_payload).await {
+                    Ok(archives) => {
+                        let rows = archives
+                            .as_array()
+                            .or_else(|| archives.get("items").and_then(Value::as_array))
+                            .or_else(|| archives.get("archives").and_then(Value::as_array))
+                            .cloned()
+                            .unwrap_or_default();
+                        for row in rows {
+                            let summary = row
+                                .get("summary")
                                 .and_then(Value::as_str)
-                                .unwrap_or("latest")
-                                .to_owned();
-                            fallback_archives.push((aid, summary.to_owned()));
+                                .map(str::trim)
+                                .unwrap_or("");
+                            if summary.chars().count() >= 20 {
+                                let aid = row
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("latest")
+                                    .to_owned();
+                                fallback_archives.push((aid, summary.to_owned()));
+                            }
                         }
+                        if load_unsupported {
+                            storage_sync_status = Some(json!({
+                                "status": "degraded",
+                                "mode": "fallback_compaction_archive",
+                                "code": "database_unsupported",
+                                "detail": "Online compaction slices are unsupported by the active storage backend; fell back to compaction_archive.list.",
+                            }));
+                        }
+                    }
+                    Err(archive_err) => {
+                        let code = if load_unsupported {
+                            "database_unsupported"
+                        } else {
+                            archive_err.code.as_str()
+                        };
+                        storage_sync_status = Some(json!({
+                            "status": if code == "database_unsupported" { "unsupported" } else { "degraded" },
+                            "mode": "local_only",
+                            "code": code,
+                            "detail": if code == "database_unsupported" {
+                                "Compaction slice sync is unsupported by the active storage backend; returned local .tofu/memory/ snapshot."
+                            } else {
+                                archive_err.message.as_str()
+                            },
+                        }));
                     }
                 }
             }
@@ -803,8 +855,12 @@ pub(super) async fn handle_project_memory_sync(
 
     match sync_res {
         Ok(Ok((report, snap))) => {
+            let mut rule_board_mirror: Option<Value> = None;
             if should_seed_rules {
                 if let Some(cid) = conv_id.as_deref() {
+                    let mut seeded = 0usize;
+                    let mut unsupported = false;
+                    let mut degraded_err: Option<(String, String)> = None;
                     for rule in &snap.rules {
                         let mut payload = Map::new();
                         payload.insert("owner_user_id".to_owned(), json!(owner));
@@ -815,19 +871,50 @@ pub(super) async fn handle_project_memory_sync(
                         payload.insert("value".to_owned(), json!(rule.value));
                         payload.insert("updated_by_seq".to_owned(), json!(0));
                         let cmd_id = format!("pm-seed-rule:{owner}:{cid}:0:{}", rule.key);
-                        let _ = routes
+                        match routes
                             .command("turn.rule_board.mutate", payload, Some(cmd_id))
-                            .await;
+                            .await
+                        {
+                            Ok(_) => seeded += 1,
+                            Err(err) if err.code == "database_unsupported" => {
+                                unsupported = true;
+                                break;
+                            }
+                            Err(err) => {
+                                degraded_err = Some((err.code, err.message));
+                                break;
+                            }
+                        }
+                    }
+                    if unsupported {
+                        rule_board_mirror = Some(json!({
+                            "status": "unsupported",
+                            "code": "database_unsupported",
+                            "seeded": seeded,
+                            "detail": "Live RuleBoard seeding is unsupported by the active storage backend.",
+                        }));
+                    } else if let Some((code, detail)) = degraded_err {
+                        rule_board_mirror = Some(json!({
+                            "status": "degraded",
+                            "code": code,
+                            "seeded": seeded,
+                            "detail": detail,
+                        }));
                     }
                 }
             }
             let snapshot_json = snapshot_to_json(&project_dir, true, conv_id.as_deref(), &snap);
-            let body_json = json!({
-                "conversationId": conv_id,
-                "report": report,
-                "snapshot": snapshot_json,
-            });
-            v4_json_response(method, StatusCode::OK, &body_json, request_id)
+            let mut body_obj = Map::new();
+            body_obj.insert("conversationId".to_owned(), json!(conv_id));
+            body_obj.insert("report".to_owned(), json!(report));
+            body_obj.insert("snapshot".to_owned(), snapshot_json);
+            if let Some(sync_status) = storage_sync_status {
+                body_obj.insert("storageSync".to_owned(), sync_status);
+            }
+            if let Some(mirror) = rule_board_mirror {
+                body_obj.insert("ruleBoardMirror".to_owned(), mirror);
+            }
+            v4_json_response(method, StatusCode::OK, &Value::Object(body_obj), request_id)
         }
         Ok(Err(err)) => map_memory_error(method, path, request_id, err),
         Err(join_err) => v4_internal_error(method, &join_err.to_string(), path, request_id),

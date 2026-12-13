@@ -3916,6 +3916,8 @@ async fn handle_confirm_default(
             owner_id,
             project_path,
             &json!({
+                "type": "project_brain_changed",
+                "projectSequence": now_millis(),
                 "projectKey": normalize_project_path(project_path),
                 "kind": "owner_question",
                 "conversationId": coordinator_id,

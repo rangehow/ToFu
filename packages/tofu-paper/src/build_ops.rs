@@ -3712,14 +3712,37 @@ mod tests {
     fn strict_base64_and_archive_helpers() {
         assert_eq!(base64_decode_strict("SGVsbG8=").unwrap(), b"Hello");
         assert_eq!(base64_decode_strict("YQ==").unwrap(), b"a");
-        assert!(base64_decode_strict("SGVsbG8").is_err());
-        assert!(base64_decode_strict("SGVs bG8=").is_err());
+        assert_eq!(base64_decode_strict(""), Ok(Vec::new()));
+        assert_eq!(
+            base64_decode_strict("SGVsbG8"),
+            Err("invalid base64 length")
+        );
+        assert_eq!(
+            base64_decode_strict("SGVs bG8="),
+            Err("invalid base64 length")
+        );
+        assert_eq!(
+            base64_decode_strict("SGVs bG="),
+            Err("invalid base64 character")
+        );
+        assert_eq!(
+            base64_decode_strict("YQ==YQ=="),
+            Err("invalid base64 padding")
+        );
 
         assert_eq!(
             archive_member_parts("foo/bar/../baz.tex").unwrap(),
             vec!["foo", "bar", "baz.tex"]
         );
-        assert!(archive_member_parts("a\0b").is_err());
+        let nul_err = archive_member_parts("a\0b").unwrap_err();
+        assert_eq!(nul_err.error_type, "BuildError");
+        assert_eq!(nul_err.code.as_deref(), Some("archive_path"));
+        assert_eq!(nul_err.message, "Archive member has an invalid name");
+
+        let empty_err = archive_member_parts(".././").unwrap_err();
+        assert_eq!(empty_err.code.as_deref(), Some("archive_path"));
+        assert_eq!(empty_err.message, "Archive member path is unsafe");
+
         assert_eq!(archive_sanitize_stem("", "paper.tar.gz"), "paper");
         assert_eq!(
             archive_sanitize_stem("arxiv-2501.00001", "x.bin"),

@@ -174,3 +174,71 @@ impl fmt::Display for CoreError {
 impl std::error::Error for CoreError {}
 
 pub type CoreResult<T> = Result<T, CoreError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn core_utils_error_constructors_and_serialization() {
+        let err = CoreUtilsError::value_error("bad field")
+            .with_code("E_BAD")
+            .with_extra("field", json!("name"));
+        assert_eq!(err.to_string(), "ValueError: bad field");
+        let resp = err.to_response_map();
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["error_type"], "ValueError");
+        assert_eq!(resp["error"], "bad field");
+        assert_eq!(resp["code"], "E_BAD");
+        assert_eq!(resp["field"], "name");
+        let parsed: Value = serde_json::from_str(&err.to_json_string()).unwrap();
+        assert_eq!(parsed["code"], "E_BAD");
+
+        assert_eq!(CoreUtilsError::type_error("t").error_type, "TypeError");
+        assert_eq!(CoreUtilsError::key_error("k").error_type, "KeyError");
+        assert_eq!(
+            CoreUtilsError::runtime_error("r").error_type,
+            "RuntimeError"
+        );
+        assert_eq!(
+            CoreUtilsError::permission_error("p").error_type,
+            "PermissionError"
+        );
+        assert_eq!(
+            CoreUtilsError::file_not_found("f").error_type,
+            "FileNotFoundError"
+        );
+        assert_eq!(
+            CoreUtilsError::file_exists("e").error_type,
+            "FileExistsError"
+        );
+        assert_eq!(
+            CoreUtilsError::is_a_directory("d").error_type,
+            "IsADirectoryError"
+        );
+        assert_eq!(
+            CoreUtilsError::not_a_directory("n").error_type,
+            "NotADirectoryError"
+        );
+        assert_eq!(CoreUtilsError::os_error("o").error_type, "OSError");
+    }
+
+    #[test]
+    fn core_error_constructors_and_serialization() {
+        let err = CoreError::lookup("missing key").with_field("key", json!("abc"));
+        assert_eq!(err.to_string(), "LookupError: missing key");
+        let resp = err.to_response_map();
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["error_type"], "LookupError");
+        assert_eq!(resp["key"], "abc");
+        let parsed: Value = serde_json::from_str(&err.to_json_string()).unwrap();
+        assert_eq!(parsed["error"], "missing key");
+
+        assert_eq!(CoreError::value("v").error_type, "ValueError");
+        assert_eq!(CoreError::type_err("t").error_type, "TypeError");
+        assert_eq!(CoreError::key("k").error_type, "KeyError");
+        assert_eq!(CoreError::runtime("r").error_type, "RuntimeError");
+        assert_eq!(CoreError::permission("p").error_type, "PermissionError");
+    }
+}

@@ -93,8 +93,7 @@ mod self_image;
 mod signals_and_leases;
 
 use adapters::{
-    ConversationWakeSink, HeartbeatGuard, ResidentApprovalGate, ResidentDurableStore,
-    ResidentStreamingProvider,
+    HeartbeatGuard, ResidentApprovalGate, ResidentDurableStore, ResidentStreamingProvider,
 };
 pub use adapters::{LiveProjection, StorageArtifactOffloader, StorageQueueSteerRequeue};
 use bootstrap_turn::{

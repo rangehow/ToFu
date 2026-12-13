@@ -656,6 +656,8 @@ pub fn normalize_domain(value: &str) -> String {
     }
     let with_scheme = if raw.contains("://") {
         raw
+    } else if raw.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("https://[{raw}]")
     } else {
         format!("https://{raw}")
     };
@@ -788,6 +790,10 @@ mod tests {
         );
         assert_eq!(normalize_domain(""), "");
         assert_eq!(normalize_domain("http://[::1"), "");
+        assert_eq!(normalize_domain("http://[::1]:8080/x"), "::1");
+        // Idempotent for already-normalized bare IPv6 literals stored in access policies.
+        assert_eq!(normalize_domain("::1"), "::1");
+        assert_eq!(normalize_domain("2001:db8::1"), "2001:db8::1");
     }
 
     #[test]
@@ -795,15 +801,57 @@ mod tests {
         let p = PyUrlSplit::parse("https://host:8443/p?q=1#f").unwrap();
         assert_eq!(p.hostname().as_deref(), Some("host"));
         assert_eq!(p.port().unwrap(), Some(8443));
+
         let bad = PyUrlSplit::parse("https://host:notaport/p").unwrap();
-        assert!(bad.port().is_err());
+        assert_eq!(
+            bad.port().unwrap_err(),
+            "Port could not be cast to integer value as 'notaport'"
+        );
+
+        let oob = PyUrlSplit::parse("https://host:70000/p").unwrap();
+        assert_eq!(
+            oob.port().unwrap_err(),
+            "Port out of range 0-65535: '70000'"
+        );
+
+        assert_eq!(
+            PyUrlSplit::parse("http://[::1/p").unwrap_err(),
+            "Invalid IPv6 URL"
+        );
     }
 
     #[test]
-    fn test_html_unescape() {
+    fn test_html_unescape_domain_matching_and_json_canonicalization() {
         assert_eq!(
             html_unescape("https&#x3a;&#47;&#47;a.test?a=1&amp;b=2"),
             "https://a.test?a=1&b=2"
+        );
+        assert!(domain_matches("sub.example.test", "example.test"));
+        assert!(domain_matches("example.test", "example.test"));
+        assert!(!domain_matches("notexample.test", "example.test"));
+        assert!(!domain_matches("", "example.test"));
+
+        assert!(matches_site_domain(
+            "https://www.api.example.test/v1",
+            &["Example.Test".to_owned()]
+        ));
+        assert!(!matches_site_domain(
+            "https://evil-example.test/v1",
+            &["example.test".to_owned()]
+        ));
+
+        assert!(is_valid_positive_owner("42"));
+        assert!(!is_valid_positive_owner("0"));
+        assert!(!is_valid_positive_owner("-1"));
+        assert!(!is_valid_positive_owner("42a"));
+
+        assert_eq!(
+            canonical_json_compact(&serde_json::json!({"b": 1, "a": [2, 3]})),
+            r#"{"a":[2,3],"b":1}"#
+        );
+        assert_eq!(
+            py_urljoin("https://a.test/dir/page.html", "../api/v1").unwrap(),
+            "https://a.test/api/v1"
         );
     }
 }

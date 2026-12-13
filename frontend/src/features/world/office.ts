@@ -6,7 +6,7 @@
  * selection and focus, the dock inset, and what lies on the owner's desk.
  * Entry point: createOffice. */
 import { t } from '../../i18n';
-import type { Insets } from '../office-game/engine/camera';
+import { zoomAt, type Insets } from '../office-game/engine/camera';
 import { mountStage } from '../office-game/engine/stage';
 import { createWorldArt } from './art';
 import type { Office, Person } from './model';
@@ -54,6 +54,22 @@ export function createOffice(ports: OfficePorts) {
       get trophyDetail() { return t('world.trophy.detail'); },
       trophyMore: count => t('world.trophy.more', { count }),
       routine: (count, more) => t(more ? 'world.team.routineMore' : 'world.team.routine', { count }),
+      get payrollBoardTitle() { return t('world.facility.payroll'); },
+      payrollBoardDetail: (wage, saved) => saved
+        ? t('world.facility.payrollDetailSaved', { wage, saved })
+        : t('world.facility.payrollDetail', { wage }),
+      get ownerDeskLabel() { return t('world.facility.ownerDesk'); },
+      get ownerDeskDetail() { return t('world.facility.ownerDeskDetail'); },
+      get coffeeBarLabel() { return t('world.facility.coffeeBar'); },
+      coffeeBarDetail: count => t('world.facility.coffeeBarDetail', { count }),
+      get printerLabel() { return t('world.facility.printer'); },
+      get printerDetail() { return t('world.facility.printerDetail'); },
+      get loungeLabel() { return t('world.facility.lounge'); },
+      loungeDetail: (swarms, commands) => t('world.facility.loungeDetail', { swarms, commands }),
+      personWageDetail: (wage, saved) => saved
+        ? t('world.person.wageSaved', { wage, saved })
+        : t('world.person.wage', { wage }),
+      personHarnessDetail: (swarms, commands) => t('world.person.harness', { swarms, commands }),
     },
   });
   scene.setTheme(worldTheme());
@@ -66,6 +82,10 @@ export function createOffice(ports: OfficePorts) {
     const id = (event.target as HTMLElement | null)?.dataset?.target;
     if (id) lastFocused = id;
   });
+  const viewCenter = () => ({
+    x: stage.camera.insets.left + (stage.camera.viewWidth - stage.camera.insets.left - stage.camera.insets.right) / 2,
+    y: stage.camera.insets.top + (stage.camera.viewHeight - stage.camera.insets.top - stage.camera.insets.bottom) / 2,
+  });
 
   return {
     element: viewport,
@@ -73,6 +93,8 @@ export function createOffice(ports: OfficePorts) {
     update(office: Office, settling: boolean) { scene.update(office, settling); },
     resize(width: number, height: number) { scene.setViewport(width, height); },
     walk(plan: WalkPlan, done: () => void, dropped?: () => void) { scene.walk(plan, done, dropped); },
+    /** Pop a floating "+¥" receipt over a desk when real daily spend increases. */
+    popWage(id: string, deltaCny: number) { scene.popWage(id, deltaCny); },
     /** Documents actually on the owner's desk (one still being carried is not there yet). */
     documentCounts: () => scene.documentCounts(),
     isWalking: (id: string) => scene.isWalking(id),
@@ -85,6 +107,11 @@ export function createOffice(ports: OfficePorts) {
     restoreFocus() { const id = lastFocused || lastSelected; if (id) stage.focusTarget(id); },
     /** Screen space a docked panel covers: the camera keeps the scale and pans within what stays visible. */
     setInsets(insets: Insets) { stage.setInsets(insets); },
+    zoomIn() { zoomAt(stage.camera, 1.25, viewCenter()); stage.wake(); },
+    zoomOut() { zoomAt(stage.camera, 0.8, viewCenter()); stage.wake(); },
+    resetView() { stage.resetView(); },
+    setMotionPaused(paused: boolean) { stage.setMotionPaused(paused); },
+    isMotionPaused: () => stage.still(),
     layout: () => scene.layout(),
     inspect: () => ({ ...scene.inspect(), camera: { ...stage.camera, insets: { ...stage.camera.insets } }, metrics: stage.metrics() }),
     destroy() {

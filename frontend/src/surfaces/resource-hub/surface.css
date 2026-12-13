@@ -292,7 +292,7 @@
 }
 .rh-card:hover {
   border-color: var(--border);
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-popover);
 }
 .rh-card--attention {
   border-color: var(--warning-border);

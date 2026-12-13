@@ -1,5 +1,6 @@
 /** Local Knowledge Settings tab lifecycle. Corpus state stays in the
  * demand-loaded knowledge presenter; this owner only coordinates visibility. */
+import '../../styles/application/21-local-knowledge.css';
 import {featureRegistry} from '../../feature-registry';
 import {currentSettingsReadSession, type SettingsReadSession} from './panel-read-session';
 import {t} from '../../i18n';

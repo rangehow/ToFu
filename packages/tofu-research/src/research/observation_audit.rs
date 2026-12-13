@@ -1092,7 +1092,100 @@ pub fn build_paired_observation(
 }
 
 #[cfg(test)]
+pub(crate) mod test_fixtures {
+    use super::*;
+
+    pub(crate) fn sample_protocol_and_observation(
+        method_vals: &[f64],
+        baseline_vals: &[f64],
+        evidence_ref: &str,
+    ) -> (Value, Value, Value) {
+        let partitions = json!({
+            "dataset_size": 100,
+            "train": [[0, 70]],
+            "validation": [[70, 85]],
+            "test": [[85, 100]],
+        });
+        let split_digest = partition_digest(&partitions);
+        let ds_digest = "a".repeat(64);
+        let seeds: Vec<i64> = (1..=(method_vals.len() as i64)).collect();
+        let protocol = json!({
+            "primary_metric": "accuracy",
+            "baseline": "BaselineNet",
+            "dataset": "heldout-bench-v1",
+            "falsifier": "Accuracy gain below 0.05 at 2*SE",
+            "random_seeds": seeds,
+            "decision_rule": {
+                "direction": "higher",
+                "minimum_effect": 0.05,
+                "uncertainty_multiplier": 2.0,
+            },
+            "measurement_scope": {
+                "dataset_digest": ds_digest,
+                "split_digest": split_digest,
+                "budget": 10.0,
+                "budget_unit": "gpu_hours",
+            },
+        });
+        let comparison = json!({
+            "method": {
+                "system": "ProposedNet",
+                "dataset": "heldout-bench-v1",
+                "metric": "accuracy",
+                "dataset_digest": ds_digest,
+                "split_digest": split_digest,
+                "evaluation_partition": "test",
+                "budget": 10.0,
+                "budget_unit": "gpu_hours",
+            },
+            "baseline": {
+                "system": "BaselineNet",
+                "dataset": "heldout-bench-v1",
+                "metric": "accuracy",
+                "dataset_digest": ds_digest,
+                "split_digest": split_digest,
+                "evaluation_partition": "test",
+                "budget": 10.0,
+                "budget_unit": "gpu_hours",
+            },
+        });
+        let m_samples: Value = seeds
+            .iter()
+            .zip(method_vals.iter())
+            .map(|(&s, &v)| json!({"seed": s, "value": v}))
+            .collect();
+        let b_samples: Value = seeds
+            .iter()
+            .zip(baseline_vals.iter())
+            .map(|(&s, &v)| json!({"seed": s, "value": v}))
+            .collect();
+        let mut obs_payload =
+            build_paired_observation(&protocol, &comparison, &partitions, &m_samples, &b_samples)
+                .expect("build valid paired observation");
+        let mut audit = Map::new();
+        for key in CHECKS {
+            audit.insert(key.to_string(), json!({"evidence_refs": [evidence_ref]}));
+        }
+        obs_payload
+            .as_object_mut()
+            .unwrap()
+            .insert("scientific_audit".into(), Value::Object(audit));
+        let receipt = json!({
+            "tool": "run_command",
+            "call_id": "call-1",
+            "source_task_id": "exp-task-1",
+            "status": "done",
+            "result_digest": "b".repeat(64),
+            "artifact_ref": evidence_ref,
+            "result_excerpt": serde_json::to_string(&obs_payload).unwrap(),
+        });
+        (protocol, obs_payload, receipt)
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_fixtures::sample_protocol_and_observation;
     use super::*;
 
     #[test]
@@ -1105,6 +1198,74 @@ mod tests {
         let rule =
             json!({"direction": "higher", "minimum_effect": 0.05, "uncertainty_multiplier": 2.0});
         assert_eq!(measured_outcome(mean, se, &rule), "supported");
+
+        // Lower-is-better direction: negative diff means improvement
+        let lower_rule =
+            json!({"direction": "lower", "minimum_effect": 0.05, "uncertainty_multiplier": 2.0});
+        assert_eq!(measured_outcome(-0.10, 0.005, &lower_rule), "supported");
+        assert_eq!(measured_outcome(0.02, 0.005, &lower_rule), "refuted");
+        // Straddling threshold or exact boundary yields inconclusive
+        assert_eq!(measured_outcome(0.06, 0.01, &rule), "inconclusive");
+        assert_eq!(measured_outcome(0.05, 0.0, &rule), "inconclusive");
+        assert_eq!(measured_outcome(f64::NAN, 0.01, &rule), "inconclusive");
+        assert_eq!(measured_outcome(0.20, -0.01, &rule), "inconclusive");
+        assert_eq!(measured_outcome(0.20, 0.01, &json!({})), "inconclusive");
+    }
+
+    #[test]
+    fn test_paired_statistics_edge_cases_reject_empty_single_mismatch_nonfinite_and_oversized() {
+        // Empty sample lists
+        let empty = paired_statistics(&[], &[]).unwrap_err();
+        assert_eq!(
+            empty.message,
+            "paired statistics require equally sized finite sample lists"
+        );
+        // Single sample (n=1 < SEED_MIN_ITEMS=2)
+        let single = paired_statistics(&[json!(1.0)], &[json!(0.5)]).unwrap_err();
+        assert_eq!(
+            single.message,
+            "paired statistics require equally sized finite sample lists"
+        );
+        // Mismatched lengths
+        let mismatch = paired_statistics(&[json!(1.0), json!(2.0)], &[json!(1.0)]).unwrap_err();
+        assert_eq!(
+            mismatch.message,
+            "paired statistics require equally sized finite sample lists"
+        );
+        // Exceeding SEED_MAX_ITEMS (32)
+        let over: Vec<Value> = (0..33).map(|i| json!(i as f64)).collect();
+        let over_err = paired_statistics(&over, &over).unwrap_err();
+        assert_eq!(
+            over_err.message,
+            "paired statistics require equally sized finite sample lists"
+        );
+        // Non-numeric / bool / null elements
+        let bool_err =
+            paired_statistics(&[json!(true), json!(1.0)], &[json!(0.0), json!(0.0)]).unwrap_err();
+        assert_eq!(
+            bool_err.message,
+            "paired statistics require equally sized finite sample lists"
+        );
+        let null_err =
+            paired_statistics(&[json!(1.0), json!(null)], &[json!(0.0), json!(0.0)]).unwrap_err();
+        assert_eq!(
+            null_err.message,
+            "paired statistics require equally sized finite sample lists"
+        );
+        // Non-finite difference (1e308 - (-1e308) = +inf)
+        let inf_diff = paired_statistics(
+            &[json!(1e308), json!(1e308)],
+            &[json!(-1e308), json!(-1e308)],
+        )
+        .unwrap_err();
+        assert_eq!(inf_diff.message, "paired differences must be finite");
+
+        // fsum / hypot_slice reject NaN and Infinity directly
+        assert_eq!(fsum(&[1.0, f64::NAN]), None);
+        assert_eq!(fsum(&[1.0, f64::INFINITY]), None);
+        assert_eq!(hypot_slice(&[3.0, 4.0]), Some(5.0));
+        assert_eq!(hypot_slice(&[0.0, 0.0]), Some(0.0));
+        assert_eq!(hypot_slice(&[f64::NAN]), None);
     }
 
     #[test]
@@ -1115,5 +1276,62 @@ mod tests {
         let (mean, se) = paired_statistics(&m, &b).unwrap();
         assert!(mean.is_finite());
         assert_eq!(se, 0.0);
+    }
+
+    #[test]
+    fn test_partition_validation_and_observation_tamper_detection() {
+        assert!(partition_valid(&json!({
+            "dataset_size": 10,
+            "train": [[0, 6]],
+            "validation": [[6, 8]],
+            "test": [[8, 10]]
+        })));
+        // Overlapping splits
+        assert!(!partition_valid(&json!({
+            "dataset_size": 10,
+            "train": [[0, 7]],
+            "validation": [[6, 8]],
+            "test": [[8, 10]]
+        })));
+        // Gap between train and validation
+        assert!(!partition_valid(&json!({
+            "dataset_size": 10,
+            "train": [[0, 5]],
+            "validation": [[6, 8]],
+            "test": [[8, 10]]
+        })));
+        // Dataset too small (< 3)
+        assert!(!partition_valid(&json!({
+            "dataset_size": 2,
+            "train": [[0, 1]],
+            "validation": [[1, 2]],
+            "test": [[1, 2]]
+        })));
+
+        let (protocol, obs_payload, _) =
+            sample_protocol_and_observation(&[0.90, 0.92, 0.91], &[0.80, 0.81, 0.82], "art-1");
+        assert_eq!(obs_payload["scientific_outcome"], "supported");
+        let checks = verify_observations(&obs_payload, &protocol);
+        for key in CHECKS {
+            assert_eq!(checks[key], json!(true), "check {key} failed");
+        }
+
+        // Tamper mean_difference -> uncertainty check fails
+        let mut tampered_mean = obs_payload.clone();
+        tampered_mean["scientific_observations"]["samples"]["mean_difference"] = json!(0.5);
+        let c_mean = verify_observations(&tampered_mean, &protocol);
+        assert_eq!(c_mean["uncertainty"], json!(false));
+
+        // Tamper baseline budget -> baseline_fairness check fails
+        let mut tampered_budget = obs_payload.clone();
+        tampered_budget["scientific_observations"]["comparison"]["baseline"]["budget"] = json!(5.0);
+        let c_budget = verify_observations(&tampered_budget, &protocol);
+        assert_eq!(c_budget["baseline_fairness"], json!(false));
+
+        // Tamper seeds -> seeds check fails
+        let mut tampered_seeds = obs_payload.clone();
+        tampered_seeds["scientific_observations"]["samples"]["seeds"] = json!([1, 2, 99]);
+        let c_seeds = verify_observations(&tampered_seeds, &protocol);
+        assert_eq!(c_seeds["seeds"], json!(false));
     }
 }

@@ -915,6 +915,6 @@ mod tests {
         assert_eq!(ver_new, "0.199.2");
         assert!(ua_new.contains("codex-tui/0.199.2"));
 
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

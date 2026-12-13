@@ -2884,7 +2884,7 @@ mod tests {
         assert!(tombs[0].purged);
         assert!(tombs[0].title.is_empty());
 
-        let _ = fs::remove_dir_all(&ws);
+        fs::remove_dir_all(&ws).unwrap();
     }
 
     #[test]
@@ -2975,7 +2975,7 @@ mod tests {
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].reason, "file_content_changed");
 
-        let _ = fs::remove_dir_all(&ws);
+        fs::remove_dir_all(&ws).unwrap();
     }
 
     #[test]
@@ -3030,6 +3030,6 @@ mod tests {
             .iter()
             .any(|r| r.key == "ext_rule" && r.value == "Written directly by Claude Code"));
 
-        let _ = fs::remove_dir_all(&ws);
+        fs::remove_dir_all(&ws).unwrap();
     }
 }

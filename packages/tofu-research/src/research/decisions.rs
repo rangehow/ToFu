@@ -441,3 +441,188 @@ pub fn manuscript_audit(
         "checks": checks_json,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
+
+    fn make_run(id: &str, outcome: &str, receipt: Value, artifact_ref: &str) -> Value {
+        json!({
+            "id": id,
+            "validity": "current",
+            "execution_status": "completed",
+            "scientific_outcome": outcome,
+            "artifact_ref": artifact_ref,
+            "artifact_refs": [artifact_ref],
+            "tool_receipts": [receipt],
+        })
+    }
+
+    #[test]
+    fn authoritative_and_outcome_consistency_enforce_receipt_integrity() {
+        let (protocol, _obs, receipt) =
+            sample_protocol_and_observation(&[0.91, 0.93, 0.92], &[0.80, 0.81, 0.80], "art-1");
+        let valid_run = make_run("run-1", "supported", receipt.clone(), "art-1");
+        assert!(authoritative(&valid_run));
+        assert!(receipt_outcome_consistent(&valid_run, Some(&protocol)));
+        assert_eq!(effective_outcome(&valid_run, Some(&protocol)), "supported");
+
+        // Stale or incomplete runs are never authoritative
+        let mut stale = valid_run.clone();
+        stale["validity"] = json!("stale");
+        assert!(!authoritative(&stale));
+
+        let mut running = valid_run.clone();
+        running["execution_status"] = json!("running");
+        assert!(!authoritative(&running));
+
+        // Claiming wrong outcome against measured receipt downgrades effective_outcome to inconclusive
+        let forged = make_run("run-forged", "refuted", receipt, "art-1");
+        assert!(!receipt_outcome_consistent(&forged, Some(&protocol)));
+        assert_eq!(effective_outcome(&forged, Some(&protocol)), "inconclusive");
+    }
+
+    #[test]
+    fn conflicting_and_unresolved_evidence_drive_decision_statuses_and_next_actions() {
+        let (mut protocol, _, sup_rcpt) =
+            sample_protocol_and_observation(&[0.91, 0.93, 0.92], &[0.80, 0.81, 0.80], "art-sup");
+        let (_, _, ref_rcpt) =
+            sample_protocol_and_observation(&[0.70, 0.71, 0.69], &[0.85, 0.86, 0.84], "art-ref");
+        let (_, _, inc_rcpt) =
+            sample_protocol_and_observation(&[0.82, 0.83, 0.81], &[0.80, 0.81, 0.80], "art-inc");
+
+        let sup_run = make_run("r-sup", "supported", sup_rcpt, "art-sup");
+        let ref_run = make_run("r-ref", "refuted", ref_rcpt, "art-ref");
+        let inc_run = make_run("r-inc", "inconclusive", inc_rcpt, "art-inc");
+
+        // Retain when solely supported
+        let d_retain = research_decision(&protocol, std::slice::from_ref(&sup_run), None);
+        assert_eq!(d_retain["status"], "retain");
+        assert_eq!(d_retain["run_ids"], json!(["r-sup"]));
+        assert_eq!(d_retain["scope"], "heldout-bench-v1");
+        assert_eq!(
+            d_retain["next_actions"][0]["id"],
+            "resolve-current-evidence"
+        );
+        assert_eq!(d_retain["next_actions"][0]["requires_confirmation"], true);
+        assert!(!has_conflicting_evidence(
+            std::slice::from_ref(&sup_run),
+            None,
+            Some(&protocol)
+        ));
+        assert!(!has_unresolved_evidence(
+            std::slice::from_ref(&sup_run),
+            None,
+            Some(&protocol)
+        ));
+
+        // Refute when solely refuted
+        let d_refute = research_decision(&protocol, std::slice::from_ref(&ref_run), None);
+        assert_eq!(d_refute["status"], "refute");
+        assert!(d_refute["reason"]
+            .as_str()
+            .unwrap()
+            .contains("negative-result manuscript is valid"));
+
+        // Refine when supported + refuted conflict (or via history)
+        assert!(has_conflicting_evidence(
+            &[sup_run.clone(), ref_run.clone()],
+            None,
+            Some(&protocol)
+        ));
+        assert!(has_unresolved_evidence(
+            &[sup_run.clone(), ref_run.clone()],
+            None,
+            Some(&protocol)
+        ));
+        let d_refine = research_decision(&protocol, &[sup_run.clone(), ref_run], None);
+        assert_eq!(d_refine["status"], "refine");
+
+        // Inconclusive when run or history has inconclusive evidence
+        assert!(has_unresolved_evidence(
+            std::slice::from_ref(&inc_run),
+            None,
+            Some(&protocol)
+        ));
+        assert!(has_unresolved_evidence(
+            &[],
+            Some(&json!({"outcomes": {"inconclusive": 1}})),
+            Some(&protocol)
+        ));
+        let d_inc = research_decision(&protocol, &[inc_run], None);
+        assert_eq!(d_inc["status"], "inconclusive");
+
+        // Portfolio discriminating_experiments populate next_actions with priority & confirmation gate
+        protocol["discriminating_experiments"] = json!([
+            {"id": "", "design": "dropped missing id"},
+            {
+                "id": "exp-ablate",
+                "hypothesis_ids": ["h1", "h2"],
+                "design": "Isolate regularization term",
+                "decision_rule": "delta > 0.05",
+                "expected_information": "High",
+                "expected_value": "Resolves confound",
+                "cost": "2 gpu-hours"
+            }
+        ]);
+        let d_port = research_decision(&protocol, &[sup_run], None);
+        assert_eq!(d_port["next_actions"].as_array().unwrap().len(), 1);
+        assert_eq!(d_port["next_actions"][0]["id"], "exp-ablate");
+        assert_eq!(d_port["next_actions"][0]["priority"], 1);
+        assert_eq!(d_port["next_actions"][0]["requires_confirmation"], true);
+    }
+
+    #[test]
+    fn manuscript_audit_verdicts_require_verified_receipts_and_current_supported_claims() {
+        let (protocol, _, receipt) =
+            sample_protocol_and_observation(&[0.91, 0.93, 0.92], &[0.80, 0.81, 0.80], "art-1");
+        let run = make_run("r-1", "supported", receipt, "art-1");
+        let claims = vec![json!({"id": "c-1", "status": "supported", "validity": "current"})];
+
+        let pass = manuscript_audit(std::slice::from_ref(&run), &claims, None, Some(&protocol));
+        assert_eq!(pass["passed"], true);
+        assert_eq!(
+            pass["verification_basis"],
+            "reported_observation_consistency/v1"
+        );
+        assert!(pass["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["ok"] == true));
+
+        // Empty claims fail claim_traceability
+        let no_claims = manuscript_audit(std::slice::from_ref(&run), &[], None, Some(&protocol));
+        assert_eq!(no_claims["passed"], false);
+        let trace_check = no_claims["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "claim_traceability")
+            .unwrap();
+        assert_eq!(trace_check["ok"], false);
+
+        // Stale claim fails claim_traceability
+        let stale_claims = vec![json!({"id": "c-1", "status": "supported", "validity": "stale"})];
+        let stale_audit = manuscript_audit(
+            std::slice::from_ref(&run),
+            &stale_claims,
+            None,
+            Some(&protocol),
+        );
+        assert_eq!(stale_audit["passed"], false);
+
+        // Historical audit failure on seeds fails overall audit
+        let hist_fail = json!({"outcomes": {"supported": 1}, "audit_failures": {"seeds": 1}});
+        let fail_audit = manuscript_audit(&[run], &claims, Some(&hist_fail), Some(&protocol));
+        assert_eq!(fail_audit["passed"], false);
+        let seeds_check = fail_audit["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "seeds")
+            .unwrap();
+        assert_eq!(seeds_check["ok"], false);
+    }
+}

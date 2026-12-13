@@ -678,6 +678,7 @@ pub(crate) async fn reuse_local_codex_login(
     // Cancel any in-flight device or browser login now that shared login is bound.
     routes.oauth_device.cancel();
     routes.oauth_flows.cancel(owner, "codex");
+    routes.oauth_live_quota.invalidate(owner, "codex");
 
     // Delete any stale owned `oauth_token:codex` secret so host status reads the shared reference.
     delete_legacy_oauth_secret(routes, owner, tenant_id, "codex").await;

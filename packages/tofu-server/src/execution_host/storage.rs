@@ -208,7 +208,7 @@ impl NativeEnginePortsFactory {
                     temperature: None,
                     tools: None,
                     reasoning: None,
-                    lineage: task.identity.conversation_id.clone(),
+                    lineage: format!("{}:compaction", task.identity.conversation_id),
                     working_dir: self.workspace(task).to_string_lossy().into_owned(),
                     trace_id: format!("native-{}-ledger-compaction", task.identity.attempt_id),
                     sleep_fn: None,
@@ -221,6 +221,8 @@ impl NativeEnginePortsFactory {
             // tools and reasoning/thinking effort so JSON sealing never
             // pays reasoning-token overhead.
             let mut summary_task = task.clone();
+            summary_task.identity.conversation_id =
+                format!("{}:compaction", task.identity.conversation_id);
             if let Some(provider_obj) = summary_task
                 .context
                 .as_object_mut()
@@ -372,6 +374,20 @@ impl NativeEnginePortsFactory {
         &self.human_gates
     }
 
+    fn shared_provider_transport() -> Result<Arc<HttpStreamingTransport>, HostError> {
+        static SHARED_PROVIDER_TRANSPORT: std::sync::OnceLock<
+            Result<Arc<HttpStreamingTransport>, String>,
+        > = std::sync::OnceLock::new();
+        SHARED_PROVIDER_TRANSPORT
+            .get_or_init(|| {
+                HttpStreamingTransport::new()
+                    .map(Arc::new)
+                    .map_err(|error| format!("provider transport: {error:?}"))
+            })
+            .clone()
+            .map_err(|detail| HostError::LaunchFailed { detail })
+    }
+
     fn provider(
         &self,
         task: &StartRequest,
@@ -384,6 +400,24 @@ impl NativeEnginePortsFactory {
         task: &StartRequest,
         include_tools: bool,
     ) -> Result<Arc<dyn tofu_core_rs::engine::ports::ProviderPort>, HostError> {
+        self.provider_with_projection(task, include_tools)
+            .map(|(provider, _)| provider)
+    }
+
+    fn provider_with_projection(
+        &self,
+        task: &StartRequest,
+        include_tools: bool,
+    ) -> Result<
+        (
+            Arc<dyn tofu_core_rs::engine::ports::ProviderPort>,
+            Option<(
+                tofu_core_rs::engine::tools::surface::LifecycleSurfaceProjection,
+                Vec<String>,
+            )>,
+        ),
+        HostError,
+    > {
         let owner_route = task
             .context
             .get("headlessCheckpoint")
@@ -437,6 +471,7 @@ impl NativeEnginePortsFactory {
             self.config.storage_client.is_some().then_some(&selection),
             false,
         )
+        .map(|(provider, _)| provider)
     }
 
     fn provider_with_owner_route(
@@ -444,7 +479,16 @@ impl NativeEnginePortsFactory {
         task: &StartRequest,
         owner_route: Option<&serde_json::Map<String, Value>>,
         include_tools: bool,
-    ) -> Result<Arc<dyn tofu_core_rs::engine::ports::ProviderPort>, HostError> {
+    ) -> Result<
+        (
+            Arc<dyn tofu_core_rs::engine::ports::ProviderPort>,
+            Option<(
+                tofu_core_rs::engine::tools::surface::LifecycleSurfaceProjection,
+                Vec<String>,
+            )>,
+        ),
+        HostError,
+    > {
         let provider = task
             .context
             .get("provider")
@@ -567,12 +611,8 @@ impl NativeEnginePortsFactory {
             });
             routes.insert(fallback.clone(), fallback_targets);
         }
-        let transport =
-            Arc::new(
-                HttpStreamingTransport::new().map_err(|error| HostError::LaunchFailed {
-                    detail: format!("provider transport: {error:?}"),
-                })?,
-            );
+        let transport = Self::shared_provider_transport()?;
+        let caller_supplied_tools = provider.get("tools").and_then(Value::as_array).is_some();
         let mut tools = include_tools
             .then(|| provider.get("tools").and_then(Value::as_array).cloned())
             .flatten();
@@ -713,25 +753,176 @@ impl NativeEnginePortsFactory {
                 }
             }
         }
+        let mut wire_extras = serde_json::Map::new();
+        if let Some(ctx_obj) = task.context.as_object() {
+            for key in [
+                "_executable_tool_catalog",
+                "_tool_wire_catalog",
+                "_tool_search_mode",
+                "_tool_search_fail_open",
+                "_tool_search_catalog_size",
+                "_tool_searchable_count",
+                "_tool_schema_budget_tokens",
+                "_tool_discovery_policy_by_name",
+                "_frontend_selected_tool_names",
+                "_required_direct_tool_names",
+                "_programmatic_tool_calling",
+                "_programmatic_stage",
+                "_programmatic_tier",
+                "_programmatic_eligible_tools",
+                "_programmatic_exposure",
+                "_force_local_programmatic",
+                "_wire_tool_rows",
+                "tool_choice",
+            ] {
+                if let Some(val) = ctx_obj.get(key) {
+                    if !val.is_null() {
+                        wire_extras.insert(key.to_owned(), val.clone());
+                    }
+                }
+            }
+        }
+        let mut lifecycle_projection = None;
+        if include_tools && task.context.get("headlessCheckpoint").is_none() {
+            if let Some(specs) = tools.take().filter(|specs| !specs.is_empty()) {
+                let empty_ctx = serde_json::Map::new();
+                let ctx_obj = task.context.as_object().unwrap_or(&empty_ctx);
+                let role = if task.context["dagNodeId"].as_str().is_some() {
+                    SessionRole::TaskWorkerL2
+                } else {
+                    SessionRole::resolve_from_config(
+                        ctx_obj,
+                        Some(&self.config.data_root),
+                        task.identity.owner_user_id,
+                    )
+                };
+                let baseline_ns = "tool_wire_baseline_v1";
+                let disclosure_ns = "tool_disclosure_state_v1";
+                let baseline_key = format!(
+                    "u{}:{}",
+                    task.identity.owner_user_id, task.identity.conversation_id
+                );
+                let stored_baseline_row = if !task.identity.conversation_id.is_empty() {
+                    self.config.storage_client.as_ref().and_then(|client| {
+                        let get_p = json!({"namespace": baseline_ns, "key": baseline_key});
+                        client
+                            .query("record.get", get_p.as_object(), None, None)
+                            .ok()
+                            .filter(|v| !v.is_null())
+                    })
+                } else {
+                    None
+                };
+                let prev_baseline = stored_baseline_row
+                    .as_ref()
+                    .and_then(|row| row.get("value"))
+                    .or_else(|| ctx_obj.get("_toolWireBaseline"));
+                let mut initial_disclosed_tools: Vec<String> = Vec::new();
+                if !task.identity.conversation_id.is_empty() {
+                    if let Some(client) = &self.config.storage_client {
+                        let disc_p = json!({"namespace": disclosure_ns, "key": baseline_key});
+                        if let Ok(row) = client.query("record.get", disc_p.as_object(), None, None)
+                        {
+                            if let Some(arr) = row.pointer("/value/names").and_then(Value::as_array)
+                            {
+                                initial_disclosed_tools = arr
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect();
+                            }
+                        }
+                    }
+                }
+                let compaction_epoch = ctx_obj
+                    .get("_compactionEpoch")
+                    .or_else(|| ctx_obj.get("compactionEpoch"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let has_project_workspace = ctx_obj
+                    .get("projectPath")
+                    .or_else(|| ctx_obj.get("project_path"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| !p.trim().is_empty());
+                let mut deferred_deliverables = Vec::new();
+                if !caller_supplied_tools {
+                    let surface_profile =
+                        tofu_core_rs::engine::tools::SurfaceProfile::resolve(role, ctx_obj);
+                    if role == SessionRole::Unspecified && !has_project_workspace {
+                        deferred_deliverables.extend(
+                            tofu_core_rs::engine::tools::surface::deferred_deliverable_tool_specs(
+                                role,
+                            ),
+                        );
+                    }
+                    if ctx_obj.contains_key("_conversationExecutionIdentity") {
+                        deferred_deliverables.extend(
+                            tofu_core_rs::engine::tools::surface::deferred_rich_response_tool_specs(
+                                surface_profile,
+                                false,
+                            ),
+                        );
+                    }
+                }
+                let projection =
+                    tofu_core_rs::engine::tools::surface::reconcile_turn_tool_surface_with_deferred(
+                        specs,
+                        &deferred_deliverables,
+                        ctx_obj,
+                        task.identity.owner_user_id,
+                        &task.identity.conversation_id,
+                        compaction_epoch,
+                        prev_baseline,
+                        &initial_disclosed_tools,
+                    );
+                if !task.identity.conversation_id.is_empty() {
+                    if let Some(client) = &self.config.storage_client {
+                        let expected_ver = stored_baseline_row
+                            .as_ref()
+                            .and_then(|r| r.get("version"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let put_p = json!({
+                            "namespace": baseline_ns,
+                            "key": baseline_key,
+                            "value": projection.next_baseline,
+                            "expected_version": expected_ver,
+                        });
+                        let cmd_id = format!("tool-baseline:{}", task.identity.attempt_id);
+                        let _ =
+                            client.command("record.put", put_p.as_object(), Some(&cmd_id), None);
+                    }
+                }
+                for (k, v) in &projection.wire_extras {
+                    wire_extras.insert(k.clone(), v.clone());
+                }
+                tools = Some(projection.wire_tools.clone());
+                lifecycle_projection = Some((projection, initial_disclosed_tools));
+            }
+        }
+        let wire_extras = (!wire_extras.is_empty()).then_some(wire_extras);
         let resolved_reasoning = provider.get("reasoning").cloned().or_else(|| {
             task.context
                 .as_object()
                 .and_then(tofu_core_rs::engine::tools::surface::resolve_reasoning_config)
         });
-        Ok(Arc::new(ResilientStreamingProvider {
-            routes,
-            transport,
-            retry: RetryBackoffConfig::default(),
-            temperature: provider.get("temperature").and_then(Value::as_f64),
-            tools,
-            reasoning: resolved_reasoning,
-            lineage: task.identity.conversation_id.clone(),
-            working_dir: self.workspace(task).to_string_lossy().into_owned(),
-            trace_id: format!("native-{}", task.identity.attempt_id),
-            sleep_fn: None,
-            circuit_breaker: None,
-            wire_extras: None,
-        }))
+        Ok((
+            Arc::new(ResilientStreamingProvider {
+                routes,
+                transport,
+                retry: RetryBackoffConfig::default(),
+                temperature: provider.get("temperature").and_then(Value::as_f64),
+                tools,
+                reasoning: resolved_reasoning,
+                lineage: task.identity.conversation_id.clone(),
+                working_dir: self.workspace(task).to_string_lossy().into_owned(),
+                trace_id: format!("native-{}", task.identity.attempt_id),
+                sleep_fn: None,
+                circuit_breaker: None,
+                wire_extras,
+            }),
+            lifecycle_projection,
+        ))
     }
 
     fn colab_host(&self, task: &StartRequest) -> Option<Arc<McpHostClient>> {
@@ -1119,11 +1310,15 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
         self.store(task).map(|_| ())
     }
 
+    fn prepare(&self, task: &StartRequest) -> Result<EnginePorts, HostError> {
+        self.ports(task)
+    }
+
     fn ports(&self, task: &StartRequest) -> Result<EnginePorts, HostError> {
         if task.context.get("headlessCheckpoint").is_some() {
             return self.headless_ports(task);
         }
-        let provider = self.provider(task)?;
+        let (provider, lifecycle_projection) = self.provider_with_projection(task, true)?;
         let workspace = self.workspace(task);
         let workspace_for_pm = workspace.clone();
         let mut tools = ProductionToolPort::new(
@@ -1293,6 +1488,9 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                     ),
                 );
             }
+        }
+        if let Some((proj, disclosed)) = lifecycle_projection {
+            tools = tools.with_lifecycle_projection(&proj, &disclosed);
         }
         let config = ledger_config(task, role, frame_id);
         // The unified context ledger (`turn.ledger.*` / `turn.frame.fold`) is
@@ -1478,6 +1676,65 @@ mod tests {
             ports.ledger.is_none() && ports.compaction.is_none(),
             "SQLite storage backend must not attach the TofuDB-only context ledger"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_transport_is_shared_across_tasks() {
+        let t1 = NativeEnginePortsFactory::shared_provider_transport().unwrap();
+        let t2 = NativeEnginePortsFactory::shared_provider_transport().unwrap();
+        assert!(
+            Arc::ptr_eq(&t1, &t2),
+            "provider tasks must share one pooled HttpStreamingTransport"
+        );
+    }
+
+    #[test]
+    fn provider_reconciles_deferred_mcp_tools_into_wire_extras() {
+        let dir =
+            std::env::temp_dir().join(format!("tofu-storage-wire-extras-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let factory = NativeEnginePortsFactory::new(NativeEngineConfig {
+            data_root: dir.clone(),
+            storage_client: None,
+            default_provider_base_url: Some("http://127.0.0.1:1/v1".into()),
+            default_provider_api_key: Some("k".into()),
+            default_protocol: Some("openai".into()),
+        });
+        let task = StartRequest {
+            identity: TaskIdentity {
+                owner_user_id: 7,
+                task_id: "t-mcp".into(),
+                conversation_id: "conv-mcp".into(),
+                turn_id: "turn-1".into(),
+                attempt_id: "att-1".into(),
+            },
+            model: "gpt-4.1".into(),
+            fallback_model: None,
+            auto_turn_retry_max: 0,
+            messages: Vec::new(),
+            content: String::new(),
+            base_revision: 0,
+            context: json!({
+                "provider": {
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "mcp__demo__search",
+                                "description": "Search demo MCP",
+                                "parameters": {"type": "object", "properties": {}}
+                            }
+                        }
+                    ]
+                }
+            }),
+        };
+        let (_, projection) = factory.provider_with_projection(&task, true).unwrap();
+        let (proj, _) = projection.expect("lifecycle projection attached for non-empty tools");
+        assert!(proj.search_gateway_active);
+        assert!(proj.wire_extras.contains_key("_executable_tool_catalog"));
+        assert!(proj.wire_extras.contains_key("_tool_wire_catalog"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

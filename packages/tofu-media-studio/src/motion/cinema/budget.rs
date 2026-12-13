@@ -56,6 +56,7 @@ pub enum MediaSpendKind {
     Image,
     Video,
     Audio,
+    Speech,
 }
 
 impl MediaSpendKind {
@@ -64,6 +65,7 @@ impl MediaSpendKind {
             Self::Image => "image_generation",
             Self::Video => "video_generation",
             Self::Audio => "audio_generation",
+            Self::Speech => "tts",
         }
     }
 }
@@ -242,7 +244,7 @@ pub fn build_cost_quote(req: &CostQuoteRequest) -> io::Result<Value> {
                             "per_request"
                         }
                     }
-                    MediaSpendKind::Audio => "per_request",
+                    MediaSpendKind::Audio | MediaSpendKind::Speech => "per_request",
                 };
                 (
                     unit_name.to_string(),

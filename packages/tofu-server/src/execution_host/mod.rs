@@ -41,7 +41,7 @@ pub use compaction_worker::{
 };
 pub use engine::{
     ControlEventSink, CoreSessionLauncher, EnginePorts, EnginePortsFactory, NullEventSink,
-    SessionLauncher, TeeSink,
+    PreparedLaunch, SessionLauncher, TeeSink,
 };
 pub use error::{HostError, OWNER};
 pub use host::{wait_for_terminal, NativeExecutionHost, TaskRemoval, HOST_REASON};

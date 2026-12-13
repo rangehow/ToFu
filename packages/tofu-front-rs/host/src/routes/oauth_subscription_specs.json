@@ -422,6 +422,72 @@
         "requires_custom_base_url": false
       },
       "credit_provider_id": "sub_credit_ark_coding_plan"
+    },
+    {
+      "provider_id": "glm_coding_plan",
+      "name": "Zhipu GLM Coding Plan",
+      "brand": "glm",
+      "method": "plan_key",
+      "multi_account": true,
+      "key_console_url": "https://open.bigmodel.cn/usercenter/proj-mgmt/apikeys",
+      "terms_url": "https://docs.bigmodel.cn/cn/coding-plan/overview",
+      "account_provider": "",
+      "access_methods": [
+        {
+          "method": "plan_key",
+          "supported_runtimes": [
+            "tofu"
+          ],
+          "multi_account": true,
+          "credential_owner": "plan_credential",
+          "availability": "available"
+        }
+      ],
+      "api_credit_preset": {
+        "subscription_id": "glm_coding_plan",
+        "provider_id": "sub_credit_glm_coding_plan",
+        "label": "Zhipu BigModel API",
+        "default_base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "protocol": "openai_chat",
+        "discovery_protocol": "openai",
+        "template_key": "",
+        "key_console_url": "https://open.bigmodel.cn/usercenter/proj-mgmt/apikeys",
+        "requires_custom_base_url": false
+      },
+      "credit_provider_id": "sub_credit_glm_coding_plan"
+    },
+    {
+      "provider_id": "baidu_token_plan",
+      "name": "Baidu Qianfan Token Plan",
+      "brand": "baiducloud",
+      "method": "plan_key",
+      "multi_account": true,
+      "key_console_url": "https://console.bce.baidu.com/iam/#/iam/apikey/list",
+      "terms_url": "https://cloud.baidu.com/doc/qianfan-api/index.html",
+      "account_provider": "",
+      "access_methods": [
+        {
+          "method": "plan_key",
+          "supported_runtimes": [
+            "tofu"
+          ],
+          "multi_account": true,
+          "credential_owner": "plan_credential",
+          "availability": "available"
+        }
+      ],
+      "api_credit_preset": {
+        "subscription_id": "baidu_token_plan",
+        "provider_id": "sub_credit_baidu_token_plan",
+        "label": "Baidu Qianfan API",
+        "default_base_url": "https://qianfan.baidubce.com/v2",
+        "protocol": "openai_chat",
+        "discovery_protocol": "openai",
+        "template_key": "baidu",
+        "key_console_url": "https://console.bce.baidu.com/iam/#/iam/apikey/list",
+        "requires_custom_base_url": false
+      },
+      "credit_provider_id": "sub_credit_baidu_token_plan"
     }
   ],
   "price_tiers": {
@@ -588,6 +654,274 @@
         "sourceUrl": "https://www.kimi.com/en/help/membership/membership-pricing",
         "checkedAt": "2026-11-25",
         "note": "China membership plan; Kimi Code included."
+      }
+    ],
+    "bailian_token_plan": [
+      {
+        "name": "Lite",
+        "amount": 39.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://docs.bailian.console.aliyun.com/zh/model-studio/token-plan-personal-overview",
+        "checkedAt": "2026-12-13",
+        "note": "Personal Token Plan (20,000 Credits/month)."
+      },
+      {
+        "name": "Essential",
+        "amount": 79.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://docs.bailian.console.aliyun.com/zh/model-studio/token-plan-personal-overview",
+        "checkedAt": "2026-12-13",
+        "note": "Personal Token Plan (45,000 Credits/month)."
+      },
+      {
+        "name": "Standard",
+        "amount": 139.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://docs.bailian.console.aliyun.com/zh/model-studio/token-plan-personal-overview",
+        "checkedAt": "2026-12-13",
+        "note": "Personal Token Plan (80,000 Credits/month)."
+      },
+      {
+        "name": "Pro",
+        "amount": 312.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://docs.bailian.console.aliyun.com/zh/model-studio/token-plan-personal-overview",
+        "checkedAt": "2026-12-13",
+        "note": "Personal Token Plan (200,000 Credits/month)."
+      }
+    ],
+    "ark_coding_plan": [
+      {
+        "name": "Lite",
+        "amount": 40.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      },
+      {
+        "name": "Pro",
+        "amount": 200.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      }
+    ],
+    "minimax_mplan": [
+      {
+        "name": "Go",
+        "amount": 49.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://platform.minimax.cn/docs/m-plan/faq",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      },
+      {
+        "name": "Explore",
+        "amount": 119.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://platform.minimax.cn/docs/m-plan/faq",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      },
+      {
+        "name": "Build",
+        "amount": 469.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://platform.minimax.cn/docs/m-plan/faq",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      },
+      {
+        "name": "Scale",
+        "amount": 1299.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://platform.minimax.cn/docs/m-plan/faq",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      }
+    ],
+    "glm_coding_plan": [
+      {
+        "name": "Lite",
+        "amount": 49.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://docs.bigmodel.cn/cn/coding-plan/overview",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      },
+      {
+        "name": "Pro",
+        "amount": 149.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://docs.bigmodel.cn/cn/coding-plan/overview",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      },
+      {
+        "name": "Max",
+        "amount": 469.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://docs.bigmodel.cn/cn/coding-plan/overview",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      }
+    ],
+    "baidu_token_plan": [
+      {
+        "name": "Mini",
+        "amount": 9.9,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://cloud.baidu.com/doc/qianfan-api/index.html",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      },
+      {
+        "name": "Lite",
+        "amount": 40.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://cloud.baidu.com/doc/qianfan-api/index.html",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      },
+      {
+        "name": "Pro",
+        "amount": 200.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://cloud.baidu.com/doc/qianfan-api/index.html",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      },
+      {
+        "name": "Max",
+        "amount": 600.0,
+        "currency": "CNY",
+        "unit": "plan",
+        "sourceUrl": "https://cloud.baidu.com/doc/qianfan-api/index.html",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      }
+    ],
+    "command_code": [
+      {
+        "name": "Go",
+        "amount": 1.0,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://commandcode.ai/docs/reference/cli/models",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      },
+      {
+        "name": "GOAT",
+        "amount": 10.0,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://commandcode.ai/docs/reference/cli/models",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      },
+      {
+        "name": "Pro",
+        "amount": 20.0,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://commandcode.ai/docs/reference/cli/models",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      },
+      {
+        "name": "Max 10×",
+        "amount": 100.0,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://commandcode.ai/docs/reference/cli/models",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      },
+      {
+        "name": "Max 20×",
+        "amount": 200.0,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://commandcode.ai/docs/reference/cli/models",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      }
+    ],
+    "opendesign": [
+      {
+        "name": "Go",
+        "amount": 10.0,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://open-design.ai/pricing/",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      },
+      {
+        "name": "Go Plus",
+        "amount": 20.0,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://open-design.ai/pricing/",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      }
+    ],
+    "antigravity": [
+      {
+        "name": "Google AI Plus",
+        "amount": 4.99,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://antigravity.google",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      },
+      {
+        "name": "Google AI Pro",
+        "amount": 19.9,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://antigravity.google",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      },
+      {
+        "name": "Google AI Ultra (5x)",
+        "amount": 99.99,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://antigravity.google",
+        "checkedAt": "2026-12-13",
+        "note": ""
+      },
+      {
+        "name": "Google AI Ultra (20x)",
+        "amount": 199.9,
+        "currency": "USD",
+        "unit": "plan",
+        "sourceUrl": "https://antigravity.google",
+        "checkedAt": "2026-12-13",
+        "note": ""
       }
     ]
   }

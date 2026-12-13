@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::sync::OnceLock;
 
+use super::components::expand_page_components;
 use super::pptd::{
     cell_content, chart_series_palette, element_backdrop_color, readable_text_colors,
     resolve_color, resolve_media, shared_value_max, table_rows, table_style, text_style,
@@ -1739,12 +1740,18 @@ pub fn render_page_html(
     } else {
         DEFAULT_HEIGHT
     };
-    let elements = page
-        .get("elements")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let page_bg = page.get("background").unwrap_or(&Value::Null);
+    let expanded_elements = expand_page_components(page).unwrap_or_else(|_| {
+        page.get("elements")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    });
+    let elements = expanded_elements.as_slice();
+    let default_bg = json!({"type": "solid", "color": "$bg"});
+    let page_bg = page
+        .get("background")
+        .filter(|v| v.is_object())
+        .unwrap_or(&default_bg);
     let mut parts: Vec<String> = Vec::with_capacity(elements.len());
     let mut warnings: Vec<String> = Vec::new();
 
@@ -1785,7 +1792,7 @@ pub fn render_page_html(
 {fonts_css}\n\
 html, body {{ width:{w}px; height:{h}px; overflow:hidden; }}\n\
 .page {{ position:relative; width:{w}px; height:{h}px;\n\
-  overflow:hidden; {bg} }}\n\
+  overflow:hidden; font-family:\"MiSans\",\"PingFang SC\",\"Noto Sans CJK SC\",\"Microsoft YaHei\",system-ui,-apple-system,sans-serif; {bg} }}\n\
 .el {{ position:absolute; }}\n\
 p {{ margin:0; }}\n\
 ul, ol {{ margin:0; padding-left:1.2em; }}\n\

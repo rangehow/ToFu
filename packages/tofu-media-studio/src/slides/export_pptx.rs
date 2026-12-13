@@ -23,6 +23,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
+use super::components::expand_page_components;
 use super::export_helpers::{sample_smooth_line, sample_svg_path};
 use super::motion::{build_deck_motion_plan, MORPH_NAME_PREFIX};
 use super::ooxml::{atomic_write_bytes, detect_image_ext, probe_image_size, xml_escape, ZipWriter};
@@ -1314,11 +1315,9 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
             .and_then(Value::as_str)
             .unwrap_or("solid");
         let bg_xml = if bg_type == "solid" {
-            let color = resolve_color(
-                bg.and_then(|b| b.get("color")).unwrap_or(&Value::Null),
-                theme,
-                "#FFFFFF",
-            );
+            let default_bg_token = Value::String("$bg".to_string());
+            let raw_color = bg.and_then(|b| b.get("color")).unwrap_or(&default_bg_token);
+            let color = resolve_color(raw_color, theme, "#FFFFFF");
             let fill = solid_fill_xml(&color, 1.0);
             format!("<p:bg><p:bgPr>{fill}<a:effectLst/></p:bgPr></p:bg>")
         } else {
@@ -1396,15 +1395,15 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
             String::new()
         };
 
-        let page_elements = page
-            .get("elements")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let page_elements = expand_page_components(page).map_err(|e| {
+            RpcError::runtime_error(format!("page {}: component expansion failed: {e}", pi + 1))
+        })?;
+        let default_bg = json!({"type": "solid", "color": "$bg"});
         let page_bg_val = page
             .get("background")
+            .filter(|v| v.is_object())
             .cloned()
-            .unwrap_or_else(|| json!({"type": "solid", "color": "#FFFFFF"}));
+            .unwrap_or(default_bg);
 
         for el in &page_elements {
             if !el.is_object() {

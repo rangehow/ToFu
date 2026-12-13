@@ -101,6 +101,9 @@ enum MotionRoute {
     AudioContract,
     CinemaFile,
     CinemaWorkspace,
+    CinemaSlidesManifest,
+    CinemaSlidesPageHtml,
+    CinemaSlidesPatch,
     CinemaApproveQuote,
     CinemaTaste,
     StartVideo,
@@ -130,6 +133,15 @@ fn match_route(path: &str) -> Option<MotionRoute> {
     }
     if path == "/api/v4/motion/cinema/workspace" {
         return Some(MotionRoute::CinemaWorkspace);
+    }
+    if path == "/api/v4/motion/cinema/slides/manifest" {
+        return Some(MotionRoute::CinemaSlidesManifest);
+    }
+    if path == "/api/v4/motion/cinema/slides/page-html" {
+        return Some(MotionRoute::CinemaSlidesPageHtml);
+    }
+    if path == "/api/v4/motion/cinema/slides/patch" {
+        return Some(MotionRoute::CinemaSlidesPatch);
     }
     if path == "/api/v4/motion/cinema/approve-quote" {
         return Some(MotionRoute::CinemaApproveQuote);
@@ -191,6 +203,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             match_route(path),
             Some(
                 MotionRoute::StartVideo
+                    | MotionRoute::CinemaSlidesPatch
                     | MotionRoute::CinemaApproveQuote
                     | MotionRoute::CinemaTaste
                     | MotionRoute::AbortTask(_)
@@ -519,6 +532,8 @@ pub(crate) async fn handle(
         | MotionRoute::AudioContract
         | MotionRoute::CinemaFile
         | MotionRoute::CinemaWorkspace
+        | MotionRoute::CinemaSlidesManifest
+        | MotionRoute::CinemaSlidesPageHtml
         | MotionRoute::PollTask(_)
         | MotionRoute::VideoFile { .. }
         | MotionRoute::Scenes { .. }
@@ -528,6 +543,7 @@ pub(crate) async fn handle(
             }
         }
         MotionRoute::StartVideo
+        | MotionRoute::CinemaSlidesPatch
         | MotionRoute::CinemaApproveQuote
         | MotionRoute::CinemaTaste
         | MotionRoute::AbortTask(_)
@@ -1029,6 +1045,22 @@ pub(crate) async fn handle(
         MotionRoute::CinemaWorkspace => Some(
             cinema_api::handle_workspace(
                 routes, owner_id, method, path, query, headers, request_id,
+            )
+            .await,
+        ),
+        MotionRoute::CinemaSlidesManifest => Some(
+            cinema_api::handle_slides_manifest(
+                routes, owner_id, method, path, query, headers, request_id,
+            )
+            .await,
+        ),
+        MotionRoute::CinemaSlidesPageHtml => Some(
+            cinema_api::handle_slides_page_html(routes, owner_id, method, path, query, request_id)
+                .await,
+        ),
+        MotionRoute::CinemaSlidesPatch => Some(
+            cinema_api::handle_slides_patch(
+                routes, owner_id, method, path, headers, body, request_id,
             )
             .await,
         ),

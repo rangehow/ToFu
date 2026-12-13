@@ -173,6 +173,8 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
                 .await
         })
     };
+    // TODO(enterprise): sweep project dispatch state across all active tenant
+    // owners instead of binding a single storage_owner_id.
     let dispatch_sweeper = composition
         .storage_owner_id
         .and_then(|owner| i64::try_from(owner).ok())
@@ -211,7 +213,11 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     if let Some(supervisor) = composition.native_routes.remote_access_supervisor() {
         let _ = supervisor.stop().await;
     }
-    composition.execution.shutdown();
+    // Cancel active execution tokens up front, then offload blocking thread
+    // joins to Tokio's blocking pool so shutdown never stalls worker threads.
+    composition.execution.begin_shutdown();
+    let execution = Arc::clone(&composition.execution);
+    let _ = tokio::task::spawn_blocking(move || execution.shutdown()).await;
     composition.lifecycle.transition(LifecycleState::Stopped);
     logger.info(
         "server.stopped",

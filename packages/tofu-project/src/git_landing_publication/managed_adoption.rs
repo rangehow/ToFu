@@ -361,6 +361,7 @@ impl UnbornRepository {
                 ),
                 AdminWrite::new(AdminFile::Manifest, None, candidate.manifest),
             ],
+            state: LandingState::AbortedBeforeMutation,
             delivery_ref: None,
             delivery_mode: DeliveryMode::WorkingTree,
         };
@@ -368,12 +369,15 @@ impl UnbornRepository {
         // the locked preimages, including when a previous attempt was interrupted.
         drop(prepare_admin(&self.index, &record.managed_admin)?);
         before_apply()?;
-        write_atomic(
+        write_record(&journal, &record)?;
+        settle_attempt(
+            &self.top,
+            &self.index,
             &journal,
-            &serde_json::to_vec(&record).map_err(|error| landing_err(error.to_string()))?,
-            0o600,
+            &record,
+            complete(&self.top, &self.index, &journal, &record, env),
+            env,
         )?;
-        complete(&self.top, &self.index, &journal, &record, env)?;
         Ok(())
     }
 }

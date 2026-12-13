@@ -223,23 +223,24 @@ pub fn bool_toggle(config: &Map<String, Value>, camel: &str, snake: &str, defaul
 /// Concise, model-agnostic Cinema Director workflow guide returned automatically
 /// when `search_tools` discloses cinema tools (and referenced by delegated Workers).
 pub const CINEMA_WORKFLOW_GUIDE: &str = "\
-# Cinema Director & Audio-Enabled Video Workflow (Pure-Rust Film + Audio Pipeline)
+# Cinema Director & Audio-Enabled Video Workflow (Pure-Rust Film + Vector CJK Typography + Audio Pipeline)
 1. Reference & env check: if a reference video is given, run `cinema_analyze_reference` (`derived_rules.json` + `lines_sheet.jpg`). Otherwise check `motion_video_env_check` and outline the shot & narration script.
-2. Pre-spend budget gate (MANDATORY): BEFORE `generate_image`, `generate_video`, `generate_audio_stem`, or `generate_speech`, call `cinema_cost_quote` (`project_dir: \".tofu_cinema\"`), present the quote card for owner approval (or escalate `quote_hash` to Coordinator if you are a `TaskWorkerL2`), then pass `quote_hash` + `estimated_cost_usd`.
-3. Audio-first narration & subtitles: for narrated videos / PPT-to-video, call `generate_speech` with per-scene `segments` FIRST so you receive exact `timeline_cues`, `recommended_frames_24fps` / `30fps`, `narration.wav`, and synced `.srt` + `.vtt` subtitles.
-4. Visual lock & motion cadence: inspect plates via `inspect_image`, lock hero plates via `cinema_lock_anchor` + `cinema_prepare_first_frame` before `generate_video` I2V (keep `generate_audio: false` when mixing custom voiceover+BGM, or `true` for standalone native-audio clips). Run `cinema_check_clip` on every video clip and fix judder via `cinema_retime_clip`.
-5. Sidechain-ducked soundtrack: pair voiceover (`ScoreEvent::Voiceover` on bus `voice`) with looping BGM (`duck_by_bus: \"voice\"`, `duck_db: -10`) via `cinema_score_render`, OR pass `narration_path` + `bgm_path` + `subtitle_path` directly to `cinema_render_cutlist` / `cinema_mux_av` (which auto-ducks BGM, avoids `-shortest` truncation, publishes companion WebVTT, and runs fail-closed `ffprobe` `av_qa`).
-6. Verify before delivery: inspect `av_qa` (`has_audio: true`, `sync_delta_s`, `subtitle_vtt_path`) and call `inspect_video` on the final MP4. Save under `plates/`, `clips/`, `audio/`, `renders/` so ToFu renders inline players, subtitles, and the Deliverable Studio automatically.";
+2. Zero-cost vs Paid-API budget gate:
+   - Zero-cost local paths (`slides_to_video` with `tts_backend=\"local\"` or cached audio, `cinema_render_cutlist`, `cinema_mux_av`, `cinema_score_render`, procedural ambient BGM) require ZERO budget approval — run immediately.
+   - Paid external APIs (`generate_image`, `generate_video`, `generate_audio_stem`, `generate_speech`, or `slides_to_video` with `tts_backend=\"provider\"`) REQUIRE ONE pre-spend `cinema_cost_quote` (`project_dir: \".tofu_cinema\"`) approved by the owner (or escalated to Coordinator if you are `TaskWorkerL2`), then pass `quote_hash` + `estimated_cost_usd`.
+3. PPT-to-Narrated-Video (1-STEP): when converting an editable `.pptx`/`.pptd.json` deck into a narrated video, prefer `slides_to_video` directly — it hashes & caches per-page Chromium frames and per-page TTS segments, locks exact shot durations with Ken Burns & transitions, burns crisp CJK+Latin vector lower-thirds & subtitles (plus WebVTT/SRT), mixes sidechain-ducked BGM at `-14 LUFS`, and outputs a contact sheet + `.narrated.json` for Video Theater single-segment re-dubbing.
+4. Custom film audio-first narration: for bespoke non-PPT films, call `generate_speech` with per-scene `segments` FIRST for exact `timeline_cues` & `recommended_frames_24fps`/`30fps`, then lock hero plates (`cinema_lock_anchor` + `cinema_prepare_first_frame`) before `generate_video` I2V, verify cadence (`cinema_check_clip` / `cinema_retime_clip`), and composite via `cinema_render_cutlist` / `cinema_mux_av`.
+5. Mandatory visual & A/V acceptance: inspect `av_qa` (`has_audio: true`, `av_drift_s`), `audio_qa` (`integrated_lufs`, `ducked_buses`), and the visual contact sheet (`inspect_video` / `contact_sheet`) before delivering. Save under `plates/`, `clips/`, `audio/`, `renders/`.";
 
 /// Concise, model-agnostic Slides / PPTX workflow guide returned automatically
 /// when `search_tools` discloses slides tools.
 pub const SLIDES_WORKFLOW_GUIDE: &str = "\
 # Editable Slides / PPTX Production Workflow (Pure-Rust Deck Studio)
-1. Plan first with `slides_plan` (topic, page_count, aspect size, grounded material cards, curated WCAG theme presets, and recommended narrative arc).
-2. Author structured slides and call `produce_slides` with `out_path` (e.g. `slides/deck.pptx`), `theme_preset` (e.g. `editorial_ink`, `midnight_tech`, `executive_navy`, `warm_studio`, `academic_slate`, `botanical_calm`, `minimal_swiss`, `obsidian_gold`), and semantic `slides[]` (`cover`, `section`, `kpi_grid`, `two_column`, `chart_insight`, `table_summary`, `comparison`, `timeline`, `process`, `quote`, `code_demo`, `content`, `closing` — plus native `chart`, `table`, `notes`, and `motion`).
-3. Native editability guaranteed: `produce_slides` writes a real native OOXML `.pptx` (editable textboxes, native vector charts/tables/shapes, PresentationML motion, speaker notes) AND persists a `<stem>.pptd.json` sidecar + runs `pptx_qa`, unlocking instant browser preview and live click-to-edit in ToFu's Slide Deck Studio!
-4. Iterate deterministically without regenerating the whole deck: use `patch_slides` (`set_text`, `set_style`, `set_bounds`, `delete`, `duplicate`, `swap_image`, `set_notes`) for targeted edits and `restyle_slides` for zero-LLM deck-wide theme/font switches.
-5. Verify `pptx_qa` findings (and `slides_qa` / `inspect_image` when rendered) before delivering. Keep outputs under `slides/`.";
+1. Plan first with `slides_plan` (topic, page_count, aspect size, grounded material cards, curated WCAG theme presets, and recommended narrative arc) — zero API cost, no budget approval needed.
+2. Author structured slides and call `produce_slides` with `out_path` (e.g. `slides/deck.pptx`), `theme_preset`, and semantic `slides[]` (native `chart`, `table`, `notes` with optional `[Speaker]:` role tags, and `motion`). `produce_slides` writes native editable OOXML `.pptx` + `<stem>.pptd.json` sidecar + durable undo history + `pptx_qa` + visual contact sheet.
+3. Iterate deterministically (zero LLM, zero cost): use `patch_slides` (`set_text`, `set_style`, `set_bounds`, `add_element`, `set_chart`, `set_table`, `set_shape`, `set_image`, `delete`, `duplicate`, `swap_image`, `set_notes`, plus `page_ops`: `add_page`, `duplicate_page`, `delete_page`, `move_page`, `reorder_pages`, `set_page_background`), `restyle_slides` (instant theme switch), and `revert_slides` (undo/redo/restore snapshot).
+4. One-click narrated video: call `slides_to_video` on the `.pptx` to render a synchronized narrated MP4 with per-page audio caching, BGM ducking, and CJK+Latin subtitles.
+5. Mandatory visual QA: inspect the auto-attached slide contact sheet (`slides_qa`) and `pptx_qa` before delivering. Keep outputs under `slides/`.";
 
 /// Concise, model-agnostic CCF-A Academic Paper Studio workflow guide returned automatically
 /// when `search_tools` discloses paper tools (and referenced by delegated Workers).
@@ -255,9 +256,9 @@ pub const PAPER_WORKFLOW_GUIDE: &str = "\
 
 const COORDINATOR_DELIVERABLES_NOTE: &str = "\
 # Deliverable Orchestration (Lead vs Worker Division of Labor)
-- **Lead (Coordinator) owns**: creative direction & outline (`slides_plan`), pre-spend budget quoting & owner approval (`cinema_cost_quote` under canonical `.tofu_cinema/` BEFORE dispatching paid media Workers — Workers are forbidden from asking the human!), parallel Worker fan-out via `delegate_project_work`, and final independent QA (`paper_audit`, `slides_qa`, `inspect_image`, `inspect_video`, `cinema_check_clip`, `cinema_audio_analyze`). Search these read-only planning/QA tools via `search_tools` when reviewing or planning deliverables; never run heavy media rendering directly as a Lead.
-- **Writable Project Workers (`TaskWorkerL2`) own**: authoring CCF-A academic papers (`paper_frame`, `paper_figure`, `paper_table`, `paper_algorithm`, `paper_compile`, `paper_audit`), producing editable native PPTX (`produce_slides`, `patch_slides`, `restyle_slides`, `slides_import`), synthesizing voiceover & subtitles (`generate_speech`), generating approved visual/audio assets (`generate_image`, `generate_video`, `generate_audio_stem` — automatically inheriting Lead-approved `.tofu_cinema/approvals.json` from the canonical project root), mixing sidechain-ducked audio (`cinema_score_render`), compositing & muxing A/V (`cinema_render_cutlist`, `cinema_mux_av`), and self-checking outputs.
-- **Recommended fan-out**: for academic papers, instruct Workers to use Paper Studio (`paper_frame` -> `paper_figure`/`paper_table`/`paper_algorithm` -> `paper_compile` visual inspection -> `paper_audit`); for narrated videos, (1) Lead quotes & secures owner approval (`cinema_cost_quote` -> owner approval); (2) Dispatch an Audio/Narration Worker (`generate_speech` + BGM `generate_audio_stem`) in parallel with Visual Plate/Clip Workers (or audio-first so exact `timeline_cues` lock shot durations); (3) Assembly Worker runs `cinema_render_cutlist` / `cinema_mux_av` and self-checks `av_qa`; (4) Lead (or read-only Reviewer Worker) inspects via `inspect_video` / `slides_qa` / `paper_audit` before `finish_project_request`.";
+- **Lead (Coordinator) owns**: (1) Global outline/storyboard & theme selection (`slides_plan`); (2) Budget tiering — zero-cost local PPTX/editing/Paper Studio/local-TTS work delegates immediately with NO approval wait, whereas paid media APIs (`generate_image`/`generate_video`/`generate_audio_stem`/`generate_speech`/`slides_to_video(provider)`) go through ONE `cinema_cost_quote` (`project_dir: \".tofu_cinema\"`) approved by the owner once and shared (`quote_hash` + `approval_token` + `project_dir`) across all parallel Workers; (3) Parallel chapter/scene Worker fan-out via `delegate_project_work`; (4) **Mandatory final visual acceptance gate** via read-only `slides_qa` (visual deck contact sheet + `pptx_qa`), `inspect_video` (video keyframe contact sheet + `av_qa`), and `paper_audit` before `finish_project_request`. Never run mutating PPTX/video/paper production directly as Lead.
+- **Writable Project Workers (`TaskWorkerL2`) own**: authoring CCF-A academic papers (`paper_frame`, `paper_figure`, `paper_table`, `paper_algorithm`, `paper_compile`, `paper_audit`), producing & editing native PPTX (`produce_slides`, `patch_slides`, `restyle_slides`, `revert_slides`, `slides_import`), one-step narrated deck video (`slides_to_video`), voiceover & subtitles (`generate_speech`), approved paid assets (`generate_image`, `generate_video`, `generate_audio_stem` inheriting canonical `.tofu_cinema/approvals.json`), mixing & compositing (`cinema_score_render`, `cinema_render_cutlist`, `cinema_mux_av`), self-checking outputs, and returning concise artifact paths + QA summaries (full manifests stay on disk to save context tokens).
+- **Recommended parallel fan-out**: for academic papers, instruct Workers to use Paper Studio (`paper_frame` -> `paper_figure`/`paper_table`/`paper_algorithm` -> `paper_compile` visual inspection -> `paper_audit`); for slides/videos, (1) Lead plans outline/storyboard & quotes paid APIs ONCE if needed; (2) Parallel Workers produce chapters/plates/narration segments (inheriting the single approved `quote_hash`); (3) Assembly Worker runs `produce_slides` / `slides_to_video` / `cinema_render_cutlist` and self-verifies; (4) Lead inspects the unified visual contact sheet (`slides_qa` / `inspect_video`) + `pptx_qa`/`av_qa` before delivering.";
 
 const COORDINATOR_RESOURCE_DOCTRINE: &str = "\
 # Resource Leverage & Supply Routing (Leads)
@@ -265,12 +266,11 @@ Maximize every owner-connected resource instead of bottlenecks: call `resource_b
 When delegating via `delegate_project_work`, classify intent with `work_class` (`bulk_free` for routine coding/tests/docs/exploration to consume free pools first, `standard_coding`, `deep_reasoning` for complex architecture/proofs, `independent_review` for cross-family audits, `local_private` for zero-egress local models) and pass `resource_hints` (e.g. `colab_gpu`, `gdrive`, `cloud_drive`, `paired_node`) so Workers proactively leverage GPU, cloud drives, and network relays. Free-resource failures rotate and fail over automatically to owner subscriptions/credits/BYO without dropping worktree progress.";
 
 const WORKER_DELIVERABLES_NOTE: &str = "\
-# Native Deliverable Tools (Academic Papers / Editable PPTX / Audio-Enabled Video / Reports)
-You have native access to CCF-A Academic Paper Studio (`paper_frame`, `paper_figure`, `paper_table`, `paper_algorithm`, `paper_compile`, `paper_audit`), Editable Slides/PPTX (`slides_plan`, `produce_slides`, `patch_slides`, `restyle_slides`, `slides_qa`, `slides_import`), Audio-Enabled Cinema/Video (`generate_speech`, `generate_image`, `generate_video`, `generate_audio_stem`, `cinema_*`, `cinema_mux_av`, `inspect_image`, `inspect_video`), and Report (`produce_report`) tools inside your workspace.
-- **CCF-A Academic Papers**: ALWAYS start with `paper_frame`, build pure-vector figures/tables/algorithms with `paper_figure`/`paper_table`/`paper_algorithm`, visually inspect auto-attached previews and `paper_compile`'s multi-page contact sheet, and pass `paper_audit` with 0 errors.
-- **Editable PPTX**: Prefer `produce_slides` with semantic `slides[]`, a curated `theme_preset`, native charts/tables, and speaker `notes` (writes `.pptx` + editable `.pptd.json` sidecar + `pptx_qa`); use `patch_slides` / `restyle_slides` for targeted edits without rewriting the whole deck.
-- **Audio-enabled video**: Synthesize voiceover first (`generate_speech` -> 48kHz WAV + `.srt`/`.vtt` + exact `timeline_cues`), mix BGM with sidechain ducking (`cinema_score_render` or `cinema_render_cutlist`/`cinema_mux_av` with `narration_path` + `bgm_path` + `subtitle_path`), verify `av_qa.has_audio == true`, and inspect via `inspect_video`.
-- **Paid budget discipline (TaskWorkerL2)**: If your Coordinator already obtained owner approval under the canonical project's `.tofu_cinema/approvals.json`, pass that `quote_hash` + `estimated_cost_usd` directly (worktrees inherit canonical approvals automatically). If unapproved, call `cinema_cost_quote` and escalate `quote_hash` + `estimated_cost_usd` to your Coordinator — NEVER ask the human directly.";
+# Native Deliverable Tools (Academic Papers / Editable PPTX / Narrated Slide Video / Audio-Enabled Video / Reports)
+You have native access to CCF-A Academic Paper Studio (`paper_frame`, `paper_figure`, `paper_table`, `paper_algorithm`, `paper_compile`, `paper_audit`), Editable Slides/PPTX (`slides_plan`, `produce_slides`, `patch_slides`, `restyle_slides`, `revert_slides`, `slides_qa`, `slides_import`), One-Step Narrated Deck Video (`slides_to_video`), Audio-Enabled Cinema/Video (`generate_speech`, `generate_image`, `generate_video`, `generate_audio_stem`, `cinema_*`, `cinema_mux_av`, `inspect_image`, `inspect_video`), and Report (`produce_report`) tools inside your workspace.
+- **Zero-cost local paths (run immediately, NO budget approval needed)**: Paper Studio (`paper_*`), `slides_plan`, `produce_slides`, `patch_slides`, `restyle_slides`, `revert_slides`, `slides_to_video` (`tts_backend=\"local\"` or cached), `cinema_render_cutlist`, `cinema_mux_av`, `cinema_score_render`.
+- **Paid API paths (`TaskWorkerL2`)**: For `generate_image`, `generate_video`, `generate_audio_stem`, `generate_speech`, or `slides_to_video(tts_backend=\"provider\")`, pass the Coordinator-approved `quote_hash` + `estimated_cost_usd` (worktrees inherit canonical `.tofu_cinema/approvals.json` automatically). If unapproved, call `cinema_cost_quote` and escalate to your Coordinator — NEVER ask the human directly.
+- **Self-QA & lean handoff**: Inspect the auto-attached slide/video/paper contact sheet, `pptx_qa`, `av_qa`, or `paper_audit` before completing, and report concise artifact paths + QA verdicts back to your Coordinator.";
 
 const WORKER_RESOURCE_DOCTRINE: &str = "\
 # Resource Utilization (Workers)
@@ -2102,30 +2102,43 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "patch_slides",
-        "Deterministically patch an existing editable PPTX + .pptd.json sidecar in place (set_text, set_style, set_bounds, delete, duplicate, swap_image, set_notes) and re-export PPTX + pptx_qa without regenerating untouched slides.",
+        "Deterministically edit an existing editable PPTX + .pptd.json sidecar in place (text, styles, bounds, charts, tables, shapes, images, add_element, delete, duplicate, notes, page add/duplicate/move/reorder/delete, and undo/redo) and re-export PPTX + pptx_qa with durable version history.",
         json!({
             "type": "object",
             "required": ["path"],
             "properties": {
                 "path": {"type": "string", "description": "Workspace-relative path to the .pptx (or .pptd.json) file."},
-                "page": {"type": "integer", "minimum": 1, "description": "1-based default slide page index for ops/notes."},
+                "page": {"type": "integer", "minimum": 1, "description": "1-based default slide page index for element ops/notes."},
                 "ops": {
                     "type": "array",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "op": {"type": "string", "enum": ["set_text", "set_style", "set_bounds", "delete", "duplicate", "swap_image", "set_notes"]},
+                            "op": {"type": "string", "enum": ["add_element", "set_text", "set_style", "set_bounds", "set_chart", "set_table", "set_shape", "set_image", "delete", "duplicate", "swap_image", "set_notes"]},
                             "page": {"type": "integer"},
-                            "target": {"type": "string", "description": "elementId or role selector."},
+                            "target": {"type": "string", "description": "elementId (not required for add_element)."},
+                            "elementType": {"type": "string", "enum": ["text", "shape", "table", "chart", "image"]},
                             "text": {"type": "string"},
                             "style": {"type": "object"},
+                            "props": {"type": "object"},
                             "bounds": {"type": "array", "items": {"type": "number"}},
+                            "chart": {"type": "object"},
+                            "table": {"type": "object"},
+                            "shape": {"type": "object"},
+                            "image": {"type": "object"},
                             "src": {"type": "string"},
                             "notes": {"type": "string"}
                         }
                     }
                 },
-                "notes": {"type": "string", "description": "Shortcut to update speaker notes for `page`."}
+                "page_ops": {
+                    "type": "array",
+                    "description": "Deck-level page operations: add_page, duplicate_page, delete_page, move_page, reorder_pages, set_page_background.",
+                    "items": {"type": "object"}
+                },
+                "notes": {"type": "string", "description": "Shortcut to update speaker notes for `page`."},
+                "history_action": {"type": "string", "enum": ["undo", "redo"]},
+                "restore_version": {"type": "integer", "minimum": 1}
             }
         }),
     );
@@ -2144,6 +2157,49 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
                 "colors": {"type": "object"},
                 "fonts": {"type": "object"},
                 "theme": {"type": "object"}
+            }
+        }),
+    );
+    add(
+        "revert_slides",
+        "Undo, redo, or restore a saved revision snapshot of an editable PPTX deck from its durable .pptd.history/ stack and re-export PPTX + pptx_qa.",
+        json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string", "description": "Workspace-relative path to the .pptx (or .pptd.json) file."},
+                "history_action": {"type": "string", "enum": ["undo", "redo"], "default": "undo"},
+                "version": {"type": "integer", "minimum": 1, "description": "Optional explicit revision number to restore."}
+            }
+        }),
+    );
+    add(
+        "slides_to_video",
+        "One-step deterministic PPTX-to-Narrated-Video engine: renders content-hashed Chromium slide frames, synthesizes per-page cached TTS voiceover (supports multi-speaker [Role]: prefixes, paid TTS when budget-approved, zero-cost local CLI TTS, or deterministic paced fallback), locks exact shot durations with Ken Burns & transitions, renders CJK+Latin vector lower-thirds & burned/WebVTT subtitles, mixes sidechain-ducked BGM at -14 LUFS, and outputs MP4 + contact sheet + .narrated.json.",
+        json!({
+            "type": "object",
+            "required": ["deck_path"],
+            "properties": {
+                "deck_path": {"type": "string", "description": "Workspace-relative path to the editable .pptx or .pptd.json deck."},
+                "out_mp4": {"type": "string", "description": "Optional output MP4 path (defaults beside deck)."},
+                "fps": {"type": "number", "default": 24},
+                "width": {"type": "integer", "default": 1280},
+                "height": {"type": "integer", "default": 720},
+                "tts_backend": {"type": "string", "enum": ["auto", "provider", "local", "paced"], "default": "auto"},
+                "voice": {"type": "string"},
+                "voices": {"type": "object", "description": "Optional speaker-role to voice map for [Role]: prefixed notes."},
+                "speed": {"type": "number"},
+                "bgm_path": {"type": "string", "description": "Optional workspace BGM audio file."},
+                "bgm_preset": {"type": "string", "enum": ["ambient_editorial", "ambient_tech", "ambient_warm", "none"], "default": "ambient_editorial"},
+                "bgm_gain_db": {"type": "number", "default": -13.0},
+                "duck_bgm_db": {"type": "number", "default": -12.0},
+                "transition": {"type": "string", "enum": ["crossfade", "fade_black", "cut"], "default": "crossfade"},
+                "ken_burns": {"type": "boolean", "default": true},
+                "burn_subtitles": {"type": "boolean", "default": true},
+                "lower_third": {"type": "boolean", "default": true},
+                "quote_hash": {"type": "string", "description": "Required ONLY when tts_backend='provider' (paid API TTS)."},
+                "estimated_cost_usd": {"type": "number"},
+                "project_dir": {"type": "string"}
             }
         }),
     );
@@ -2341,6 +2397,8 @@ const DELIVERABLE_TOOL_NAMES: &[&str] = &[
     "produce_slides",
     "patch_slides",
     "restyle_slides",
+    "revert_slides",
+    "slides_to_video",
     "slides_import",
     "slides_qa",
     "produce_report",
@@ -2657,6 +2715,8 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                         "produce_slides",
                         "patch_slides",
                         "restyle_slides",
+                        "revert_slides",
+                        "slides_to_video",
                         "produce_report",
                         "paper_frame",
                         "paper_figure",
@@ -2727,6 +2787,8 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                         "produce_slides",
                         "patch_slides",
                         "restyle_slides",
+                        "revert_slides",
+                        "slides_to_video",
                         "slides_import",
                         "slides_qa",
                         "produce_report",
@@ -3276,6 +3338,8 @@ pub fn is_direct_execution_tool(name: &str) -> bool {
             | "slides_render"
             | "patch_slides"
             | "restyle_slides"
+            | "revert_slides"
+            | "slides_to_video"
             | "generate_image"
             | "generate_video"
             | "generate_audio_stem"

@@ -27,6 +27,15 @@ pub struct SlideCapture {
     pub links: Value,
 }
 
+/// One self-contained HTML capture specification for [`PdfPrint::capture_html_batch`].
+pub struct HtmlCaptureItem {
+    pub html: String,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub omit_background: bool,
+}
+
 pub fn managed_chromium(project_root: &Path) -> Option<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(override_path) = env::var("PLAYWRIGHT_BROWSERS_PATH") {
@@ -42,19 +51,27 @@ pub fn managed_chromium(project_root: &Path) -> Option<PathBuf> {
     if let Some(browser) = roots.iter().find_map(|root| chromium_in_cache(root)) {
         return Some(browser);
     }
-    let path = env::var_os("PATH")?;
-    [
-        "google-chrome",
-        "google-chrome-stable",
-        "chromium",
-        "chromium-browser",
-    ]
-    .iter()
-    .find_map(|name| {
-        env::split_paths(&path)
-            .map(|directory| directory.join(name))
-            .find(|file| file.is_file())
-    })
+    if let Some(path) = env::var_os("PATH") {
+        if let Some(found) = [
+            "chrome-headless-shell",
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+        ]
+        .iter()
+        .find_map(|name| {
+            env::split_paths(&path)
+                .map(|directory| directory.join(name))
+                .find(|file| file.is_file())
+        }) {
+            return Some(found);
+        }
+    }
+    ["/usr/local/bin/chrome-headless-shell", "/opt/chrome/chrome"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|file| file.is_file())
 }
 
 fn chromium_in_cache(root: &Path) -> Option<PathBuf> {
@@ -170,6 +187,82 @@ impl PdfPrint {
         height: u32,
     ) -> io::Result<SlideCapture> {
         self.capture_scaled_slide(executable, html, width, height, EDITOR_SLIDE_SCALE, true)
+    }
+
+    /// Render a batch of self-contained HTML documents (slides, vector titles,
+    /// lower-thirds, or broadcast subtitles) inside ONE disposable network-isolated
+    /// Chromium session, returning decoded PNG byte buffers in order.
+    pub fn capture_html_batch(
+        self,
+        executable: &Path,
+        items: &[HtmlCaptureItem],
+    ) -> io::Result<Vec<Vec<u8>>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        for item in items {
+            let scale = if item.scale.is_finite() && item.scale > 0.0 {
+                item.scale
+            } else {
+                1.0
+            };
+            let dw = (f64::from(item.width) * scale).ceil() as u64;
+            let dh = (f64::from(item.height) * scale).ceil() as u64;
+            if !(1..=SLIDE_MAX_EDGE).contains(&item.width)
+                || !(1..=SLIDE_MAX_EDGE).contains(&item.height)
+                || dw * dh > SLIDE_MAX_DEVICE_PIXELS
+            {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+        }
+        let budget = PRINT_TIMEOUT + Duration::from_secs(5 * items.len() as u64);
+        self.run(
+            executable,
+            Instant::now() + budget,
+            &env::temp_dir(),
+            isolated_command,
+            |mut browser| {
+                let session = browser.isolated_page()?;
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let scale = if item.scale.is_finite() && item.scale > 0.0 {
+                        item.scale
+                    } else {
+                        1.0
+                    };
+                    browser.call(
+                        Some(&session),
+                        "Emulation.setDeviceMetricsOverride",
+                        json!({
+                            "width": item.width,
+                            "height": item.height,
+                            "deviceScaleFactor": scale,
+                            "mobile": false,
+                        }),
+                    )?;
+                    if item.omit_background {
+                        browser.call(
+                            Some(&session),
+                            "Emulation.setDefaultBackgroundColorOverride",
+                            json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } }),
+                        )?;
+                    } else {
+                        browser.call(
+                            Some(&session),
+                            "Emulation.setDefaultBackgroundColorOverride",
+                            json!({}),
+                        )?;
+                    }
+                    browser.set_content(&session, item.html.clone())?;
+                    let capture = browser.capture_slide(&session, false)?;
+                    let png = STANDARD
+                        .decode(&capture.png_base64)
+                        .map_err(|_| protocol_error())?;
+                    out.push(png);
+                }
+                Ok(out)
+            },
+        )
     }
 
     fn capture_scaled_slide(

@@ -1,6 +1,15 @@
 /** Production, slides/PPTX, report, edit and version receipts. Projection only; no I/O or browser state. */
 import type { MotionCardPorts, MotionPayload, MotionText } from "./contracts";
 import { detailRow, section, list, escapeValue } from "./markup";
+import {
+  asObj,
+  baseName,
+  cinemaFileUrl,
+  renderMediaPreview,
+  renderQuickActions,
+  resolveConvId,
+  strVal,
+} from "./cinema";
 
 export interface DeliverableToolDisplayMeta {
   title: string;
@@ -8,65 +17,17 @@ export interface DeliverableToolDisplayMeta {
   source: string;
 }
 
-export const DELIVERABLE_TOOL_META: Readonly<Record<string, DeliverableToolDisplayMeta>> = {
-  slides_plan: {
-    title: "Planned slide deck outline",
-    purpose: "Structures audience, page budget, visual hierarchy, and slide cards before generating the editable PPTX.",
-    source: "Slides",
-  },
-  slides_render: {
-    title: "Generated editable PPTX deck",
-    purpose: "Compiles the slide specification into a native editable PPTX and runs built-in pptx_qa layout checks.",
-    source: "Slides",
-  },
-  slides_create: {
-    title: "Generated editable PPTX deck",
-    purpose: "Compiles the slide specification into a native editable PPTX and runs built-in pptx_qa layout checks.",
-    source: "Slides",
-  },
-  slides_qa: {
-    title: "Audited PPTX layout & packaging",
-    purpose: "Verifies slide density, overflow, contrast, and OOXML packaging integrity on a generated presentation.",
-    source: "Slides",
-  },
-  slides_import: {
-    title: "Inspected existing PPTX structure",
-    purpose: "Reads template metadata, slide geometry, shapes, and text runs from an existing PowerPoint package.",
-    source: "Slides",
-  },
+const DELIVERABLE_META_ROWS: Readonly<Record<string, readonly [string, string, string]>> = {
+  slides_plan: ["Planned slide deck outline", "Structures audience, layout arc, and themes before export.", "Slides"],
+  slides_render: ["Generated editable PPTX deck", "Compiles native editable PPTX with built-in pptx_qa checks.", "Slides"],
+  slides_create: ["Generated editable PPTX deck", "Compiles native editable PPTX with built-in pptx_qa checks.", "Slides"],
+  slides_qa: ["Audited PPTX layout & packaging", "Verifies density, overflow, contrast, and OOXML packaging.", "Slides"],
+  slides_import: ["Inspected existing PPTX structure", "Reads template geometry, shapes, and text runs from PPTX.", "Slides"],
 };
 
-function asObj(v: unknown): Record<string, unknown> {
-  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
-}
-
-function strVal(v: unknown): string {
-  return typeof v === "string" ? v.trim() : "";
-}
-
-function baseName(filePath: string): string {
-  const parts = filePath.replace(/\\/g, "/").split("/");
-  return parts[parts.length - 1] || filePath;
-}
-
-function resolveConvId(ports?: MotionCardPorts): string {
-  if (!ports || !ports.convId) return "";
-  try {
-    const raw = typeof ports.convId === "function" ? ports.convId() : ports.convId;
-    return typeof raw === "string" ? raw.trim() : "";
-  } catch {
-    return "";
-  }
-}
-
-function deliverableFileUrl(ports: MotionCardPorts | undefined, filePath: string): string {
-  const convId = resolveConvId(ports);
-  if (!filePath || !convId) return "";
-  if (ports?.resolveCinemaFileUrl) {
-    return ports.resolveCinemaFileUrl(convId, filePath);
-  }
-  return `/api/v4/motion/cinema/file?conv_id=${encodeURIComponent(convId)}&path=${encodeURIComponent(filePath)}`;
-}
+export const DELIVERABLE_TOOL_META: Readonly<Record<string, DeliverableToolDisplayMeta>> = Object.fromEntries(
+  Object.entries(DELIVERABLE_META_ROWS).map(([k, [title, purpose, source]]) => [k, { title, purpose, source }]),
+);
 
 function safeHexColor(v: unknown): string {
   const raw = strVal(v);
@@ -100,7 +61,7 @@ function renderDeliverableDownloadCard(
     palette?: unknown;
   },
 ): string {
-  const url = deliverableFileUrl(ports, filePath);
+  const url = cinemaFileUrl(ports, filePath);
   if (!url) return "";
   const name = baseName(filePath);
   const convId = resolveConvId(ports);
@@ -167,18 +128,6 @@ function renderSlideOutlineStrip(
   return `<div class="slides-outline-strip" aria-label="Slide overview">${cards}</div>`;
 }
 
-function renderDeliverableQuickActions(actions: { label: string; prompt: string; primary?: boolean }[]): string {
-  if (!actions.length) return "";
-  const btns = actions
-    .map((a) => {
-      const cls = a.primary ? "cinema-btn cinema-btn-primary" : "cinema-btn cinema-btn-secondary";
-      return `<button type="button" class="${cls}" data-cinema-action="quick-prompt"`
-        + ` data-cinema-prompt="${escapeValue(a.prompt)}">${escapeValue(a.label)}</button>`;
-    })
-    .join("");
-  return `<div class="cinema-quick-actions">${btns}</div>`;
-}
-
 export function renderSlidesPlan(p: MotionPayload, _text: MotionText): string {
   const raw = p as unknown as Record<string, unknown>;
   if (p.ok === false) {
@@ -235,7 +184,7 @@ export function renderSlidesPlan(p: MotionPayload, _text: MotionText): string {
     }
   }
 
-  const actions = renderDeliverableQuickActions([
+  const actions = renderQuickActions([
     {
       label: "⚡ 按此规划生成 PPTX",
       prompt: `请严格按照刚才的 slides_plan 规划调用 produce_slides 生成可编辑 PPTX 演示稿（附带演讲备注与 .pptd.json 可编辑清单），并附带 pptx_qa 质检结果。`,
@@ -258,21 +207,21 @@ export function renderSlidesQa(p: MotionPayload, _text: MotionText, ports?: Moti
   const slideCount = typeof (src.slide_count ?? src.slides ?? raw.slide_count) === "number"
     ? Number(src.slide_count ?? src.slides ?? raw.slide_count)
     : undefined;
-  let head = "";
-  if (deckPath && deckPath.toLowerCase().endsWith(".pptx")) {
-    head = renderDeliverableDownloadCard(ports, deckPath, "📊 PPTX", "⬇ 下载 PPTX", {
-      editable: raw.editable === true,
-      slideCount,
-      themePreset: strVal(raw.theme_preset),
-      palette: raw.theme_colors || raw.palette,
-    });
-  }
+  const head = deckPath.toLowerCase().endsWith(".pptx")
+    ? renderDeliverableDownloadCard(ports, deckPath, "📊 PPTX", "⬇ 下载 PPTX", {
+        editable: raw.editable === true,
+        slideCount,
+        themePreset: strVal(raw.theme_preset),
+        palette: raw.theme_colors || raw.palette,
+      })
+    : "";
   let rows = detailRow("QA status", passed ? "passed" : "issues found", true);
   if (slideCount != null) rows += detailRow("Slides", String(slideCount), true);
   if (raw.editable === true) rows += detailRow("Editable studio", "ready (.pptd.json sidecar)", true);
   if (raw.theme_preset) rows += detailRow("Theme preset", String(raw.theme_preset), true);
   if (deckPath) rows += detailRow("Deck", deckPath, true);
   const outlineHtml = renderSlideOutlineStrip(ports, deckPath, raw.pages_outline);
+  const sheetHtml = renderMediaPreview(ports, raw.contact_sheet || raw.sheet_path, "Deck Contact Sheet", "image");
   const issues = Array.isArray(src.issues)
     ? src.issues
     : (Array.isArray(src.findings) ? src.findings : (Array.isArray(src.errors) ? src.errors : []));
@@ -280,7 +229,7 @@ export function renderSlidesQa(p: MotionPayload, _text: MotionText, ports?: Moti
   const warnings = Array.isArray(src.warnings) ? src.warnings : [];
   const warnHtml = warnings.length ? section("Warnings", list(warnings, "ptool-motion-warn", 8)) : "";
   const actions = !passed || issues.length > 0
-    ? renderDeliverableQuickActions([
+    ? renderQuickActions([
       {
         label: "🔧 自动修复排版问题",
         prompt: `请根据刚才 slides_qa 报告的排版问题使用 patch_slides 自动修复 ${deckPath || "对应演示稿"} 并重新导出 PPTX，复检通过后给我下载。`,
@@ -288,7 +237,7 @@ export function renderSlidesQa(p: MotionPayload, _text: MotionText, ports?: Moti
       },
     ])
     : "";
-  return head + outlineHtml + rows + issuesHtml + warnHtml + actions;
+  return head + sheetHtml + outlineHtml + rows + issuesHtml + warnHtml + actions;
 }
 
 export function renderProduce(
@@ -346,10 +295,10 @@ export function renderProduce(
       palette: raw.theme_colors || raw.palette,
     });
     outlineHtml = renderSlideOutlineStrip(ports, outPath, raw.pages_outline);
-    actionsHtml = renderDeliverableQuickActions([
+    actionsHtml = renderQuickActions([
       {
-        label: "🎙️ 转为配音视频",
-        prompt: `请基于可编辑演示稿 ${outPath} 的每页内容与演讲备注，先用 cinema_cost_quote 给出 TTS 配音与背景音乐报价（待我批准），批准后调用 generate_speech 生成分段旁白与字幕，再合成为带字幕和自动闪避配乐的讲解视频 MP4。`,
+        label: "🎙️ 一键转为配音视频",
+        prompt: `请直接调用 slides_to_video 将可编辑演示稿 ${outPath} 一键生成带中英字幕、Ken Burns 动效与自动闪避配乐的讲解视频 MP4（本地零成本模式免审批，或若需高端付费音色请先 cinema_cost_quote 报价）。`,
       },
       {
         label: "🎨 零成本换风格",
@@ -370,7 +319,7 @@ export function renderProduce(
     }
     if (outPath || p.topic || p.task_id) {
       const refTarget = outPath || String(p.topic || "刚才的报告");
-      actionsHtml = renderDeliverableQuickActions([
+      actionsHtml = renderQuickActions([
         {
           label: "📊 转为 PPT 演示稿",
           prompt: `请将 ${refTarget} 的核心洞察与数据提炼成一份 8–10 页可编辑 PPTX 演示稿（先 slides_plan 规划结构再 produce_slides 生成）。`,
@@ -451,15 +400,23 @@ export function renderRestyleSlides(p: MotionPayload, _text: MotionText, ports?:
   return head + rows;
 }
 
-export function renderRevert(p: MotionPayload, text: MotionText): string {
+export function renderRevert(p: MotionPayload, text: MotionText, ports?: MotionCardPorts): string {
+  const raw = p as unknown as Record<string, unknown>;
   if (!p.ok) {
     const errs = Array.isArray(p.errors) && p.errors.length ? p.errors : [p.detail];
     return errs.filter(Boolean).map((e) =>
       `<div class="ptool-motion-li ptool-motion-err">${escapeValue(String(e).slice(0, 300))}</div>`).join("");
   }
+  const outPath = strVal(raw.out_path || raw.pptx_path || raw.path);
+  const head = outPath && outPath.toLowerCase().endsWith(".pptx")
+    ? renderDeliverableDownloadCard(ports, outPath, "📊 PPTX", "⬇ 下载已恢复 PPTX", {
+        editable: true,
+        slideCount: typeof raw.slide_count === "number" ? raw.slide_count : undefined,
+      })
+    : "";
   let rows = "";
   if (p.version != null) rows += detailRow(text("motionRow.version", "Version"), `v${p.version}`, true);
   if (p.scene_id) rows += detailRow(text("motionRow.scene", "Scene"), p.scene_id, true);
   if (p.note) rows += `<div class="ptool-motion-li">${escapeValue(p.note)}</div>`;
-  return rows;
+  return head + rows;
 }

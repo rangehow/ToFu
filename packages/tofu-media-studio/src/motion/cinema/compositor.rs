@@ -25,8 +25,8 @@ use super::anchor_lock::{
 };
 use super::cadence::{decode_video_frames, load_frame_sequence};
 use super::cutlist::{
-    validate_cutlist, CinemaCutList, CreditWatermarkSpec, CurvedTitleSpec, CutShot, ShotModality,
-    ShotTransition,
+    validate_cutlist, CinemaCutList, CreditWatermarkSpec, CurvedTitleSpec, CutShot, LowerThirdSpec,
+    ShotModality, ShotTransition,
 };
 use super::image_ops::{
     apply_print_grade, compose_grid, draw_label, draw_line, draw_polyline, gaussian_blur_gray,
@@ -34,6 +34,10 @@ use super::image_ops::{
     RgbF32,
 };
 use super::score::{compute_audio_qa, load_audio_file, mix_narration_with_bgm, srt_to_vtt};
+use super::typography::{
+    build_credit_watermark_html, build_curved_title_html, build_lower_third_html,
+    build_subtitle_cue_html, rasterize_html_batch_default, HtmlBatchRasterizer, RgbaLayer,
+};
 use super::vfx::apply_vfx;
 
 struct ShotArcModel {
@@ -370,6 +374,256 @@ fn load_shot_source(
     }
 }
 
+struct PreRenderedOverlays {
+    engine: &'static str,
+    title_layer: Option<RgbaLayer>,
+    credit_layer: Option<RgbaLayer>,
+    lower_thirds: Vec<(LowerThirdSpec, RgbaLayer)>,
+    subtitle_cues: Vec<(f64, f64, RgbaLayer)>,
+}
+
+impl PreRenderedOverlays {
+    fn empty() -> Self {
+        Self {
+            engine: "none",
+            title_layer: None,
+            credit_layer: None,
+            lower_thirds: Vec::new(),
+            subtitle_cues: Vec::new(),
+        }
+    }
+
+    fn has_vector_subtitles(&self) -> bool {
+        !self.subtitle_cues.is_empty()
+    }
+}
+
+fn parse_subtitle_cues_from_file(path: &Path) -> Vec<(f64, f64, String)> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let normalized = raw
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("WEBVTT"))
+        .map(|line| {
+            if line.contains("-->") {
+                line.replace('.', ",")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (entries, _) = crate::motion::srt::parse_srt(&normalized);
+    entries
+        .into_iter()
+        .filter(|e| !e.text.trim().is_empty() && e.end > e.start)
+        .map(|e| (e.start, e.end, e.text.trim().to_owned()))
+        .collect()
+}
+
+fn prebuild_typography_overlays(
+    cutlist: &CinemaCutList,
+    locks: &BTreeMap<String, PlateLockRecord>,
+    subtitle_path: Option<&Path>,
+    rasterizer: Option<HtmlBatchRasterizer<'_>>,
+) -> PreRenderedOverlays {
+    let want_title = cutlist
+        .title_overlay
+        .as_ref()
+        .is_some_and(|t| !t.text.trim().is_empty());
+    let want_credit = cutlist
+        .credit_overlay
+        .as_ref()
+        .is_some_and(|c| !c.text.trim().is_empty());
+    let want_lt = !cutlist.lower_thirds.is_empty();
+    let sub_cues = if cutlist.burn_subtitles {
+        subtitle_path
+            .filter(|p| p.is_file())
+            .map(parse_subtitle_cues_from_file)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let want_subs = !sub_cues.is_empty();
+    if !want_title && !want_credit && !want_lt && !want_subs {
+        return PreRenderedOverlays::empty();
+    }
+
+    let w = cutlist.width.max(64);
+    let h = cutlist.height.max(64);
+    let mut batch: Vec<(String, u32, u32, bool)> = Vec::new();
+    let mut title_idx: Option<usize> = None;
+    let mut credit_idx: Option<usize> = None;
+    let mut lt_indices: Vec<(usize, LowerThirdSpec)> = Vec::new();
+    let mut sub_indices: Vec<(usize, f64, f64)> = Vec::new();
+
+    if let Some(title) = cutlist.title_overlay.as_ref().filter(|_| want_title) {
+        let mut cursor = 0usize;
+        let mut active_shot = cutlist.shots.first();
+        for s in &cutlist.shots {
+            if title.start_frame >= cursor && title.start_frame < cursor + s.frames {
+                active_shot = Some(s);
+                break;
+            }
+            cursor += s.frames;
+        }
+        let arc_model = active_shot.map(|s| {
+            let lock = s
+                .plate_name
+                .as_deref()
+                .and_then(|n| locks.get(n))
+                .or_else(|| locks.get(&s.id));
+            ShotArcModel::from_lock(lock, cutlist, s)
+        });
+        let html = if let Some(am) = &arc_model {
+            let z = active_shot.map(|s| s.zoom_start_scale).unwrap_or(1.0);
+            let arc_fn = |x: f64| am.y_at(x, z, cutlist.target_x);
+            build_curved_title_html(w, h, title, &arc_fn)
+        } else {
+            let flat = |_x: f64| cutlist.target_y * h as f64;
+            build_curved_title_html(w, h, title, &flat)
+        };
+        title_idx = Some(batch.len());
+        batch.push((html, w as u32, h as u32, true));
+    }
+
+    if let Some(credit) = cutlist.credit_overlay.as_ref().filter(|_| want_credit) {
+        let html = build_credit_watermark_html(w, h, credit);
+        credit_idx = Some(batch.len());
+        batch.push((html, w as u32, h as u32, true));
+    }
+
+    for lt in &cutlist.lower_thirds {
+        if lt.title.trim().is_empty() {
+            continue;
+        }
+        let html = build_lower_third_html(w, h, lt);
+        lt_indices.push((batch.len(), lt.clone()));
+        batch.push((html, w as u32, h as u32, true));
+    }
+
+    for (start_s, end_s, text) in &sub_cues {
+        let html = build_subtitle_cue_html(w, h, text);
+        sub_indices.push((batch.len(), *start_s, *end_s));
+        batch.push((html, w as u32, h as u32, true));
+    }
+
+    let rendered = match rasterizer {
+        Some(f) => f(&batch),
+        None => rasterize_html_batch_default(&batch),
+    };
+    let Ok(pngs) = rendered else {
+        return PreRenderedOverlays {
+            engine: "fallback_ascii_bitmap",
+            title_layer: None,
+            credit_layer: None,
+            lower_thirds: Vec::new(),
+            subtitle_cues: Vec::new(),
+        };
+    };
+
+    let title_layer = title_idx
+        .and_then(|i| pngs.get(i))
+        .and_then(|b| RgbaLayer::from_png_bytes(b).ok());
+    let credit_layer = credit_idx
+        .and_then(|i| pngs.get(i))
+        .and_then(|b| RgbaLayer::from_png_bytes(b).ok());
+    let mut lower_thirds = Vec::new();
+    for (i, spec) in lt_indices {
+        if let Some(layer) = pngs.get(i).and_then(|b| RgbaLayer::from_png_bytes(b).ok()) {
+            lower_thirds.push((spec, layer));
+        }
+    }
+    let mut subtitle_cues = Vec::new();
+    for (i, s, e) in sub_indices {
+        if let Some(layer) = pngs.get(i).and_then(|b| RgbaLayer::from_png_bytes(b).ok()) {
+            subtitle_cues.push((s, e, layer));
+        }
+    }
+
+    PreRenderedOverlays {
+        engine: "chromium_truetype_vector",
+        title_layer,
+        credit_layer,
+        lower_thirds,
+        subtitle_cues,
+    }
+}
+
+fn apply_prerendered_overlays(
+    frame: &mut RgbF32,
+    cutlist: &CinemaCutList,
+    arc_model: &ShotArcModel,
+    zoom_scale: f64,
+    global_idx: usize,
+    overlays: &PreRenderedOverlays,
+) {
+    if let Some(title) = &cutlist.title_overlay {
+        if global_idx >= title.start_frame && global_idx < title.end_frame {
+            if let Some(layer) = &overlays.title_layer {
+                let fade_frames = 6usize.min((title.end_frame - title.start_frame) / 4);
+                let in_a = if fade_frames > 0 && global_idx - title.start_frame < fade_frames {
+                    (global_idx - title.start_frame + 1) as f32 / (fade_frames + 1) as f32
+                } else {
+                    1.0
+                };
+                let out_a = if fade_frames > 0 && title.end_frame - 1 - global_idx < fade_frames {
+                    (title.end_frame - global_idx) as f32 / (fade_frames + 1) as f32
+                } else {
+                    1.0
+                };
+                layer.composite_onto(frame, in_a.min(out_a));
+            } else {
+                let arc_fn = |x: f64| arc_model.y_at(x, zoom_scale, cutlist.target_x);
+                overlay_curved_title(frame, title, &arc_fn);
+            }
+        }
+    }
+
+    for (lt, layer) in &overlays.lower_thirds {
+        if global_idx >= lt.start_frame && global_idx < lt.end_frame {
+            let span = lt.end_frame.saturating_sub(lt.start_frame).max(1);
+            let fade = 8usize.min(span / 4);
+            let in_a = if fade > 0 && global_idx - lt.start_frame < fade {
+                (global_idx - lt.start_frame + 1) as f32 / (fade + 1) as f32
+            } else {
+                1.0
+            };
+            let out_a = if fade > 0 && lt.end_frame - 1 - global_idx < fade {
+                (lt.end_frame - global_idx) as f32 / (fade + 1) as f32
+            } else {
+                1.0
+            };
+            layer.composite_onto(frame, in_a.min(out_a));
+        }
+    }
+
+    if !overlays.subtitle_cues.is_empty() {
+        let t_s = global_idx as f64 / cutlist.fps.max(1.0);
+        for (start_s, end_s, layer) in &overlays.subtitle_cues {
+            if t_s >= *start_s && t_s <= *end_s {
+                layer.composite_onto(frame, 1.0);
+                break;
+            }
+        }
+    }
+
+    if let Some(credit) = &cutlist.credit_overlay {
+        if global_idx >= credit.fade_in_start_frame && !credit.text.is_empty() {
+            let elapsed = global_idx - credit.fade_in_start_frame;
+            let t = (elapsed as f32 / credit.fade_in_frames.max(1) as f32).clamp(0.0, 1.0);
+            let alpha = t * credit.opacity.clamp(0.0, 1.0);
+            if let Some(layer) = &overlays.credit_layer {
+                layer.composite_onto(frame, alpha);
+            } else {
+                overlay_credit_watermark(frame, credit, global_idx);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_single_shot_frame(
     source: &LoadedShotSource,
     shot: &CutShot,
@@ -378,6 +632,7 @@ fn render_single_shot_frame(
     cutlist: &CinemaCutList,
     arc_model: &ShotArcModel,
     has_lock: bool,
+    overlays: &PreRenderedOverlays,
 ) -> RgbF32 {
     let w = cutlist.width;
     let h = cutlist.height;
@@ -447,16 +702,9 @@ fn render_single_shot_frame(
         frame = apply_print_grade(&frame, cutlist.grade.soften, cutlist.grade.chroma_scale);
     }
 
-    if let Some(title) = &cutlist.title_overlay {
-        if global_idx >= title.start_frame && global_idx < title.end_frame {
-            let arc_fn = |x: f64| arc_model.y_at(x, zoom_scale, cutlist.target_x);
-            overlay_curved_title(&mut frame, title, &arc_fn);
-        }
-    }
-
-    if let Some(credit) = &cutlist.credit_overlay {
-        overlay_credit_watermark(&mut frame, credit, global_idx);
-    }
+    apply_prerendered_overlays(
+        &mut frame, cutlist, arc_model, zoom_scale, global_idx, overlays,
+    );
 
     frame
 }
@@ -581,6 +829,13 @@ pub fn render_cutlist_frames(
         ));
     }
 
+    let resolved_sub = cutlist
+        .subtitle_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| resolve_rel(base_dir, s));
+    let overlays = prebuild_typography_overlays(cutlist, locks, resolved_sub.as_deref(), None);
+
     let mut all_frames = Vec::with_capacity(cutlist.total_frames());
     let mut sheet_tiles = Vec::with_capacity(cutlist.shots.len());
     let mut global_idx = 0usize;
@@ -607,6 +862,7 @@ pub fn render_cutlist_frames(
                 cutlist,
                 &arc_model,
                 lock_rec.is_some(),
+                &overlays,
             );
             let frame = apply_shot_transition(raw_frame, prev_tail_frame.as_ref(), shot, local_idx);
             if sheet_out.is_some() && local_idx == mid_local {
@@ -644,6 +900,7 @@ pub fn render_cutlist_frames(
         "duration_s": (all_frames.len() as f64 / cutlist.fps.max(1.0) * 1000.0).round() / 1000.0,
         "cut_frames": cutlist.cut_frames(),
         "cut_timestamps_s": cutlist.cut_timestamps_s(),
+        "typography_engine": overlays.engine,
         "sheet_path": sheet_out.map(|p| p.to_string_lossy().into_owned()),
     });
     Ok((all_frames, receipt))
@@ -813,6 +1070,25 @@ pub fn render_cutlist_video(
     sheet_out: Option<&Path>,
     crf: u8,
 ) -> io::Result<Value> {
+    render_cutlist_video_with_rasterizer(
+        ffmpeg, cutlist, locks, base_dir, out_mp4, sheet_out, crf, None,
+    )
+}
+
+/// Same as [`render_cutlist_video`] with an optional caller-supplied batch HTML rasterizer
+/// (e.g. `tofu-browser::pdf_print::capture_html_batch`) for network-isolated vector titles,
+/// lower-thirds, and CJK+Latin burned-in subtitles.
+#[allow(clippy::too_many_arguments)]
+pub fn render_cutlist_video_with_rasterizer(
+    ffmpeg: &Path,
+    cutlist: &CinemaCutList,
+    locks: &BTreeMap<String, PlateLockRecord>,
+    base_dir: &Path,
+    out_mp4: &Path,
+    sheet_out: Option<&Path>,
+    crf: u8,
+    rasterizer: Option<HtmlBatchRasterizer<'_>>,
+) -> io::Result<Value> {
     let findings = validate_cutlist(cutlist);
     if !findings.is_empty() {
         return Err(io::Error::new(
@@ -881,6 +1157,9 @@ pub fn render_cutlist_video(
         _ => None,
     };
 
+    let overlays =
+        prebuild_typography_overlays(cutlist, locks, resolved_sub.as_deref(), rasterizer);
+
     let size_arg = format!("{}x{}", cutlist.width, cutlist.height);
     let fps_arg = format!("{:.6}", cutlist.fps);
     let dur_arg = format!("{expected_duration_s:.4}");
@@ -894,7 +1173,7 @@ pub fn render_cutlist_video(
         cmd.args(["-i"]).arg(audio);
     }
 
-    if cutlist.burn_subtitles {
+    if cutlist.burn_subtitles && !overlays.has_vector_subtitles() {
         if let Some(sub) = &resolved_sub {
             if sub.is_file() {
                 let escaped = escape_ffmpeg_filter_path(sub);
@@ -966,6 +1245,7 @@ pub fn render_cutlist_video(
                 cutlist,
                 &arc_model,
                 lock_rec.is_some(),
+                &overlays,
             );
             let frame = apply_shot_transition(raw_frame, prev_tail_frame.as_ref(), shot, local_idx);
             if sheet_out.is_some() && local_idx == mid_local {
@@ -1037,6 +1317,7 @@ pub fn render_cutlist_video(
         "av_qa": av_qa,
         "subtitle_vtt_path": companion_vtt.map(|p| p.to_string_lossy().into_owned()),
         "subtitles_burned": cutlist.burn_subtitles && resolved_sub.is_some(),
+        "typography_engine": overlays.engine,
         "sheet_path": sheet_out.map(|p| p.to_string_lossy().into_owned()),
     }))
 }

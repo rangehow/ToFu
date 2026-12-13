@@ -40,6 +40,24 @@ pub const DEFAULT_POLL_S: f64 = 0.05;
 /// and drop their registration guards.
 pub const DEFAULT_SETTLE_GRACE_S: f64 = 1.0;
 
+/// The stop reason the supervisor sends for a planned restart (SIGTERM, the
+/// `--manager-fd` lifecycle pipe closing, or a manager that is already gone).
+///
+/// It is the `server_shutdown` row of `engine::abort`'s closed cause set, not a
+/// new name. A stop carrying it is settled by [`drain_for_planned_restart`],
+/// which stamps [`PLANNED_RESTART`] and counts the loss: a `CancelToken` keeps
+/// the *first* reason it was cancelled with, so cancelling the registry from the
+/// shutdown hook first would stamp every attempt `server_shutdown` and make the
+/// drain's own cancel report `0` newly cancelled — the attempts would still die,
+/// uncounted and unnamed.
+pub const PLANNED_RESTART_STOP: &str = "server_shutdown";
+
+/// True when this stop reason is settled by the planned-restart drain instead of
+/// the shutdown hook's immediate registry cancellation.
+pub fn settles_through_the_drain(reason: &str) -> bool {
+    reason == PLANNED_RESTART_STOP
+}
+
 /// How long one planned restart may spend draining. Copied, never global.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrainBudget {
@@ -189,8 +207,15 @@ pub fn drain_for_planned_restart(
 
     let mut force_settled = 0;
     if timed_out {
+        // Every attempt still registered at the deadline is force-settled by the
+        // planned restart, so count the registry rather than only the tokens this
+        // one cancel newly fired: a token cancelled earlier by any other stop keeps
+        // its first reason, and `cancel_all` would report `0` for it while the work
+        // still died. The count is the loss; the reason is the plan.
+        let at_deadline = registry.active_count();
         // Explicit cause naming the planned restart, never an opaque abort.
-        force_settled = registry.cancel_all(PLANNED_RESTART);
+        registry.cancel_all(PLANNED_RESTART);
+        force_settled = at_deadline;
         let grace_end = Instant::now() + budget.settle_grace;
         remaining = wait_until(|| registry.active_count(), grace_end, budget.poll);
     }
@@ -205,6 +230,46 @@ pub fn drain_for_planned_restart(
         timed_out,
         waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     };
+    registry.record_drain_report(report.to_json());
+    report
+}
+
+/// Settle the attempts a bounded drain could not observe unwinding, through the
+/// drain's own accounting.
+///
+/// `engine::serve` calls this between [`drain_for_planned_restart`] and stopping
+/// the process: the leftovers are the attempts whose registration guards were
+/// still held past the settle grace. They are cancelled with [`PLANNED_RESTART`]
+/// — never the opaque `server_shutdown` stop stamp that no report counts — and
+/// they stay counted in `force_settled` even when an earlier stop already fired
+/// their token (`cancel_all` reports `0` newly cancelled there, which is exactly
+/// how the loss used to disappear). The report is recorded again so the restart
+/// record carries the final `still_running`.
+pub fn settle_leftovers_as_planned_restart(
+    registry: &Arc<ActiveTurnRegistry>,
+    mut report: RestartDrainReport,
+    settle_grace: Duration,
+) -> RestartDrainReport {
+    let started = Instant::now();
+    let registered = registry.active_count();
+    registry.cancel_all(PLANNED_RESTART);
+    let remaining = if registered == 0 {
+        0
+    } else {
+        wait_until(
+            || registry.active_count(),
+            Instant::now() + settle_grace,
+            Duration::from_secs_f64(DEFAULT_POLL_S),
+        )
+    };
+    report.force_settled = report.force_settled.max(registered);
+    report.still_running = remaining;
+    report.settled_quietly = report
+        .running_at_start
+        .saturating_sub(report.force_settled + remaining);
+    report.waited_ms = report
+        .waited_ms
+        .saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     registry.record_drain_report(report.to_json());
     report
 }
@@ -400,6 +465,91 @@ mod tests {
         assert_eq!(report.still_running, 0, "{report:?}");
         assert!(!report.timed_out, "{report:?}");
         assert!(report.quiesced, "{report:?}");
+    }
+
+    /// The drain leftovers are counted and named: an attempt that outlives the
+    /// drain's own settle grace is cancelled with `planned_restart` (never the
+    /// opaque `server_shutdown` stop stamp no report counts), stays counted in
+    /// `forceSettled`, and the restart record is rewritten with the final count.
+    ///
+    /// The same holds when an earlier stop already fired the token: the attempt
+    /// is still counted, because the count is the registry, not the newly-fired
+    /// tokens.
+    #[test]
+    fn drain_leftovers_are_counted_and_stamped_planned_restart() {
+        let registry = ActiveTurnRegistry::new();
+        let cancel = CancelToken::new();
+        let guard = registry
+            .register(registration("task-leftover", &cancel))
+            .unwrap();
+        let budget = DrainBudget::with_max_wait_s(0.05)
+            .with_poll_s(0.01)
+            .with_settle_grace_s(0.01);
+        let report = drain_for_planned_restart(&registry, budget);
+        assert!(report.timed_out, "{report:?}");
+        assert_eq!(
+            report.still_running, 1,
+            "the guard is still held, so the drain could not observe it: {report:?}"
+        );
+        assert_eq!(report.force_settled, 1, "{report:?}");
+
+        let report =
+            settle_leftovers_as_planned_restart(&registry, report, Duration::from_millis(10));
+        assert_eq!(
+            report.force_settled, 1,
+            "counted once, not twice: {report:?}"
+        );
+        assert_eq!(report.still_running, 1, "{report:?}");
+        assert_eq!(report.reason, PLANNED_RESTART);
+        assert_eq!(
+            cancel.reason().as_deref(),
+            Some(PLANNED_RESTART),
+            "the leftover is named by the plan, not by an opaque stop stamp"
+        );
+        let durable = registry.last_drain_report().unwrap();
+        assert_eq!(durable["verdict"], json!("planned"));
+        assert_eq!(durable["cause"], json!(PLANNED_RESTART));
+        assert_eq!(durable["forceSettled"], json!(1));
+        assert_eq!(durable["stillRunning"], json!(1));
+        drop(guard);
+        assert_eq!(registry.active_count(), 0);
+
+        // An earlier stop that already fired the token makes `cancel_all` report
+        // `0` newly cancelled; the attempt is nevertheless counted and named.
+        let earlier = ActiveTurnRegistry::new();
+        let token = CancelToken::new();
+        let held = earlier
+            .register(registration("task-already-stopped", &token))
+            .unwrap();
+        assert_eq!(earlier.cancel_all(PLANNED_RESTART_STOP), 1);
+        let report = drain_for_planned_restart(
+            &earlier,
+            DrainBudget::with_max_wait_s(0.05)
+                .with_poll_s(0.01)
+                .with_settle_grace_s(0.01),
+        );
+        assert_eq!(
+            report.force_settled, 1,
+            "a stop that fired the token first must not hide the loss: {report:?}"
+        );
+        let report =
+            settle_leftovers_as_planned_restart(&earlier, report, Duration::from_millis(10));
+        assert_eq!(report.force_settled, 1, "{report:?}");
+        assert_eq!(report.still_running, 1, "{report:?}");
+        drop(held);
+        assert_eq!(earlier.active_count(), 0);
+    }
+
+    /// Only the planned-restart stop is left to the drain. `engine::serve`'s
+    /// shutdown hook cancels the registry immediately for every other reason, so
+    /// this predicate is what lets the drain be the *first* canceller of a restart
+    /// and therefore the one whose `planned_restart` stamp and count stick.
+    #[test]
+    fn only_the_planned_restart_stop_is_settled_by_the_drain() {
+        assert!(settles_through_the_drain("server_shutdown"));
+        assert!(!settles_through_the_drain(PLANNED_RESTART));
+        assert!(!settles_through_the_drain("worker_lease_lost"));
+        assert!(!settles_through_the_drain("control_shutdown"));
     }
 
     /// The budget is clamped so a restart can never block indefinitely.

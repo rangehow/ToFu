@@ -203,10 +203,55 @@ pub fn restart_quiesce_poll_s() -> f64 {
 /// One observation of the serving worker's live work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RestartTriggerObservation {
-    /// The worker reports no attempt in flight.
+    /// No attempt is in flight in any source that could be observed.
     pub quiet: bool,
-    /// Attempts the worker reports as in flight, when it reports a count.
+    /// Attempts in flight, taken from the largest count any source reported.
     pub in_flight: Option<usize>,
+    /// Attempts the front door reported on `GET /health/quiescence`.
+    pub front_door_in_flight: Option<usize>,
+    /// Attempts the engine itself reported (`activeTurns` on its resident control
+    /// surface).
+    pub engine_in_flight: Option<usize>,
+}
+
+impl RestartTriggerObservation {
+    /// Combine the front door's answer with the engine's own count.
+    ///
+    /// Fail closed: the front door's `quiet` is not the truth when the engine
+    /// still holds attempts. Until now the gate read only the front door, whose
+    /// `/health/quiescence` answers a constant `quiet`/`inFlight=0` and never
+    /// sees the engine's registry, so the restart was released after one 0.1 s
+    /// poll (`outcome=quiet-now inFlightAtStart=0 inFlightAtRelease=0
+    /// waitedS=0.1`) while the engine logged `runningAtStart=8`. A source that
+    /// reports attempts therefore outranks a source that reports none:
+    ///
+    /// * engine > 0 → not quiet, whatever the front door says;
+    /// * engine unavailable → the front door's answer still stands (never held on
+    ///   a guess);
+    /// * no source at all → the caller reports `None`, never a guessed zero.
+    pub fn combine(front_door: Option<(bool, Option<usize>)>, engine: Option<usize>) -> Self {
+        let front_door_in_flight = front_door.and_then(|(_, count)| count);
+        let front_door_quiet = front_door.map(|(quiet, count)| quiet || count == Some(0));
+        let engine_quiet = engine.map(|count| count == 0);
+        let quiet = match (front_door_quiet, engine_quiet) {
+            (Some(front), Some(engine)) => front && engine,
+            (None, Some(engine)) => engine,
+            (Some(front), None) => front,
+            (None, None) => false,
+        };
+        let in_flight = match (front_door_in_flight, engine) {
+            (Some(front), Some(engine)) => Some(front.max(engine)),
+            (Some(front), None) => Some(front),
+            (None, Some(engine)) => Some(engine),
+            (None, None) => None,
+        };
+        Self {
+            quiet,
+            in_flight,
+            front_door_in_flight,
+            engine_in_flight: engine,
+        }
+    }
 }
 
 /// What holding a restart for the worker did, and why. Every field is reported:
@@ -231,6 +276,14 @@ pub struct RestartTriggerDecision {
     pub in_flight_at_start: Option<usize>,
     /// Attempts in flight at the last observation.
     pub in_flight_at_release: Option<usize>,
+    /// The front door's count on the first observation (its blind source).
+    pub front_door_at_start: Option<usize>,
+    /// The engine's own count on the first observation (the source of truth).
+    pub engine_at_start: Option<usize>,
+    /// The front door's count at the last observation.
+    pub front_door_at_release: Option<usize>,
+    /// The engine's own count at the last observation.
+    pub engine_at_release: Option<usize>,
     /// Worker observations made.
     pub probes: usize,
 }
@@ -252,6 +305,10 @@ impl RestartTriggerDecision {
             "maxWaitS": self.max_wait_s,
             "inFlightAtStart": self.in_flight_at_start,
             "inFlightAtRelease": self.in_flight_at_release,
+            "frontDoorAtStart": self.front_door_at_start,
+            "engineAtStart": self.engine_at_start,
+            "frontDoorAtRelease": self.front_door_at_release,
+            "engineAtRelease": self.engine_at_release,
             "probes": self.probes,
             "settlement": "planned_restart",
         })
@@ -259,17 +316,23 @@ impl RestartTriggerDecision {
 
     /// The one-line record written to the supervisor log and the journal.
     pub fn log_line(&self) -> String {
-        let start = match self.in_flight_at_start {
+        let count = |value: Option<usize>| match value {
             Some(count) => count.to_string(),
-            None => "unknown".into(),
-        };
-        let release = match self.in_flight_at_release {
-            Some(count) => count.to_string(),
-            None => "unknown".into(),
+            None => "unknown".to_owned(),
         };
         format!(
-            "cause={} actor={} outcome={} inFlightAtStart={start} inFlightAtRelease={release} waitedS={:.1} maxWaitS={:.1} settlement=planned_restart",
-            self.cause, self.actor, self.outcome, self.waited_s, self.max_wait_s
+            "cause={} actor={} outcome={} frontDoor={} engine={} engineAtRelease={} inFlightAtStart={} inFlightAtRelease={} waitedS={:.1} heldForS={:.1} maxWaitS={:.1} settlement=planned_restart",
+            self.cause,
+            self.actor,
+            self.outcome,
+            count(self.front_door_at_start),
+            count(self.engine_at_start),
+            count(self.engine_at_release),
+            count(self.in_flight_at_start),
+            count(self.in_flight_at_release),
+            self.waited_s,
+            self.waited_s,
+            self.max_wait_s
         )
     }
 }
@@ -308,6 +371,10 @@ where
         },
         in_flight_at_start: None,
         in_flight_at_release: None,
+        front_door_at_start: None,
+        engine_at_start: None,
+        front_door_at_release: None,
+        engine_at_release: None,
         probes: 0,
     };
     if decision.max_wait_s <= 0.0 {
@@ -331,8 +398,12 @@ where
             Some(observation) => {
                 if decision.in_flight_at_start.is_none() {
                     decision.in_flight_at_start = observation.in_flight;
+                    decision.front_door_at_start = observation.front_door_in_flight;
+                    decision.engine_at_start = observation.engine_in_flight;
                 }
                 decision.in_flight_at_release = observation.in_flight;
+                decision.front_door_at_release = observation.front_door_in_flight;
+                decision.engine_at_release = observation.engine_in_flight;
                 if observation.quiet {
                     decision.outcome = if decision.probes == 1 {
                         "quiet-now".into()
@@ -808,7 +879,13 @@ impl Server {
         decision
     }
 
-    /// One observation of the worker's `/health/quiescence` contract.
+    /// One observation of the worker's live attempts, from both sources.
+    ///
+    /// The front door's `/health/quiescence` is asked first, because it is the
+    /// published contract, but it is not the truth: the front host does not see
+    /// the engine's registry and answers a constant. The engine itself is asked
+    /// over its resident control surface ([`crate::engine_control`]), and
+    /// [`RestartTriggerObservation::combine`] fails closed on the engine's count.
     fn observe_worker_live_attempts(
         manager: &Arc<LifecycleManager>,
     ) -> Option<RestartTriggerObservation> {
@@ -816,23 +893,36 @@ impl Server {
         let port = status
             .get("port")
             .and_then(Value::as_u64)
-            .and_then(|port| u16::try_from(port).ok())?;
-        if port == 0 {
+            .and_then(|port| u16::try_from(port).ok())
+            .unwrap_or(0);
+        let front_door = if port == 0 {
+            None
+        } else {
+            probe::get_json(port, "/health/quiescence", 2.0)
+                .ok()
+                .filter(|(code, _)| *code == 200)
+                .map(|(_, payload)| {
+                    let in_flight = ["in_flight", "inFlight", "activeTurns"]
+                        .into_iter()
+                        .find_map(|key| payload.get(key).and_then(Value::as_u64))
+                        .map(|count| usize::try_from(count).unwrap_or(usize::MAX));
+                    let quiet = ["quiet", "quiescent"]
+                        .into_iter()
+                        .find_map(|key| payload.get(key).and_then(Value::as_bool))
+                        .unwrap_or(in_flight == Some(0));
+                    (quiet, in_flight)
+                })
+        };
+        let engine = crate::engine_control::live_attempts(
+            &manager.execution.record(),
+            crate::engine_control::PROBE_TIMEOUT,
+        );
+        if front_door.is_none() && engine.is_none() {
+            // Nothing can be observed: the caller reports `cannot-observe` and
+            // releases, never a guessed quiet.
             return None;
         }
-        let (code, payload) = probe::get_json(port, "/health/quiescence", 2.0).ok()?;
-        if code != 200 {
-            return None;
-        }
-        let in_flight = ["in_flight", "inFlight", "activeTurns"]
-            .into_iter()
-            .find_map(|key| payload.get(key).and_then(Value::as_u64))
-            .map(|count| usize::try_from(count).unwrap_or(usize::MAX));
-        let quiet = ["quiet", "quiescent"]
-            .into_iter()
-            .find_map(|key| payload.get(key).and_then(Value::as_bool))
-            .unwrap_or(in_flight == Some(0));
-        Some(RestartTriggerObservation { quiet, in_flight })
+        Some(RestartTriggerObservation::combine(front_door, engine))
     }
 
     fn reload_candidate_executable(&self, expected_fingerprint: Option<&str>) -> PathBuf {

@@ -997,7 +997,15 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             }
             stop_flag.store(true, Ordering::SeqCst);
             stop_watch.wake();
-            stop_registry.cancel_all(reason);
+            // A planned restart is settled by the drain at the bottom of this
+            // function, which stamps `planned_restart` and counts the loss. A
+            // CancelToken keeps the first reason it was cancelled with, so
+            // cancelling the registry here first would stamp every attempt
+            // `server_shutdown` and make the drain's own cancel report `0` newly
+            // cancelled: the attempts would still die, uncounted and unnamed.
+            if !crate::engine::restart_drain::settles_through_the_drain(reason) {
+                stop_registry.cancel_all(reason);
+            }
             stop_swarms.cancel_all(reason);
             stop_channels.cancel(reason);
             stop_browser.close();
@@ -1440,10 +1448,21 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     // then force-settles the remainder with the explicit `planned_restart`
     // cause, so an in-flight attempt's settlement names the plan instead of
     // reading as an arbitrary cancellation, and the loss is countable.
-    let drain = crate::engine::restart_drain::drain_for_planned_restart(
-        &registry,
-        crate::engine::restart_drain::DrainBudget::from_env(),
-    );
+    let budget = crate::engine::restart_drain::DrainBudget::from_env();
+    let drain = crate::engine::restart_drain::drain_for_planned_restart(&registry, budget);
+    // Attempts whose loops outlived even the drain's settle grace are settled
+    // through the drain's own accounting, not by an opaque `server_shutdown`
+    // cancel: they keep the `planned_restart` name and stay counted in
+    // `forceSettled`, and the recorded report is rewritten with what remains.
+    let drain = if drain.still_running > 0 {
+        crate::engine::restart_drain::settle_leftovers_as_planned_restart(
+            &registry,
+            drain,
+            budget.settle_grace,
+        )
+    } else {
+        drain
+    };
     eprintln!(
         "tofu-engine serve: planned restart drain reason={} quiesced={} runningAtStart={} settledQuietly={} forceSettled={} stillRunning={} timedOut={} waitedMs={}",
         drain.reason,
@@ -1455,11 +1474,6 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         drain.timed_out,
         drain.waited_ms
     );
-    if drain.still_running > 0 {
-        // Bounded drain could not settle these; keep the restart semantics and
-        // record the loss rather than hanging the restart.
-        registry.cancel_all("server_shutdown");
-    }
     handler.swarms.cancel_all("server_shutdown");
     for handle in worker_threads {
         let _ = handle.join();

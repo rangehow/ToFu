@@ -19,10 +19,21 @@ use tofu_manager::http::{
 };
 
 fn observation(quiet: bool, in_flight: usize) -> RestartTriggerObservation {
-    RestartTriggerObservation {
-        quiet,
-        in_flight: Some(in_flight),
-    }
+    // What the gate used to read: the front door only, nothing from the engine.
+    RestartTriggerObservation::combine(Some((quiet, Some(in_flight))), None)
+}
+
+/// The front door's answer and the engine's own count, side by side: the two
+/// sources `observe_worker_live_attempts` combines into one observation.
+fn sources(
+    front_door_quiet: bool,
+    front_door_in_flight: usize,
+    engine_in_flight: Option<usize>,
+) -> RestartTriggerObservation {
+    RestartTriggerObservation::combine(
+        Some((front_door_quiet, Some(front_door_in_flight))),
+        engine_in_flight,
+    )
 }
 
 /// (1) A live in-flight attempt is not discarded: the trigger holds until the
@@ -141,6 +152,86 @@ fn an_idle_worker_restarts_with_a_single_observation() {
     assert_eq!(decision.probes, 1, "{decision:?}");
     assert!(decision.waited_s < 0.05, "{decision:?}");
     assert!(decision.log_line().contains("inFlightAtStart=0"));
+}
+
+/// (4) The gate must read the engine, not the front door. The front door's
+/// `GET /health/quiescence` reported `quiet` with `inFlight: 0` while the engine
+/// held its attempts (manager journal 16:13: `outcome=quiet-now
+/// inFlightAtStart=0 inFlightAtRelease=0 waitedS=0.1` next to the engine's
+/// `runningAtStart=8`), so the restart fired 0.1 s after the request and SIGTERMed
+/// the engine mid-Turn. A front door that claims quiet is never enough on its
+/// own: while the engine reports live attempts the trigger holds, and only a zero
+/// from the engine releases it.
+#[test]
+fn a_blind_front_door_cannot_release_a_restart_the_engine_is_still_working() {
+    let calls = RefCell::new(0usize);
+    let started = Instant::now();
+    let decision = await_restart_quiescence(
+        "release-server",
+        "release-server",
+        10.0,
+        Duration::from_millis(20),
+        || {
+            let mut calls = calls.borrow_mut();
+            *calls += 1;
+            // The front door lies for the whole hold; the engine settles on the
+            // fourth observation.
+            let engine = if *calls < 4 { Some(8) } else { Some(0) };
+            Some(sources(true, 0, engine))
+        },
+    );
+    let elapsed = started.elapsed();
+
+    assert_eq!(decision.outcome, "quiet", "{decision:?}");
+    assert!(
+        decision.deferred,
+        "the engine's attempts held it: {decision:?}"
+    );
+    assert_eq!(
+        decision.in_flight_at_start,
+        Some(8),
+        "the engine's count, not the front door's zero: {decision:?}"
+    );
+    assert_eq!(decision.front_door_at_start, Some(0), "{decision:?}");
+    assert_eq!(decision.engine_at_start, Some(8), "{decision:?}");
+    assert_eq!(decision.engine_at_release, Some(0), "{decision:?}");
+    assert_eq!(decision.probes, 4, "{decision:?}");
+    assert!(elapsed >= Duration::from_millis(45), "{elapsed:?}");
+    assert!(decision.proceeds(), "a held restart still restarts");
+
+    // The record names which source said what, so the next audit does not have to
+    // infer it from a journal line.
+    let record = decision.to_json();
+    assert_eq!(record["frontDoorAtStart"], 0);
+    assert_eq!(record["engineAtStart"], 8);
+    let line = decision.log_line();
+    assert!(line.contains("frontDoor=0"), "{line}");
+    assert!(line.contains("engine=8"), "{line}");
+    assert!(line.contains("inFlightAtStart=8"), "{line}");
+    assert!(line.contains("settlement=planned_restart"), "{line}");
+}
+
+/// (5) Fail closed at the deadline too: the front door's quiet never turns an
+/// engine that is still working into a clean release — the trigger reports
+/// `deadline` with the engine's count, and the restart proceeds.
+#[test]
+fn a_deadline_release_reports_the_engine_count_not_the_front_door_zero() {
+    let decision = await_restart_quiescence(
+        "release-server",
+        "release-server",
+        0.15,
+        Duration::from_millis(20),
+        || Some(sources(true, 0, Some(3))),
+    );
+
+    assert_eq!(decision.outcome, "deadline", "{decision:?}");
+    assert_eq!(decision.in_flight_at_release, Some(3), "{decision:?}");
+    assert_eq!(decision.front_door_at_release, Some(0), "{decision:?}");
+    assert_eq!(decision.engine_at_release, Some(3), "{decision:?}");
+    assert!(decision.proceeds(), "{decision:?}");
+    let line = decision.log_line();
+    assert!(line.contains("engineAtRelease=3"), "{line}");
+    assert!(line.contains("inFlightAtRelease=3"), "{line}");
 }
 
 /// (3c) The owner override restores the unconditional restart exactly.

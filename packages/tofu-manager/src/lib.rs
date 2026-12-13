@@ -22,6 +22,7 @@ pub mod certification;
 pub mod child;
 pub mod datapaths;
 pub mod deploy_receipt;
+pub mod engine_control;
 pub mod envpolicy;
 pub mod execution_plan;
 pub mod fingerprint;

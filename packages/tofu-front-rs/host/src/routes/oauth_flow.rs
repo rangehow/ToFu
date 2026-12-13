@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tofu_oauth::accounts::{accounts_complete_oauth, ACCOUNT_FIELD};
+use tofu_oauth::accounts::{accounts_bind_local_cli, accounts_complete_oauth, ACCOUNT_FIELD};
 use tofu_oauth::cloaking::{codex_tier_models, managed_specs_json};
 use tofu_oauth::codex_native::{
     codex_read_file_login, codex_shared_validate_reference, validate_native_codex_source,
@@ -689,6 +689,7 @@ pub(crate) async fn reuse_local_codex_login(
         "codex",
         &snapshot,
         "local_codex",
+        "local_cli",
         None,
         false,
     )
@@ -1049,6 +1050,7 @@ pub(crate) async fn persist_exchanged_token(
         provider,
         &record,
         "tofu",
+        "browser",
         account_id_override,
         reauth,
     )
@@ -1172,6 +1174,7 @@ pub(crate) async fn sync_oauth_provider_in_routing(
     provider: &str,
     token_data: &Value,
     credential_source: &str,
+    account_method: &str,
     account_id_override: Option<&str>,
     reauth: bool,
 ) -> (bool, Vec<String>) {
@@ -1184,6 +1187,7 @@ pub(crate) async fn sync_oauth_provider_in_routing(
         provider,
         token_data,
         credential_source,
+        account_method,
         account_id_override,
         reauth,
     )
@@ -1200,6 +1204,7 @@ pub(crate) async fn sync_oauth_provider_with_store(
     provider: &str,
     token_data: &Value,
     credential_source: &str,
+    account_method: &str,
     account_id_override: Option<&str>,
     reauth: bool,
 ) -> (bool, Vec<String>) {
@@ -1582,6 +1587,10 @@ pub(crate) async fn sync_oauth_provider_with_store(
             .await;
 
     // 8. Record/update `subscription_accounts` row when a verified subject is available.
+    //    `tofu-db` enforces strict invariants on `subscription_accounts`:
+    //    - `method == "local_cli"` must have empty `secret_reference` and `credential_id`.
+    //    - `method` in `{"browser", "device"}` must carry an `oauth_*` `secret_reference`
+    //      that already exists in `model_routing.secret`.
     let subject = token_data
         .get("account_id")
         .and_then(Value::as_str)
@@ -1599,50 +1608,88 @@ pub(crate) async fn sync_oauth_provider_with_store(
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let fp = account_fingerprint(subject);
-        let existing_for_subject = existing_rows.iter().find(|r| {
-            r.get("provider").and_then(Value::as_str) == Some(provider)
-                && r.get("subject_fingerprint").and_then(Value::as_str) == Some(fp.as_str())
-        });
-        let (effective_reauth, aid) = if let Some(aid) = account_id_override {
-            (reauth, aid.to_owned())
-        } else if let Some(row) = existing_for_subject {
-            (true, row["account_id"].as_str().unwrap_or("").to_owned())
-        } else {
-            (
-                false,
-                format!(
-                    "oa_{}",
-                    random_hex(16)
-                        .unwrap_or_else(|_| "00000000000000000000000000000001".to_owned())
-                ),
-            )
-        };
-        let expires_at = token_data.get("expire").cloned().unwrap_or(Value::Null);
-        if let Ok(mut updated_rows) = accounts_complete_oauth(
-            &existing_rows,
-            provider,
-            &aid,
-            effective_reauth,
-            "oauth",
-            subject,
-            &expires_at,
-            &secret_ref,
-        ) {
-            // Ensure at least one default account exists for this provider.
-            let has_default = updated_rows.iter().any(|r| {
-                r.get("provider").and_then(Value::as_str) == Some(provider)
-                    && r.get("is_default") == Some(&Value::Bool(true))
-            });
-            if !has_default {
-                if let Some(row) = updated_rows.iter_mut().find(|r| {
-                    r.get("provider").and_then(Value::as_str) == Some(provider)
-                        && r.get("account_id").and_then(Value::as_str) == Some(aid.as_str())
-                }) {
-                    row["is_default"] = json!(true);
+        if credential_source == "local_codex" || account_method == "local_cli" {
+            let verified_at = token_data
+                .get("expire")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or_else(now_seconds);
+            if let Ok(bound) =
+                accounts_bind_local_cli(&existing_rows, provider, subject, verified_at)
+            {
+                if let Some(updated_rows) = bound.get("rows").and_then(Value::as_array).cloned() {
+                    doc_obj.insert(ACCOUNT_FIELD.to_owned(), Value::Array(updated_rows));
                 }
             }
-            doc_obj.insert(ACCOUNT_FIELD.to_owned(), Value::Array(updated_rows));
+        } else {
+            let normalized_method = match account_method {
+                "device" => "device",
+                _ => "browser",
+            };
+            let fp = account_fingerprint(subject);
+            let existing_for_subject = existing_rows.iter().find(|r| {
+                r.get("provider").and_then(Value::as_str) == Some(provider)
+                    && r.get("subject_fingerprint").and_then(Value::as_str) == Some(fp.as_str())
+            });
+            let (effective_reauth, aid) = if let Some(aid) = account_id_override {
+                (reauth, aid.to_owned())
+            } else if let Some(row) = existing_for_subject {
+                (true, row["account_id"].as_str().unwrap_or("").to_owned())
+            } else {
+                (
+                    false,
+                    format!(
+                        "oa_{}",
+                        random_hex(16)
+                            .unwrap_or_else(|_| "00000000000000000000000000000001".to_owned())
+                    ),
+                )
+            };
+            let account_secret_ref = format!("oauth_account_{aid}");
+            let account_secret_ok = seal_and_put_secret_with_store(
+                store,
+                config_dir,
+                owner,
+                tenant_id,
+                &account_secret_ref,
+                &envelope,
+            )
+            .await
+            .is_ok();
+            if account_secret_ok {
+                let expires_at = token_data.get("expire").cloned().unwrap_or(Value::Null);
+                if let Ok(mut updated_rows) = accounts_complete_oauth(
+                    &existing_rows,
+                    provider,
+                    &aid,
+                    effective_reauth,
+                    normalized_method,
+                    subject,
+                    &expires_at,
+                    &account_secret_ref,
+                ) {
+                    if let Some(row) = updated_rows.iter_mut().find(|r| {
+                        r.get("provider").and_then(Value::as_str) == Some(provider)
+                            && r.get("account_id").and_then(Value::as_str) == Some(aid.as_str())
+                    }) {
+                        row["method"] = json!(normalized_method);
+                    }
+                    // Ensure at least one default account exists for this provider.
+                    let has_default = updated_rows.iter().any(|r| {
+                        r.get("provider").and_then(Value::as_str) == Some(provider)
+                            && r.get("is_default") == Some(&Value::Bool(true))
+                    });
+                    if !has_default {
+                        if let Some(row) = updated_rows.iter_mut().find(|r| {
+                            r.get("provider").and_then(Value::as_str) == Some(provider)
+                                && r.get("account_id").and_then(Value::as_str) == Some(aid.as_str())
+                        }) {
+                            row["is_default"] = json!(true);
+                        }
+                    }
+                    doc_obj.insert(ACCOUNT_FIELD.to_owned(), Value::Array(updated_rows));
+                }
+            }
         }
     }
 
@@ -1655,26 +1702,33 @@ pub(crate) async fn sync_oauth_provider_with_store(
     commit.insert("updated_at".to_owned(), json!(now_seconds()));
     commit.insert("document".to_owned(), doc);
     let suffix = random_hex(12).unwrap_or_else(|_| "0".to_owned());
-    if store
+    match store
         .command(
             "model_routing.commit",
             commit,
             Some(format!("oauth.provision.{provider}:{owner}:{suffix}")),
         )
         .await
-        .is_ok()
     {
-        if let Some(hub) = push_hub {
-            let rev = now_millis();
-            let text = format!(
-                "{{\"type\":\"model_routing.changed\",\"userId\":{owner},\"rev\":{rev},\"channel\":\"notify\",\"taskId\":\"__model_routing__\"}}"
-            );
-            hub.deliver(
-                "notify",
-                "__model_routing__",
-                &owner.to_string(),
-                None,
-                Arc::from(text),
+        Ok(_) => {
+            if let Some(hub) = push_hub {
+                let rev = now_millis();
+                let text = format!(
+                    "{{\"type\":\"model_routing.changed\",\"userId\":{owner},\"rev\":{rev},\"channel\":\"notify\",\"taskId\":\"__model_routing__\"}}"
+                );
+                hub.deliver(
+                    "notify",
+                    "__model_routing__",
+                    &owner.to_string(),
+                    None,
+                    Arc::from(text),
+                );
+            }
+        }
+        Err(err) => {
+            eprintln!(
+                "tofu-front-host oauth_flow: model_routing.commit failed for {provider} (owner={owner}): {}: {}",
+                err.code, err.message
             );
         }
     }

@@ -5454,4 +5454,46 @@ async fn oauth_codex_browser_pkce_flow_and_browser_store_token_provision_model_r
     assert_eq!(stored.status, 200, "{}", stored.text());
     assert_eq!(stored.json()["stored"], true);
     assert_eq!(stored.json()["provider_ready"], true);
+
+    // 5. Verify committed model_routing satisfies tofu-db subscription_accounts
+    //    invariants (`method == "browser"`, `secret_reference` starts with `oauth_`,
+    //    and `responses_profile == "codex"` on the Codex connection).
+    let committed_row = store
+        .model_routing
+        .lock()
+        .unwrap()
+        .get(&1)
+        .cloned()
+        .expect("model_routing document must have been committed");
+    let committed_doc = &committed_row["document"];
+    let codex_conn = committed_doc["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["base_url"] == "https://chatgpt.com/backend-api/codex")
+        .expect("oauth_codex connection");
+    assert_eq!(codex_conn["responses_profile"], "codex");
+    let accounts = committed_doc["subscription_accounts"]
+        .as_array()
+        .expect("subscription_accounts array");
+    let codex_acct = accounts
+        .iter()
+        .find(|a| a["provider"] == "codex")
+        .expect("codex subscription account row");
+    assert_eq!(codex_acct["method"], "browser");
+    let acct_secret_ref = codex_acct["secret_reference"]
+        .as_str()
+        .expect("secret_reference");
+    assert!(
+        acct_secret_ref.starts_with("oauth_"),
+        "tofu-db requires browser OAuth account secret_reference to start with oauth_, got: {acct_secret_ref}"
+    );
+    assert!(
+        store.model_routing_secrets.lock().unwrap().contains_key(&(
+            1,
+            String::new(),
+            acct_secret_ref.to_owned()
+        )),
+        "sealed secret {acct_secret_ref} must exist before model_routing.commit"
+    );
 }

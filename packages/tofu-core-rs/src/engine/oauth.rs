@@ -399,6 +399,64 @@ impl OAuthRefreshTransport for RustlsOAuthRefreshTransport {
     }
 }
 
+/// Route-aware OAuth refresh transport backed by the shared `OutboundRouteService`
+/// (`docs/NETWORK.md`) with subscription scope so refresh exchanges traverse the
+/// same admitted proxy/direct routes as model calls.
+pub struct RoutedOAuthRefreshTransport {
+    pub web_config: WebToolConfig,
+    pub owner_id: u64,
+    pub route_service: Arc<tofu_core_utils::network_auth::route_service::OutboundRouteService>,
+}
+
+impl OAuthRefreshTransport for RoutedOAuthRefreshTransport {
+    fn post_refresh(
+        &self,
+        url: &str,
+        content_type: &str,
+        body: &[u8],
+        identity_headers: &[(String, String)],
+    ) -> Result<OAuthHttpResponse, String> {
+        let mut headers = vec![
+            ("Content-Type".to_owned(), content_type.to_owned()),
+            ("Accept".to_owned(), "application/json".to_owned()),
+        ];
+        headers.extend_from_slice(identity_headers);
+        let mut config = self.web_config.clone();
+        if config.proxy_url.is_none() {
+            if let Ok(Value::Array(candidates)) = self.route_service.dispatch(
+                self.owner_id,
+                "network.route_candidates",
+                &json!({"url": url, "scope": "subscription"}),
+            ) {
+                if let Some(proxy_url) = candidates.into_iter().find_map(|entry| {
+                    let raw = entry.get("proxy_url").and_then(Value::as_str)?;
+                    if raw.starts_with("http://") {
+                        Some(raw.to_owned())
+                    } else {
+                        None
+                    }
+                }) {
+                    config.proxy_url = Some(proxy_url);
+                }
+            }
+        }
+        let resp = http_fetch(
+            &config,
+            "POST",
+            url,
+            &headers,
+            Some(body),
+            false,
+            &CancelToken::new(),
+        )
+        .map_err(|err| err.to_string())?;
+        Ok(OAuthHttpResponse {
+            status: resp.status,
+            body: String::from_utf8_lossy(&resp.body).into_owned(),
+        })
+    }
+}
+
 /// Storage persistence port for reading/updating Fernet-sealed OAuth secrets.
 pub trait OAuthSecretStore: Send + Sync {
     fn read_ciphertext(

@@ -278,11 +278,11 @@ fn running_debug_manager() -> (std::process::Child, u16, Value) {
     while Instant::now() < deadline {
         if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut request = format!(
+            let request = format!(
                 "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
             )
             .into_bytes();
-            let _ = stream.write_all(&mut request);
+            let _ = stream.write_all(&request);
             let mut reply = String::new();
             let _ = stream.read_to_string(&mut reply);
             if let Some(body) = reply.split("\r\n\r\n").nth(1) {

@@ -764,23 +764,27 @@ pub(crate) fn apply_child_work_process_isolation() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Send `signal` to an isolated child process group (`-pgid`) we spawned.
+#[cfg(unix)]
+pub(super) fn signal_process_group(pgid: libc::pid_t, signal: libc::c_int) {
+    if pgid > 0 {
+        // SAFETY: sending a termination signal to the isolated session/process group we spawned.
+        unsafe { libc::kill(-pgid, signal) };
+    }
+}
+
 /// Signal the child's entire process group (`-pgid`) and reap cleanly.
 #[cfg(unix)]
 pub(super) fn reap_process_group(
     child: &mut Child,
     pgid: libc::pid_t,
 ) -> std::io::Result<std::process::ExitStatus> {
-    if pgid > 0 {
-        // SAFETY: sending SIGTERM to the isolated session/process group we spawned.
-        unsafe { libc::kill(-pgid, libc::SIGTERM) };
-    }
+    signal_process_group(pgid, libc::SIGTERM);
     let grace_deadline = Instant::now() + Duration::from_millis(REAP_GRACE_MS);
     loop {
         if let Some(status) = child.try_wait()? {
             // Ensure no lingering background member in the process group survives.
-            if pgid > 0 {
-                unsafe { libc::kill(-pgid, libc::SIGKILL) };
-            }
+            signal_process_group(pgid, libc::SIGKILL);
             return Ok(status);
         }
         if Instant::now() >= grace_deadline {
@@ -788,10 +792,7 @@ pub(super) fn reap_process_group(
         }
         thread::sleep(Duration::from_millis(COMMAND_POLL_MS));
     }
-    if pgid > 0 {
-        // SAFETY: force-kill the entire isolated process group after grace expiry.
-        unsafe { libc::kill(-pgid, libc::SIGKILL) };
-    }
+    signal_process_group(pgid, libc::SIGKILL);
     let _ = child.kill();
     child.wait()
 }

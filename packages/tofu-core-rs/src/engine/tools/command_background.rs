@@ -1,7 +1,7 @@
 //! Explicit local detachment and publication to the owner's saved conversation.
 
 use std::process::{Child, ExitStatus};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -996,16 +996,84 @@ impl Completion {
         }
     }
 
-    pub(in crate::engine) fn wait_for_exit(&self, child: &mut Child) -> (Option<ExitStatus>, bool) {
+    pub(in crate::engine) fn wait_for_exit(&self, mut child: Child) -> (Option<ExitStatus>, bool) {
         let Some(deadline) = self.deadline else {
             return (child.wait().ok(), false);
         };
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return (Some(status), false),
-                Ok(None) if Instant::now() >= deadline => return (terminate(child).ok(), true),
-                Ok(None) => thread::sleep(Duration::from_millis(10)),
-                Err(_) => return (terminate(child).ok(), false),
+        if let Ok(Some(status)) = child.try_wait() {
+            return (Some(status), false);
+        }
+        #[cfg(unix)]
+        {
+            let pgid = child.id() as libc::pid_t;
+            let exit_signal = Arc::new((
+                Mutex::new(None::<std::io::Result<ExitStatus>>),
+                Condvar::new(),
+            ));
+            let waiter_signal = Arc::clone(&exit_signal);
+            let waiter = thread::spawn(move || {
+                let res = child.wait();
+                let (lock, cv) = &*waiter_signal;
+                let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *slot = Some(res);
+                cv.notify_all();
+            });
+            let (lock, cv) = &*exit_signal;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.is_none() {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (next, _) = cv
+                    .wait_timeout(guard, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next;
+            }
+            if let Some(res) = guard.take() {
+                drop(guard);
+                let _ = waiter.join();
+                return (res.ok(), false);
+            }
+            // Deadline reached while child remains unreaped inside `waiter` (reserving its pgid):
+            // signal SIGTERM, wait event-driven up to REAP_GRACE_MS, then SIGKILL.
+            super::command::signal_process_group(pgid, libc::SIGTERM);
+            let grace_deadline =
+                Instant::now() + Duration::from_millis(super::command::REAP_GRACE_MS);
+            while guard.is_none() {
+                let now = Instant::now();
+                if now >= grace_deadline {
+                    break;
+                }
+                let (next, _) = cv
+                    .wait_timeout(guard, grace_deadline.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next;
+            }
+            super::command::signal_process_group(pgid, libc::SIGKILL);
+            while guard.is_none() {
+                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            let res = guard.take();
+            drop(guard);
+            let _ = waiter.join();
+            (res.and_then(Result::ok), true)
+        }
+        #[cfg(not(unix))]
+        {
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => return (Some(status), false),
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        return (child.wait().ok(), true);
+                    }
+                    Ok(None) => thread::sleep(Duration::from_millis(10)),
+                    Err(_) => {
+                        let _ = child.kill();
+                        return (child.wait().ok(), false);
+                    }
+                }
             }
         }
     }

@@ -281,6 +281,11 @@ pub trait ToolPort: Send + Sync {
         Vec::new()
     }
 
+    /// Notify the tool host that conversation context has been compacted (epoch
+    /// advanced) so any epoch-scoped deduplication caches (e.g. fresh-unchanged
+    /// `read_file` receipts) invalidate automatically.
+    fn on_context_compacted(&self) {}
+
     /// Take any non-model dual-channel evidence metadata (structured `results`
     /// rows and/or updated Turn `evidenceLedger` snapshot) emitted by the just-settled
     /// tool call. Kept strictly out of LLM message history.
@@ -289,6 +294,38 @@ pub trait ToolPort: Send + Sync {
         _tool_call_id: &str,
     ) -> Option<super::evidence_ledger::ToolEvidenceDelta> {
         None
+    }
+}
+
+/// Decision returned by [`HarnessHook::before_tool`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookDecision {
+    /// Proceed with effect planning and execution.
+    Continue,
+    /// Refuse the tool call cleanly before effect entry with a model-visible reason.
+    Refuse { reason: String },
+}
+
+/// First-class composable lifecycle hook seam executed inside [`super::session`]
+/// without duplicating loop logic. Attach via
+/// [`super::session::RuntimeOptions::with_hook`].
+pub trait HarnessHook: Send + Sync {
+    /// Invoked immediately before a tool call enters effect planning/execution.
+    fn before_tool(&self, _round: u32, _call: &ToolCall) -> HookDecision {
+        HookDecision::Continue
+    }
+
+    /// Invoked after a tool call settles with its final redacted result.
+    fn after_tool(&self, _round: u32, _call: &ToolCall, _result: &str, _is_error: bool) {}
+
+    /// Invoked when an accepted model round finishes (either final answer or after its tool batch).
+    fn on_round_complete(
+        &self,
+        _round: u32,
+        _model: &str,
+        _tool_call_count: usize,
+        _finish_reason: &str,
+    ) {
     }
 }
 

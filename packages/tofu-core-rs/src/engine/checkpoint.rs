@@ -139,37 +139,45 @@ pub struct Rewound {
     pub dropped_call_ids: Vec<String>,
 }
 
+/// Return the prefix length of `messages` ending at the last protocol-valid
+/// boundary without cloning any [`Message`].
+pub fn rewind_len<M: std::borrow::Borrow<Message>>(messages: &[M]) -> Option<usize> {
+    if !has_open_tool_batch(messages) {
+        return Some(messages.len());
+    }
+    let &(start, end) = tool_round_spans(messages).last()?;
+    if end != messages.len() {
+        return None;
+    }
+    if has_open_tool_batch(&messages[..start]) {
+        return None;
+    }
+    Some(start)
+}
+
 /// The message part of `_closed_working_view`: rewind to the last
 /// protocol-valid boundary (the user message or the last complete tool
 /// result). A trailing unfinished batch and its partial results are dropped;
 /// nothing is appended. `None` when no such boundary exists (an open batch
 /// that is not the last span, or one left open after the rewind).
 pub fn rewind<M: std::borrow::Borrow<Message>>(messages: &[M]) -> Option<Rewound> {
-    if !has_open_tool_batch(messages) {
-        return Some(Rewound {
-            messages: messages.iter().map(|m| m.borrow().clone()).collect(),
-            dropped_call_ids: Vec::new(),
-        });
-    }
-    let &(start, end) = tool_round_spans(messages).last()?;
-    if end != messages.len() {
-        return None;
-    }
-    let view: Vec<Message> = messages[..start]
-        .iter()
-        .map(|m| m.borrow().clone())
-        .collect();
-    if has_open_tool_batch(&view) {
-        return None;
-    }
-    Some(Rewound {
-        messages: view,
-        dropped_call_ids: messages[start]
+    let prefix_len = rewind_len(messages)?;
+    let dropped_call_ids = if prefix_len < messages.len() {
+        messages[prefix_len]
             .borrow()
             .tool_calls
             .iter()
             .map(|call| call.id.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Some(Rewound {
+        messages: messages[..prefix_len]
+            .iter()
+            .map(|m| m.borrow().clone())
             .collect(),
+        dropped_call_ids,
     })
 }
 
@@ -308,20 +316,22 @@ pub fn build_checkpoint<M: std::borrow::Borrow<Message>>(
         }
         messages = &messages[..start];
     }
-    let view = rewind(messages)
-        .ok_or(NotSaved::NoProtocolBoundary)?
-        .messages;
+    let prefix_len = rewind_len(messages).ok_or(NotSaved::NoProtocolBoundary)?;
+    let view = &messages[..prefix_len];
     if view.is_empty() || view.len() > MAX_CHECKPOINT_MESSAGES {
         return Err(NotSaved::MessageCountOutOfBounds);
     }
-    let post_messages = Value::Array(view.iter().map(message_json).collect());
+    let post_messages = Value::Array(view.iter().map(|m| message_json(m.borrow())).collect());
     if byte_len_spaced(&post_messages) > MAX_CHECKPOINT_VIEW_BYTES {
         return Err(NotSaved::OverContinuationBytes);
     }
     if input.unverified_inbox_delivery || input.turn_id.is_empty() {
         return Err(NotSaved::NoResumeWitness);
     }
-    let held_rounds = view.iter().filter(|m| m.role == Role::Tool).count();
+    let held_rounds = view
+        .iter()
+        .filter(|m| m.borrow().role == Role::Tool)
+        .count();
     Ok(json!({
         "status": "completed",
         "implementation": CHECKPOINT_IMPLEMENTATION,

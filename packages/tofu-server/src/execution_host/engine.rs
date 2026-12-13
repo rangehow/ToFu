@@ -199,6 +199,7 @@ impl SessionLauncher for CoreSessionLauncher {
             approval_gate: None,
             ledger,
             require_action_on_open_work,
+            ..Default::default()
         };
         let mut messages = task.messages.clone();
         self.factory.enrich_messages(task, &mut messages);

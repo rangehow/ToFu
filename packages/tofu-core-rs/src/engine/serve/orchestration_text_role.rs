@@ -303,6 +303,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
                         };
                         let runtime = RuntimeOptions {
                             emit_round_usage: true,
+                            capture_trace: false,
                             ..Default::default()
                         };
                         let outcome = run_with_runtime(

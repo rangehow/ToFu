@@ -62,12 +62,12 @@
   - **Action**: Split into cohesive semantic submodules (`mod.rs`, `turn_creation.rs`, `execute_plan.rs`, `file_changes.rs`, `guidance_resume.rs`, `attempt_dispatch.rs`, `tests.rs`) with all public functions re-exported from `command_policy`.
   - **Verify**: `cargo test --locked --offline -p tofu-conversation-sync && make architecture-check`
 
-- [ ] **[IN_PROGRESS] P1-05: Decompose `packages/tofu-harness-index/src/vector.rs` (3,138 LOC, L0)**
+- [x] **[DONE] `4c5da8148` P1-05: Decompose `packages/tofu-harness-index/src/vector.rs` (3,127 LOC -> 7 modules <=731 LOC, L0)**
   - **Target**: `packages/tofu-harness-index/src/vector/`
   - **Action**: Split into cohesive semantic submodules (`mod.rs`, `metrics.rs`, `quantization.rs`, `codec.rs`, `hnsw.rs`, `tests.rs`) preserving zero-unsafe, deterministic replay, SQ8 parity, and SIMD performance.
   - **Verify**: `make test-harness-index && make architecture-check`
 
-- [ ] **[TODO] P1-06: Decompose `packages/tofu-project/src/delete_guard.rs` (5,299 LOC, L1)**
+- [ ] **[IN_PROGRESS] P1-06: Decompose `packages/tofu-project/src/delete_guard.rs` (5,299 LOC, L1)**
   - **Target**: `packages/tofu-project/src/delete_guard/`
   - **Action**: Split into cohesive semantic submodules (`mod.rs`, `syntax.rs`, `values.rs`, `expansion.rs`, `shell_state.rs`, `analyzer.rs`, `tests.rs`) preserving every delete-guard invariant.
   - **Verify**: `make test-project && make architecture-check`

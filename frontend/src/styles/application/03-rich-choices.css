@@ -10,7 +10,7 @@
 /* The owned question is Markdown prose at reading size, not a heading. */
 .rich-guidance-question {
   min-width: 0; color: var(--text-primary);
-  font-size: var(--conversation-font-size); line-height: var(--leading-body); overflow-wrap: anywhere;
+  font-size: var(--conversation-font-size-body); line-height: var(--leading-body); overflow-wrap: anywhere;
 }
 .rich-guidance-question > :first-child { margin-top: 0; }
 .rich-guidance-question > :last-child { margin-bottom: 0; }

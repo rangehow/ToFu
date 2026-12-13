@@ -63,8 +63,8 @@
   animation: stdinPulse 1.2s ease-in-out infinite;
 }
 @keyframes stdinPulse {
-  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 color-mix(in srgb, var(--info-text) 45%, transparent); }
-  50% { opacity: 0.5; box-shadow: 0 0 6px 3px color-mix(in srgb, var(--info-text) 25%, transparent); }
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
 }
 .stdin-prompt-output {
   margin: var(--space-0);

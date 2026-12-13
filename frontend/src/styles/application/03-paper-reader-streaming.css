@@ -48,7 +48,7 @@
 .paper-rec-sk-title{width:70%;height:13px}
 .paper-rec-sk-why{width:88%}
 .paper-rec-sk-meta{width:40%;margin-top:var(--space-1)}
-@keyframes paperRecShimmer{to{background-position:-200% 0}}
+/* paperRecShimmer keyframe is owned by 01-message-surfaces.css. */
 /* First-open chat skeleton (epic ②) — placeholder bubbles shown INSTANTLY when
    opening a not-yet-loaded conversation, swapped out zero-CLS when the real
    messages arrive. Reuses the paperRecShimmer keyframe. The `.message` /

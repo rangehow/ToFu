@@ -920,12 +920,33 @@ const COMMON_CCFA_PKGS: &str = "\
 \\usepackage{multirow}\n\
 \\usepackage{graphicx}\n\
 \\usepackage{subcaption}\n\
+\\usepackage{placeins}\n\
 \\usepackage{algorithm}\n\
 \\usepackage{algorithmic}\n\
+\\renewcommand{\\algorithmiccomment}[1]{\\hfill {\\scriptsize\\color{gray}// #1}}\n\
 \\newtheorem{theorem}{Theorem}\n\
 \\newtheorem{proposition}{Proposition}\n\
 \\newtheorem{lemma}{Lemma}\n\
 \\newtheorem{definition}{Definition}\n";
+
+/// True when the venue conventionally uses two-column layout (ICML, ACL, EMNLP, CVPR, ICCV, AAAI, IJCAI, KDD, SOSP, OSDI).
+pub fn venue_is_two_column(venue_label: &str) -> bool {
+    let lc = venue_label.to_lowercase();
+    !(lc.contains("neurips") || lc.contains("iclr") || lc.contains("colm"))
+}
+
+/// True when the venue conventionally uses author-year citations (ACL, EMNLP, NAACL, ICLR, ICML, AAAI, IJCAI).
+pub fn venue_uses_author_year(venue_label: &str) -> bool {
+    let lc = venue_label.to_lowercase();
+    lc.contains("acl")
+        || lc.contains("emnlp")
+        || lc.contains("naacl")
+        || lc.contains("iclr")
+        || lc.contains("icml")
+        || lc.contains("aaai")
+        || lc.contains("ijcai")
+        || lc.contains("colm")
+}
 
 fn plain_conference_body(
     title: &str,
@@ -948,6 +969,7 @@ fn plain_conference_body(
          \\maketitle\n\
          \\begin{{abstract}}\n{abstract_}\n\\end{{abstract}}\n\n\
          {body}\n\n\
+         \\FloatBarrier\n\
          \\label{{{BODY_END_LABEL}}}\n\
          {style_line}\\bibliography{{{bibfile}}}\n\
          \\end{{document}}\n"
@@ -1089,6 +1111,7 @@ pub fn frame_main_tex(
                  \\printAffiliationsAndNotice{{}}\n\
                  \\begin{{abstract}}\n{abstract_}\n\\end{{abstract}}\n\n\
                  {body}\n\n\
+                 \\FloatBarrier\n\
                  \\label{{{BODY_END_LABEL}}}\n\
                  \\bibliography{{{bibfile}}}\n\
                  \\bibliographystyle{{{style}}}\n\
@@ -1116,6 +1139,7 @@ pub fn frame_main_tex(
                  \\maketitle\n\
                  \\begin{{abstract}}\n{abstract_}\n\\end{{abstract}}\n\n\
                  {body}\n\n\
+                 \\FloatBarrier\n\
                  \\label{{{BODY_END_LABEL}}}\n\
                  \\bibliography{{{bibfile}}}\n\
                  \\end{{document}}\n"
@@ -1152,6 +1176,7 @@ pub fn frame_main_tex(
                  \\maketitle\n\
                  \\begin{{abstract}}\n{abstract_}\n\\end{{abstract}}\n\n\
                  {body}\n\n\
+                 \\FloatBarrier\n\
                  \\label{{{BODY_END_LABEL}}}\n\
                  {{\\small\n\\bibliographystyle{{ieeenat_fullname}}\n\\bibliography{{{bibfile}}}\n}}\n\
                  \\end{{document}}\n"
@@ -1242,6 +1267,19 @@ pub fn frame_fallback_ccfa_tex(
         )
     };
 
+    let bib_supports_authoryear = bib_block.contains("plainnat")
+        || bib_block.contains("abbrvnat")
+        || bib_block.contains("unsrtnat")
+        || bib_block.contains("acl_natbib")
+        || bib_block.contains("icml")
+        || bib_block.contains("iclr")
+        || bib_block.contains("\\bibitem[");
+    let natbib_opt = if venue_uses_author_year(venue_label) && bib_supports_authoryear {
+        "authoryear,round"
+    } else {
+        "numbers,sort&compress"
+    };
+
     format!(
         "\\documentclass[{col_opt}]{{article}}\n\
          \\usepackage[utf8]{{inputenc}}\n\
@@ -1251,7 +1289,7 @@ pub fn frame_fallback_ccfa_tex(
          \\usepackage{{microtype}}\n\
          \\usepackage{{titlesec}}\n\
          \\usepackage{{fancyhdr}}\n\
-         \\usepackage[numbers,sort&compress]{{natbib}}\n\
+         \\usepackage[{natbib_opt}]{{natbib}}\n\
          \\usepackage[font=small,labelfont=bf,skip=5pt]{{caption}}\n\
          {COMMON_CCFA_PKGS}\
          {extra}\
@@ -1274,6 +1312,7 @@ pub fn frame_fallback_ccfa_tex(
          \\begin{{document}}\n\
          {abstract_block}\n\
          {body}\n\n\
+         \\FloatBarrier\n\
          \\label{{{BODY_END_LABEL}}}\n\
          {bib_block}\n\
          \\end{{document}}\n"

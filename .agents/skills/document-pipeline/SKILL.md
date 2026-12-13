@@ -1,7 +1,7 @@
 ---
 name: document-pipeline
 description: Tofu-native research-to-paper workflow on the current Rust stack: build a parsed paper corpus → produce_research (harvest → survey → ideate → evaluate → publish) → frozen-protocol experiments in Research Foundry → LaTeX draft with paper_build/paper_check/paper_review gates and verified citations → conference slides. Use for 论文写作/paper drafting, 文献调研到论文全流程, 找研究方向/新问题/新方法, or polishing a paper for ACL/EMNLP/ICLR/NeurIPS/ICML.
-requires_tools: [produce_research, produce_slides, paper_import_arxiv, paper_cite_search, paper_build, paper_check, paper_review, research_workspace, research_document, web_search, run_command, read_files]
+requires_tools: [paper_frame, paper_figure, paper_table, paper_algorithm, paper_compile, paper_audit, produce_research, produce_slides, paper_import_arxiv, paper_cite_search, paper_build, paper_check, paper_review, research_workspace, research_document, web_search, run_command, read_files]
 ---
 
 # Research-to-Paper Workflow (current Rust stack)
@@ -75,22 +75,48 @@ Two paths:
 
 - **Fixed CCF-A pipeline job** — `research_document {title, direction, idea,
   survey_md, sources_text, references_bib, page_limit, venue_label,
-  judge_model, venue?, venue_year?, figures_spec?, tables_spec?,
-  required_arms?, palette?, verify_citations_online?}` runs intake (official
-  pinned venue archive verification & extraction) → dossier → evidence →
-  novelty (arXiv 2025–2026 + OpenAlex) → outline (7 sections + unified notation
-  glossary + Figure 1 `paradigm_contrast` spec) → cross-section coherent draft
-  (CCF-A blueprints + calibrated anti-AI-slop lint + LaTeX/tabular syntax +
-  LaTeX-aware provenance + instant micro-repair) → critique ↔ monotonic revise →
-  render (pure-vector TikZ/pgfplots figures + `booktabs` tables + official
-  `frame_main_tex` or CCF-A fallback + `.log`/`.aux` body-page QA + `pdffonts` +
-  `pdftoppm` previews) → strictly style-blind A/B → 3-specialist CCF-A PC
-  review + Senior Area Chair closed-loop monotonic convergence → deliver
-  (provenance + ablation completeness + OpenAlex/Crossref/arXiv online citation
-  audit). Any gate failure refuses delivery with the stage artifact retained.
-- **Agent-driven drafting** — scaffold, write, and iterate with the paper
-  tools below, using `research_workspace` (`get` / `save_draft`) to draft
-  frozen Foundry protocols for accepted ideas.
+  judge_model, writer_provider_id?, judge_provider_id?, venue?, venue_year?,
+  figures_spec?, tables_spec?, required_arms?, palette?, verify_citations_online?}`
+  runs intake (official pinned venue archive verification & extraction) →
+  dossier (self-healing retry) → evidence → novelty (arXiv 2025–2026 + OpenAlex
+  + BibTeX offline fallback) → outline (7 sections + unified notation glossary +
+  Figure 1 spec) → **visuals** (auto-plans & standalone-`pdflatex`-verifies
+  pure-vector figures across 12 archetypes, ranked `booktabs` tables, and
+  pseudocode with strict numeric provenance) → **scientist-order draft**
+  (`method → experiments → introduction → related_work → limitations → conclusion
+  → abstract`, with live Symbol & Label Registry, zero-cost LaTeX sanitizer,
+  anti-AI-slop + transition-stuffing lint, smart provenance, and 2 repair
+  retries) → critique ↔ monotonic revise → **closed-loop render** (auto-repairs
+  compile errors / page overruns, `adjustbox` figures, `.log`/`.aux` `FloatBarrier`
+  body-page QA, `pdffonts`, `pdftoppm` previews + `pages_sheet.jpg`) → strictly
+  style-blind A/B → 3-specialist CCF-A PC review + Senior Area Chair closed-loop
+  monotonic convergence → deliver (provenance + ablation completeness +
+  OpenAlex/Crossref/arXiv online citation audit).
+- **Interactive CCF-A Paper Studio (modeless pure-Rust tools)** — works for any
+  model (including fast/lightweight models) without hand-writing LaTeX preambles
+  or raw TikZ:
+  1. `paper_frame` — scaffolds `main.tex` (venue-matched 2-col/1-col CCF-A frame +
+     TikZ/pgfplots/booktabs palette preamble), `refs.bib`, `sections/`, `figures/`,
+     `tables/`, and per-section Best-Paper writing blueprints.
+  2. `paper_figure` — renders any of the 12 pure-vector archetypes
+     (`paradigm_contrast`, `staged_pipeline`, `architecture_flow`, `composite`,
+     `line`, `bar`, `stacked_bar`, `pareto`, `multipanel`, `heatmap`, `radar`,
+     `qualitative_case`) or CSV, compiles standalone `pdflatex`, and **auto-attaches
+     a 200-DPI PNG preview to vision**.
+  3. `paper_table` — renders zero-overhang `booktabs` + `adjustbox` ranked tables
+     (oracle exclusion, `±` std, colored deltas, bold-best/underline-second) with
+     auto-attached PNG preview.
+  4. `paper_algorithm` — renders balanced `algorithm`/`algorithmic` pseudocode or
+     left-accented pure-TikZ Key Insight/Takeaway callout boxes.
+  5. `paper_compile` — auto-sanitizes `sections/*.tex`, compiles locally via
+     multi-pass `pdflatex`/`bibtex`, audits overfull boxes/refs/fonts/true `body_pages`,
+     and **auto-attaches a labeled multi-page contact sheet (`pages_sheet.jpg`) to vision**.
+  6. `paper_audit` — runs the complete CCF-A readiness suite (syntax, tabular
+     columns, smart provenance vs. `source_files`, citations, ablation arms,
+     figure QA, anti-AI-slop & transition stuffing, empirical depth & orphan floats).
+  7. For Overleaf remote compilation, `paper_build` / `paper_check` / `paper_review`
+     remain available alongside `research_workspace` (`get` / `save_draft`) for
+     frozen Foundry protocols.
 
 Frozen-protocol experiments still run through Foundry action tasks;
 `research_workspace` draft saves are refused once a workspace carries

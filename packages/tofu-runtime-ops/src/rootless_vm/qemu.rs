@@ -363,3 +363,336 @@ pub fn op_qemu_qmp_validate(payload: &Value) -> OpsResult<Value> {
         ))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct ScopedDir(PathBuf);
+
+    impl ScopedDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tofu-qemu-test-{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir).expect("create tempdir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScopedDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    #[test]
+    fn timeout_and_executable_resolution_enforce_executable_bits() {
+        assert_eq!(
+            op_qemu_preflight_timeout(&json!({"raw": "12.5"})).unwrap(),
+            json!({"timeout": 12.5})
+        );
+        for bad in ["0", "-3", "NaN", "inf", "abc"] {
+            assert_eq!(
+                op_qemu_preflight_timeout(&json!({"raw": bad})).unwrap(),
+                json!({"timeout": 8.0}),
+                "fallback timeout for {bad}"
+            );
+        }
+
+        let dir = ScopedDir::new("exec");
+        let non_exec = dir.0.join("not-exec");
+        fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err_non_exec = op_qemu_resolve_executable(&json!({
+            "candidate": non_exec.to_string_lossy(),
+            "env_name": "ROOTLESS_VM_QEMU",
+        }))
+        .expect_err("non-executable candidate refused");
+        assert_eq!(err_non_exec.error_type, "QemuUnavailableError");
+        assert!(err_non_exec.message.contains("ROOTLESS_VM_QEMU"));
+
+        let err_which_non_exec = op_qemu_resolve_executable(&json!({
+            "which_resolved": non_exec.to_string_lossy(),
+            "env_name": "ROOTLESS_VM_QEMU",
+        }))
+        .expect_err("non-executable which_resolved refused");
+        assert_eq!(err_which_non_exec.error_type, "QemuUnavailableError");
+        assert!(err_which_non_exec
+            .message
+            .contains("not an executable file"));
+
+        let exec = dir.0.join("fake-qemu");
+        fs::write(&exec, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&exec, fs::Permissions::from_mode(0o700)).unwrap();
+        let resolved = op_qemu_resolve_executable(&json!({
+            "candidate": exec.to_string_lossy(),
+            "env_name": "ROOTLESS_VM_QEMU",
+        }))
+        .expect("executable resolved");
+        assert_eq!(
+            resolved["path"],
+            json!(fs::canonicalize(&exec).unwrap().to_string_lossy())
+        );
+    }
+
+    #[test]
+    fn version_and_accelerator_parsers_require_tcg_and_zero_exit() {
+        let v3 = op_qemu_parse_version(&json!({
+            "returncode": 0,
+            "stdout": "QEMU emulator version 9.1.2 (Debian 1:9.1.2)\nCopyright...",
+        }))
+        .unwrap();
+        assert_eq!(v3, json!({"version": [9, 1, 2]}));
+
+        let v2 = op_qemu_parse_version(&json!({
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "QEMU emulator version 8.2\n",
+        }))
+        .unwrap();
+        assert_eq!(v2, json!({"version": [8, 2, 0]}));
+
+        let bad_rc = op_qemu_parse_version(&json!({
+            "returncode": 1,
+            "stdout": "QEMU emulator version 9.0.0",
+        }))
+        .expect_err("nonzero rc refused");
+        assert_eq!(bad_rc.error_type, "QemuUnavailableError");
+        assert!(bad_rc.message.starts_with("cannot parse QEMU version:"));
+
+        let bad_text = op_qemu_parse_version(&json!({
+            "returncode": 0,
+            "stdout": "not qemu",
+        }))
+        .expect_err("unparseable banner refused");
+        assert_eq!(bad_text.error_type, "QemuUnavailableError");
+
+        let accels = op_qemu_parse_accelerators(&json!({
+            "returncode": 0,
+            "stdout": "Accelerators supported in QEMU binary:\nkvm\ntcg\n",
+        }))
+        .unwrap();
+        assert_eq!(accels, json!({"accelerators": ["kvm", "tcg"]}));
+
+        let no_tcg = op_qemu_parse_accelerators(&json!({
+            "returncode": 0,
+            "stdout": "Accelerators supported in QEMU binary:\nkvm\n",
+        }))
+        .expect_err("missing tcg refused");
+        assert_eq!(no_tcg.error_type, "QemuUnavailableError");
+        assert!(no_tcg
+            .message
+            .contains("lacks the required TCG accelerator"));
+
+        let accel_rc = op_qemu_parse_accelerators(&json!({
+            "returncode": 127,
+            "stderr": "failed",
+        }))
+        .expect_err("nonzero rc refused");
+        assert_eq!(accel_rc.message, "cannot query QEMU accelerators: failed");
+    }
+
+    #[test]
+    fn probe_planning_and_parsing_cover_sandbox_network_confinement_and_preflight() {
+        let sandbox_plan = op_qemu_probe_plan(&json!({
+            "kind": "sandbox",
+            "qemu": "/usr/bin/qemu-system-x86_64",
+        }))
+        .unwrap();
+        assert_eq!(sandbox_plan["argv"][1], json!("-sandbox"));
+        assert!(sandbox_plan["stdin"]
+            .as_str()
+            .unwrap()
+            .contains("qmp_capabilities"));
+
+        let net_plan = op_qemu_probe_plan(&json!({
+            "kind": "user_network",
+            "qemu": "/usr/bin/qemu-system-x86_64",
+        }))
+        .unwrap();
+        assert!(net_plan["argv"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("user,id=probe,restrict=on,ipv6=off")));
+
+        let conf_plan = op_qemu_probe_plan(&json!({
+            "kind": "host_confinement",
+            "unshare": "/usr/bin/unshare",
+            "python_executable": "/usr/bin/python3",
+            "launcher": "/opt/launcher.py",
+            "root": "/tmp/empty",
+        }))
+        .unwrap();
+        assert_eq!(conf_plan["argv"][0], json!("/usr/bin/unshare"));
+        assert_eq!(conf_plan["stdin"], Value::Null);
+
+        let preflight_plan = op_qemu_probe_plan(&json!({
+            "kind": "preflight",
+            "python_executable": "/usr/bin/python3",
+            "launcher": "/opt/launcher.py",
+            "probe_dir": "/var/probe",
+            "qemu": "/usr/bin/qemu",
+            "qmp_path": "/var/probe/qmp.sock",
+        }))
+        .unwrap();
+        assert!(preflight_plan["argv"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("unix:/var/probe/qmp.sock,server=on,wait=off")));
+
+        assert_eq!(
+            op_qemu_probe_plan(&json!({"kind": "unknown"}))
+                .unwrap_err()
+                .message,
+            "unknown QEMU probe kind: unknown"
+        );
+
+        // Parse sandbox probe: requires QMP greeting + quit return + valid JSON lines + rc==0.
+        let valid_sandbox = "{\"QMP\":{\"version\":{}}}\n{\"id\":\"quit\",\"return\":{}}\n";
+        assert_eq!(
+            op_qemu_parse_probe(
+                &json!({"kind": "sandbox", "returncode": 0, "stdout": valid_sandbox})
+            )
+            .unwrap(),
+            json!({"ok": true})
+        );
+        assert_eq!(
+            op_qemu_parse_probe(
+                &json!({"kind": "sandbox", "returncode": 0, "stdout": "{bad\n{\"QMP\":{}}\n"})
+            )
+            .unwrap(),
+            json!({"ok": false})
+        );
+        assert_eq!(
+            op_qemu_parse_probe(
+                &json!({"kind": "sandbox", "returncode": 1, "stdout": valid_sandbox})
+            )
+            .unwrap(),
+            json!({"ok": false})
+        );
+
+        assert_eq!(
+            op_qemu_parse_probe(
+                &json!({"kind": "user_network", "returncode": 0, "stdout": "{\"id\": \"quit\"}"})
+            )
+            .unwrap(),
+            json!({"ok": true})
+        );
+        assert_eq!(
+            op_qemu_parse_probe(
+                &json!({"kind": "host_confinement", "returncode": 0, "stdout": " confined \n"})
+            )
+            .unwrap(),
+            json!({"ok": true})
+        );
+        assert_eq!(
+            op_qemu_parse_probe(
+                &json!({"kind": "host_confinement", "returncode": 0, "stdout": "escaped"})
+            )
+            .unwrap(),
+            json!({"ok": false})
+        );
+    }
+
+    #[test]
+    fn qmp_validation_and_process_security_checks_enforce_strict_contracts() {
+        // Response matching, non-matching events, empty EOF, invalid JSON, and QMP errors.
+        let matched = op_qemu_qmp_validate(&json!({
+            "kind": "response",
+            "line": "{\"id\":\"cap-1\",\"return\":{}}",
+            "command": "qmp_capabilities",
+            "request_id": "cap-1",
+        }))
+        .unwrap();
+        assert_eq!(matched["matched"], json!(true));
+
+        let unmatched = op_qemu_qmp_validate(&json!({
+            "kind": "response",
+            "line": "{\"event\":\"SHUTDOWN\"}",
+            "command": "qmp_capabilities",
+            "request_id": "cap-1",
+        }))
+        .unwrap();
+        assert_eq!(unmatched, json!({"matched": false}));
+
+        let eof = op_qemu_qmp_validate(&json!({
+            "kind": "response",
+            "line": "",
+            "command": "quit",
+            "request_id": "q1",
+        }))
+        .expect_err("empty line means closed QMP");
+        assert_eq!(eof.message, "QMP closed while waiting for quit");
+
+        let qmp_err = op_qemu_qmp_validate(&json!({
+            "kind": "response",
+            "line": "{\"id\":\"q1\",\"error\":{\"class\":\"GenericError\"}}",
+            "command": "query-status",
+            "request_id": "q1",
+        }))
+        .expect_err("QMP error reply must fail");
+        assert!(qmp_err.message.starts_with("QMP query-status failed:"));
+
+        // Greeting and prelaunch status validation.
+        let greeting = "{\"QMP\":{\"version\":{\"qemu\":{\"major\":9,\"minor\":1,\"micro\":0}}}}";
+        assert_eq!(
+            op_qemu_qmp_validate(&json!({
+                "kind": "greeting_and_status",
+                "greeting_line": greeting,
+                "status": {"running": false, "status": "prelaunch"},
+            }))
+            .unwrap(),
+            json!({"qmp_version": [9, 1, 0]})
+        );
+        let running_err = op_qemu_qmp_validate(&json!({
+            "kind": "greeting_and_status",
+            "greeting_line": greeting,
+            "status": {"running": true, "status": "running"},
+        }))
+        .expect_err("running state rejected");
+        assert!(running_err.message.starts_with("unexpected QEMU state:"));
+
+        // Seccomp mode 2 and no_new_privileges required.
+        assert_eq!(
+            op_qemu_qmp_validate(&json!({
+                "kind": "validate_security",
+                "seccomp": 2,
+                "no_new_privileges": true,
+            }))
+            .unwrap(),
+            json!({"ok": true})
+        );
+        assert!(op_qemu_qmp_validate(&json!({
+            "kind": "validate_security",
+            "seccomp": 0,
+            "no_new_privileges": true,
+        }))
+        .unwrap_err()
+        .message
+        .contains("seccomp filter mode"));
+        assert_eq!(
+            op_qemu_qmp_validate(&json!({
+                "kind": "validate_security",
+                "seccomp": 2,
+                "no_new_privileges": false,
+            }))
+            .unwrap_err()
+            .message,
+            "QEMU process lacks no_new_privs"
+        );
+
+        // Reading /proc/<self>/status parses real kernel fields without panicking.
+        let self_sec = op_qemu_read_process_security(&json!({"pid": std::process::id()})).unwrap();
+        assert!(self_sec["caps"].as_str().unwrap().len() >= 16);
+        assert!(self_sec["seccomp"].is_i64());
+    }
+}

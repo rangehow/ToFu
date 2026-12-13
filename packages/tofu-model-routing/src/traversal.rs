@@ -912,3 +912,501 @@ pub fn compile_fallbacks(
     }
     Ok(all_candidates)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::ProviderOfferingRef;
+    use crate::health::HealthTarget;
+
+    fn make_score() -> CandidateScore {
+        CandidateScore {
+            preferred_rank: 1,
+            offering_priority: 10,
+            health_penalty: 0.0,
+            channel_tier: 1,
+            cache_rank: 1,
+            connection_priority: 10,
+            deployment_priority: 10,
+            latency: 100.0,
+            price_score: 5.0,
+            provider_id: "p2".into(),
+            deployment_id: "d2".into(),
+            credential_id: "k2".into(),
+            quota_rank: 1,
+            account_default_rank: 1,
+            account_id: "a2".into(),
+        }
+    }
+
+    #[test]
+    fn account_quota_rank_and_pricing_filters_enforce_reset_and_budget_boundaries() {
+        // Missing/empty snapshot is healthy rank 0.
+        assert_eq!(account_quota_rank_val(None, 1000.0).unwrap(), (false, 0));
+        assert_eq!(
+            account_quota_rank_val(Some(&json!({})), 1000.0).unwrap(),
+            (false, 0)
+        );
+
+        // Exhausted window (100% used) whose reset is in the future marks exhausted=true.
+        let exhausted = json!({
+            "captured_at": 900.0,
+            "primary": {"used_percent": 100.0, "resets_at": 2000.0, "window_minutes": 300},
+        });
+        let (is_ex, rank_ex) = account_quota_rank_val(Some(&exhausted), 1000.0).unwrap();
+        assert!(is_ex);
+        assert!(rank_ex >= 1);
+
+        // Once now >= resets_at, the expired window is no longer exhausted.
+        assert_eq!(
+            account_quota_rank_val(Some(&exhausted), 2000.0).unwrap(),
+            (false, 0)
+        );
+
+        // Pricing filters: uncapped passes even without actual_pricing.
+        assert!(pricing_allowed_val(&json!({}), None, None, "USD").unwrap());
+        assert!(!pricing_allowed_val(&json!({}), Some(10.0), None, "USD").unwrap());
+
+        let offering = json!({
+            "actual_pricing": {"currency": "USD", "input": 3.0, "output": 15.0}
+        });
+        assert!(pricing_allowed_val(&offering, Some(3.0), Some(15.0), "USD").unwrap());
+        assert!(!pricing_allowed_val(&offering, Some(2.99), None, "USD").unwrap());
+        assert!(!pricing_allowed_val(&offering, None, Some(14.99), "USD").unwrap());
+        assert!(!pricing_allowed_val(&offering, Some(100.0), None, "CNY").unwrap());
+    }
+
+    #[test]
+    fn credential_authorization_enforces_connection_model_wire_pending_and_revoked_codex_grants() {
+        let empty_rev = BTreeMap::new();
+        let api_cred = json!({
+            "credential_id": "k1",
+            "kind": "api_key",
+            "authorization": {
+                "connection_ids": ["c1"],
+                "models": [
+                    {"creator_id": "openai", "model_id": "gpt-5", "excluded_wire_model_ids": ["gpt-5-blocked"]}
+                ],
+                "offering_ids": ["off-pending-ok"],
+            }
+        });
+
+        assert_eq!(
+            credential_authorization_val(
+                &api_cred,
+                "c-other",
+                Some(("openai", "gpt-5")),
+                "gpt-5",
+                &empty_rev
+            )
+            .unwrap(),
+            (Some("credential_connection_denied".to_owned()), Vec::new())
+        );
+        assert_eq!(
+            credential_authorization_val(
+                &api_cred,
+                "c1",
+                Some(("openai", "gpt-5")),
+                "gpt-5",
+                &empty_rev
+            )
+            .unwrap(),
+            (None, Vec::new())
+        );
+        assert_eq!(
+            credential_authorization_val(
+                &api_cred,
+                "c1",
+                Some(("openai", "gpt-5")),
+                "gpt-5-blocked",
+                &empty_rev
+            )
+            .unwrap(),
+            (Some("credential_wire_denied".to_owned()), Vec::new())
+        );
+        assert_eq!(
+            credential_authorization_val(
+                &api_cred,
+                "c1",
+                Some(("anthropic", "claude")),
+                "claude",
+                &empty_rev
+            )
+            .unwrap(),
+            (Some("credential_model_denied".to_owned()), Vec::new())
+        );
+
+        // Pending offerings check offering_ids when present.
+        assert_eq!(
+            credential_authorization_for_offering_val(
+                &api_cred,
+                "c1",
+                None,
+                "off-pending-ok",
+                "w",
+                &empty_rev
+            )
+            .unwrap(),
+            (None, Vec::new())
+        );
+        assert_eq!(
+            credential_authorization_for_offering_val(
+                &api_cred,
+                "c1",
+                None,
+                "off-pending-denied",
+                "w",
+                &empty_rev
+            )
+            .unwrap(),
+            (Some("credential_model_denied".to_owned()), Vec::new())
+        );
+
+        // Scoped Codex OAuth grants return sorted account fingerprints and enforce revocation_history.
+        let oauth_cred = json!({
+            "credential_id": "k-codex",
+            "kind": "oauth",
+            "authorization": {
+                "connection_ids": ["c1"],
+                "models": [],
+                "codex_account_grants": {
+                    "fp-z": [{"creator_id": "openai", "model_id": "gpt-5", "wire_model_id": "gpt-5-codex"}],
+                    "fp-a": [{"creator_id": "openai", "model_id": "gpt-5", "wire_model_id": "gpt-5-codex"}],
+                }
+            }
+        });
+        assert_eq!(
+            credential_authorization_val(
+                &oauth_cred,
+                "c1",
+                Some(("openai", "gpt-5")),
+                "gpt-5-codex",
+                &empty_rev
+            )
+            .unwrap(),
+            (None, vec!["fp-a".to_owned(), "fp-z".to_owned()])
+        );
+        // Pending offering denied when codex_account_grants is present.
+        assert_eq!(
+            credential_authorization_for_offering_val(
+                &oauth_cred,
+                "c1",
+                None,
+                "off-p",
+                "w",
+                &empty_rev
+            )
+            .unwrap(),
+            (Some("credential_model_denied".to_owned()), Vec::new())
+        );
+
+        // Revoked wire blocks scoped OAuth grant.
+        let mut rev_wire = BTreeMap::new();
+        rev_wire.insert(
+            (
+                "k-codex".to_owned(),
+                "openai".to_owned(),
+                "gpt-5".to_owned(),
+            ),
+            json!({"model_revoked": false, "excluded_wire_model_ids": ["gpt-5-codex"]}),
+        );
+        assert_eq!(
+            credential_authorization_val(
+                &oauth_cred,
+                "c1",
+                Some(("openai", "gpt-5")),
+                "gpt-5-codex",
+                &rev_wire
+            )
+            .unwrap(),
+            (Some("credential_wire_denied".to_owned()), Vec::new())
+        );
+
+        // Revoked model blocks scoped OAuth grant.
+        let mut rev_model = BTreeMap::new();
+        rev_model.insert(
+            (
+                "k-codex".to_owned(),
+                "openai".to_owned(),
+                "gpt-5".to_owned(),
+            ),
+            json!({"model_revoked": true, "excluded_wire_model_ids": []}),
+        );
+        assert_eq!(
+            credential_authorization_val(
+                &oauth_cred,
+                "c1",
+                Some(("openai", "gpt-5")),
+                "gpt-5-codex",
+                &rev_model
+            )
+            .unwrap(),
+            (Some("credential_model_denied".to_owned()), Vec::new())
+        );
+    }
+
+    #[test]
+    fn candidate_score_comparator_breaks_ties_deterministically_across_all_15_fields() {
+        let base = make_score();
+        let mut better_variants: Vec<(&str, CandidateScore)> = Vec::new();
+
+        macro_rules! push_better {
+            ($label:expr, $field:ident, $val:expr) => {{
+                let mut s = base.clone();
+                s.$field = $val;
+                better_variants.push(($label, s));
+            }};
+        }
+        push_better!("preferred_rank", preferred_rank, 0);
+        push_better!("offering_priority", offering_priority, 1);
+        push_better!("health_penalty", health_penalty, -1.0);
+        push_better!("channel_tier", channel_tier, 0);
+        push_better!("cache_rank", cache_rank, 0);
+        push_better!("connection_priority", connection_priority, 1);
+        push_better!("deployment_priority", deployment_priority, 1);
+        push_better!("latency", latency, 50.0);
+        push_better!("price_score", price_score, 1.0);
+        push_better!("provider_id", provider_id, "p1".into());
+        push_better!("deployment_id", deployment_id, "d1".into());
+        push_better!("credential_id", credential_id, "k1".into());
+        push_better!("quota_rank", quota_rank, 0);
+        push_better!("account_default_rank", account_default_rank, 0);
+        push_better!("account_id", account_id, "a1".into());
+
+        // Each single-field improvement sorts strictly Less than base.
+        for (label, better) in &better_variants {
+            assert_eq!(
+                better.cmp_score(&base),
+                Ordering::Less,
+                "field {label} did not break tie"
+            );
+            assert_eq!(base.cmp_score(better), Ordering::Greater);
+        }
+        // Earlier fields strictly outrank later fields when opposing each other.
+        for i in 0..better_variants.len() - 1 {
+            let (hi_name, ref hi) = better_variants[i];
+            let (lo_name, ref lo) = better_variants[i + 1];
+            assert_eq!(
+                hi.cmp_score(lo),
+                Ordering::Less,
+                "{hi_name} must outrank {lo_name}"
+            );
+        }
+        assert_eq!(base.cmp_score(&base), Ordering::Equal);
+    }
+
+    fn traversal_authority() -> CompiledAuthority {
+        CompiledAuthority::from_normalized(json!({
+            "revision": 5,
+            "contract_version": "tofu.model-routing/v2",
+            "creators": [
+                {"creator_id": "openai", "name": "OpenAI"},
+                {"creator_id": "anthropic", "name": "Anthropic"},
+            ],
+            "models": [
+                {"creator_id": "openai", "model_id": "gpt-5", "capabilities": ["chat", "vision"], "context_window": 128000, "quality_rank": 90},
+                {"creator_id": "anthropic", "model_id": "claude-4", "capabilities": ["chat"], "context_window": 200000, "quality_rank": 95},
+            ],
+            "providers": [
+                {"provider_id": "openai", "name": "OpenAI", "scope": "public"},
+                {"provider_id": "openrouter", "name": "OpenRouter", "scope": "public"},
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-oa", "provider_id": "openai", "enabled": true},
+                {"provider_access_id": "pa-or", "provider_id": "openrouter", "enabled": true},
+            ],
+            "connections": [
+                {"connection_id": "c-oa", "provider_access_id": "pa-oa", "base_url": "https://api.openai.com/v1", "protocol": "openai_responses", "priority": 1, "enabled": true},
+                {"connection_id": "c-or", "provider_access_id": "pa-or", "base_url": "https://openrouter.ai/api/v1", "protocol": "openai", "priority": 1, "enabled": true},
+            ],
+            "credentials": [
+                {
+                    "credential_id": "k-oa-1",
+                    "provider_access_id": "pa-oa",
+                    "kind": "api_key",
+                    "enabled": true,
+                    "secret_reference": "mrs_oa1",
+                    "authorization": {
+                        "connection_ids": ["c-oa"],
+                        "models": [{"creator_id": "openai", "model_id": "gpt-5"}]
+                    }
+                },
+                {
+                    "credential_id": "k-oa-2",
+                    "provider_access_id": "pa-oa",
+                    "kind": "api_key",
+                    "enabled": true,
+                    "secret_reference": "mrs_oa2",
+                    "authorization": {
+                        "connection_ids": ["c-oa"],
+                        "models": [{"creator_id": "openai", "model_id": "gpt-5"}]
+                    }
+                },
+                {
+                    "credential_id": "k-or-1",
+                    "provider_access_id": "pa-or",
+                    "kind": "api_key",
+                    "enabled": true,
+                    "secret_reference": "mrs_or1",
+                    "authorization": {
+                        "connection_ids": ["c-or"],
+                        "models": [
+                            {"creator_id": "openai", "model_id": "gpt-5"},
+                            {"creator_id": "anthropic", "model_id": "claude-4"}
+                        ]
+                    }
+                },
+            ],
+            "offerings": [
+                {
+                    "offering_id": "off-oa-gpt5",
+                    "provider_access_id": "pa-oa",
+                    "identity_state": "confirmed",
+                    "model": {"creator_id": "openai", "model_id": "gpt-5"},
+                    "capabilities": ["chat", "vision"],
+                    "context_window": 128000,
+                    "enabled": true,
+                    "stale": false,
+                    "priority": 2,
+                    "actual_pricing": {"currency": "USD", "input": 5.0, "output": 15.0}
+                },
+                {
+                    "offering_id": "off-or-gpt5",
+                    "provider_access_id": "pa-or",
+                    "identity_state": "confirmed",
+                    "model": {"creator_id": "openai", "model_id": "gpt-5"},
+                    "capabilities": ["chat", "vision"],
+                    "context_window": 128000,
+                    "enabled": true,
+                    "stale": false,
+                    "priority": 1,
+                    "actual_pricing": {"currency": "USD", "input": 2.0, "output": 8.0}
+                },
+                {
+                    "offering_id": "off-or-claude",
+                    "provider_access_id": "pa-or",
+                    "identity_state": "confirmed",
+                    "model": {"creator_id": "anthropic", "model_id": "claude-4"},
+                    "capabilities": ["chat"],
+                    "context_window": 200000,
+                    "enabled": true,
+                    "stale": false,
+                    "priority": 1,
+                    "actual_pricing": {"currency": "USD", "input": 3.0, "output": 15.0}
+                },
+            ],
+            "deployments": [
+                {"deployment_id": "d-oa-gpt5", "offering_id": "off-oa-gpt5", "connection_id": "c-oa", "wire_model_id": "gpt-5", "priority": 1},
+                {"deployment_id": "d-or-gpt5", "offering_id": "off-or-gpt5", "connection_id": "c-or", "wire_model_id": "openai/gpt-5", "priority": 1},
+                {"deployment_id": "d-or-claude", "offering_id": "off-or-claude", "connection_id": "c-or", "wire_model_id": "anthropic/claude-4", "priority": 1},
+            ],
+            "revocation_history": [],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn compile_candidates_and_fallbacks_enforce_preference_health_witness_and_quality_order() {
+        let auth = traversal_authority();
+        let sel = NativeModelSelection {
+            model: Some(ModelRef {
+                creator_id: "openai".into(),
+                model_id: "gpt-5".into(),
+            }),
+            provider_offering: None,
+            preferred_provider_id: "openai".into(),
+        };
+
+        // Preferred provider outranks openrouter despite higher priority number;
+        // one_authorization_witness emits only 1 credential per deployment; track_credential_checks records checks.
+        let mut opts = CompileOptions {
+            required_capabilities: vec!["chat".into()],
+            required_context: 64_000,
+            one_authorization_witness: true,
+            track_credential_checks: true,
+            cache_affinity_connection_id: "c-oa".into(),
+            health_now: Some(1000.0),
+            ..Default::default()
+        };
+        let mut health = HealthTable::new(64, 600.0);
+        let out = compile_candidates(&auth, &sel, &opts, Some(&mut health)).unwrap();
+        assert_eq!(out.candidates.len(), 2);
+        assert_eq!(out.candidates[0].score.provider_id, "openai");
+        assert_eq!(out.candidates[0].score.credential_id, "k-oa-1");
+        assert!(out.candidates[0]
+            .selection_reasons
+            .iter()
+            .any(|r| r == "cache_affinity"));
+        assert_eq!(out.candidates[1].score.provider_id, "openrouter");
+        assert_eq!(out.credential_checks.len(), 2);
+
+        // Cooldown on openai deployment filters it out with health_unavailable rejection.
+        health.record_failure(
+            HealthTarget::new("deployment", "d-oa-gpt5", ""),
+            "upstream_500",
+            Some(120.0),
+            1000.0,
+        );
+        opts.one_authorization_witness = false;
+        let out_unhealthy = compile_candidates(&auth, &sel, &opts, Some(&mut health)).unwrap();
+        assert_eq!(out_unhealthy.candidates.len(), 1);
+        assert_eq!(out_unhealthy.candidates[0].score.provider_id, "openrouter");
+        assert_eq!(out_unhealthy.rejections.get("health_unavailable"), Some(&2));
+
+        // Protocol filter & price cap filter out mismatched offerings with explicit rejection reasons.
+        let filtered = compile_candidates(
+            &auth,
+            &sel,
+            &CompileOptions {
+                required_protocols: vec!["openai_responses".into()],
+                max_input_price: Some(4.0),
+                price_currency: "USD".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(filtered.candidates.is_empty());
+        assert_eq!(filtered.rejections.get("pricing_policy_denied"), Some(&1));
+        assert_eq!(filtered.rejections.get("protocol_mismatch"), Some(&1));
+
+        // compile_fallbacks excludes the failed model and returns claude-4 ranked by quality_rank.
+        let fallbacks = compile_fallbacks(
+            &auth,
+            &sel,
+            &CompileOptions {
+                required_capabilities: vec!["chat".into()],
+                required_context: 100_000,
+                ..Default::default()
+            },
+            None,
+            "openrouter",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(fallbacks.len(), 1);
+        assert_eq!(fallbacks[0].score.provider_id, "openrouter");
+        assert_eq!(fallbacks[0].model.as_ref().unwrap()["model_id"], "claude-4");
+
+        // Provider-scoped offering selection returns only that offering.
+        let scoped = compile_candidates(
+            &auth,
+            &NativeModelSelection {
+                model: None,
+                provider_offering: Some(ProviderOfferingRef {
+                    provider_id: "openrouter".into(),
+                    offering_id: "off-or-claude".into(),
+                }),
+                preferred_provider_id: "openrouter".into(),
+            },
+            &CompileOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(scoped.candidates.len(), 1);
+        assert_eq!(
+            scoped.candidates[0].offering["offering_id"],
+            "off-or-claude"
+        );
+    }
+}

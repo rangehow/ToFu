@@ -511,6 +511,116 @@
         }
       }
     },
+    "officePayrollModel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model", "costCny", "costUsd", "tokens", "rounds"],
+      "properties": {
+        "model": {"type": "string", "minLength": 1, "maxLength": 256},
+        "costCny": {"type": "number", "minimum": 0},
+        "costUsd": {"type": "number", "minimum": 0},
+        "tokens": {"type": "integer", "minimum": 0},
+        "rounds": {"type": "integer", "minimum": 0}
+      }
+    },
+    "officePayrollStaff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "conversationId", "title", "isLead", "costCny", "costUsd", "cacheSavingsCny",
+        "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens",
+        "thinkingTokens", "totalTokens", "turns", "apiRounds", "primaryModel"
+      ],
+      "properties": {
+        "conversationId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "title": {"type": "string", "maxLength": 512},
+        "isLead": {"type": "boolean"},
+        "costCny": {"type": "number", "minimum": 0},
+        "costUsd": {"type": "number", "minimum": 0},
+        "cacheSavingsCny": {"type": "number", "minimum": 0},
+        "inputTokens": {"type": "integer", "minimum": 0},
+        "outputTokens": {"type": "integer", "minimum": 0},
+        "cacheReadTokens": {"type": "integer", "minimum": 0},
+        "cacheWriteTokens": {"type": "integer", "minimum": 0},
+        "thinkingTokens": {"type": "integer", "minimum": 0},
+        "totalTokens": {"type": "integer", "minimum": 0},
+        "turns": {"type": "integer", "minimum": 0},
+        "apiRounds": {"type": "integer", "minimum": 0},
+        "primaryModel": {"type": "string", "maxLength": 256}
+      }
+    },
+    "officePayrollDepartment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "key", "kind", "coordinatorId", "costCny", "costUsd", "cacheSavingsCny",
+        "cacheSavingsUsd", "inputTokens", "outputTokens", "cacheReadTokens",
+        "cacheWriteTokens", "thinkingTokens", "totalTokens", "cacheHitRate",
+        "turns", "apiRounds", "staffCount", "primaryModel", "models", "staff"
+      ],
+      "properties": {
+        "key": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "kind": {"enum": ["project", "router", "watchdog", "personal"]},
+        "coordinatorId": {"type": ["string", "null"], "maxLength": 256},
+        "costCny": {"type": "number", "minimum": 0},
+        "costUsd": {"type": "number", "minimum": 0},
+        "cacheSavingsCny": {"type": "number", "minimum": 0},
+        "cacheSavingsUsd": {"type": "number", "minimum": 0},
+        "inputTokens": {"type": "integer", "minimum": 0},
+        "outputTokens": {"type": "integer", "minimum": 0},
+        "cacheReadTokens": {"type": "integer", "minimum": 0},
+        "cacheWriteTokens": {"type": "integer", "minimum": 0},
+        "thinkingTokens": {"type": "integer", "minimum": 0},
+        "totalTokens": {"type": "integer", "minimum": 0},
+        "cacheHitRate": {"type": "number", "minimum": 0, "maximum": 1},
+        "turns": {"type": "integer", "minimum": 0},
+        "apiRounds": {"type": "integer", "minimum": 0},
+        "staffCount": {"type": "integer", "minimum": 0},
+        "primaryModel": {"type": "string", "maxLength": 256},
+        "models": {"type": "array", "items": {"$ref": "#/$defs/officePayrollModel"}},
+        "staff": {"type": "array", "items": {"$ref": "#/$defs/officePayrollStaff"}}
+      }
+    },
+    "officePayrollCompany": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "costCny", "costUsd", "cacheSavingsCny", "cacheSavingsUsd",
+        "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens",
+        "thinkingTokens", "totalTokens", "cacheHitRate",
+        "turns", "apiRounds", "activeConversations"
+      ],
+      "properties": {
+        "costCny": {"type": "number", "minimum": 0},
+        "costUsd": {"type": "number", "minimum": 0},
+        "cacheSavingsCny": {"type": "number", "minimum": 0},
+        "cacheSavingsUsd": {"type": "number", "minimum": 0},
+        "inputTokens": {"type": "integer", "minimum": 0},
+        "outputTokens": {"type": "integer", "minimum": 0},
+        "cacheReadTokens": {"type": "integer", "minimum": 0},
+        "cacheWriteTokens": {"type": "integer", "minimum": 0},
+        "thinkingTokens": {"type": "integer", "minimum": 0},
+        "totalTokens": {"type": "integer", "minimum": 0},
+        "cacheHitRate": {"type": "number", "minimum": 0, "maximum": 1},
+        "turns": {"type": "integer", "minimum": 0},
+        "apiRounds": {"type": "integer", "minimum": 0},
+        "activeConversations": {"type": "integer", "minimum": 0}
+      }
+    },
+    "officePayroll": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "GET /api/v4/router/office/payroll: owner-scoped real daily spend aggregated by project department and staff member, priced through the shared cost engine.",
+      "required": ["contract", "date", "usdToCny", "partial", "company", "departments"],
+      "properties": {
+        "contract": {"const": "tofu.office-payroll/v1"},
+        "date": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+        "usdToCny": {"type": "number", "exclusiveMinimum": 0},
+        "partial": {"type": "boolean"},
+        "company": {"$ref": "#/$defs/officePayrollCompany"},
+        "departments": {"type": "array", "items": {"$ref": "#/$defs/officePayrollDepartment"}}
+      }
+    },
     "watchdogTurnErrorKind": {
       "description": "Error kinds (lib/error_envelope KINDS) of a failed Turn that are infrastructure faults: provider/API, transport, runtime and storage failures, and the state recovery around them. Only these open a Watchdog turn signal; task outcomes (tool loops, content filters, Stop, human withdrawal) stay with the Coordinator that already wakes on Worker settlement.",
       "enum": ["quota", "ratelimit", "permission", "oauth_reauth", "no_slot", "dispatch_exhausted", "timeout",

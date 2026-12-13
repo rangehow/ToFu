@@ -17,8 +17,10 @@ import type {
 } from '../../api/project-coordination.generated';
 import { assignmentStatus, cleanTitle, type CoordinationGraphStatus } from '../project-coordination-graph';
 import { modelForRole, type CharacterModel } from '../office-game/office-character';
+import { backgroundActivityByConversation, type BackgroundActivitySnapshot } from '../../background-activity-presentation';
 import { deriveAttention, type OpenQuestion, type RouterAttention } from './attention';
 import { stableHash } from './hash';
+import { departmentForTeam, type PayrollIndex } from './payroll';
 
 export type TeamKind = 'router' | 'project' | 'watchdog';
 export type PersonRole = 'router' | 'lead' | 'worker' | 'watchdog';
@@ -29,9 +31,27 @@ export type Emphasis = 'decision' | 'exception' | null;
 export interface AssignmentRef {
   assignmentId: string; status: CoordinationGraphStatus; resultRevision: number | null; turnId: string | null;
 }
+export interface PersonHarness {
+  /** Running sub-agents in swarms launched by this conversation. */
+  swarmsRunning: number;
+  /** Queued sub-agents waiting in swarms launched by this conversation. */
+  swarmsQueued: number;
+  /** Running background shell commands in this conversation. */
+  commandsRunning: number;
+  /** Short preview of the newest active swarm objective or command. */
+  headline: string;
+}
 export interface Person {
   id: string; role: PersonRole; team: string; name: string; detail: string; model: CharacterModel;
   state: PersonState; emphasis: Emphasis; assignment: AssignmentRef | null;
+  /** Real daily spend in CNY for this person's conversation today (absent when payroll not loaded). */
+  wageCny?: number;
+  /** Real daily prompt-cache savings in CNY for this person today. */
+  cacheSavingsCny?: number;
+  /** Primary model used by this person today. */
+  primaryModel?: string;
+  /** Live background harness activity (swarms / background commands) when active. */
+  harness?: PersonHarness;
 }
 export interface TeamBoard {
   done: number; active: number; total: number; summary: string;
@@ -42,6 +62,18 @@ export interface Team {
   key: string; kind: TeamKind; name: string; color: string; lead: Person; workers: Person[];
   /** Recent team members without a desk (finished or idle); `history` when older pages were not read. */
   routine: number; history: boolean; board: TeamBoard | null; failed: boolean;
+  /** Real daily department spend in CNY (lead + staff). */
+  wageCny?: number;
+  /** Real daily department prompt-cache savings in CNY. */
+  cacheSavingsCny?: number;
+  /** Real daily department prompt-cache hit ratio (0..1). */
+  cacheHitRate?: number;
+  /** Primary model used in this department today. */
+  primaryModel?: string;
+  /** Active swarm sub-agents (running + queued) across this department. */
+  activeSwarms?: number;
+  /** Active background shell commands across this department. */
+  activeCommands?: number;
 }
 export type ReportKind = 'progress' | 'decision' | 'blocked' | 'delivery';
 export type DocumentRef =
@@ -60,6 +92,23 @@ export interface Office {
   /** The owner's task board on the office whiteboard: the Global Router's board. */
   whiteboard: { owner: string; board: TeamBoard } | null;
   trophies: Trophy[];
+  /** Real company-wide daily spend in CNY (all departments + personal sessions). */
+  companyWageCny?: number;
+  /** Real company-wide daily cache savings in CNY. */
+  companyCacheSavingsCny?: number;
+  /** Real daily spend on personal/direct chats outside project rooms. */
+  personalWageCny?: number;
+  /** Real count of open Watchdog signals (shown calmly on Watchdog's monitor, never an owner alarm). */
+  watchdogSignals?: number;
+  /** Total active swarm sub-agents across the workspace. */
+  totalSwarms?: number;
+  /** Total active background shell commands across the workspace. */
+  totalCommands?: number;
+}
+export interface OfficeTelemetry {
+  payroll?: PayrollIndex | null;
+  activity?: BackgroundActivitySnapshot | null;
+  alarmCount?: number;
 }
 
 export interface TeamInput {
@@ -238,7 +287,36 @@ export function deskDocuments(inputs: ReadonlyArray<TeamInput>): DeskDocument[] 
   return documents.sort((a, b) => a.at - b.at);
 }
 
-export function projectOffice(now: number, inputs: ReadonlyArray<TeamInput>, labels: PersonLabels): Office {
+function harnessHeadline(summary: ReturnType<typeof backgroundActivityByConversation> extends Map<string, infer V> ? V : never): string {
+  for (const swarm of summary.swarms) {
+    const agents = Array.isArray(swarm.agents) ? swarm.agents : [];
+    const active = agents.find((a: Record<string, unknown>) => a?.status === 'running') ?? agents[0];
+    const text = typeof active?.objective === 'string' && active.objective.trim()
+      ? active.objective.trim()
+      : typeof active?.role === 'string' && active.role.trim()
+        ? active.role.trim()
+        : '';
+    if (text) return firstLine(text);
+  }
+  for (const cmd of summary.commands) {
+    const label = typeof cmd.label === 'string' && cmd.label.trim()
+      ? cmd.label.trim()
+      : typeof cmd.command === 'string' && cmd.command.trim()
+        ? cmd.command.trim()
+        : typeof cmd.cmd === 'string' && cmd.cmd.trim()
+          ? cmd.cmd.trim()
+          : '';
+    if (label) return firstLine(label);
+  }
+  return '';
+}
+
+export function projectOffice(
+  now: number,
+  inputs: ReadonlyArray<TeamInput>,
+  labels: PersonLabels,
+  telemetry?: OfficeTelemetry,
+): Office {
   const teams = inputs.map(input => projectTeam(input, labels));
   const attention = deriveAttention(now, inputs.map(input => ({
     path: input.key, coordinatorId: input.leadId, questions: input.questions,
@@ -261,10 +339,64 @@ export function projectOffice(now: number, inputs: ReadonlyArray<TeamInput>, lab
     const asker = item.source.conversationId ? people.get(item.source.conversationId) : null;
     if (asker) asker.emphasis = 'decision';
   }
+
+  let totalSwarms = 0;
+  let totalCommands = 0;
+  const payroll = telemetry?.payroll ?? null;
+  const activityIndex = telemetry?.activity ? backgroundActivityByConversation(telemetry.activity) : null;
+
+  if (payroll || activityIndex) {
+    for (const team of teams) {
+      const dept = departmentForTeam(payroll, team.key, team.lead.id, team.kind);
+      if (dept) {
+        team.wageCny = dept.costCny;
+        team.cacheSavingsCny = dept.cacheSavingsCny;
+        team.cacheHitRate = dept.cacheHitRate;
+        if (dept.primaryModel) team.primaryModel = dept.primaryModel;
+      }
+      let teamSwarms = 0;
+      let teamCommands = 0;
+      for (const person of [team.lead, ...team.workers]) {
+        const slip = payroll?.byPerson.get(person.id);
+        if (slip) {
+          person.wageCny = slip.costCny;
+          person.cacheSavingsCny = slip.cacheSavingsCny;
+          if (slip.primaryModel) person.primaryModel = slip.primaryModel;
+        }
+        const act = activityIndex?.get(person.id);
+        if (act && (act.agentsActive > 0 || act.commandsActive > 0)) {
+          person.harness = {
+            swarmsRunning: act.agentsRunning,
+            swarmsQueued: act.agentsQueued,
+            commandsRunning: act.commandsActive,
+            headline: harnessHeadline(act),
+          };
+          teamSwarms += act.agentsActive;
+          teamCommands += act.commandsActive;
+        }
+      }
+      if (teamSwarms > 0) team.activeSwarms = teamSwarms;
+      if (teamCommands > 0) team.activeCommands = teamCommands;
+    }
+    if (activityIndex) {
+      for (const summary of activityIndex.values()) {
+        totalSwarms += summary.agentsActive;
+        totalCommands += summary.commandsActive;
+      }
+    }
+  }
+
   const router = teams.find(team => team.kind === 'router');
   return {
     teams, people, attention, documents: deskDocuments(inputs),
     whiteboard: router?.board ? { owner: router.lead.id, board: router.board } : null,
     trophies: trophiesOf(inputs),
+    ...(payroll ? {
+      companyWageCny: payroll.raw.company.costCny,
+      companyCacheSavingsCny: payroll.raw.company.cacheSavingsCny,
+      personalWageCny: payroll.personal?.costCny ?? 0,
+    } : {}),
+    ...(typeof telemetry?.alarmCount === 'number' ? { watchdogSignals: telemetry.alarmCount } : {}),
+    ...(activityIndex ? { totalSwarms, totalCommands } : {}),
   };
 }

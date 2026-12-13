@@ -463,8 +463,31 @@ mod tests {
     }
 
     #[test]
-    fn rejects_deep_nesting() {
+    fn rejects_deep_nesting_and_malformed_json_with_exact_reasons() {
         let deep = "[".repeat(200) + &"]".repeat(200);
-        assert!(parse(&deep).is_err());
+        assert_eq!(parse(&deep).unwrap_err(), "JSON nesting depth exceeded");
+        assert!(parse(r#"{"a": 1} trailing"#)
+            .unwrap_err()
+            .starts_with("trailing bytes at offset"));
+        assert_eq!(
+            parse(r#""unterminated"#).unwrap_err(),
+            "unterminated JSON string"
+        );
+        assert!(parse(r#""bad\q""#)
+            .unwrap_err()
+            .starts_with("invalid escape at offset"));
+        assert_eq!(parse(r#""\u12""#).unwrap_err(), "incomplete \\u escape");
+        assert!(parse("tru")
+            .unwrap_err()
+            .starts_with("invalid literal at offset"));
+        assert!(parse("[1 2]")
+            .unwrap_err()
+            .starts_with("expected ',' or ']' at offset"));
+        assert!(parse(r#"{"k" 1}"#)
+            .unwrap_err()
+            .starts_with("expected ':' at offset"));
+        assert!(parse("1.e+")
+            .unwrap_err()
+            .starts_with("invalid fractional number"));
     }
 }

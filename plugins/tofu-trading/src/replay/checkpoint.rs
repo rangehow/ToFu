@@ -118,3 +118,194 @@ fn input_digest(market: &MarketHistory, config: &ReplayConfig) -> Result<[u8; 32
     digest.update(serde_json::to_vec(config).map_err(|_| ReplayError::InvalidConfig)?);
     Ok(digest.finalize().into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fees::FeeBook;
+    use crate::market::Bar;
+    use crate::replay::{Decision, DecisionOutcome, Intent, Trigger};
+    use crate::risk::RiskPolicy;
+    use std::num::NonZeroUsize;
+
+    fn d(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).expect("valid date")
+    }
+
+    fn sample_market(day2_close: f64) -> MarketHistory {
+        MarketHistory::new([
+            Bar {
+                symbol: "510300".into(),
+                date: d(2025, 1, 2),
+                open: Some(4.0),
+                close: Some(4.1),
+            },
+            Bar {
+                symbol: "510300".into(),
+                date: d(2025, 1, 3),
+                open: Some(4.2),
+                close: Some(day2_close),
+            },
+            Bar {
+                symbol: "510300".into(),
+                date: d(2025, 1, 6),
+                open: Some(4.4),
+                close: Some(4.5),
+            },
+        ])
+        .expect("market")
+    }
+
+    fn sample_config() -> ReplayConfig {
+        ReplayConfig {
+            start_date: d(2025, 1, 2),
+            end_date: d(2025, 1, 6),
+            initial_capital: 10_000.0,
+            max_positions: 2,
+            max_position_pct: 50.0,
+            min_confidence: 60.0,
+            step_days: NonZeroUsize::new(1).expect("non-zero"),
+            risk: RiskPolicy::Fixed {
+                stop_loss_pct: 10.0,
+                take_profit_pct: 25.0,
+            },
+        }
+    }
+
+    fn capture_day1_checkpoint(market: &MarketHistory, config: ReplayConfig) -> ReplayCheckpoint {
+        let fees = FeeBook::default();
+        let mut replay = Replay::new(market, config).expect("replay");
+        let mut staged = replay
+            .stage(&fees)
+            .expect("stage day 1")
+            .expect("day 1 present");
+        let outcome = staged.decide(Decision {
+            symbol: "510300".into(),
+            intent: Intent::Buy { amount: 2_000.0 },
+            confidence: 80.0,
+            reason: "momentum".into(),
+        });
+        assert_eq!(outcome, DecisionOutcome::Queued);
+        let checkpoint = staged.checkpoint().expect("checkpoint");
+        staged.commit();
+        checkpoint
+    }
+
+    #[test]
+    fn resume_refuses_market_and_config_input_identity_drift() {
+        let market = sample_market(4.3);
+        let config = sample_config();
+        let checkpoint = capture_day1_checkpoint(&market, config.clone());
+        let encoded = serde_json::to_string(&checkpoint).expect("serialize checkpoint");
+
+        // Unchanged inputs resume cleanly at day 2.
+        let decoded: ReplayCheckpoint = serde_json::from_str(&encoded).expect("deserialize");
+        let resumed = Replay::resume(&market, config.clone(), decoded).expect("clean resume");
+        assert_eq!(resumed.next_trading_date(), Some(d(2025, 1, 3)));
+
+        // Market bar price drift is rejected.
+        let drifted_market = sample_market(4.31);
+        let cp_for_market: ReplayCheckpoint = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(
+            Replay::resume(&drifted_market, config.clone(), cp_for_market).err(),
+            Some(ReplayError::InvalidCheckpoint)
+        );
+
+        // Config capital drift is rejected.
+        let mut drifted_capital = config.clone();
+        drifted_capital.initial_capital = 10_001.0;
+        let cp_for_cap: ReplayCheckpoint = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(
+            Replay::resume(&market, drifted_capital, cp_for_cap).err(),
+            Some(ReplayError::InvalidCheckpoint)
+        );
+
+        // Config risk-policy drift is rejected.
+        let mut drifted_risk = config;
+        drifted_risk.risk = RiskPolicy::Fixed {
+            stop_loss_pct: 12.0,
+            take_profit_pct: 25.0,
+        };
+        let cp_for_risk: ReplayCheckpoint = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(
+            Replay::resume(&market, drifted_risk, cp_for_risk).err(),
+            Some(ReplayError::InvalidCheckpoint)
+        );
+    }
+
+    #[test]
+    fn resume_refuses_tampered_version_holdings_and_pending_orders() {
+        let market = sample_market(4.3);
+        let config = sample_config();
+        let base = capture_day1_checkpoint(&market, config.clone());
+        let encoded = serde_json::to_string(&base).expect("serialize");
+
+        // 1. Wrong checkpoint version.
+        let mut bad_version: ReplayCheckpoint = serde_json::from_str(&encoded).unwrap();
+        bad_version.version = CHECKPOINT_VERSION + 1;
+        assert_eq!(
+            Replay::resume(&market, config.clone(), bad_version).err(),
+            Some(ReplayError::InvalidCheckpoint)
+        );
+
+        // 2. Settled date not in trading calendar.
+        let mut bad_date: ReplayCheckpoint = serde_json::from_str(&encoded).unwrap();
+        bad_date.settled_through = d(2025, 1, 4);
+        assert_eq!(
+            Replay::resume(&market, config.clone(), bad_date).err(),
+            Some(ReplayError::InvalidCheckpoint)
+        );
+
+        // 3. Forged holding whose buy_price does not match market open on bought_on.
+        let mut bad_holding: ReplayCheckpoint = serde_json::from_str(&encoded).unwrap();
+        bad_holding.holdings.insert(
+            "510300".into(),
+            Holding {
+                shares: 100.0,
+                buy_price: 9.99,
+                bought_on: d(2025, 1, 2),
+                last_mark: 4.1,
+                holding_bars: 1,
+            },
+        );
+        assert_eq!(
+            Replay::resume(&market, config.clone(), bad_holding).err(),
+            Some(ReplayError::InvalidCheckpoint)
+        );
+
+        // 4. Pending order targeting a fill_date <= settled_through.
+        let mut bad_pending_date: ReplayCheckpoint = serde_json::from_str(&encoded).unwrap();
+        bad_pending_date.pending.insert(
+            d(2025, 1, 2),
+            vec![PendingOrder {
+                decided_on: d(2025, 1, 2),
+                symbol: "510300".into(),
+                intent: Intent::Sell,
+                trigger: Trigger::Decision,
+                reason: "forged".into(),
+            }],
+        );
+        assert_eq!(
+            Replay::resume(&market, config.clone(), bad_pending_date).err(),
+            Some(ReplayError::InvalidCheckpoint)
+        );
+
+        // 5. Duplicate unresolved symbol in pending queue.
+        let mut dup_pending: ReplayCheckpoint = serde_json::from_str(&encoded).unwrap();
+        dup_pending
+            .pending
+            .get_mut(&d(2025, 1, 3))
+            .expect("pending on day 2")
+            .push(PendingOrder {
+                decided_on: d(2025, 1, 2),
+                symbol: "510300".into(),
+                intent: Intent::Buy { amount: 500.0 },
+                trigger: Trigger::Decision,
+                reason: "dup".into(),
+            });
+        assert_eq!(
+            Replay::resume(&market, config, dup_pending).err(),
+            Some(ReplayError::InvalidCheckpoint)
+        );
+    }
+}

@@ -350,6 +350,55 @@ pub trait ConversationSyncStore: Send + Sync + 'static {
     ) -> Option<Result<Value, SyncStorageError>> {
         None
     }
+
+    /// Optional native async `changes` query (zero `spawn_blocking` on TofuDB).
+    fn changes_async<'a>(
+        &'a self,
+        _request: &'a ChangesRequest,
+        _cancellation: Option<Arc<Cancellation>>,
+    ) -> Option<
+        std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Option<Value>, SyncStorageError>>
+                    + Send
+                    + 'a,
+            >,
+        >,
+    > {
+        None
+    }
+
+    /// Optional native async pipelined batch fetch for referenced task events.
+    fn task_events_batch_async<'a>(
+        &'a self,
+        _refs: &'a [(String, i64)],
+        _user_id: i64,
+    ) -> Option<
+        std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<Option<Value>>, SyncStorageError>>
+                    + Send
+                    + 'a,
+            >,
+        >,
+    > {
+        None
+    }
+
+    /// Optional native async long-poll commit watch (eliminates permanently
+    /// parked OS thread in `ConversationSse::ensure_watch_started`).
+    fn conversation_watch_async<'a>(
+        &'a self,
+        _cursor: Value,
+        _deadline_unix_ms: u64,
+        _cancellation: Option<Arc<Cancellation>>,
+    ) -> Option<
+        std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Value, SyncStorageError>> + Send + 'a>,
+        >,
+    > {
+        None
+    }
 }
 
 /// Production store backed by `tofu_storage_client::StorageV2Client`.
@@ -461,6 +510,120 @@ impl ConversationSyncStore for StorageConversationSyncStore {
                 .conversation_watch(cursor, deadline_unix_ms, cancellation)
                 .map_err(SyncStorageError::from),
         )
+    }
+
+    fn changes_async<'a>(
+        &'a self,
+        request: &'a ChangesRequest,
+        cancellation: Option<Arc<Cancellation>>,
+    ) -> Option<
+        std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Option<Value>, SyncStorageError>>
+                    + Send
+                    + 'a,
+            >,
+        >,
+    > {
+        if !self.client.has_async_mux() {
+            return None;
+        }
+        let mut payload = Map::new();
+        payload.insert(
+            "conversation_id".to_owned(),
+            Value::String(request.conversation_id.clone()),
+        );
+        payload.insert("user_id".to_owned(), Value::from(request.user_id));
+        payload.insert("after".to_owned(), Value::from(request.after));
+        payload.insert("limit".to_owned(), Value::from(request.limit));
+        if let Some(max_bytes) = request.max_bytes {
+            payload.insert("max_bytes".to_owned(), Value::from(max_bytes));
+        }
+        Some(Box::pin(async move {
+            let result = self
+                .client
+                .query_async(
+                    "turn.sync.changes",
+                    Some(&payload),
+                    None,
+                    cancellation.as_ref(),
+                )
+                .await
+                .map_err(SyncStorageError::from)?;
+            if result.is_null() {
+                return Ok(None);
+            }
+            if !result.is_object() {
+                return Err(SyncStorageError::protocol(
+                    "Invalid conversation sync change result",
+                ));
+            }
+            Ok(Some(result))
+        }))
+    }
+
+    fn task_events_batch_async<'a>(
+        &'a self,
+        refs: &'a [(String, i64)],
+        user_id: i64,
+    ) -> Option<
+        std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<Option<Value>>, SyncStorageError>>
+                    + Send
+                    + 'a,
+            >,
+        >,
+    > {
+        if !self.client.has_async_mux() {
+            return None;
+        }
+        Some(Box::pin(async move {
+            if refs.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut requests: Vec<(String, Option<Map<String, Value>>)> =
+                Vec::with_capacity(refs.len());
+            for (task_id, sequence) in refs {
+                let mut payload = Map::new();
+                payload.insert("task_id".to_owned(), Value::String(task_id.clone()));
+                payload.insert(
+                    "after_sequence".to_owned(),
+                    Value::from(sequence.saturating_sub(1)),
+                );
+                payload.insert("limit".to_owned(), Value::from(1u64));
+                payload.insert("user_id".to_owned(), Value::from(user_id));
+                requests.push(("event.list".to_owned(), Some(payload)));
+            }
+            let responses = self.client.query_many_async(&requests, None).await;
+            let mut out = Vec::with_capacity(refs.len());
+            for (item, &(_, sequence)) in responses.into_iter().zip(refs.iter()) {
+                let result = item.map_err(SyncStorageError::from)?;
+                out.push(decode_task_event_result(&result, sequence));
+            }
+            Ok(out)
+        }))
+    }
+
+    fn conversation_watch_async<'a>(
+        &'a self,
+        cursor: Value,
+        deadline_unix_ms: u64,
+        cancellation: Option<Arc<Cancellation>>,
+    ) -> Option<
+        std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Value, SyncStorageError>> + Send + 'a>,
+        >,
+    > {
+        if !self.client.has_async_mux() {
+            return None;
+        }
+        Some(Box::pin(async move {
+            self.client
+                .conversation_watch_async(cursor, deadline_unix_ms, cancellation.as_ref())
+                .await
+                .map_err(SyncStorageError::from)
+        }))
     }
 }
 
@@ -1123,17 +1286,25 @@ impl ConversationSse {
                 let deadline_unix_ms = now_unix_ms().saturating_add(
                     u64::try_from(interval.as_millis().max(1)).unwrap_or(HEARTBEAT_INTERVAL_MS),
                 );
-                let store_clone = Arc::clone(&store);
-                let cancel_clone = Arc::clone(&cancellation);
                 let req_cursor = cursor.clone();
-                let outcome = tokio::task::spawn_blocking(move || {
-                    store_clone.conversation_watch(
-                        req_cursor,
-                        deadline_unix_ms,
-                        Some(cancel_clone.as_ref()),
-                    )
-                })
-                .await;
+                let outcome = if let Some(fut) = store.conversation_watch_async(
+                    req_cursor.clone(),
+                    deadline_unix_ms,
+                    Some(Arc::clone(&cancellation)),
+                ) {
+                    Ok(Some(fut.await))
+                } else {
+                    let store_clone = Arc::clone(&store);
+                    let cancel_clone = Arc::clone(&cancellation);
+                    tokio::task::spawn_blocking(move || {
+                        store_clone.conversation_watch(
+                            req_cursor,
+                            deadline_unix_ms,
+                            Some(cancel_clone.as_ref()),
+                        )
+                    })
+                    .await
+                };
                 match outcome {
                     Ok(None) => {
                         // Store does not expose a commit-watch loop (e.g. test mock).
@@ -1715,7 +1886,6 @@ impl ConversationSse {
         options: PayloadOptions,
         cancellation: Option<Arc<Cancellation>>,
     ) -> Result<Option<ChangesPage>, SyncStorageError> {
-        let store = Arc::clone(&self.store);
         let request = ChangesRequest {
             conversation_id: conversation_id.to_owned(),
             user_id,
@@ -1723,6 +1893,22 @@ impl ConversationSse {
             limit,
             max_bytes,
         };
+        if let Some(fut) = self.store.changes_async(&request, cancellation.clone()) {
+            let Some(stored) = fut.await? else {
+                return Ok(None);
+            };
+            return build_changes_page_async(
+                conversation_id,
+                user_id,
+                after,
+                &stored,
+                options,
+                self.store.as_ref(),
+            )
+            .await
+            .map(Some);
+        }
+        let store = Arc::clone(&self.store);
         let after_clone = after.clone();
         let conv_id = conversation_id.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -1832,17 +2018,23 @@ fn lineage_reset_reason(
     }
 }
 
-fn build_changes_page(
+struct PreparedChangesPage {
+    head: i64,
+    epoch: String,
+    head_cursor: String,
+    positions: Vec<ReplayPosition>,
+    events: Vec<Value>,
+    cursors: Vec<String>,
+    reset: Option<ChangesPage>,
+}
+
+fn prepare_changes_page(
     conversation_id: &str,
     user_id: i64,
     after: &ReplayPosition,
-    stored_value: &Value,
+    stored: &Map<String, Value>,
     options: PayloadOptions,
-    store: &dyn ConversationSyncStore,
-) -> Result<ChangesPage, SyncStorageError> {
-    let stored = stored_value
-        .as_object()
-        .ok_or_else(|| SyncStorageError::protocol("Invalid conversation sync change result"))?;
+) -> Result<PreparedChangesPage, SyncStorageError> {
     let head = stored.get("head").and_then(Value::as_i64).unwrap_or(0);
     let (epoch, head_digest) = stored_lineage(stored)?;
     let head_position = ReplayPosition {
@@ -1855,14 +2047,22 @@ fn build_changes_page(
         encode_cursor_with_scope(&scope, &head_position).map_err(SyncStorageError::protocol)?;
 
     if let Some(reason) = lineage_reset_reason(after, stored, &epoch)? {
-        return Ok(ChangesPage {
+        return Ok(PreparedChangesPage {
             head,
+            epoch,
+            head_cursor: head_cursor.clone(),
+            positions: Vec::new(),
             events: Vec::new(),
             cursors: Vec::new(),
-            position: after.clone(),
-            head_cursor: head_cursor.clone(),
-            reset: Some(reset_required_event(conversation_id, &head_cursor, &reason)),
-            has_more: false,
+            reset: Some(ChangesPage {
+                head,
+                events: Vec::new(),
+                cursors: Vec::new(),
+                position: after.clone(),
+                head_cursor: head_cursor.clone(),
+                reset: Some(reset_required_event(conversation_id, &head_cursor, &reason)),
+                has_more: false,
+            }),
         });
     }
 
@@ -1913,17 +2113,30 @@ fn build_changes_page(
         events.push(event);
     }
 
-    if !options.diagnostic_none {
-        resolve_referenced_evidence_batch(&mut events, user_id, store)?;
-    }
-    for event in &mut events {
+    Ok(PreparedChangesPage {
+        head,
+        epoch,
+        head_cursor,
+        positions,
+        events,
+        cursors,
+        reset: None,
+    })
+}
+
+fn finalize_changes_page(
+    after: &ReplayPosition,
+    stored: &Map<String, Value>,
+    options: PayloadOptions,
+    mut prepared: PreparedChangesPage,
+) -> ChangesPage {
+    for event in &mut prepared.events {
         fold_change_projection_initiator(event);
         if options.provider_replay_none {
             strip_provider_replay(event);
         }
     }
-
-    let position = if let Some(last) = positions.last() {
+    let position = if let Some(last) = prepared.positions.last() {
         last.clone()
     } else {
         let anchor = stored
@@ -1934,7 +2147,7 @@ fn build_changes_page(
             .unwrap_or_else(|| after.digest.clone());
         ReplayPosition {
             sequence: after.sequence,
-            epoch,
+            epoch: prepared.epoch,
             digest: anchor,
         }
     };
@@ -1943,15 +2156,85 @@ fn build_changes_page(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    Ok(ChangesPage {
-        head,
-        events,
-        cursors,
+    ChangesPage {
+        head: prepared.head,
+        events: prepared.events,
+        cursors: prepared.cursors,
         position,
-        head_cursor,
+        head_cursor: prepared.head_cursor,
         reset: None,
         has_more,
-    })
+    }
+}
+
+fn build_changes_page(
+    conversation_id: &str,
+    user_id: i64,
+    after: &ReplayPosition,
+    stored_value: &Value,
+    options: PayloadOptions,
+    store: &dyn ConversationSyncStore,
+) -> Result<ChangesPage, SyncStorageError> {
+    let stored = stored_value
+        .as_object()
+        .ok_or_else(|| SyncStorageError::protocol("Invalid conversation sync change result"))?;
+    let mut prepared = prepare_changes_page(conversation_id, user_id, after, stored, options)?;
+    if let Some(reset_page) = prepared.reset {
+        return Ok(reset_page);
+    }
+    if !options.diagnostic_none {
+        resolve_referenced_evidence_batch(&mut prepared.events, user_id, store)?;
+    }
+    Ok(finalize_changes_page(after, stored, options, prepared))
+}
+
+async fn build_changes_page_async(
+    conversation_id: &str,
+    user_id: i64,
+    after: &ReplayPosition,
+    stored_value: &Value,
+    options: PayloadOptions,
+    store: &dyn ConversationSyncStore,
+) -> Result<ChangesPage, SyncStorageError> {
+    let stored = stored_value
+        .as_object()
+        .ok_or_else(|| SyncStorageError::protocol("Invalid conversation sync change result"))?;
+    let mut prepared = prepare_changes_page(conversation_id, user_id, after, stored, options)?;
+    if let Some(reset_page) = prepared.reset {
+        return Ok(reset_page);
+    }
+    if !options.diagnostic_none {
+        let mut targets: Vec<(usize, String, i64)> = Vec::new();
+        for (idx, change) in prepared.events.iter_mut().enumerate() {
+            if let Some((task_id, sequence)) = extract_evidence_reference(change) {
+                targets.push((idx, task_id, sequence));
+            }
+        }
+        if !targets.is_empty() {
+            let owned_refs: Vec<(String, i64)> = targets
+                .iter()
+                .map(|(_, task_id, seq)| (task_id.clone(), *seq))
+                .collect();
+            let frames = if let Some(fut) = store.task_events_batch_async(&owned_refs, user_id) {
+                fut.await?
+            } else {
+                let ref_pairs: Vec<(&str, i64)> = owned_refs
+                    .iter()
+                    .map(|(task_id, seq)| (task_id.as_str(), *seq))
+                    .collect();
+                store.task_events_batch(&ref_pairs, user_id)?
+            };
+            for ((idx, _, _), frame) in targets.into_iter().zip(frames) {
+                if let Some(body) = attempt_event_body_mut(&mut prepared.events[idx]) {
+                    body.remove(ATTEMPT_EVIDENCE_REFERENCE_KEY);
+                    if let Some(frame) = frame {
+                        body.insert("event".to_owned(), frame);
+                    }
+                }
+            }
+        }
+    }
+    Ok(finalize_changes_page(after, stored, options, prepared))
 }
 
 fn attempt_event_body_mut(change: &mut Value) -> Option<&mut Map<String, Value>> {

@@ -98,6 +98,138 @@ export function setCompletedMarkdownHtml(node: HTMLElement, html: string): boole
   return replaceChangedMarkdownSuffix(node, html, previous);
 }
 
+function directTagChild(parent: Element, tagName: string): HTMLElement | null {
+  for (let child = parent.firstElementChild; child; child = child.nextElementSibling) {
+    if (child.tagName === tagName) return child as HTMLElement;
+  }
+  return null;
+}
+
+function isPlainTextElement(node: Element): boolean {
+  return node.childNodes.length === 0
+    || (node.childNodes.length === 1 && node.firstChild?.nodeType === 3);
+}
+
+function appendPlainTextDelta(target: Element, nextText: string): void {
+  const prevText = target.textContent ?? '';
+  const delta = nextText.slice(prevText.length);
+  if (!delta) return;
+  if (target.firstChild && target.firstChild.nodeType === 3) {
+    (target.firstChild as Text).appendData(delta);
+  } else {
+    target.appendChild(target.ownerDocument.createTextNode(delta));
+  }
+}
+
+function syncElementAttributes(target: Element, source: Element): void {
+  for (const attr of Array.from(target.attributes)) {
+    if (!source.hasAttribute(attr.name)) target.removeAttribute(attr.name);
+  }
+  for (const attr of Array.from(source.attributes)) {
+    setStableAttribute(target, attr.name, attr.value);
+  }
+}
+
+function sameAttributes(a: Element, b: Element): boolean {
+  if (a.attributes.length !== b.attributes.length) return false;
+  for (const attr of Array.from(a.attributes)) {
+    if (b.getAttribute(attr.name) !== attr.value) return false;
+  }
+  return true;
+}
+
+function codeHeaderLanguage(header: Element): string {
+  return (header.querySelector('span')?.textContent ?? '').split(' · ')[0];
+}
+
+function patchStreamingPre(tail: Element, nextTail: Element): boolean {
+  if (tail.tagName !== 'PRE' || nextTail.tagName !== 'PRE') return false;
+  const tailCode = directTagChild(tail, 'CODE');
+  const nextCode = directTagChild(nextTail, 'CODE');
+  if (!tailCode || !nextCode) return false;
+  if (!isPlainTextElement(tailCode) || !isPlainTextElement(nextCode)) return false;
+  if (!sameAttributes(tailCode, nextCode)) return false;
+  const tailHeader = directClassChild<HTMLElement>(tail as HTMLElement, 'code-header');
+  const nextHeader = directClassChild<HTMLElement>(nextTail as HTMLElement, 'code-header');
+  if (Boolean(tailHeader) !== Boolean(nextHeader)) return false;
+  if (tailHeader && nextHeader && codeHeaderLanguage(tailHeader) !== codeHeaderLanguage(nextHeader)) {
+    return false;
+  }
+  // Ensure no unexpected sibling elements inside <pre> beyond optional .code-header and <code>.
+  const expectedChildren = tailHeader ? 2 : 1;
+  if (tail.children.length !== expectedChildren || nextTail.children.length !== expectedChildren) {
+    return false;
+  }
+  const prevText = tailCode.textContent ?? '';
+  const nextText = nextCode.textContent ?? '';
+  if (!nextText.startsWith(prevText)) return false;
+
+  appendPlainTextDelta(tailCode, nextText);
+  syncElementAttributes(tail, nextTail);
+  if (tailHeader && nextHeader && tailHeader.innerHTML !== nextHeader.innerHTML) {
+    const tailSpan = tailHeader.querySelector('span');
+    const nextSpan = nextHeader.querySelector('span');
+    if (tailSpan && nextSpan && tailHeader.children.length === nextHeader.children.length
+        && tailSpan.nextElementSibling?.outerHTML === nextSpan.nextElementSibling?.outerHTML) {
+      setStableText(tailSpan, nextSpan.textContent ?? '');
+      if (tailHeader.innerHTML !== nextHeader.innerHTML) {
+        tail.replaceChild(nextHeader, tailHeader);
+      }
+    } else {
+      tail.replaceChild(nextHeader, tailHeader);
+    }
+  }
+  return true;
+}
+
+function isPureListContainer(list: Element): boolean {
+  for (let child = list.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === 1) {
+      if ((child as Element).tagName !== 'LI') return false;
+    } else if (child.nodeType !== 3 || child.textContent?.trim()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function patchStreamingList(tail: Element, nextTail: Element): boolean {
+  if ((tail.tagName !== 'UL' && tail.tagName !== 'OL') || nextTail.tagName !== tail.tagName) {
+    return false;
+  }
+  if (!sameAttributes(tail, nextTail)) return false;
+  if (!isPureListContainer(tail) || !isPureListContainer(nextTail)) return false;
+  const oldItems = Array.from(tail.children);
+  const newItems = Array.from(nextTail.children);
+  let retainedCount = 0;
+  while (retainedCount < oldItems.length && retainedCount < newItems.length
+      && oldItems[retainedCount].outerHTML === newItems[retainedCount].outerHTML) {
+    retainedCount++;
+  }
+  // If the first differing <li> is a plain-text growing item, patch its Text node in place.
+  if (retainedCount < oldItems.length && retainedCount < newItems.length) {
+    const oldLi = oldItems[retainedCount];
+    const newLi = newItems[retainedCount];
+    if (!oldLi.attributes.length && !newLi.attributes.length
+        && isPlainTextElement(oldLi) && isPlainTextElement(newLi)
+        && (newLi.textContent ?? '').startsWith(oldLi.textContent ?? '')) {
+      appendPlainTextDelta(oldLi, newLi.textContent ?? '');
+      retainedCount++;
+    }
+  }
+  if (retainedCount === 0) return false;
+  const tailAnchor = oldItems[retainedCount - 1];
+  const nextAnchor = newItems[retainedCount - 1];
+  while (tailAnchor.nextSibling) tail.removeChild(tailAnchor.nextSibling);
+  let cursor = nextAnchor.nextSibling;
+  while (cursor) {
+    const next = cursor.nextSibling;
+    tail.appendChild(cursor);
+    cursor = next;
+  }
+  return true;
+}
+
 export function setStreamingMarkdownHtml(node: HTMLElement, html: string): boolean {
   const managedNode = node as ManagedHtmlElement;
   const previous = managedNode._tofuRenderedHtml;
@@ -119,10 +251,11 @@ export function setStreamingMarkdownHtml(node: HTMLElement, html: string): boole
   const template = node.ownerDocument.createElement('template');
   template.innerHTML = html.slice(boundary);
   const nextTail = template.content.firstChild;
-  // Growing plain paragraphs preserve their Text node and native selection.
-  // Any other final block (rich paragraph, code, list, table, quote) is
-  // replaced alone, without re-serializing earlier blocks. No source,
-  // token or DOM cache is added beyond the existing managed HTML witness.
+  // Growing plain paragraphs, growing plain-text <pre><code> blocks, and
+  // growing <ul>/<ol> lists patch O(delta) in place to preserve Text-node
+  // identity, scrollLeft, and native selection. Any other final block is
+  // replaced alone without re-serializing earlier blocks.
+  let patchedInPlace = false;
   if (tail.tagName === 'P' && !tail.attributes.length
       && tail.childNodes.length === 1 && tail.firstChild?.nodeType === 3
       && nextTail?.nodeType === 1 && (nextTail as Element).tagName === 'P'
@@ -130,6 +263,13 @@ export function setStreamingMarkdownHtml(node: HTMLElement, html: string): boole
       && nextTail.childNodes.length === 1 && nextTail.firstChild?.nodeType === 3
       && nextTail.textContent!.startsWith(tail.textContent ?? '')) {
     (tail.firstChild as Text).appendData(nextTail.textContent!.slice(tail.textContent!.length));
+    patchedInPlace = true;
+  } else if (nextTail?.nodeType === 1
+      && (patchStreamingPre(tail, nextTail as Element)
+        || patchStreamingList(tail, nextTail as Element))) {
+    patchedInPlace = true;
+  }
+  if (patchedInPlace && nextTail) {
     while (tail.nextSibling) node.removeChild(tail.nextSibling);
     template.content.removeChild(nextTail);
     node.appendChild(template.content);

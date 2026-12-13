@@ -176,3 +176,132 @@ impl MarketHistory {
             .map(|(date, _)| *date)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).expect("valid date")
+    }
+
+    fn bar(symbol: &str, date: NaiveDate, open: Option<f64>, close: Option<f64>) -> Bar {
+        Bar {
+            symbol: symbol.into(),
+            date,
+            open,
+            close,
+        }
+    }
+
+    #[test]
+    fn empty_history_reports_no_dates_quotes_or_closes() {
+        let history = MarketHistory::new(std::iter::empty()).expect("empty history");
+        let start = d(2025, 1, 1);
+        let end = d(2025, 12, 31);
+        assert_eq!(history.trading_dates(start, end).count(), 0);
+        assert_eq!(history.first_date(start, end), None);
+        assert_eq!(history.next_date(start, end), None);
+        assert_eq!(history.days_through(start, end), None);
+        assert!(history.quote("600519", start).is_none());
+        assert_eq!(history.closes("600519", start, end).count(), 0);
+        assert_eq!(history.next_bar_date("600519", start, end), None);
+    }
+
+    #[test]
+    fn unsorted_bars_canonicalize_identically_and_gap_quotes_are_handled_cleanly() {
+        let d1 = d(2025, 1, 2);
+        let d2 = d(2025, 1, 3);
+        let d3 = d(2025, 1, 6);
+
+        let ordered = MarketHistory::new([
+            bar("510300", d1, Some(4.0), Some(4.1)),
+            bar("510300", d2, Some(4.1), None),
+            bar("510300", d3, None, Some(4.3)),
+            bar("600519", d2, Some(1500.0), Some(1510.0)),
+        ])
+        .expect("ordered");
+        let reversed = MarketHistory::new([
+            bar("600519", d2, Some(1500.0), Some(1510.0)),
+            bar("510300", d3, None, Some(4.3)),
+            bar("510300", d2, Some(4.1), None),
+            bar("510300", d1, Some(4.0), Some(4.1)),
+        ])
+        .expect("reversed");
+
+        // Canonical digest is invariant to input bar order.
+        assert_eq!(ordered.digest(), reversed.digest());
+
+        // Digest changes when a quote value or presence changes.
+        let modified = MarketHistory::new([
+            bar("510300", d1, Some(4.0), Some(4.1)),
+            bar("510300", d2, Some(4.1), Some(4.2)),
+            bar("510300", d3, None, Some(4.3)),
+            bar("600519", d2, Some(1500.0), Some(1510.0)),
+        ])
+        .expect("modified");
+        assert_ne!(ordered.digest(), modified.digest());
+
+        assert_eq!(
+            ordered.trading_dates(d1, d3).collect::<Vec<_>>(),
+            vec![d1, d2, d3]
+        );
+        assert_eq!(ordered.trading_dates(d3, d1).count(), 0);
+        assert_eq!(ordered.days_through(d1, d2), Some(2));
+        assert_eq!(ordered.days_through(d2, d1), None);
+        assert_eq!(ordered.days_through(d1, d(2025, 1, 4)), None);
+
+        // closes skips None-close gap bars while preserving remaining closes.
+        assert_eq!(
+            ordered.closes("510300", d1, d3).collect::<Vec<_>>(),
+            vec![4.1, 4.3]
+        );
+        // next_bar_date follows per-symbol bars, unlike global next_date.
+        assert_eq!(ordered.next_date(d1, d3), Some(d2));
+        assert_eq!(ordered.next_bar_date("600519", d1, d3), Some(d2));
+        assert_eq!(ordered.next_bar_date("600519", d2, d3), None);
+        assert_eq!(ordered.next_date(d3, d3), None);
+    }
+
+    #[test]
+    fn invalid_symbols_non_finite_non_positive_prices_and_duplicates_are_rejected() {
+        let day = d(2025, 2, 10);
+
+        for bad_sym in ["", "600 519", "600519\n", "\t"] {
+            assert_eq!(
+                MarketHistory::new([bar(bad_sym, day, Some(10.0), Some(10.5))]).err(),
+                Some(MarketError::InvalidSymbol),
+                "expected InvalidSymbol for {bad_sym:?}"
+            );
+        }
+
+        for bad_price in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                MarketHistory::new([bar("600519", day, Some(bad_price), Some(10.0))]).err(),
+                Some(MarketError::InvalidPrice {
+                    symbol: "600519".into(),
+                    date: day,
+                })
+            );
+            assert_eq!(
+                MarketHistory::new([bar("600519", day, Some(10.0), Some(bad_price))]).err(),
+                Some(MarketError::InvalidPrice {
+                    symbol: "600519".into(),
+                    date: day,
+                })
+            );
+        }
+
+        assert_eq!(
+            MarketHistory::new([
+                bar("600519", day, Some(10.0), Some(11.0)),
+                bar("600519", day, Some(10.5), Some(11.5)),
+            ])
+            .err(),
+            Some(MarketError::DuplicateBar {
+                symbol: "600519".into(),
+                date: day,
+            })
+        );
+    }
+}

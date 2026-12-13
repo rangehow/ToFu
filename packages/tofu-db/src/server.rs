@@ -5,10 +5,11 @@
 //! performs exactly one Hello negotiation, and is the only supported bridge
 //! from decoded protocol requests to the semantic executor.
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -341,6 +342,21 @@ struct PendingStreamedRequest {
 }
 
 impl PendingStreamedRequest {
+    fn append_map(
+        pending_map: &mut HashMap<[u8; 16], Self>,
+        chunk: crate::protocol::BlobChunk,
+        session: &StorageV2Session,
+        frame_budget: &FrameAdmissionBudget,
+        now_unix_ms: u64,
+    ) -> io::Result<()> {
+        let mut entry = pending_map.remove(&chunk.correlation_id);
+        let result = Self::append(&mut entry, chunk, session, frame_budget, now_unix_ms);
+        if let Some(state) = entry {
+            pending_map.insert(state.correlation_id, state);
+        }
+        result
+    }
+
     fn append(
         pending: &mut Option<Self>,
         chunk: crate::protocol::BlobChunk,
@@ -518,7 +534,7 @@ impl Drop for StorageV2Authenticator {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct StorageV2Session {
     authenticated_scope: AuthenticatedScope,
     negotiated: NegotiatedProtocol,
@@ -526,7 +542,7 @@ pub struct StorageV2Session {
 
 #[path = "server_bindings.rs"]
 mod bindings;
-pub(crate) use bindings::StorageV2Stores;
+pub(crate) use bindings::{OwnedStorageV2Stores, StorageV2Stores};
 
 impl StorageV2Session {
     pub const fn negotiated(&self) -> NegotiatedProtocol {
@@ -1245,6 +1261,453 @@ pub(crate) fn serve_connection_until(
     }
 }
 
+/// Demand-created, zero-admission-cap dispatch pool for multiplexed
+/// `storage.v2` connections. Reuses idle workers via futex wakeup (~1-2 us) and
+/// spawns immediately when no worker is idle so hardware never caps or queues
+/// admitted RPCs; idle workers retire naturally after `idle_timeout`.
+pub(crate) struct DispatchWorkerPool {
+    stack_bytes: usize,
+    idle_timeout: Duration,
+    state: Arc<(Mutex<DispatchPoolState>, Condvar)>,
+}
+
+struct DispatchPoolState {
+    queue: VecDeque<Box<dyn FnOnce() + Send>>,
+    sleeping: usize,
+    waking: usize,
+    active_workers: usize,
+    closing: bool,
+}
+
+impl DispatchWorkerPool {
+    pub(crate) fn new(stack_bytes: usize, idle_timeout: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            stack_bytes,
+            idle_timeout,
+            state: Arc::new((
+                Mutex::new(DispatchPoolState {
+                    queue: VecDeque::new(),
+                    sleeping: 0,
+                    waking: 0,
+                    active_workers: 0,
+                    closing: false,
+                }),
+                Condvar::new(),
+            )),
+        })
+    }
+
+    pub(crate) fn execute(&self, task: Box<dyn FnOnce() + Send>) {
+        let (lock, cv) = &*self.state;
+        let need_spawn = {
+            let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.queue.push_back(task);
+            if guard.sleeping > guard.waking {
+                guard.waking += 1;
+                cv.notify_one();
+                false
+            } else {
+                guard.active_workers += 1;
+                true
+            }
+        };
+        if !need_spawn {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let idle_timeout = self.idle_timeout;
+        let spawned = thread::Builder::new()
+            .name("tofu-db-v2-dispatch".to_owned())
+            .stack_size(self.stack_bytes)
+            .spawn(move || Self::worker_loop(state, idle_timeout));
+        if spawned.is_err() {
+            // If the OS refuses a thread spawn, run one queued task inline and
+            // release the worker slot so the request never hangs.
+            let inline_task = {
+                let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.active_workers = guard.active_workers.saturating_sub(1);
+                if guard.active_workers == 0 {
+                    cv.notify_all();
+                }
+                guard.queue.pop_front()
+            };
+            if let Some(task) = inline_task {
+                task();
+            }
+        }
+    }
+
+    fn worker_loop(state: Arc<(Mutex<DispatchPoolState>, Condvar)>, idle_timeout: Duration) {
+        let (lock, cv) = &*state;
+        loop {
+            let task = {
+                let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(task) = guard.queue.pop_front() {
+                    Some(task)
+                } else if guard.closing {
+                    guard.active_workers = guard.active_workers.saturating_sub(1);
+                    if guard.active_workers == 0 {
+                        cv.notify_all();
+                    }
+                    return;
+                } else {
+                    guard.sleeping += 1;
+                    let waited = cv
+                        .wait_timeout(guard, idle_timeout)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut guard = waited.0;
+                    guard.sleeping -= 1;
+                    if guard.waking > 0 {
+                        guard.waking -= 1;
+                    }
+                    if let Some(task) = guard.queue.pop_front() {
+                        Some(task)
+                    } else if guard.closing || waited.1.timed_out() {
+                        guard.active_workers = guard.active_workers.saturating_sub(1);
+                        if guard.active_workers == 0 {
+                            cv.notify_all();
+                        }
+                        return;
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(task) = task {
+                task();
+            }
+        }
+    }
+
+    pub(crate) fn close_and_join(&self) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.closing = true;
+        cv.notify_all();
+        while guard.active_workers > 0 {
+            guard = cv
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+struct MuxWriterState<W> {
+    writer: W,
+    response_frames: u64,
+    write_error: Option<io::Error>,
+}
+
+struct InFlightGuard {
+    tracker: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.tracker;
+        let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = guard.saturating_sub(1);
+        if *guard == 0 {
+            cv.notify_all();
+        }
+    }
+}
+
+/// Full-duplex multiplexed `storage.v2` connection loop.
+///
+/// Decodes incoming frames continuously on the connection reader thread and
+/// dispatches each complete request concurrently onto `dispatch_pool`, writing
+/// responses back over the shared serialized writer as each completes (possibly
+/// out of order, matched by `correlation_id`). Long-lived commit watches never
+/// head-of-line block sibling reads/writes on the same socket, and client
+/// disconnect cancels parked watches immediately while letting already-admitted
+/// commits finish cleanly before teardown.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn serve_connection_multiplexed<R, W, S>(
+    reader: &mut R,
+    mut writer: W,
+    stores: Arc<OwnedStorageV2Stores>,
+    authenticator: &StorageV2Authenticator,
+    frame_budget: &FrameAdmissionBudget,
+    dispatch_pool: &Arc<DispatchWorkerPool>,
+    idle_timeout: Duration,
+    now_unix_ms: fn() -> u64,
+    stopping: &Arc<AtomicBool>,
+    wake_reader_on_write_error: S,
+) -> io::Result<ConnectionMetrics>
+where
+    R: Read,
+    W: Write + Send + 'static,
+    S: Fn() + Send + Sync + 'static,
+{
+    let first = read_frame_or_eof_with_buffer_plan(reader, |bytes| frame_budget.plan_frame(bytes))?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "storage.v2 connection closed before Hello",
+            )
+        })?;
+    let Message::Hello(hello) = first else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "storage.v2 first frame must be Hello",
+        ));
+    };
+    let session = authenticator.authenticate(&hello)?;
+    let acknowledgement = Message::Response(Response {
+        correlation_id: hello.correlation_id,
+        schema_id: session.negotiated().schema_id,
+        payload: Vec::new(),
+        status: 0,
+        error_code: None,
+        error_message: None,
+        retryable: false,
+    });
+    write_frame_with_buffer_plan(&mut writer, &acknowledgement, |bytes| {
+        frame_budget.plan_frame(bytes)
+    })?;
+
+    let mux_writer = Arc::new(Mutex::new(MuxWriterState {
+        writer,
+        response_frames: 1,
+        write_error: None,
+    }));
+    let in_flight = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let conn_cancelled = Arc::new(AtomicBool::new(false));
+    let wake_reader = Arc::new(wake_reader_on_write_error);
+    let mut request_frames: u64 = 0;
+    let mut pending_streams: HashMap<[u8; 16], PendingStreamedRequest> = HashMap::new();
+    let mut idle_since: Option<Instant> = None;
+    let mut read_error: Option<io::Error> = None;
+
+    let is_alive = || !stopping.load(Ordering::Acquire) && !conn_cancelled.load(Ordering::Acquire);
+
+    loop {
+        if !is_alive() {
+            break;
+        }
+        let message = match read_frame_or_idle_with_buffer_plan(reader, |bytes| {
+            frame_budget.plan_frame(bytes)
+        }) {
+            Ok(FrameRead::Message(message)) => {
+                idle_since = None;
+                message
+            }
+            Ok(FrameRead::Eof) => break,
+            Ok(FrameRead::IdleLapsed) => {
+                if !is_alive() {
+                    break;
+                }
+                let active_in_flight = *in_flight
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if active_in_flight > 0 {
+                    // Active requests (e.g. long-poll commit watches) keep the
+                    // session busy; only count idle time when nothing is running.
+                    idle_since = None;
+                    continue;
+                }
+                let started = idle_since.get_or_insert_with(Instant::now);
+                if started.elapsed() >= idle_timeout {
+                    break;
+                }
+                continue;
+            }
+            Err(error)
+                if !is_alive()
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                break;
+            }
+            Err(error) => {
+                read_error = Some(error);
+                break;
+            }
+        };
+
+        let admitted_at_ms = now_unix_ms();
+        let (request, streamed, stream_reservations) = match message {
+            Message::BlobChunk(chunk) => {
+                if let Err(error) = PendingStreamedRequest::append_map(
+                    &mut pending_streams,
+                    chunk,
+                    &session,
+                    frame_budget,
+                    admitted_at_ms,
+                ) {
+                    read_error = Some(error);
+                    break;
+                }
+                match request_frames.checked_add(1) {
+                    Some(next) => request_frames = next,
+                    None => {
+                        read_error = Some(io::Error::other("storage.v2 request metric overflow"));
+                        break;
+                    }
+                }
+                continue;
+            }
+            Message::Request(request) => {
+                if let Some(pending) = pending_streams.remove(&request.correlation_id) {
+                    match pending.consume(request) {
+                        Ok((assembled, reservations)) => (assembled, true, reservations),
+                        Err(error) => {
+                            read_error = Some(error);
+                            break;
+                        }
+                    }
+                } else {
+                    (request, false, Vec::new())
+                }
+            }
+            _ => {
+                read_error = Some(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "negotiated storage.v2 session accepts only request or blob-chunk messages",
+                ));
+                break;
+            }
+        };
+
+        match request_frames.checked_add(1) {
+            Some(next) => request_frames = next,
+            None => {
+                read_error = Some(io::Error::other("storage.v2 request metric overflow"));
+                break;
+            }
+        }
+
+        {
+            let mut count = in_flight
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *count += 1;
+        }
+        let guard = InFlightGuard {
+            tracker: Arc::clone(&in_flight),
+        };
+        let worker_stores = Arc::clone(&stores);
+        let worker_writer = Arc::clone(&mux_writer);
+        let worker_budget = frame_budget.clone();
+        let worker_stopping = Arc::clone(stopping);
+        let worker_cancel = Arc::clone(&conn_cancelled);
+        let worker_wake_reader = Arc::clone(&wake_reader);
+
+        dispatch_pool.execute(Box::new(move || {
+            let _in_flight_guard = guard;
+            let _stream_reservations = stream_reservations;
+            let stores_view = worker_stores.as_stores();
+            let mut local_now = now_unix_ms;
+            let mut local_alive = || {
+                !worker_stopping.load(Ordering::Acquire) && !worker_cancel.load(Ordering::Acquire)
+            };
+            let dispatched = dispatch_one_request_with_cancel(
+                &stores_view,
+                &session,
+                &request,
+                streamed,
+                admitted_at_ms,
+                &mut local_now,
+                &mut local_alive,
+                Some(&worker_cancel),
+            );
+            drop(_stream_reservations);
+
+            match dispatched {
+                Ok(RequestDispatch::Responded(response)) => {
+                    let mut w = worker_writer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if w.write_error.is_some() {
+                        return;
+                    }
+                    match write_response_frames(
+                        &mut w.writer,
+                        response.into_response(),
+                        &worker_budget,
+                    ) {
+                        Ok(written) => match w.response_frames.checked_add(written) {
+                            Some(next) => w.response_frames = next,
+                            None => {
+                                w.write_error =
+                                    Some(io::Error::other("storage.v2 response metric overflow"));
+                                worker_cancel.store(true, Ordering::Release);
+                                if let Some(control) = worker_stores.worker_control() {
+                                    control.notify_cancel();
+                                }
+                                worker_wake_reader();
+                            }
+                        },
+                        Err(error) => {
+                            w.write_error = Some(error);
+                            worker_cancel.store(true, Ordering::Release);
+                            if let Some(control) = worker_stores.worker_control() {
+                                control.notify_cancel();
+                            }
+                            worker_wake_reader();
+                        }
+                    }
+                }
+                Ok(RequestDispatch::ConnectionClosed) => {}
+                Err(error) => {
+                    let mut w = worker_writer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if w.write_error.is_none() {
+                        w.write_error = Some(error);
+                    }
+                    worker_cancel.store(true, Ordering::Release);
+                    if let Some(control) = worker_stores.worker_control() {
+                        control.notify_cancel();
+                    }
+                    worker_wake_reader();
+                }
+            }
+        }));
+    }
+
+    // Drop any incomplete streamed uploads immediately to release admission memory,
+    // wake parked commit watches on this connection, and wait for all admitted
+    // requests to complete their response writes before closing the socket.
+    pending_streams.clear();
+    conn_cancelled.store(true, Ordering::Release);
+    if let Some(control) = stores.worker_control() {
+        control.notify_cancel();
+    }
+    {
+        let (lock, cv) = &*in_flight;
+        let mut count = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *count > 0 {
+            count = cv
+                .wait(count)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    let mut w = mux_writer
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let write_error = w.write_error.take();
+    let response_frames = w.response_frames;
+    drop(w);
+
+    if let Some(error) = read_error {
+        return Err(error);
+    }
+    if let Some(error) = write_error {
+        return Err(error);
+    }
+    Ok(ConnectionMetrics {
+        request_frames,
+        response_frames,
+    })
+}
+
 /// Outcome of one dispatched request on the shared pipeline.
 pub(crate) enum RequestDispatch {
     Responded(DispatchedResponse),
@@ -1269,8 +1732,31 @@ pub(crate) fn dispatch_one_request(
     now_unix_ms: &mut impl FnMut() -> u64,
     connection_alive: &mut impl FnMut() -> bool,
 ) -> io::Result<RequestDispatch> {
+    dispatch_one_request_with_cancel(
+        stores,
+        session,
+        request,
+        streamed,
+        admitted_at_ms,
+        now_unix_ms,
+        connection_alive,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_one_request_with_cancel(
+    stores: &StorageV2Stores<'_>,
+    session: &StorageV2Session,
+    request: &Request,
+    streamed: bool,
+    admitted_at_ms: u64,
+    now_unix_ms: &mut impl FnMut() -> u64,
+    connection_alive: &mut impl FnMut() -> bool,
+    watch_cancel: Option<&AtomicBool>,
+) -> io::Result<RequestDispatch> {
     profile_request_dispatch(&request.operation, || {
-        dispatch_one_request_inner(
+        dispatch_one_request_inner_mode_with_cancel(
             stores,
             session,
             request,
@@ -1278,6 +1764,8 @@ pub(crate) fn dispatch_one_request(
             admitted_at_ms,
             now_unix_ms,
             connection_alive,
+            watch_cancel,
+            true,
         )
     })
 }
@@ -1301,27 +1789,7 @@ pub(crate) fn profile_request_dispatch(
     result
 }
 
-pub(crate) fn dispatch_one_request_inner(
-    stores: &StorageV2Stores<'_>,
-    session: &StorageV2Session,
-    request: &Request,
-    streamed: bool,
-    admitted_at_ms: u64,
-    now_unix_ms: &mut impl FnMut() -> u64,
-    connection_alive: &mut impl FnMut() -> bool,
-) -> io::Result<RequestDispatch> {
-    dispatch_one_request_inner_mode(
-        stores,
-        session,
-        request,
-        streamed,
-        admitted_at_ms,
-        now_unix_ms,
-        connection_alive,
-        true,
-    )
-}
-
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_one_request_inner_mode(
     stores: &StorageV2Stores<'_>,
@@ -1331,6 +1799,31 @@ pub(crate) fn dispatch_one_request_inner_mode(
     admitted_at_ms: u64,
     now_unix_ms: &mut impl FnMut() -> u64,
     connection_alive: &mut impl FnMut() -> bool,
+    allow_parallel: bool,
+) -> io::Result<RequestDispatch> {
+    dispatch_one_request_inner_mode_with_cancel(
+        stores,
+        session,
+        request,
+        streamed,
+        admitted_at_ms,
+        now_unix_ms,
+        connection_alive,
+        None,
+        allow_parallel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_one_request_inner_mode_with_cancel(
+    stores: &StorageV2Stores<'_>,
+    session: &StorageV2Session,
+    request: &Request,
+    streamed: bool,
+    admitted_at_ms: u64,
+    now_unix_ms: &mut impl FnMut() -> u64,
+    connection_alive: &mut impl FnMut() -> bool,
+    watch_cancel: Option<&AtomicBool>,
     allow_parallel: bool,
 ) -> io::Result<RequestDispatch> {
     if allow_parallel {
@@ -1346,11 +1839,12 @@ pub(crate) fn dispatch_one_request_inner_mode(
         stores.worker_control.as_ref().filter(|_| worker_watch)
     {
         control
-            .respond(
+            .respond_cancelled(
                 request,
                 session.negotiated.schema_id,
                 admitted_at_ms,
                 *scope,
+                watch_cancel,
             )
             .into()
     } else if let Some(checkpoint_control) = stores.checkpoint_control.as_ref().filter(|_| {

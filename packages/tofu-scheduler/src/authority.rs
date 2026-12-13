@@ -863,14 +863,17 @@ mod tests {
         });
         assert_eq!(row_scope(&row).unwrap(), "project");
         assert_eq!(read_grant(&row).unwrap(), Some(grant.clone()));
-        assert!(require_control(
-            "worker",
-            Some("/work/project"),
-            Some("assign-1"),
-            &row,
-            Some(true)
-        )
-        .is_ok());
+        assert_eq!(
+            require_control(
+                "worker",
+                Some("/work/project"),
+                Some("assign-1"),
+                &row,
+                Some(true)
+            )
+            .unwrap(),
+            grant
+        );
         let err = require_control(
             "worker",
             Some("/work/project"),
@@ -879,11 +882,16 @@ mod tests {
             Some(true),
         )
         .unwrap_err();
+        assert_eq!(err.error_type, "SchedulerRefused");
         assert_eq!(err.code.as_deref(), Some("scheduler_out_of_grant"));
         let err = require_control("coordinator", Some("/work/other"), None, &row, Some(false))
             .unwrap_err();
+        assert_eq!(err.error_type, "SchedulerRefused");
         assert_eq!(err.code.as_deref(), Some("scheduler_out_of_project"));
-        assert!(require_control("router", Some("/router"), None, &row, Some(false)).is_ok());
+        assert_eq!(
+            require_control("router", Some("/router"), None, &row, Some(false)).unwrap(),
+            grant
+        );
     }
 
     #[test]

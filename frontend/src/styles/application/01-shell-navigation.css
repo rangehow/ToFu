@@ -63,47 +63,8 @@ html[data-rail] .folder-quickadd{display:none}
 .new-chat-btn:hover{background:var(--chat-primary-hover);border-color:var(--accent)}
 .new-chat-btn:focus-visible{outline:calc(2 * var(--control-edge-inset)) solid var(--accent);outline-offset:calc(2 * var(--control-edge-inset))}
 .new-chat-btn:active{background:var(--bg-active)}
-/* new-folder-btn removed — folders use tab bar with "+" button */
-/* ── Folder create/rename dialog ── */
-.folder-dialog-overlay{position:fixed;inset:0;height:var(--vh100,100vh);background:rgba(0,0,0,0.5);z-index:9999;display:flex;align-items:center;justify-content:center;animation:fadeIn 0.15s ease}
-.folder-dialog{background:var(--bg-secondary);border:1px solid var(--border-light);border-radius:var(--radius);padding:var(--space-5) var(--space-6);width:340px;max-width:90vw;box-shadow:0 8px 32px rgba(0,0,0,0.5)}
-.folder-dialog-title{font-size:15px;font-weight:600;color:var(--text-primary);margin-bottom:14px}
-.folder-dialog-input{width:100%;padding:9px var(--space-3);background:var(--bg-primary);border:1px solid var(--border);border-radius:var(--radius-xs);color:var(--text-primary);font-size:var(--font-size-lg);font-family:inherit;outline:none;transition:border-color var(--transition)}
-.folder-dialog-input:focus{border-color:var(--accent)}
-.folder-dialog-path{margin-top:var(--space-2)}
-.folder-dialog-label{font-size:var(--font-size-md);font-weight:600;color:var(--text-secondary);margin:12px 1px 6px}
-.folder-dialog-hint{font-size:var(--font-size-sm);color:var(--text-tertiary);margin:6px 1px 0}
-/* ── Multi-path default-root picker ── */
-.fpp{margin-top:2px}
-.fpp-chips{display:flex;flex-wrap:wrap;gap:var(--space-1);min-height:26px;padding:var(--space-1);background:var(--bg-primary);border:1px solid var(--border);border-radius:var(--radius-xs)}
-.fpp-chip{display:inline-flex;align-items:center;gap:6px;padding:3px 6px 3px 9px;background:var(--bg-tertiary);border:1px solid var(--border);border-radius:999px;font-size:var(--font-size-sm);color:var(--text-primary);max-width:100%}
-.fpp-chip-primary{border-color:var(--accent)}
-.fpp-chip-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:180px}
-.fpp-chip-badge{font-size:10px;line-height:14px;padding:0 5px;border-radius:6px;background:var(--accent-subtle);color:var(--accent);font-weight:600}
-.fpp-chip-x{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;padding:0;border:none;background:transparent;color:var(--text-tertiary);cursor:pointer;border-radius:50%;font-size:14px;line-height:1}
-.fpp-chip-x:hover{color:var(--text-primary);background:var(--bg-hover)}
-.fpp-empty{font-size:var(--font-size-sm);color:var(--text-tertiary);padding:2px 4px}
-.fpp-toolbar{display:flex;gap:var(--space-2);margin-top:var(--space-2)}
-.fpp-path-input{flex:1;min-width:0;padding:6px var(--space-2);background:var(--bg-primary);border:1px solid var(--border);border-radius:var(--radius-xs);color:var(--text-primary);font-size:var(--font-size-md);font-family:inherit;outline:none}
-.fpp-path-input:focus{border-color:var(--accent)}
-.fpp-add-btn{flex:none;padding:6px var(--space-3);background:var(--bg-tertiary);border:1px solid var(--border);border-radius:var(--radius-xs);color:var(--text-primary);font-size:var(--font-size-md);cursor:pointer}
-.fpp-add-btn:hover{background:var(--bg-hover)}
-.fpp-browse-btn{flex:none;padding:6px var(--space-3);background:var(--bg-tertiary);border:1px solid var(--border);border-radius:var(--radius-xs);color:var(--text-primary);font-size:var(--font-size-md);cursor:pointer}
-.fpp-recent-label{font-size:var(--font-size-sm);font-weight:600;color:var(--text-tertiary);margin:10px 1px 4px}
-.fpp-recent{display:flex;flex-direction:column;gap:var(--space-1);max-height:150px;overflow-y:auto;scrollbar-width:thin}
-.fpp-recent-item{display:flex;align-items:center;gap:var(--space-2);padding:6px 8px;background:transparent;border:1px solid transparent;border-radius:var(--radius-xs);cursor:pointer;text-align:left;font-family:inherit;min-width:0}
-.fpp-recent-item:hover{background:var(--bg-hover);border-color:var(--border)}
-.fpp-recent-plus{flex:none;width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;border-radius:50%;background:var(--accent-subtle);color:var(--accent);font-size:14px;font-weight:600}
-.fpp-recent-text{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
-.fpp-recent-name{font-size:var(--font-size-md);font-weight:600;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.fpp-recent-full{font-size:10.5px;color:var(--text-tertiary);font-family:'JetBrains Mono',monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;direction:rtl;text-align:left}
-.folder-dialog-colors{display:flex;gap:var(--space-2);margin:14px 0 18px;flex-wrap:wrap}
-.folder-color-dot{width:22px;height:22px;border-radius:50%;cursor:pointer;border:2px solid transparent;transition:border-color 0.15s,transform 0.15s;flex-shrink:0}
-.folder-color-dot:hover{transform:scale(1.15)}
-.folder-color-dot.selected{border-color:var(--text-primary);transform:scale(1.15)}
-.folder-dialog-actions{display:flex;gap:var(--space-2);justify-content:flex-end}
-.folder-dialog-cancel{padding:7px var(--space-4);background:var(--bg-tertiary);color:var(--text-secondary);border:1px solid var(--border);border-radius:var(--radius-xs);font-size:var(--font-size-md);font-family:inherit;cursor:pointer;transition:background var(--transition)}.folder-dialog-cancel:hover{background:var(--bg-hover)}
-.folder-dialog-ok{padding:7px var(--space-4);background:var(--accent);color:var(--text-on-accent);border:none;border-radius:var(--radius-xs);font-size:var(--font-size-md);font-weight:600;font-family:inherit;cursor:pointer;transition:background var(--transition)}.folder-dialog-ok:hover{background:var(--accent-hover)}.folder-dialog-ok:disabled{opacity:0.6;cursor:not-allowed}
+/* new-folder-btn and legacy .folder-dialog* / .fpp-* rules retired; folder
+ * settings live in 31-folder-settings.css via the native project dialog. */
 
 /* ── Conversation rename dialog (dedicated, redesigned) ── */
 .conv-rename-overlay{position:fixed;inset:0;height:var(--vh100,100vh);background:rgba(0,0,0,0.55);backdrop-filter:blur(2px);z-index:9999;display:flex;align-items:center;justify-content:center;animation:fadeIn 0.15s ease}
@@ -252,7 +213,7 @@ html[data-rail] .folder-quickadd{display:none}
 /* ── Sidebar search (expandable panel) ── */
 .sidebar-search-wrapper{padding:var(--space-1) var(--space-3) var(--space-2);position:relative;flex-shrink:0;animation:searchSlideDown 0.15s ease}
 @keyframes searchSlideDown{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:translateY(0)}}
-.sidebar-search-box{display:flex;align-items:center;background:var(--bg-tertiary);border:1px solid var(--accent);border-radius:var(--radius-sm);padding:0 10px;box-shadow:0 0 0 3px rgba(110,86,207,0.10)}
+.sidebar-search-box{display:flex;align-items:center;background:var(--bg-tertiary);border:1px solid var(--accent);border-radius:var(--radius-sm);padding:0 10px;box-shadow:var(--focus-ring)}
 .sidebar-search-icon{color:var(--accent);display:flex;align-items:center;flex-shrink:0}
 .sidebar-search-input{flex:1;background:transparent;border:none;outline:none;color:var(--text-primary);font-family:inherit;font-size:12.5px;padding:var(--space-2);min-width:0}
 .sidebar-search-input::placeholder{color:var(--text-tertiary)}
@@ -260,7 +221,7 @@ html[data-rail] .folder-quickadd{display:none}
 .sidebar-search-clear:hover{color:var(--text-primary);background:var(--bg-hover)}
 .sidebar-search-stats{font-size:10px;color:var(--text-tertiary);padding:var(--space-1) var(--space-1) 0;font-family:'JetBrains Mono',monospace;display:none}
 .sidebar-search-stats.visible{display:block}
-.sidebar-search-highlight{background:rgba(110,86,207,0.35);color:var(--text-primary);border-radius:2px;padding:0 1px}
+.sidebar-search-highlight{background:color-mix(in srgb,var(--accent) 28%,transparent);color:var(--text-primary);border-radius:2px;padding:0 1px}
 .conv-item-snippet{font-size:var(--font-size-xs);color:var(--text-tertiary);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.3}
 .sidebar-search-empty{padding:var(--space-6) var(--space-4);text-align:center;color:var(--text-tertiary);font-size:var(--font-size-sm);line-height:1.5}
 .sidebar-search-empty-icon{font-size:var(--font-size-4xl);margin-bottom:var(--space-2);opacity:.5}
@@ -322,7 +283,7 @@ html[data-rail] .folder-quickadd{display:none}
 .conv-item.active>.conv-actions{background:linear-gradient(90deg,transparent 0%,var(--bg-active) 40%)}
 .conv-item.active:hover>.conv-actions{opacity:1;pointer-events:auto;background:linear-gradient(90deg,transparent 0%,var(--bg-active) 40%)}
 .conv-action-btn{display:flex;align-items:center;justify-content:center;width:28px;height:28px;border:none;background:none;color:var(--text-tertiary);cursor:pointer;border-radius:var(--radius-xs);transition:color 0.15s ease,background-color 0.15s ease}
-.conv-action-btn:hover{background:rgba(255,255,255,0.08);color:var(--text-primary)}
+.conv-action-btn:hover{background:color-mix(in srgb,var(--text-primary) 10%,transparent);color:var(--text-primary)}
 /* conv-pin hover removed — replaced by folders */
 .conv-action-btn.conv-delete:hover{color:var(--error-text);background:var(--error-bg)}
 
@@ -331,19 +292,19 @@ html[data-rail] .folder-quickadd{display:none}
 /* pinned hint removed — replaced by folders */
 /* ── Streaming dot ── */
 .conv-streaming-dot{width:8px;height:8px;border-radius:50%;background:var(--accent);flex-shrink:0;animation:pulse 1.5s infinite}
-/* ── Translating dot — teal pulsing, visually distinct from streaming blue ── */
-.conv-translating-dot{width:8px;height:8px;border-radius:50%;background:#14b8a6;flex-shrink:0;animation:translateDotPulse 1.2s ease-in-out infinite;box-shadow:0 0 5px rgba(20,184,166,0.4)}
-@keyframes translateDotPulse{0%,100%{opacity:1;transform:scale(1);box-shadow:0 0 5px rgba(20,184,166,0.4)}50%{opacity:0.5;transform:scale(0.8);box-shadow:0 0 2px rgba(20,184,166,0.2)}}
+/* ── Translating dot — teal pulsing, compositor-only opacity/transform ── */
+.conv-translating-dot{width:8px;height:8px;border-radius:50%;background:#14b8a6;flex-shrink:0;animation:translateDotPulse 1.2s ease-in-out infinite}
+@keyframes translateDotPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:0.45;transform:scale(0.82)}}
 /* ── Memory-prefetch dot — amber pulsing; matches the in-bubble chip color ── */
-.conv-memprefetch-dot{width:8px;height:8px;border-radius:50%;background:#eab308;flex-shrink:0;animation:memPrefetchDotPulse 1.2s ease-in-out infinite;box-shadow:0 0 5px rgba(234,179,8,0.4)}
-@keyframes memPrefetchDotPulse{0%,100%{opacity:1;transform:scale(1);box-shadow:0 0 5px rgba(234,179,8,0.4)}50%{opacity:0.5;transform:scale(0.8);box-shadow:0 0 2px rgba(234,179,8,0.2)}}
+.conv-memprefetch-dot{width:8px;height:8px;border-radius:50%;background:#eab308;flex-shrink:0;animation:memPrefetchDotPulse 1.2s ease-in-out infinite}
+@keyframes memPrefetchDotPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:0.45;transform:scale(0.82)}}
 /* ── Rate-limit dot — recolors the base streaming dot amber while the turn is
  *   queued on a 429 (mirrors the in-bubble 限流中 chip). Kept as a modifier on
  *   .conv-streaming-dot so it stays inside the existing DOM-reconcile selector. ── */
-.conv-streaming-dot.conv-ratelimit-dot{background:#eab308;box-shadow:0 0 5px rgba(234,179,8,0.4)}
-/* ── Awaiting-human dot — amber blinking, more prominent than streaming ── */
-.conv-awaiting-human-dot{width:9px;height:9px;border-radius:50%;background:#f59e0b;flex-shrink:0;animation:hgDotBlink 1s ease-in-out infinite;box-shadow:0 0 6px rgba(245,158,11,0.5)}
-@keyframes hgDotBlink{0%,100%{opacity:1;box-shadow:0 0 6px rgba(245,158,11,0.5)}50%{opacity:0.3;box-shadow:0 0 2px rgba(245,158,11,0.2)}}
+.conv-streaming-dot.conv-ratelimit-dot{background:#eab308}
+/* ── Awaiting-human dot — amber blinking, compositor-only ── */
+.conv-awaiting-human-dot{width:9px;height:9px;border-radius:50%;background:#f59e0b;flex-shrink:0;animation:hgDotBlink 1s ease-in-out infinite}
+@keyframes hgDotBlink{0%,100%{opacity:1;transform:scale(1)}50%{opacity:0.3;transform:scale(0.85)}}
 /* ── Error dot — settled failure state, static red with a soft glow (no pulse: the turn is over) ── */
 .conv-error-dot{width:8px;height:8px;border-radius:50%;background:#ef4444;flex-shrink:0;box-shadow:0 0 5px rgba(239,68,68,0.5);animation:errDotFadeIn .3s ease}
 @keyframes errDotFadeIn{from{opacity:0;transform:scale(0.6)}to{opacity:1;transform:scale(1)}}
@@ -387,9 +348,9 @@ html[data-rail] .folder-quickadd{display:none}
 .collab-has-decisions{box-shadow:inset 3px 0 0 #e0a13a}
 .collab-peer-epics{display:inline-flex;align-items:center;gap:10px;min-width:0;overflow:hidden;margin-left:var(--space-1)}
 .collab-peer-epic{display:inline-flex;align-items:center;gap:5px;min-width:0;overflow:hidden;color:var(--text-tertiary)}
-.collab-peer-dot{width:6px;height:6px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 0 var(--accent);animation:presencePulse 2s infinite;flex:0 0 auto}
+.collab-peer-dot{width:6px;height:6px;border-radius:50%;background:var(--accent);animation:presencePulse 2s ease-in-out infinite;flex:0 0 auto}
 .collab-epic-title{color:var(--text-primary);font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}
-@keyframes presencePulse{0%{box-shadow:0 0 0 0 rgba(110,86,207,.5)}70%{box-shadow:0 0 0 5px rgba(110,86,207,0)}100%{box-shadow:0 0 0 0 rgba(110,86,207,0)}}
+@keyframes presencePulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:0.45;transform:scale(1.25)}}
 /* ★ Perf: will-change:scroll-position promotes chat-container to its own compositor layer,
  * preventing scroll from triggering layout/paint of the parent .main container. */
 /* ── Icon alignment utility (base layer; theme-agnostic) ──

@@ -425,3 +425,102 @@ impl Builder {
         self.dom
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::html::tokenizer::parse;
+
+    #[test]
+    fn traversal_ancestors_attributes_and_decompose_behave_like_bs4() {
+        let html = r#"<!DOCTYPE html>
+            <html><body>
+              <nav id="top"><a href="/home" rel="noopener noreferrer" class="btn primary" data-x="first" data-x="second">Home</a></nav>
+              <main><article class="post"><p>Alpha <b>Beta</b></p><aside>Ad copy</aside><p>Gamma</p></article></main>
+            </body></html>"#;
+        let mut dom = parse(html);
+
+        let nav = dom.find_named(ROOT, "nav").expect("nav");
+        let link = dom.find_named(nav, "a").expect("a");
+        assert!(dom.is_element(link));
+        assert!(dom.has_ancestor_named(link, &["nav", "header"]));
+        assert!(!dom.has_ancestor_named(link, &["article", "main"]));
+        // Duplicate attribute: last wins; multi-valued attributes split on whitespace
+        assert_eq!(dom.attr_str(link, "data-x").as_deref(), Some("second"));
+        assert!(matches!(
+            dom.attr(link, "class"),
+            Some(Attr::List(items)) if items == &["btn", "primary"]
+        ));
+        assert!(matches!(
+            dom.attr(link, "rel"),
+            Some(Attr::List(items)) if items == &["noopener", "noreferrer"]
+        ));
+        assert_eq!(
+            dom.attr_str(link, "rel").as_deref(),
+            Some("noopener noreferrer")
+        );
+
+        // Pre-order descendants and decompose detaches subtree without disturbing siblings
+        let article = dom.find_named(ROOT, "article").expect("article");
+        let ps_before = dom.find_all_named(article, "p");
+        assert_eq!(ps_before.len(), 2);
+        assert_eq!(dom.get_text(article, " ", true), "Alpha Beta Ad copy Gamma");
+
+        let aside = dom.find_named(article, "aside").expect("aside");
+        dom.decompose(aside);
+        assert_eq!(dom.nodes[aside].parent, None);
+        assert_eq!(dom.find_named(article, "aside"), None);
+        assert_eq!(dom.get_text(article, " ", true), "Alpha Beta Gamma");
+    }
+
+    #[test]
+    fn handles_malformed_nesting_void_tags_stray_closers_and_whitespace() {
+        // Overlapping tags + void <br>/<img> with redundant </img> + stray </div> + unclosed <p>
+        let html = "<div><p>One<br>Two<img src=\"a.png\"></img><b>Bold</p>After</b></span></div></div><pre>  keep\n  spaces  </pre>";
+        let dom = parse(html);
+        let div = dom.find_named(ROOT, "div").expect("div");
+        assert_eq!(dom.find_all_named(div, "br").len(), 1);
+        assert_eq!(dom.find_all_named(div, "img").len(), 1);
+        assert_eq!(dom.get_text(div, "|", true), "One|Two|Bold|After");
+
+        // <pre> preserves exact internal whitespace unlike normal elements
+        let pre = dom.find_named(ROOT, "pre").expect("pre");
+        assert_eq!(dom.get_text(pre, "", false), "  keep\n  spaces  ");
+    }
+
+    #[test]
+    fn isolates_script_style_template_ruby_and_comment_containers_from_body_text() {
+        let html = r#"<div>
+            <!-- hidden comment -->
+            <script>var secret = 1;</script>
+            <style>.x { display: none; }</style>
+            <template><p>Template hidden</p></template>
+            <ruby>漢<rp>(</rp><rt>かん</rt><rp>)</rp></ruby>
+            <p>Visible &amp; &#65; &#x42;</p>
+        </div>"#;
+        let dom = parse(html);
+        let div = dom.find_named(ROOT, "div").expect("div");
+        // Body get_text excludes script, style, template, ruby annotations, and comments
+        assert_eq!(dom.get_text(div, " ", true), "漢 Visible & A B");
+
+        // Direct query on script/style/rt/rp yields their dedicated container text
+        let script = dom.find_named(div, "script").expect("script");
+        assert_eq!(dom.get_text(script, "", true), "var secret = 1;");
+        let style = dom.find_named(div, "style").expect("style");
+        assert_eq!(dom.get_text(style, "", true), ".x { display: none; }");
+        let rt = dom.find_named(div, "rt").expect("rt");
+        assert_eq!(dom.get_text(rt, "", true), "かん");
+
+        // CDATA sections are included in main text while comments/PIs are excluded
+        let mut b = Builder::new();
+        b.handle_starttag("p".into(), vec![], false);
+        b.handle_data("Lead ");
+        b.unknown_decl("CDATA[raw payload");
+        b.handle_comment("ignored");
+        b.handle_pi("xml version=\"1.0\"");
+        b.handle_endtag("p", true);
+        let cdom = b.finish();
+        let p = cdom.find_named(ROOT, "p").expect("p");
+        assert_eq!(cdom.get_text(p, "", false), "Lead raw payload");
+    }
+}

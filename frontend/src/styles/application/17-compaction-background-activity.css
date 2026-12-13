@@ -26,7 +26,7 @@
   border: 1px solid var(--border-subtle, rgba(255,255,255,0.08));
   border-radius: 4px;
   cursor: pointer;
-  transition: all 120ms ease;
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-standard);
   text-align: left;
   line-height: 1.35;
 }
@@ -103,7 +103,7 @@
   background: none;
   border: none;
   cursor: pointer;
-  color: var(--text);
+  color: var(--text-primary);
   text-align: left;
   font: inherit;
 }
@@ -185,7 +185,7 @@ details.compact-card:not([open]) > .compact-card-body { display: none; }
   letter-spacing: .055em;
 }
 .compaction-token-value {
-  color: var(--text-primary, var(--text));
+  color: var(--text-primary);
   font: 650 11px/1.2 var(--font-mono, 'JetBrains Mono', ui-monospace, monospace);
   white-space: nowrap;
 }
@@ -288,7 +288,7 @@ details.compact-card:not([open]) > .compact-card-body { display: none; }
   overflow-y: auto;
   font-size: var(--font-size-sm);
   line-height: 1.5;
-  color: var(--text-secondary, var(--text));
+  color: var(--text-secondary);
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -361,7 +361,7 @@ details.compact-card:not([open]) > .compact-card-body { display: none; }
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: all 120ms ease;
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-standard);
 }
 .compaction-drawer-close:hover {
   color: var(--text-primary);
@@ -418,7 +418,7 @@ details.compact-card:not([open]) > .compact-card-body { display: none; }
   cursor: pointer;
   border-bottom: 2px solid transparent;
   margin-bottom: -1px;
-  transition: all 120ms ease;
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-standard);
 }
 .compaction-tab:hover { color: var(--text-secondary); }
 .compaction-tab.is-active {
@@ -628,7 +628,7 @@ details.compact-card:not([open]) > .compact-card-body { display: none; }
   font-size: var(--font-size-xs);
   border-radius: 3px;
   cursor: pointer;
-  transition: all 120ms ease;
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-standard);
 }
 .cd-image-placeholder button:hover {
   background: color-mix(in srgb, var(--accent) 15%, transparent);
@@ -671,7 +671,7 @@ details.compact-card:not([open]) > .compact-card-body { display: none; }
   border-radius: 4px;
   background: var(--bg-elevated, rgba(255,255,255,0.02));
   cursor: pointer;
-  transition: all 120ms ease;
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-standard);
 }
 .cd-history-item:hover {
   border-color: color-mix(in srgb, var(--accent) 55%, var(--border-subtle, rgba(255,255,255,0.08)));
@@ -735,7 +735,7 @@ details.compact-card:not([open]) > .compact-card-body { display: none; }
   border: 1px solid var(--border-subtle, rgba(255,255,255,0.1));
   border-radius: 4px;
   cursor: pointer;
-  transition: all 120ms ease;
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-standard);
 }
 .compaction-drawer-btn:hover {
   color: var(--text-primary);

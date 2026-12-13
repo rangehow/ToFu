@@ -2194,8 +2194,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_classify_search_response_challenge_form() {
-        let p = JsonValue::Object(vec![
+    fn test_classify_search_response_challenge_status_results_and_empty() {
+        // Challenge form -> soft block
+        let challenge = JsonValue::Object(vec![
             ("status_code".into(), j_int(200)),
             ("parsed_count".into(), j_int(0)),
             (
@@ -2203,22 +2204,144 @@ mod tests {
                 j_str("<html><body><form id=\"challenge-form\"></form></body></html>"),
             ),
         ]);
-        let res = classify_search_response(&p);
-        assert_eq!(res.get_str("kind"), Some("soft"));
+        assert_eq!(
+            classify_search_response(&challenge).get_str("kind"),
+            Some("soft")
+        );
+
+        // Cloudflare cf-mitigated: challenge header -> soft block even with parsed_count > 0
+        let cf = JsonValue::Object(vec![
+            ("status_code".into(), j_int(200)),
+            ("cf_mitigated".into(), j_str("Challenge")),
+            ("parsed_count".into(), j_int(3)),
+            ("body".into(), j_str("<html>ok</html>")),
+        ]);
+        assert_eq!(classify_search_response(&cf).get_str("kind"), Some("soft"));
+
+        // Non-200 HTTP status -> status error with exact code
+        let rate_limited = JsonValue::Object(vec![
+            ("status_code".into(), j_int(429)),
+            ("parsed_count".into(), j_int(0)),
+            ("body".into(), j_str("Too Many Requests")),
+        ]);
+        let rl_res = classify_search_response(&rate_limited);
+        assert_eq!(rl_res.get_str("kind"), Some("status"));
+        assert_eq!(rl_res.get_i64("value"), Some(429));
+
+        // 200 with parsed rows -> results
+        let ok = JsonValue::Object(vec![
+            ("status_code".into(), j_int(200)),
+            ("parsed_count".into(), j_int(5)),
+            ("body".into(), j_str("<html>results</html>")),
+        ]);
+        let ok_res = classify_search_response(&ok);
+        assert_eq!(ok_res.get_str("kind"), Some("results"));
+        assert_eq!(ok_res.get_i64("value"), Some(5));
+
+        // 200 with 0 parsed rows and large body (> 20KB) -> soft block; small clean body -> empty
+        let large_zero = JsonValue::Object(vec![
+            ("status_code".into(), j_int(200)),
+            ("parsed_count".into(), j_int(0)),
+            ("body".into(), j_str("a".repeat(SOFT_BLOCK_BODY_BYTES + 1))),
+        ]);
+        assert_eq!(
+            classify_search_response(&large_zero).get_str("kind"),
+            Some("soft")
+        );
+
+        let small_zero = JsonValue::Object(vec![
+            ("status_code".into(), j_int(200)),
+            ("parsed_count".into(), j_int(0)),
+            ("body".into(), j_str("<html>No results</html>")),
+        ]);
+        assert_eq!(
+            classify_search_response(&small_zero).get_str("kind"),
+            Some("empty")
+        );
+
+        // Browser SERP policy refusal aborts cleanly
+        let browser_refused = classify_browser_serp_outcome(&JsonValue::Object(vec![
+            ("structured".into(), j_bool(true)),
+            ("reason".into(), j_str("policy_unavailable")),
+            ("has_html".into(), j_bool(true)),
+        ]));
+        assert_eq!(browser_refused.get_str("action"), Some("abort"));
+        assert_eq!(browser_refused.get_str("log_kind"), Some("policy_refused"));
     }
 
     #[test]
-    fn test_idna_authority_and_diversify() {
+    fn test_idna_edge_cases_request_validation_and_diversification() {
+        // Punycode conversion preserves port, path, query, fragment; strips trailing dot
+        assert_eq!(
+            idna_ascii_url("https://bücher.de.:8443/search?q=1#top").as_deref(),
+            Some("https://xn--bcher-kva.de:8443/search?q=1#top")
+        );
+        // Empty or invalid host returns None
+        assert_eq!(idna_ascii_url("https:///only-path"), None);
+        assert_eq!(idna_ascii_url("http://[::1/bad"), None);
+
         let labels = host_brand_labels_with_idna("https://bücher.de/x");
         assert!(labels.iter().any(|l| l.starts_with("xn--")));
         assert_eq!(
             classify_authority_with_idna("https://bücher.de/x", ""),
             "neutral"
         );
+
+        // Entity diversification spreads across distinct named hosts including IDNA URLs
+        let urls = vec![
+            "https://bücher.de/a".to_string(),
+            "https://bücher.de/b".to_string(),
+            "https://example.org/c".to_string(),
+        ];
+        let scores = vec![0.95, 0.90, 0.80];
+        let div = diversify_by_entity_with_idna("bücher vs example", &scores, &urls, 2);
+        if let Some(ranks) = div {
+            assert_eq!(ranks.len(), 2);
+            assert!(ranks.contains(&0));
+        }
+
+        // Request validation rejects oversized queries and strips unknown freshness
+        let ok_req = validate_search_request(&JsonValue::Object(vec![
+            ("query".into(), j_str("rust async")),
+            ("freshness".into(), j_str("decade")),
+        ]));
+        assert_eq!(ok_req.get_bool("ok"), Some(true));
+        assert_eq!(ok_req.get_str("freshness"), Some(""));
+        assert_eq!(ok_req.get_bool("unknown_freshness"), Some(true));
+
+        let long_req = validate_search_request(&JsonValue::Object(vec![(
+            "query".into(),
+            j_str("x".repeat(MAX_QUERY_CHARS + 5)),
+        )]));
+        assert_eq!(long_req.get_bool("ok"), Some(false));
+        assert_eq!(long_req.get_str("reason"), Some("query_too_long"));
+
+        // Skip-domain batch evaluation counts blocked domains accurately
+        let batch = evaluate_engine_batch(&JsonValue::Object(vec![
+            ("query".into(), j_str("rust tokio")),
+            ("skip_domains".into(), j_str_vec(&["spam.example".into()])),
+            (
+                "rows".into(),
+                JsonValue::Array(vec![
+                    JsonValue::Object(vec![
+                        ("url".into(), j_str("https://spam.example/ad")),
+                        ("title".into(), j_str("Spam")),
+                        ("snippet".into(), j_str("Ad")),
+                    ]),
+                    JsonValue::Object(vec![
+                        ("url".into(), j_str("https://tokio.rs/")),
+                        ("title".into(), j_str("Tokio Rust")),
+                        ("snippet".into(), j_str("Async runtime for Rust")),
+                    ]),
+                ]),
+            ),
+        ]));
+        assert_eq!(batch.get_i64("blocked"), Some(1));
+        assert_eq!(batch.get("unrelated"), Some(&JsonValue::Null));
     }
 
     #[test]
-    fn test_parse_config_env_casts() {
+    fn test_parse_config_env_casts_explicit_keys_and_invalid_values() {
         let p = JsonValue::Object(vec![
             (
                 "env".into(),
@@ -2236,6 +2359,37 @@ mod tests {
         assert_eq!(
             json_str_list(res.get("gateway_sources")),
             vec!["a", "b", "c"]
+        );
+
+        // Explicit keys prevent env from overriding caller-supplied config values
+        let p_explicit = JsonValue::Object(vec![
+            (
+                "env".into(),
+                JsonValue::Object(vec![("FETCH_TOP_N".into(), j_str("99"))]),
+            ),
+            ("explicit_keys".into(), j_str_vec(&["fetch_top_n".into()])),
+        ]);
+        let res_exp = parse_config_env(&p_explicit).expect("explicit skip");
+        assert_eq!(res_exp.get("fetch_top_n"), None);
+
+        // Invalid integer env value is rejected cleanly
+        let p_bad_int = JsonValue::Object(vec![
+            (
+                "env".into(),
+                JsonValue::Object(vec![("FETCH_TOP_N".into(), j_str("not_a_number"))]),
+            ),
+            ("explicit_keys".into(), JsonValue::Array(Vec::new())),
+        ]);
+        let err = parse_config_env(&p_bad_int).unwrap_err();
+        assert!(
+            err.contains("FETCH_TOP_N") || err.to_lowercase().contains("int"),
+            "unexpected env cast error: {err}"
+        );
+
+        assert_eq!(
+            dispatch_search_ops(&JsonValue::Object(vec![("action".into(), j_str("nope"))]))
+                .unwrap_err(),
+            "unknown search_ops action: nope"
         );
     }
 }

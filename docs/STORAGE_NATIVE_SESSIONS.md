@@ -239,4 +239,52 @@ settled in 1009.03 ms and input accounting returned to zero before close.
 The standalone probe measures acceptance and retirement, not production tail
 latency, decoded-object RSS or authority throughput.
 
+## Async multiplexed sessions (`storage.v2`)
+
+Problem: async HTTP routes, credential validation, conversation SSE replay, and
+long-lived commit watches (`conversation_watch`, `timer_schedule_watch`) each
+crossed `tokio::task::spawn_blocking` onto exclusive synchronous sockets, and
+the `tofu-db` connection loop dispatched one frame at a time per socket. High
+concurrency multiplied both Tokio blocking-pool hops and `tofu-db` OS threads
+(1 MiB stack per socket), while parking two permanent OS threads for watches.
+
+Decision:
+
+- `packages/tofu-db/src/server.rs` (`serve_connection_multiplexed` +
+  `DispatchWorkerPool`) and `packages/tofu-db/src/listener.rs` split every
+  authenticated socket full-duplex: the reader thread continuously decodes
+  frames (staging concurrent streamed uploads by `correlation_id`) and hands
+  each complete request to a demand-created, zero-admission-cap dispatch pool
+  (idle workers retire at `idle_timeout`, matching `ResourceClass::Unlimited`),
+  writing responses back over a serialized writer as they complete (potentially
+  out of order, matched by `correlation_id`). Idle retirement only counts when
+  `in_flight == 0`, and socket close cancels parked commit watches immediately
+  via `WorkerControl::notify_cancel` while joining already-admitted commits.
+- `packages/tofu-storage-client/src/session.rs` (`receive_responses_unordered`)
+  demultiplexes sync pipelined segments by `correlation_id`, preserving wire
+  compatibility with zero protocol changes.
+- Behind the optional `async` Cargo feature, `packages/tofu-storage-client/src/async_mux.rs`
+  multiplexes unlimited concurrent reads, writes, >8 MiB streamed payloads, and
+  commit watches over one persistent `AF_UNIX`/TCP connection with single-flight
+  `watch` connect/reconnect, opportunistic `try_recv()` batch flushes (zero
+  timers), `NotDispatched` pre-dispatch classification, and `Discarded`
+  tombstones so caller timeout/cancellation never disturbs sibling RPCs.
+- `packages/tofu-front-rs/host/src/routes/storage_port.rs`,
+  `packages/tofu-front-rs/host/src/storage_auth.rs`,
+  `packages/tofu-front-rs/host/src/conversation_sse.rs`, and
+  `packages/tofu-server/src/timer_schedule.rs` `.await` the async transport
+  directly on TofuDB while transparently falling back for SQL/mock ports.
+
+Alternatives considered: putting `tokio` inside `tofu-db` (adds a second async
+runtime over blocking `AuthorityDatabase`/`WalBarrier`/`WorkerControl` mutexes
+and condvars) or opening dedicated watch sockets (still multiplies OS threads
+and fails to eliminate `spawn_blocking`).
+
+Verification: `packages/tofu-db/src/listener.rs`
+(`multiplexed_single_connection_runs_reads_while_commit_watch_is_parked_and_cancels_on_close`)
+and `packages/tofu-server/tests/async_mux_storage_v2.rs`
+(`async_mux_multiplexes_watch_reads_writes_and_cancel_over_single_socket`) prove
+1-socket multiplexing (`accepted_connections == 1`) across concurrent reads,
+writes, batch reads, and cancelled 10 s commit watches.
+
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

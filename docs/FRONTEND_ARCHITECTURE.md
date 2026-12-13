@@ -3492,6 +3492,53 @@ projection of Turns); tabs for progress, tasks and files ("Tabs" direction: the 
 files, so nothing hides behind a tab); KPI tiles with a one-line feed ("Digest" direction: more chrome, the
 summaries lost); a composer in the office (a second chat surface; the classic view is one click away).
 
+### Living office: real payroll, harness integration, docked session parity & beat-locked rendering (2026-12-13)
+
+**Problem:** the owner found the office still too monotonous and unable to replace the classic Session UI
+(2026-12-13): every real chat action still forced a full-page jump back to `#/chat`, personal/non-office
+conversations and New Chat were unreachable from the office, real daily LLM spend per project had no
+workplace representation, active agent-harness behaviors (swarms, background shell commands, live project
+boards, Watchdog signal counts) were disconnected from the floor, and the canvas ran continuous 60 fps
+frames even when everyone was seated and settled.
+
+**Decision:** supersede the 2026-11-18 hard eject-to-classic constraint while preserving calm single-click
+Brief as the default, and align every visual element, facility, and interaction 1:1 with real backend truth:
+- **Real daily workplace payroll (`GET /api/v4/router/office/payroll`, `tofu.office-payroll/v1`)**:
+  `packages/tofu-front-rs/host/src/routes/router/office_payroll.rs` aggregates real daily API turn spend via
+  `pricing::compute_cost` (exact-invalidation cache keyed per owner/date by `(rev, updated_at, usd_to_cny)`,
+  scanning only conversations active in the target day window in `TURN_USAGE_BATCH_SIZE = 64` batches) into
+  departments (Projects, Global Router, Watchdog, Owner Direct) and staff payslips, including prompt-cache
+  rebate savings (`cacheSavingsCny`). On the floor, real spend drives the Owner's Office Payroll Wall Board,
+  room-sign daily wage pills (`signs.ts`), logarithmic Lead desk coin stacks (`life.ts::drawWageStack`),
+  and floating `+¥` receipts (`particles.popWage`) whenever real daily spend increases. Clicking the board
+  or HUD payroll pill opens the interactive **Company Payroll Ledger** drawer (`drawers.ts`).
+- **Live agent-harness floor semantics**: `live.ts` reads `GET /api/v4/activity/background` (read-only,
+  push-coalesced) and `GET /api/v4/conversations`. `scene.ts` renders live in-room back-wall mini-Kanban
+  boards, orbiting Swarm orbs (`drawSwarmOrbs`), `>_` background command badges (`drawTerminalBadge`),
+  Router-to-active-project brass routing links, Watchdog radar/signal monitor (`drawWatchdogMonitor`), and
+  five interactive office facilities: Payroll Wall Board, Owner's Desk (All Sessions & New Chat), Coffee Bar
+  (Standby staff), Print Hub (Unread reports & deliverables), and Collaboration Lounge (Live swarms & commands).
+- **Complete in-office Session parity without duplicating chat code**: `01-workspace-dock.css` supports
+  `data-conversation-dock="brief" | "chat" | "payroll" | "desk"` plus `data-dock-wide="true"`. Single-click
+  opens calm Brief (`data-conversation-dock="brief"`, transcript transport suspended); switching `[Brief | Session]`,
+  double-clicking a person, clicking `+ New chat`, answering a question in chat, or picking any session in the
+  Owner's Command Desk docks the real `.chat-wrapper` in `grid-area: body` (`data-conversation-dock="chat"`)
+  and unsuspends `ConversationTurnStore` ONLY while docked chat is active. HUD & panel shortcuts invoke
+  Settings, Command Palette, Paper Studio, My Day, Resources, Project Brain, Debug Inspector, and New Project
+  directly over or from `#/world`.
+- **Algorithmic performance (zero tuning hyperparameters)**: `scene.ts` caches `teamsByKey`, `zoneByKey`,
+  `lightsCache`, `tagLinesCache`, and `hitsById`, batches all tags/signs/tooltip into one `frame.screen()`
+  pass, and switches `nextWake()` to beat-locked keyframe intervals (`BEAT_MS = 125 ms` when active & settled,
+  `IDLE_TICK_MS = 250 ms` when idle & settled; `0` only during smooth walking, tweens, drops, particles, or
+  exceptions). `office-game/engine/stage.ts` replaces `JSON.stringify` target diffing with zero-allocation
+  structural comparison.
+
+**Alternatives rejected:** building a second chat renderer or mini-composer inside `features/world/`
+(duplicates streaming, rich choices, composer, model picker and tools; violates Standing Principle #4);
+synthesizing decorative salaries or fake office events (violates truth-first alignment); throttling canvas
+FPS via an arbitrary user knob or frame-skipping cap (violates Standing Principle #5 — beat-locked wake
+scheduling aligns wakes exactly with animation keyframe boundaries instead).
+
 ### Office art direction (2026-11-17)
 
 **Problem:** the owner found the office "still far too ugly" (11-17): flat pastel rooms that were mostly
@@ -3752,6 +3799,21 @@ These DOM tests do not establish real-browser layout or actual-device behavior.
 - Add pure domain model `packages/tofu-resource-fabric/src/hub.rs` (`tofu.resource-hub/v1`) and native Rust aggregator + custom cloud-drive/compute/network registry + live HTTP/mount probe endpoints in `packages/tofu-front-rs/host/src/routes/resources_hub.rs` (`/api/v4/resources/hub*`), registered in `contracts/api_v1.yaml` with owner-scoped Fernet secret sealing (`resource_hub.items.v1`) and push invalidations (`notify_devices_changed`).
 - Upgrade the sidebar footer into a multi-pillar Resource Dock (`#sidebarResourceDock` / `#sidebarDevicesPill`, `38-devices-pill.css`, `devices-pill.ts`) with a floating Quick-Peek overview card (`#resourceDockPeek`) and canonical `#/resources` routing (preserving `#/devices/*` full backward compatibility in `page-host.ts` and `navigation.ts`).
 - Ship lazy declarative `lit-html` surface `frontend/src/surfaces/resource-hub/` (`index.ts`, `view.ts`, `add-modal.ts`, `surface.css`, `surface.test.ts`) mounted inside `devices/page.ts` when `GET /api/v4/resources/hub` is served, featuring 5 interactive category pillars, live telemetry meters, inline Colab & Cloud Drive actions, and a unified blueprint connect/edit modal while preserving collapsible Fabric catalog/topology/fleet workbenches underneath.
+
+## Off-screen Turn Containment & Streaming Markdown DOM Stability (2026-12-13)
+
+**Problem:**
+1. `23-reading-context-rail.css` unconditionally applied `.message:has(> .turn-ctx) { content-visibility: visible; contain: layout style; }`, defeating `.message { content-visibility: auto; }` on 100% of turns because `surface-turn-renderer.ts` mounts `<aside class="... turn-ctx" hidden>` on every turn.
+2. During live token streaming, `setStreamingMarkdownHtml` (`conversation/ui/renderers/stable-dom.ts`) only patched plain `<p>` tails in place: growing `<pre><code>` blocks and `<ul>`/`<ol>` lists replaced their entire tail element every frame, resetting horizontal `scrollLeft` and native text selection. Meanwhile `rich-response/markdown.ts` called `resetManagedHtml(el)` unconditionally on every streaming render even when no inline citation/choice mounts were active, invalidating `_tofuRenderedHtml`.
+3. Demand-only feature CSS (Artifacts panel/library, Local Knowledge workbench, My Day modal shell, Settings/Onboarding modal rules) and `highlight.js/styles/github-dark.css` still shipped in the eager startup CSS payload.
+
+**Decision:**
+- Scope `.message:has(> .turn-ctx:not([hidden])) { content-visibility: visible; contain: layout style; }` inside `@container chatpane (min-width: 1056px)` in `23-reading-context-rail.css` so off-screen turns without a visible desktop context rail regain `content-visibility: auto` while visible sticky rails keep full layout containment.
+- Extend `setStreamingMarkdownHtml` in `frontend/src/conversation/ui/renderers/stable-dom.ts` with O(delta) `patchStreamingPre` (appending deltas directly to the existing `<code>` `Text` node while syncing `<pre>` classes/attributes and `.code-header` metadata in place) and `patchStreamingList` (preserving identical leading `<li>` nodes and appending plain-text deltas on the active `<li>`). Guard `resetManagedHtml(el)` in `frontend/src/rich-response/markdown.ts` behind `if (previous?.mounts.length)`. Verified by `frontend/src/conversation/ui/renderers/stable-dom.test.ts` and `frontend/src/rich-response/citation-integration.test.ts`.
+- Add demand-loaded `frontend/src/features/artifacts.ts` (importing `18-artifacts-panel.css` alongside `artifacts-runtime.generated.js`), remove `highlight.js/styles/github-dark.css` from `vendor-runtime.ts`, and defer `21-local-knowledge.css` and `07-settings-providers-onboarding.css` (`static/styles.css` `235.8` → **`222.0 KiB`** level-9 gzip; eager `application-*.css` drops `github-dark.css`; `frontend/src/main.ts` JS `623.6 KiB` gzip vs `628 KiB` ceiling).
+
+**Alternatives rejected:** Removing `<aside class="turn-ctx">` from turn markup would complicate sticky rail projection when a rail activates mid-turn; heuristic token throttling or debounce windows in `setStreamingMarkdownHtml` would violate the zero-hyperparameter rule and add perceived lag instead of fixing DOM identity directly.
+
 
 
 

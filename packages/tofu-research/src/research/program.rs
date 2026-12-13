@@ -1915,23 +1915,240 @@ pub fn compact_observations(program: &Value) -> ResearchResult<(Vec<Value>, Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
+
+    fn gate_ok(readiness_val: &Value, id: &str) -> bool {
+        readiness_val["gates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["id"] == id)
+            .unwrap_or_else(|| panic!("missing readiness gate {id}"))["ok"]
+            .as_bool()
+            .unwrap()
+    }
 
     #[test]
-    fn test_normalize_source_path() {
+    fn test_normalize_source_path_confinement() {
         assert_eq!(
             normalize_source_path(&json!("sections/intro.tex")),
             "sections/intro.tex"
         );
         assert_eq!(normalize_source_path(&json!("a\\b\\c.tex")), "a/b/c.tex");
-        assert_eq!(normalize_source_path(&json!("../escape.tex")), "");
-        assert_eq!(normalize_source_path(&json!("/etc/passwd")), "");
         assert_eq!(normalize_source_path(&json!("a/b/../c.tex")), "a/c.tex");
+        // Path confinement refusals: traversal, root escape, absolute, dots, invalid chars
+        for unsafe_path in [
+            "../escape.tex",
+            "a/../../escape.tex",
+            "/etc/passwd",
+            ".",
+            "..",
+            "",
+            "bad name with spaces.tex",
+            "null\0byte.tex",
+        ] {
+            assert_eq!(
+                normalize_source_path(&json!(unsafe_path)),
+                "",
+                "must reject unsafe path {unsafe_path:?}"
+            );
+        }
     }
 
     #[test]
-    fn test_default_program_readiness() {
-        let defaults = default_program_fields();
-        let r = readiness(&defaults).unwrap();
-        assert_eq!(r["ready"], false);
+    fn test_program_readiness_state_machine_and_stage_transitions() {
+        // Stage 0: fresh default program fails every readiness gate
+        let mut prog = default_program_fields();
+        let r0 = readiness(&prog).unwrap();
+        assert_eq!(r0["ready"], false);
+        assert_eq!(r0["published_current"], false);
+        assert_eq!(r0["decision"]["status"], "inconclusive");
+        for gate in [
+            "protocol",
+            "run_evidence",
+            "claims",
+            "manuscript",
+            "compile",
+            "claim_traceability",
+        ] {
+            assert!(!gate_ok(&r0, gate), "stage 0 gate {gate} must be false");
+        }
+
+        // Stage 1: freeze valid protocol -> only `protocol` gate turns green
+        let (protocol, _obs, receipt) =
+            sample_protocol_and_observation(&[0.91, 0.93, 0.92], &[0.80, 0.81, 0.80], "art-1");
+        prog["protocol"] = protocol;
+        let deps = dependency_digests(&prog).unwrap();
+        let r1 = readiness(&prog).unwrap();
+        assert!(gate_ok(&r1, "protocol"));
+        assert!(!gate_ok(&r1, "run_evidence"));
+        assert_eq!(r1["ready"], false);
+
+        // Stage 2: add completed current run with verified receipt -> `run_evidence` & audit checks turn green
+        prog["runs"] = json!([{
+            "id": "run-1",
+            "task_id": "exp-task-1",
+            "execution_status": "completed",
+            "scientific_outcome": "supported",
+            "validity": "current",
+            "protocol_digest": deps.protocol_digest,
+            "hypothesis_digest": deps.hypothesis_digest,
+            "artifact_ref": "art-1",
+            "artifact_refs": ["art-1"],
+            "tool_receipts": [receipt],
+        }]);
+        let r2 = readiness(&prog).unwrap();
+        assert!(gate_ok(&r2, "run_evidence"));
+        assert_eq!(r2["decision"]["status"], "retain");
+        assert!(!gate_ok(&r2, "claims"));
+        assert_eq!(r2["ready"], false);
+
+        // Stage 3: add supported claim referencing verified artifact + exact evidence_digest -> `claims` & `claim_traceability` turn green
+        let mut claim = json!({
+            "id": "claim-1",
+            "text": "ProposedNet beats BaselineNet by +0.11 accuracy",
+            "status": "supported",
+            "validity": "current",
+            "evidence_refs": ["art-1"],
+            "protocol_digest": deps.protocol_digest,
+            "hypothesis_digest": deps.hypothesis_digest,
+        });
+        let (norm_runs, _) = validated_evidence(&prog).unwrap();
+        claim["evidence_digest"] = json!(claim_evidence_digest(&claim, &norm_runs));
+        prog["claims"] = json!([claim]);
+        let r3 = readiness(&prog).unwrap();
+        assert!(gate_ok(&r3, "claims"));
+        assert!(gate_ok(&r3, "claim_traceability"));
+        assert!(!gate_ok(&r3, "manuscript"));
+
+        // Stage 4: draft manuscript with matching scientific_dependency_digest + source_files -> `manuscript` turns green
+        let sci_dep = scientific_dependency_digest(&prog).unwrap();
+        prog["manuscript"] = json!({
+            "title": "Spectral Routing",
+            "abstract": "Concrete technical problem and solution.",
+            "method": "Formal derivation.",
+            "results": "Verified gains on heldout-bench-v1.",
+            "limitations": "Bounded to tested regime.",
+            "scientific_dependency_digest": sci_dep,
+        });
+        prog["source_files"] = json!([
+            {"path": "main.tex", "content": "\\documentclass{article}\\begin{document}Hi\\end{document}"}
+        ]);
+        let src_digest = source_tree_digest(&prog["source_files"]);
+        let r4 = readiness(&prog).unwrap();
+        assert!(gate_ok(&r4, "manuscript"));
+        assert!(!gate_ok(&r4, "compile"));
+        assert_eq!(r4["ready"], false);
+
+        // Stage 5: valid passing paper_build matching current source_digest -> ALL gates & `ready == true`
+        prog["compilation"] = json!({
+            "mode": "paper_build",
+            "status": "passing",
+            "source_digest": src_digest,
+            "build": {
+                "document_id": "a".repeat(32),
+                "build_id": "b".repeat(32),
+                "source_digest": src_digest,
+                "manifest_digest": "c".repeat(64),
+                "pdf_sha256": "d".repeat(64),
+            }
+        });
+        let r5 = readiness(&prog).unwrap();
+        assert!(gate_ok(&r5, "compile"));
+        assert_eq!(r5["ready"], true, "all gates must pass: {}", r5["gates"]);
+        assert_eq!(r5["published_current"], false);
+
+        // Stage 6: publish with matching digest -> `published_current == true`
+        prog["publication"] = json!({
+            "provider": "overleaf",
+            "status": "published",
+            "project_url": "https://www.overleaf.com/project/123",
+            "source_digest": src_digest,
+        });
+        let r6 = readiness(&prog).unwrap();
+        assert_eq!(r6["ready"], true);
+        assert_eq!(r6["published_current"], true);
+
+        // Mutation regression: editing main.tex invalidates compilation & publication freshness immediately
+        prog["source_files"][0]["content"] =
+            json!("\\documentclass{article}\\begin{document}Edited\\end{document}");
+        let norm_after_edit = normalize_program_fields(&prog).unwrap();
+        assert_eq!(norm_after_edit["compilation"]["status"], "not_run");
+        let r_stale = readiness(&prog).unwrap();
+        assert!(!gate_ok(&r_stale, "compile"));
+        assert_eq!(r_stale["ready"], false);
+        assert_eq!(r_stale["published_current"], false);
+    }
+
+    #[test]
+    fn test_receipt_page_and_source_index_validation_and_compaction_retention() {
+        // Source index reference validation
+        let empty_idx = empty_source_index_reference(0);
+        assert_eq!(
+            normalize_source_index_reference(&empty_idx).unwrap(),
+            empty_idx
+        );
+        assert_eq!(
+            normalize_source_index_reference(
+                &json!({"version": 0, "root": "a".repeat(64), "count": 1})
+            )
+            .unwrap_err()
+            .message,
+            "Invalid Research receipt source index"
+        );
+        assert_eq!(
+            normalize_source_index_reference(&json!({"version": 1, "root": "", "count": 1}))
+                .unwrap_err()
+                .message,
+            "Invalid Research receipt source index"
+        );
+
+        // Receipt page cryptographic head validation & tamper refusal
+        let rcpt = normalize_tool_receipts(&json!([{
+            "tool": "run_command",
+            "call_id": "c1",
+            "source_task_id": "t1",
+            "status": "done",
+            "result_digest": "e".repeat(64)
+        }]))
+        .unwrap();
+        let page = json!({
+            "previous": empty_receipt_page_reference(),
+            "count": 1,
+            "receipts": rcpt,
+        });
+        let head = sha256_hex(canonical_json_sorted(&page).as_bytes());
+        let reference = json!({"head": head, "count": 1});
+        let row = json!({"version": 1, "value": page});
+        validate_receipt_page(&row, &reference).expect("valid receipt page");
+
+        let mut bad_ref = reference.clone();
+        bad_ref["head"] = json!("f".repeat(64));
+        assert_eq!(
+            validate_receipt_page(&row, &bad_ref).unwrap_err().message,
+            "Research receipt page is missing or invalid"
+        );
+
+        // Compaction rollover archives unreferenced completed runs while retaining claim-cited runs
+        let mut runs = Vec::new();
+        for i in 0..ROLLOVER_RUNS {
+            runs.push(json!({
+                "id": format!("run-{i}"),
+                "execution_status": "completed",
+                "scientific_outcome": "supported",
+                "validity": "current",
+                "artifact_ref": format!("art-{i}"),
+            }));
+        }
+        let prog = json!({
+            "runs": runs,
+            "claims": [{"id": "c1", "evidence_refs": ["art-0"]}]
+        });
+        let (retained, archived) = compact_observations(&prog).unwrap();
+        assert_eq!(retained.len(), WORKING_RUNS);
+        assert_eq!(archived.len(), ROLLOVER_RUNS - WORKING_RUNS);
+        // run-0 (cited by claim c1 via art-0) must NEVER be archived
+        assert!(retained.iter().any(|r| r["id"] == "run-0"));
+        assert!(!archived.iter().any(|r| r["id"] == "run-0"));
     }
 }

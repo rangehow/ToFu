@@ -939,4 +939,186 @@ mod tests {
         assert_eq!(merged[1]["type"], "text");
         assert_eq!(merged[2]["type"], "tool_use");
     }
+
+    #[test]
+    fn groups_batches_handles_restarts_superseded_and_hidden_model_text() {
+        let rounds = vec![
+            Value::Null,
+            json!({"_peerInject": true}),
+            json!({"_userSteerInject": true}),
+            json!({"_stallNudge": true}),
+            json!({"_programSynthetic": true}),
+            // Batch 1 (attempt a1, llmRound 0): thinking + signature + assistantContent + tool
+            json!({
+                "attemptId": "a1",
+                "taskId": "task-1",
+                "llmRound": 0,
+                "roundNum": 1,
+                "thinking": "plan",
+                "thinkingSignature": "sig-1",
+                "assistantContent": "step 1",
+                "assistantModelContent": "step 1 full",
+                "toolCallId": "tc1",
+                "toolName": "read_files",
+                "toolArgs": "{\"path\":\"a.rs\"}",
+                "toolContent": "body",
+                "toolModelContent": "model body",
+                "status": "done"
+            }),
+            // Same batch (same attemptId + llmRound 0) must NOT duplicate thinking/text prose.
+            json!({
+                "attemptId": "a1",
+                "taskId": "task-1",
+                "llmRound": 0,
+                "roundNum": 2,
+                "thinking": "should not repeat",
+                "assistantContent": "should not repeat",
+                "toolCallId": "tc2",
+                "toolName": "grep_search",
+                "toolArgs": "{}",
+                "status": "superseded"
+            }),
+            // Unscoped round 1 with hidden modelText only (empty assistantContent).
+            json!({
+                "attemptId": "@dispatching:ignored",
+                "llmRound": 1,
+                "roundNum": 3,
+                "assistantContent": "",
+                "assistantModelContent": "hidden model text",
+                "toolCallId": "tc3",
+                "toolName": "run_command",
+                "toolContent": "ok",
+                "status": "superseded"
+            }),
+            // Unscoped counter restart (roundNum <= prev roundNum) starts occurrence-1.
+            json!({
+                "llmRound": 1,
+                "roundNum": 1,
+                "assistantContent": "restarted batch",
+                "toolCallId": "tc4",
+                "toolName": "write_file",
+                "status": "done",
+                "_providerAttemptDiscarded": true
+            }),
+        ];
+
+        let segs = assemble_archived_rounds_and_tail(&rounds, "Final answer", "Final thought");
+        // Batch 1: thinking + text + tc1 + tc2 (superseded without content -> discarded=true)
+        assert_eq!(segs[0]["type"], "thinking");
+        assert_eq!(segs[0]["blockId"], "thinking:attempt-a1:llm-0");
+        assert_eq!(segs[0]["signature"], "sig-1");
+        assert_eq!(segs[1]["type"], "text");
+        assert_eq!(segs[1]["modelText"], "step 1 full");
+        assert_eq!(segs[2]["type"], "tool_use");
+        assert_eq!(segs[2]["blockId"], "tool:tc1");
+        assert_eq!(segs[2]["result"]["modelContent"], "model body");
+        assert!(segs[2].get(SUPERSEDED_PROVIDER_ATTEMPT_FIELD).is_none());
+
+        assert_eq!(segs[3]["blockId"], "tool:tc2");
+        assert_eq!(segs[3][SUPERSEDED_PROVIDER_ATTEMPT_FIELD], true);
+
+        // Batch 2 (unscoped @dispatching ignored): hidden modelText text segment + tc3 (superseded WITH toolContent -> NOT discarded).
+        assert_eq!(segs[4]["type"], "text");
+        assert_eq!(segs[4]["text"], "");
+        assert_eq!(segs[4]["modelText"], "hidden model text");
+        assert_eq!(segs[4]["blockId"], "text:llm-1");
+        assert_eq!(segs[5]["blockId"], "tool:tc3");
+        assert!(segs[5].get(SUPERSEDED_PROVIDER_ATTEMPT_FIELD).is_none());
+
+        // Batch 3 (counter restart -> occurrence-1) + tc4 (explicit _providerAttemptDiscarded).
+        assert_eq!(segs[6]["blockId"], "text:llm-1:occurrence-1");
+        assert_eq!(segs[7]["blockId"], "tool:tc4");
+        assert_eq!(segs[7][SUPERSEDED_PROVIDER_ATTEMPT_FIELD], true);
+
+        // Non-live trailing batch appends terminal thinking and terminal text at end.
+        let n = segs.len();
+        assert_eq!(segs[n - 2]["blockId"], "thinking:terminal");
+        assert_eq!(segs[n - 2]["terminal"], true);
+        assert_eq!(segs[n - 1]["blockId"], "text:terminal");
+        assert_eq!(segs[n - 1]["deliverable"], true);
+    }
+
+    #[test]
+    fn merge_injected_notes_orders_by_round_updates_idempotently_and_isolates_scopes() {
+        let base = vec![
+            json!({"type": "tool_use", "blockId": "tool:1", "llmRound": 0, "attemptId": "a1"}),
+            json!({"type": "tool_use", "blockId": "tool:2", "llmRound": 1, "attemptId": "a1"}),
+            json!({"type": "tool_use", "blockId": "tool:3", "llmRound": 0, "attemptId": "a2"}),
+            json!({"type": "text", "blockId": "text:terminal", "terminal": true, "text": "done"}),
+        ];
+        let kinds: HashSet<String> = ["intent-stall".to_string()].into_iter().collect();
+        let actions: HashSet<String> = ["prompt".to_string(), "pause".to_string()]
+            .into_iter()
+            .collect();
+
+        // Empty notes returns segments verbatim.
+        assert_eq!(
+            merge_injected_note_segments(base.clone(), &[], &kinds, &actions, 10),
+            base
+        );
+
+        let notes = vec![
+            Value::Null,
+            json!({"kind": "intent-stall", "text": "   "}), // blank skipped
+            // Unknown kind/action fall back; reason truncates to 5 chars; scoped to a1 llmRound 0 -> anchors before llmRound 1 (index 1, wait: round 0 block has threshold Round(1), so r=0 < 1 anchors before tool:1!).
+            json!({
+                "kind": "unknown-kind",
+                "action": "unknown-action",
+                "text": "note-a1-r1",
+                "reason": "123456789",
+                "blockId": "n-1",
+                "llmRound": 1,
+                "attemptId": "a1"
+            }),
+            // Duplicate blockId + attemptId updates in place without duplicating.
+            json!({
+                "kind": "intent-stall",
+                "action": "pause",
+                "text": "note-a1-r1-updated",
+                "reason": "short",
+                "blockId": "n-1",
+                "llmRound": 1,
+                "attemptId": "a1"
+            }),
+            // Note with llmRound=None anchors immediately before terminal segment.
+            json!({
+                "kind": "intent-stall",
+                "text": "before-terminal",
+                "blockId": "n-term"
+            }),
+            // Note scoped to attempt a2 llmRound 0 ignores a1 blocks and anchors right before tool:3.
+            json!({
+                "kind": "intent-stall",
+                "text": "note-a2-r0",
+                "blockId": "n-a2",
+                "llmRound": 0,
+                "attemptId": "a2"
+            }),
+        ];
+
+        let merged = merge_injected_note_segments(base, &notes, &kinds, &actions, 5);
+        let ids: Vec<&str> = merged
+            .iter()
+            .map(|s| s["blockId"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "tool:1",
+                "n-1",
+                "tool:2",
+                "n-a2",
+                "tool:3",
+                "n-term",
+                "text:terminal"
+            ]
+        );
+        // Verify in-place update + truncation + fallback defaults.
+        assert_eq!(merged[1]["text"], "note-a1-r1-updated");
+        assert_eq!(merged[1]["noteKind"], "intent-stall");
+        assert_eq!(merged[1]["action"], "pause");
+        assert_eq!(merged[1]["reason"], "short");
+        assert_eq!(merged[5]["noteKind"], "intent-stall");
+        assert_eq!(merged[5]["action"], "prompt");
+    }
 }

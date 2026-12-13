@@ -49,8 +49,8 @@ fn human_gate_continuation_splits_branch_events_around_the_gate() {
     );
     assert!(flow.has_branches());
     assert_eq!(flow.opening_event_count(), 5 + flow.before_gate().len());
-    // Context is the flow start context (seeded by start node / input).
-    assert!(!flow.context.is_empty());
+    // Context is the flow start context (explicit owner input overrides seed).
+    assert_eq!(flow.context, "owner input");
 
     // Opening events: begin pair, flow start, before-gate branches, the
     // human effect start, and finally the human request itself.
@@ -86,11 +86,25 @@ fn human_gate_continuation_splits_branch_events_around_the_gate() {
 fn human_gate_modes_and_refusals_are_exact() {
     // input mode is a continuation gate too; missing mode resolves the
     // spec default (approve). notify/other modes need the resident path.
-    assert!(
+    let input_flow =
         engine_runtime::prepare_human_gate_continuation(&gated_definition(Some("input")), "")
-            .is_ok()
+            .expect("input mode prepares a human gate continuation");
+    assert_eq!(input_flow.node["id"], "gate");
+    assert_eq!(
+        tofu_orchestration::specs::resolve_node_runtime_param(&input_flow.node, "mode"),
+        json!("input")
     );
-    assert!(engine_runtime::prepare_human_gate_continuation(&gated_definition(None), "").is_ok());
+    assert_eq!(input_flow.context, "seed text");
+
+    let default_flow = engine_runtime::prepare_human_gate_continuation(&gated_definition(None), "")
+        .expect("omitted mode defaults to approve continuation");
+    assert_eq!(default_flow.node["id"], "gate");
+    assert_eq!(
+        tofu_orchestration::specs::resolve_node_runtime_param(&default_flow.node, "mode"),
+        json!("approve")
+    );
+    assert_eq!(default_flow.context, "seed text");
+
     // A supported-but-different mode (notify) defers to the resident
     // executor; a nonsense mode is rejected even earlier, at definition
     // validation. Both are refusals — only the layer differs.
@@ -103,9 +117,23 @@ fn human_gate_modes_and_refusals_are_exact() {
         ),
         "notify must defer to resident"
     );
-    let bogus =
-        engine_runtime::prepare_human_gate_continuation(&gated_definition(Some("bogus")), "");
-    assert!(bogus.is_err(), "bogus mode must be refused");
+    let Err(engine_runtime::ControlFlowRunError::InvalidDefinition(bogus_inspection)) =
+        engine_runtime::prepare_human_gate_continuation(&gated_definition(Some("bogus")), "")
+    else {
+        panic!("bogus mode must fail definition validation with InvalidDefinition");
+    };
+    assert_eq!(bogus_inspection["ok"], json!(false));
+    let bogus_diags = bogus_inspection["diagnostics"]
+        .as_array()
+        .expect("diagnostics array");
+    assert!(
+        bogus_diags.iter().any(|d| {
+            d["severity"] == json!("error")
+                && d["code"] == json!("field.choice")
+                && d["path"] == json!("/nodes/2/params/mode")
+        }),
+        "expected field.choice error at /nodes/2/params/mode, got {bogus_diags:?}"
+    );
     // No human node at all: not a gate continuation.
     let plain = json!({
         "name": "Plain",
@@ -146,9 +174,15 @@ fn human_gate_modes_and_refusals_are_exact() {
         engine_runtime::prepare_human_gate_continuation(&two_gates, ""),
         Err(engine_runtime::ControlFlowRunError::RequiresResidentExecutor)
     ));
-    // Missing nodes array is a refusal, never a panic.
-    assert!(engine_runtime::prepare_human_gate_continuation(&json!({"name": "x"}), "").is_err());
-    assert!(engine_runtime::prepare_human_gate_continuation(&Value::Null, "").is_err());
+    // Missing nodes array and null definitions defer to resident refusal, never panic.
+    assert!(matches!(
+        engine_runtime::prepare_human_gate_continuation(&json!({"name": "x"}), ""),
+        Err(engine_runtime::ControlFlowRunError::RequiresResidentExecutor)
+    ));
+    assert!(matches!(
+        engine_runtime::prepare_human_gate_continuation(&Value::Null, ""),
+        Err(engine_runtime::ControlFlowRunError::RequiresResidentExecutor)
+    ));
 }
 
 fn wait_event(mode: &str, expires_at: f64) -> Value {

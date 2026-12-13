@@ -502,17 +502,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_dependency_cycles() {
-        let mut facts = Map::new();
-        facts.insert(
+    fn detects_dependency_cycles_and_distinguishes_missing_sources() {
+        // 2-node cycle: a -> b -> a
+        let mut two_node = Map::new();
+        two_node.insert(
             "a".into(),
             json!({"sources": [{"kind": "fact", "id": "b"}]}),
         );
-        facts.insert(
+        two_node.insert(
             "b".into(),
             json!({"sources": [{"kind": "fact", "id": "a"}]}),
         );
-        assert!(assert_acyclic(&facts).is_err());
+        assert_eq!(
+            assert_acyclic(&two_node),
+            Err("Working fact dependencies must be acyclic".to_owned())
+        );
+
+        // 3-node cycle: a -> b -> c -> a
+        let mut three_node = Map::new();
+        three_node.insert(
+            "a".into(),
+            json!({"sources": [{"kind": "fact", "id": "b"}]}),
+        );
+        three_node.insert(
+            "b".into(),
+            json!({"sources": [{"kind": "fact", "id": "c"}]}),
+        );
+        three_node.insert(
+            "c".into(),
+            json!({"sources": [{"kind": "fact", "id": "a"}]}),
+        );
+        assert_eq!(
+            assert_acyclic(&three_node),
+            Err("Working fact dependencies must be acyclic".to_owned())
+        );
+
+        // Self-cycle: a -> a
+        let mut self_cycle = Map::new();
+        self_cycle.insert(
+            "a".into(),
+            json!({"sources": [{"kind": "fact", "id": "a"}]}),
+        );
+        assert_eq!(
+            assert_acyclic(&self_cycle),
+            Err("Working fact dependencies must be acyclic".to_owned())
+        );
+
+        // Missing source produces the distinct unavailable error, NOT a cycle error.
+        let mut missing_dep = Map::new();
+        missing_dep.insert(
+            "a".into(),
+            json!({"sources": [{"kind": "fact", "id": "nonexistent"}]}),
+        );
+        assert_eq!(
+            assert_acyclic(&missing_dep),
+            Err("Working fact dependency is unavailable".to_owned())
+        );
+
+        // Diamond DAG is acyclic and accepted.
+        let mut diamond = Map::new();
+        diamond.insert("root".into(), json!({"sources": []}));
+        diamond.insert(
+            "left".into(),
+            json!({"sources": [{"kind": "fact", "id": "root"}]}),
+        );
+        diamond.insert(
+            "right".into(),
+            json!({"sources": [{"kind": "fact", "id": "root"}]}),
+        );
+        diamond.insert(
+            "tip".into(),
+            json!({"sources": [
+                {"kind": "fact", "id": "left"},
+                {"kind": "fact", "id": "right"}
+            ]}),
+        );
+        assert_eq!(assert_acyclic(&diamond), Ok(()));
     }
 
     #[test]
@@ -521,6 +586,152 @@ mod tests {
         let d2 = canonical_digest(&json!({"a": 2, "b": 1}));
         assert_eq!(d1, d2);
         assert_eq!(d1.len(), 64);
+        assert!(d1
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_ne!(d1, canonical_digest(&json!({"a": 1, "b": 2})));
+    }
+
+    #[test]
+    fn consumer_state_machine_tracks_prepare_confirm_uncertain_and_revalidation() {
+        // Validate consumer reference edge cases.
+        assert_eq!(
+            validate_consumer_references(&json!([]), 10),
+            Err("Invalid working fact dependency population".to_owned())
+        );
+        assert_eq!(
+            validate_consumer_references(&json!([{"id": "f1", "revision": true}]), 10),
+            Err("Invalid working fact dependency identity".to_owned())
+        );
+        assert_eq!(
+            validate_consumer_references(&json!([{"id": "f1", "revision": 0}]), 10),
+            Err("Invalid working fact dependency identity".to_owned())
+        );
+        assert_eq!(
+            validate_consumer_references(
+                &json!([{"id": "f1", "revision": 1}, {"id": "f1", "revision": 2}]),
+                10,
+            ),
+            Err("Invalid working fact dependency identity".to_owned())
+        );
+
+        let refs_v1 =
+            validate_consumer_references(&json!([{"id": "f1", "revision": 1}]), 10).unwrap();
+        let prep1 = prepare_consumer_state(None, 0, "task-1", "turn-1", "att-1", &refs_v1, 2, 1000)
+            .unwrap();
+        assert_eq!(prep1["changed"], true);
+        let doc1 = prep1["document"].as_object().unwrap();
+
+        // Changing execution identity on an existing consumer document is a conflict.
+        assert_eq!(
+            prepare_consumer_state(
+                Some(doc1),
+                1,
+                "task-1",
+                "turn-2",
+                "att-1",
+                &refs_v1,
+                2,
+                1001,
+            ),
+            Err((
+                "conflict",
+                "Working fact consumer execution identity changed".to_owned(),
+            ))
+        );
+
+        // Confirming before preparation or with mismatched references is rejected.
+        let refs_v2 =
+            validate_consumer_references(&json!([{"id": "f1", "revision": 2}]), 10).unwrap();
+        assert_eq!(
+            confirm_consumer_state(Some(doc1), 1, &refs_v2, 1002),
+            Err("Working fact consumption was not prepared".to_owned())
+        );
+
+        // Confirming exact prepared references clears pending and records digest; repeat is idempotent.
+        let conf1 = confirm_consumer_state(Some(doc1), 1, &refs_v1, 1002).unwrap();
+        assert_eq!(conf1["changed"], true);
+        let doc_conf = conf1["document"].as_object().unwrap();
+        let conf_again = confirm_consumer_state(Some(doc_conf), 2, &refs_v1, 1003).unwrap();
+        assert_eq!(conf_again["changed"], false);
+
+        // Preparing a second set while another is pending marks the old pending set as uncertain.
+        let prep_unconfirmed = prepare_consumer_state(
+            Some(doc1),
+            1,
+            "task-1",
+            "turn-1",
+            "att-1",
+            &refs_v2,
+            2,
+            1004,
+        )
+        .unwrap();
+        let doc_uncertain = prep_unconfirmed["document"].as_object().unwrap();
+        let mut current_facts = HashMap::new();
+        current_facts.insert(
+            "f1".to_owned(),
+            json!({"id": "f1", "revision": 2, "status": "observed"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let projection = project_consumer_dependencies(doc_uncertain, &current_facts);
+        assert_eq!(projection["consumptionUncertain"], true);
+        assert_eq!(projection["requiresRevalidation"], true);
+        assert_eq!(projection["dependencies"][0]["status"], "changed");
+
+        // Capacity enforcement rejects adding a 3rd fact when max_facts == 2.
+        let overflow_refs = validate_consumer_references(
+            &json!([
+                {"id": "f2", "revision": 1},
+                {"id": "f3", "revision": 1}
+            ]),
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            prepare_consumer_state(
+                Some(doc_conf),
+                2,
+                "task-1",
+                "turn-1",
+                "att-1",
+                &overflow_refs,
+                2,
+                1005,
+            ),
+            Err((
+                "value",
+                "Working fact consumer capacity reached; existing evidence was preserved"
+                    .to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn prune_seals_retains_only_referenced_source_digests() {
+        let kept_src = json!({"kind": "file", "id": "f1", "path": "a.rs"});
+        let dropped_src = json!({"kind": "file", "id": "f2", "path": "b.rs"});
+        let kept_key = canonical_digest(&kept_src);
+        let dropped_key = canonical_digest(&dropped_src);
+
+        let mut doc = json!({
+            "facts": {
+                "fact-1": {"sources": [kept_src]}
+            },
+            "_fileSeals": {
+                kept_key.clone(): {"sha": "111"},
+                dropped_key.clone(): {"sha": "222"}
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        prune_seals(&mut doc, "file", "_fileSeals");
+        let seals = doc["_fileSeals"].as_object().unwrap();
+        assert!(seals.contains_key(&kept_key));
+        assert!(!seals.contains_key(&dropped_key));
     }
 }
 
@@ -539,7 +750,10 @@ mod graph_tests {
                 "sources":[]},
         });
         let facts = facts.as_object().unwrap();
-        assert!(assert_acyclic(facts).is_err());
+        assert_eq!(
+            assert_acyclic(facts),
+            Err("Working fact dependency is unavailable".to_owned())
+        );
         let rows = project_graph(facts, |_| panic!("No external source expected")).unwrap();
         let row = |id| rows.iter().find(|row| row["id"] == id).unwrap();
         assert_eq!(row("intermediate")["status"], "unavailable");

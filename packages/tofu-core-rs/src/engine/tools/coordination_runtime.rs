@@ -917,7 +917,7 @@ fn land_worker_branch(
                     branch_tip: None,
                     base: None,
                 })?;
-            return interpret_landing_receipt(project_path, branch, receipt, "landing queue");
+            interpret_landing_receipt(project_path, branch, receipt, "landing queue")
         }
         Err(open_err) => {
             let err_text = open_err.to_string();
@@ -994,7 +994,7 @@ fn land_worker_branch(
                     "transactional publisher",
                 );
             }
-            return Err(LandFailure {
+            Err(LandFailure {
                 error: "base_head_unavailable",
                 detail: format!(
                     "cannot open landing queue in {} before landing {branch}: {err_text}",
@@ -1002,7 +1002,7 @@ fn land_worker_branch(
                 ),
                 branch_tip: None,
                 base: None,
-            });
+            })
         }
     }
 }
@@ -1718,15 +1718,14 @@ pub(super) fn tool_delegate_project_work(
     let mut skipped_cooled_free: Vec<String> = Vec::new();
     let mut supply_resolution = "native_owner_route";
 
-    if let Some((driver, subscription)) = requested_vendor_runtime.or_else(|| {
-        if settings_codex {
-            Some(("codex_app_server", "codex"))
-        } else if settings_claude {
-            Some(("claude_code", "claude"))
-        } else {
-            None
-        }
-    }) {
+    let settings_vendor_runtime = if settings_codex {
+        Some(("codex_app_server", "codex"))
+    } else if settings_claude {
+        Some(("claude_code", "claude"))
+    } else {
+        None
+    };
+    if let Some((driver, subscription)) = requested_vendor_runtime.or(settings_vendor_runtime) {
         external_runtime_driver = Some(driver);
         external_runtime_selection = Some(json!({
             "runtime": driver,

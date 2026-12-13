@@ -324,6 +324,83 @@ broken". `tests/deploy_local_abort_receipt.test.sh` drives the shipped scripts
 against stubbed publish/restart/smoke steps for both defects, and runs red
 against the pre-change scripts.
 
+### A publish that already restarted is never recorded `failed`
+
+"A deploy failed" and "a deploy published but could not be verified" are different
+facts, and only one of them makes a retry harmless. `failed` says nothing shipped,
+so re-running costs nothing; `unverified` says these bytes may be the ones serving
+now, so re-running publishes and restarts a worker that is answering traffic.
+
+On 2026-12-13 a deploy published, the supervisor accepted the restart (`HTTP 200`),
+`/api/health` reported the published digest — and one second later the run ended
+`state=failed` with `smoke.ran=false`, at phase `frontend-serve`, saying
+`live manifest none (HTTP 200)`:
+
+```text
+mktemp: failed to create file via template '.../engine-976725-*/.../tofu-live-frontend.XXXXXX':
+        No such file or directory
+REFUSED (frontend-bundle-mismatch) in phase 'frontend-serve' — exit 30
+live manifest: none (HTTP 200 from http://127.0.0.1:15000/static/vite/manifest.json)
+```
+
+Three defects stacked into one false statement: the live-bundle gate hashed a
+`mktemp` scratch file under the root the RESTART had just reaped (the engine
+sandbox's `TMPDIR`), so it measured nothing; "no measurement" was reported as
+`frontend-bundle-mismatch`; and the abort was recorded `failed` although the
+published bytes were serving.
+
+What each becomes:
+
+- **The measurement needs no sink.** `live_manifest_measure` reads the body from
+  the pipe (`curl -sS -m 10 -w '%{http_code}' .../static/vite/manifest.json`, the
+  status taken from the trailing status, `sha256sum` over the body), so nothing
+  has to exist on disk for the gate to answer. It retries six times, one second
+  apart, while the answer does not match.
+- **"Could not measure" is its own named refusal**: `frontend-unmeasured` `31`,
+  printing the exact request, its HTTP status, the curl exit code and the body
+  length. `frontend-bundle-mismatch` `30` is now reserved for a body that WAS
+  measured and disagrees.
+- **The scratch root is re-proved after the restart.** `reprove_scratch_root`
+  runs immediately after the digest match — before the receipt write and every
+  child that follows — because bash writes heredocs to `$TMPDIR`, so even
+  `deploy_receipt.sh` needs a live one (the first version of this fix lost the
+  `restarted` record to `cannot create temp file for here-document`). The
+  finalizer re-proves it too, so an abort can still write the record that says
+  what happened.
+- **The receipt says which fact it is.** `publishedLive` is measured at abort time
+  (`curl /api/health` against the slot's own digest); `failed` is written only
+  when the server reports OTHER bytes. Live — or unmeasurable — ends
+  `unverified`, with `stoppedAt`, `reason` (the failing command and its exit
+  code), and `smoke.ran=false` meaning "never reached", never "said no".
+- **The retry rule is derived, not remembered.** `deploy_receipt.sh retry` (and
+  `show --json.retry`) answers a driver with one exit status:
+
+  | receipt | exit | what it permits |
+  | --- | --- | --- |
+  | no receipt, or no slot yet | 1 | nothing to judge; a normal deploy |
+  | run in flight (`started`/`publishing`/`restarting`/…) | 3 | do not start a second deploy |
+  | `failed`/`rolled-back` with `publishedLive=false` | 0 | safe to re-run (`make deploy`) |
+  | `unverified`, or `publishedLive` true/unknown | 4 | `reverify`; never re-run the deploy |
+  | `verified` | 5 | nothing to retry |
+
+  `describe` says the same in words ("do NOT re-run this deploy — it would publish
+  and restart a worker that is already serving these bytes"), and `deploy_local.sh`
+  prints the rule from the abort path itself.
+
+The deploy also records what it did between publish and smoke: `restarted` after
+the restart (`restart.httpStatus`, `acceptedAt`, `performed`), the same entry with
+`performed=false` and `skippedReason` when the worker already reported the digest
+and no restart was requested, and `smoke` with the gate's verdict before `confirm`
+— so a gate that ran and failed is visible on an aborted receipt, and
+`smoke.ran=false` only ever means the gate was never reached.
+
+`tests/deploy_local_abort_receipt.test.sh` reproduces all of it against the shipped
+scripts: case 6 has the restart stub reap the inherited `TMPDIR` (the 2026-12-13
+shape — red: exit `30` + `failed`, green: `verified`), case 7 answers the manifest
+with no body (exit `31`, `unverified`, retry `4`), case 8 fails the smoke gate
+after a real restart (`smoke.ran=true ok=false`), and case 5 keeps the one shape
+that is still `failed` (`publishedLive=false`, retry `0`).
+
 ### A deploy publishes the bytes it verified, or it refuses
 
 A verified build and the binary that ships must be the same object. On
@@ -424,9 +501,12 @@ receipt.
   live manifest digest with the recorded one (`--live-frontend-manifest-sha`,
   exit `7` naming `frontend-bundle-mismatch`).
 - After the restart, `deploy_local.sh` fetches the LIVE `/static/vite/manifest.json`
-  and compares it with the measured manifest (named phase `frontend-serve`,
-  exit `30`). A publish that happened is then recorded `failed` with that phase,
-  so a release whose assets did not travel reads "published but not verified",
+  and compares it with the measured manifest (named phase `frontend-serve`). It
+  refuses `frontend-bundle-mismatch` `30` only for a body it actually measured,
+  and `frontend-unmeasured` `31` when the request answered without a body — the
+  measurement no longer needs a scratch file, because the restart can reap the
+  root it would have used. Either way the release reads "published but not
+  verified" (see *A publish that already restarted is never recorded `failed`*),
   never "verified".
 - The smoke gate checks the served bundle structurally, over HTTP and never from
   the filesystem: the page's module script must be a chunk the SERVED manifest
@@ -450,7 +530,8 @@ receipt.
 
 Named refusals, all fail-closed and all before or at publish:
 `frontend-bundle-missing` `28`, `frontend-bundle-malformed` `29`,
-`frontend-bundle-mismatch` `30`. `tests/deploy_local_frontend_bundle.test.sh`
+`frontend-bundle-mismatch` `30`, and (after the restart) `frontend-unmeasured`
+`31`. `tests/deploy_local_frontend_bundle.test.sh`
 drives the shipped scripts through each one (plus the happy path's recorded
 digests, the `--reuse-build` tuple rule, the live-serve refusal, and the real
 smoke gate against a fallback-shell server);
@@ -551,7 +632,12 @@ the other. A `409` is retried once, and only when `/api/health` does not already
 report the published digest. Nothing proceeds on a transport exit alone: the
 live `/api/health` digest must equal the published digest and `smoke_server.sh`
 must pass before the receipt reaches `verified`, so accepting an answered
-restart cannot make an unverified release trusted.
+restart cannot make an unverified release trusted. The gate writes the answer it
+accepted into the deploy's run dir when asked (`--status-file`), so the receipt
+records `restart.httpStatus` as the supervisor's own word rather than an
+inference from the transport exit — a restart that answered `200` and a restart
+that never answered are then different rows in the receipt, and only the second
+is `performed=false` with a `skippedReason`.
 
 That answer classification is pinned offline, twice. The gate's own matrix is
 `packages/tofu-manager/tests/deploy_restart_gate.rs` (stub `curl`). The seam the

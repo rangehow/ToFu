@@ -40,13 +40,19 @@
 #
 #  Usage:
 #    supervisor_restart.sh --supervisor URL --expected-sha SHA
-#                          [--server URL] [--project PATH]
+#                          [--server URL] [--project PATH] [--status-file PATH]
 #
 #    --supervisor    supervisor base URL, e.g. http://127.0.0.1:15001
 #    --expected-sha  the published digest the restart must produce
 #    --server        worker base URL for the `/health` digest probe
 #                    (default http://127.0.0.1:${PORT:-15000})
 #    --project       project root sent as `projectPath` (default: this checkout)
+#    --status-file   write the status the supervisor ANSWERED into this file
+#                    (`200`/`202`, or `409` when it had already moved the worker),
+#                    so the caller can keep it as evidence. Best effort: an
+#                    unwritable path never fails a restart that was accepted. It is
+#                    written only on the paths that answered, so a missing or empty
+#                    file means "no answer recorded", never "accepted".
 #
 #  Exit 0: the restart was accepted (HTTP 200/202), or the supervisor answered
 #          `409` because it had already moved the worker onto `--expected-sha`.
@@ -60,6 +66,7 @@ SUPERVISOR=""
 SERVER="http://127.0.0.1:${PORT:-15000}"
 EXPECTED_SHA=""
 PROJECT_PATH=""
+STATUS_FILE=""
 
 usage() {
     awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
@@ -77,6 +84,7 @@ while [ "$#" -gt 0 ]; do
         --server) SERVER="${2:-}"; shift 2 ;;
         --expected-sha) EXPECTED_SHA="${2:-}"; shift 2 ;;
         --project) PROJECT_PATH="${2:-}"; shift 2 ;;
+        --status-file) STATUS_FILE="${2:-}"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
     esac
@@ -93,6 +101,15 @@ live_binary_sha() {
         try { console.log(JSON.parse(s)?.codeFingerprint?.digest || ""); } catch {}
       });
     ' || true
+}
+
+# The answered status is EVIDENCE for the deploy receipt (`restart.httpStatus`).
+# Writing it must never be able to break a restart that already happened, so every
+# failure here is silent and the file only appears on the paths that answered.
+record_status() {
+    [ -n "$STATUS_FILE" ] || return 0
+    printf '%s\n' "$1" >"$STATUS_FILE" 2>/dev/null || true
+    return 0
 }
 
 # `curl -w '%{http_code}'` prints a status only when a response head arrived;
@@ -141,6 +158,7 @@ while :; do
     fi
     case "$POST_STATUS" in
         200|202)
+            record_status "$POST_STATUS"
             if [ "$POST_RC" -eq 0 ]; then
                 say "supervisor accepted the restart (HTTP $POST_STATUS)."
             else
@@ -150,6 +168,7 @@ while :; do
             ;;
         409)
             if [ "$(live_binary_sha)" = "$EXPECTED_SHA" ]; then
+                record_status "$POST_STATUS"
                 say "supervisor answered 409 because it already transitioned tofu-server to $EXPECTED_SHA."
                 exit 0
             fi

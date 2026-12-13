@@ -72,6 +72,36 @@
 #                                 or it names a file that is not on disk)
 #    frontend-bundle-mismatch 30  the bundle on disk is not the audited one, or
 #                                 the live server is not serving the measured one
+#    frontend-unmeasured     31  the live bundle could not be MEASURED at all
+#                                 (no answer, no status, or an empty body). Not a
+#                                 mismatch: a mismatch is a measurement.
+#
+#  A fifth property: A PUBLISH THAT ALREADY RESTARTED IS NEVER REPORTED AS A
+#  PLAIN FAILURE. The 2026-12-13 `--reuse-build` deploy published, restarted the
+#  engine (old pid 1006716 exited `server_shutdown`, new pid 1466435 came up
+#  serving the published digest) and then died ONE SECOND LATER in
+#  `frontend-serve` with `live manifest none (HTTP 200)`. The manifest request had
+#  succeeded; the SINK it was hashed through did not exist, because that sink was
+#  a `mktemp` file under the inherited `TMPDIR` — the scratch root of the Worker's
+#  engine sandbox, and the restart it had just asked for shut that engine down and
+#  its teardown removed the directory. The receipt then read `failed` with
+#  `smoke.ran=false`, which is indistinguishable from a deploy that never shipped
+#  anything, so it was retried — and each retry published and restarted again.
+#  Three things now make that shape unrepeatable:
+#   (a) the live manifest is measured WITHOUT a scratch sink (the body is hashed
+#       from the pipe), and "could not measure" (31) is not "measured a
+#       mismatch" (30);
+#   (b) the scratch root is re-proved after the restart, because the restart is
+#       exactly what can remove the inherited one (`reprove_scratch_root`);
+#   (c) the receipt records the restart (`state: restarted`, `restart.performed`,
+#       `restart.httpStatus`) before any gate that can fail, records the smoke
+#       verdict whether it passed or failed (`smoke.ran/ok/exit`), and an abort
+#       after that point ends in `state: unverified` with `stoppedAt`, `reason`,
+#       `publishedLive` and a `retry` policy of `reverify-only` — never `failed`.
+#       `failed` now means what a retry needs it to mean: NOTHING this deploy
+#       published is serving, so re-running is safe. Anything else must be
+#       re-derived with `scripts/deploy_receipt.sh reverify`, which never
+#       restarts the worker.
 #
 #  A fourth property: THE FRONTEND BUNDLE IS AN ARTIFACT WITH A NAME, NOT A SIDE
 #  EFFECT. `f021ef08c` stopped tracking `static/vite/manifest.json` — right, it
@@ -226,6 +256,15 @@ DEPLOY_CHILD_LOG=""
 DEPLOY_CHILD_RC=0
 DEPLOY_FINALIZED=0
 RUN_DIR=""
+# What this deploy PROVED about the live server, and therefore what an abort is
+# allowed to say: "" = not measured, 0 = the published bytes are not serving,
+# 1 = they are. Set by a measurement (the digest poll, or the fallback
+# measurement the finalizer takes), never by assumption.
+PUBLISHED_LIVE=""
+RESTART_HTTP_STATUS=""
+# The short "what stopped this run" sentence the receipt's `reason` field keeps,
+# next to the long detail that also quotes the child's stderr tail.
+RECEIPT_STOP_REASON=""
 
 # fd 9 is this script's own stdout. `guard` moves a child's stderr into a pipe
 # back to the terminal while its stdout keeps going to fd 9, so a step is both
@@ -310,30 +349,114 @@ receipt_state() {
     return 0
 }
 
+# What the LIVE server reports it is running, measured now (3 s). Empty when it
+# cannot be reached or answers without a digest. Defined up here because the abort
+# path uses it from the FIRST mutating step on: a publish that dies before the
+# restart still has to be judged "is anything serving?" (see published_live_state),
+# and a function defined further down does not exist yet at that point.
+live_binary_sha() {
+    curl -fsS -m 3 "$SERVER/api/health" 2>/dev/null | node -e '
+      let s = ""; process.stdin.on("data", c => s += c).on("end", () => {
+        try { console.log(JSON.parse(s)?.codeFingerprint?.digest || ""); } catch {}
+      });
+    ' || true
+}
+
+# Are the bytes THIS deploy published the bytes the live server reports running?
+# `true`, `false`, or `unknown` (the server could not be measured). This is the
+# input to the retry rule, so it is measured at the moment of the abort instead of
+# assumed from the phase the run reached: a phase says what the script was doing,
+# a digest says what is SERVING.
+published_live_state() {
+    local live=""
+    if [ -z "${EXPECTED_SHA:-}" ]; then
+        printf 'false'
+        return 0
+    fi
+    if [ "$PUBLISHED_LIVE" = "1" ]; then
+        printf 'true'
+        return 0
+    fi
+    # `live_binary_sha` may not exist yet when a very early abort fires.
+    if declare -F live_binary_sha >/dev/null 2>&1; then
+        live="$(live_binary_sha 2>/dev/null || true)"
+    fi
+    if [ -z "$live" ]; then
+        printf 'unknown'
+    elif [ "$live" = "$EXPECTED_SHA" ]; then
+        printf 'true'
+    else
+        printf 'false'
+    fi
+    return 0
+}
+
 receipt_fail() {
     if [ -z "$RELEASE_DIR" ] || [ ! -x "$RECEIPT" ]; then
         return 0
     fi
     # One failure per deploy, and never over a state that already answers the
-    # question: `verified` is this deploy's own evidence, `failed`/`rolled-back`
-    # mean `die()` (or an earlier exit) already recorded this abort.
+    # question: `verified` is this deploy's own evidence, and the other three mean
+    # `die()` (or an earlier exit) already recorded this abort.
     case "$(receipt_state || true)" in
-        verified|failed|rolled-back)
+        verified|failed|rolled-back|unverified)
             DEPLOY_FINALIZED=1
             return 0
             ;;
     esac
     DEPLOY_FINALIZED=1
-    "$RECEIPT" fail --release-dir "$RELEASE_DIR" --detail "$*" >/dev/null 2>&1 || true
+    # Recording the abort must not depend on the scratch root that may be the thing
+    # that just died: `deploy_receipt.sh` is a bash heredoc, and bash writes heredocs
+    # to a temp file under TMPDIR. The restart removes exactly that directory (its
+    # engine sandbox), so an abort in the first second after a restart would fail to
+    # write the very record that says what happened.
+    if declare -F reprove_scratch_root >/dev/null 2>&1; then
+        if [ -n "${TMPDIR:-}" ] && { [ ! -d "$TMPDIR" ] || [ ! -w "$TMPDIR" ]; }; then
+            reprove_scratch_root >/dev/null 2>&1 || true
+        fi
+    fi
+    # WHICH state: the measurement, not the mood. `failed` may only be written
+    # when the live server was measured serving OTHER bytes, because a retry driver
+    # reads it as "nothing shipped, try again". When the published bytes are live —
+    # or when that cannot be measured — the receipt says `unverified`, so nobody
+    # retries a publish that already restarted the worker into another restart.
+    local live="" state=""
+    live="$(published_live_state)"
+    [ -n "$live" ] || live="unknown"
+    case "$live" in
+        false) state="failed" ;;
+        *) state="unverified" ;;
+    esac
+    local reason="${RECEIPT_STOP_REASON:-}"
+    [ -n "$reason" ] || reason="$1"
+    "$RECEIPT" fail --release-dir "$RELEASE_DIR" \
+        --state "$state" \
+        --stopped-at "$DEPLOY_PHASE" \
+        --reason "$reason" \
+        --published-live "$live" \
+        --detail "$*" >/dev/null 2>&1 || true
+    if [ "$state" = "unverified" ]; then
+        local what=""
+        if [ "$live" = "true" ]; then
+            what="the release this deploy published (${EXPECTED_SHA:0:12}) is ALREADY SERVING"
+        else
+            what="whether the release this deploy published (${EXPECTED_SHA:0:12}) is serving could not be measured"
+        fi
+        printf '[deploy %s] RETRY RULE: %s — do NOT re-run this deploy (it would publish and restart the worker again); re-derive the verdict with: bash scripts/deploy_receipt.sh reverify --release-dir %s\n' \
+            "$(date +%H:%M:%S)" "$what" "$RELEASE_DIR" >&2
+    fi
     return 0
 }
 # `die REASON [EXIT-CODE]`: the optional status lets a NAMED refusal carry its
-# own exit code out of the script (the frontend gates do: 28/29/30), while the
+# own exit code out of the script (the frontend gates do: 28/29/30/31), while the
 # EXIT finalizer still records the phase and the reason it stopped — one abort
 # mechanism, not a second one beside it.
 die() {
     local reason="$1" status="${2:-1}"
     printf '[deploy %s] ERROR: %s\n' "$(date +%H:%M:%S)" "$reason" >&2
+    # The receipt's own `reason` field: the sentence and the exit code, so a reader
+    # of the receipt does not have to find the run log to know what stopped it.
+    RECEIPT_STOP_REASON="${reason} (exit ${status})"
     if [ "$status" -eq 1 ]; then
         receipt_fail "$(failure_detail "$reason" "${DEPLOY_CHILD_RC:-0}")"
     else
@@ -378,7 +501,7 @@ finalize_deploy() {
             fi
             return 0
             ;;
-        failed|rolled-back)
+        failed|rolled-back|unverified)
             # Already recorded; appending again would claim two aborts where
             # there was one.
             return 0
@@ -390,12 +513,29 @@ finalize_deploy() {
     if [ "$status" -eq 0 ]; then
         printf "[deploy %s] ERROR: deploy exited 0 in phase '%s' with the receipt still at '%s' for %s\n" \
             "$(date +%H:%M:%S)" "$DEPLOY_PHASE" "${recorded:-none}" "$RELEASE_DIR" >&2
+        RECEIPT_STOP_REASON="the deploy returned success without recording a verified receipt (exit 0)"
         receipt_fail "$(failure_detail 'the deploy returned success without recording a verified receipt')"
         exit 1
     fi
-    local reason="the deploy aborted"
-    if [ -n "$command" ]; then
-        reason="'${command:0:200}' returned non-zero"
+    # `BASH_COMMAND` in an EXIT trap is *usually* the failing command, but bash also
+    # reports the builtin that was executing when a function returned — the first
+    # abort recorded this way read `'return "$status"' returned non-zero`, which
+    # names nothing. Quote it only when it names real work; otherwise the phase is
+    # the honest answer.
+    local reason="the deploy aborted in phase '$DEPLOY_PHASE'"
+    local quoted=0
+    case "$command" in
+        ""|return*|exit*|local*|declare*|readonly*|:*|test*|shift*|read*|printf*|echo*|trap*|umask*)
+            ;;
+        *)
+            reason="'${command:0:200}'"
+            quoted=1
+            ;;
+    esac
+    if [ "$quoted" -eq 1 ]; then
+        RECEIPT_STOP_REASON="$reason returned non-zero (exit $status)"
+    else
+        RECEIPT_STOP_REASON="$reason (exit $status)"
     fi
     printf "[deploy %s] ERROR: deploy aborted in phase '%s' (exit %s); the receipt now records that failure\n" \
         "$(date +%H:%M:%S)" "$DEPLOY_PHASE" "$status" >&2
@@ -1141,6 +1281,31 @@ prepare_run_environment() {
     export TMPDIR="$chosen"
 }
 
+# The restart is exactly the step that can remove the scratch root this deploy
+# inherited: when `TMPDIR` came from the engine sandbox of the Worker that launched
+# it, the restart shuts that engine down and its teardown removes the directory.
+# That is what turned a successful publish into `live manifest none (HTTP 200)` on
+# 2026-12-13, and a dead root also makes `smoke_server.sh` exit 78 (it proves its
+# own root with `mktemp -d`). So every child after the restart gets a root that
+# exists NOW, and the fallback is said out loud instead of surfacing as an
+# application failure.
+reprove_scratch_root() {
+    local chosen="" dead=""
+    chosen="$(choose_scratch_root)" || chosen=""
+    if [ -z "$chosen" ]; then
+        # Nothing usable remains; the child that needs scratch names the reason.
+        return 0
+    fi
+    if [ "$chosen" = "${TMPDIR:-}" ]; then
+        return 0
+    fi
+    if [ -n "${TMPDIR:-}" ]; then
+        dead="; TMPDIR='${TMPDIR}' is not usable any more (the restart removed the sandbox that owned it?)"
+    fi
+    export TMPDIR="$chosen"
+    say "Scratch root re-proved after the restart: $chosen${dead} — exported to every remaining child."
+}
+
 show_status() {
     node - "$PROJECT" "$SERVER" "$SUPERVISOR" <<'NODE'
 const { execFileSync } = require("node:child_process");
@@ -1226,7 +1391,19 @@ NODE
             printf 'Release trust:      %s\n' "${trust:-unavailable (receipt writer failed)}"
             printf '\nWarning: the current release is LIVE but has no completed deploy receipt\n'
             printf '         (a deploy was killed, or failed, between publishing and verification).\n'
-            printf '         Re-run `make deploy` to publish, restart and smoke-verify it.\n'
+            # The next action is the receipt's answer, not a fixed sentence: a
+            # publish that already restarted is NOT retried into another restart.
+            local rule="" rule_rc=0
+            rule="$("$RECEIPT" retry --release-root "$PROJECT/data/releases" 2>/dev/null)" || rule_rc=$?
+            case "$rule_rc" in
+                0) printf '         %s\n' "${rule:-re-running the deploy is safe: nothing it published is serving}" ;;
+                4)
+                    printf '         %s\n' "${rule:-DO NOT re-run `make deploy`: the published bytes may already be live}"
+                    ;;
+                5) printf '         %s\n' "${rule:-the release is already verified: nothing to retry}" ;;
+                *) printf '         Re-run `make deploy` only if nothing was published; otherwise re-derive the verdict\n'
+                   printf '         with `scripts/deploy_receipt.sh reverify --release-dir <slot>` (never restarts).\n' ;;
+            esac
         fi
     else
         printf 'Release trust:      unknown (missing %s)\n' "$RECEIPT"
@@ -1514,8 +1691,10 @@ fi
 
 phase live-digest
 CURRENT_LIVE_SHA="$(live_binary_sha)"
+RESTART_ALREADY_SERVING=0
 if [ "$CURRENT_LIVE_SHA" = "$EXPECTED_SHA" ]; then
     say "tofu-server is already serving published release $EXPECTED_SHA (skipping redundant restart)."
+    RESTART_ALREADY_SERVING=1
 else
     say "Restarting tofu-server onto published release $EXPECTED_SHA..."
     # The restart gate is its own script so its answer classification can be
@@ -1524,9 +1703,24 @@ else
     # only when the supervisor's answer says the restart did not happen.
     RESTART_GATE="$PROJECT/scripts/supervisor_restart.sh"
     [ -x "$RESTART_GATE" ] || die "restart gate $RESTART_GATE is missing or not executable"
-    guard restart "$RESTART_GATE" --supervisor "$SUPERVISOR" --server "$SERVER" \
-        --expected-sha "$EXPECTED_SHA" --project "$PROJECT" \
-        || die "Supervisor /restart was not accepted for $EXPECTED_SHA (see the restart diagnostics above)"
+    # The status the supervisor ANSWERED is evidence the receipt must keep: without
+    # it a reader cannot tell "the restart was accepted" from "nobody answered".
+    RESTART_STATUS_FILE=""
+    if [ -n "$RUN_DIR" ]; then
+        RESTART_STATUS_FILE="$RUN_DIR/restart-status"
+        : >"$RESTART_STATUS_FILE" 2>/dev/null || RESTART_STATUS_FILE=""
+    fi
+    if [ -n "$RESTART_STATUS_FILE" ]; then
+        guard restart "$RESTART_GATE" --supervisor "$SUPERVISOR" --server "$SERVER" \
+            --expected-sha "$EXPECTED_SHA" --project "$PROJECT" \
+            --status-file "$RESTART_STATUS_FILE" \
+            || die "Supervisor /restart was not accepted for $EXPECTED_SHA (see the restart diagnostics above)"
+        RESTART_HTTP_STATUS="$(tr -d '[:space:]' <"$RESTART_STATUS_FILE" 2>/dev/null || true)"
+    else
+        guard restart "$RESTART_GATE" --supervisor "$SUPERVISOR" --server "$SERVER" \
+            --expected-sha "$EXPECTED_SHA" --project "$PROJECT" \
+            || die "Supervisor /restart was not accepted for $EXPECTED_SHA (see the restart diagnostics above)"
+    fi
 fi
 
 # Verify the live server serves the exact published binary digest.
@@ -1541,26 +1735,91 @@ for _ in $(seq 1 60); do
     sleep 1
 done
 [ "$MATCHED" -eq 1 ] || die "Server did not come up with expected binary SHA $EXPECTED_SHA (got: ${LIVE_SHA:-none})"
+# MEASURED, so an abort after this point can never be recorded as `failed`
+# (nothing shipped): these bytes are what the live server reports running.
+PUBLISHED_LIVE=1
 
-# The binary digest says which BINARIES are live; it says nothing about the
-# bundle. `frontend.source=checkout` is exactly the case where that matters: a
-# second checkout, or a rebuild under a running server, can change what `/`
-# serves without touching the binary. So the deploy measures the LIVE manifest
-# and refuses by name when it is not the one it recorded (exit 30). This is the
-# "served bytes are the published bytes" half of the frontend story: the slot
-# publishes binaries, and this proves the bundle the receipt names is what the
-# server is handing out.
+# The restart may have removed the scratch root this deploy inherited (it is the
+# engine sandbox's directory, and the restart shuts that engine down). That root is
+# bash's heredoc temp dir too, so the receipt writes below — and every child after
+# them — need a root that exists NOW.
+reprove_scratch_root
+
+# Record the restart in the receipt BEFORE the gates that can fail. From here on a
+# reader of the receipt knows the worker was pointed at these bytes — including a
+# reader that arrives after the deploy died in the next gate, which is exactly the
+# 2026-12-13 shape (published, restarted, then one second later `failed` with
+# `smoke.ran=false`, indistinguishable from a deploy that shipped nothing).
+if [ -n "$RELEASE_DIR" ] && [ -x "$RECEIPT" ]; then
+    RECEIPT_RESTART_RC=0
+    RECEIPT_RESTART_ERR=""
+    if [ "$RESTART_ALREADY_SERVING" -eq 1 ]; then
+        RECEIPT_RESTART_ERR="$("$RECEIPT" restarted --release-dir "$RELEASE_DIR" --already-serving \
+            --live-digest "$EXPECTED_SHA" \
+            --detail "the live worker already served $EXPECTED_SHA, so no restart was requested" \
+            2>&1 >/dev/null)" || RECEIPT_RESTART_RC=$?
+    else
+        RECEIPT_RESTART_ERR="$("$RECEIPT" restarted --release-dir "$RELEASE_DIR" \
+            --http-status "$RESTART_HTTP_STATUS" \
+            --live-digest "$EXPECTED_SHA" \
+            --detail "the supervisor accepted the restart${RESTART_HTTP_STATUS:+ (HTTP $RESTART_HTTP_STATUS)} and /api/health reported $EXPECTED_SHA" \
+            2>&1 >/dev/null)" || RECEIPT_RESTART_RC=$?
+    fi
+    if [ "$RECEIPT_RESTART_RC" -ne 0 ]; then
+        say "warning: could not record the restart in the deploy receipt (deploy_receipt.sh restarted exited $RECEIPT_RESTART_RC: $(printf '%s' "$RECEIPT_RESTART_ERR" | tail -n 1))"
+    else
+        say "Deploy receipt records the restart: $EXPECTED_SHA is live but NOT yet verified."
+    fi
+fi
+
+# ── The live bundle, measured WITHOUT a scratch sink ───────────────────────
+# This gate used to hash a `mktemp` file under `$TMPDIR`. On 2026-12-13 that sink
+# was gone — the file was never written — and the deploy reported `live manifest
+# none (HTTP 200)`, a measurement it had not taken, as `frontend-bundle-mismatch`
+# one second after a restart that had really happened. The body is hashed from the
+# pipe now: there is nothing to create and nothing that a teardown can remove, and
+# "could not measure" (exit 31) is a different outcome from "measured a mismatch"
+# (exit 30). `-w` prints last, so the answer is the last three bytes of the output
+# whatever the body contained (and `000` when no request was made at all).
+live_manifest_measure() { # -> "<http-code>\t<sha256|none>\t<curl-exit>\t<bytes>"
+    local request="$SERVER/static/vite/manifest.json"
+    local payload="" body="" code="" rc=0
+    payload="$(curl -sS -m 10 -w '%{http_code}' "$request" 2>/dev/null)" || rc=$?
+    code="${payload: -3}"
+    body="${payload%???}"
+    case "$code" in
+        [0-9][0-9][0-9]) : ;;
+        *) code="000" ;;
+    esac
+    if [ -z "$body" ]; then
+        printf '%s\tnone\t%s\t0' "$code" "$rc"
+        return 0
+    fi
+    printf '%s\t%s\t%s\t%s' "$code" "$(printf '%s' "$body" | sha256sum | awk '{print $1}')" "$rc" "${#body}"
+    return 0
+}
+
 if [ -n "$EXPECTED_FRONTEND_MANIFEST_SHA" ]; then
     phase frontend-serve
-    LIVE_FRONTEND_FILE="$(mktemp "${TMPDIR:-/tmp}/tofu-live-frontend.XXXXXX")" || LIVE_FRONTEND_FILE=""
-    LIVE_FRONTEND_CODE="$(curl -sS -m 10 -o "${LIVE_FRONTEND_FILE:-/dev/null}" -w '%{http_code}' \
-        "$SERVER/static/vite/manifest.json" 2>/dev/null)" || LIVE_FRONTEND_CODE="000"
+    LIVE_FRONTEND_CODE=""
     LIVE_FRONTEND_SHA=""
-    if [ -s "${LIVE_FRONTEND_FILE:-/dev/null}" ]; then
-        LIVE_FRONTEND_SHA="$(sha256sum "$LIVE_FRONTEND_FILE" | awk '{print $1}')"
-    fi
-    [ -n "$LIVE_FRONTEND_FILE" ] && rm -f -- "$LIVE_FRONTEND_FILE" 2>/dev/null
-    if [ "$LIVE_FRONTEND_CODE" != "200" ] || [ "$LIVE_FRONTEND_SHA" != "$EXPECTED_FRONTEND_MANIFEST_SHA" ]; then
+    LIVE_FRONTEND_RC=0
+    LIVE_FRONTEND_BYTES=0
+    LIVE_FRONTEND_ATTEMPT=0
+    # A server that has just come up can answer one request with an empty body;
+    # six tries cost six seconds and keep a hiccup from being called a mismatch.
+    while [ "$LIVE_FRONTEND_ATTEMPT" -lt 6 ]; do
+        LIVE_FRONTEND_ATTEMPT=$((LIVE_FRONTEND_ATTEMPT + 1))
+        IFS=$'\t' read -r LIVE_FRONTEND_CODE LIVE_FRONTEND_SHA LIVE_FRONTEND_RC LIVE_FRONTEND_BYTES \
+            <<<"$(live_manifest_measure)"
+        if [ "$LIVE_FRONTEND_SHA" = "$EXPECTED_FRONTEND_MANIFEST_SHA" ]; then
+            break
+        fi
+        if [ "$LIVE_FRONTEND_ATTEMPT" -lt 6 ]; then
+            sleep 1
+        fi
+    done
+    if [ "$LIVE_FRONTEND_SHA" != "$EXPECTED_FRONTEND_MANIFEST_SHA" ] && [ "$LIVE_FRONTEND_SHA" != "none" ]; then
         say "REFUSED (frontend-bundle-mismatch) in phase '${DEPLOY_PHASE}' — exit 30"
         say "  published manifest: ${EXPECTED_FRONTEND_MANIFEST_SHA} (${BUILD_FRONTEND_MANIFEST})"
         say "  live manifest:      ${LIVE_FRONTEND_SHA:-none} (HTTP $LIVE_FRONTEND_CODE from $SERVER/static/vite/manifest.json)"
@@ -1569,6 +1828,17 @@ if [ -n "$EXPECTED_FRONTEND_MANIFEST_SHA" ]; then
         say "  So this is either another project_root/TOFU_FRONT_STATIC than this checkout, or a bundle rebuilt"
         say "  under the running server. Nothing is verified while the live bytes are not the measured bytes."
         die "the live server is not serving the published frontend bundle (frontend-bundle-mismatch): live manifest ${LIVE_FRONTEND_SHA:-none} (HTTP $LIVE_FRONTEND_CODE) != published ${EXPECTED_FRONTEND_MANIFEST_SHA}" 30
+    fi
+    if [ "$LIVE_FRONTEND_SHA" != "$EXPECTED_FRONTEND_MANIFEST_SHA" ]; then
+        # No body was ever read: say that, and say exactly what was run, instead of
+        # reporting a mismatch the deploy never measured.
+        say "REFUSED (frontend-unmeasured) in phase '${DEPLOY_PHASE}' — exit 31"
+        say "  command: curl -sS -m 10 -w '%{http_code}' $SERVER/static/vite/manifest.json"
+        say "  outcome: HTTP '${LIVE_FRONTEND_CODE}' curl exit ${LIVE_FRONTEND_RC}, ${LIVE_FRONTEND_BYTES} body bytes after ${LIVE_FRONTEND_ATTEMPT} attempts"
+        say "  published manifest: ${EXPECTED_FRONTEND_MANIFEST_SHA} (${BUILD_FRONTEND_MANIFEST})"
+        say "  This is NOT a bundle mismatch: nothing was measured. It is the live-bundle question the deploy"
+        say "  could not answer, so the release stays published-and-restarted but unverified (see `deploy_receipt.sh show`)."
+        die "the live frontend bundle could not be measured (frontend-unmeasured): HTTP '${LIVE_FRONTEND_CODE}' curl exit ${LIVE_FRONTEND_RC} with ${LIVE_FRONTEND_BYTES} body bytes from $SERVER/static/vite/manifest.json after ${LIVE_FRONTEND_ATTEMPT} attempts" 31
     fi
     say "Live frontend bundle matches the published one: manifest ${LIVE_FRONTEND_SHA:0:12} (HTTP 200)."
     # The smoke gate re-checks the same digest from inside the gate, so a bundle
@@ -1584,6 +1854,30 @@ say "Running smoke verification against $SERVER..."
 # application check.
 SMOKE_RC=0
 guard smoke "$PROJECT/scripts/smoke_server.sh" "$SERVER" || SMOKE_RC=$?
+# Record the VERDICT, whether it passed or failed, and before `die` decides what the
+# release is: `smoke.ran=false` must only ever mean "the gate was never reached". A
+# gate that ran and said no is `ran=true ok=false`, which is a different sentence
+# in `deploy_receipt.sh show` and a different conclusion for a reader.
+if [ -n "$RELEASE_DIR" ] && [ -x "$RECEIPT" ]; then
+    SMOKE_RECORD_ARGS=(--exit "$SMOKE_RC")
+    if [ "$SMOKE_RC" -eq 0 ]; then
+        SMOKE_RECORD_ARGS+=(--ok)
+        SMOKE_RECORD_DETAIL="scripts/smoke_server.sh passed against $SERVER"
+    else
+        SMOKE_RECORD_ARGS+=(--failed)
+        SMOKE_RECORD_DETAIL="scripts/smoke_server.sh exited $SMOKE_RC against $SERVER"
+        SMOKE_RECORD_TAIL="$(child_stderr_tail || true)"
+        if [ -n "$SMOKE_RECORD_TAIL" ]; then
+            SMOKE_RECORD_DETAIL="$SMOKE_RECORD_DETAIL: $SMOKE_RECORD_TAIL"
+        fi
+    fi
+    RECEIPT_SMOKE_RC=0
+    "$RECEIPT" smoke --release-dir "$RELEASE_DIR" "${SMOKE_RECORD_ARGS[@]}" \
+        --detail "$SMOKE_RECORD_DETAIL" >/dev/null 2>&1 || RECEIPT_SMOKE_RC=$?
+    if [ "$RECEIPT_SMOKE_RC" -ne 0 ]; then
+        say "warning: could not record the smoke verdict in the deploy receipt (deploy_receipt.sh smoke exited $RECEIPT_SMOKE_RC)"
+    fi
+fi
 if [ "$SMOKE_RC" -eq 78 ]; then
     die "the smoke gate could not run: scripts/smoke_server.sh reported an unusable TMPDIR (exit 78, TMPDIR='${TMPDIR:-}')"
 fi

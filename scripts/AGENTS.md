@@ -22,11 +22,16 @@ add Python scripts.
 - **Release, lifecycle & sandbox helpers**: `release_open_gates.sh`,
   `release_server.sh`, `build_release_binaries.sh` (the audited build: artifacts
   plus the receipt that names the source revision, the cargo argv, `--locked`
-  and every artifact sha256), `deploy_receipt.sh`, `deploy_local.sh` (publishes,
-  restarts, smoke-gates and confirms; every step runs in a named phase, so an
-  aborted deploy records `failed` with that phase instead of leaving the receipt
-  reading as in flight, and its scratch root is proved and exported instead of
-  inherited), `supervisor_restart.sh`,
+  and every artifact sha256), `deploy_receipt.sh` (the durable receipt: `begin`,
+  `stage`, `restarted`, `smoke`, `confirm`, `fail`, plus `show`, `retry`,
+  `verify-chain` and `reverify` as read-only/measurement verbs), `deploy_local.sh`
+  (publishes, restarts, smoke-gates and confirms; every step runs in a named
+  phase, so an aborted deploy records the phase it stopped in instead of leaving
+  the receipt reading as in flight; the receipt says `failed` only when the
+  published bytes are measured NOT serving and `unverified` otherwise, and its
+  scratch root is proved, exported and re-proved after the restart instead of
+  inherited), `supervisor_restart.sh` (`--status-file` records the accepted HTTP
+  answer for the receipt),
   `manager_activation.sh` (proves the published manager is the executing one:
   `/proc/self/exe` digests only, a launch path is recorded but never evidence),
   `smoke_server.sh` (exit 78 = it could not run at all, e.g. an unusable
@@ -51,14 +56,20 @@ npm run test:unit
 
 Deploy abort accounting — one command, no build and no restart. It drives the
 shipped `deploy_local.sh`/`deploy_receipt.sh` against stubbed publish, restart and
-smoke steps inside a throwaway project (ports 1/2, nothing published for real):
+smoke steps inside a throwaway project (ports 1/2, nothing published for real).
+Among the cases: a restart that reaps the inherited `TMPDIR` (the 2026-12-13 run
+that published, restarted and still recorded `failed`), a live bundle that cannot
+be measured (`frontend-unmeasured`, exit 31, recorded `unverified`), and a smoke
+gate that RAN and failed (`smoke.ran=true ok=false`), each checked against
+`deploy_receipt.sh retry`'s exit status (0 re-run / 4 reverify / 5 nothing):
 
 ```sh
 bash tests/deploy_local_abort_receipt.test.sh
 ```
 
-The same file runs red against the pre-change scripts; its header names the two
-`git show <rev>:scripts/...` overrides that do it.
+The same file runs red against the pre-change scripts; its header names the
+two-script `git show <rev>:scripts/...` overrides
+(`DEPLOY_LOCAL_OVERRIDE`, `DEPLOY_RECEIPT_OVERRIDE`) that do it.
 
 Audited-build publishing — `build_release_binaries.sh` builds the release
 artifacts and writes `data/releases/build-<rev>-<server-sha>.json` (source
@@ -88,9 +99,10 @@ measurement (manifest digest + tree digest over the files the manifest reaches);
 the deploy asserts it on every path that would serve it and refuses by name
 (`frontend-bundle-missing` 28, `frontend-bundle-malformed` 29,
 `frontend-bundle-mismatch` 30 — absent, unusable, or not the audited/served
-bundle), records `frontend.source: checkout` plus both digests in the deploy
-receipt, and the smoke gate requires the page's module script to be a chunk the
-served manifest names:
+bundle — and `frontend-unmeasured` 31 when the live request answered without a
+body, which is NOT a mismatch), records `frontend.source: checkout` plus both
+digests in the deploy receipt, and the smoke gate requires the page's module
+script to be a chunk the served manifest names:
 
 ```sh
 node scripts/frontend_bundle_digest.mjs --project . --path static/vite

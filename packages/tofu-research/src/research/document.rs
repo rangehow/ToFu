@@ -802,9 +802,19 @@ mod tests {
 
     #[test]
     fn latex_gate_catches_bare_percent_and_unclosed_env() {
-        assert!(!latex_syntax_errors("accuracy of 61.5% overall").is_empty());
+        let pct_errs = latex_syntax_errors("accuracy of 61.5% overall");
+        assert!(
+            pct_errs
+                .iter()
+                .any(|e| e.to_lowercase().contains("percent") || e.contains('%')),
+            "expected bare percent diagnostic, got: {pct_errs:?}"
+        );
         assert!(latex_syntax_errors("accuracy of 61.5\\% overall").is_empty());
-        assert!(!latex_syntax_errors(r"\begin{itemize} x").is_empty());
+        let env_errs = latex_syntax_errors(r"\begin{itemize} x");
+        assert!(
+            env_errs.iter().any(|e| e.contains("itemize")),
+            "expected unclosed itemize diagnostic, got: {env_errs:?}"
+        );
         assert!(latex_syntax_errors(r"\begin{itemize} x \end{itemize}").is_empty());
         assert!(latex_syntax_errors("cost $x_1$ fine").is_empty());
     }

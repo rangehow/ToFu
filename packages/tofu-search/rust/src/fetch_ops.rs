@@ -2252,5 +2252,130 @@ mod tests {
         let res = collect_pdf_pages(&payload).expect("pdf");
         assert!(res.starts_with("Hello world\n\nSe"));
         assert!(res.contains("truncated at 15 chars, page 2/2"));
+
+        // Unbounded (large budget) returns all pages without truncation marker
+        let full_payload = JsonValue::Object(vec![
+            (
+                "pages".into(),
+                JsonValue::Array(vec![j_str("Page 1 text"), j_str("Page 2 text")]),
+            ),
+            ("max_chars".into(), j_int(500)),
+            ("page_count".into(), j_int(2)),
+            ("separator".into(), j_str("\n---\n")),
+        ]);
+        let full = collect_pdf_pages(&full_payload).expect("full pdf");
+        assert_eq!(full, "Page 1 text\n---\nPage 2 text");
+        assert!(!has_truncation_marker(&full));
+    }
+
+    #[test]
+    fn test_preflight_url_check_ssrf_addrs_links_and_rendered_text_acceptance() {
+        // Preflight rejects bad scheme, missing host, policy_unavailable, and banned domains
+        let bad_scheme = preflight_url_check(&JsonValue::Object(vec![(
+            "url".into(),
+            j_str("file:///etc/passwd"),
+        )]));
+        assert_eq!(bad_scheme.get_bool("ok"), Some(false));
+        assert_eq!(bad_scheme.get_str("reason"), Some("bad_scheme"));
+
+        let no_host = preflight_url_check(&JsonValue::Object(vec![(
+            "url".into(),
+            j_str("https:///missing-host"),
+        )]));
+        assert_eq!(no_host.get_bool("ok"), Some(false));
+        assert_eq!(no_host.get_str("reason"), Some("bad_url"));
+
+        let policy_bad = preflight_url_check(&JsonValue::Object(vec![
+            ("url".into(), j_str("https://example.com/ok")),
+            ("policy_unavailable".into(), j_bool(true)),
+        ]));
+        assert_eq!(policy_bad.get_bool("ok"), Some(false));
+        assert_eq!(policy_bad.get_str("reason"), Some("skip_domain"));
+
+        let banned = preflight_url_check(&JsonValue::Object(vec![
+            ("url".into(), j_str("https://blocked.example/page")),
+            (
+                "call_skip_domains".into(),
+                JsonValue::Array(vec![j_str("blocked.example")]),
+            ),
+        ]));
+        assert_eq!(banned.get_bool("ok"), Some(false));
+        assert_eq!(banned.get_str("reason"), Some("skip_domain"));
+
+        let allowed_pdf = preflight_url_check(&JsonValue::Object(vec![(
+            "url".into(),
+            j_str("https://example.com/report.png"),
+        )]));
+        assert_eq!(allowed_pdf.get_bool("ok"), Some(true));
+        assert_eq!(allowed_pdf.get_str("hostname"), Some("example.com"));
+        assert_eq!(allowed_pdf.get_bool("is_binary_media"), Some(true));
+
+        // Resolved IP SSRF checks
+        let priv_res = evaluate_resolved_addrs(&JsonValue::Object(vec![(
+            "addrs".into(),
+            JsonValue::Array(vec![j_str("93.184.216.34"), j_str("127.0.0.1")]),
+        )]));
+        assert_eq!(priv_res.get_bool("safe"), Some(false));
+        assert_eq!(priv_res.get_str("blocked_addr"), Some("127.0.0.1"));
+
+        let pub_res = evaluate_resolved_addrs(&JsonValue::Object(vec![(
+            "addrs".into(),
+            JsonValue::Array(vec![j_str("93.184.216.34")]),
+        )]));
+        assert_eq!(pub_res.get_bool("safe"), Some(true));
+
+        // Link extraction resolves relative URLs, formats markdown bullets, deduplicates, and filters nav/short/non-http links
+        let links = extract_links_from_html(
+            r#"<a href="/docs/a">API Docs</a><a href="sub/b">Guide</a><a href="/home">Home</a><a href="/x">X</a><a href="javascript:void(0)">Run JS</a><a href="mailto:a@b.c">Email Us</a><a href="/docs/a">Dup Docs</a>"#,
+            "https://example.com/root/index.html",
+        );
+        assert_eq!(
+            links,
+            vec![
+                "- [API Docs](https://example.com/docs/a)",
+                "- [Guide](https://example.com/root/sub/b)"
+            ]
+        );
+
+        // Rendered text acceptance: too short -> empty; bot wall -> bot; long valid -> truncated ok
+        let short = accept_rendered_text(&JsonValue::Object(vec![(
+            "text".into(),
+            j_str("Too short"),
+        )]));
+        assert_eq!(short.get_str("status"), Some("empty"));
+
+        let bot = accept_rendered_text(&JsonValue::Object(vec![(
+            "text".into(),
+            j_str("Please verify you are a human. Checking your browser before accessing the site. Enable JavaScript and cookies to continue."),
+        )]));
+        assert_eq!(bot.get_str("status"), Some("bot"));
+
+        let long_valid = accept_rendered_text(&JsonValue::Object(vec![
+            (
+                "text".into(),
+                j_str("Rust guarantees memory safety without garbage collection through ownership and borrowing rules across threads."),
+            ),
+            ("max_chars".into(), j_int(60)),
+        ]));
+        assert_eq!(long_valid.get_str("status"), Some("ok"));
+        assert!(has_truncation_marker(long_valid.get_str("text").unwrap()));
+
+        // SPA shell detection + unknown fetch_ops action refusal
+        assert!(looks_like_spa_shell(&JsonValue::Object(vec![
+            ("html".into(), j_str("<div id=\"root\"></div>")),
+            ("extracted_text".into(), j_str("")),
+            (
+                "signals".into(),
+                JsonValue::Object(vec![
+                    ("application_root".into(), j_bool(true)),
+                    ("requires_javascript".into(), j_bool(true)),
+                ]),
+            ),
+        ])));
+        assert_eq!(
+            dispatch_fetch_ops(&JsonValue::Object(vec![("action".into(), j_str("nope"))]))
+                .unwrap_err(),
+            "unknown fetch_ops action: nope"
+        );
     }
 }

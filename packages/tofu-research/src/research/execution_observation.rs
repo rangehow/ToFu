@@ -347,3 +347,180 @@ pub fn iter_execution_states(
 pub fn execution_states_to_json(pairs: &[(Value, String)]) -> Value {
     Value::Array(pairs.iter().map(|(r, s)| json!([r, s])).collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_state_mapping_and_observation_normalization_enforce_strict_schema() {
+        assert_eq!(map_raw_state("  Planned "), Some("planned"));
+        for raw in ["queued", "PENDING", "submitted", "accepted"] {
+            assert_eq!(map_raw_state(raw), Some("queued"), "raw={raw}");
+        }
+        for raw in ["running", "in_progress"] {
+            assert_eq!(map_raw_state(raw), Some("running"), "raw={raw}");
+        }
+        for raw in ["completed", "done", "succeeded"] {
+            assert_eq!(map_raw_state(raw), Some("completed"), "raw={raw}");
+        }
+        for raw in [
+            "failed",
+            "error",
+            "rejected",
+            "cancelled",
+            "canceled",
+            "aborted",
+        ] {
+            assert_eq!(map_raw_state(raw), Some("failed"), "raw={raw}");
+        }
+        assert_eq!(map_raw_state("unknown"), None);
+        assert!(is_canonical_state("running"));
+        assert!(!is_canonical_state("in_progress"));
+
+        let valid = json!({
+            "state": "running",
+            "job_id": "job-42",
+            "provider_scope": "provider:slurm"
+        });
+        assert_eq!(normalize_execution_observation(&valid).unwrap(), valid);
+
+        for invalid in [
+            json!("running"),
+            json!({}),
+            json!({"state": "unknown"}),
+            json!({"state": "running", "extra": 1}),
+            json!({"state": "running", "job_id": ""}),
+            json!({"state": "running", "job_id": "x".repeat(241)}),
+            json!({"state": "running", "provider_scope": ""}),
+            json!({"state": "running", "provider_scope": "p".repeat(301)}),
+        ] {
+            let err = normalize_execution_observation(&invalid).unwrap_err();
+            assert_eq!(err.message, "Invalid Research execution observation");
+        }
+    }
+
+    #[test]
+    fn extract_execution_observation_and_provider_scope_follow_container_priority() {
+        // `job` container allows `id` and takes priority over top-level `status`
+        let from_job = extract_execution_observation(&json!({
+            "status": "completed",
+            "job": {"id": "j-100", "status": "in_progress"}
+        }))
+        .unwrap();
+        assert_eq!(from_job, json!({"state": "running", "job_id": "j-100"}));
+
+        // Non-job container ignores bare `id` but extracts `remote_job_id` and defaults state to planned
+        let from_result = extract_execution_observation(&json!({
+            "result": {"id": "ignored", "remote_job_id": "r-7"}
+        }))
+        .unwrap();
+        assert_eq!(from_result, json!({"state": "planned", "job_id": "r-7"}));
+
+        // Unrelated payload returns None
+        assert_eq!(
+            extract_execution_observation(&json!({"hello": "world"})),
+            None
+        );
+
+        // Provider scope resolution: binding > mcp prefix > tool fallback
+        let bindings = vec![json!({"tool": "submit_gpu", "provider": "modal"})];
+        assert_eq!(
+            provider_scope_for_tool("submit_gpu", &bindings),
+            "provider:modal"
+        );
+        assert_eq!(
+            provider_scope_for_tool("mcp__cluster__run", &[]),
+            "mcp:cluster"
+        );
+        assert_eq!(
+            provider_scope_for_tool("run_command", &[]),
+            "tool:run_command"
+        );
+    }
+
+    #[test]
+    fn reducer_retains_active_jobs_applies_priority_and_rejects_conflicting_states() {
+        let mut reducer = ExecutionStateReducer::new();
+        assert_eq!(reducer.status(), "planned");
+        assert_eq!(reducer.retained_jobs(), 0);
+
+        let j1_queued = json!({
+            "tool": "mcp__slurm__submit",
+            "status": "done",
+            "execution_observation": {"state": "queued", "job_id": "j1"}
+        });
+        let j2_failed = json!({
+            "tool": "mcp__slurm__submit",
+            "status": "done",
+            "execution_observation": {"state": "failed", "job_id": "j2"}
+        });
+        let j1_running = json!({
+            "tool": "mcp__slurm__status",
+            "status": "done",
+            "execution_observation": {"state": "running", "job_id": "j1"}
+        });
+        let j1_done = json!({
+            "tool": "mcp__slurm__status",
+            "status": "done",
+            "execution_observation": {"state": "completed", "job_id": "j1"}
+        });
+
+        reducer.observe(&j1_queued, "queued").unwrap();
+        reducer.observe(&j2_failed, "failed").unwrap();
+        assert_eq!(reducer.retained_jobs(), 2);
+        // Priority: queued outranks failed
+        assert_eq!(reducer.status(), "queued");
+
+        // Running outranks queued/failed
+        reducer.observe(&j1_running, "running").unwrap();
+        assert_eq!(reducer.status(), "running");
+
+        // Completing j1 removes it from retained jobs; remaining j2 is still failed
+        reducer.observe(&j1_done, "completed").unwrap();
+        assert_eq!(reducer.retained_jobs(), 1);
+        assert_eq!(reducer.status(), "failed");
+
+        // Non-canonical state refused
+        let bad_state = reducer.observe(&j1_done, "succeeded").unwrap_err();
+        assert_eq!(
+            bad_state.message,
+            "Invalid Research reduced execution state"
+        );
+
+        // Reduced state conflicting with producer observation refused
+        let conflict = reducer.observe(&j1_running, "completed").unwrap_err();
+        assert_eq!(
+            conflict.message,
+            "Research reduced state conflicts with producer observation"
+        );
+    }
+
+    #[test]
+    fn parser_maps_local_remote_error_and_filters_non_evidence_tools() {
+        let bindings = vec![
+            json!({"capability": "compute.submit", "tool": "cluster_submit"}),
+            json!({"capability": "literature.search", "tool": "search_papers"}),
+        ];
+        let receipts = vec![
+            // Non-evidence tool without job_id is skipped
+            json!({"tool": "search_papers", "status": "done"}),
+            // Remote submit without explicit state defaults to "planned"
+            json!({"tool": "cluster_submit", "status": "done", "result_excerpt": "{}"}),
+            // Local run_command without explicit state defaults to "completed"
+            json!({"tool": "run_command", "status": "done", "result_excerpt": "ok"}),
+            // Error receipt maps to "failed"
+            json!({"tool": "run_command", "status": "error"}),
+            // Legacy JSON excerpt inside result_excerpt is extracted
+            json!({"tool": "cluster_submit", "status": "done", "result_excerpt": "{\"job\":{\"id\":\"j9\",\"status\":\"succeeded\"}}"}),
+        ];
+        let pairs = iter_execution_states(&receipts, &bindings, "run_command").unwrap();
+        let states: Vec<&str> = pairs.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(states, vec!["planned", "completed", "failed", "completed"]);
+        assert_eq!(reduce_execution_state(&pairs).unwrap(), "completed");
+        assert_eq!(
+            execution_states_to_json(&pairs).as_array().unwrap().len(),
+            4
+        );
+    }
+}

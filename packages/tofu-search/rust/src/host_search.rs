@@ -916,7 +916,10 @@ mod tests {
             vec!["spam.example".to_string()]
         );
         let bad = json_lite::parse(r#"{"search":{"skip_domains_schema":99}}"#).unwrap();
-        assert!(strict_saved_skip_domains(&bad).is_err());
+        assert_eq!(
+            strict_saved_skip_domains(&bad).unwrap_err(),
+            "unsupported search.skip_domains_schema"
+        );
 
         assert_eq!(
             normalise_domain("https://www.Spammy.Example:8080/path/"),

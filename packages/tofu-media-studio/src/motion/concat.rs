@@ -209,3 +209,99 @@ pub fn escape_filter_path(path: &str) -> String {
 pub fn font_burn_failed(stderr: &str) -> bool {
     stderr.contains("failed to find any fallback")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_filter_path_and_uniform_spec_enforce_ffmpeg_safety_and_codec_parity() {
+        assert_eq!(
+            escape_filter_path(r"C:\work\o'clock:sub\a.ass"),
+            r"C\:\\work\\o\'clock\:sub\\a.ass"
+        );
+        assert!(font_burn_failed("libass: failed to find any fallback font"));
+        assert!(!font_burn_failed("libass: loaded Inter"));
+
+        let a = json!({"codec": "h264", "width": 1080, "height": 1920, "fps": 30.0, "has_audio": false});
+        let b = json!({"codec": "h264", "width": 1080, "height": 1920, "fps": 29.97, "has_audio": false});
+        assert!(uniform_spec(&[a.clone(), b.clone()]));
+
+        // Audio stream present or fps drift breaks stream-copy uniformity.
+        let with_audio =
+            json!({"codec": "h264", "width": 1080, "height": 1920, "fps": 30.0, "has_audio": true});
+        assert!(!uniform_spec(&[a.clone(), with_audio]));
+        let wrong_fps = json!({"codec": "h264", "width": 1080, "height": 1920, "fps": 24.0, "has_audio": false});
+        assert!(!uniform_spec(&[a, wrong_fps]));
+    }
+
+    #[test]
+    fn normalise_transitions_and_transition_args_enforce_ceilings_and_compute_output_duration() {
+        let defaulted = normalise_transitions(None, 3).expect("default cuts");
+        assert_eq!(defaulted.len(), 2);
+        assert_eq!(defaulted[0]["duration_s"], json!(0.0));
+
+        let bad_count = normalise_transitions(Some(&json!([])), 3).unwrap_err();
+        assert_eq!(bad_count.error_type, "ValueError");
+        assert_eq!(
+            bad_count.message,
+            "transitions must contain exactly 2 boundary entries"
+        );
+
+        let too_long =
+            normalise_transitions(Some(&json!([{"duration_s": 0.9, "ffmpeg": "fade"}])), 2)
+                .unwrap_err();
+        assert_eq!(too_long.error_type, "ValueError");
+        assert!(too_long
+            .message
+            .contains("exceeds the 0.8s overlap ceiling"));
+
+        let bad_name =
+            normalise_transitions(Some(&json!([{"duration_s": 0.3, "ffmpeg": "starwipe"}])), 2)
+                .unwrap_err();
+        assert_eq!(bad_name.error_type, "ValueError");
+        assert!(bad_name.message.contains("unsupported xfade 'starwipe'"));
+
+        let probes = vec![
+            json!({"width": 1080, "height": 1920, "fps": 30.0, "duration": 4.0}),
+            json!({"width": 1080, "height": 1920, "fps": 30.0, "duration": 3.0}),
+        ];
+        let trans = normalise_transitions(Some(&json!([{"duration_s": 0.4, "ffmpeg": "fade"}])), 2)
+            .expect("valid fade");
+        let (args, total_dur) = transition_args(
+            "ffmpeg",
+            &["a.mp4".to_string(), "b.mp4".to_string()],
+            &probes,
+            &trans,
+            "out.mp4",
+        )
+        .expect("build args");
+        assert!((total_dur - 6.6).abs() < 1e-6);
+        let filter_idx = args.iter().position(|a| a == "-filter_complex").unwrap();
+        assert!(
+            args[filter_idx + 1].contains("xfade=transition=fade:duration=0.4000:offset=3.6000"),
+            "{}",
+            args[filter_idx + 1]
+        );
+
+        // Transition longer than incoming clip fails closed.
+        let short_probes = vec![
+            json!({"width": 1080, "height": 1920, "fps": 30.0, "duration": 4.0}),
+            json!({"width": 1080, "height": 1920, "fps": 30.0, "duration": 0.3}),
+        ];
+        let exceed = transition_args(
+            "ffmpeg",
+            &["a.mp4".to_string(), "b.mp4".to_string()],
+            &short_probes,
+            &trans,
+            "out.mp4",
+        )
+        .unwrap_err();
+        assert_eq!(exceed.error_type, "ValueError");
+        assert!(
+            exceed.message.contains("exceeds a clip"),
+            "{}",
+            exceed.message
+        );
+    }
+}

@@ -32,7 +32,9 @@ impl Film {
 
 impl Drop for Film {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if self.0.exists() {
+            fs::remove_dir_all(&self.0).expect("cleanup film test dir");
+        }
     }
 }
 
@@ -49,7 +51,12 @@ fn recover_a_committed_film_without_overwriting_it_as_failed() {
         fs::create_dir(&blocker).unwrap();
         true
     });
-    assert!(result.is_err());
+    let err = result.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string().contains("not a regular file"),
+        "unexpected publish blocker error: {err:?}"
+    );
     assert!(scene_publication::is_pending(&film.0).unwrap());
     assert_eq!(film.manifest()["state"], "running");
     assert_eq!(
@@ -64,7 +71,8 @@ fn recover_a_committed_film_without_overwriting_it_as_failed() {
             .kind(),
         io::ErrorKind::NotFound
     );
-    assert!(settle_film_failure(&film.0, 23, "17", false).is_err());
+    let settle_err = settle_film_failure(&film.0, 23, "17", false).unwrap_err();
+    assert_eq!(settle_err.kind(), err.kind());
     assert_eq!(film.manifest()["state"], "running");
 
     fs::remove_dir(&blocker).unwrap();

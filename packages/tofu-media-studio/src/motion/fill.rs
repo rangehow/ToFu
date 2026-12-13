@@ -99,3 +99,31 @@ pub fn findings_for_fill(m: Option<&Value>) -> Vec<String> {
     }
     findings
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_metrics_and_findings_detect_low_span_and_bottom_dead_space() {
+        assert_eq!(
+            frame_size(r#"<div data-width="1920" data-height="1080"></div>"#),
+            (1920, 1080)
+        );
+        assert_eq!(frame_size("<div></div>"), (1080, 1440));
+
+        let m = compute_fill_metrics(&json!({"H": 1000.0, "top": 100.0, "bottom": 500.0, "n": 3}))
+            .expect("metrics");
+        assert!((m["span"].as_f64().unwrap() - 0.4).abs() < 1e-9);
+        assert!((m["bottom_dead"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        let findings = findings_for_fill(Some(&m));
+        assert_eq!(findings.len(), 2);
+        assert!(findings[0].contains("vertical span is only 40%"));
+        assert!(findings[1].contains("50% of the frame height is empty"));
+
+        let healthy =
+            compute_fill_metrics(&json!({"H": 1000.0, "top": 80.0, "bottom": 850.0, "n": 6}))
+                .expect("healthy");
+        assert!(findings_for_fill(Some(&healthy)).is_empty());
+    }
+}

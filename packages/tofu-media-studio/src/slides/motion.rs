@@ -438,3 +438,105 @@ pub fn build_deck_motion_plan(slides: &[Value], transitions: bool) -> Value {
         },
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_targets_and_validate_page_motion_enforce_schema_and_detect_duplicates() {
+        let elements = vec![
+            json!({"elementId": "title"}),
+            json!({"elementId": "kpi--value"}),
+            json!({"elementId": "kpi--label"}),
+            json!({"elementId": "bullets"}),
+        ];
+
+        assert_eq!(motion_targets(&elements, "title", false), vec!["title"]);
+        // Emphasis on a component focuses its `--value` element; reveal targets all parts.
+        assert_eq!(motion_targets(&elements, "kpi", true), vec!["kpi--value"]);
+        assert_eq!(
+            motion_targets(&elements, "kpi", false),
+            vec!["kpi--value", "kpi--label"]
+        );
+
+        assert!(validate_page_motion(
+            &json!({"reveal": ["kpi", "bullets"], "emphasize": "kpi", "continues": true}),
+            &elements,
+            "page 1"
+        )
+        .is_empty());
+
+        let errs = validate_page_motion(
+            &json!({
+                "bogus": 1,
+                "reveal": ["kpi", "kpi--value", "ghost"],
+                "emphasize": "missing",
+                "continues": "yes"
+            }),
+            &elements,
+            "page 2",
+        );
+        let joined = errs.join("\n");
+        assert!(joined.contains("unknown key 'bogus'"), "{joined}");
+        assert!(
+            joined.contains("'kpi--value' is revealed twice"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("no element or component 'ghost'"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("no element or component 'missing'"),
+            "{joined}"
+        );
+        assert!(joined.contains("continues: must be boolean"), "{joined}");
+    }
+
+    #[test]
+    fn build_deck_motion_plan_generates_valid_ooxml_transitions_morph_and_paragraph_timing() {
+        let slides = vec![
+            json!({
+                "elements": [{"elementId": "hero"}, {"elementId": "bullets"}],
+                "shapes_by_id": {
+                    "hero": [{"spid": 2, "is_sp": true, "paragraphs": [0]}],
+                    "bullets": [{"spid": 3, "is_sp": true, "paragraphs": [0, 1]}]
+                },
+                "motion": {"reveal": ["bullets"], "emphasize": "hero"}
+            }),
+            json!({
+                "elements": [{"elementId": "hero"}],
+                "shapes_by_id": {
+                    "hero": [{"spid": 4, "is_sp": true, "paragraphs": [0]}]
+                },
+                "motion": {"continues": true}
+            }),
+        ];
+
+        let plan = build_deck_motion_plan(&slides, true);
+        assert_eq!(plan["summary"]["fadeTransitions"], json!(1));
+        assert_eq!(plan["summary"]["morphTransitions"], json!(1));
+        assert_eq!(plan["summary"]["animatedSlides"], json!(1));
+        // 2 bullet paragraphs + 1 emphasize click = 3 build steps.
+        assert_eq!(plan["summary"]["buildSteps"], json!(3));
+        assert_eq!(plan["slides"][1]["continues"], json!(true));
+        assert_eq!(plan["slides"][1]["morph_shared_ids"], json!(["hero"]));
+
+        // Generated transition and timing XML fragments parse cleanly under strict XML parser.
+        let t0 = plan["slides"][0]["transition_xml"]
+            .as_str()
+            .expect("fade xml");
+        let t1 = plan["slides"][1]["transition_xml"]
+            .as_str()
+            .expect("morph xml");
+        let timing0 = plan["slides"][0]["timing_xml"]
+            .as_str()
+            .expect("timing xml");
+        super::super::ooxml::parse_xml_strict(t0.as_bytes()).expect("valid fade xml");
+        super::super::ooxml::parse_xml_strict(t1.as_bytes()).expect("valid morph xml");
+        super::super::ooxml::parse_xml_strict(timing0.as_bytes()).expect("valid timing xml");
+        assert!(t1.contains("morph option=\"byObject\""), "{t1}");
+        assert!(timing0.contains("build=\"p\""), "{timing0}");
+    }
+}

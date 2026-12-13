@@ -1013,24 +1013,196 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_redact_url_and_text() {
+    fn redacts_credentials_across_urls_headers_and_text_and_withholds_malformed_urls() {
         assert_eq!(
-            redact_url_str("https://u:p@a.test/x?code=SEC&page=2#tok=1"),
-            "https://a.test/x?code=[redacted]&page=2"
+            redact_url_str("https://u:p@a.test/x?code=SEC&page=2;X-Amz-Signature=deadbeef&my_state=xyz#tok=1"),
+            "https://a.test/x?code=[redacted]&page=2;X-Amz-Signature=[redacted]&my_state=[redacted]"
         );
+        // Double-percent-encoded secret embedded inside a benign query parameter value is redacted.
+        assert_eq!(
+            redact_url_str("https://a.test/cb?next=https%253A%252F%252Fb.test%252F%253Faccess_token%253Dsecret123"),
+            "https://a.test/cb?next=[redacted]"
+        );
+        // Control characters, invalid escapes, non-netloc `@`, invalid port, and non-string values are withheld.
+        for bad in [
+            "https://a.test/path\nHeader: evil",
+            "https://a.test/path?q=%ZZ",
+            "https://a.test:99999/path",
+            "mailto:alice@example.test",
+            "https:///missing-host",
+        ] {
+            assert_eq!(redact_url_str(bad), "[URL withheld]", "input={bad}");
+        }
+        assert_eq!(redact_url(Some(&json!(12345))), "[URL withheld]");
+        assert_eq!(redact_url(None), "");
+
         assert_eq!(redact_text("Bearer abcdefgh1234"), "Bearer [redacted]");
+        assert_eq!(
+            redact_text("Authorization: secret_val, password=hunter2, ok=visible"),
+            "Authorization: [redacted], password=[redacted], ok=visible"
+        );
         let findings = secret_shape_findings("api_key=xyz Bearer 12345678");
         assert_eq!(findings.len(), 2);
         assert_eq!(findings[0].0, "api_key");
         assert_eq!(findings[1].0, "bearer");
+        assert!(findings[0].1 < findings[1].1);
+
+        assert!(is_sensitive_key("X-Access-Token"));
+        assert!(is_sensitive_key("Set-Cookie"));
+        assert!(is_sensitive_key("jwt"));
+        assert!(!is_sensitive_key("page_number"));
     }
 
     #[test]
-    fn test_infer_shape_and_render() {
-        let shape = infer_shape(&json!({"items": [{"title": "x"}]}));
+    fn redact_json_enforces_sensitive_keys_depth_and_truncation_bounds() {
+        let mut deep = json!({"leaf": "Bearer supersecret123"});
+        for _ in 0..20 {
+            deep = json!({"child": deep});
+        }
+        let redacted_deep = redact_json(&deep, 100);
+        let mut cursor = &redacted_deep;
+        for _ in 0..MAX_JSON_DEPTH {
+            cursor = &cursor["child"];
+        }
+        assert_eq!(cursor, "[depth or node limit]");
+
+        let payload = json!({
+            "headers": {"Authorization": "Bearer abcdefgh123", "Accept": "application/json"},
+            "body": "session_id=tok999 and plain text",
+            "cookie": "sid=abc",
+            "long": "x".repeat(50),
+        });
+        let clean = redact_json(&payload, 35);
+        assert_eq!(clean["headers"]["Authorization"], "[redacted]");
+        assert_eq!(clean["headers"]["Accept"], "application/json");
+        assert_eq!(clean["cookie"], "[redacted]");
+        assert_eq!(clean["body"], "session_id=[redacted] and plain text");
+        assert_eq!(clean["long"].as_str().unwrap().len(), 35);
+
+        let trunc = truncate_text(&"a".repeat(100), 40);
+        assert!(trunc.ends_with("\n[…context truncated]"));
+        assert_eq!(char_len(&trunc), 40);
+        assert_eq!(truncate_text("abcdef", 4), "abcd");
+        assert_eq!(character_budget(Some(&json!(999_999))), 80_000);
+        assert_eq!(character_budget(Some(&json!(-5))), 0);
+    }
+
+    #[test]
+    fn infer_shape_scoring_inventory_and_merge_behavior() {
+        let shape = infer_shape(&json!({
+            "items": [{"title": "x", "non ident": "y".repeat(90)}],
+            "empty_obj": {},
+        }));
+        assert_eq!(shape["$.items"], "array(1)");
+        assert_eq!(shape["$.items[0].title"], "string");
+        assert_eq!(shape["$.items[0][\"non ident\"]"], "string(len=90)");
+        assert_eq!(shape["$.empty_obj"], "object(empty)");
+
         let rendered = render_shape(Some(&Value::Object(shape)));
         assert!(rendered.contains("$.items=array(1)"));
         assert!(rendered.contains("$.items[0].title=string"));
+        assert_eq!(render_shape(None), "(body unavailable)");
+
+        // Exceeding MAX_SHAPE_ENTRIES appends the truncation marker.
+        let mut wide = Map::new();
+        for i in 0..20 {
+            wide.insert(format!("k{i}"), json!({"a": 1, "b": 2, "c": 3}));
+        }
+        let bounded_shape = infer_shape(&Value::Object(wide));
+        assert_eq!(
+            bounded_shape["(truncated)"],
+            format!("reached {MAX_SHAPE_ENTRIES}-entry budget")
+        );
+
+        // Inventory groups repeated observations, keeps best score, ORs truncation, sorts verdicts, redacts URLs.
+        let data_row_low = json!({
+            "method": "get",
+            "url": "https://api.example.test/v1/items?token=SECRET123&page=1",
+            "status": 200,
+            "contentType": "application/json; charset=utf-8",
+            "bodyTruncated": true,
+        });
+        let data_row_high = json!({
+            "method": "GET",
+            "url": "https://api.example.test/v1/items?token=SECRET456&page=2",
+            "status": 200,
+            "contentType": "application/json",
+        });
+        let blocked_row = json!({
+            "method": "POST",
+            "url": "https://api.example.test/v1/private",
+            "status": 401,
+            "contentType": "application/json",
+            "operationName": "GetSecret",
+        });
+        let denied_row = json!({
+            "method": "GET",
+            "url": "https://blocked.test/v1/data",
+            "status": 200,
+            "contentType": "application/json",
+        });
+        let telemetry_row = json!({
+            "method": "POST",
+            "url": "https://api.example.test/analytics/collect",
+            "status": 200,
+            "contentType": "application/json",
+        });
+
+        let payload = json!({
+            "network": {
+                "bodyCapture": true,
+                "droppedEntries": 2,
+                "responses": [data_row_low, data_row_high, blocked_row, denied_row, telemetry_row],
+            }
+        });
+        let mut allowed = HashMap::new();
+        allowed.insert(
+            "https://api.example.test/v1/items?token=SECRET123&page=1".into(),
+            true,
+        );
+        allowed.insert(
+            "https://api.example.test/v1/items?token=SECRET456&page=2".into(),
+            true,
+        );
+        allowed.insert("https://api.example.test/v1/private".into(), true);
+        allowed.insert("https://api.example.test/analytics/collect".into(), true);
+        allowed.insert("https://blocked.test/v1/data".into(), false);
+
+        let accepted_items = vec![
+            json!([data_row_low, {"title": "one"}]),
+            json!([data_row_high, {"items": [{"id": 1, "title": "A", "price": 10, "url": "/a"}]}]),
+            json!([blocked_row, null]),
+            json!([denied_row, {"items": [{"title": "Denied"}]}]),
+            json!([telemetry_row, {"event": "click", "traceId": "1"}]),
+        ];
+        let inv = inventory_network_evidence(&payload, 10, &accepted_items, &allowed);
+        assert_eq!(inv["denied_response_count"], 1);
+        assert_eq!(inv["capture"]["body_capture"], true);
+        assert_eq!(inv["capture"]["dropped_entries"], 2);
+        let cands = inv["candidates"].as_array().unwrap();
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0]["verdict"], "likely_data");
+        assert_eq!(cands[0]["observations"], 2);
+        assert_eq!(cands[0]["body_truncated"], true);
+        assert_eq!(
+            cands[0]["url"],
+            "https://api.example.test/v1/items?token=[redacted]&page=2"
+        );
+        assert_eq!(cands[1]["verdict"], "blocked");
+        assert_eq!(cands[1]["key"], "GraphQL:GetSecret");
+
+        // Sparse page puts network first; rich page puts page first.
+        let sparse_merged = merge_page_and_network("Short title", "API payload data", 500);
+        assert!(sparse_merged
+            .starts_with("API payload data\n\n---\n\nRendered page text:\nShort title"));
+        let rich_page = "P".repeat(SPARSE_PAGE_CHARS + 20);
+        let rich_merged = merge_page_and_network(&rich_page, "API payload", 1000);
+        assert!(rich_merged.starts_with(&rich_page));
+
+        assert!(response_url_scheme_ok("wss://stream.example.test/live"));
+        assert!(!response_url_scheme_ok("https://u:p@example.test/live"));
+        assert!(!response_url_scheme_ok("file:///etc/hosts"));
+
         let projected = project_business_records(
             &json!({"records": [{
                 "id": "r1",

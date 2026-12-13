@@ -2818,4 +2818,229 @@ mod deep_pass2_tests {
         assert_eq!(card["suspicious"][0]["kind"], "arXiv");
         assert_eq!(card["suspicious"][0]["identifier"], "9999.99999");
     }
+
+    #[test]
+    fn bib_entry_parsing_deduplication_key_validation_and_malformed_handling() {
+        assert_eq!(
+            strip_tex_comments("Keep 50\\% here % drop comment\nNext line"),
+            "Keep 50\\% here \nNext line"
+        );
+
+        let bib = r#"
+@comment{ignore me}
+@string{icml = "ICML"}
+@article{vaswani2017,
+  title = {Attention Is All You Need},
+  author = {Ashish Vaswani and Noam Shazeer},
+  year = {2017},
+  doi = {10.48550/arXiv.1706.03762}
+}
+@inproceedings{vaswani2017,
+  title = {Duplicate Entry}
+}
+@misc{bad key with spaces,
+  title = {Malformed Key}
+}
+@article{missing_comma_entry
+  title = {No Comma}
+}
+@inproceedings{devlin2019,
+  title = "BERT: Pre-training of Deep Bidirectional Transformers",
+  author = "Jacob Devlin",
+  year = 2019
+}
+"#;
+        let (entries, dups) = parse_bib_entries(bib, 100);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].key, "vaswani2017");
+        assert_eq!(entries[1].key, "devlin2019");
+        assert_eq!(dups, vec!["vaswani2017"]);
+
+        let collected = collect_bib_entries(bib, "refs.bib");
+        assert_eq!(collected.len(), 2);
+        assert_eq!(collected[0]["doi"], "10.48550/arXiv.1706.03762");
+        assert_eq!(collected[0]["year"], "2017");
+        assert_eq!(
+            collected[1]["title"],
+            "BERT: Pre-training of Deep Bidirectional Transformers"
+        );
+
+        assert_eq!(validate_key("smith_2025:a").unwrap(), "smith_2025:a");
+        let bad_key = validate_key("bad key").unwrap_err();
+        assert_eq!(bad_key.error_type, "BuildError");
+        assert_eq!(bad_key.code.as_deref(), Some("invalid_key"));
+
+        let rewritten =
+            rewrite_bibtex_key("@article{old_key,\n  title={Hi}\n}", "new_key").unwrap();
+        assert_eq!(bibtex_key_of(&rewritten), "new_key");
+    }
+
+    #[test]
+    fn identifier_kind_arxiv_normalization_and_citation_classification_verdicts() {
+        assert_eq!(
+            identifier_kind("https://doi.org/10.1145/12345.67890").unwrap(),
+            ("doi".into(), "10.1145/12345.67890".into())
+        );
+        assert_eq!(
+            identifier_kind("2401.12345v3").unwrap(),
+            ("doi".into(), "10.48550/arXiv.2401.12345".into())
+        );
+        assert_eq!(
+            identifier_kind("w2741809807").unwrap(),
+            ("openalex".into(), "W2741809807".into())
+        );
+        let bad_id = identifier_kind("not-a-valid-pid").unwrap_err();
+        assert_eq!(bad_id.code.as_deref(), Some("citation_query"));
+
+        assert_eq!(
+            extract_arxiv_id("https://arxiv.org/pdf/2501.00001v2.pdf").as_deref(),
+            Some("2501.00001v2")
+        );
+        assert_eq!(
+            normalize_arxiv_id(&json!("arXiv:2405.12345v4")),
+            "2405.12345"
+        );
+
+        let entry = json!({
+            "key": "smith2024",
+            "title": "Sparse Attention for Long Contexts",
+            "author": "Alice Smith",
+            "year": "2024",
+            "doi": "10.1000/sparse"
+        });
+        let matching_work = json!({
+            "id": "https://openalex.org/W12345",
+            "display_name": "Sparse Attention for Long Contexts",
+            "authorships": [
+                {"author": {"display_name": "Alice Smith"}},
+                {"author": {"display_name": "Bob Lee"}}
+            ],
+            "publication_year": 2024,
+            "primary_location": {"source": {"display_name": "NeurIPS"}},
+            "doi": "https://doi.org/10.1000/sparse",
+            "is_retracted": false
+        });
+        let ok = classify_citation(&entry, Some(&matching_work), 0.99);
+        assert_eq!(ok["status"], "verified");
+        assert_eq!(ok["evidence"]["openalex_id"], "W12345");
+        assert_eq!(ok["evidence"]["matched_venue"], "NeurIPS");
+        assert_eq!(classify_citation(&entry, None, 0.0)["status"], "not_found");
+
+        let mut retracted = matching_work.clone();
+        retracted["is_retracted"] = json!(true);
+        assert_eq!(
+            classify_citation(&entry, Some(&retracted), 1.0)["status"],
+            "retracted"
+        );
+
+        // Year drift beyond tolerance or author surname mismatch yields `mismatch`.
+        let mut wrong_year = matching_work.clone();
+        wrong_year["publication_year"] = json!(2018);
+        assert_eq!(
+            classify_citation(&entry, Some(&wrong_year), 1.0)["status"],
+            "mismatch"
+        );
+        let mut wrong_author = matching_work;
+        wrong_author["authorships"] = json!([{"author": {"display_name": "Charlie Brown"}}]);
+        assert_eq!(
+            classify_citation(&entry, Some(&wrong_author), 1.0)["status"],
+            "mismatch"
+        );
+    }
+
+    #[test]
+    fn bib_append_cite_insertion_source_audit_and_path_confinement() {
+        let existing = "@article{k1,\n  title={One},\n  doi={10.1000/one}\n}\n";
+        let plan = plan_append_bib_entries(
+            existing,
+            &[
+                ("@article{k1,\n  title={Dup Key}\n}".into(), "k1".into()),
+                (
+                    "@article{k2,\n  title={Dup DOI},\n  doi={10.1000/ONE}\n}".into(),
+                    "k2".into(),
+                ),
+                (
+                    "@article{k3,\n  title={Fresh},\n  doi={10.1000/three}\n}".into(),
+                    "k3".into(),
+                ),
+            ],
+            100,
+            1024 * 1024,
+        )
+        .unwrap();
+        assert_eq!(plan["added"], json!(["k3"]));
+        assert_eq!(plan["skipped"], json!(["k1", "k2"]));
+        assert!(plan["addition"].as_str().unwrap().contains("@article{k3,"));
+
+        // Citation insertion handles unique anchor, already-cited idempotency, and ambiguity refusal.
+        let tex = "Transformers changed sequence modeling fundamentally.\nSecond line repeats unique phrase.";
+        let inserted = plan_insert_cite(
+            tex,
+            "sections/intro.tex",
+            "sequence modeling fundamentally",
+            "vaswani2017",
+            "after",
+        )
+        .unwrap();
+        assert_eq!(inserted["already_cited"], false);
+        assert_eq!(
+            inserted["replace"],
+            "sequence modeling fundamentally\\cite{vaswani2017}"
+        );
+
+        let already = plan_insert_cite(
+            "Transformers changed sequence modeling fundamentally\\cite{vaswani2017}.",
+            "sections/intro.tex",
+            "sequence modeling fundamentally",
+            "vaswani2017",
+            "after",
+        )
+        .unwrap();
+        assert_eq!(already["already_cited"], true);
+
+        let ambig = plan_insert_cite(
+            "repeated phrase here and repeated phrase here again",
+            "main.tex",
+            "repeated phrase here",
+            "k1",
+            "after",
+        )
+        .unwrap_err();
+        assert_eq!(ambig.code.as_deref(), Some("anchor_ambiguous"));
+
+        let non_tex =
+            plan_insert_cite("text", "notes.md", "some long anchor", "k1", "after").unwrap_err();
+        assert_eq!(non_tex.code.as_deref(), Some("source_path"));
+
+        // Source-level audit catches missing citations, missing refs, and duplicate bib keys.
+        let audit = audit_citations_from_texts(
+            &[(
+                "main.tex".into(),
+                "See \\cite{known,missing_cite} and \\ref{sec:missing} % \\cite{commented}\n\\label{sec:ok}".into(),
+            )],
+            &[(
+                "refs.bib".into(),
+                "@article{known, title={A}}\n@article{known, title={B}}\n".into(),
+            )],
+            &[],
+        );
+        assert!(audit.iter().any(|r| r["code"] == "undefined_citation"
+            && r["message"].as_str().unwrap().contains("missing_cite")));
+        assert!(audit.iter().any(|r| r["code"] == "undefined_reference"
+            && r["message"].as_str().unwrap().contains("sec:missing")));
+        assert!(audit.iter().any(|r| r["code"] == "duplicate_bib_key"
+            && r["message"].as_str().unwrap().contains("known")));
+        assert!(!audit
+            .iter()
+            .any(|r| r["message"].as_str().unwrap().contains("commented")));
+
+        // Safe relative path rejects traversal outside workspace root.
+        let dir = tempfile::tempdir().unwrap();
+        let escape = citation_safe_rel_path(&json!({
+            "base": dir.path().to_string_lossy(),
+            "rel_path": "../escape.bib",
+        }))
+        .unwrap_err();
+        assert_eq!(escape.code.as_deref(), Some("source_path"));
+    }
 }

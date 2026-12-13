@@ -83,10 +83,44 @@ mod tests {
 
     #[test]
     fn extracts_literal_runs_and_pages() {
-        let pdf = b"%PDF-1.4\n/Type /Page\n/Type /Page\n(Hello Research World) (second run here)";
+        let pdf = b"%PDF-1.4\n/Type /Pages\n/Type /Page\n/Type /Page\n(Hello Research World) (second run here)";
         let (pages, text) = extract_pdf_text(pdf);
         assert_eq!(pages, 2);
         assert!(text.contains("Hello Research World"), "text={text}");
         assert!(text.contains("second run here"), "text={text}");
+    }
+
+    #[test]
+    fn handles_escaped_and_nested_parens_filters_short_tokens_and_bounds_output() {
+        let pdf =
+            b"%PDF-1.7\n(Line\\nwith \\(nested\\) and (inner) parens\\\\ok) (12345) (ab) (KeepMe)";
+        let (pages, text) = extract_pdf_text(pdf);
+        // Valid PDF header with no explicit `/Type /Page` defaults to 1 page.
+        assert_eq!(pages, 1);
+        assert!(
+            text.contains("Line\nwith (nested) and (inner) parens\\ok"),
+            "text={text}"
+        );
+        assert!(text.contains("KeepMe"), "text={text}");
+        assert!(!text.contains("12345"), "non-alpha run leaked: {text}");
+        assert!(!text.contains(" ab "), "too-short run leaked: {text}");
+
+        // Non-PDF bytes with no `/Type /Page` report 0 pages.
+        let (zero_pages, empty_text) = extract_pdf_text(b"not a pdf");
+        assert_eq!(zero_pages, 0);
+        assert!(empty_text.is_empty());
+
+        // Large PDF text extraction respects the 120,000-byte stop threshold.
+        let mut huge = b"%PDF-1.4\n/Type /Page\n".to_vec();
+        let chunk = format!("({}) ", "Alpha ".repeat(500));
+        for _ in 0..80 {
+            huge.extend_from_slice(chunk.as_bytes());
+        }
+        let (_, bounded) = extract_pdf_text(&huge);
+        assert!(
+            bounded.len() >= 120_000 && bounded.len() < 125_000,
+            "len={}",
+            bounded.len()
+        );
     }
 }

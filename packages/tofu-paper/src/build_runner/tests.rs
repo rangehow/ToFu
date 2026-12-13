@@ -22,7 +22,7 @@ fn cancellation_waits_for_the_started_compiler_process_to_exit() {
             let argv = [
                 "/bin/sh",
                 "-c",
-                "printf '%s\\n' \"$$\" > compiler.pid; exec /bin/sleep 30",
+                "printf '%s\\n' \"$$\" > compiler.pid.tmp && mv compiler.pid.tmp compiler.pid && exec /bin/sleep 30",
             ]
             .map(str::to_owned);
             process::run_command(
@@ -48,7 +48,7 @@ fn cancellation_waits_for_the_started_compiler_process_to_exit() {
                 }
             }
             assert!(Instant::now() < deadline, "compiler never started");
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::yield_now();
         };
         cancelled.store(true, Ordering::Release);
         assert_eq!(
@@ -213,3 +213,319 @@ fn tex_log_diagnostics_match_the_python_parser() {
 }
 
 use sha2::Digest;
+
+#[test]
+fn contract_validates_receipt_invariants_and_rejects_broken_success_or_duplicates() {
+    assert!(contract::limit("diagnostics") > 0);
+    assert!(contract::source_suffixes().contains(&".tex"));
+    let valid_receipt = json!({
+        "schema_version": 1,
+        "build_id": "1".repeat(32),
+        "document_id": "2".repeat(64),
+        "owner_user_id": 7,
+        "target": "desktop",
+        "source_digest": "a".repeat(64),
+        "version_verified": true,
+        "main_file": "main.tex",
+        "engine": "pdflatex",
+        "toolchain": "pdfTeX 3.14",
+        "status": "success",
+        "started_at": 1000,
+        "completed_at": 1050,
+        "artifacts": [
+            {"name": "document.pdf", "sha256": "b".repeat(64), "size_bytes": 42},
+            {"name": "build.log", "sha256": "c".repeat(64), "size_bytes": 12}
+        ],
+        "diagnostics": []
+    });
+    assert_eq!(
+        contract::validate(&valid_receipt, "PaperBuildReceiptV1"),
+        Ok(())
+    );
+
+    // Non-integer schema_version fails with exact field name.
+    let mut bad_ver = valid_receipt.clone();
+    bad_ver["schema_version"] = json!("1");
+    assert_eq!(
+        contract::validate(&bad_ver, "PaperBuildReceiptV1"),
+        Err(Fault::build(
+            "build_contract",
+            "Invalid paper build field: schema_version"
+        ))
+    );
+
+    // Duplicate artifact names fail closed.
+    let mut dup_art = valid_receipt.clone();
+    dup_art["artifacts"] = json!([
+        {"name": "document.pdf", "sha256": "b".repeat(64), "size_bytes": 42},
+        {"name": "document.pdf", "sha256": "c".repeat(64), "size_bytes": 12}
+    ]);
+    assert_eq!(
+        contract::validate(&dup_art, "PaperBuildReceiptV1"),
+        Err(Fault::build("build_contract", "Duplicate build artifact"))
+    );
+
+    // Success without document.pdf fails closed.
+    let mut no_pdf = valid_receipt.clone();
+    no_pdf["artifacts"] =
+        json!([{"name": "build.log", "sha256": "c".repeat(64), "size_bytes": 12}]);
+    assert_eq!(
+        contract::validate(&no_pdf, "PaperBuildReceiptV1"),
+        Err(Fault::build(
+            "build_contract",
+            "Successful build requires a PDF and no errors"
+        ))
+    );
+
+    // Success with an error diagnostic fails closed.
+    let mut with_err = valid_receipt.clone();
+    with_err["diagnostics"] = json!([{
+        "severity": "error", "code": "tex_error", "message": "boom", "file": "main.tex", "line": 3
+    }]);
+    assert_eq!(
+        contract::validate(&with_err, "PaperBuildReceiptV1"),
+        Err(Fault::build(
+            "build_contract",
+            "Successful build requires a PDF and no errors"
+        ))
+    );
+
+    // Unexpected extra field rejected by additionalProperties: false.
+    let mut extra = valid_receipt;
+    extra["unexpected"] = json!(true);
+    let extra_err = contract::validate(&extra, "PaperBuildReceiptV1").unwrap_err();
+    assert_eq!(extra_err.code(), Some("build_contract"));
+}
+
+#[cfg(unix)]
+#[test]
+fn process_runner_enforces_exit_codes_timeouts_log_limits_and_inspection_faults() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let never = || false;
+
+    // 1. Exit code passthrough and captured output log.
+    let log1 = root.join("ok.log");
+    let rc = process::run_command(
+        &[
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf 'hello\\n'; exit 7".into(),
+        ],
+        root,
+        &[],
+        &log1,
+        process::Bounds {
+            timeout: Some(Duration::from_secs(5)),
+            log_bytes: Some(1024),
+            inspect_output: None,
+        },
+        &never,
+    )
+    .unwrap();
+    assert_eq!(rc, 7);
+    assert_eq!(fs::read_to_string(&log1).unwrap(), "hello\n");
+
+    // 2. Missing executable returns `compile_unavailable`.
+    let missing_err = process::run_command(
+        &["/nonexistent/tofu-fake-tex-binary".into()],
+        root,
+        &[],
+        &root.join("missing.log"),
+        process::Bounds {
+            timeout: Some(Duration::from_secs(5)),
+            log_bytes: None,
+            inspect_output: None,
+        },
+        &never,
+    )
+    .unwrap_err();
+    assert_eq!(missing_err.code(), Some("compile_unavailable"));
+
+    // 3. Pre-cancelled returns `cancelled` without creating a log file.
+    let cancel_log = root.join("cancelled.log");
+    let cancelled = || true;
+    assert_eq!(
+        process::run_command(
+            &["/bin/true".into()],
+            root,
+            &[],
+            &cancel_log,
+            process::Bounds {
+                timeout: None,
+                log_bytes: None,
+                inspect_output: None,
+            },
+            &cancelled,
+        ),
+        Err(Fault::build("cancelled", "Paper build cancelled"))
+    );
+    assert!(!cancel_log.exists());
+
+    // 4. Zero-duration timeout classifies as `compile_timeout`.
+    let timeout_err = process::run_command(
+        &["/bin/sleep".into(), "30".into()],
+        root,
+        &[],
+        &root.join("timeout.log"),
+        process::Bounds {
+            timeout: Some(Duration::ZERO),
+            log_bytes: None,
+            inspect_output: None,
+        },
+        &never,
+    )
+    .unwrap_err();
+    assert_eq!(timeout_err.code(), Some("compile_timeout"));
+
+    // 5. Log byte limit terminates noisy command with `output_limit` and truncates the log.
+    let noisy_log = root.join("noisy.log");
+    let limit_err = process::run_command(
+        &[
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf '0123456789abcdef0123456789abcdef'; exec /bin/sleep 30".into(),
+        ],
+        root,
+        &[],
+        &noisy_log,
+        process::Bounds {
+            timeout: Some(Duration::from_secs(5)),
+            log_bytes: Some(16),
+            inspect_output: None,
+        },
+        &never,
+    )
+    .unwrap_err();
+    assert_eq!(limit_err.code(), Some("output_limit"));
+    assert_eq!(fs::metadata(&noisy_log).unwrap().len(), 16);
+
+    // 6. Output inspection hook aborts a running build with its exact fault.
+    let inspect = || Err(Fault::build("output_path", "forbidden symlink"));
+    let inspect_err = process::run_command(
+        &["/bin/sleep".into(), "30".into()],
+        root,
+        &[],
+        &root.join("inspect.log"),
+        process::Bounds {
+            timeout: Some(Duration::from_secs(5)),
+            log_bytes: None,
+            inspect_output: Some(&inspect),
+        },
+        &never,
+    )
+    .unwrap_err();
+    assert_eq!(
+        inspect_err,
+        Fault::build("output_path", "forbidden symlink")
+    );
+}
+
+#[test]
+fn compile_snapshot_rejects_invalid_owner_engine_and_records_cancelled_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("src");
+    tex(&root.join("main.tex"), DOCUMENT);
+    let never = || false;
+    let snapshot = sources::snapshot_sources(
+        &root,
+        &root.join("main.tex"),
+        &dir.path().join("snap"),
+        &never,
+    )
+    .unwrap();
+
+    let doc_id = "d".repeat(64);
+    // Owner < 1 fails before creating the build directory.
+    let no_owner = compiler::compile_snapshot(
+        &snapshot,
+        &dir.path().join("b-owner"),
+        &compiler::Identity {
+            owner_user_id: 0,
+            document_id: doc_id.clone(),
+            build_id: "1".repeat(32),
+            engine: "pdflatex".into(),
+        },
+        &never,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        no_owner,
+        Fault::build("owner", "Paper build requires an explicit owner")
+    );
+
+    // Unsupported engine fails closed at the receipt contract boundary.
+    let bad_engine = compiler::compile_snapshot(
+        &snapshot,
+        &dir.path().join("b-engine"),
+        &compiler::Identity {
+            owner_user_id: 7,
+            document_id: doc_id.clone(),
+            build_id: "2".repeat(32),
+            engine: "tectonic".into(),
+        },
+        &never,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        bad_engine,
+        Fault::build("build_contract", "Invalid paper build field: engine")
+    );
+
+    // Pre-cancelled compile writes a `cancelled` receipt with zero PDF artifacts.
+    let cancelled = || true;
+    let canc_build = compiler::compile_snapshot(
+        &snapshot,
+        &dir.path().join("b-cancel"),
+        &compiler::Identity {
+            owner_user_id: 7,
+            document_id: doc_id,
+            build_id: "3".repeat(32),
+            engine: "pdflatex".into(),
+        },
+        &cancelled,
+    )
+    .unwrap();
+    assert_eq!(canc_build.receipt["status"], "cancelled");
+    assert_eq!(canc_build.receipt["diagnostics"][0]["code"], "cancelled");
+    assert!(canc_build.receipt["artifacts"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn fault_formatting_relative_paths_and_temporary_directory_readonly_cleanup() {
+    let f = Fault::build("compile_failed", &"x".repeat(1500));
+    assert_eq!(f.code(), Some("compile_failed"));
+    assert!(f.python_text().starts_with("BuildError: "));
+    assert_eq!(f.command_error().len(), "BuildError: ".len() + 1000);
+    assert_eq!(Fault::Value("bad".into()).python_text(), "ValueError: bad");
+    assert_eq!(Fault::Key("k".into()).code(), None);
+
+    assert_eq!(
+        relative_posix(Path::new("/a/b"), Path::new("/a/b/c/d.tex")).as_deref(),
+        Some("c/d.tex")
+    );
+    assert_eq!(
+        relative_posix(Path::new("/a/b"), Path::new("/a/b")).as_deref(),
+        Some(".")
+    );
+    assert_eq!(relative_posix(Path::new("/a/b"), Path::new("/x/y")), None);
+
+    let parent = tempfile::tempdir().unwrap();
+    let created_path = {
+        let tmp = TemporaryDirectory::create(Some(parent.path())).unwrap();
+        let locked = tmp.path.join("ro.txt");
+        fs::write(&locked, b"readonly").unwrap();
+        let mut perms = fs::metadata(&locked).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&locked, perms).unwrap();
+        tmp.path.clone()
+    };
+    assert!(!created_path.exists());
+}

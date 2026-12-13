@@ -2113,4 +2113,53 @@ mod deep_pass2_tests {
             .unwrap()
             .contains("| $1 | $2 |"));
     }
+
+    #[test]
+    fn stash_math_brackets_escaped_dollars_and_figure_manifest_validation() {
+        let stashed = stash_report_math(&json!({
+            "source": r"Cost is 5 USD, inline \(x & y\), display \[a > b\], plus $z + \$1$.",
+            "placeholder_prefix": "<M:",
+            "placeholder_suffix": ">",
+        }))
+        .unwrap();
+        let arr = stashed["stashed"].as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0], r"\[a &gt; b\]");
+        assert_eq!(arr[1], r"$z + \$1$");
+        assert_eq!(arr[2], r"\(x &amp; y\)");
+        assert!(stashed["protected_text"]
+            .as_str()
+            .unwrap()
+            .contains("Cost is 5 USD, inline <M:2>, display <M:0>, plus <M:1>."));
+
+        // Figure manifest rejects legacy array, incomplete, wrong version, and filters missing URLs when required.
+        let legacy = validate_figure_manifest(&json!({"data": []})).unwrap();
+        assert_eq!(legacy["valid"], false);
+        assert_eq!(legacy["is_legacy_list"], true);
+
+        let valid = validate_figure_manifest(&json!({
+            "data": {
+                "version": 8,
+                "complete": true,
+                "selection": {"max_images": null},
+                "images": [
+                    {"id": "f1", "url": "/img/f1.png"},
+                    {"id": "f2", "url": ""}
+                ]
+            },
+            "expected_version": 8,
+            "require_url": true,
+        }))
+        .unwrap();
+        assert_eq!(valid["valid"], true);
+        assert_eq!(valid["images"].as_array().unwrap().len(), 1);
+        assert_eq!(valid["images"][0]["id"], "f1");
+
+        let wrong_ver = validate_figure_manifest(&json!({
+            "data": {"version": 7, "complete": true, "selection": {"max_images": null}, "images": []},
+            "expected_version": 8,
+        }))
+        .unwrap();
+        assert_eq!(wrong_ver["valid"], false);
+    }
 }

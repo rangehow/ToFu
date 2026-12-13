@@ -1252,8 +1252,53 @@ production build, source `e899376a`; candidate source `4a2dd35e`):
 `stabilize_control_slots`, catalog publication, and rotation seal and install)
 still waits there for the synced frontier, which now includes frames the writer
 has not written; a volume stall that outlasts the gap between such publications
-still reaches the authority, later than before. Exclusive execution and
-commit-time validation reads (`execute` 26% and `read` 22% of the same
-1,012 s) are unchanged.
+still reaches the authority, later than before.
+
+## Single-compile dispatch, DB-4 rotation pages, and 3-phase segment spills (2026-12)
+
+**Problem.** Four remaining sources of write-path amplification persisted:
+(1) rotation publication (`engine_rotation_publication.rs`) still called
+`HistoryManifest::publish_pages` instead of `publish_pages_skipping_present`,
+rewriting already-durable manifest pages on every rotation;
+(2) `server.rs` compiled `TransactionIr` 2–4× per request across parallel
+preparation, `rehearse_exclusive_execution`, exclusive execution, and deferred
+spill replay, and re-ran `rehearse_exclusive_execution` even when parallel
+preparation had already warmed pages and `ChunkEncodingMemoGuard`;
+(3) `Engine::commit_envelope` deep-cloned `TransactionEnvelope` (including
+`inline_payload`) inside the authority hold solely to return `block_ids`;
+(4) multi-block deferred spills (`server.rs`, DB-5 Route 2) wrote one loose file
++ rename + shard dir sync per block off-lock, and oversized background overlay
+merges (`maintenance.rs`, DB-5 Route 3) repeatedly halved/re-encoded slices to
+fit `MAX_CARRIED_PAYLOAD_BYTES` and wrote megabytes of COW pages into the active
+WAL.
+
+**Decision.**
+- **DB-4 rotation manifest reuse**: `PreparedRotationPublication` captures the
+  previous durable manifest page set and calls
+  `HistoryManifest::publish_pages_skipping_present`.
+- **Single-compile dispatch & warm fallback**: `semantic_executor::compile_admitted_command_once`
+  compiles `TransactionIr` once off-lock inside a request-scoped
+  `ChunkEncodingMemoGuard`, skips `rehearse_exclusive_ir` when parallel
+  preparation already ran on a replica, and executes the compiled `&TransactionIr`
+  directly under the authority mutex (`dispatch_admitted_compiled`).
+- **Zero-clone commit envelope**: `Engine::commit_envelope` clones only
+  `envelope.block_ids` before moving `envelope` into `CommittedTransaction`.
+- **Shared 3-phase lock-free segment adoption (DB-5 Route 2 & Route 3)**:
+  `BlockStore::pack_payloads_into_segments` writes multi-block payloads into
+  GC-protected `TDBSEG01` segment(s) off-lock (deferring retirement on unadopted
+  drop), and `Engine::{try_prepare_external_segment_adoption, finish_external_segment_adoption}`
+  + `publish_prepared_external_segment_adoption` publish the extended
+  `PayloadManifest` + stabilized `CONTROL` chain outside the authority mutex
+  with zero block-store I/O under the writer. Both multi-block deferred spills
+  (`server.rs`, collapsing a 5.2 MiB spill from hundreds of loose VFS ops to 8
+  off-lock ops and 0 writer-held ops) and oversized background overlay merges
+  (`maintenance.rs`, gated solely by the existing protocol bound
+  `MAX_CARRIED_PAYLOAD_BYTES`) reuse this single primitive.
+
+**Alternatives rejected.** Publishing `PayloadManifest` synchronously under the
+authority mutex during deferred spill violates the zero-writer-I/O spill
+invariant (`server_spill_tests.rs`). Adding a smaller arbitrary byte threshold
+to pack tiny overlay merges would introduce a tuning knob and burn
+`MAX_PAYLOAD_SEGMENTS` slots / extra `CONTROL` fsyncs on small 20 KiB merges.
 
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

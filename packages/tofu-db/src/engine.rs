@@ -1749,6 +1749,15 @@ impl Engine {
     /// copy-on-write page and root-directory paths). Skips the durable dedup
     /// probe; see `BlockStore::put_deferred_fresh`.
     /// Captured immutable fresh pages retain ordinary admission and WAL staging.
+    pub(crate) fn write_block_prepared(
+        &self,
+        payload: &crate::block::PreparedBlockPayload,
+    ) -> io::Result<BlockId> {
+        self.require_write_admission()?;
+        let (id, _) = self.blocks.put_deferred_prepared(payload)?;
+        Ok(id)
+    }
+
     pub(crate) fn write_block_fresh_prepared(
         &self,
         payload: &crate::block::PreparedBlockPayload,
@@ -1909,6 +1918,122 @@ impl Engine {
         }
         self.blocks.flush_pending_subset(&plan.fallback)?;
         Ok(true)
+    }
+
+    /// Phase 1 of 3-phase lock-free adoption for externally pre-packed
+    /// `TDBSEG01` payload segments (DB-5 deferred spills and off-lock overlay
+    /// merges). Holds the authority mutex with zero filesystem I/O: reserves
+    /// the physical lane and precomputes the manifest + CONTROL transition
+    /// chain. Returns `Ok(Err(batch))` when the catalog is full or another
+    /// physical publication owns the lane so the caller can fall back cleanly.
+    pub(crate) fn can_adopt_external_segments(&self) -> bool {
+        !self.async_publication_in_flight
+            && !self.rotation_in_flight
+            && self.blocks.payload_segment_store().is_ok()
+            && self.payload_segment_count() < MAX_PAYLOAD_SEGMENTS
+    }
+
+    pub(crate) fn try_prepare_external_segment_adoption(
+        &mut self,
+        batch: crate::block::PackedSegmentBatch,
+    ) -> io::Result<Result<Box<PreparedExternalSegmentAdoption>, crate::block::PackedSegmentBatch>>
+    {
+        self.require_usable_authority()?;
+        if self.async_publication_in_flight
+            || self.rotation_in_flight
+            || self.payload_segment_count() + batch.references.len() > MAX_PAYLOAD_SEGMENTS
+        {
+            return Ok(Err(batch));
+        }
+        let existing = self
+            .payload_manifest
+            .as_ref()
+            .map_or(&[][..], |manifest| manifest.segments.as_slice());
+        let mut references = Vec::with_capacity(existing.len() + batch.references.len());
+        references.extend_from_slice(existing);
+        references.extend(batch.references.iter().cloned());
+        let manifest = PayloadManifest::new(references)?;
+        let manifest_bytes = manifest.encode()?;
+        let manifest_block_id = BlockId::for_payload(&manifest_bytes);
+        let mut generation = self.state.generation;
+        let catchup = if self.control_dirty {
+            generation = generation
+                .checked_add(1)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "CONTROL overflow"))?;
+            Some(ControlState {
+                generation,
+                ..self.state.clone()
+            })
+        } else {
+            None
+        };
+        generation = generation
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "CONTROL overflow"))?;
+        let manifest_next = ControlState {
+            generation,
+            payload_manifest_block_id: Some(manifest_block_id),
+            ..self.state.clone()
+        };
+        generation = generation
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "CONTROL overflow"))?;
+        let stabilize_next = ControlState {
+            generation,
+            ..manifest_next.clone()
+        };
+        let wal_cover = self
+            .wal
+            .publication_cover(Arc::clone(&self.vfs), "external segment adoption")?;
+        self.async_publication_in_flight = true;
+        self.open_publication_gc_window();
+        Ok(Ok(Box::new(PreparedExternalSegmentAdoption {
+            batch,
+            manifest,
+            manifest_bytes,
+            manifest_block_id,
+            catchup,
+            manifest_next,
+            stabilize_next,
+            blocks: Arc::clone(&self.blocks),
+            control: Arc::clone(&self.control),
+            wal_cover,
+            restart_required: Arc::clone(&self.restart_required),
+            completed: false,
+        })))
+    }
+
+    /// Phase 3 (holds the authority mutex, performs no filesystem I/O): records
+    /// the published catalog and reconciles any commits that advanced the
+    /// logical tip while Phase 2 ran off-lock.
+    pub(crate) fn finish_external_segment_adoption(
+        &mut self,
+        mut prepared: Box<PreparedExternalSegmentAdoption>,
+        outcome: io::Result<()>,
+    ) -> io::Result<()> {
+        self.async_publication_in_flight = false;
+        self.close_publication_gc_window();
+        prepared.completed = true;
+        match outcome {
+            Err(error) => {
+                self.latch_unless_abandoned(&error);
+                Err(error)
+            }
+            Ok(()) => {
+                prepared.batch.mark_adopted();
+                let advanced = self.state.durable_sequence
+                    != prepared.stabilize_next.durable_sequence
+                    || self.state.root_hash != prepared.stabilize_next.root_hash
+                    || self.state.authority_state_root
+                        != prepared.stabilize_next.authority_state_root;
+                self.state.generation = prepared.stabilize_next.generation;
+                self.state.payload_manifest_block_id =
+                    prepared.stabilize_next.payload_manifest_block_id;
+                self.control_dirty = advanced;
+                self.payload_manifest = Some(prepared.manifest.clone());
+                Ok(())
+            }
+        }
     }
 
     /// One idle maintenance publication; a full catalog stays with the
@@ -4964,15 +5089,16 @@ impl Engine {
             crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_COMMIT_TAIL);
         self.state = next;
         self.control_dirty = true;
+        let result_block_ids = envelope.block_ids.clone();
         self.record_committed(CommittedTransaction {
             sequence,
             record_hash: root_hash,
-            envelope: envelope.clone(),
+            envelope,
             encoded_envelope: encoded,
         });
         Ok(CommitResult {
             sequence,
-            block_ids: envelope.block_ids,
+            block_ids: result_block_ids,
         })
     }
 }
@@ -5594,6 +5720,77 @@ pub(crate) fn publish_prepared_pack_adoption(
     prepared
         .blocks
         .sweep_deferred_segment_retirements(crate::payload_segment::segment_retirement_delay())?;
+    Ok(())
+}
+
+pub(crate) struct PreparedExternalSegmentAdoption {
+    batch: crate::block::PackedSegmentBatch,
+    manifest: PayloadManifest,
+    manifest_bytes: Vec<u8>,
+    manifest_block_id: BlockId,
+    catchup: Option<ControlState>,
+    manifest_next: ControlState,
+    stabilize_next: ControlState,
+    blocks: Arc<BlockStore>,
+    control: Arc<Mutex<ControlFile>>,
+    wal_cover: Option<crate::wal::PublicationWalCover>,
+    restart_required: Arc<std::sync::atomic::AtomicBool>,
+    completed: bool,
+}
+
+impl Drop for PreparedExternalSegmentAdoption {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.restart_required
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Phase 2 (runs completely outside the authority mutex): syncs the WAL cover,
+/// publishes the extended `PayloadManifest` and stabilized CONTROL slots,
+/// installs the read catalog, retires staged copies, and admits payloads to
+/// the shared block cache.
+pub(crate) fn publish_prepared_external_segment_adoption(
+    prepared: &PreparedExternalSegmentAdoption,
+) -> io::Result<()> {
+    if let Some(cover) = &prepared.wal_cover {
+        cover.sync()?;
+    }
+    let mut control = prepared
+        .control
+        .lock()
+        .map_err(|_| io::Error::other("tofu-db CONTROL lock is poisoned"))?;
+    if let Some(catchup) = &prepared.catchup {
+        control.publish(catchup)?;
+    }
+    prepared.blocks.put_loose(&prepared.manifest_bytes)?;
+    control.publish(&prepared.manifest_next)?;
+    control.publish(&prepared.stabilize_next)?;
+    drop(control);
+    prepared
+        .blocks
+        .install_payload_manifest(prepared.manifest.clone())?;
+    if let Err(error) = prepared.blocks.record_recovery_witness(
+        prepared.manifest_block_id,
+        prepared.manifest_next.durable_sequence,
+    ) {
+        crate::engine_log::warn(
+            "recovery",
+            &format!(
+                "step=witness_unrecorded manifest={} error={error}",
+                prepared.manifest_block_id.to_hex()
+            ),
+        );
+    }
+    let packed_ids: Vec<BlockId> = prepared.batch.packed_ids.iter().copied().collect();
+    prepared.blocks.note_packed(&packed_ids)?;
+    prepared
+        .blocks
+        .retire_staged_payloads(&prepared.batch.packed_ids)?;
+    prepared
+        .blocks
+        .cache_shared_payloads(&prepared.batch.payloads)?;
     Ok(())
 }
 

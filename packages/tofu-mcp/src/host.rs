@@ -1171,16 +1171,34 @@ async fn run_with_binding(
     owner: Option<u64>,
     wrap: impl FnOnce(Arc<CallbackChannel>) -> std::io::Result<HostCallbacks>,
 ) -> std::io::Result<()> {
+    serve_io(
+        owner,
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        wrap,
+    )
+    .await
+}
+
+async fn serve_io<R, W>(
+    owner: Option<u64>,
+    reader: R,
+    mut writer_out: W,
+    wrap: impl FnOnce(Arc<CallbackChannel>) -> std::io::Result<HostCallbacks>,
+) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (out, mut receiver) = mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
-        let mut stdout = tokio::io::stdout();
         while let Some(message) = receiver.recv().await {
             if message.is_null() {
                 return;
             }
             let mut line = serde_json::to_vec(&message).unwrap_or_default();
             line.push(b'\n');
-            if stdout.write_all(&line).await.is_err() || stdout.flush().await.is_err() {
+            if writer_out.write_all(&line).await.is_err() || writer_out.flush().await.is_err() {
                 return;
             }
         }
@@ -1202,7 +1220,7 @@ async fn run_with_binding(
         relay: tokio::sync::Mutex::new(None),
         out: out.clone(),
     });
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut lines = reader.lines();
     let mut tasks = Vec::new();
     while let Some(line) = lines.next_line().await? {
         let message: Value = match serde_json::from_str(&line) {
@@ -1259,4 +1277,397 @@ async fn run_with_binding(
     let _ = out.send(Value::Null);
     let _ = writer.await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::callback::BindingCalls;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct StubBinding {
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl StubBinding {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl BindingCalls for StubBinding {
+        async fn ask(&self, method: &str, params: Value) -> Result<Value, CallError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            match method {
+                "ping.echo" => Ok(json!({"echoed": params})),
+                other => Err(CallError::Unavailable(format!("no handler for {other}"))),
+            }
+        }
+    }
+
+    fn make_host(bound_owner: Option<u64>, binding: Arc<dyn BindingCalls>) -> Arc<Host> {
+        let (out, _rx) = mpsc::unbounded_channel();
+        Arc::new(Host {
+            binding,
+            bound_owner,
+            #[cfg(feature = "native-network")]
+            saved_settings: None,
+            #[cfg(feature = "native-network")]
+            github: None,
+            #[cfg(feature = "native-network")]
+            search: None,
+            settings: Arc::new(RwLock::new(Settings::default())),
+            bridges: Mutex::new(BTreeMap::new()),
+            calls: Mutex::new(BTreeMap::new()),
+            relay: tokio::sync::Mutex::new(None),
+            out,
+        })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn owner_isolation_enforces_bound_owner_and_separates_unbound_owner_bridges() {
+        let binding = StubBinding::new();
+
+        // 1. Bound host (owner 42) rejects requests claiming a different owner (99).
+        let bound = make_host(Some(42), binding.clone());
+        let cross_owner = bound
+            .dispatch("req-1", "list_servers", &json!({"owner_user_id": 99}))
+            .await
+            .unwrap_err();
+        assert_eq!(cross_owner.kind(), "invalid");
+        assert_eq!(
+            cross_owner.message(),
+            "MCP request belongs to a different owner"
+        );
+
+        // Invalid owner_user_id values (0, negative, string) fail closed.
+        for bad in [json!(0), json!(-5), json!("42")] {
+            let err = bound
+                .dispatch("req-bad", "list_servers", &json!({"owner_user_id": bad}))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), "invalid");
+            assert_eq!(
+                err.message(),
+                "MCP owner_user_id must be a positive integer"
+            );
+        }
+
+        // Omitted or matching owner_user_id resolves to the bound owner.
+        assert_eq!(
+            bound
+                .dispatch("req-2", "list_servers", &json!({}))
+                .await
+                .unwrap(),
+            json!([])
+        );
+        assert_eq!(
+            bound
+                .dispatch("req-3", "list_servers", &json!({"owner_user_id": 42}))
+                .await
+                .unwrap(),
+            json!([])
+        );
+
+        // Bound host refuses raw network.* callbacks through ask_binding.
+        let net_err = bound
+            .dispatch(
+                "req-net",
+                "ask_binding",
+                &json!({"method": "network.route_candidates"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(net_err.kind(), "invalid");
+        assert_eq!(
+            net_err.message(),
+            "Native network callbacks belong to the transport"
+        );
+
+        // 2. Unbound host isolates per-owner bridges completely (owner 1 vs owner 2).
+        let unbound = make_host(None, binding);
+        unbound
+            .dispatch(
+                "cfg-1",
+                "configure_server",
+                &json!({"owner_user_id": 1, "name": "alpha", "config": {"command": "alpha-mcp"}}),
+            )
+            .await
+            .unwrap();
+        unbound
+            .dispatch(
+                "cfg-2",
+                "configure_server",
+                &json!({"owner_user_id": 2, "name": "beta", "config": {"command": "beta-mcp"}}),
+            )
+            .await
+            .unwrap();
+
+        let owner1_alpha = unbound
+            .dispatch(
+                "get-1",
+                "server_config",
+                &json!({"owner_user_id": 1, "name": "alpha"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(owner1_alpha["config"]["command"], "alpha-mcp");
+        // Owner 2 cannot see Owner 1's server configuration.
+        let owner2_alpha = unbound
+            .dispatch(
+                "get-2",
+                "server_config",
+                &json!({"owner_user_id": 2, "name": "alpha"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(owner2_alpha["config"], Value::Null);
+
+        // Owner-bound-only native doors fail closed on an unbound host.
+        #[cfg(feature = "native-network")]
+        {
+            for (method, expected) in [
+                (
+                    "native_gdrive_op",
+                    "Google Drive requires an owner-bound execution host.",
+                ),
+                (
+                    "native_colab_cell",
+                    "Colab requires an owner-bound execution host.",
+                ),
+                (
+                    "channel_github_account_probe",
+                    "GitHub probe requires an owner-bound child",
+                ),
+                (
+                    "disconnect_saved_server",
+                    "Saved MCP disconnection requires the host's bound owner",
+                ),
+            ] {
+                let err = unbound
+                    .dispatch("gated", method, &json!({"owner_user_id": 1, "name": "x"}))
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.kind(), "invalid", "{method}");
+                assert_eq!(err.message(), expected, "{method}");
+            }
+        }
+
+        for bridge in bound.bridges.lock().unwrap().values() {
+            bridge.stop_maintenance();
+        }
+        for bridge in unbound.bridges.lock().unwrap().values() {
+            bridge.stop_maintenance();
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dispatch_handles_core_methods_validation_and_unknown_methods() {
+        let binding = StubBinding::new();
+        let host = make_host(None, binding.clone());
+
+        // Unknown method fails with exact invalid error.
+        let unknown = host
+            .dispatch("u1", "no_such_method", &json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(unknown.kind(), "invalid");
+        assert_eq!(unknown.message(), "unknown host method no_such_method");
+
+        // Missing required string param fails with exact invalid error.
+        let missing = host
+            .dispatch("m1", "scrub_text", &json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(missing.kind(), "invalid");
+        assert_eq!(missing.message(), "missing string parameter text");
+
+        // Configure + utility methods dispatch cleanly and return structured values.
+        assert_eq!(
+            host.dispatch(
+                "c1",
+                "configure",
+                &json!({
+                    "runtime_base": "/tmp/rt",
+                    "policy_path_template": "/tmp/u{owner}/policy.json",
+                    "vault": {"tok": "secret-val"},
+                })
+            )
+            .await
+            .unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            host.settings.read().unwrap().policy_path(7),
+            "/tmp/u7/policy.json"
+        );
+
+        let namespaced = host
+            .dispatch(
+                "n1",
+                "namespaced_names",
+                &json!({"server": "docs", "tools": ["read", "write"]}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            namespaced,
+            json!({"read": "mcp__docs__read", "write": "mcp__docs__write"})
+        );
+
+        let coerced = host
+            .dispatch(
+                "co1",
+                "coerce",
+                &json!({
+                    "arguments": {"count": "42"},
+                    "schema": {"type": "object", "properties": {"count": {"type": "integer"}}},
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(coerced, json!({"count": 42}));
+
+        let classified = host
+            .dispatch(
+                "cl1",
+                "classify_error",
+                &json!({"code": -32601, "message": "Method not found"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(classified["method_not_found"], json!(true));
+        assert_eq!(classified["peer_answered"], json!(true));
+
+        let echoed = host
+            .dispatch(
+                "a1",
+                "ask_binding",
+                &json!({"method": "ping.echo", "params": {"k": "v"}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(echoed, json!({"echoed": {"k": "v"}}));
+
+        // Cancel on an active call token triggers cancellation deterministically.
+        let token = CancellationToken::new();
+        host.calls
+            .lock()
+            .unwrap()
+            .insert("call-7".into(), token.clone());
+        assert_eq!(
+            host.dispatch("cx", "cancel", &json!({"id": "call-7"}))
+                .await
+                .unwrap(),
+            Value::Null
+        );
+        assert!(token.is_cancelled());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn serve_io_rejects_malformed_json_replies_to_valid_lines_and_drains_on_eof() {
+        let (mut client_write, server_read) = tokio::io::duplex(16 * 1024);
+        let (server_write, client_read) = tokio::io::duplex(16 * 1024);
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_bg = closed.clone();
+        let binding = StubBinding::new();
+
+        let server_fut = serve_io(
+            Some(7),
+            BufReader::new(server_read),
+            server_write,
+            move |_pipe| {
+                Ok(HostCallbacks {
+                    binding,
+                    close: Some(Box::new(move || {
+                        closed_bg.store(true, Ordering::SeqCst);
+                    })),
+                    #[cfg(feature = "native-network")]
+                    saved_settings: None,
+                    #[cfg(feature = "native-network")]
+                    github: None,
+                    #[cfg(feature = "native-network")]
+                    search: None,
+                })
+            },
+        );
+
+        let client_fut = async move {
+            // 1. Send malformed JSON, then a cross-owner rejected request, then a valid request.
+            client_write
+                .write_all(
+                    b"{malformed-json\n\
+                      {\"id\":1,\"method\":\"list_servers\",\"params\":{\"owner_user_id\":99}}\n\
+                      {\"id\":2,\"method\":\"namespaced_names\",\"params\":{\"server\":\"srv\",\"tools\":[\"ping\"]}}\n",
+                )
+                .await
+                .expect("write wire frames");
+            client_write.flush().await.expect("flush wire frames");
+
+            // Read all 3 responses before closing stdin so we verify live wire replies.
+            let mut out_lines = BufReader::new(client_read).lines();
+            let mut replies = Vec::new();
+            for _ in 0..3 {
+                let line =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), out_lines.next_line())
+                        .await
+                        .expect("host replied within deadline")
+                        .expect("read reply line")
+                        .expect("expected reply line before EOF");
+                replies.push(serde_json::from_str::<Value>(&line).expect("valid JSON reply"));
+            }
+
+            // First line is always the synchronous parse error (id: null).
+            assert_eq!(replies[0]["id"], Value::Null);
+            assert_eq!(replies[0]["error"]["kind"], "invalid");
+            assert!(replies[0]["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("not JSON:"));
+
+            // Remaining replies may arrive in task order; match by id.
+            let by_id = |target: i64| -> &Value {
+                replies
+                    .iter()
+                    .find(|r| r["id"] == json!(target))
+                    .expect("reply with id present")
+            };
+            assert_eq!(by_id(1)["error"]["kind"], "invalid");
+            assert_eq!(
+                by_id(1)["error"]["message"],
+                "MCP request belongs to a different owner"
+            );
+            assert_eq!(by_id(2)["result"], json!({"ping": "mcp__srv__ping"}));
+
+            // 2. Close stdin (EOF) -> host drains bridges, invokes close hook, and closes stdout.
+            drop(client_write);
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), out_lines.next_line())
+                    .await
+                    .expect("stdout EOF within deadline")
+                    .expect("eof read"),
+                None,
+                "stdout closes cleanly after graceful shutdown"
+            );
+        };
+
+        let (server_outcome, ()) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async move {
+                tokio::join!(server_fut, client_fut)
+            })
+            .await
+            .expect("serve_io and client finished within deadline");
+        server_outcome.expect("serve_io exits cleanly on EOF");
+        assert!(
+            closed.load(Ordering::SeqCst),
+            "shutdown close callback must run on EOF"
+        );
+    }
 }

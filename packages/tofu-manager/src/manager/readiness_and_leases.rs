@@ -298,3 +298,253 @@ impl LifecycleManager {
         maintenance
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    struct ScratchManager {
+        dir: PathBuf,
+        mgr: Arc<LifecycleManager>,
+    }
+
+    impl ScratchManager {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tofu-readiness-leases-{label}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).expect("clean prior scratch");
+            }
+            std::fs::create_dir_all(dir.join("data")).expect("create data dir");
+            std::fs::write(dir.join("data/.keep"), "")
+                .expect("populate data dir for intree layout");
+            std::fs::write(
+                dir.join(".env"),
+                format!(
+                    "TOFU_DATA_LAYOUT=intree\nTOFU_HEARTBEAT_DIR={}\n",
+                    dir.join("heartbeat").display()
+                ),
+            )
+            .expect("write .env");
+            let mgr = LifecycleManager::new(&dir, dir.clone()).expect("construct manager");
+            Self { dir, mgr }
+        }
+    }
+
+    impl Drop for ScratchManager {
+        fn drop(&mut self) {
+            if self.dir.exists() {
+                std::fs::remove_dir_all(&self.dir).expect("cleanup scratch");
+            }
+        }
+    }
+
+    #[test]
+    fn heartbeat_stale_age_distinguishes_fresh_stale_booting_future_and_pid_mismatch() {
+        let fx = ScratchManager::new("heartbeat");
+        let s = fx.mgr.lock();
+        let hb_path = datapaths::instance_heartbeat_path(
+            &fx.mgr.worker_data_directory(&s),
+            &fx.dir.join("heartbeat").to_string_lossy(),
+        );
+        std::fs::create_dir_all(hb_path.parent().expect("hb parent")).expect("create hb dir");
+
+        // Missing file -> None.
+        assert_eq!(fx.mgr.heartbeat_stale_age(&s, 1001), None);
+
+        // Wrong PID -> None.
+        let t = now();
+        std::fs::write(
+            &hb_path,
+            json!({"pid": 2002, "ts": t - DEFAULT_WEDGE_STALE - 30.0, "phase": "running"})
+                .to_string(),
+        )
+        .expect("write hb");
+        assert_eq!(fx.mgr.heartbeat_stale_age(&s, 1001), None);
+
+        // Future timestamp -> None.
+        std::fs::write(
+            &hb_path,
+            json!({"pid": 1001, "ts": t + 60.0, "phase": "running"}).to_string(),
+        )
+        .expect("write future hb");
+        assert_eq!(fx.mgr.heartbeat_stale_age(&s, 1001), None);
+
+        // Fresh running heartbeat -> None.
+        std::fs::write(
+            &hb_path,
+            json!({"pid": 1001, "ts": t - 5.0, "phase": "running"}).to_string(),
+        )
+        .expect("write fresh hb");
+        assert_eq!(fx.mgr.heartbeat_stale_age(&s, 1001), None);
+
+        // Stale running heartbeat -> Some(age) > DEFAULT_WEDGE_STALE.
+        std::fs::write(
+            &hb_path,
+            json!({"pid": 1001, "ts": t - DEFAULT_WEDGE_STALE - 15.0, "phase": "running"})
+                .to_string(),
+        )
+        .expect("write stale hb");
+        let age = fx
+            .mgr
+            .heartbeat_stale_age(&s, 1001)
+            .expect("stale running heartbeat must report age");
+        assert!(age > DEFAULT_WEDGE_STALE, "age={age}");
+
+        // Booting phase respects boot_heartbeat_grace_seconds threshold.
+        let boot_grace = boot_heartbeat_grace_seconds();
+        std::fs::write(
+            &hb_path,
+            json!({"pid": 1001, "ts": t - boot_grace + 30.0, "phase": "booting"}).to_string(),
+        )
+        .expect("write fresh booting hb");
+        assert_eq!(fx.mgr.heartbeat_stale_age(&s, 1001), None);
+
+        std::fs::write(
+            &hb_path,
+            json!({"pid": 1001, "ts": t - boot_grace - 15.0, "phase": "booting"}).to_string(),
+        )
+        .expect("write stale booting hb");
+        let boot_age = fx
+            .mgr
+            .heartbeat_stale_age(&s, 1001)
+            .expect("stale booting heartbeat must report age");
+        assert!(boot_age > boot_grace, "boot_age={boot_age}");
+    }
+
+    #[test]
+    fn native_storage_verdict_and_note_unready_worker_compose_degraded_diagnostics() {
+        let fx = ScratchManager::new("unready");
+        let mut s = fx.mgr.lock();
+
+        // No storage record -> empty verdict, note_unready_worker sets degraded + unreadySince.
+        assert_eq!(fx.mgr.native_storage_verdict(), "");
+        fx.mgr
+            .note_unready_worker(&mut s, 4321, "/api/ready returned 503");
+        assert_eq!(s.state.str_of("observed"), "degraded");
+        assert_eq!(s.state.str_of("lastError"), "/api/ready returned 503");
+        let first_unready = s.state.f64_of("unreadySince");
+        assert!(first_unready > 0.0);
+
+        // Failed non-retrying storage record appends explicit restart verdict.
+        let storage_record = json!({
+            "format": fx.mgr.storage.record_format(),
+            "projectPath": fx.mgr.project.to_string_lossy(),
+            "connectionFile": fx.mgr.storage.connection_path().to_string_lossy(),
+            "state": "failed",
+            "retrying": false,
+            "error": "wal corrupt",
+        });
+        crate::json::write_private_atomic(&fx.mgr.storage.state_path, &storage_record)
+            .expect("write failed storage record");
+        assert_eq!(
+            fx.mgr.native_storage_verdict(),
+            "native storage host failed: wal corrupt; explicit restart required"
+        );
+        fx.mgr
+            .note_unready_worker(&mut s, 4321, "/api/ready returned 503");
+        assert_eq!(
+            s.state.str_of("lastError"),
+            "/api/ready returned 503; native storage host failed: wal corrupt; explicit restart required"
+        );
+        assert_eq!(s.state.f64_of("unreadySince"), first_unready);
+
+        // Retrying storage record produces degraded retry verdict.
+        let retrying_record = json!({
+            "format": fx.mgr.storage.record_format(),
+            "projectPath": fx.mgr.project.to_string_lossy(),
+            "connectionFile": fx.mgr.storage.connection_path().to_string_lossy(),
+            "state": "failed",
+            "retrying": true,
+            "error": "port busy",
+        });
+        crate::json::write_private_atomic(&fx.mgr.storage.state_path, &retrying_record)
+            .expect("write retrying storage record");
+        assert!(fx
+            .mgr
+            .native_storage_verdict()
+            .starts_with("native storage host degraded: port busy; it retries"));
+    }
+
+    #[test]
+    fn defer_for_storage_lease_transitions_maintenance_and_conflict_and_guards_reaping() {
+        let fx = ScratchManager::new("lease-defer");
+        let mut s = fx.mgr.lock();
+        s.state.insert("worker".into(), json!({"pid": 1234}));
+
+        let maintenance_lease = super::super::obj(json!({
+            "held": true,
+            "kind": "offline_maintenance",
+            "label": "SQLite deep clean",
+            "pid": 888,
+            "host": "local",
+            "startedAt": 100.0,
+            "holderVerified": true,
+        }));
+        assert!(fx.mgr.storage_lease_blocks_worker(&maintenance_lease));
+        assert!(fx
+            .mgr
+            .defer_for_storage_lease(&mut s, &maintenance_lease, "manual-start"));
+        assert_eq!(s.state.str_of("observed"), "maintenance");
+        assert!(s.state.obj_of("worker").is_empty());
+        assert_eq!(s.state["storageBlocker"]["resumeSource"], "manual-start");
+        assert_eq!(s.state["storageBlocker"]["kind"], "offline_maintenance");
+        assert!(s
+            .state
+            .str_of("lastError")
+            .ends_with("resume automatically after maintenance"));
+
+        let foreign_lease = super::super::obj(json!({
+            "held": true,
+            "kind": "storage_authority_sql",
+            "label": "Storage sidecar",
+            "pid": i64::from(std::process::id()),
+            "host": procfs::hostname(),
+            "startedAt": 100.0,
+            "holderVerified": true,
+        }));
+        assert!(!fx.mgr.defer_for_storage_lease(&mut s, &foreign_lease, ""));
+        assert_eq!(s.state.str_of("observed"), "conflict");
+        assert!(s
+            .state
+            .str_of("lastError")
+            .ends_with("refusing to start a second storage authority"));
+
+        // Reaping refuses when holder PID does not have a sidecar command line (our own test PID!).
+        let returned = fx
+            .mgr
+            .reap_orphaned_storage_authority_sql(&s, foreign_lease.clone());
+        assert_eq!(returned, foreign_lease);
+
+        // Unheld lease never blocks the worker.
+        assert!(!fx
+            .mgr
+            .storage_lease_blocks_worker(&super::super::obj(json!({"held": false}))));
+    }
+
+    #[test]
+    fn worker_resource_budget_snapshot_handles_invalid_and_self_pids() {
+        let fx = ScratchManager::new("budget-snap");
+        assert_eq!(fx.mgr.worker_resource_budget_snapshot(None), Value::Null);
+        assert_eq!(fx.mgr.worker_resource_budget_snapshot(Some(0)), Value::Null);
+        assert_eq!(
+            fx.mgr.worker_resource_budget_snapshot(Some(999_999_999)),
+            Value::Null
+        );
+
+        let self_snap = fx
+            .mgr
+            .worker_resource_budget_snapshot(Some(i64::from(std::process::id())));
+        assert_eq!(
+            self_snap["currentPolicyVersion"],
+            json!(fx.mgr.resource_budget_policy_version)
+        );
+        assert!(self_snap["automatic"].is_array());
+        assert!(self_snap["values"].is_object());
+    }
+}

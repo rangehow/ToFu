@@ -46,6 +46,7 @@ enum Behaviour {
 struct FakeSession {
     sent: Sent,
     behaviour: Arc<Mutex<Behaviour>>,
+    call_entered: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 }
 
 #[async_trait]
@@ -61,6 +62,9 @@ impl Session for FakeSession {
             .lock()
             .unwrap()
             .push((name.into(), Value::Object(arguments), meta));
+        if let Some(tx) = self.call_entered.lock().unwrap().take() {
+            tx.send(()).ok();
+        }
         let behaviour = *self.behaviour.lock().unwrap();
         match behaviour {
             Behaviour::Answer => Ok(json!({"content": [{"type": "text", "text": "SENT"}]})),
@@ -100,6 +104,7 @@ struct FakeConnector {
     behaviour: Arc<Mutex<Behaviour>>,
     connects: AtomicUsize,
     on_connect: OnConnect,
+    call_entered: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 }
 
 fn default_tools() -> Vec<Value> {
@@ -135,6 +140,7 @@ impl Connector for FakeConnector {
             session: Arc::new(FakeSession {
                 sent: self.sent.clone(),
                 behaviour: self.behaviour.clone(),
+                call_entered: self.call_entered.clone(),
             }),
             tools,
             catalog_version: String::new(),
@@ -187,6 +193,7 @@ impl Scene {
             behaviour: Arc::new(Mutex::new(Behaviour::Answer)),
             connects: AtomicUsize::new(0),
             on_connect: Arc::default(),
+            call_entered: Arc::default(),
         });
         let bridge = Bridge::new(Some(1), connector.clone(), hooks.clone());
         bridge
@@ -589,10 +596,14 @@ async fn a_dead_transport_replays_an_unchanged_read_once_and_never_a_write() {
 async fn cancellation_stops_a_waiting_call_without_a_health_failure() {
     let scene = Scene::new(None, "other", "other-mcp").await;
     *scene.connector.behaviour.lock().unwrap() = Behaviour::Hang;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    *scene.connector.call_entered.lock().unwrap() = Some(entered_tx);
     let cancel = CancellationToken::new();
     let trigger = cancel.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        entered_rx
+            .await
+            .expect("call must enter hanging transport before cancel");
         trigger.cancel();
     });
     let options = CallOptions {
@@ -688,6 +699,7 @@ async fn reconnect_rechecks_the_original_read_declaration_before_replay() {
             behaviour: Arc::new(Mutex::new(Behaviour::Answer)),
             connects: AtomicUsize::new(0),
             on_connect: Arc::default(),
+            call_entered: Arc::default(),
         });
         let stored = Arc::new(StoredConfig(Mutex::new(None)));
         let bridge =

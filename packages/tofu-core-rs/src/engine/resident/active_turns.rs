@@ -28,6 +28,11 @@ struct ActiveTurnEntry {
     status: String,
     cancel: CancelToken,
     pid: Option<u32>,
+    /// The stop that cancelled this attempt, stamped at the moment the stop's
+    /// cancel reached it (`engine::stop_attribution`): the attempt's own record
+    /// names the cause and the restart instead of reading as an arbitrary
+    /// cancellation.
+    stop: Option<super::super::stop_attribution::StopAttribution>,
     work_unit: Option<Value>,
     foreground_commands: Vec<ForegroundCommandSlot>,
     handoff_stop_scope: Option<BackgroundCommandScope>,
@@ -106,6 +111,10 @@ pub struct ActiveTurnRegistry {
     quiescing: std::sync::atomic::AtomicBool,
     /// The last planned-restart drain record (`engine::restart_drain`).
     last_drain: Mutex<Option<Value>>,
+    /// The stop this process is serving right now ([`super::super::stop_attribution`]).
+    /// Replaced, never merged: one process has one stop in progress, and an
+    /// attempt reads it back through [`Self::stop_attribution_for`].
+    stop: Mutex<Option<super::super::stop_attribution::StopAttribution>>,
     background_commands: Mutex<HashMap<String, Arc<BackgroundCommandHandle>>>,
     #[cfg(target_os = "linux")]
     pub(in crate::engine) background_poll_events:
@@ -201,6 +210,7 @@ impl ActiveTurnRegistry {
                 status: reg.status,
                 cancel: reg.cancel,
                 pid: reg.pid,
+                stop: None,
                 work_unit: None,
                 foreground_commands: Vec::new(),
                 handoff_stop_scope: None,
@@ -245,6 +255,84 @@ impl ActiveTurnRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Record the stop this process is serving, with the restart identity its
+    /// supervisor published for it (`engine::stop_attribution`).
+    ///
+    /// An attempt that settles while this stop is in progress reads it back
+    /// through [`Self::stop_attribution_for`], so its own durable record names
+    /// the cause and the restart instead of reading as an arbitrary cancellation.
+    pub fn record_stop_attribution(
+        &self,
+        attribution: &super::super::stop_attribution::StopAttribution,
+    ) {
+        *self.stop.lock().unwrap_or_else(|e| e.into_inner()) = Some(attribution.clone());
+    }
+
+    /// The stop this process is serving, if it stamped `reason`.
+    pub fn current_stop_attribution(
+        &self,
+        reason: &str,
+    ) -> Option<super::super::stop_attribution::StopAttribution> {
+        self.stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|stop| stop.cause == reason)
+    }
+
+    /// What cancelled `task_id`, when this process's stop did.
+    ///
+    /// The attempt's own stamp wins (it was set the moment the stop's cancel
+    /// reached this exact attempt, so `forced` is that attempt's fact); an entry
+    /// already unregistered falls back to the stop in progress, and only when the
+    /// attempt's `reason` is that same stop's cause — a token cancelled by
+    /// someone else keeps its own reason and never borrows the stop's identity.
+    pub fn stop_attribution_for(
+        &self,
+        task_id: &str,
+        reason: &str,
+    ) -> Option<super::super::stop_attribution::StopAttribution> {
+        let stamped = self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(task_id)
+            .and_then(|entry| entry.stop.clone())
+            .filter(|stop| stop.cause == reason);
+        stamped.or_else(|| self.current_stop_attribution(reason))
+    }
+
+    /// Cancel every registered attempt with the cause of `attribution`, stamping
+    /// each one so its own settlement names the stop that settled it.
+    ///
+    /// Returns how many tokens this cancel newly fired (an attempt another stop
+    /// already cancelled keeps its first reason, exactly like [`Self::cancel_all`]).
+    pub fn cancel_all_for_stop(
+        &self,
+        attribution: &super::super::stop_attribution::StopAttribution,
+    ) -> usize {
+        self.record_stop_attribution(attribution);
+        let tokens: Vec<CancelToken> = {
+            let mut guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tokens = Vec::with_capacity(guard.len());
+            for entry in guard.values_mut() {
+                if entry.cancel.is_cancelled() {
+                    continue;
+                }
+                entry.stop = Some(attribution.clone());
+                tokens.push(entry.cancel.clone());
+            }
+            tokens
+        };
+        let mut newly_cancelled = 0usize;
+        for token in tokens {
+            if token.cancel(attribution.cause) {
+                newly_cancelled += 1;
+            }
+        }
+        newly_cancelled
     }
 
     pub fn unregister(&self, task_id: &str) -> bool {

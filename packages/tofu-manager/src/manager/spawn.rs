@@ -220,7 +220,10 @@ impl LifecycleManager {
         // wins). Say out loud when that release never finished verifying, so a
         // deploy killed between publish and smoke cannot pass as a confirmed
         // one merely because the restart door started it.
-        let release_trust = crate::deploy_receipt::evaluate(&self.project);
+        let release_trust = crate::deploy_receipt::evaluate_with(
+            &self.project,
+            Some(crate::self_image::SelfImage::current()),
+        );
         if let Some(warning) = release_trust.warning() {
             mlog!(Warning, "{warning}");
         }

@@ -236,6 +236,49 @@ function imageOf(pid) {
   return evidence;
 }
 
+/// Which image answers for itself: the path, build profile, flavour and mtime
+/// that `/health.executable` reports, or — for a manager built before that
+/// field existed — the digest alone, marked `known: false`. A digest names
+/// BYTES; only this names the ARTEFACT, which is what tells an operator that a
+/// debug build is in the serving role (2026-12-13: published 16c76f01…,
+/// serving target/debug/tofu-manager 91adbd01…).
+function selfDescribedImage(body) {
+  const image =
+    body && body.executable && typeof body.executable === "object" ? body.executable : null;
+  const digest = String((image && image.sha256) || (body && body.binarySha256) || "");
+  if (!image) {
+    return {
+      known: false,
+      sha256: digest,
+      path: "",
+      profile: "",
+      devHost: false,
+      flavour: "",
+      pathClass: "",
+      published: null,
+      mtime: "",
+      size: 0,
+      pid: Number(body && body.managerPid) || 0,
+    };
+  }
+  const profile = String(image.profile || "");
+  return {
+    known: true,
+    sha256: digest,
+    path: String(image.path || ""),
+    profile,
+    // `debug` is the word that makes `verified` impossible: a development build
+    // is a dev host, whatever digest it reports.
+    devHost: profile === "debug",
+    flavour: String(image.flavour || ""),
+    pathClass: String(image.pathClass || ""),
+    published: typeof image.published === "boolean" ? image.published : null,
+    mtime: String(image.mtime || ""),
+    size: Number(image.size) || 0,
+    pid: Number(image.pid) || 0,
+  };
+}
+
 async function health() {
   try {
     const response = await fetch(`${supervisorUrl}/health`, {
@@ -302,6 +345,8 @@ function census() {
     servingPid: 0,
     servingSha256: "",
     servingSourceFingerprint: "",
+    // WHAT serves (path, profile, flavour, mtime), not just which bytes.
+    servingImage: selfDescribedImage(null),
     runningPid: 0,
     runningExe: "",
     runningSha256: "",
@@ -359,6 +404,7 @@ function census() {
     verdict.servingPid = Number(healthBody.managerPid) || 0;
     verdict.servingSha256 = String(healthBody.binarySha256 || "");
     verdict.servingSourceFingerprint = String(healthBody.sourceFingerprint || "");
+    verdict.servingImage = selfDescribedImage(healthBody);
   } else {
     healthFailure = healthBody.httpStatus
       ? `http-${healthBody.httpStatus}`

@@ -5,8 +5,9 @@
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tofu_agent_runtime::acp::AcpRuntime;
@@ -19,12 +20,37 @@ use tofu_agent_runtime::{
     RuntimeSessionPool,
 };
 
+/// Materialize an executable script through a short-lived `/bin/sh` child so
+/// this multi-threaded test process never holds a writable fd to the executable
+/// inode (preventing Linux `ETXTBSY` races against sibling `Command::spawn`).
 fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    let mut perms = std::fs::metadata(&path).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&path, perms).unwrap();
+    let content = format!("#!/bin/sh\n{body}\n");
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"tmp="$1.tmp.$$"; cat > "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$1""#,
+            "_",
+            path.to_str().expect("utf8 script path"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn /bin/sh to write fixture script");
+    {
+        let mut stdin = child.stdin.take().expect("script writer stdin");
+        stdin
+            .write_all(content.as_bytes())
+            .expect("write fixture script bytes");
+    }
+    let output = child.wait_with_output().expect("wait for script writer");
+    assert!(
+        output.status.success(),
+        "failed to materialize fixture script {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
     path
 }
 
@@ -43,10 +69,8 @@ fn pooled_codex_runs_two_concurrent_turns_with_interleaved_deltas_and_zero_drops
         &format!(
             r#"thread_seq=0
 turn_seq=0
-t1_thread=""
-t1_turn=""
-t2_thread=""
-t2_turn=""
+thr1_turn=""
+thr2_turn=""
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
@@ -64,22 +88,22 @@ while IFS= read -r line; do
       tid=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
       turn_id="turn-$turn_seq"
       printf '{{"id":%s,"result":{{"turn":{{"id":"%s"}}}}}}\n' "$id" "$turn_id"
-      if [ "$turn_seq" -eq 1 ]; then
-        t1_thread="$tid"
-        t1_turn="$turn_id"
-      elif [ "$turn_seq" -eq 2 ]; then
-        t2_thread="$tid"
-        t2_turn="$turn_id"
-        printf '{{"method":"turn/started","params":{{"threadId":"%s","turnId":"%s"}}}}\n' "$t1_thread" "$t1_turn"
-        printf '{{"method":"turn/started","params":{{"threadId":"%s","turnId":"%s"}}}}\n' "$t2_thread" "$t2_turn"
-        printf '{{"method":"item/agentMessage/delta","params":{{"threadId":"%s","turnId":"%s","delta":"alpha-1 "}}}}\n' "$t1_thread" "$t1_turn"
-        printf '{{"method":"item/agentMessage/delta","params":{{"threadId":"%s","turnId":"%s","delta":"beta-1 "}}}}\n' "$t2_thread" "$t2_turn"
-        printf '{{"method":"item/agentMessage/delta","params":{{"threadId":"%s","turnId":"%s","delta":"alpha-2 "}}}}\n' "$t1_thread" "$t1_turn"
-        printf '{{"method":"item/agentMessage/delta","params":{{"threadId":"%s","turnId":"%s","delta":"beta-2 "}}}}\n' "$t2_thread" "$t2_turn"
-        printf '{{"method":"item/agentMessage/delta","params":{{"threadId":"%s","turnId":"%s","delta":"alpha-3"}}}}\n' "$t1_thread" "$t1_turn"
-        printf '{{"method":"item/agentMessage/delta","params":{{"threadId":"%s","turnId":"%s","delta":"beta-3"}}}}\n' "$t2_thread" "$t2_turn"
-        printf '{{"method":"turn/completed","params":{{"threadId":"%s","turnId":"%s","turn":{{"id":"%s","status":"completed"}}}}}}\n' "$t2_thread" "$t2_turn" "$t2_turn"
-        printf '{{"method":"turn/completed","params":{{"threadId":"%s","turnId":"%s","turn":{{"id":"%s","status":"completed"}}}}}}\n' "$t1_thread" "$t1_turn" "$t1_turn"
+      if [ "$tid" = "thr-1" ]; then
+        thr1_turn="$turn_id"
+      elif [ "$tid" = "thr-2" ]; then
+        thr2_turn="$turn_id"
+      fi
+      if [ -n "$thr1_turn" ] && [ -n "$thr2_turn" ]; then
+        printf '{{"method":"turn/started","params":{{"threadId":"thr-1","turnId":"%s"}}}}\n' "$thr1_turn"
+        printf '{{"method":"turn/started","params":{{"threadId":"thr-2","turnId":"%s"}}}}\n' "$thr2_turn"
+        printf '{{"method":"item/agentMessage/delta","params":{{"threadId":"thr-1","turnId":"%s","delta":"alpha-1 "}}}}\n' "$thr1_turn"
+        printf '{{"method":"item/agentMessage/delta","params":{{"threadId":"thr-2","turnId":"%s","delta":"beta-1 "}}}}\n' "$thr2_turn"
+        printf '{{"method":"item/agentMessage/delta","params":{{"threadId":"thr-1","turnId":"%s","delta":"alpha-2 "}}}}\n' "$thr1_turn"
+        printf '{{"method":"item/agentMessage/delta","params":{{"threadId":"thr-2","turnId":"%s","delta":"beta-2 "}}}}\n' "$thr2_turn"
+        printf '{{"method":"item/agentMessage/delta","params":{{"threadId":"thr-1","turnId":"%s","delta":"alpha-3"}}}}\n' "$thr1_turn"
+        printf '{{"method":"item/agentMessage/delta","params":{{"threadId":"thr-2","turnId":"%s","delta":"beta-3"}}}}\n' "$thr2_turn"
+        printf '{{"method":"turn/completed","params":{{"threadId":"thr-2","turnId":"%s","turn":{{"id":"%s","status":"completed"}}}}}}\n' "$thr2_turn" "$thr2_turn"
+        printf '{{"method":"turn/completed","params":{{"threadId":"thr-1","turnId":"%s","turn":{{"id":"%s","status":"completed"}}}}}}\n' "$thr1_turn" "$thr1_turn"
       fi
       ;;
     *'"method":"thread/unsubscribe"'*)

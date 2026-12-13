@@ -1097,6 +1097,8 @@ fn terminate_group(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::approval::ApprovalSpec;
+    use serde_json::json;
 
     #[test]
     fn quota_messages_classify_without_forwarding_text() {
@@ -1113,8 +1115,325 @@ mod tests {
             RuntimeError::unavailable("budget_limit_exceeded")
         );
         assert_eq!(
+            classify_rpc_error(429, "free usage limit hit for secret@user"),
+            RuntimeError::unavailable("free_limit_exceeded")
+        );
+        assert_eq!(
             classify_rpc_error(-32601, "Method not supported"),
             RuntimeError::Rpc { code: -32601 }
         );
+    }
+
+    #[cfg(unix)]
+    fn spawn_sh(
+        script: &str,
+        jsonrpc: Option<&str>,
+        handler: Option<Arc<ServerHandler>>,
+        approval_mode: ApprovalMode,
+    ) -> JsonLineProcess {
+        let cwd = std::env::current_dir().unwrap();
+        JsonLineProcess::spawn(
+            "/bin/sh",
+            &["-c".to_string(), script.to_string()],
+            cwd.to_str().unwrap(),
+            None,
+            jsonrpc,
+            handler,
+            approval_mode,
+        )
+        .expect("spawn /bin/sh transport")
+    }
+
+    #[test]
+    fn spawn_rejects_blank_or_missing_executable_with_typed_unavailable_error() {
+        let cwd = std::env::current_dir().unwrap();
+        let blank_err = match JsonLineProcess::spawn(
+            "   ",
+            &[],
+            cwd.to_str().unwrap(),
+            None,
+            None,
+            None,
+            ApprovalMode::Deny,
+        ) {
+            Ok(_) => panic!("blank executable must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(blank_err, RuntimeError::unavailable("agent_cli_missing"));
+
+        let missing_err = match JsonLineProcess::spawn(
+            "/nonexistent/tofu-agent-runtime-missing-binary",
+            &[],
+            cwd.to_str().unwrap(),
+            None,
+            None,
+            None,
+            ApprovalMode::Deny,
+        ) {
+            Ok(_) => panic!("missing binary must fail spawn"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            missing_err,
+            RuntimeError::unavailable("agent_cli_spawn_failed")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn request_notify_and_jsonrpc_version_injection_round_trip() {
+        let script = r#"
+while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"ping"'*)
+            case "$line" in
+                *'"jsonrpc":"2.0"'*) has_ver=true ;;
+                *) has_ver=false ;;
+            esac
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"pong":true,"has_jsonrpc":%s}}\n' "$id" "$has_ver"
+            ;;
+        *'"method":"note"'*)
+            printf '{"jsonrpc":"2.0","method":"ack","params":{"ok":true}}\n'
+            ;;
+    esac
+done
+"#;
+        let mut proc = spawn_sh(script, Some("2.0"), None, ApprovalMode::Deny);
+        assert!(proc.pid().is_some());
+        assert!(proc.running());
+
+        let reply = proc.request("ping", json!({"x": 1})).unwrap();
+        assert_eq!(reply, json!({"pong": true, "has_jsonrpc": true}));
+
+        proc.notify("note", Some(json!({"k": "v"}))).unwrap();
+        match proc.next_message().unwrap() {
+            Incoming::Notification(val) => {
+                assert_eq!(val["method"], json!("ack"));
+                assert_eq!(val["params"]["ok"], json!(true));
+            }
+            other => panic!("expected ack notification, got {other:?}"),
+        }
+
+        proc.close();
+        assert!(!proc.running());
+        assert_eq!(
+            proc.request("ping", json!({})),
+            Err(RuntimeError::unavailable("agent_cli_closed"))
+        );
+        assert_eq!(
+            proc.notify("note", None),
+            Err(RuntimeError::unavailable("agent_cli_closed"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn malformed_non_object_and_empty_frames_fail_transport_with_protocol_error() {
+        // 1. Invalid JSON line
+        let bad_json = spawn_sh(
+            "IFS= read -r _; printf 'not-valid-json\\n'",
+            None,
+            None,
+            ApprovalMode::Deny,
+        );
+        assert_eq!(
+            bad_json.request("hello", json!({})),
+            Err(RuntimeError::protocol("invalid runtime frame"))
+        );
+
+        // 2. Non-object JSON array
+        let array_frame = spawn_sh(
+            "IFS= read -r _; printf '[1,2,3]\\n'",
+            None,
+            None,
+            ApprovalMode::Deny,
+        );
+        assert_eq!(
+            array_frame.request("hello", json!({})),
+            Err(RuntimeError::protocol("runtime frame is not an object"))
+        );
+
+        // 3. Response missing both `result` and `error`
+        let empty_resp = spawn_sh(
+            "IFS= read -r _; printf '{\"id\":1}\\n'; while IFS= read -r _; do :; done",
+            None,
+            None,
+            ApprovalMode::Deny,
+        );
+        assert_eq!(
+            empty_resp.request("hello", json!({})),
+            Err(RuntimeError::protocol("runtime sent an empty response"))
+        );
+
+        // 4. Oversized line exceeding DEFAULT_MAX_LINE_BYTES
+        let oversized = spawn_sh(
+            "IFS= read -r _; dd if=/dev/zero bs=1024 count=1026 2>/dev/null | tr '\\0' 'a'; printf '\\n'",
+            None,
+            None,
+            ApprovalMode::Deny,
+        );
+        assert_eq!(
+            oversized.request("hello", json!({})),
+            Err(RuntimeError::protocol("runtime frame exceeded its limit"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_requests_handle_immediate_deferred_approval_modes_and_unsupported() {
+        let script = r#"
+while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"trigger"'*)
+            req_id="$id"
+            printf '{"id":101,"method":"srv/immediate","params":{}}\n'
+            IFS= read -r r1
+            printf '{"id":102,"method":"srv/approval","params":{"threadId":"thr-1"}}\n'
+            IFS= read -r r2
+            printf '{"id":103,"method":"srv/deferred_ok","params":{}}\n'
+            IFS= read -r r3
+            printf '{"id":104,"method":"srv/deferred_err","params":{}}\n'
+            IFS= read -r r4
+            printf '{"id":105,"method":"srv/unknown","params":{}}\n'
+            IFS= read -r r5
+            case "$r1" in *'"imm":1'*) ok1=true ;; *) ok1=false ;; esac
+            case "$r2" in *'"choice":"allow_session"'*) ok2=true ;; *'"choice":"deny"'*) ok2=false ;; *'"choice":"allow"'*) ok2=true ;; *) ok2=false ;; esac
+            case "$r3" in *'"def":42'*) ok3=true ;; *) ok3=false ;; esac
+            case "$r4" in *'"code":-32601'*) ok4=true ;; *) ok4=false ;; esac
+            case "$r5" in *'"code":-32601'*) ok5=true ;; *) ok5=false ;; esac
+            printf '{"id":%s,"result":{"r1":%s,"r2":%s,"r3":%s,"r4":%s,"r5":%s}}\n' "$req_id" "$ok1" "$ok2" "$ok3" "$ok4" "$ok5"
+            ;;
+    esac
+done
+"#;
+        let handler: Arc<ServerHandler> = Arc::new(|method, _params| match method {
+            "srv/immediate" => Ok(ServerReply::Immediate(json!({"imm": 1}))),
+            "srv/approval" => Ok(ServerReply::Approval(Box::new(
+                ApprovalSpec::new(
+                    method,
+                    json!({"choice": "allow"}),
+                    json!({"choice": "allow_session"}),
+                    json!({"choice": "deny"}),
+                    json!({"choice": "cancel"}),
+                )
+                .with_summary(BTreeMap::from([("thread_id".to_string(), json!("thr-1"))])),
+            ))),
+            "srv/deferred_ok" => Ok(ServerReply::Deferred(Box::new(|| Ok(json!({"def": 42}))))),
+            "srv/deferred_err" => Ok(ServerReply::Deferred(Box::new(|| {
+                Err(RuntimeError::protocol("deferred fail"))
+            }))),
+            _ => Err(RuntimeError::protocol("unknown")),
+        });
+
+        // Deny mode auto-denies approval without waiting.
+        let deny_proc = spawn_sh(script, None, Some(Arc::clone(&handler)), ApprovalMode::Deny);
+        let deny_res = deny_proc.request("trigger", json!({})).unwrap();
+        assert_eq!(
+            deny_res,
+            json!({"r1": true, "r2": false, "r3": true, "r4": true, "r5": true})
+        );
+
+        // Allow mode auto-allows approval.
+        let allow_proc = spawn_sh(
+            script,
+            None,
+            Some(Arc::clone(&handler)),
+            ApprovalMode::Allow,
+        );
+        let allow_res = allow_proc.request("trigger", json!({})).unwrap();
+        assert_eq!(
+            allow_res,
+            json!({"r1": true, "r2": true, "r3": true, "r4": true, "r5": true})
+        );
+
+        // Forward mode routes approval to thread subscriber and waits for CancelHandle::resolve_approval.
+        let fwd_proc = Arc::new(spawn_sh(script, None, Some(handler), ApprovalMode::Forward));
+        let sub = fwd_proc.subscribe_thread("thr-1");
+        let cancel_handle = fwd_proc.cancel_handle();
+        let resolver = std::thread::spawn(move || match sub.recv().unwrap() {
+            Incoming::Approval(ev) => {
+                assert_eq!(ev.method, "srv/approval");
+                assert_eq!(ev.summary.get("thread_id"), Some(&json!("thr-1")));
+                assert!(cancel_handle
+                    .resolve_approval(ev.approval_id, ApprovalDecision::AllowForSession));
+            }
+            other => panic!("expected forwarded approval event, got {other:?}"),
+        });
+        let fwd_res = fwd_proc.request("trigger", json!({})).unwrap();
+        resolver.join().unwrap();
+        assert_eq!(
+            fwd_res,
+            json!({"r1": true, "r2": true, "r3": true, "r4": true, "r5": true})
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn thread_subscription_isolates_cancellation_and_rejects_second_streaming_request() {
+        let script = r#"
+while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"stream_start"'*)
+            printf '{"method":"ev","params":{"step":1}}\n'
+            printf '{"id":%s,"result":{"done":true}}\n' "$id"
+            ;;
+        *'"method":"hold"'*)
+            printf '{"method":"ready","params":{}}\n'
+            ;;
+    esac
+done
+"#;
+        let proc = Arc::new(spawn_sh(script, None, None, ApprovalMode::Deny));
+        let sub_a = proc.subscribe_thread("thr-a");
+        let sub_b = proc.subscribe_thread("thr-b");
+
+        // Cancelling thread A delivers Incoming::Cancelled only to A, not B.
+        assert!(proc.cancel_thread("thr-a"));
+        assert!(!proc.cancel_thread("thr-missing"));
+        assert!(matches!(sub_a.recv().unwrap(), Incoming::Cancelled));
+        drop(sub_a);
+
+        // Broadcast notification (no threadId) reaches remaining subscriber B.
+        proc.notify("hold", None).unwrap();
+        match sub_b.recv().unwrap() {
+            Incoming::Notification(v) => assert_eq!(v["method"], json!("ready")),
+            other => panic!("expected broadcast notification for thr-b, got {other:?}"),
+        }
+        drop(sub_b);
+
+        // Single streaming request receives notification + result cleanly.
+        let mut seen = Vec::new();
+        let res = proc
+            .request_streaming("stream_start", json!({}), &mut |msg| {
+                if let Incoming::Notification(v) = msg {
+                    seen.push(v);
+                }
+            })
+            .unwrap();
+        assert_eq!(res, json!({"done": true}));
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["params"]["step"], json!(1));
+
+        // Concurrent second streaming request while first is active is refused.
+        let p_bg = Arc::clone(&proc);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let bg = std::thread::spawn(move || {
+            p_bg.request_streaming("hold", json!({}), &mut |_| {
+                let _ = entered_tx.send(());
+            })
+        });
+        entered_rx.recv().unwrap();
+        let second_err = proc
+            .request_streaming("stream_start", json!({}), &mut |_| {})
+            .unwrap_err();
+        assert_eq!(
+            second_err,
+            RuntimeError::protocol("another streaming request is active")
+        );
+        proc.request_cancel();
+        assert_eq!(bg.join().unwrap(), Err(RuntimeError::Cancelled));
     }
 }

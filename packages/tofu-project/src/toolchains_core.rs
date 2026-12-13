@@ -537,6 +537,11 @@ mod tests {
                 "bad": {"location": "/tmp/tc", "install": "true"}
             }
         });
-        assert!(parse_registry(&bad, "tofu.toolchains.json", &["/tmp".into()]).is_err());
+        let bad_err = parse_registry(&bad, "tofu.toolchains.json", &["/tmp".into()])
+            .expect_err("toolchain inside disallowed /tmp root must be rejected");
+        assert!(
+            matches!(bad_err, ProjectError::ToolchainRegistry(ref msg) if !msg.is_empty()),
+            "unexpected error: {bad_err:?}"
+        );
     }
 }

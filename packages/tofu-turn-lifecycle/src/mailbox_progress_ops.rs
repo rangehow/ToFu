@@ -1162,7 +1162,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mailbox_scope_and_locator_and_wake() {
+    fn mailbox_scope_task_identity_and_cross_scope_refusals() {
         let proj = validate_mailbox_scope_settings(&json!({
             "conversation_id": "c1",
             "settings": {"projectPath": "/tmp/foo/"},
@@ -1171,20 +1171,283 @@ mod tests {
         .unwrap();
         assert_eq!(proj, "/tmp/foo");
 
-        assert!(validate_mailbox_scope_settings(&json!({
-            "conversation_id": "c1",
-            "settings": {"projectPath": "/tmp/foo", "archived": true},
-        }))
-        .is_err());
+        assert_eq!(
+            validate_mailbox_scope_settings(
+                &json!({"conversation_id": "", "settings": {"projectPath": "/p"}})
+            ),
+            Err(RpcError::project_message(
+                "A bounded conversation ID is required"
+            ))
+        );
+        assert_eq!(
+            validate_mailbox_scope_settings(&json!({"conversation_id": "c1", "settings": null})),
+            Err(RpcError::project_message(
+                "Conversation is unavailable for project communication"
+            ))
+        );
+        assert_eq!(
+            validate_mailbox_scope_settings(&json!({
+                "conversation_id": "c1",
+                "settings": {"projectPath": "/tmp/foo", "archived": true},
+            })),
+            Err(RpcError::project_message(
+                "Conversation is unavailable for project communication"
+            ))
+        );
+        assert_eq!(
+            validate_mailbox_scope_settings(&json!({
+                "conversation_id": "c1",
+                "settings": {"projectPath": "/tmp/other"},
+                "expected_project": "/tmp/foo",
+            })),
+            Err(RpcError::project_message(
+                "Conversation is not in the authorized project"
+            ))
+        );
 
-        let loc = resolve_locator_entry(&json!({
-            "head": {"sealed": 2, "tickets": 5, "ticketBase": 1, "voided": [2]},
-            "locator": {"ticket": 6},
-            "segment_size": 10,
+        // validate_task_identity refuses child tasks, stopped/transient tasks, and project drift.
+        assert_eq!(
+            validate_task_identity(
+                &json!({"has_conv": true, "project": "/p", "configured_path": "/p/"})
+            ),
+            Ok(Value::Bool(true))
+        );
+        assert_eq!(
+            validate_task_identity(&json!({"has_conv": true, "is_child": true})),
+            Err(RpcError::project_message(
+                "Only a project conversation parent may communicate; children must relay through their parent"
+            ))
+        );
+        assert_eq!(
+            validate_task_identity(&json!({"has_conv": true, "aborted": true})),
+            Err(RpcError::project_message(
+                "A current durable, non-stopped conversation is required"
+            ))
+        );
+        assert_eq!(
+            validate_task_identity(
+                &json!({"has_conv": true, "project": "/p", "configured_path": "/q"})
+            ),
+            Err(RpcError::project_message(
+                "The running task project no longer matches its conversation"
+            ))
+        );
+    }
+
+    #[test]
+    fn locator_resolution_sealing_claims_slicing_idempotency_and_views() {
+        let head = json!({"sealed": 2, "tickets": 5, "ticketBase": 10, "voided": [2]});
+        assert_eq!(
+            resolve_locator_entry(&json!({"head": head, "locator": null, "segment_size": 10})),
+            Ok(Value::Null)
+        );
+        assert_eq!(
+            resolve_locator_entry(
+                &json!({"head": head, "locator": {"segment": 1}, "segment_size": 10})
+            ),
+            Ok(json!({"kind": "segment", "number": 1}))
+        );
+        assert_eq!(
+            resolve_locator_entry(
+                &json!({"head": head, "locator": {"segment": 2}, "segment_size": 10})
+            ),
+            Ok(Value::Null)
+        );
+        assert_eq!(
+            resolve_locator_entry(
+                &json!({"head": head, "locator": {"ticket": 6}, "segment_size": 10})
+            ),
+            Ok(json!({"kind": "arrival", "number": 6}))
+        );
+        assert_eq!(
+            resolve_locator_entry(
+                &json!({"head": head, "locator": {"ticket": 2}, "segment_size": 10})
+            ),
+            Ok(Value::Null) // voided ticket
+        );
+        assert_eq!(
+            resolve_locator_entry(
+                &json!({"head": head, "locator": {"ticket": 3}, "segment_size": 10})
+            ),
+            Ok(json!({"kind": "segment", "number": 1})) // pos = 10 + 3 - 1 - 1 = 11 -> seg 1
+        );
+
+        // validate_sender_pointer
+        assert_eq!(
+            validate_sender_pointer(&json!({"pointer": null})),
+            Ok(Value::Bool(true))
+        );
+        assert_eq!(
+            validate_sender_pointer(
+                &json!({"sender": "s1", "pointer": {"sender": "s1", "segment": 0, "count": 2, "cumulative": 2, "previous": -1}})
+            ),
+            Ok(Value::Bool(true))
+        );
+        assert_eq!(
+            validate_sender_pointer(
+                &json!({"sender": "s1", "pointer": {"sender": "s2", "segment": 0, "count": 2, "cumulative": 2, "previous": -1}})
+            ),
+            Err(RpcError::storage_integrity(
+                "Invalid project mailbox sender pointer"
+            ))
+        );
+
+        // plan_seal_segment builds sender links, conflict checks, and remaining messages.
+        let seal = plan_seal_segment(&json!({
+            "head": {
+                "sealed": 1,
+                "unlocated": 1,
+                "messages": [
+                    {"id": "m1", "sender": "a"},
+                    {"id": "m2", "sender": "b"},
+                    {"id": "m3", "sender": "a"}
+                ]
+            },
+            "binding": {"owner": 1},
+            "revision": 5,
+            "size": 2,
+            "pointers": {
+                "a": {"segment": 0, "count": 3, "cumulative": 3, "previous": -1}
+            },
+            "current_segment": {"sourceRevision": 4}
         }))
         .unwrap();
-        assert_eq!(loc, json!({"kind": "arrival", "number": 6}));
+        assert_eq!(seal["number"], 1);
+        assert_eq!(seal["next_sealed"], 2);
+        assert_eq!(seal["write_segment"], true);
+        assert_eq!(
+            seal["links"]["a"],
+            json!({"count": 1, "cumulative": 4, "previous": 0})
+        );
+        assert_eq!(
+            seal["links"]["b"],
+            json!({"count": 1, "cumulative": 1, "previous": -1})
+        );
+        assert_eq!(seal["unlocated_ids"], json!(["m1"]));
+        assert_eq!(seal["remaining_messages"].as_array().unwrap().len(), 1);
 
+        // Newer sourceRevision triggers storage_conflict.
+        assert_eq!(
+            plan_seal_segment(&json!({
+                "head": {"sealed": 1, "unlocated": 0, "messages": []},
+                "revision": 5,
+                "size": 2,
+                "current_segment": {"sourceRevision": 6}
+            })),
+            Err(RpcError::storage_conflict(
+                "database_conflict",
+                "A newer head revision is sealing this segment"
+            ))
+        );
+
+        // validate_claim_page & claimed_ticket_segment
+        let cp = validate_claim_page(&json!({
+            "prefix": "cl:",
+            "after": "cl:a",
+            "limit": 10,
+            "page": [
+                {"key": "cl:b", "value": {"ticket": 3}, "version": 1},
+                {"key": "cl:c", "value": {"segment": 0}, "version": 2}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(cp["last_key"], "cl:c");
+        assert_eq!(cp["ticket_claims"].as_array().unwrap().len(), 1);
+        assert_eq!(cp["ticket_claims"][0]["message_id"], "b");
+        assert_eq!(
+            validate_claim_page(
+                &json!({"prefix": "cl:", "after": "cl:z", "page": [{"key": "cl:a", "value": {"ticket": 1}}]})
+            ),
+            Err(RpcError::storage_integrity(
+                "Invalid project mailbox claim page"
+            ))
+        );
+
+        assert_eq!(
+            claimed_ticket_segment(
+                &json!({"head": head, "message_id": "m1", "ticket": 3, "size": 10, "arrival": {"id": "m1"}})
+            ),
+            Ok(1)
+        );
+        assert_eq!(
+            claimed_ticket_segment(
+                &json!({"head": head, "message_id": "m1", "ticket": 3, "size": 10, "arrival": {"void": true}})
+            ),
+            Ok(0)
+        );
+
+        // plan_read_slices & filter_sealed_pending_positions
+        let slices = plan_read_slices(
+            &json!({"sealed": 2, "open_len": 3, "tail_len": 0, "size": 10, "start": 8, "end": 22}),
+        );
+        assert_eq!(
+            slices["segments"],
+            json!([
+                {"segment": 0, "offset": 8, "stop": 10},
+                {"segment": 1, "offset": 0, "stop": 10}
+            ])
+        );
+        assert_eq!(slices["open_slice"], json!([0, 2]));
+        assert_eq!(
+            filter_sealed_pending_positions(&json!({
+                "sealed_end": 20,
+                "eligible_senders": ["a"],
+                "senders": {"a": [15, 3, 25], "b": [1]}
+            })),
+            vec![3, 15]
+        );
+
+        // validate_submit_same, build_retraction_args, format_directory_rows, format_page_view, build_wake_payload
+        assert_eq!(
+            validate_submit_same(
+                &json!({"message_id": "m1", "old": {"id": "m1", "content": "hi"}, "body": {"content": "hi"}})
+            ),
+            Ok(json!({"id": "m1", "content": "hi"}))
+        );
+        assert_eq!(
+            validate_submit_same(
+                &json!({"message_id": "m1", "old": {"id": "m1", "content": "hi"}, "body": {"content": "changed"}})
+            ),
+            Err(RpcError::project_message(
+                "Idempotency key reused with changed message"
+            ))
+        );
+        assert_eq!(
+            validate_submit_same(&json!({"message_id": "m1", "old": {"id": "m2"}, "body": {}})),
+            Err(RpcError::storage_integrity(
+                "Project mailbox ticket holds another original"
+            ))
+        );
+
+        let retract =
+            build_retraction_args(&json!({"conversation_id": "c1", "key": "k1", "sent_id": "m9"}));
+        assert_eq!(retract["kind"], "steer");
+        assert!(retract["idempotency_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("withdrawn:"));
+
+        let long_msg = "x".repeat(300);
+        let dir_rows = format_directory_rows(&[json!({"id": "m1", "content": long_msg})], true);
+        assert_eq!(dir_rows[0]["contentChars"], 300);
+        assert_eq!(dir_rows[0]["contentTruncated"], true);
+        assert_eq!(
+            dir_rows[0]["content"].as_str().unwrap().chars().count(),
+            256
+        );
+
+        let page_view = format_page_view(&json!({
+            "rows": [{"id": "m1", "sender": "s1", "content": "short", "extra": "hidden"}],
+            "total": 5,
+            "fields": ["id", "sender"]
+        }));
+        assert_eq!(page_view["next_before_id"], "m1");
+        assert!(page_view["messages"][0].get("extra").is_none());
+
+        assert_eq!(
+            build_wake_payload(&json!({"owner": 1, "recipient": "r", "pending": []})),
+            Value::Null
+        );
         let wake = build_wake_payload(&json!({
             "owner": 1,
             "recipient": "lead-1",
@@ -1201,25 +1464,219 @@ mod tests {
     }
 
     #[test]
-    fn progress_board_rules_and_witness() {
-        assert!(validate_board_call_rules(&json!({
-            "arguments": {"read": {}, "summary": "x"},
-            "blocker_payloads": {},
-        }))
-        .is_err());
+    fn progress_board_rules_head_integrity_witness_and_read_finalization() {
+        let payloads = json!({"active_dispatch": ["assignmentId"], "blocked_by_dependency": ["assignmentId", "revision"]});
 
-        let blk = classify_replaceable_blocker(&json!({"kind": "next_action", "action": "run"}));
-        assert_eq!(blk["decision"], "replace");
-        let blk2 = classify_replaceable_blocker(&json!({"kind": "needs_owner_decision"}));
-        assert_eq!(blk2["decision"], "keep");
+        assert_eq!(
+            validate_board_call_rules(
+                &json!({"arguments": {"read": {}, "summary": "x"}, "blocker_payloads": payloads})
+            ),
+            Err(RpcError::value(
+                "read does not accept summary or expected_revision"
+            ))
+        );
+        assert_eq!(
+            validate_board_call_rules(
+                &json!({"arguments": {"tasks": []}, "blocker_payloads": payloads})
+            ),
+            Err(RpcError::value(
+                "summary is required for a complete replacement; use changes for a partial update"
+            ))
+        );
+        assert_eq!(
+            validate_board_call_rules(
+                &json!({"arguments": {"remove_titles": ["A"], "changes": []}, "blocker_payloads": payloads})
+            ),
+            Err(RpcError::value(
+                "remove_titles is only for a complete replacement using tasks"
+            ))
+        );
+        assert_eq!(
+            validate_board_call_rules(
+                &json!({"arguments": {"changes": []}, "blocker_payloads": payloads})
+            ),
+            Err(RpcError::value(
+                "send at least one change or supply a summary"
+            ))
+        );
+        assert_eq!(
+            validate_board_call_rules(&json!({"arguments": {"changes": [{"title": "T", "blocker": {"kind": "active_dispatch"}}]}, "blocker_payloads": payloads}))
+                .unwrap_err()
+                .kind,
+            "value_error"
+        );
 
-        let ver = check_witness_verify(&json!({
-            "current": {"k1": {"version": 2, "x": 1}},
-            "witnesses": [
-                {"valid": true, "documents": {"k1": {"version": 2, "x": 1}}, "versions": {}},
-                {"valid": true, "documents": {}, "versions": {"k1": 3}},
+        // plan_check_blockers
+        let checks = plan_check_blockers(&json!({
+            "tasks": [
+                {"title": "T1", "status": "pending", "blocker": {"kind": "active_dispatch", "assignmentId": "a1"}},
+                {"title": "T2", "status": "pending", "blocker": {"kind": "blocked_by_dependency", "assignmentId": "a2", "revision": 3}}
             ],
+            "previous": [],
+            "blocker_payloads": payloads,
+            "pending_help": "help"
+        }))
+        .unwrap();
+        assert_eq!(checks.as_array().unwrap().len(), 2);
+        assert_eq!(checks[1]["revision"], 3);
+        assert_eq!(
+            plan_check_blockers(&json!({
+                "tasks": [{"title": "Bare", "status": "pending"}],
+                "previous": [],
+                "blocker_payloads": payloads,
+                "pending_help": "add blocker"
+            })),
+            Err(RpcError::value(
+                "task 'Bare' is pending without a typed blocker: add blocker"
+            ))
+        );
+
+        // validate_progress_head_integrity
+        let scope = json!({"owner": 1, "projectPath": "/repo"});
+        assert_eq!(
+            validate_progress_head_integrity(&json!({
+                "owner": 1,
+                "project": "/repo",
+                "row": {
+                    "version": 2,
+                    "value": {
+                        "scope": scope,
+                        "board": {"revision": 3, "tasks": [{"title": "A"}]},
+                        "taskKeys": ["k1"],
+                        "historyDelta": [{"key": "k1", "scope": scope, "changedRevision": 3}]
+                    }
+                }
+            })),
+            Ok(Value::Bool(true))
+        );
+        assert_eq!(
+            validate_progress_head_integrity(&json!({
+                "owner": 1,
+                "project": "/repo",
+                "row": {
+                    "version": 2,
+                    "value": {
+                        "scope": scope,
+                        "board": {"revision": 3, "tasks": [{"title": "A"}]},
+                        "taskKeys": ["k1", "k2"]
+                    }
+                }
+            })),
+            Err(RpcError::storage_integrity(
+                "Invalid Coordinator task board record"
+            ))
+        );
+
+        // filter_board_for_coordinator & plan_ensure_task & classify_replaceable_blocker
+        let filtered = filter_board_for_coordinator(&json!({
+            "board": {"tasks": [{"title": "A"}, {"title": "B"}]},
+            "keys": ["ka", "kb"],
+            "title": "B"
         }));
-        assert_eq!(ver, vec![true, false]);
+        assert_eq!(filtered["tasks"], json!([{"title": "B"}]));
+        assert_eq!(filtered["taskKeys"], json!(["kb"]));
+
+        assert_eq!(
+            plan_ensure_task(
+                &json!({"board": {"tasks": [{"title": "A", "status": "pending"}]}, "keys": ["ka"], "title": "A"})
+            ),
+            json!({"action": "reuse", "key": "ka"})
+        );
+        assert_eq!(
+            plan_ensure_task(
+                &json!({"board": {"tasks": [{"title": "A", "status": "pending"}, {"title": "A", "status": "in_progress"}]}, "keys": ["k1", "k2"], "title": "A"})
+            ),
+            json!({"action": "ambiguous", "key": null})
+        );
+        assert_eq!(
+            plan_ensure_task(
+                &json!({"board": {"tasks": [{"title": "A", "status": "completed"}]}, "keys": ["ka"], "title": "A"})
+            ),
+            json!({"action": "append"})
+        );
+
+        assert_eq!(
+            classify_replaceable_blocker(&json!({"kind": "next_action", "action": "run"}))
+                ["decision"],
+            "replace"
+        );
+        assert_eq!(
+            classify_replaceable_blocker(
+                &json!({"kind": "blocked_by_dependency", "assignmentId": "a1", "revision": 2})
+            ),
+            json!({"decision": "check_dispatch", "assignment_id": "a1", "revision": 2})
+        );
+        assert_eq!(
+            classify_replaceable_blocker(&json!({"kind": "needs_owner_decision"}))["decision"],
+            "keep"
+        );
+
+        // finalize_progress_read_state (unstable vs witness invalidation vs valid idle detection)
+        let unstable = finalize_progress_read_state(
+            &json!({"stable": false, "work_evidence": {"requestId": "r1"}}),
+        );
+        assert_eq!(unstable["workEvidence"]["coverage"], "unknown");
+        assert!(unstable["idleTaskKeys"].is_null());
+
+        let invalid_older = finalize_progress_read_state(&json!({
+            "stable": true,
+            "has_witness": true,
+            "latest_valid": true,
+            "older_valid": false,
+            "progress_valid": true,
+            "evidence_allowed": true,
+            "work_evidence": {"requestId": "r1", "rows": [], "additionalRequests": [{"rows": [{"assignmentId": "a-old"}]}]},
+            "projected_rows": [{"assignmentId": "a-old", "status": "in_progress", "phase": "active", "conversationId": "c1", "lastEvidenceAt": 10}]
+        }));
+        assert!(invalid_older["workEvidence"]
+            .get("additionalRequests")
+            .is_none());
+        assert_eq!(invalid_older["projected_rows"][0]["phase"], "unknown");
+        assert!(invalid_older["projected_rows"][0]
+            .get("conversationId")
+            .is_none());
+
+        // filter_work_evidence_linked + check_witness_observe + check_witness_verify
+        let linked = filter_work_evidence_linked(&json!({
+            "owner": 1,
+            "tenant_id": "t1",
+            "project": "/repo",
+            "scope": {"coordinatorId": "c1", "bindingRevision": 2},
+            "request_id": "req-1",
+            "board_keys": ["k1"],
+            "assignments": [
+                {"grant": {"owner": 1, "tenant": "t1", "bindingRevision": 2}, "request": {"projectPath": "/repo", "coordinatorId": "c1", "delegation": {"policy": {"requestBudgetId": "req-1"}}, "profile": {"mode": "worker"}, "boardTaskKeys": ["k1", "k1", "k_other"]}},
+                {"grant": {"owner": 1, "tenant": "t1", "bindingRevision": 2}, "request": {"projectPath": "/repo", "coordinatorId": "c1", "delegation": {"policy": {"requestBudgetId": "req-1"}}, "profile": {"mode": "coordinator"}, "boardTaskKeys": ["k1"]}}
+            ]
+        }));
+        assert_eq!(linked["indices"], json!([0]));
+        assert_eq!(linked["task_keys"], json!([["k1"]]));
+
+        assert_eq!(
+            check_witness_observe(&json!({
+                "existing_docs": {"k1": {"version": 2}},
+                "existing_versions": {"k1": 2},
+                "incoming": [{"key": "k1", "kind": "board", "doc": {"version": 2}}]
+            })),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            check_witness_observe(&json!({
+                "existing_docs": {},
+                "existing_versions": {"k1": 2},
+                "incoming": [{"key": "k1", "kind": "board", "doc": {"version": 3}}]
+            })),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            check_witness_verify(&json!({
+                "current": {"k1": {"version": 2, "x": 1}},
+                "witnesses": [
+                    {"valid": true, "documents": {"k1": {"version": 2, "x": 1}}, "versions": {}},
+                    {"valid": true, "documents": {}, "versions": {"k1": 3}},
+                ],
+            })),
+            vec![true, false]
+        );
     }
 }

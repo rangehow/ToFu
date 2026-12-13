@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::file_write_journal::{
-    history_directory, history_session, lock_history_path, publish_json, read_json, MAX_IMAGE_BYTES,
+    history_directory, history_session, lock_history_path, publish_json, read_json, HistoryLock,
+    MAX_IMAGE_BYTES,
 };
 use crate::undo_intents_core::{blake2b_256_hex, wi_validate_record, wi_validate_relative_path};
 
@@ -139,7 +140,7 @@ pub struct UndoJournal {
     pub superseded: bool,
     written_digest: String,
     written_bytes: u64,
-    _lock: File,
+    _lock: HistoryLock,
     commands: File,
     intents: File,
 }
@@ -455,4 +456,242 @@ fn invalid() -> io::Error {
         io::ErrorKind::InvalidData,
         "The project undo evidence does not match the retained write",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file_write_journal::Replacement;
+    use crate::tempdir_guard::TempDirGuard;
+
+    fn commit_write(
+        data_root: &Path,
+        change_id: &str,
+        workspace: &str,
+        path: &str,
+        previous: &[u8],
+        content: &[u8],
+    ) -> Value {
+        let rep = Replacement {
+            change_id,
+            root: workspace,
+            root_identity: [11, 22],
+            path,
+            conversation: "conv-u1",
+            task: "task-u1",
+            previous: Some(previous),
+            content,
+        };
+        let reference = rep.reference();
+        let locked = rep.lock(data_root).unwrap();
+        locked
+            .prepare(&format!(".tofu_atomic_{change_id}"), [100, 200])
+            .unwrap();
+        locked.commit().unwrap();
+        reference
+    }
+
+    fn base_quote(
+        workspace: &str,
+        path: &str,
+        write_id: &str,
+        command: &str,
+        redo_of: Option<String>,
+    ) -> UndoQuote {
+        UndoQuote {
+            owner: 7,
+            tenant: None,
+            conversation: "conv-u1".into(),
+            turn: "turn-1".into(),
+            attempt: "att-1".into(),
+            task: "task-u1".into(),
+            workspace: workspace.into(),
+            root_identity: [11, 22],
+            path: path.into(),
+            write_id: write_id.into(),
+            command: command.into(),
+            revision: 1,
+            redo_of,
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_journal_full_lifecycle_conflict_and_supersede_checks() {
+        let dir = TempDirGuard::new("undo-journal-").unwrap();
+        let data_root = dir.path();
+        let ws = "/repo/undo-ws";
+        let path = "src/main.rs";
+        let write_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let original_bytes = b"fn main() { println!(\"v1\"); }\n";
+        let written_bytes = b"fn main() { println!(\"v2\"); }\n";
+
+        let reference = commit_write(data_root, write_id, ws, path, original_bytes, written_bytes);
+        let undo_quote = base_quote(ws, path, write_id, "undo-1", None);
+
+        // Before reserving, no settled receipt or pending reservation exists
+        assert_eq!(
+            undo_quote
+                .read_settled_receipt(data_root, &reference)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            undo_quote
+                .read_pending_reservation(data_root, &reference)
+                .unwrap(),
+            None
+        );
+
+        let journal = UndoJournal::open(data_root, undo_quote.clone(), &reference)
+            .unwrap()
+            .expect("committed write must open in UndoJournal");
+        assert!(!journal.superseded);
+        assert_eq!(journal.replacement, original_bytes);
+        assert!(journal.current_matches(written_bytes));
+        assert!(!journal.current_matches(b"externally modified"));
+        assert!(!journal.has_other_intent().unwrap());
+
+        // Preparing before reservation is refused
+        let stage = format!(".tofu_atomic_{}", journal.operation);
+        assert_eq!(
+            journal
+                .prepare(written_bytes, &stage, [300, 400])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Reserve is idempotent for identical payload and refuses conflicting payload
+        let pending = json!({"state": "pending", "command": "undo-1"});
+        journal.reserve(&pending).unwrap();
+        journal.reserve(&pending).unwrap();
+        assert_eq!(
+            journal
+                .reserve(&json!({"state": "other"}))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            undo_quote
+                .read_pending_reservation(data_root, &reference)
+                .unwrap(),
+            Some(pending)
+        );
+
+        // Preparing against externally modified bytes fails closed
+        assert_eq!(
+            journal
+                .prepare(b"tampered", &stage, [300, 400])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Valid prepare -> intent visible -> record_applied rejects wrong bytes/identity, accepts exact match
+        journal.prepare(written_bytes, &stage, [300, 400]).unwrap();
+        assert!(journal.intent().unwrap().is_some());
+        assert_eq!(
+            journal
+                .record_applied(b"wrong", [300, 400])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            journal
+                .record_applied(original_bytes, [999, 999])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let undo_effect = journal.record_applied(original_bytes, [300, 400]).unwrap();
+        assert_eq!(undo_effect["ok"], true);
+        assert_eq!(undo_effect["undone"], 1);
+        let undo_receipt = undo_effect["undoReceipt"].as_str().unwrap().to_owned();
+        assert_eq!(undo_receipt, journal.operation);
+        // Intent is cleared after application; re-calling record_applied is idempotent
+        assert_eq!(journal.intent().unwrap(), None);
+        assert_eq!(
+            journal.record_applied(original_bytes, [300, 400]).unwrap(),
+            undo_effect
+        );
+        drop(journal);
+
+        assert_eq!(
+            undo_quote
+                .read_settled_receipt(data_root, &reference)
+                .unwrap(),
+            Some(undo_effect)
+        );
+
+        // Redo authenticates against the undo receipt and restores written_bytes
+        let redo_quote = base_quote(ws, path, write_id, "redo-1", Some(undo_receipt.clone()));
+        let redo_journal = UndoJournal::open(data_root, redo_quote.clone(), &reference)
+            .unwrap()
+            .expect("redo must open against retained undo witness");
+        assert_eq!(redo_journal.replacement, written_bytes);
+        assert_eq!(redo_journal.source_undo_command.as_deref(), Some("undo-1"));
+        assert!(redo_journal.current_matches(original_bytes));
+
+        redo_journal
+            .reserve(&json!({"state": "pending", "command": "redo-1"}))
+            .unwrap();
+        let redo_stage = format!(".tofu_atomic_{}", redo_journal.operation);
+        redo_journal
+            .prepare(original_bytes, &redo_stage, [500, 600])
+            .unwrap();
+        let redo_effect = redo_journal
+            .record_applied(written_bytes, [500, 600])
+            .unwrap();
+        assert_eq!(
+            redo_effect,
+            json!({"ok": true, "redone": 1, "failed": 0, "files": [path], "undoReceipt": undo_receipt})
+        );
+        drop(redo_journal);
+
+        // Mismatched reference or bogus redo_of returns None cleanly
+        let bad_redo = base_quote(
+            ws,
+            path,
+            write_id,
+            "redo-bad",
+            Some("not-a-valid-id".into()),
+        );
+        assert!(UndoJournal::open(data_root, bad_redo, &reference)
+            .unwrap()
+            .is_none());
+
+        // A later committed write from a different task on the same path marks the earlier write as superseded
+        let write_id_2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let rep2 = Replacement {
+            change_id: write_id_2,
+            root: ws,
+            root_identity: [11, 22],
+            path,
+            conversation: "conv-u1",
+            task: "task-u2",
+            previous: Some(written_bytes),
+            content: b"v3\n",
+        };
+        let locked2 = rep2.lock(data_root).unwrap();
+        locked2
+            .prepare(&format!(".tofu_atomic_{write_id_2}"), [700, 800])
+            .unwrap();
+        locked2.commit().unwrap();
+        let quote_later = base_quote(ws, path, write_id, "undo-2", None);
+        let superseded_journal = UndoJournal::open(data_root, quote_later, &reference)
+            .unwrap()
+            .expect("earlier write still opens when a later task wrote the path");
+        assert!(superseded_journal.superseded);
+        drop(superseded_journal);
+
+        // Multiple writes from the SAME task/conversation make single-write undo ambiguous and return None
+        let write_id_3 = "cccccccccccccccccccccccccccccccc";
+        let _ref3 = commit_write(data_root, write_id_3, ws, path, b"v3\n", b"v4\n");
+        let ambiguous_quote = base_quote(ws, path, write_id, "undo-3", None);
+        assert!(UndoJournal::open(data_root, ambiguous_quote, &reference)
+            .unwrap()
+            .is_none());
+    }
 }

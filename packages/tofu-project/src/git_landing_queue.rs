@@ -1099,7 +1099,13 @@ mod tests {
         queue.reconcile().unwrap();
         let first_id = field(&queue.status().unwrap()["records"]["blocked"], "repairId").to_owned();
         assert!(!first_id.is_empty());
-        assert!(queue.submit("blocked", "owner-b", 1).is_err());
+        let conflict_owner = queue
+            .submit("blocked", "owner-b", 1)
+            .expect_err("re-submitting blocked branch under another owner must fail");
+        assert!(
+            matches!(conflict_owner, ProjectError::Runtime(ref msg) | ProjectError::WorkspaceBusy(ref msg) | ProjectError::Permission(ref msg) | ProjectError::Value(ref msg) if !msg.is_empty()),
+            "unexpected error for conflicting owner submit: {conflict_owner:?}"
+        );
         queue.submit("ready", "owner-b", 1).unwrap();
         fs::write(writer.join("ready"), "later, unsubmitted\n").unwrap();
         git(&writer, &["commit", "-qam", "further work"]);

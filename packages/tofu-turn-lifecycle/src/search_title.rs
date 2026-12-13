@@ -383,24 +383,107 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_text_extracts_user_and_assistant_fields() {
+    fn search_text_extracts_user_and_assistant_fields_and_parses_json_strings() {
         let msgs = json!([
             {"role": "system", "content": "ignore"},
             {"role": "user", "content": "translated", "originalContent": "原始问题"},
-            {"role": "assistant", "content": [{"text": "answer"}], "thinking": "thought", "translatedContent": "回答"}
+            {"role": "assistant", "content": ["plain", {"text": "answer"}], "thinking": "thought", "translatedContent": "回答"}
         ]);
-        assert_eq!(
-            build_search_text(&msgs),
-            "translated\n原始问题\nanswer\nthought\n回答"
-        );
+        let expected = "translated\n原始问题\nplain\nanswer\nthought\n回答";
+        assert_eq!(build_search_text(&msgs), expected);
+        assert_eq!(build_search_text(&json!(msgs.to_string())), expected);
+        assert_eq!(build_search_text(&json!("{invalid json")), "");
+        assert_eq!(build_search_text(&json!(42)), "");
     }
 
     #[test]
-    fn clean_title_merges_lines_and_strips_labels_and_quotes() {
+    fn msg_text_fallback_title_prompt_templates_and_title_evaluation_work() {
+        // msg_text strips <notranslate>/<nt> and <system-reminder>, prefers originalContent when requested.
+        let m = json!({
+            "role": "user",
+            "content": "translated",
+            "originalContent": "<notranslate>Rust</notranslate> <system-reminder>secret</system-reminder> parser"
+        });
+        assert_eq!(msg_text(&m, true), "Rust  parser");
+        assert_eq!(msg_text(&m, false), "translated");
+
+        let block_msg = json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "hello"},
+                {"type": "image", "text": "ignored"},
+                {"type": "output_text", "text": "world"}
+            ]
+        });
+        assert_eq!(msg_text(&block_msg, true), "hello\nworld");
+
+        assert_eq!(fallback_title(&json!([])), "Untitled");
+        let long_user = json!([{"role": "user", "content": "a".repeat(80)}]);
+        let fb = fallback_title(&long_user);
+        assert_eq!(fb.chars().count(), TITLE_MAX_CHARS + 1);
+        assert!(fb.ends_with('…'));
+        assert_eq!(
+            first_user_text(&long_user, 10),
+            format!("{}…", "a".repeat(10))
+        );
+
+        // clean_title merges lines, strips labels/quotes, truncates over TITLE_MAX_CHARS.
         assert_eq!(
             clean_title("Title:\n「跨\n设备协同状态同步」"),
             "跨 设备协同状态同步"
         );
         assert_eq!(clean_title("标题： \"Fix CORS\""), "Fix CORS");
+        let overlong = clean_title(&"w".repeat(80));
+        assert_eq!(overlong.chars().count(), TITLE_MAX_CHARS + 1);
+        assert!(overlong.ends_with('…'));
+
+        // title_system_prompt respects language overrides and CJK length rules.
+        let langs = HashMap::from([
+            ("zh".to_owned(), "Chinese".to_owned()),
+            ("fr".to_owned(), "French".to_owned()),
+        ]);
+        assert!(title_system_prompt(Some("zh"), &langs).contains("6-16 Chinese characters"));
+        assert!(title_system_prompt(Some("fr"), &langs).contains("Write the title in French"));
+        assert!(title_system_prompt(None, &langs).contains("SAME language"));
+
+        // thinking_models_from_templates selects only cheap+thinking models, deduplicated & sorted.
+        let templates = vec![json!({
+            "offering_recipes": [
+                {"model_id": "m-b", "capabilities": ["cheap", "thinking"]},
+                {"model_id": "m-a", "capabilities": ["cheap", "thinking"]},
+                {"model_id": "m-only-cheap", "capabilities": ["cheap"]}
+            ]
+        })];
+        assert_eq!(
+            thinking_models_from_templates(&templates),
+            vec!["m-a".to_owned(), "m-b".to_owned()]
+        );
+
+        // prepare_title_prompt & evaluate_title_output
+        assert_eq!(
+            prepare_title_prompt(&json!([]), None, &langs)["has_user"],
+            false
+        );
+        let prep = prepare_title_prompt(
+            &json!([
+                {"role": "user", "content": "对比 Rust 与 Go 并发"},
+                {"role": "assistant", "content": "核心区别如下"}
+            ]),
+            Some("zh"),
+            &langs,
+        );
+        assert_eq!(prep["has_user"], true);
+        assert_eq!(prep["has_assistant"], true);
+        assert_eq!(prep["source_has_chinese"], true);
+
+        let eval_bad = evaluate_title_output("Hi", "length", 10, 8);
+        assert_eq!(eval_bad["suspicious_reasons"].as_array().unwrap().len(), 2);
+        let eval_empty = evaluate_title_output("   ", "stop", 1, 0);
+        assert_eq!(
+            eval_empty["suspicious_reasons"],
+            json!(["cleaned title is empty"])
+        );
+        let eval_ok = evaluate_title_output("Fix CORS error in login", "stop", 5, 0);
+        assert_eq!(eval_ok["suspicious_reasons"], json!([]));
     }
 }

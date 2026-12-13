@@ -60,3 +60,77 @@ pub fn owned_mirror_request(owner: u64, operation: &str, payload: &Map<String, V
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ui_languages_loads_non_empty_codes_including_english() {
+        let codes = ui_languages();
+        assert!(!codes.is_empty());
+        assert!(codes.contains("en"));
+        assert!(!codes.contains(""));
+    }
+
+    #[test]
+    fn owned_mirror_request_authorizes_exact_owner_and_valid_language_writes() {
+        let lang = ui_languages().iter().next().unwrap().clone();
+        let get_payload = json!({
+            "namespace": UI_LANGUAGE_NAMESPACE,
+            "user_id": 7,
+            "key": "7",
+            "tenant_id": ""
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(owned_mirror_request(7, "record.get", &get_payload));
+        assert!(!owned_mirror_request(8, "record.get", &get_payload));
+        assert!(!owned_mirror_request(7, "record.delete", &get_payload));
+
+        let mut foreign_tenant = get_payload.clone();
+        foreign_tenant.insert("tenant_id".into(), json!("tenant-1"));
+        assert!(!owned_mirror_request(7, "record.get", &foreign_tenant));
+
+        let mut wrong_key = get_payload.clone();
+        wrong_key.insert("key".into(), json!("8"));
+        assert!(!owned_mirror_request(7, "record.get", &wrong_key));
+
+        let mut wrong_ns = get_payload.clone();
+        wrong_ns.insert("namespace".into(), json!("other.ns"));
+        assert!(!owned_mirror_request(7, "record.get", &wrong_ns));
+
+        let put_payload = json!({
+            "namespace": UI_LANGUAGE_NAMESPACE,
+            "user_id": 7,
+            "key": "7",
+            "expected_version": 0,
+            "value": { "owner": 7, "language": lang }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(owned_mirror_request(7, "record.put", &put_payload));
+
+        let mut negative_ver = put_payload.clone();
+        negative_ver.insert("expected_version".into(), json!(-1));
+        assert!(!owned_mirror_request(7, "record.put", &negative_ver));
+
+        let mut unknown_lang = put_payload.clone();
+        unknown_lang.insert("value".into(), json!({ "owner": 7, "language": "xx-NOPE" }));
+        assert!(!owned_mirror_request(7, "record.put", &unknown_lang));
+
+        let mut extra_field = put_payload.clone();
+        extra_field.insert(
+            "value".into(),
+            json!({ "owner": 7, "language": lang, "extra": true }),
+        );
+        assert!(!owned_mirror_request(7, "record.put", &extra_field));
+
+        let mut mismatched_owner = put_payload;
+        mismatched_owner.insert("value".into(), json!({ "owner": 9, "language": lang }));
+        assert!(!owned_mirror_request(7, "record.put", &mismatched_owner));
+    }
+}

@@ -171,3 +171,142 @@ impl Admission {
         Some(identity)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::hash::{Hash, Hasher};
+
+    use super::*;
+
+    fn test_digest(bytes: &[u8]) -> String {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut h);
+        format!("{:016x}", h.finish())
+    }
+
+    fn sample_run() -> Value {
+        json!({
+            "contract": "tofu.automation-run/v1",
+            "ownerId": 7,
+            "tenantId": null,
+            "cancelCommand": null,
+            "jobId": "job-1",
+            "status": "running",
+            "deadlineAt": 2000.0,
+            "fence": {"jobId": "job-1", "workerId": "w-1", "token": 4},
+            "principal": {"scopes": ["conversation.execute"]},
+            "snapshot": {
+                "steps": [{"id": "s1", "action": ACTION}]
+            },
+            "steps": {
+                "s1": {
+                    "status": "dispatching",
+                    "output": null,
+                    "effectKey": "run-1:s1",
+                    "arguments": {
+                        "definitionId": "flow-def-1",
+                        "inputs": {"b": 2, "a": 1},
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn definition_digest_and_identity_are_order_independent_and_match_result_turns() {
+        let d1 = definition_digest(&json!({"b": 2, "a": 1}), test_digest);
+        let d2 = definition_digest(&json!({"a": 1, "b": 2}), test_digest);
+        assert_eq!(d1, d2);
+
+        let run = sample_run();
+        let id = identity("rk-1", &run, "s1", test_digest).expect("valid identity");
+        assert_eq!(id.definition_id, "flow-def-1");
+        assert_eq!(id.input, r#"{"a":1,"b":2}"#);
+        assert!(id.run_id.starts_with(RUN_PREFIX));
+        assert!(id.conversation_id.starts_with(RUN_PREFIX));
+        assert_ne!(id.run_id, id.conversation_id);
+
+        assert!(targets_reserved_identity(
+            json!({"run_id": id.run_id}).as_object().unwrap()
+        ));
+        assert!(targets_reserved_identity(
+            json!({"created_by": id.run_id}).as_object().unwrap()
+        ));
+        assert!(!targets_reserved_identity(
+            json!({"run_id": "ordinary-run"}).as_object().unwrap()
+        ));
+
+        let row = json!({
+            "id": id.run_id,
+            "created_by": id.run_id,
+            "orch_id": "flow-def-1",
+            "input": id.input,
+        });
+        assert!(id.matches_run(&row));
+
+        let ok_turn = id.result_turn("Summary", None);
+        assert_eq!(ok_turn.status, "completed");
+        assert_eq!(ok_turn.projection["content"], "Summary");
+        assert_eq!(ok_turn.id, format!("{}:result", id.run_id));
+
+        let err_turn = id.result_turn("", Some("Step failed"));
+        assert_eq!(err_turn.status, "failed");
+        assert_eq!(err_turn.projection["content"], "Step failed");
+    }
+
+    #[test]
+    fn admission_authorize_verifies_fence_deadline_scopes_and_forbidden_payload_keys() {
+        let run = sample_run();
+        let id = identity("rk-1", &run, "s1", test_digest).unwrap();
+        let admission = Admission {
+            run_key: "rk-1".into(),
+            step_id: "s1".into(),
+            definition_digest: "dig".into(),
+            claim: QueueClaim {
+                worker_id: "w-1".into(),
+                fencing_token: 4,
+            },
+        };
+        let payload = json!({
+            "completed_control_flow": {"ok": true},
+            "run_id": id.run_id,
+            "created_by": id.run_id,
+            "orch_id": id.definition_id,
+            "input": id.input,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let authorized = admission
+            .authorize(&run, 7, "", 1_500_000, &payload, test_digest)
+            .expect("valid admission succeeds");
+        assert_eq!(authorized.run_id, id.run_id);
+
+        // Past deadline, wrong owner, cancelled run, missing scope, or forbidden field rejected.
+        assert!(admission
+            .authorize(&run, 7, "", 2_000_000, &payload, test_digest)
+            .is_none());
+        assert!(admission
+            .authorize(&run, 8, "", 1_500_000, &payload, test_digest)
+            .is_none());
+
+        let mut cancelled = run.clone();
+        cancelled["cancelCommand"] = json!("stop-1");
+        assert!(admission
+            .authorize(&cancelled, 7, "", 1_500_000, &payload, test_digest)
+            .is_none());
+
+        let mut no_scope = run.clone();
+        no_scope["principal"]["scopes"] = json!(["chat.read"]);
+        assert!(admission
+            .authorize(&no_scope, 7, "", 1_500_000, &payload, test_digest)
+            .is_none());
+
+        let mut forbidden = payload;
+        forbidden.insert("definition".into(), json!({}));
+        assert!(admission
+            .authorize(&run, 7, "", 1_500_000, &forbidden, test_digest)
+            .is_none());
+    }
+}

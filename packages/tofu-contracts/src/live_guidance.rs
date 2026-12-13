@@ -105,7 +105,11 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("tenantId");
-        assert!(parse(command).is_err());
+        let missing_err = parse(command).unwrap_err().to_string();
+        assert!(
+            missing_err.contains("missing field `tenantId`"),
+            "unexpected error: {missing_err}"
+        );
     }
 
     #[test]

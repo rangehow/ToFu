@@ -109,3 +109,214 @@ pub fn read_connection_file_for_owner(
         .map(std::path::PathBuf::from);
     Ok(config)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn write_json(dir: &Path, name: &str, body: &Value) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, serde_json::to_string_pretty(body).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn parses_valid_tofudb_sqlite_and_postgres_connection_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hex = "0123456789abcdef".repeat(4);
+
+        // TofuDB with hex token, aliases, unixSocket, IPv6 loopback.
+        let tofudb_path = write_json(
+            dir.path(),
+            "tofudb.json",
+            &json!({
+                "host": "::1",
+                "port": 15432,
+                "protocol": "storage.v2",
+                "ownerId": 42,
+                "tenantId": 9,
+                "token_hex": hex,
+                "unixSocket": "  /tmp/tofu.sock  "
+            }),
+        );
+        let cfg = read_connection_file(&tofudb_path).expect("valid tofudb config");
+        assert_eq!(cfg.backend, StorageBackend::TofuDb);
+        assert_eq!(cfg.host, "::1");
+        assert_eq!(cfg.port, 15432);
+        assert_eq!(cfg.owner_id, 42);
+        assert_eq!(cfg.tenant_id, Some(9));
+        assert_eq!(cfg.secret.len(), 32);
+        assert_eq!(cfg.secret[0], 0x01);
+        assert_eq!(cfg.secret[1], 0x23);
+        assert_eq!(cfg.unix_socket, Some(PathBuf::from("/tmp/tofu.sock")));
+
+        // Legacy TofuDB document without owner_user_id accepts expected_owner fallback.
+        let legacy_path = write_json(
+            dir.path(),
+            "legacy.json",
+            &json!({
+                "port": 15433,
+                "protocol": 2,
+                "authToken": "raw-secret-token-of-at-least-32-bytes"
+            }),
+        );
+        let legacy =
+            read_connection_file_for_owner(&legacy_path, Some(77)).expect("legacy fallback");
+        assert_eq!(legacy.host, "127.0.0.1");
+        assert_eq!(legacy.owner_id, 77);
+        assert_eq!(legacy.tenant_id, None);
+        assert_eq!(legacy.secret, b"raw-secret-token-of-at-least-32-bytes");
+
+        // SQLite and Postgres require the SQL sidecar protocol.
+        for (backend_name, expected_backend) in [
+            ("sqlite", StorageBackend::Sqlite),
+            ("postgres", StorageBackend::Postgres),
+        ] {
+            let path = write_json(
+                dir.path(),
+                &format!("{backend_name}.json"),
+                &json!({
+                    "host": "localhost",
+                    "port": 15500,
+                    "backend": backend_name,
+                    "protocol": crate::sql_session::protocol(),
+                    "owner_user_id": 5,
+                    "tenant_id": null,
+                    "token": "0123456789abcdef0123456789abcdef",
+                    "unix_socket": ""
+                }),
+            );
+            let parsed = read_connection_file(&path).expect("sql config");
+            assert_eq!(parsed.backend, expected_backend);
+            assert_eq!(parsed.owner_id, 5);
+            assert_eq!(parsed.tenant_id, None);
+            assert_eq!(parsed.unix_socket, None);
+        }
+    }
+
+    #[test]
+    fn refuses_missing_malformed_and_semantically_invalid_connection_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let missing_err = read_connection_file(&dir.path().join("nope.json")).unwrap_err();
+        assert!(
+            missing_err.starts_with("failed reading storage config "),
+            "{missing_err}"
+        );
+
+        let bad_json = dir.path().join("corrupt.json");
+        fs::write(&bad_json, "{not-valid-json").unwrap();
+        let json_err = read_connection_file(&bad_json).unwrap_err();
+        assert!(
+            json_err.starts_with("invalid storage config JSON:"),
+            "{json_err}"
+        );
+
+        let cases: Vec<(&str, Value, Option<u64>, &str)> = vec![
+            (
+                "non_loopback",
+                json!({"host": "192.168.1.5", "port": 1000, "owner_user_id": 1, "token": "abc"}),
+                None,
+                "storage config host must be loopback, got \"192.168.1.5\"",
+            ),
+            (
+                "zero_port",
+                json!({"port": 0, "owner_user_id": 1, "token": "abc"}),
+                None,
+                "storage config requires positive port",
+            ),
+            (
+                "overflow_port",
+                json!({"port": 70000, "owner_user_id": 1, "token": "abc"}),
+                None,
+                "storage config requires positive port",
+            ),
+            (
+                "owner_mismatch",
+                json!({"port": 1000, "owner_user_id": 2, "token": "abc"}),
+                Some(1),
+                "storage config owner does not match the configured owner",
+            ),
+            (
+                "protocol_mismatch",
+                json!({"port": 1000, "backend": "sqlite", "protocol": "storage.v2", "owner_user_id": 1, "token": "abc"}),
+                None,
+                "storage config backend and wire protocol do not match",
+            ),
+            (
+                "sqlite_missing_owner_even_with_expected",
+                json!({"port": 1000, "backend": "sqlite", "protocol": crate::sql_session::protocol(), "token": "abc"}),
+                Some(1),
+                "storage config requires positive owner_user_id/ownerId",
+            ),
+            (
+                "zero_tenant",
+                json!({"port": 1000, "owner_user_id": 1, "tenant_id": 0, "token": "abc"}),
+                None,
+                "storage config requires a positive tenant ID",
+            ),
+            (
+                "missing_token",
+                json!({"port": 1000, "owner_user_id": 1}),
+                None,
+                "storage config requires token, authToken, or token_hex",
+            ),
+            (
+                "odd_hex",
+                json!({"port": 1000, "owner_user_id": 1, "token_hex": "abc"}),
+                None,
+                "token_hex must be non-empty even-length hex",
+            ),
+            (
+                "empty_hex",
+                json!({"port": 1000, "owner_user_id": 1, "token_hex": ""}),
+                None,
+                "token_hex must be non-empty even-length hex",
+            ),
+            (
+                "bad_hex_digit",
+                json!({"port": 1000, "owner_user_id": 1, "token_hex": "zzzz"}),
+                None,
+                "invalid hex digit in token_hex",
+            ),
+        ];
+
+        for (name, body, expected_owner, expected_err) in cases {
+            let path = write_json(dir.path(), &format!("{name}.json"), &body);
+            let err = read_connection_file_for_owner(&path, expected_owner).unwrap_err();
+            assert_eq!(err, expected_err, "case {name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_unreadable_permission_connection_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root bypasses mode 0o000 read checks on Unix.
+        let uid = std::fs::metadata("/proc/self")
+            .ok()
+            .map(|m| std::os::unix::fs::MetadataExt::uid(&m));
+        if uid == Some(0) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_json(
+            dir.path(),
+            "locked.json",
+            &json!({"port": 1000, "owner_user_id": 1, "token": "abc"}),
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let err = read_connection_file(&path).unwrap_err();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            err.starts_with("failed reading storage config "),
+            "expected permission failure, got: {err}"
+        );
+    }
+}

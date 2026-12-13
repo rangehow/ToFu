@@ -9,6 +9,7 @@ function makeProps(overrides: Partial<WorldEmptyProps> = {}): WorldEmptyProps {
     loadFailed: false,
     activating: false,
     title: '你的办公室',
+    subtitle: '数据不出本地，在微信 / 企微 / 飞书随时派活，交付物逐项可溯源。',
     classicLabel: '对话',
     retryLabel: '重试',
     activateLabel: '激活办公室',
@@ -46,6 +47,7 @@ describe('WorldEmptySurface', () => {
 
       handle.update(makeProps({ visible: true, loadFailed: false }));
       expect(host.hidden).toBe(false);
+      expect(host.querySelector('[data-part="subtitle"]')?.textContent).toContain('数据不出本地');
       expect(host.querySelector<HTMLElement>('.w-empty-actions')!.hidden).toBe(false);
       expect(host.querySelector<HTMLButtonElement>('[data-office-discovery-retry]')!.hidden).toBe(true);
 
@@ -66,6 +68,7 @@ describe('WorldEmptySurface', () => {
         }),
       );
       expect(host.textContent).toContain('办公室暂不可读');
+      expect(host.querySelector('[data-part="subtitle"]')).toBeNull();
       expect(host.querySelector('[data-office-activate]')).toBeNull();
       host.querySelector<HTMLButtonElement>('[data-world-enter-chat]')!.click();
       expect(onClassic).toHaveBeenCalledTimes(2);

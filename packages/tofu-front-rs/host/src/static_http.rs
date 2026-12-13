@@ -12,15 +12,17 @@
 //! is known instead of buffering the file.
 
 use bytes::Bytes;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use http::header::{
-    HeaderValue, ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_LENGTH,
-    CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED,
-    RANGE,
+    HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL,
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE,
+    IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED, RANGE, VARY,
 };
 use http::{HeaderMap, Method, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use std::collections::HashMap;
-use std::io::{ErrorKind, SeekFrom};
+use std::io::{ErrorKind, SeekFrom, Write};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
@@ -49,6 +51,108 @@ struct ValidatorKey {
 fn validator_cache() -> &'static Mutex<HashMap<ValidatorKey, u32>> {
     static CACHE: OnceLock<Mutex<HashMap<ValidatorKey, u32>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Exact-invalidation cache for gzip-compressed static representations keyed
+/// by `(dev, ino, size, modified)`. Stores `Some(bytes)` only when gzip
+/// strictly shrinks the payload, and `None` when raw bytes are already smaller
+/// or equal (zero arbitrary size thresholds).
+fn gzip_cache() -> &'static Mutex<HashMap<ValidatorKey, Option<Bytes>>> {
+    static CACHE: OnceLock<Mutex<HashMap<ValidatorKey, Option<Bytes>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_gzip(key: Option<ValidatorKey>) -> Option<Option<Bytes>> {
+    let key = key?;
+    let guard = gzip_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.get(&key).cloned()
+}
+
+fn store_gzip(key: Option<ValidatorKey>, compressed: Option<Bytes>) {
+    let Some(key) = key else { return };
+    let mut guard = gzip_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(key, compressed);
+}
+
+/// RFC 9110 §12.5.3 `Accept-Encoding` negotiation for `gzip` / `x-gzip`.
+/// Respects explicit `q=0` refusals and wildcard `*` fallbacks.
+pub fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let mut explicit_gzip: Option<f32> = None;
+    let mut wildcard: Option<f32> = None;
+    for header in headers.get_all(ACCEPT_ENCODING) {
+        let Ok(raw) = header.to_str() else { continue };
+        for item in raw.split(',') {
+            let mut parts = item.split(';');
+            let Some(coding) = parts.next().map(str::trim) else {
+                continue;
+            };
+            if coding.is_empty() {
+                continue;
+            }
+            let mut q = 1.0_f32;
+            for param in parts {
+                let param = param.trim();
+                if let Some(val) = param
+                    .strip_prefix("q=")
+                    .or_else(|| param.strip_prefix("Q="))
+                {
+                    if let Ok(parsed) = val.trim().parse::<f32>() {
+                        q = parsed;
+                    }
+                }
+            }
+            if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                explicit_gzip = Some(explicit_gzip.map_or(q, |prev| prev.max(q)));
+            } else if coding == "*" {
+                wildcard = Some(wildcard.map_or(q, |prev| prev.max(q)));
+            }
+        }
+    }
+    match explicit_gzip {
+        Some(q) => q > 0.0,
+        None => wildcard.is_some_and(|q| q > 0.0),
+    }
+}
+
+/// True for text/structured wire media types that benefit from HTTP gzip
+/// content-coding (never re-compresses WOFF2 fonts, images, video, or archives).
+pub fn is_compressible_content_type(ct: &HeaderValue) -> bool {
+    let Ok(raw) = ct.to_str() else {
+        return false;
+    };
+    let mime = raw.split(';').next().unwrap_or("").trim();
+    mime.len() >= 5 && mime[..5].eq_ignore_ascii_case("text/")
+        || mime.eq_ignore_ascii_case("application/javascript")
+        || mime.eq_ignore_ascii_case("application/json")
+        || mime.eq_ignore_ascii_case("application/problem+json")
+        || mime.eq_ignore_ascii_case("application/manifest+json")
+        || mime.eq_ignore_ascii_case("image/svg+xml")
+        || mime.eq_ignore_ascii_case("application/xml")
+}
+
+/// Compress `raw` with fast RFC 1952 gzip, returning `Some(bytes)` strictly
+/// when compression reduces wire length (`compressed.len() < raw.len()`).
+pub fn gzip_if_smaller(raw: &[u8]) -> Option<Bytes> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut encoder = GzEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::fast());
+    encoder.write_all(raw).ok()?;
+    let compressed = encoder.finish().ok()?;
+    if compressed.len() < raw.len() {
+        Some(Bytes::from(compressed))
+    } else {
+        None
+    }
+}
+
+/// Strong quoted ETag for the gzipped representation (RFC 9110 §8.8.3.3).
+pub fn format_gzip_etag(mtime_secs: i64, size: u64, checksum: u32) -> String {
+    format!("\"{mtime_secs}-{size}-{checksum}-gz\"")
 }
 
 #[cfg(unix)]
@@ -556,14 +660,45 @@ pub(crate) async fn serve_open_file_result(
     };
 
     let etag = format_etag(mtime_secs, total, checksum);
+    let compressible = options
+        .content_type
+        .as_ref()
+        .is_some_and(is_compressible_content_type);
+    let want_gzip = !has_range && compressible && accepts_gzip(request_headers);
+    let gz_etag = if want_gzip {
+        Some(format_gzip_etag(mtime_secs, total, checksum))
+    } else {
+        None
+    };
 
     // Conditional evaluation (RFC 9110 §13.2.2): If-None-Match supersedes If-Modified-Since.
     if request_headers.contains_key(IF_NONE_MATCH) {
+        if let Some(ref g_tag) = gz_etag {
+            if if_none_match_matches(request_headers, g_tag) {
+                return Ok(not_modified_response(
+                    g_tag,
+                    &last_modified,
+                    &options,
+                    compressible,
+                ));
+            }
+        }
         if if_none_match_matches(request_headers, &etag) {
-            return Ok(not_modified_response(&etag, &last_modified, &options));
+            return Ok(not_modified_response(
+                &etag,
+                &last_modified,
+                &options,
+                compressible,
+            ));
         }
     } else if !has_range && if_modified_since_not_modified(request_headers, mtime_secs) {
-        return Ok(not_modified_response(&etag, &last_modified, &options));
+        let tag = gz_etag.as_deref().unwrap_or(&etag);
+        return Ok(not_modified_response(
+            tag,
+            &last_modified,
+            &options,
+            compressible,
+        ));
     }
 
     // Single byte-range evaluation (RFC 9110 §14.1 & packages/tofu-front-rs/host/src/static_http.rs).
@@ -601,6 +736,44 @@ pub(crate) async fn serve_open_file_result(
         }
     }
 
+    // Gzipped full 200 OK representation for compressible non-range requests
+    // when the client negotiates gzip and compression strictly shrinks the body.
+    if want_gzip {
+        let compressed = match cached_gzip(key) {
+            Some(entry) => entry,
+            None => {
+                let raw = if let Some(ref bytes) = preloaded_body {
+                    bytes.clone()
+                } else {
+                    if handle.seek(SeekFrom::Start(0)).await.is_err() {
+                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                    let mut buf = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
+                    if handle.read_to_end(&mut buf).await.is_err() {
+                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                    Bytes::from(buf)
+                };
+                let entry = gzip_if_smaller(&raw);
+                store_gzip(key, entry.clone());
+                entry
+            }
+        };
+        if let Some(gz_bytes) = compressed {
+            let gz_len = gz_bytes.len() as u64;
+            let body = if *method == Method::HEAD {
+                full_body(Bytes::new())
+            } else {
+                full_body(gz_bytes)
+            };
+            let tag = gz_etag.as_deref().unwrap_or(&etag);
+            let mut resp = ok_response(body, gz_len, tag, &last_modified, &options, true);
+            resp.headers_mut()
+                .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            return Ok(resp);
+        }
+    }
+
     // Full 200 OK response. When the body was not preloaded on the hashing
     // pass (or served from the validator cache), stream the file from disk
     // instead of buffering it whole in memory.
@@ -615,11 +788,18 @@ pub(crate) async fn serve_open_file_result(
         file_stream_body(handle, total)
     };
 
-    Ok(ok_response(body, total, &etag, &last_modified, &options))
+    Ok(ok_response(
+        body,
+        total,
+        &etag,
+        &last_modified,
+        &options,
+        compressible,
+    ))
 }
 
 /// Serve in-memory static bytes (e.g., embedded favicon SVG) with deterministic
-/// `ETag` and `If-None-Match` -> `304` support.
+/// `ETag`, `If-None-Match` -> `304`, and optional `gzip` negotiation.
 pub fn serve_bytes(
     method: &Method,
     request_headers: &HeaderMap,
@@ -627,18 +807,41 @@ pub fn serve_bytes(
     options: StaticOptions,
 ) -> Response<BoxBody> {
     let total = bytes.len() as u64;
-    let etag = format_etag(0, total, adler32(&bytes));
-    if request_headers.contains_key(IF_NONE_MATCH) && if_none_match_matches(request_headers, &etag)
+    let checksum = adler32(&bytes);
+    let etag = format_etag(0, total, checksum);
+    let compressible = options
+        .content_type
+        .as_ref()
+        .is_some_and(is_compressible_content_type);
+    let gz_bytes = if compressible && accepts_gzip(request_headers) {
+        gzip_if_smaller(&bytes)
+    } else {
+        None
+    };
+    let active_etag = if gz_bytes.is_some() {
+        format_gzip_etag(0, total, checksum)
+    } else {
+        etag.clone()
+    };
+
+    if request_headers.contains_key(IF_NONE_MATCH)
+        && (if_none_match_matches(request_headers, &active_etag)
+            || if_none_match_matches(request_headers, &etag))
     {
         let mut response = Response::new(full_body(Bytes::new()));
         *response.status_mut() = StatusCode::NOT_MODIFIED;
-        if let Ok(value) = HeaderValue::from_str(&etag) {
+        if let Ok(value) = HeaderValue::from_str(&active_etag) {
             response.headers_mut().insert(ETAG, value);
         }
         response.headers_mut().insert(
             CACHE_CONTROL,
             HeaderValue::from_static(options.cache_control),
         );
+        if compressible {
+            response
+                .headers_mut()
+                .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
         if options.is_font {
             response
                 .headers_mut()
@@ -647,16 +850,21 @@ pub fn serve_bytes(
         return response;
     }
 
+    let (wire_bytes, is_gzip) = match gz_bytes {
+        Some(gz) => (gz, true),
+        None => (bytes, false),
+    };
+    let wire_len = wire_bytes.len() as u64;
     let body = if *method == Method::HEAD {
         Bytes::new()
     } else {
-        bytes
+        wire_bytes
     };
     let mut response = Response::new(full_body(body));
     *response.status_mut() = StatusCode::OK;
     response
         .headers_mut()
-        .insert(CONTENT_LENGTH, HeaderValue::from(total));
+        .insert(CONTENT_LENGTH, HeaderValue::from(wire_len));
     if let Some(content_type_header) = options.content_type {
         response
             .headers_mut()
@@ -666,7 +874,17 @@ pub fn serve_bytes(
         CACHE_CONTROL,
         HeaderValue::from_static(options.cache_control),
     );
-    if let Ok(value) = HeaderValue::from_str(&etag) {
+    if is_gzip {
+        response
+            .headers_mut()
+            .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    if compressible {
+        response
+            .headers_mut()
+            .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    if let Ok(value) = HeaderValue::from_str(&active_etag) {
         response.headers_mut().insert(ETAG, value);
     }
     if options.advertise_accept_ranges {
@@ -688,6 +906,7 @@ fn ok_response(
     etag: &str,
     last_modified: &str,
     options: &StaticOptions,
+    vary_encoding: bool,
 ) -> Response<BoxBody> {
     let mut response = Response::new(body);
     *response.status_mut() = StatusCode::OK;
@@ -703,6 +922,11 @@ fn ok_response(
         CACHE_CONTROL,
         HeaderValue::from_static(options.cache_control),
     );
+    if vary_encoding {
+        response
+            .headers_mut()
+            .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
     if let Ok(value) = HeaderValue::from_str(etag) {
         response.headers_mut().insert(ETAG, value);
     }
@@ -726,6 +950,7 @@ fn not_modified_response(
     etag: &str,
     last_modified: &str,
     options: &StaticOptions,
+    vary_encoding: bool,
 ) -> Response<BoxBody> {
     let mut response = Response::new(full_body(Bytes::new()));
     *response.status_mut() = StatusCode::NOT_MODIFIED;
@@ -733,6 +958,11 @@ fn not_modified_response(
         CACHE_CONTROL,
         HeaderValue::from_static(options.cache_control),
     );
+    if vary_encoding {
+        response
+            .headers_mut()
+            .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
     if let Ok(value) = HeaderValue::from_str(etag) {
         response.headers_mut().insert(ETAG, value);
     }

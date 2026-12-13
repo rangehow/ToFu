@@ -7328,6 +7328,7 @@
   "world.empty.activating": "正在启动…",
   "world.empty.openPaper": "论文与科研工坊",
   "world.empty.connectSubs": "连接 AI 订阅",
+  "world.empty.subtitle": "数据不出本地，在微信 / 企微 / 飞书随时派活，交付物逐项可溯源。",
   "welcome.studio.deliverableTitle": "一键交付工坊",
   "welcome.studio.deliverablePrompt": "请帮我启动一份可验证交付物（顶会论文审稿与引文核查 / Morph 演示 PPT / 动画讲解视频 / 深度研报）：\n主题与目标：",
   "settings.tabEdition": "版本与授权",

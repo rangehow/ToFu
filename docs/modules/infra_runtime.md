@@ -842,6 +842,66 @@ slot stays live and explicitly unverified. Legacy `tofu.deploy-receipt/v1`
 receipts stay readable; one that published a manager reads as
 `unverified`/`manager-activation-unrecorded`, because that schema never asked.
 
+## The serving image names itself
+
+A digest says *some bytes*; a receipt describes *the bytes a deploy published*.
+`managerActive` was a measurement taken once, at deploy time, and every reader
+repeated it forever — so on 2026-12-13 the receipt of slot `14197e8d…` read
+`manager 16c76f0170c3 executing as pid 3683` while pid 3683 executed
+`target/debug/tofu-manager` (17.8 MB, sha `91adbd01…`), and `16c76f01…` was
+`target/release/tofu-manager` on disk. No external prover could have corrected
+that record either: `/proc/3683/exe` is EACCES to every reader that is not that
+process's parent (`manager_activation.sh` reports `procExeUnreadable: EACCES`
+on exactly this host).
+
+The mechanism is the reload ladder. `manager_reload_candidates()`
+(`packages/tofu-manager/src/http.rs`) lists the published `manager-current`, the
+workspace release build, and **`target/debug/tofu-manager`**;
+`Server::reload_candidate_executable()` picks the first candidate whose
+`source-fingerprint` equals the requested generation. A `/reload` for a source
+generation that only the debug build had compiled re-execs the supervisor out of
+`target/debug/`, and `execve` preserves the pid, so `ps`/`cmdline` keep showing
+the original launch (kernel start time) while the mapped image is the debug
+build. That is why a unit whose `ExecStart` names `target/release/tofu-manager`
+can end up with a debug image under its Main PID.
+
+So the manager reports on itself, and every reader compares that:
+
+| surface | field | says |
+| --- | --- | --- |
+| `/health` | `executable` | `path`, `sha256` (of `/proc/self/exe`), `profile` (`debug`/`release`), `flavour` (`dev-host`/`published-release`), `pathClass`, `published`, `mtime`, `size`, `pid` — measured once at startup and cached (`self_image::SelfImage::current`), so it describes the image that is executing, not the file that now sits at its path |
+| `/status` | `releaseVerification.serving` | the same object; `servingRelation`, `servingPathSwap`, `publishedManagerPath` and `trust` (see below) |
+| `deploy_receipt.sh show` | `serving`, `servingRelation` | the same, re-measured by asking `${SUPERVISOR_URL}/health` — the one component that can name the image it executes |
+| `manager_activation.sh measure` | `servingImage` | the same, with `known: false` (digest only) for a manager built before the field existed |
+
+Both readers decide one `ServingRelation`, in the same order, with the same
+words:
+
+| relation | verdict | why |
+| --- | --- | --- |
+| `aligned` (published path, published digest) | unchanged | an honest host is not punished |
+| `same-bytes-other-path` | unchanged, plus `servingPathSwap` and "not from the published path" | the published bytes serve; the path moved |
+| `debug-build` | **`dev-host`** / `serving-debug-binary`, outranking every per-deploy detail | a development build is never a released artefact, whatever its digest claims |
+| `not-published` | `unverified` / `serving-artefact-not-published` | the record names bytes that are not serving |
+| `unmeasured` (asked, no digest) | `unverified` / `serving-artefact-unmeasured` | a failed measurement may not fall back to the record |
+
+`dev-host` is a labelled state, not a lie: `show` prints `LIVE ON A DEV HOST,
+NOT VERIFIED (serving-debug-binary)`, names the path/profile/digest/mtime/pid
+that serves, and exits `3`; the manager's `/status` projects `trusted: false`
+and logs the same warning at startup. The reader reports what it *measured* or
+what it *recorded*, never the one as the other: without a measurement the line
+says `recorded executing as pid 3683 at … (recorded at deploy time, not
+re-measured since)`, and the retry rule stops answering "nothing to retry — the
+release is verified" while a dev host serves.
+
+Scope: `show` measures only when it is asked about this project's own release
+tree, or when the caller names a supervisor (`--serving off|live|auto`), so a
+fixture tree in a test reads exactly as the Rust reader does and no test
+measures the developer's machine. A spawned manager (`--source-root` at a temp
+dir, `TOFU_SUPERVISOR_PORT` on a free port) is how
+`packages/tofu-manager/tests/serving_artefact_honesty.rs` proves the debug case
+with a real `/health` self-report.
+
 ## Writable path selection
 
 `tofu-manager/src/datapaths.rs` owns runtime data and log base policy. The

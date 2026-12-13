@@ -47,6 +47,7 @@ pub mod resource_policy;
 pub mod restart_preparation;
 pub mod runtime_binaries;
 pub mod scratch_retention;
+pub mod self_image;
 pub mod server_binary;
 mod source_identity;
 pub mod timing;

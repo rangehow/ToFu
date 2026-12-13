@@ -74,8 +74,22 @@
 //! [`canonical_history_entry`] is reproduced byte for byte by
 //! `scripts/deploy_receipt.sh` (its `canonicalJson`/`entrySha256`), or the chain
 //! would break across the two writers.
+//!
+//! A receipt describes PUBLISHED bytes. It cannot, by itself, name the process
+//! serving them: `managerActive` is a measurement frozen at deploy time, and the
+//! supervisor can re-exec into a different image long after it was taken. That
+//! exact lie was live on this host on 2026-12-13 — the receipt said the
+//! published manager `16c76f01` was "executing as pid 3683" while pid 3683 ran
+//! `target/debug/tofu-manager`. [`evaluate_with`] therefore takes the reader's
+//! own measurement of the serving image ([`SelfImage`]) and refuses to call the
+//! receipt `verified` while a debug build or other bytes serve; a debug build
+//! gets the labelled [`Trust::DevHost`] state instead of a false `verified`.
+//! [`evaluate`] without a measurement is the tree-only reader (it says what the
+//! receipt recorded, and labels a stored activation as recorded, not live), so
+//! `scripts/deploy_receipt.sh show` stays comparable with it.
 
 use crate::json::{read_object, Object, ObjectExt};
+use crate::self_image::SelfImage;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -120,6 +134,15 @@ pub const REASON_REVISION_MISMATCH: &str = "revision-mismatch";
 /// The receipt names a published manager that is not proven to be the image
 /// the running supervisor executes.
 pub const REASON_MANAGER_NOT_ACTIVE: &str = "manager-not-active";
+/// A DEBUG build is serving this release. Whatever the receipt says about
+/// published bytes, the process serving them is a development build: the host
+/// is a `dev-host`, not a verified release host.
+pub const REASON_SERVING_DEBUG_BINARY: &str = "serving-debug-binary";
+/// The serving image is not the published manager's bytes.
+pub const REASON_SERVING_NOT_PUBLISHED: &str = "serving-artefact-not-published";
+/// The receipt published a manager and nothing measured the serving image, so
+/// "it is executing" is a claim nobody made.
+pub const REASON_SERVING_UNMEASURED: &str = "serving-artefact-unmeasured";
 /// A legacy `v1` receipt that published a manager: activation was never asked.
 pub const REASON_MANAGER_UNRECORDED: &str = "manager-activation-unrecorded";
 /// A `history` entry names a `prevSha256` that is not the hash of the entry
@@ -445,6 +468,11 @@ pub enum Trust {
     /// The slot carries a completed receipt that names this exact slot, the
     /// manifest digest and a passing smoke result.
     Verified,
+    /// The published bytes are described correctly, but the process serving
+    /// them is a development build. A labelled state, not a lie in either
+    /// direction: this is a dev host, and no receipt about it may read
+    /// `verified`.
+    DevHost,
     /// The slot is current but no completed receipt proves it was verified.
     Unverified,
     /// No `data/releases/current` at all: nothing is published.
@@ -455,6 +483,7 @@ impl Trust {
     pub fn as_str(self) -> &'static str {
         match self {
             Trust::Verified => "verified",
+            Trust::DevHost => "dev-host",
             Trust::Unverified => "unverified",
             Trust::Absent => "absent",
         }
@@ -473,6 +502,11 @@ pub struct ReleaseTrust {
     /// The receipt document as found on disk (`{}` when absent/unreadable).
     pub receipt: Object,
     pub manifest: Object,
+    /// The image actually serving this release, when the reader measured it.
+    /// `None` means "not measured by this reader" — never "nothing serves".
+    pub serving: Option<SelfImage>,
+    /// The serving image has the published bytes but not the published path.
+    pub serving_path_swap: bool,
 }
 
 impl ReleaseTrust {
@@ -497,10 +531,120 @@ impl ReleaseTrust {
         !self.receipt.str_of("managerSha256").is_empty()
     }
 
+    /// Where the manager this receipt published lives on disk.
+    ///
+    /// `manager/<sha>/tofu-manager` is the immutable copy; `manager-current` is
+    /// the flip that publishing moves, and it may already name a NEWER manager,
+    /// so it is only a candidate — never an assumption about this receipt.
+    fn published_manager_paths(&self) -> Vec<PathBuf> {
+        let published = self.receipt.str_of("managerSha256");
+        if published.is_empty() {
+            return Vec::new();
+        }
+        let Some(root) = self.release_dir.parent() else {
+            return Vec::new();
+        };
+        vec![
+            root.join("manager").join(published).join("tofu-manager"),
+            root.join("manager-current").join("tofu-manager"),
+        ]
+    }
+
+    /// How the image this reader measured relates to what the receipt published.
+    pub fn serving_relation(&self) -> ServingRelation {
+        let Some(image) = self.serving.as_ref() else {
+            return ServingRelation::Unmeasured;
+        };
+        if image.sha256.is_empty() {
+            // An image that cannot be hashed cannot be compared: not evidence.
+            return ServingRelation::Unmeasured;
+        }
+        // A debug build is NEVER a verified release, whatever its path or
+        // digest says: a dev-host is a dev-host.
+        if image.is_debug() {
+            return ServingRelation::DebugBuild;
+        }
+        let published = self.receipt.str_of("managerSha256");
+        if published.is_empty() {
+            return ServingRelation::NoManagerPublished;
+        }
+        if image.sha256 != published {
+            return ServingRelation::NotPublished;
+        }
+        let aligned = self
+            .published_manager_paths()
+            .iter()
+            .any(|path| same_path(path, &image.path));
+        if aligned {
+            ServingRelation::Aligned
+        } else {
+            ServingRelation::SameBytesOtherPath
+        }
+    }
+
+    /// The serving image as a clause an operator reads, empty when this reader
+    /// measured nothing. Never says "executing" about bytes nobody measured.
+    fn serving_clause(&self) -> String {
+        let Some(image) = self.serving.as_ref() else {
+            return String::new();
+        };
+        if self.trust == Trust::Absent {
+            return format!(", served by {}", image.clause());
+        }
+        match self.serving_relation() {
+            ServingRelation::Unmeasured => {
+                ", and the serving image could not be measured".to_owned()
+            }
+            ServingRelation::NoManagerPublished => format!(
+                ", served by {} (this deploy published no manager)",
+                image.clause()
+            ),
+            ServingRelation::Aligned => format!(", served by {}", image.clause()),
+            ServingRelation::SameBytesOtherPath => format!(
+                ", served by {} — the published bytes, but not from the published path",
+                image.clause()
+            ),
+            ServingRelation::DebugBuild => format!(
+                " — but the manager serving it is a development build, not the published release: {}",
+                image.clause()
+            ),
+            ServingRelation::NotPublished => format!(
+                " — but the serving image is not the published manager: {}",
+                image.clause()
+            ),
+        }
+    }
+
+    fn short_published_manager(&self) -> String {
+        let published = self.receipt.str_of("managerSha256");
+        if published.is_empty() {
+            "none".to_owned()
+        } else {
+            published.chars().take(12).collect()
+        }
+    }
+
+    fn serving_image_clause(&self) -> String {
+        self.serving
+            .as_ref()
+            .map(SelfImage::clause)
+            .unwrap_or_else(|| "an image nobody measured".to_owned())
+    }
+
     /// The manager activation clause of a one-sentence verdict: empty when the
     /// deploy published no manager, otherwise what was measured.
+    ///
+    /// When this reader measured the serving image itself, the recorded
+    /// activation is redundant (the serving clause says what runs, now) and is
+    /// dropped rather than repeated. Without a measurement it is what the
+    /// receipt RECORDED at deploy time, and it says so: the sentence that read
+    /// "manager 16c76f0170c3 executing as pid 3683" one hour after pid 3683 was
+    /// re-exec'd into a debug build is the exact lie this wording removes.
     fn manager_clause(&self) -> String {
         if !self.publishes_manager() {
+            return String::new();
+        }
+        if self.serving.is_some() {
             return String::new();
         }
         let published: String = self
@@ -527,11 +671,21 @@ impl ReleaseTrust {
         };
         if activation == "active" {
             let pid_clause = if pid > 0 {
-                format!(" as pid {pid}")
+                format!(" executing as pid {pid}")
             } else {
-                String::new()
+                " executing".to_owned()
             };
-            return format!(", manager {published} executing{pid_clause}");
+            let evidence = self.receipt.obj_of("managerEvidence");
+            let measured_at = evidence.str_of("measuredAt");
+            let when = if measured_at.is_empty() {
+                String::new()
+            } else {
+                format!(" at {measured_at}")
+            };
+            return format!(
+                ", manager {published} recorded{pid_clause}{when} (recorded at deploy time, \
+                 not re-measured since)"
+            );
         }
         if running.is_empty() {
             format!(", manager {published} activation '{activation}'")
@@ -545,11 +699,27 @@ impl ReleaseTrust {
     /// One sentence an operator or a log line can carry unchanged.
     pub fn summary(&self) -> String {
         match self.trust {
-            Trust::Absent => {
-                "no published release: data/releases/current does not resolve".to_owned()
-            }
+            Trust::Absent => format!(
+                "no published release: data/releases/current does not resolve{}",
+                self.serving_clause()
+            ),
+            Trust::DevHost => format!(
+                "release {} is LIVE BUT NOT A VERIFIED RELEASE (dev-host: {}): the process serving \
+                 it is a development build — deploy {} published manager {}, and what actually \
+                 serves is {}{}",
+                self.short_slot(),
+                self.reason,
+                if self.deploy_id().is_empty() {
+                    "?".to_owned()
+                } else {
+                    self.deploy_id()
+                },
+                self.short_published_manager(),
+                self.serving_image_clause(),
+                self.manager_clause(),
+            ),
             Trust::Verified => format!(
-                "release {} is VERIFIED (deploy {} finished {}, smoke ok: {}{})",
+                "release {} is VERIFIED (deploy {} finished {}, smoke ok: {}{}{})",
                 self.short_slot(),
                 if self.deploy_id().is_empty() {
                     "?".to_owned()
@@ -564,10 +734,11 @@ impl ReleaseTrust {
                     .filter(|detail| !detail.is_empty())
                     .unwrap_or("ok"),
                 self.manager_clause(),
+                self.serving_clause(),
             ),
             Trust::Unverified => format!(
                 "release {} is LIVE BUT UNVERIFIED ({}): deploy {} last recorded state '{}' at {}, \
-                 finishedAt={}, smoke={}{} — treat it as an unconfirmed publish, not a verified deploy",
+                 finishedAt={}, smoke={}{}{} — treat it as an unconfirmed publish, not a verified deploy",
                 self.short_slot(),
                 self.reason,
                 if self.deploy_id().is_empty() {
@@ -599,13 +770,16 @@ impl ReleaseTrust {
                     _ => "not-recorded".to_owned(),
                 },
                 self.manager_clause(),
+                self.serving_clause(),
             ),
         }
     }
 
-    /// The warning the manager logs when it serves an unverified release.
+    /// The warning the manager logs when it serves an unverified release —
+    /// including the dev-host case, which is the one it was serving while it
+    /// said nothing.
     pub fn warning(&self) -> Option<String> {
-        (!self.verified() && self.trust == Trust::Unverified).then(|| {
+        matches!(self.trust, Trust::Unverified | Trust::DevHost).then(|| {
             format!(
                 "{}; continuing on the live binary, but the deploy is not confirmed",
                 self.summary()
@@ -638,6 +812,17 @@ impl ReleaseTrust {
                 self.receipt.str_of("sourceRevision").to_owned()
             },
             "serverSha256": self.receipt.str_of("serverSha256"),
+            // What is SERVING, as this reader measured it, next to what the
+            // receipt published. `serving` is null when nothing was measured —
+            // never a copy of the recorded activation.
+            "serving": self.serving.as_ref().map(SelfImage::to_json).unwrap_or(Value::Null),
+            "servingRelation": self.serving_relation().as_str(),
+            "servingPathSwap": self.serving_path_swap,
+            "publishedManagerPath": self
+                .published_manager_paths()
+                .first()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             "managerSha256": self.receipt.str_of("managerSha256"),
             "managerRunningSha256": self.receipt.str_of("managerRunningSha256"),
             "managerRunningPid": self.receipt.i64_of("managerRunningPid").unwrap_or(0),
@@ -663,6 +848,55 @@ impl ReleaseTrust {
     }
 }
 
+/// How the measured serving image relates to what a receipt published.
+///
+/// Shared vocabulary with `scripts/deploy_receipt.sh show`, which computes the
+/// same relation from what `/health` says and prints the same words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServingRelation {
+    /// This reader measured no serving image (tree-only reader, or a supervisor
+    /// that answered nothing).
+    Unmeasured,
+    /// The serving image is exactly the published manager, at the published
+    /// path: the receipt describes the artefact that serves.
+    Aligned,
+    /// The published bytes, from another path (a relocated copy). Visible, and
+    /// not a reason to refuse: the bytes provably match.
+    SameBytesOtherPath,
+    /// A development build serves. Never `verified`, whatever else is true.
+    DebugBuild,
+    /// Different bytes serve than the receipt published.
+    NotPublished,
+    /// This deploy published no manager, so nothing was claimed about one.
+    NoManagerPublished,
+}
+
+impl ServingRelation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ServingRelation::Unmeasured => "unmeasured",
+            ServingRelation::Aligned => "aligned",
+            ServingRelation::SameBytesOtherPath => "same-bytes-other-path",
+            ServingRelation::DebugBuild => "debug-build",
+            ServingRelation::NotPublished => "not-published",
+            ServingRelation::NoManagerPublished => "no-manager-published",
+        }
+    }
+}
+
+/// Do these two paths name the same file? Resolution first (symlinked
+/// `manager-current` slots), text comparison when either cannot be resolved.
+fn same_path(left: &Path, right: &str) -> bool {
+    if right.is_empty() {
+        return false;
+    }
+    let right_path = Path::new(right);
+    match (fs::canonicalize(left), fs::canonicalize(right_path)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right_path,
+    }
+}
+
 fn absent(reason: &str) -> ReleaseTrust {
     ReleaseTrust {
         trust: Trust::Absent,
@@ -671,6 +905,8 @@ fn absent(reason: &str) -> ReleaseTrust {
         slot: String::new(),
         receipt: Object::new(),
         manifest: Object::new(),
+        serving: None,
+        serving_path_swap: false,
     }
 }
 
@@ -706,11 +942,27 @@ fn current_slot(root: &Path) -> Option<PathBuf> {
 
 /// Read the deploy receipt of the slot `data/releases/current` points at.
 pub fn evaluate(project: &Path) -> ReleaseTrust {
-    evaluate_root(&project.join(RELEASES_RELATIVE))
+    evaluate_with(project, None)
 }
 
 /// Read the deploy receipt of `current` inside an explicit release root.
 pub fn evaluate_root(root: &Path) -> ReleaseTrust {
+    evaluate_root_with(root, None)
+}
+
+/// Read the receipt AND compare it with the image that is actually serving.
+///
+/// `serving` is the reader's measurement of the process serving this release
+/// (in the manager itself: `Some(crate::self_image::SelfImage::current())`; in
+/// a script: what `/health` said). `None` is the tree-only reader: it repeats
+/// what the receipt recorded, and its manager clause says the measurement was
+/// recorded at deploy time rather than re-measured now.
+pub fn evaluate_with(project: &Path, serving: Option<&SelfImage>) -> ReleaseTrust {
+    evaluate_root_with(&project.join(RELEASES_RELATIVE), serving)
+}
+
+/// [`evaluate_with`] against an explicit release root.
+pub fn evaluate_root_with(root: &Path, serving: Option<&SelfImage>) -> ReleaseTrust {
     let Some(release_dir) = current_slot(root) else {
         return absent(REASON_NO_CURRENT);
     };
@@ -726,6 +978,8 @@ pub fn evaluate_root(root: &Path) -> ReleaseTrust {
         slot,
         receipt: Object::new(),
         manifest,
+        serving: serving.cloned(),
+        serving_path_swap: false,
     };
     let receipt_path = release_dir.join(RECEIPT_FILE);
     match read_json_object(&receipt_path) {
@@ -750,6 +1004,19 @@ pub fn evaluate_root(root: &Path) -> ReleaseTrust {
     };
     if field("schema") != SCHEMA && field("schema") != SCHEMA_V1 {
         return unverified(REASON_UNKNOWN_SCHEMA.to_owned(), trust);
+    }
+    // The FIRST question about a receipt is whether the process that would
+    // carry out its claim is even a released artefact. A development build
+    // serving this tree is a dev-host whatever the rest of the document says,
+    // so this outranks every per-deploy detail below.
+    if trust
+        .serving
+        .as_ref()
+        .is_some_and(crate::self_image::SelfImage::is_debug)
+    {
+        trust.trust = Trust::DevHost;
+        trust.reason = REASON_SERVING_DEBUG_BINARY.to_owned();
+        return trust;
     }
     let legacy_schema = field("schema") == SCHEMA_V1;
     let state = field("state");
@@ -803,6 +1070,41 @@ pub fn evaluate_root(root: &Path) -> ReleaseTrust {
         if !manager_executing(&receipt) {
             return unverified(REASON_MANAGER_NOT_ACTIVE.to_owned(), trust);
         }
+    }
+    // Everything above reads the DOCUMENT. The document describes published
+    // bytes and freezes how they were measured; it cannot know that the process
+    // serving them was replaced afterwards. So the last thing this reader does
+    // before it says `verified` is compare itself with the image that serves.
+    // A reader that measured NOTHING (`serving: None`) is not a failed
+    // measurement: it says nothing about the serving image and keeps the
+    // tree-only verdict the receipt supports.
+    let relation = if trust.serving.is_some() {
+        trust.serving_relation()
+    } else {
+        ServingRelation::Aligned
+    };
+    match relation {
+        ServingRelation::Unmeasured if trust.publishes_manager() => {
+            return unverified(REASON_SERVING_UNMEASURED.to_owned(), trust);
+        }
+        // Already decided above, before any per-deploy detail: kept here so
+        // the relation and the verdict cannot drift apart.
+        ServingRelation::DebugBuild => {
+            let reason = REASON_SERVING_DEBUG_BINARY.to_owned();
+            trust.trust = Trust::DevHost;
+            trust.reason = reason;
+            return trust;
+        }
+        ServingRelation::NotPublished => {
+            return unverified(REASON_SERVING_NOT_PUBLISHED.to_owned(), trust);
+        }
+        ServingRelation::SameBytesOtherPath => {
+            // The bytes ARE the published release; only the path differs (a
+            // relocated copy). Visible, not fatal: refusing would be a false
+            // negative about bytes that provably match.
+            trust.serving_path_swap = true;
+        }
+        _ => {}
     }
     // The trail must still be the trail this document's own links describe: a
     // rewritten `failed` entry is exactly the class of change a `verified`
@@ -1967,6 +2269,265 @@ supervisor.listen(Number(supervisorPort), "127.0.0.1", () => {
         assert_eq!(
             canonical_history_entry(&safe).unwrap(),
             "{\"at\":\"t\",\"detail\":\"x\",\"n\":9007199254740991,\"state\":\"started\"}"
+        );
+    }
+
+    // ── The serving image ───────────────────────────────────────────────────
+    //
+    // A receipt is a statement about PUBLISHED bytes. These tests hold the
+    // receipt fixed and vary only the answer to "which image serves?", which is
+    // the fact the receipt cannot contain and the process serving it can.
+
+    /// A slot whose receipt reads `verified`, with `manager_sha` published.
+    /// Built on a real `release_server.sh` publish, then completed the way a
+    /// deploy completes it, so every field is the writer's shape.
+    fn verified_slot(root: &Path, manager_sha: &str) -> PathBuf {
+        let slot = publish_without_verification(root);
+        let mut document: Json =
+            serde_json::from_slice(&fs::read(slot.join(RECEIPT_FILE)).unwrap()).unwrap();
+        document["state"] = json!(STATE_VERIFIED);
+        document["finishedAt"] = json!("2026-12-13T19:09:27+0800");
+        document["smoke"] = json!({"ran": true, "ok": true, "detail": "smoke_server.sh 0"});
+        document["managerSha256"] = json!(manager_sha);
+        document["managerRunningSha256"] = json!(manager_sha);
+        document["managerRunningPid"] = json!(3683);
+        document["managerRunningExe"] = json!("/nowhere/tofu-manager");
+        document["managerActive"] = json!(true);
+        document["managerActivation"] = json!("active");
+        document["managerEvidence"] = json!({
+            "pid": 3683, "exe": "/nowhere/tofu-manager",
+            "evidence": "health-self-report",
+            "measuredAt": "2026-12-13T17:53:56+0800",
+        });
+        fs::write(
+            slot.join(RECEIPT_FILE),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        slot
+    }
+
+    /// The published manager, at the path publishing puts it: a real ELF so the
+    /// digest is a real digest.
+    fn publish_manager(root: &Path) -> (PathBuf, String) {
+        let directory = root
+            .join(RELEASES_RELATIVE)
+            .join("manager")
+            .join("16c76f0170c37bdd2f122355d09bc150bac987cfee439eadcf1ed7ba7ca11b1b");
+        let manager = directory.join("tofu-manager");
+        manager_image(&manager, "\n# published manager\n");
+        std::os::unix::fs::symlink(
+            &directory,
+            root.join(RELEASES_RELATIVE).join("manager-current"),
+        )
+        .unwrap();
+        let sha = sha256_of(&manager);
+        (manager, sha)
+    }
+
+    /// An image another process reported: path, digest, build, path class.
+    fn serving(path: &str, sha: &str, profile: &str, path_class: &str) -> SelfImage {
+        SelfImage {
+            path: path.to_owned(),
+            exe_link: path.to_owned(),
+            sha256: sha.to_owned(),
+            profile: profile.to_owned(),
+            path_class: path_class.to_owned(),
+            mtime_ns: 1_797_160_167_000_000_000,
+            size: 17_765_352,
+            pid: 3683,
+        }
+    }
+
+    #[test]
+    fn the_same_receipt_reads_differently_for_each_serving_image() {
+        let root = scratch("serving-matrix");
+        // The published manager and the slot share one release root: that is
+        // what makes "the published path" a fact this reader can check.
+        let (published_manager, manager_sha) = publish_manager(&root);
+        let slot = verified_slot(&root, &manager_sha);
+        let releases = root.join(RELEASES_RELATIVE);
+        let published_path = published_manager.to_string_lossy().into_owned();
+
+        // (0) The tree-only reader says what the RECEIPT recorded. It is the
+        // baseline every other case is measured against, and it is unchanged.
+        let recorded = evaluate_root(&releases);
+        assert_eq!(recorded.trust, Trust::Verified, "{}", recorded.summary());
+        assert_eq!(recorded.serving_relation(), ServingRelation::Unmeasured);
+        assert_eq!(recorded.status_projection()["serving"], Value::Null);
+        assert!(
+            recorded
+                .summary()
+                .contains("recorded executing as pid 3683"),
+            "a stored measurement may only be reported as recorded: {}",
+            recorded.summary()
+        );
+        assert!(
+            recorded.summary().contains("not re-measured since"),
+            "{}",
+            recorded.summary()
+        );
+
+        // (1) The published manager at the published path: verified, aligned.
+        let aligned = evaluate_root_with(
+            &releases,
+            Some(&serving(
+                &published_path,
+                &manager_sha,
+                "release",
+                "published-release",
+            )),
+        );
+        assert_eq!(aligned.trust, Trust::Verified, "{}", aligned.summary());
+        assert_eq!(aligned.serving_relation(), ServingRelation::Aligned);
+        assert!(!aligned.serving_path_swap);
+        assert_eq!(
+            aligned.status_projection()["servingRelation"],
+            json!("aligned")
+        );
+        assert!(
+            aligned.summary().contains("served by"),
+            "{}",
+            aligned.summary()
+        );
+
+        // (2) A DEBUG build serving the same release. This is the live defect:
+        // the receipt is untouched and still says `verified`, so the reader is
+        // the only thing that can refuse it. Labelled `dev-host`, never verified.
+        let debug = evaluate_root_with(
+            &releases,
+            Some(&serving(
+                "/ToFu/target/debug/tofu-manager",
+                "c6b4cf55b600eb2ec62621704162215ce114364065e85c9154b32ab9f5c3ba67",
+                "debug",
+                "workspace-debug",
+            )),
+        );
+        assert_eq!(debug.trust, Trust::DevHost, "{}", debug.summary());
+        assert!(!debug.verified());
+        assert_eq!(debug.reason, REASON_SERVING_DEBUG_BINARY);
+        assert_eq!(debug.serving_relation(), ServingRelation::DebugBuild);
+        assert!(
+            debug.summary().contains("development build"),
+            "{}",
+            debug.summary()
+        );
+        assert!(
+            !debug.summary().contains("is VERIFIED"),
+            "no receipt may read verified while a debug build serves: {}",
+            debug.summary()
+        );
+        assert!(
+            debug.warning().unwrap_or_default().contains("dev-host"),
+            "the manager must warn about the state it is in: {:?}",
+            debug.warning()
+        );
+        let projection = debug.status_projection();
+        assert_eq!(projection["trust"], json!("dev-host"));
+        assert_eq!(projection["trusted"], json!(false));
+        assert_eq!(projection["serving"]["profile"], json!("debug"));
+        assert_eq!(
+            projection["serving"]["path"],
+            json!("/ToFu/target/debug/tofu-manager")
+        );
+
+        // (3) A debug build that sits IN the published slot (a debug binary
+        // copied over a release). The bytes match the receipt and the path is
+        // the published one; it is still a dev-host, because a build profile is
+        // a compile-time fact and a path cannot launder it.
+        let laundered = evaluate_root_with(
+            &releases,
+            Some(&serving(
+                &published_path,
+                &manager_sha,
+                "debug",
+                "published-release",
+            )),
+        );
+        assert_eq!(laundered.trust, Trust::DevHost, "{}", laundered.summary());
+
+        // (4) The published bytes from another path: the claim is TRUE about
+        // the bytes, so it stays verified — and the swap is visible.
+        let swapped = evaluate_root_with(
+            &releases,
+            Some(&serving(
+                "/tmp/copied/tofu-manager",
+                &manager_sha,
+                "release",
+                "other",
+            )),
+        );
+        assert_eq!(swapped.trust, Trust::Verified, "{}", swapped.summary());
+        assert!(swapped.serving_path_swap, "a path swap must be visible");
+        assert_eq!(
+            swapped.serving_relation(),
+            ServingRelation::SameBytesOtherPath
+        );
+        assert!(
+            swapped.summary().contains("not from the published path"),
+            "{}",
+            swapped.summary()
+        );
+        assert_eq!(swapped.status_projection()["servingPathSwap"], json!(true));
+
+        // (5) Different bytes entirely: the receipt describes an artefact that
+        // is not serving.
+        let other = evaluate_root_with(
+            &releases,
+            Some(&serving(
+                "/opt/other/tofu-manager",
+                &"a".repeat(64),
+                "release",
+                "other",
+            )),
+        );
+        assert_eq!(other.trust, Trust::Unverified, "{}", other.summary());
+        assert_eq!(other.reason, REASON_SERVING_NOT_PUBLISHED);
+
+        // (6) An image that cannot be hashed is not evidence: a reader that
+        // measured nothing usable may not call the receipt verified.
+        let unmeasured = evaluate_root_with(
+            &releases,
+            Some(&serving("/unreadable/tofu-manager", "", "", "other")),
+        );
+        assert_eq!(unmeasured.trust, Trust::Unverified);
+        assert_eq!(unmeasured.reason, REASON_SERVING_UNMEASURED);
+
+        // The slot itself was never touched by any of this.
+        assert_eq!(
+            fs::canonicalize(root.join("data/releases/current")).unwrap(),
+            slot
+        );
+    }
+
+    /// The manager answers about ITSELF: `evaluate_with` with this process's own
+    /// image is what `/status` projects, so a manager running a debug build
+    /// cannot project `trusted: true` for a receipt that published a release.
+    #[test]
+    fn the_manager_projection_names_its_own_image() {
+        let root = scratch("serving-self");
+        let (_, manager_sha) = publish_manager(&root);
+        verified_slot(&root, &manager_sha);
+
+        let projected = evaluate_with(&root, Some(crate::self_image::SelfImage::current()));
+        assert_eq!(
+            projected.serving_relation(),
+            ServingRelation::DebugBuild,
+            "this test binary is a debug build, so the projection must say so: {}",
+            projected.summary()
+        );
+        assert_eq!(projected.trust, Trust::DevHost);
+        let serving = projected.status_projection()["serving"].clone();
+        assert_eq!(
+            serving["sha256"],
+            json!(crate::certification::sha256_file(Path::new("/proc/self/exe")).unwrap())
+        );
+        assert!(
+            serving["path"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("target/debug"),
+            "the projection must name the path of the image that projects it: {serving}"
         );
     }
 }

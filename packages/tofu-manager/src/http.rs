@@ -1251,7 +1251,7 @@ impl Server {
             started_at: now(),
             source_fingerprint,
             executable,
-            binary_sha256: fingerprint::binary_sha256(),
+            binary_sha256: crate::self_image::SelfImage::current().sha256.clone(),
             reload_request: Mutex::new(None),
             deferred: Mutex::new(BTreeSet::new()),
             shutdown: AtomicBool::new(false),
@@ -1344,6 +1344,12 @@ impl Server {
                     "sourceProjectPath": self.config.source_root.to_string_lossy(),
                     "startedAt": self.started_at, "implementation": "rust",
                     "binarySha256": self.binary_sha256,
+                    // WHICH binary: the digest above only says "some bytes". The
+                    // manager hashes its own `/proc/self/exe`, so it is the one
+                    // component that can name the executing image (path, build
+                    // profile, flavour, mtime) even when it is non-dumpable and
+                    // every external reader gets EACCES on `/proc/<pid>/exe`.
+                    "executable": crate::self_image::SelfImage::current().to_json(),
                 }),
             ),
             "/status" => {

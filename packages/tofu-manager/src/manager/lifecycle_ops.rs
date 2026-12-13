@@ -1264,7 +1264,14 @@ impl LifecycleManager {
             "stateFile": self.state_path.to_string_lossy(),
             // Publishing and verification are two steps, so a release that is
             // merely published must say so here instead of looking confirmed.
-            "releaseVerification": crate::deploy_receipt::evaluate(&self.project).status_projection(),
+            // The manager passes ITSELF as the serving image: a projection that
+            // cannot name the process answering it is free to describe a release
+            // nobody is serving.
+            "releaseVerification": crate::deploy_receipt::evaluate_with(
+                &self.project,
+                Some(crate::self_image::SelfImage::current()),
+            )
+            .status_projection(),
         });
         let mut out = merge(low, obj(fields));
         if let Some(fd) = front_door_status {

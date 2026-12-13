@@ -29,6 +29,8 @@ pub(in crate::engine) fn specification() -> Value {
             "venue":{"type":"string"},"venue_year":{"type":"integer"},
             "venue_track":{"type":"string"},"paper_type":{"type":"string"},
             "template_draft_on":{"type":"string"},
+            "writer_provider_id":{"type":"string"},
+            "judge_provider_id":{"type":"string"},
             "judge_model":{"type":"string"}
         },"required":["title","direction","idea","survey_md","sources_text","references_bib","page_limit","judge_model"],"additionalProperties":false}
     }})
@@ -98,6 +100,8 @@ pub(super) fn produce(ctx: &StorageToolContext<'_>, model: &str, args: &Value) -
             "venue_track":args.get("venue_track").cloned().unwrap_or(Value::Null),
             "paper_type":args.get("paper_type").cloned().unwrap_or(Value::Null),
             "template_draft_on":args.get("template_draft_on").cloned().unwrap_or(Value::Null),
+            "writer_provider_id":args.get("writer_provider_id").cloned().unwrap_or(Value::Null),
+            "judge_provider_id":args.get("judge_provider_id").cloned().unwrap_or(Value::Null),
             "page_limit":page_limit,"writer_model":model,"judge_model":judge_model
         },
         "artifacts":{},

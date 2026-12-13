@@ -48,6 +48,7 @@ pub mod media_provider_exec;
 pub mod media_studio_tools;
 pub mod os_sandbox;
 pub(crate) mod paper_build;
+pub mod paper_studio;
 #[cfg(unix)]
 pub(crate) mod project_files;
 pub mod ptc_runtime;
@@ -1936,6 +1937,34 @@ impl ProductionToolPort {
                     }
                 }
                 "paper_build" => self.run_paper_build(call, args, cancel),
+                "paper_frame"
+                | "paper_figure"
+                | "paper_table"
+                | "paper_algorithm"
+                | "paper_compile"
+                | "paper_audit" => {
+                    let deliverable_ws = self.deliverable_workspace();
+                    match paper_studio::run_paper_studio_tool(
+                        &deliverable_ws,
+                        self.owner_user_id,
+                        &call.name,
+                        args,
+                    ) {
+                        Ok((output, staged)) => {
+                            if let Some((caption, img)) = staged {
+                                self.stage_tool_image(caption, img);
+                            }
+                            ToolRun::Finished {
+                                output,
+                                is_error: false,
+                            }
+                        }
+                        Err(output) => ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        },
+                    }
+                }
                 "read_file" | "read_files" => {
                     if args["bind_sources"] == true {
                         return ToolRun::RefusedBeforeEntry {
@@ -2986,9 +3015,10 @@ impl ProductionToolPort {
         }
 
         // Record disclosed tools into per-task `_toolDisclosureState` and attach
-        // self-guiding workflow playbooks whenever cinema or slides tools are discovered.
+        // self-guiding workflow playbooks whenever cinema, slides, or paper tools are discovered.
         let mut disclosed_cinema = false;
         let mut disclosed_slides = false;
+        let mut disclosed_paper = false;
         if let Some(items) = res.get("items").and_then(Value::as_array) {
             if let Ok(mut guard) = self.disclosed_tools.lock() {
                 for item in items {
@@ -2997,14 +3027,18 @@ impl ProductionToolPort {
                         match surface::tool_namespace_for_name(name).as_str() {
                             "cinema" => disclosed_cinema = true,
                             "slides" => disclosed_slides = true,
+                            "paper" => disclosed_paper = true,
                             _ => {}
                         }
                     }
                 }
             }
         }
-        if disclosed_cinema || disclosed_slides {
+        if disclosed_cinema || disclosed_slides || disclosed_paper {
             let mut guides = Vec::new();
+            if disclosed_paper {
+                guides.push(surface::PAPER_WORKFLOW_GUIDE);
+            }
             if disclosed_cinema {
                 guides.push(surface::CINEMA_WORKFLOW_GUIDE);
             }

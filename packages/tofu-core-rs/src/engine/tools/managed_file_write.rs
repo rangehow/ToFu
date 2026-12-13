@@ -14,7 +14,7 @@ use super::super::storage_v2::{
     verify_worker_claim_state, worker_cancellation_requested, WorkerClaim,
 };
 use super::super::types::ToolRun;
-use super::fs_ops::{looks_binary, parse_edits};
+use super::fs_ops::{looks_binary, parse_edits, post_edit_json_note, resolve_confined_path};
 use super::{CancelToken, ProductionToolPort, ToolCall};
 
 pub(in crate::engine) struct Binding {
@@ -86,6 +86,14 @@ impl Binding {
                 Err(io::ErrorKind::PermissionDenied.into())
             }
         };
+        // Acquire the per-path mutex BEFORE reading the preimage and computing
+        // the diff so concurrent edits to the same file never race on preimage V0.
+        let lock_target = resolve_confined_path(&tools.workspace, path)
+            .unwrap_or_else(|_| tools.workspace.join(path));
+        let _path = tools
+            .file_mutex
+            .lock_paths(std::slice::from_ref(&lock_target));
+
         let opened = (|| -> io::Result<_> {
             let fs = ScopedFilesystem::open(&tools.workspace, &authorize)?;
             let identity = fs.root_identity()?;
@@ -155,10 +163,15 @@ impl Binding {
                     is_error: false,
                 });
             }
-            (
-                Cow::Borrowed(supplied_content.as_bytes()),
-                format!("wrote {} bytes to {path}", supplied_content.len()),
-            )
+            let mut output = format!("wrote {} bytes to {path}", supplied_content.len());
+            let prev_str = previous
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b).ok());
+            if let Some(note) = post_edit_json_note(path, prev_str, supplied_content) {
+                output.push('\n');
+                output.push_str(&note);
+            }
+            (Cow::Borrowed(supplied_content.as_bytes()), output)
         };
         let Some(root) = tools.workspace.to_str() else {
             return Some(refused(io::Error::other(
@@ -182,7 +195,6 @@ impl Binding {
             )));
         }
 
-        let _path = tools.file_mutex.lock_paths(&[tools.workspace.join(path)]);
         let journal = match replacement.lock(&self.data_root) {
             Ok(journal) => journal,
             Err(error) => return Some(refused(error)),
@@ -243,6 +255,8 @@ impl Binding {
                 detail: error.to_string(),
             });
         }
+        let mut output = output;
+        tools.after_file_mutation(&mut output, &[(path.to_owned(), lock_target)]);
         let output = if previous.is_none() {
             tofu_project::modifications_cmd_core::created_file_receipt(&reference, &output)
                 .to_string()

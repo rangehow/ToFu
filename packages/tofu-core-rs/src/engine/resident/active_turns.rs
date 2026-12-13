@@ -100,12 +100,20 @@ impl Drop for CommandRoundGuard {
     }
 }
 
+struct SettledTaskEntry {
+    owner_user_id: u64,
+    started_at_ms: u64,
+    task_id: String,
+    snapshot: Value,
+}
+
 /// Owner-scoped registry of live Turns and background commands hosted in this
 /// resident process. Holds no capacity cap: every accepted Turn registers freely.
 #[derive(Default)]
 pub struct ActiveTurnRegistry {
     pub(crate) command_stdin: Arc<super::super::tools::command_stdin::CommandStdinRegistry>,
     turns: Mutex<HashMap<String, ActiveTurnEntry>>,
+    settled_turns: Mutex<HashMap<String, SettledTaskEntry>>,
     /// A planned restart is draining: new attempt admissions are refused so the
     /// successor process owns them (`engine::restart_drain`).
     quiescing: std::sync::atomic::AtomicBool,
@@ -225,6 +233,11 @@ impl ActiveTurnRegistry {
                 compaction_retry: None,
             },
         );
+        drop(guard);
+        self.settled_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&task_id);
         Ok(ActiveTurnGuard {
             registry: Arc::clone(self),
             task_id: Some(task_id),
@@ -336,11 +349,25 @@ impl ActiveTurnRegistry {
     }
 
     pub fn unregister(&self, task_id: &str) -> bool {
-        self.turns
+        let removed = self
+            .turns
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(task_id)
-            .is_some()
+            .remove(task_id);
+        let Some(entry) = removed else {
+            return false;
+        };
+        let settled = SettledTaskEntry {
+            owner_user_id: entry.owner_user_id,
+            started_at_ms: entry.started_at_ms,
+            task_id: entry.task_id.clone(),
+            snapshot: Self::project_settled_task_view(&entry),
+        };
+        self.settled_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(entry.task_id, settled);
+        true
     }
 
     pub fn set_status(&self, task_id: &str, status: &str) {
@@ -979,6 +1006,82 @@ impl ActiveTurnRegistry {
         rows
     }
 
+    /// Snapshot live (and optionally settled) tasks belonging strictly to
+    /// `owner_user_id` for `list_active_tasks` (`GET /api/v4/tasks`).
+    pub fn list_tasks_owned(&self, owner_user_id: u64, include_settled: bool) -> Vec<Value> {
+        let mut active_ids = std::collections::HashSet::new();
+        let mut rows: Vec<(bool, u64, String, Value)> = {
+            let guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .values()
+                .filter(|entry| entry.owner_user_id == owner_user_id)
+                .map(|entry| {
+                    active_ids.insert(entry.task_id.clone());
+                    let mut view = Self::project_task_view(entry);
+                    if let Some(obj) = view.as_object_mut() {
+                        obj.insert("active".into(), json!(true));
+                        obj.insert("settled".into(), json!(false));
+                        obj.insert(
+                            "workUnit".into(),
+                            entry.work_unit.clone().unwrap_or(Value::Null),
+                        );
+                    }
+                    (true, entry.started_at_ms, entry.task_id.clone(), view)
+                })
+                .collect()
+        };
+        if include_settled {
+            let settled = self.settled_turns.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in settled.values() {
+                if entry.owner_user_id == owner_user_id && !active_ids.contains(&entry.task_id) {
+                    rows.push((
+                        false,
+                        entry.started_at_ms,
+                        entry.task_id.clone(),
+                        entry.snapshot.clone(),
+                    ));
+                }
+            }
+        }
+        rows.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        rows.into_iter().map(|(_, _, _, view)| view).collect()
+    }
+
+    /// Owner-scoped removal of one settled task (`DELETE /api/v4/tasks/{id}`).
+    /// Active tasks owned by the caller report `{"removed": false, "reason": "task_still_active"}`;
+    /// foreign or unknown task IDs return `None` without leaking existence.
+    pub fn remove_settled_task_owned(&self, owner_user_id: u64, task_id: &str) -> Option<Value> {
+        {
+            let active = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = active.get(task_id) {
+                if entry.owner_user_id == owner_user_id {
+                    return Some(json!({
+                        "removed": false,
+                        "reason": "task_still_active",
+                        "taskId": task_id,
+                    }));
+                }
+                return None;
+            }
+        }
+        let mut settled = self.settled_turns.lock().unwrap_or_else(|e| e.into_inner());
+        let owned = settled
+            .get(task_id)
+            .is_some_and(|entry| entry.owner_user_id == owner_user_id);
+        if !owned {
+            return None;
+        }
+        settled.remove(task_id);
+        Some(json!({
+            "removed": true,
+            "taskId": task_id,
+        }))
+    }
+
     fn project_task_view(entry: &ActiveTurnEntry) -> Value {
         json!({
             "id": entry.task_id,
@@ -991,6 +1094,20 @@ impl ActiveTurnRegistry {
             "pendingSteers": entry.steers.len(),
             "startedAtMs": entry.started_at_ms,
         })
+    }
+
+    fn project_settled_task_view(entry: &ActiveTurnEntry) -> Value {
+        let mut view = Self::project_task_view(entry);
+        if let Some(obj) = view.as_object_mut() {
+            obj.insert("active".into(), json!(false));
+            obj.insert("settled".into(), json!(true));
+            obj.insert("finishedAtMs".into(), json!(now_unix_ms()));
+            obj.insert(
+                "workUnit".into(),
+                entry.work_unit.clone().unwrap_or(Value::Null),
+            );
+        }
+        view
     }
 
     /// Owner-scoped `task_view` (`{"task": ..., "workUnit": ...}` or `None`).

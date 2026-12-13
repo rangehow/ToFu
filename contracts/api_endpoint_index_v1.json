@@ -8383,6 +8383,83 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/v4/motion/cinema/slides/manifest",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Inspect an editable workspace PPTX deck manifest, elements, notes, and theme presets",
+      "tags": [
+        "motion"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
+      "handler": "cinema_slides_manifest",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/motion/cinema/slides/page-html",
+      "transport": "http",
+      "responseContract": null,
+      "rawSuccess": true,
+      "summary": "Render a single workspace PPTX slide page to sandboxed HTML+SVG preview",
+      "tags": [
+        "motion"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
+      "handler": "cinema_slides_page_html",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/motion/cinema/slides/patch",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Apply live edits or zero-LLM theme restyling to a workspace PPTX deck and re-export",
+      "tags": [
+        "motion"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
+      "handler": "cinema_slides_patch",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/motion/cinema/slides/to-video",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Deterministically render an editable PPTX deck into a narrated MP4 with subtitles and ducked BGM",
+      "tags": [
+        "motion"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
+      "handler": "cinema_slides_to_video",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"
+      ]
+    },
+    {
       "method": "POST",
       "path": "/api/v4/motion/cinema/taste",
       "transport": "http",
@@ -8397,6 +8474,44 @@
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
       "handler": "cinema_taste",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/motion/cinema/video/subtitles",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Inspect structured subtitle cues and narrated-deck segment metadata for a workspace video",
+      "tags": [
+        "motion"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
+      "handler": "cinema_video_subtitles_get",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/motion/cinema/video/subtitles",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Update video subtitle cues and optionally re-dub changed segments with cached slide reuse",
+      "tags": [
+        "motion"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
+      "handler": "cinema_video_subtitles_post",
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"
       ]

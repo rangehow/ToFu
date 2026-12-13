@@ -3468,6 +3468,7 @@ async fn commit_github_account_update(
     {
         retire_github_credential(routes, previous_name.into()).await;
     }
+    routes.channel_supervisor_wake().notify_one();
     if let Some(execution) = routes.task_execution().cloned() {
         let _ = tokio::task::spawn_blocking(move || execution.wake_channel_outbox(owner)).await;
     }

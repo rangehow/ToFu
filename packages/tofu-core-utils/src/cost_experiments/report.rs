@@ -263,7 +263,17 @@ mod tests {
             CostExperimentReport::new(&Value::Null, 14, 1_800_000_000_000, 7).unwrap();
         assert_eq!(request.config["spec"], *shipped_spec());
         assert_eq!(request.next_query().unwrap()["user_id"], 7);
-        assert!(request.accept_page(json!({})).is_err());
+        let missing_page_err = request.accept_page(json!({})).unwrap_err();
+        assert_eq!(
+            missing_page_err.error_type,
+            "CostExperimentStorageProtocolError"
+        );
+        assert!(
+            missing_page_err.message.contains("Cost-experiment scan")
+                || missing_page_err.message.contains("Malformed"),
+            "unexpected accept_page error: {}",
+            missing_page_err.message
+        );
         request.accept_page(json!({
             "records":[],"invalid":0,"scanned":0,"capped":false,"exhausted":true,"next_cursor":"",
         })).unwrap();

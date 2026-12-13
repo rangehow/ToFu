@@ -639,19 +639,20 @@ pub fn promise_table_ablation_audit(
 
 // ── 3. TikZ/pgfplots Figure Quality Audit ────────────────────────────────
 
-/// Deterministic publication-quality audit over generated TikZ/pgfplots `.tex` sources,
-/// calibrated against our empirical CCF-A LaTeX corpus standards.
+/// Deterministic publication-quality audit over generated TikZ/pgfplots/composite `.tex`
+/// sources, calibrated against our empirical CCF-A LaTeX corpus standards (all 12 archetypes).
 pub fn pgfplots_figure_quality_audit(figures: &[(String, String)]) -> Value {
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
     for (name, tex) in figures {
-        if !tex.contains("\\begin{axis}")
-            && !tex.contains("\\begin{groupplot}")
-            && !tex.contains("\\begin{tikzpicture}")
-        {
+        let has_vector_env = tex.contains("\\begin{axis}")
+            || tex.contains("\\begin{groupplot}")
+            || tex.contains("\\begin{tikzpicture}")
+            || (tex.contains("\\begin{minipage}") && tex.contains("\\begin{tikzpicture}"));
+        if !has_vector_env {
             errors.push(format!(
-                "figure {name:?}: missing TikZ/pgfplots environment"
+                "figure {name:?}: missing TikZ/pgfplots vector environment"
             ));
             continue;
         }
@@ -660,19 +661,44 @@ pub fn pgfplots_figure_quality_audit(figures: &[(String, String)]) -> Value {
                 "figure {name:?}: uses \\tiny font which hurts readability in two-column CCF-A PDFs"
             ));
         }
+        if tex.contains("\\resizebox{\\linewidth}{!}") {
+            warnings.push(format!(
+                "figure {name:?}: uses \\resizebox{{\\linewidth}}{{!}} which scales up small figures; prefer shrink-only \\begin{{adjustbox}}{{max width=\\linewidth}}"
+            ));
+        }
         if tex.contains("\\begin{axis}") {
-            if !tex.contains("ylabel") {
-                errors.push(format!("figure {name:?}: pgfplots axis missing ylabel"));
+            let is_horizontal = tex.contains("xbar");
+            if is_horizontal {
+                if !tex.contains("xlabel") {
+                    errors.push(format!(
+                        "figure {name:?}: horizontal pgfplots bar axis missing xlabel"
+                    ));
+                }
+                if !tex.contains("ylabel")
+                    && !tex.contains("symbolic y coords")
+                    && !tex.contains("yticklabels")
+                {
+                    errors.push(format!(
+                        "figure {name:?}: horizontal pgfplots bar axis missing yticklabels"
+                    ));
+                }
+            } else {
+                if !tex.contains("ylabel") {
+                    errors.push(format!("figure {name:?}: pgfplots axis missing ylabel"));
+                }
+                if !tex.contains("xlabel")
+                    && !tex.contains("symbolic x coords")
+                    && !tex.contains("xticklabels")
+                {
+                    errors.push(format!(
+                        "figure {name:?}: pgfplots axis missing xlabel or categorical xticklabels"
+                    ));
+                }
             }
-            if !tex.contains("xlabel")
-                && !tex.contains("symbolic x coords")
-                && !tex.contains("xticklabels")
+            if tex.contains("nodes near coords")
+                && !tex.contains("enlarge y limits")
+                && !is_horizontal
             {
-                errors.push(format!(
-                    "figure {name:?}: pgfplots axis missing xlabel or categorical xticklabels"
-                ));
-            }
-            if tex.contains("nodes near coords") && !tex.contains("enlarge y limits") {
                 warnings.push(format!(
                     "figure {name:?}: nodes near coords without enlarge y limits risks clipping bar labels"
                 ));
@@ -976,5 +1002,19 @@ Ours & Stable & 91.2 \\
         let step2 = review_loop_convergence(&[r1], &r2);
         assert_eq!(step2["status"], "ccfa_accept_reached");
         assert_eq!(step2["accepted"], true);
+
+        // When round 2 fails to strictly improve over round 1, convergence halts as `stalled_keep_best`.
+        let r1_again = json!({
+            "decision": "borderline_reject",
+            "overall": 5,
+            "mean_overall": 5.3,
+            "mean_scores": {"novelty": 6.0, "soundness": 5.5, "clarity": 6.5, "evidence": 5.0},
+            "area_chair": {"meta": {"fatal_flaws": ["Missing ablation"], "revision_plan": []}}
+        });
+        let stalled = review_loop_convergence(std::slice::from_ref(&r1_again), &r1_again);
+        assert_eq!(stalled["status"], "stalled_keep_best");
+        assert_eq!(stalled["strictly_improved"], false);
+        assert_eq!(stalled["accepted"], false);
+        assert_eq!(stalled["round"], 2);
     }
 }

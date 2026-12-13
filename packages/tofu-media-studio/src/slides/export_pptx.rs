@@ -23,6 +23,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
+use super::components::expand_page_components;
 use super::export_helpers::{sample_smooth_line, sample_svg_path};
 use super::motion::{build_deck_motion_plan, MORPH_NAME_PREFIX};
 use super::ooxml::{atomic_write_bytes, detect_image_ext, probe_image_size, xml_escape, ZipWriter};
@@ -1314,11 +1315,9 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
             .and_then(Value::as_str)
             .unwrap_or("solid");
         let bg_xml = if bg_type == "solid" {
-            let color = resolve_color(
-                bg.and_then(|b| b.get("color")).unwrap_or(&Value::Null),
-                theme,
-                "#FFFFFF",
-            );
+            let default_bg_token = Value::String("$bg".to_string());
+            let raw_color = bg.and_then(|b| b.get("color")).unwrap_or(&default_bg_token);
+            let color = resolve_color(raw_color, theme, "#FFFFFF");
             let fill = solid_fill_xml(&color, 1.0);
             format!("<p:bg><p:bgPr>{fill}<a:effectLst/></p:bgPr></p:bg>")
         } else {
@@ -1396,15 +1395,15 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
             String::new()
         };
 
-        let page_elements = page
-            .get("elements")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let page_elements = expand_page_components(page).map_err(|e| {
+            RpcError::runtime_error(format!("page {}: component expansion failed: {e}", pi + 1))
+        })?;
+        let default_bg = json!({"type": "solid", "color": "$bg"});
         let page_bg_val = page
             .get("background")
+            .filter(|v| v.is_object())
             .cloned()
-            .unwrap_or_else(|| json!({"type": "solid", "color": "#FFFFFF"}));
+            .unwrap_or(default_bg);
 
         for el in &page_elements {
             if !el.is_object() {
@@ -2442,20 +2441,51 @@ mod tests {
             bounds_from_el(&json!({"bounds": [1, 2, 3, 4]})),
             Ok([1.0, 2.0, 3.0, 4.0])
         );
-        assert!(bounds_from_el(&json!({})).is_err());
-        assert!(bounds_from_el(&json!({"bounds": [1, 2, 3]})).is_err());
+        assert_eq!(
+            bounds_from_el(&json!({})),
+            Err("element missing bounds".to_string())
+        );
+        assert_eq!(
+            bounds_from_el(&json!({"bounds": [1, 2, 3]})),
+            Err("element bounds must have 4 numbers".to_string())
+        );
     }
 
     #[test]
     fn missing_required_payload_fields_fail_closed() {
-        assert!(write_pptx_package(&json!({})).is_err());
-        assert!(write_pptx_package(&json!({"out_path": "x.pptx"})).is_err());
-        assert!(write_pptx_package(&json!({"deck": {}})).is_err());
+        let missing_both = write_pptx_package(&json!({})).unwrap_err();
+        assert_eq!(missing_both.error_type, "ValueError");
+        assert_eq!(missing_both.message, "out_path is required");
+
+        let missing_deck = write_pptx_package(&json!({"out_path": "x.pptx"})).unwrap_err();
+        assert_eq!(missing_deck.error_type, "ValueError");
+        assert_eq!(missing_deck.message, "deck is required");
+
+        let missing_path = write_pptx_package(&json!({"deck": {}})).unwrap_err();
+        assert_eq!(missing_path.error_type, "ValueError");
+        assert_eq!(missing_path.message, "out_path is required");
+
+        let missing_pages =
+            write_pptx_package(&json!({"out_path": "x.pptx", "deck": {}})).unwrap_err();
+        assert_eq!(missing_pages.error_type, "ValueError");
+        assert_eq!(missing_pages.message, "deck.pages must be an array");
     }
 
     #[test]
-    fn writes_a_qa_valid_editable_package() {
-        let dir = temp_dir("smoke");
+    fn writes_qa_valid_package_and_roundtrips_through_import_and_geometry() {
+        use super::super::import_pptx::{import_pptx, pptx_geometry, pptx_template_metadata};
+        use super::super::ooxml::{
+            clark, parse_xml_strict, parse_zip_directory, read_zip_entry, NS_A, NS_P,
+        };
+
+        let dir = temp_dir("roundtrip");
+        let media_dir = dir.join("media");
+        std::fs::create_dir_all(&media_dir).expect("media dir");
+        // Write a real 2x2 PNG image on disk to verify media embedding & extraction roundtrip.
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([22, 40, 60, 255]));
+        let img_path = media_dir.join("badge.png");
+        img.save(&img_path).expect("save png");
+
         let out = dir.join("deck.pptx");
         let payload = json!({
             "out_path": out.to_string_lossy(),
@@ -2465,7 +2495,7 @@ mod tests {
                 "width": 1280,
                 "height": 720,
                 "root": dir.to_string_lossy(),
-                "theme": {"colors": {"bg": "#FFFFFF", "ink": "#111111"}},
+                "theme": {"colors": {"bg": "#FFFFFF", "ink": "#111111", "primary": "#16283C"}},
                 "pages": [{
                     "path": "pages/1.page",
                     "pageType": "content",
@@ -2475,43 +2505,131 @@ mod tests {
                             "elementId": "headline",
                             "elementType": "text",
                             "bounds": [80, 80, 800, 120],
-                            "content": {"text": "Editable title"}
+                            "content": {"text": "Editable &amp; <strong style=\"color:#16283C\">Verified</strong>"}
                         },
                         {
                             "elementId": "cells",
                             "elementType": "table",
                             "bounds": [80, 240, 600, 160],
-                            "columnWidths": [1.0],
+                            "columnWidths": [0.5, 0.5],
                             "rowHeights": [0.5, 0.5],
-                            "rows": [[{"text": "A"}], [{"text": "B"}]]
+                            "rows": [
+                                [{"text": "Metric"}, {"text": "Value"}],
+                                [{"text": "Recall"}, {"text": "94.2%"}]
+                            ]
+                        },
+                        {
+                            "elementId": "badge",
+                            "elementType": "image",
+                            "bounds": [760, 240, 200, 200],
+                            "src": "media/badge.png"
                         }
                     ],
-                    "notes": "speaker note"
+                    "notes": "Speaker note: 94.2% recall"
                 }]
             }
         });
+
         let res = write_pptx_package(&payload).expect("write package");
         assert_eq!(res["font"]["typefaces"], json!(0));
+
+        // Parse real ZIP directory and XML parts (not lossy UTF-8 substring scanning).
         let bytes = std::fs::read(&out).expect("package bytes");
-        assert_eq!(&bytes[..2], b"PK");
-        let archive_names = String::from_utf8_lossy(&bytes);
+        let entries = parse_zip_directory(&bytes).expect("valid zip");
+        let entry_map: std::collections::HashMap<&str, &super::super::ooxml::ZipEntry> =
+            entries.iter().map(|e| (e.name.as_str(), e)).collect();
         for part in [
             "[Content_Types].xml",
+            "_rels/.rels",
             "ppt/presentation.xml",
             "ppt/slides/slide1.xml",
             "ppt/slides/_rels/slide1.xml.rels",
             "ppt/notesSlides/notesSlide1.xml",
         ] {
-            assert!(archive_names.contains(part), "missing {part}");
+            let entry = entry_map
+                .get(part)
+                .unwrap_or_else(|| panic!("missing OOXML part {part}"));
+            let raw = read_zip_entry(&bytes, entry, 8 * 1024 * 1024).expect("read part");
+            let doc = parse_xml_strict(&raw).expect("valid strict XML");
+            if part == "ppt/slides/slide1.xml" {
+                assert_eq!(doc.tag, clark(NS_P, "sld"));
+            } else if part == "ppt/notesSlides/notesSlide1.xml" {
+                assert_eq!(doc.tag, clark(NS_P, "notes"));
+                let mut nodes = Vec::new();
+                doc.iter_tag(&clark(NS_A, "t"), &mut nodes);
+                let note_texts: Vec<String> = nodes.into_iter().map(|n| n.text.clone()).collect();
+                assert!(
+                    note_texts
+                        .iter()
+                        .any(|t| t.contains("Speaker note: 94.2% recall")),
+                    "notes XML missing speaker note: {note_texts:?}"
+                );
+            }
         }
-        let qa = crate::slides::pptx_qa::inspect_pptx_package(
-            out.to_str().expect("utf-8 path"),
-            Some(1),
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.name.starts_with("ppt/media/") && e.name.ends_with(".png")),
+            "expected embedded png part in ZIP"
         );
+
+        // Full QA inspection passes with exact editable counts.
+        let out_str = out.to_str().expect("utf-8 path");
+        let qa = crate::slides::pptx_qa::inspect_pptx_package(out_str, Some(1));
         assert_eq!(qa["ok"], json!(true), "QA findings: {qa}");
         assert_eq!(qa["slides"], json!(1));
         assert_eq!(qa["editableTextBoxes"], json!(1));
         assert_eq!(qa["nativeTables"], json!(1));
+
+        // Roundtrip through import_pptx, pptx_geometry, and pptx_template_metadata.
+        let import_dir = dir.join("imported");
+        let imported = import_pptx(
+            out_str,
+            import_dir.to_str().expect("utf-8"),
+            "Roundtrip Deck",
+            None,
+        )
+        .expect("import_pptx");
+        assert_eq!(imported["manifest"]["title"], json!("Roundtrip Deck"));
+        assert_eq!(imported["manifest"]["size"], json!([1280, 720]));
+        let pages = imported["pages"].as_array().expect("pages array");
+        assert_eq!(pages.len(), 1);
+        let elements = pages[0]["data"]["elements"].as_array().expect("elements");
+        let text_el = elements
+            .iter()
+            .find(|e| e["elementType"] == "text")
+            .expect("imported textbox");
+        let text_html = text_el["content"]["text"].as_str().expect("text string");
+        assert!(text_html.contains("Editable &amp;"), "{text_html}");
+        assert!(text_html.contains("Verified"), "{text_html}");
+        assert_eq!(text_el["bounds"], json!([80.0, 80.0, 800.0, 120.0]));
+
+        let table_el = elements
+            .iter()
+            .find(|e| e["elementType"] == "table")
+            .expect("imported table");
+        assert_eq!(table_el["rows"][0][0]["text"], json!("Metric"));
+        assert_eq!(table_el["rows"][1][1]["text"], json!("94.2%"));
+
+        let image_el = elements
+            .iter()
+            .find(|e| e["elementType"] == "image")
+            .expect("imported image");
+        let extracted_rel = image_el["src"].as_str().expect("image src");
+        assert!(
+            import_dir.join(extracted_rel).is_file(),
+            "extracted image missing: {extracted_rel}"
+        );
+
+        let geom = pptx_geometry(out_str).expect("pptx_geometry");
+        assert_eq!(geom["pageCount"], json!(1));
+        assert_eq!(geom["width"], json!(1280.0));
+        assert_eq!(geom["height"], json!(720.0));
+
+        let meta = pptx_template_metadata(out_str).expect("pptx_template_metadata");
+        assert_eq!(meta["source_pages"], json!(1));
+        assert_eq!(meta["size"], json!([1280, 720]));
+
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

@@ -142,6 +142,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "paper_search"
         | "paper_read"
         | "paper_cite"
+        | "paper_audit"
         | "research_search"
         | "research_status"
         | "channels_list"
@@ -150,9 +151,13 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "swarm_status"
         | "desktop_status"
         | "node_status"
-        // Visual inspection & read-only cinema forensics/quoting
+        // Visual inspection, slides planning/QA, & read-only cinema forensics/quoting
         | "inspect_image"
         | "inspect_video"
+        | "slides_plan"
+        | "slides_qa"
+        | "slides_inspect"
+        | "slides_import"
         | "cinema_analyze_reference"
         | "cinema_check_clip"
         | "cinema_audio_analyze"
@@ -189,6 +194,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "cinema_check_clip"
         | "cinema_retime_clip"
         | "cinema_render_cutlist"
+        | "cinema_mux_av"
         | "cinema_compare_versions"
         | "cinema_audio_analyze"
         | "cinema_score_render"
@@ -200,7 +206,9 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "motion_video_check"
         | "generate_image"
         | "generate_video"
-        | "generate_audio_stem" => Some(ToolRoute::Native),
+        | "generate_audio_stem"
+        | "generate_speech"
+        | "slides_to_video" => Some(ToolRoute::Native),
 
         // ── Native filesystem, search, shell, patch, git, LSP, repo_map, PTC gateway ──
         "read_file" | "read_files" | "write_file" | "edit_file" | "multi_edit" | "delete_file"
@@ -315,8 +323,14 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
             op: "skills_manage",
         }),
 
-        // ── Paper & academic (`tofu-paper`) ───────────────────────────────────
-        "paper_build" => Some(ToolRoute::Native),
+        // ── Paper & academic (`tofu-paper` + native Paper Studio) ────────────
+        "paper_build"
+        | "paper_frame"
+        | "paper_figure"
+        | "paper_table"
+        | "paper_algorithm"
+        | "paper_compile"
+        | "paper_audit" => Some(ToolRoute::Native),
         "paper_search" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Paper,
             op: "paper_search",
@@ -333,7 +347,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
             domain: DomainKind::Paper,
             op: "paper_review",
         }),
-        "paper_write" | "paper_compile" | "produce_paper" => Some(ToolRoute::DomainCli {
+        "paper_write" | "produce_paper" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Paper,
             op: "paper_compile",
         }),
@@ -366,6 +380,18 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         "slides_create" | "slides_render" | "produce_slides" => Some(ToolRoute::DomainCli {
             domain: DomainKind::MediaStudio,
             op: "slides_render",
+        }),
+        "patch_slides" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::MediaStudio,
+            op: "patch_slides",
+        }),
+        "restyle_slides" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::MediaStudio,
+            op: "restyle_slides",
+        }),
+        "revert_slides" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::MediaStudio,
+            op: "revert_slides",
         }),
         "slides_qa" | "slides_inspect" => Some(ToolRoute::DomainCli {
             domain: DomainKind::MediaStudio,

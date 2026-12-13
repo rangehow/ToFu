@@ -1,6 +1,9 @@
 //! Owner-scoped interactive Deliverable Studio (Cinema / Slides / Documents) HTTP handlers:
 //! - `GET` / `HEAD` `/api/v4/motion/cinema/file?conv_id=...&path=...`
 //! - `GET` / `HEAD` `/api/v4/motion/cinema/workspace?conv_id=...&project_dir=...`
+//! - `GET` / `HEAD` `/api/v4/motion/cinema/slides/manifest?conv_id=...&path=...`
+//! - `GET` / `HEAD` `/api/v4/motion/cinema/slides/page-html?conv_id=...&path=...&page=N`
+//! - `POST` `/api/v4/motion/cinema/slides/patch`
 //! - `POST` `/api/v4/motion/cinema/approve-quote`
 //! - `POST` `/api/v4/motion/cinema/taste`
 //!
@@ -20,23 +23,31 @@ use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use http::{
-    header::{CONTENT_DISPOSITION, X_CONTENT_TYPE_OPTIONS},
+    header::{
+        CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    },
     HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode,
 };
 use serde_json::{json, Map, Value};
-use tofu_media_studio::motion::cinema::{
-    budget::{
-        issue_approval_token, list_approval_records, read_ledger_total_usd, save_approval_record,
+use tofu_media_studio::{
+    motion::cinema::{
+        budget::{
+            issue_approval_token, list_approval_records, read_ledger_total_usd,
+            save_approval_record,
+        },
+        cutlist::{summarize_taste_ratings, CandidateRating},
     },
-    cutlist::{summarize_taste_ratings, CandidateRating},
+    slides::deck_composer,
 };
 
 use crate::routes::{
-    parse_json_body, query_param, serve_conditional_file, v4_bad_request,
-    v4_conditional_read_response, v4_json_response, v4_not_found, v4_problem_with_code,
-    v4_storage_problem, NativeRoutes,
+    non_v4::text_body_response, parse_json_body, query_param, serve_conditional_file,
+    v4_bad_request, v4_conditional_read_response, v4_json_response, v4_not_found,
+    v4_problem_with_code, v4_storage_problem, NativeRoutes,
 };
 use crate::BoxBody;
+
+const SLIDES_PREVIEW_CSP: &str = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-same-origin";
 
 /// Sanitize a conversation ID into a safe single directory component for
 /// auto-provisioned `<data_dir>/cinema_projects/<safe_conv_id>` workspaces.
@@ -86,6 +97,8 @@ fn allowed_deliverable_mime(path: &Path) -> Option<(&'static str, &'static str, 
         "wav" => Some(("audio/wav", "audio", false)),
         "mp3" => Some(("audio/mpeg", "audio", false)),
         "m4a" => Some(("audio/mp4", "audio", false)),
+        "vtt" => Some(("text/vtt; charset=utf-8", "subtitle", false)),
+        "srt" => Some(("text/plain; charset=utf-8", "subtitle", true)),
         "pptx" => Some((
             "application/vnd.openxmlformats-officedocument.presentationml.presentation",
             "slides",
@@ -572,22 +585,104 @@ pub(crate) fn build_workspace_snapshot(
         .iter()
         .find(|m| m.kind == "audio")
         .map(|m| m.rel_path.clone());
+
+    let companion_vtt_for = |rel_video: &str| -> Option<String> {
+        let vtt_candidate = Path::new(rel_video).with_extension("vtt");
+        let full = workspace.join(&vtt_candidate);
+        if full.is_file() {
+            Some(vtt_candidate.to_string_lossy().replace('\\', "/"))
+        } else {
+            None
+        }
+    };
+    let slide_meta_for = |rel_pptx: &str| -> (bool, Option<usize>, Option<String>, Option<Value>) {
+        let full = workspace.join(rel_pptx);
+        let sidecar = deck_composer::sidecar_path_for_pptx(&full);
+        if !sidecar.is_file() {
+            return (false, None, None, None);
+        }
+        let Ok(raw) = std::fs::read_to_string(&sidecar) else {
+            return (false, None, None, None);
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            return (false, None, None, None);
+        };
+        let deck = parsed.get("deck").unwrap_or(&parsed);
+        let slide_count = deck.get("pages").and_then(Value::as_array).map(Vec::len);
+        let theme_preset = deck
+            .get("theme_preset")
+            .or_else(|| deck.get("theme").and_then(|t| t.get("preset")))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let palette = deck.get("theme").and_then(|t| t.get("colors")).cloned();
+        (true, slide_count, theme_preset, palette)
+    };
+
+    let latest_video_vtt = latest_video.as_deref().and_then(companion_vtt_for);
     let artifacts: Vec<Value> = media
         .iter()
         .map(|m| {
-            json!({
+            let mut item = json!({
                 "name": m.name,
                 "path": m.rel_path,
                 "kind": m.kind,
                 "size_bytes": m.size_bytes,
                 "modified_ms": m.modified_ms,
-            })
+            });
+            if m.kind == "video" {
+                if let Some(vtt) = companion_vtt_for(&m.rel_path) {
+                    item["subtitle_vtt"] = json!(vtt);
+                }
+                let narrated = tofu_media_studio::motion::cinema::narrated_deck::narrated_manifest_path_for_video(
+                    &workspace.join(&m.rel_path),
+                );
+                if narrated.is_file() {
+                    item["can_redub"] = json!(true);
+                }
+            } else if m.kind == "slides" {
+                let (editable, slide_count, theme_preset, palette) = slide_meta_for(&m.rel_path);
+                item["editable"] = json!(editable);
+                if let Some(cnt) = slide_count {
+                    item["slide_count"] = json!(cnt);
+                }
+                if let Some(preset) = theme_preset {
+                    item["theme_preset"] = json!(preset);
+                }
+                if let Some(pal) = palette {
+                    item["palette"] = pal;
+                }
+            }
+            item
         })
         .collect();
     let slides: Vec<Value> = media
         .iter()
         .filter(|m| m.kind == "slides")
         .map(|m| {
+            let (editable, slide_count, theme_preset, palette) = slide_meta_for(&m.rel_path);
+            let mut item = json!({
+                "name": m.name,
+                "path": m.rel_path,
+                "size_bytes": m.size_bytes,
+                "modified_ms": m.modified_ms,
+                "editable": editable,
+            });
+            if let Some(cnt) = slide_count {
+                item["slide_count"] = json!(cnt);
+            }
+            if let Some(preset) = theme_preset {
+                item["theme_preset"] = json!(preset);
+            }
+            if let Some(pal) = palette {
+                item["palette"] = pal;
+            }
+            item
+        })
+        .collect();
+    let documents: Vec<Value> = media
+        .iter()
+        .filter(|m| m.kind == "document")
+        .map(|m| {
             json!({
                 "name": m.name,
                 "path": m.rel_path,
@@ -596,9 +691,9 @@ pub(crate) fn build_workspace_snapshot(
             })
         })
         .collect();
-    let documents: Vec<Value> = media
+    let audio_tracks: Vec<Value> = media
         .iter()
-        .filter(|m| m.kind == "document")
+        .filter(|m| m.kind == "audio")
         .map(|m| {
             json!({
                 "name": m.name,
@@ -638,6 +733,7 @@ pub(crate) fn build_workspace_snapshot(
         "stages": stages,
         "cut_versions": flags.cut_versions,
         "latest_video": latest_video,
+        "latest_video_vtt": latest_video_vtt,
         "latest_audio": latest_audio,
         "lock_sheet": flags.lock_sheet,
         "spend": {
@@ -647,6 +743,7 @@ pub(crate) fn build_workspace_snapshot(
         },
         "taste": taste_json,
         "slides": slides,
+        "audio": audio_tracks,
         "documents": documents,
         "artifacts": artifacts,
     })
@@ -898,6 +995,795 @@ pub(crate) async fn handle_taste(
     )
 }
 
+fn is_allowed_slide_target(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.ends_with(".pptx") || lower.ends_with(".pptd.json")
+}
+
+/// `GET` / `HEAD` `/api/v4/motion/cinema/slides/manifest?conv_id=...&path=...`
+/// Returns editable slide pages, element inventories, speaker notes, theme tokens,
+/// curated theme presets, and QA status for a workspace-confined PPTX deck.
+pub(crate) async fn handle_slides_manifest(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let conv_id = query_param(query, "conv_id").unwrap_or_default();
+    let req_path = query_param(query, "path").unwrap_or_default();
+    if req_path.trim().is_empty() {
+        return v4_bad_request(method, "path query parameter is required", path, request_id);
+    }
+    let workspace =
+        match resolve_owned_cinema_workspace(routes, owner_id, &conv_id, method, path, request_id)
+            .await
+        {
+            Ok(w) => w,
+            Err(resp) => return *resp,
+        };
+    let target = match confine_to_workspace(&workspace, &req_path, true) {
+        Ok(p) => p,
+        Err("path escapes workspace boundary") => {
+            return v4_problem_with_code(
+                method,
+                StatusCode::FORBIDDEN,
+                "path_outside_workspace",
+                "Requested path escapes the conversation workspace",
+                path,
+                request_id,
+            );
+        }
+        Err(_) => return v4_not_found(method, "file_not_found", path, request_id),
+    };
+    if !target.is_file() || !is_allowed_slide_target(&target) {
+        return v4_problem_with_code(
+            method,
+            StatusCode::FORBIDDEN,
+            "unsupported_slide_target",
+            "Only workspace .pptx or .pptd.json slide decks may be inspected",
+            path,
+            request_id,
+        );
+    }
+    let rel_deck = rel_display(&workspace, &target);
+    let manifest_res =
+        tokio::task::spawn_blocking(move || deck_composer::inspect_deck_manifest(&target)).await;
+    match manifest_res {
+        Ok(Ok(mut manifest)) => {
+            if let Some(obj) = manifest.as_object_mut() {
+                obj.insert("conv_id".into(), json!(conv_id));
+                obj.insert("rel_path".into(), json!(rel_deck));
+            }
+            v4_conditional_read_response(method, headers, &manifest, request_id)
+        }
+        Ok(Err(err)) => v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "slide_manifest_failed",
+            &err.to_string(),
+            path,
+            request_id,
+        ),
+        Err(err) => v4_problem_with_code(
+            method,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "slide_manifest_join_failed",
+            &err.to_string(),
+            path,
+            request_id,
+        ),
+    }
+}
+
+/// `GET` / `HEAD` `/api/v4/motion/cinema/slides/page-html?conv_id=...&path=...&page=N`
+/// Renders a single slide page to pure-Rust HTML+SVG with strict fail-closed CSP headers
+/// (identical to `/api/v4/slides/{task_id}/pages/{page}/html`) for live iframe preview.
+pub(crate) async fn handle_slides_page_html(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let conv_id = query_param(query, "conv_id").unwrap_or_default();
+    let req_path = query_param(query, "path").unwrap_or_default();
+    if req_path.trim().is_empty() {
+        return v4_bad_request(method, "path query parameter is required", path, request_id);
+    }
+    let page_num = query_param(query, "page")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1);
+    let workspace =
+        match resolve_owned_cinema_workspace(routes, owner_id, &conv_id, method, path, request_id)
+            .await
+        {
+            Ok(w) => w,
+            Err(resp) => return *resp,
+        };
+    let target = match confine_to_workspace(&workspace, &req_path, true) {
+        Ok(p) => p,
+        Err("path escapes workspace boundary") => {
+            return v4_problem_with_code(
+                method,
+                StatusCode::FORBIDDEN,
+                "path_outside_workspace",
+                "Requested path escapes the conversation workspace",
+                path,
+                request_id,
+            );
+        }
+        Err(_) => return v4_not_found(method, "file_not_found", path, request_id),
+    };
+    if !target.is_file() || !is_allowed_slide_target(&target) {
+        return v4_problem_with_code(
+            method,
+            StatusCode::FORBIDDEN,
+            "unsupported_slide_target",
+            "Only workspace .pptx or .pptd.json slide decks may be previewed",
+            path,
+            request_id,
+        );
+    }
+    let html_res = tokio::task::spawn_blocking(move || {
+        deck_composer::render_deck_page_html_from_disk(&target, page_num)
+    })
+    .await;
+
+    let html = match html_res {
+        Ok(Ok(Some(rendered))) => rendered,
+        Ok(Ok(None)) => {
+            return v4_not_found(method, "slide_page_not_found", path, request_id);
+        }
+        Ok(Err(err)) => {
+            return v4_problem_with_code(
+                method,
+                StatusCode::NOT_FOUND,
+                "slide_page_not_found",
+                &err.to_string(),
+                path,
+                request_id,
+            );
+        }
+        Err(err) => {
+            return v4_problem_with_code(
+                method,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "slide_preview_failed",
+                &err.to_string(),
+                path,
+                request_id,
+            );
+        }
+    };
+
+    let mut resp = text_body_response(
+        method,
+        StatusCode::OK,
+        "text/html; charset=utf-8",
+        "private, no-store",
+        html,
+    );
+    let headers = resp.headers_mut();
+    headers.insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(SLIDES_PREVIEW_CSP),
+    );
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    resp
+}
+
+/// `POST /api/v4/motion/cinema/slides/patch`
+/// Applies live browser edits (`ops`, `notes`) and/or zero-LLM theme switches
+/// (`theme_preset`, `colors`, `fonts`, `theme`) to a workspace-confined `.pptx` +
+/// `.pptd.json` deck, re-exports the native editable PPTX, and returns the updated
+/// manifest + `pptx_qa`.
+pub(crate) async fn handle_slides_patch(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    request_id: &str,
+) -> Response<BoxBody> {
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        true,
+        false,
+        Some(&[
+            "conv_id",
+            "path",
+            "page",
+            "ops",
+            "page_ops",
+            "notes",
+            "history_action",
+            "restore_version",
+            "theme_preset",
+            "colors",
+            "fonts",
+            "theme",
+        ]),
+    ) {
+        Ok(m) => m,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
+    let conv_id = parsed
+        .get("conv_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let req_path = parsed
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if req_path.is_empty() {
+        return v4_bad_request(method, "path is required", path, request_id);
+    }
+    let workspace =
+        match resolve_owned_cinema_workspace(routes, owner_id, &conv_id, method, path, request_id)
+            .await
+        {
+            Ok(w) => w,
+            Err(resp) => return *resp,
+        };
+    let target = match confine_to_workspace(&workspace, &req_path, true) {
+        Ok(p) => p,
+        Err("path escapes workspace boundary") => {
+            return v4_problem_with_code(
+                method,
+                StatusCode::FORBIDDEN,
+                "path_outside_workspace",
+                "Requested path escapes the conversation workspace",
+                path,
+                request_id,
+            );
+        }
+        Err(_) => return v4_not_found(method, "file_not_found", path, request_id),
+    };
+    if !target.is_file() || !is_allowed_slide_target(&target) {
+        return v4_problem_with_code(
+            method,
+            StatusCode::FORBIDDEN,
+            "unsupported_slide_target",
+            "Only workspace .pptx or .pptd.json slide decks may be edited",
+            path,
+            request_id,
+        );
+    }
+
+    // Confine any image `src` inside `swap_image`, `set_image`, or `add_element` strictly inside workspace.
+    let mut sanitized_ops = parsed.get("ops").cloned();
+    if let Some(Value::Array(ref mut arr)) = sanitized_ops {
+        for op in arr.iter_mut() {
+            let op_name = op.get("op").and_then(Value::as_str).unwrap_or("");
+            if matches!(op_name, "swap_image" | "set_image" | "add_element") {
+                if let Some(src) = op
+                    .get("src")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    match confine_to_workspace(&workspace, src, true) {
+                        Ok(resolved) => {
+                            op["src"] = json!(resolved.to_string_lossy());
+                        }
+                        Err(msg) => return v4_bad_request(method, msg, path, request_id),
+                    }
+                }
+                if let Some(src) = op
+                    .get("image")
+                    .and_then(|im| im.get("src"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    match confine_to_workspace(&workspace, src, true) {
+                        Ok(resolved) => {
+                            op["image"]["src"] = json!(resolved.to_string_lossy());
+                        }
+                        Err(msg) => return v4_bad_request(method, msg, path, request_id),
+                    }
+                }
+            }
+        }
+    }
+
+    let has_history = parsed
+        .get("history_action")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        || parsed
+            .get("restore_version")
+            .and_then(Value::as_u64)
+            .is_some();
+    let has_page_ops = parsed
+        .get("page_ops")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let has_patch = has_history
+        || has_page_ops
+        || sanitized_ops
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        || parsed.get("notes").and_then(Value::as_str).is_some();
+    let has_restyle = parsed
+        .get("theme_preset")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        || parsed.get("colors").is_some_and(Value::is_object)
+        || parsed.get("fonts").is_some_and(Value::is_object)
+        || parsed.get("theme").is_some_and(Value::is_object);
+    if !has_patch && !has_restyle {
+        return v4_bad_request(
+            method,
+            "provide ops/page_ops/notes/history_action or theme_preset/colors/fonts/theme to edit the slide deck",
+            path,
+            request_id,
+        );
+    }
+
+    let target_str = target.to_string_lossy().into_owned();
+    let rel_deck = rel_display(&workspace, &target);
+    let page_val = parsed.get("page").cloned();
+    let page_ops_val = parsed.get("page_ops").cloned();
+    let notes_val = parsed.get("notes").cloned();
+    let history_action_val = parsed.get("history_action").cloned();
+    let restore_version_val = parsed.get("restore_version").cloned();
+    let theme_preset_val = parsed.get("theme_preset").cloned();
+    let colors_val = parsed.get("colors").cloned();
+    let fonts_val = parsed.get("fonts").cloned();
+    let theme_val = parsed.get("theme").cloned();
+
+    let edit_res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let mut last_receipt = Value::Null;
+        if has_patch {
+            let mut req = Map::new();
+            req.insert("path".into(), json!(target_str));
+            if let Some(p) = page_val {
+                req.insert("page".into(), p);
+            }
+            if let Some(o) = sanitized_ops {
+                req.insert("ops".into(), o);
+            }
+            if let Some(po) = page_ops_val {
+                req.insert("page_ops".into(), po);
+            }
+            if let Some(n) = notes_val {
+                req.insert("notes".into(), n);
+            }
+            if let Some(ha) = history_action_val {
+                req.insert("history_action".into(), ha);
+            }
+            if let Some(rv) = restore_version_val {
+                req.insert("restore_version".into(), rv);
+            }
+            last_receipt = deck_composer::patch_deck_from_payload(&Value::Object(req))
+                .map_err(|e| e.to_string())?;
+        }
+        if has_restyle {
+            let mut req = Map::new();
+            req.insert("path".into(), json!(target.to_string_lossy()));
+            if let Some(tp) = theme_preset_val {
+                req.insert("theme_preset".into(), tp);
+            }
+            if let Some(c) = colors_val {
+                req.insert("colors".into(), c);
+            }
+            if let Some(f) = fonts_val {
+                req.insert("fonts".into(), f);
+            }
+            if let Some(t) = theme_val {
+                req.insert("theme".into(), t);
+            }
+            last_receipt = deck_composer::restyle_deck_from_payload(&Value::Object(req))
+                .map_err(|e| e.to_string())?;
+        }
+        let mut manifest =
+            deck_composer::inspect_deck_manifest(&target).map_err(|e| e.to_string())?;
+        if let Some(obj) = manifest.as_object_mut() {
+            obj.insert("conv_id".into(), json!(conv_id));
+            obj.insert("rel_path".into(), json!(rel_deck));
+        }
+        Ok(json!({
+            "ok": true,
+            "receipt": last_receipt,
+            "manifest": manifest,
+        }))
+    })
+    .await;
+
+    match edit_res {
+        Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
+        Ok(Err(msg)) => v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "slide_patch_failed",
+            &msg,
+            path,
+            request_id,
+        ),
+        Err(err) => v4_problem_with_code(
+            method,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "slide_patch_join_failed",
+            &err.to_string(),
+            path,
+            request_id,
+        ),
+    }
+}
+
+/// `POST /api/v4/motion/cinema/slides/to-video`
+/// Deterministically renders an editable workspace PPTX deck directly into a synchronized
+/// narrated MP4 with per-page audio caching, Ken Burns, BGM sidechain ducking, CJK+Latin
+/// vector subtitles/lower-thirds, and companion `.vtt`/`.srt`/`.narrated.json`.
+pub(crate) async fn handle_slides_to_video(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    request_id: &str,
+) -> Response<BoxBody> {
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        true,
+        false,
+        Some(&[
+            "conv_id",
+            "path",
+            "deck_path",
+            "out_mp4",
+            "tts_backend",
+            "voice",
+            "voices",
+            "speed",
+            "bgm_path",
+            "bgm_preset",
+            "bgm_gain_db",
+            "duck_bgm_db",
+            "transition",
+            "transition_frames",
+            "ken_burns",
+            "burn_subtitles",
+            "lower_third",
+            "fps",
+            "width",
+            "height",
+        ]),
+    ) {
+        Ok(m) => m,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
+    let conv_id = parsed
+        .get("conv_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let raw_deck = parsed
+        .get("deck_path")
+        .or_else(|| parsed.get("path"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if raw_deck.is_empty() {
+        return v4_bad_request(method, "path or deck_path is required", path, request_id);
+    }
+    let workspace =
+        match resolve_owned_cinema_workspace(routes, owner_id, &conv_id, method, path, request_id)
+            .await
+        {
+            Ok(w) => w,
+            Err(resp) => return *resp,
+        };
+    let target_deck = match confine_to_workspace(&workspace, &raw_deck, true) {
+        Ok(p) => p,
+        Err("path escapes workspace boundary") => {
+            return v4_problem_with_code(
+                method,
+                StatusCode::FORBIDDEN,
+                "path_outside_workspace",
+                "Requested deck path escapes the conversation workspace",
+                path,
+                request_id,
+            );
+        }
+        Err(_) => return v4_not_found(method, "file_not_found", path, request_id),
+    };
+    if !target_deck.is_file() || !is_allowed_slide_target(&target_deck) {
+        return v4_problem_with_code(
+            method,
+            StatusCode::FORBIDDEN,
+            "unsupported_slide_target",
+            "Only workspace .pptx or .pptd.json slide decks may be converted to video",
+            path,
+            request_id,
+        );
+    }
+
+    let mut payload = parsed.clone();
+    payload.insert("deck_path".into(), json!(target_deck.to_string_lossy()));
+    if let Some(raw_out) = parsed
+        .get("out_mp4")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        match confine_to_workspace(&workspace, raw_out, false) {
+            Ok(p) => {
+                payload.insert("out_mp4".into(), json!(p.to_string_lossy()));
+            }
+            Err(msg) => return v4_bad_request(method, msg, path, request_id),
+        }
+    }
+    if let Some(raw_bgm) = parsed
+        .get("bgm_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        match confine_to_workspace(&workspace, raw_bgm, true) {
+            Ok(p) => {
+                payload.insert("bgm_path".into(), json!(p.to_string_lossy()));
+            }
+            Err(msg) => return v4_bad_request(method, msg, path, request_id),
+        }
+    }
+
+    let (ffmpeg_opt, _ffprobe_opt) = super::motion_codec_paths(&routes.data_dir());
+    let Some(ffmpeg) = ffmpeg_opt.or_else(|| {
+        tofu_media_studio::motion::cinema::resolve_binary(None, "TOFU_FFMPEG_PATH", "ffmpeg")
+    }) else {
+        return v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "ffmpeg_unavailable",
+            "ffmpeg binary is required to render narrated slide video (set TOFU_FFMPEG or install ffmpeg)",
+            path,
+            request_id,
+        );
+    };
+
+    let ws_clone = workspace.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let req =
+            tofu_media_studio::motion::cinema::narrated_deck::NarratedDeckRequest::from_payload(
+                &Value::Object(payload),
+                &ws_clone,
+            )?;
+        let mut receipt = tofu_media_studio::motion::cinema::narrated_deck::render_narrated_deck(
+            &req, &ffmpeg, None, None,
+        )?;
+        // Convert absolute paths to workspace-relative paths for browser File API consumption
+        if let Some(obj) = receipt.as_object_mut() {
+            for k in [
+                "output_path",
+                "mp4_path",
+                "subtitle_vtt_path",
+                "subtitle_srt_path",
+                "contact_sheet",
+                "sheet_path",
+            ] {
+                if let Some(abs) = obj.get(k).and_then(Value::as_str).map(PathBuf::from) {
+                    obj.insert(k.to_owned(), json!(rel_display(&ws_clone, &abs)));
+                }
+            }
+            obj.insert("conv_id".into(), json!(conv_id));
+        }
+        Ok(receipt)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
+        Ok(Err(msg)) => v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "slides_to_video_failed",
+            &msg,
+            path,
+            request_id,
+        ),
+        Err(err) => v4_problem_with_code(
+            method,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "slides_to_video_join_failed",
+            &err.to_string(),
+            path,
+            request_id,
+        ),
+    }
+}
+
+/// `GET` / `HEAD` `/api/v4/motion/cinema/video/subtitles?conv_id=...&path=...`
+/// Returns structured subtitle cues & narrated-deck segment info for Video Theater.
+pub(crate) async fn handle_video_subtitles_get(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let conv_id = query_param(query, "conv_id").unwrap_or_default();
+    let req_path = query_param(query, "path").unwrap_or_default();
+    if req_path.trim().is_empty() {
+        return v4_bad_request(method, "path query parameter is required", path, request_id);
+    }
+    let workspace =
+        match resolve_owned_cinema_workspace(routes, owner_id, &conv_id, method, path, request_id)
+            .await
+        {
+            Ok(w) => w,
+            Err(resp) => return *resp,
+        };
+    let target = match confine_to_workspace(&workspace, &req_path, true) {
+        Ok(p) => p,
+        Err("path escapes workspace boundary") => {
+            return v4_problem_with_code(
+                method,
+                StatusCode::FORBIDDEN,
+                "path_outside_workspace",
+                "Requested video path escapes the conversation workspace",
+                path,
+                request_id,
+            );
+        }
+        Err(_) => return v4_not_found(method, "file_not_found", path, request_id),
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        tofu_media_studio::motion::cinema::narrated_deck::inspect_video_subtitles(&target)
+    })
+    .await;
+    match res {
+        Ok(Ok(mut data)) => {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("conv_id".into(), json!(conv_id));
+                obj.insert("rel_path".into(), json!(req_path));
+            }
+            v4_conditional_read_response(method, headers, &data, request_id)
+        }
+        Ok(Err(msg)) => v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "video_subtitles_failed",
+            &msg,
+            path,
+            request_id,
+        ),
+        Err(err) => v4_problem_with_code(
+            method,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "video_subtitles_join_failed",
+            &err.to_string(),
+            path,
+            request_id,
+        ),
+    }
+}
+
+/// `POST /api/v4/motion/cinema/video/subtitles`
+/// Updates subtitle cues (`.vtt` + `.srt`) from Video Theater and optionally re-dubs edited
+/// segments using cached untouched pages (`redub: true`).
+pub(crate) async fn handle_video_subtitles_post(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    request_id: &str,
+) -> Response<BoxBody> {
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        true,
+        false,
+        Some(&["conv_id", "path", "cues", "redub"]),
+    ) {
+        Ok(m) => m,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
+    let conv_id = parsed
+        .get("conv_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let req_path = parsed
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let Some(cues) = parsed.get("cues").and_then(Value::as_array).cloned() else {
+        return v4_bad_request(method, "cues array is required", path, request_id);
+    };
+    let redub = parsed
+        .get("redub")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let workspace =
+        match resolve_owned_cinema_workspace(routes, owner_id, &conv_id, method, path, request_id)
+            .await
+        {
+            Ok(w) => w,
+            Err(resp) => return *resp,
+        };
+    let target = match confine_to_workspace(&workspace, &req_path, true) {
+        Ok(p) => p,
+        Err("path escapes workspace boundary") => {
+            return v4_problem_with_code(
+                method,
+                StatusCode::FORBIDDEN,
+                "path_outside_workspace",
+                "Requested video path escapes the conversation workspace",
+                path,
+                request_id,
+            );
+        }
+        Err(_) => return v4_not_found(method, "file_not_found", path, request_id),
+    };
+    let (ffmpeg_opt, ffprobe_opt) = super::motion_codec_paths(&routes.data_dir());
+    let ffmpeg = ffmpeg_opt.or_else(|| {
+        tofu_media_studio::motion::cinema::resolve_binary(None, "TOFU_FFMPEG_PATH", "ffmpeg")
+    });
+    let ffprobe = ffprobe_opt.or_else(|| {
+        tofu_media_studio::motion::cinema::resolve_binary(None, "TOFU_FFPROBE_PATH", "ffprobe")
+    });
+    let res = tokio::task::spawn_blocking(move || {
+        let mut out = tofu_media_studio::motion::cinema::narrated_deck::update_video_subtitles(
+            &target,
+            &cues,
+            redub,
+            ffmpeg.as_deref(),
+            ffprobe.as_deref(),
+            None,
+            None,
+        )?;
+        let refreshed =
+            tofu_media_studio::motion::cinema::narrated_deck::inspect_video_subtitles(&target)?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("subtitles".into(), refreshed);
+        }
+        Ok::<Value, String>(out)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
+        Ok(Err(msg)) => v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "video_subtitles_update_failed",
+            &msg,
+            path,
+            request_id,
+        ),
+        Err(err) => v4_problem_with_code(
+            method,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "video_subtitles_update_join_failed",
+            &err.to_string(),
+            path,
+            request_id,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -958,6 +1844,58 @@ mod tests {
             allowed_deliverable_mime(Path::new("report.pdf")),
             Some(("application/pdf", "document", true))
         );
+        // WebVTT subtitles are served inline for <video><track>; SRT is attachment download
+        assert_eq!(
+            allowed_deliverable_mime(Path::new("narration.vtt")),
+            Some(("text/vtt; charset=utf-8", "subtitle", false))
+        );
+        assert_eq!(
+            allowed_deliverable_mime(Path::new("narration.srt")),
+            Some(("text/plain; charset=utf-8", "subtitle", true))
+        );
+        assert!(SLIDES_PREVIEW_CSP.contains("script-src 'none'"));
+        assert!(SLIDES_PREVIEW_CSP.contains("sandbox allow-same-origin"));
+    }
+
+    #[test]
+    fn workspace_snapshot_enriches_editable_pptx_sidecar_and_video_vtt_captions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("deliverables").join("conv-rich");
+        std::fs::create_dir_all(ws.join("slides")).unwrap();
+        std::fs::create_dir_all(ws.join("renders")).unwrap();
+
+        let pptx_path = ws.join("slides/product.pptx");
+        deck_composer::export_deck_with_sidecar(&json!({
+            "out_path": pptx_path.to_string_lossy(),
+            "title": "Product Deck",
+            "theme_preset": "midnight_tech",
+            "slides": [
+                {"layout": "cover", "title": "Product Deck", "subtitle": "Live Studio"},
+                {"layout": "content", "title": "Overview", "bullets": ["Editable", "Fast"]}
+            ]
+        }))
+        .unwrap();
+        std::fs::write(ws.join("renders/demo.mp4"), b"ftyp").unwrap();
+        std::fs::write(
+            ws.join("renders/demo.vtt"),
+            b"WEBVTT\n\n1\n00:00:00.000 --> 00:00:02.000\nHi\n",
+        )
+        .unwrap();
+
+        let snap = build_workspace_snapshot("conv-rich", &ws, &ws.join(".tofu_cinema"));
+        assert_eq!(snap["has_slides"], true);
+        assert_eq!(snap["slides"][0]["editable"], true);
+        assert_eq!(snap["slides"][0]["slide_count"], 2);
+        assert_eq!(snap["slides"][0]["theme_preset"], "midnight_tech");
+        assert_eq!(snap["latest_video"], "renders/demo.mp4");
+        assert_eq!(snap["latest_video_vtt"], "renders/demo.vtt");
+        let vid_artifact = snap["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["path"] == "renders/demo.mp4")
+            .unwrap();
+        assert_eq!(vid_artifact["subtitle_vtt"], "renders/demo.vtt");
     }
 
     #[test]

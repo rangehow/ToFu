@@ -78,6 +78,27 @@ pub struct CreditWatermarkSpec {
     pub scale: i32,
 }
 
+/// Broadcast-grade frosted lower-third chapter/title overlay supporting CJK+Latin TrueType text.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LowerThirdSpec {
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    pub start_frame: usize,
+    pub end_frame: usize,
+    #[serde(default)]
+    pub accent_hex: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ShotTransition {
+    #[default]
+    Cut,
+    Crossfade,
+    FadeBlack,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CutShot {
     pub id: String,
@@ -100,6 +121,10 @@ pub struct CutShot {
     /// image (so the compositor skips re-applying the plate affine framing).
     #[serde(default)]
     pub is_locked_first_frame: bool,
+    #[serde(default)]
+    pub transition: ShotTransition,
+    #[serde(default)]
+    pub transition_frames: usize,
     #[serde(default)]
     pub vfx: Vec<ProceduralVfx>,
     #[serde(default)]
@@ -136,8 +161,38 @@ pub struct CinemaCutList {
     #[serde(default)]
     pub credit_overlay: Option<CreditWatermarkSpec>,
     #[serde(default)]
+    pub lower_thirds: Vec<LowerThirdSpec>,
+    #[serde(default)]
     pub audio_path: Option<String>,
+    /// Optional spoken narration audio track; when paired with `bgm_path` (and `audio_path`
+    /// is omitted), the compositor automatically mixes both in pure Rust with smooth
+    /// broadcast sidechain ducking before muxing.
+    #[serde(default)]
+    pub narration_path: Option<String>,
+    /// Optional background music stem looped across the cut-list duration.
+    #[serde(default)]
+    pub bgm_path: Option<String>,
+    /// Background music base gain in dB (default `-12.0`).
+    #[serde(default = "default_bgm_gain_db")]
+    pub bgm_gain_db: f32,
+    /// Attenuation applied to BGM when narration is speaking (default `-10.0`).
+    #[serde(default = "default_duck_bgm_db")]
+    pub duck_bgm_db: f32,
+    /// Optional `.srt`, `.vtt`, or `.ass` subtitle track.
+    #[serde(default)]
+    pub subtitle_path: Option<String>,
+    /// Burn subtitles visually into the video frames when true; otherwise publish a
+    /// synchronized WebVTT sidecar beside the MP4 for crisp toggleable playback.
+    #[serde(default)]
+    pub burn_subtitles: bool,
     pub shots: Vec<CutShot>,
+}
+
+fn default_bgm_gain_db() -> f32 {
+    -12.0
+}
+fn default_duck_bgm_db() -> f32 {
+    -10.0
 }
 
 fn default_true() -> bool {

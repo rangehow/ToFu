@@ -231,3 +231,102 @@ pub fn normalise_image_refs_json(values: Option<&Value>) -> RpcResult<Value> {
     let (refs, findings) = normalise_slide_image_references(values)?;
     Ok(json!({ "references": refs, "findings": findings }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalise_slide_page_count_and_size_enforce_bounds_and_allowlist() {
+        assert_eq!(normalise_slide_page_count(None), DEFAULT_SLIDE_PAGES);
+        assert_eq!(
+            normalise_slide_page_count(Some(&json!(0))),
+            DEFAULT_SLIDE_PAGES
+        );
+        assert_eq!(normalise_slide_page_count(Some(&json!(1))), MIN_SLIDE_PAGES);
+        assert_eq!(
+            normalise_slide_page_count(Some(&json!(99))),
+            MAX_SLIDE_PAGES
+        );
+        assert_eq!(normalise_slide_page_count(Some(&json!(" 8 "))), 8);
+        assert_eq!(
+            normalise_slide_page_count(Some(&json!("bad"))),
+            DEFAULT_SLIDE_PAGES
+        );
+
+        assert_eq!(normalise_slide_size(None).unwrap(), (1280, 720));
+        assert_eq!(
+            normalise_slide_size(Some(&json!("960X540"))).unwrap(),
+            (960, 540)
+        );
+        assert_eq!(
+            normalise_slide_size(Some(&json!([720, "540"]))).unwrap(),
+            (720, 540)
+        );
+
+        let bad = normalise_slide_size(Some(&json!("1920x1080"))).unwrap_err();
+        assert_eq!(bad.error_type, "BadRequest");
+        assert_eq!(bad.field.as_deref(), Some("size"));
+        assert!(
+            bad.message.contains("unsupported slide size"),
+            "{}",
+            bad.message
+        );
+    }
+
+    #[test]
+    fn request_text_briefs_and_image_references_enforce_limits_and_fail_closed() {
+        let missing = normalise_slide_topic(Some(&json!("   "))).unwrap_err();
+        assert_eq!(missing.error_type, "BadRequest");
+        assert_eq!(missing.field.as_deref(), Some("topic"));
+        assert_eq!(missing.message, "slide topic is required");
+
+        let too_long =
+            normalise_slide_model(Some(&json!("m".repeat(MAX_SLIDE_MODEL_CHARS + 1)))).unwrap_err();
+        assert_eq!(too_long.error_type, "BadRequest");
+        assert_eq!(too_long.field.as_deref(), Some("model"));
+        assert!(too_long.message.contains("exceeds the 256-character limit"));
+
+        assert_eq!(normalise_slide_style(None).unwrap(), "");
+        assert_eq!(
+            normalise_slide_topic(Some(&json!("  Rust Q4  "))).unwrap(),
+            "Rust Q4"
+        );
+
+        let briefs = normalise_slide_briefs(
+            Some(&json!([
+                {"pageType": "COVER", "purpose": "  open  ", "layout_archetype": "a".repeat(80)},
+                {"pageType": "bogus", "key_message": "ok"},
+                "ignored-non-object"
+            ])),
+            2,
+        );
+        assert_eq!(briefs.len(), 2);
+        assert_eq!(briefs[0]["pageType"], json!("cover"));
+        assert_eq!(briefs[0]["purpose"], json!("open"));
+        assert_eq!(briefs[0]["layout_archetype"].as_str().unwrap().len(), 64);
+        assert_eq!(briefs[1]["pageType"], json!("content"));
+
+        // Non-iterable image references fail with ValueError.
+        let bad_refs = normalise_slide_image_references(Some(&json!(123))).unwrap_err();
+        assert_eq!(bad_refs.error_type, "ValueError");
+        assert_eq!(bad_refs.message, "slide image references must be iterable");
+
+        // Exceeding count and char cap emits findings and omits excess items.
+        let mut refs: Vec<Value> = (0..=MAX_SLIDE_IMAGE_REFERENCES)
+            .map(|i| json!(format!("https://example.com/{i}.png")))
+            .collect();
+        refs[0] = json!(
+            "https://example.com/".to_string() + &"a".repeat(MAX_SLIDE_IMAGE_REFERENCE_CHARS)
+        );
+        let (kept, findings) = normalise_slide_image_references(Some(&Value::Array(refs))).unwrap();
+        assert_eq!(kept.len(), MAX_SLIDE_IMAGE_REFERENCES - 1);
+        assert_eq!(findings.len(), 2);
+        assert!(findings[0].contains("limit 64 reached"), "{}", findings[0]);
+        assert!(
+            findings[1].contains("4096-character limit"),
+            "{}",
+            findings[1]
+        );
+    }
+}

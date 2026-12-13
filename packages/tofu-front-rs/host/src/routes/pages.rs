@@ -1376,10 +1376,132 @@ mod tests {
         assert!(browser_login_redirect(&Method::GET, &headers).is_none());
     }
 
-    #[test]
-    fn login_page_is_the_graphical_owner_auth_entry() {
-        let html = include_str!("../../../../../static/login.html");
+    #[tokio::test]
+    async fn login_page_is_the_graphical_owner_auth_entry() {
+        use crate::auth::AuthContext;
+        use crate::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
+        use crate::storage_auth::{AuthError, AuthGate, CredentialValidator};
+        use crate::{serve, Config, FrontHost};
+        use http_body_util::BodyExt;
+        use hyper_util::rt::TokioIo;
+        use serde_json::Map;
+        use tokio::net::{TcpListener, TcpStream};
+
+        struct RejectAllValidator;
+        impl CredentialValidator for RejectAllValidator {
+            fn validate(&self, _token: &str) -> Result<Option<AuthContext>, AuthError> {
+                Ok(None)
+            }
+        }
+
+        struct NoopPagesStore;
+        impl ApiStoragePort for NoopPagesStore {
+            fn query(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .canonicalize()
+            .expect("workspace root");
+        let temp_data = tempfile::tempdir().expect("temp data dir");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let routes = NativeRoutes::with_store(Arc::new(NoopPagesStore))
+            .with_project_root(&repo_root)
+            .with_data_dir(temp_data.path());
+        let gate = Arc::new(AuthGate::with_policy(
+            Arc::new(RejectAllValidator),
+            AuthMode::Private,
+            false,
+        ));
+        let host = FrontHost::new(Config {
+            listen: addr,
+            static_root: repo_root.join("static"),
+            index_file: repo_root.join("index.html"),
+        })
+        .expect("front host")
+        .with_auth(gate)
+        .with_native_routes(routes);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let _ = serve(listener, host, shutdown_rx).await;
+        });
+
+        let send = |method: Method, uri: &'static str, accept: Option<&'static str>| async move {
+            let stream = TcpStream::connect(addr).await.expect("connect");
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .expect("handshake");
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let mut builder = http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(http::header::HOST, "localhost");
+            if let Some(accept) = accept {
+                builder = builder.header(http::header::ACCEPT, accept);
+            }
+            let req = builder
+                .body(http_body_util::Empty::<Bytes>::new())
+                .expect("request");
+            let resp = sender.send_request(req).await.expect("send request");
+            let (parts, body) = resp.into_parts();
+            let bytes = body.collect().await.expect("collect body").to_bytes();
+            (parts, bytes)
+        };
+
+        // 1. Unauthenticated GET /login serves 200 OK with exact HTML/no-store headers and owner auth forms.
+        let (parts, body) = send(Method::GET, "/login", Some("text/html")).await;
+        assert_eq!(parts.status, StatusCode::OK);
+        assert_eq!(
+            parts
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            parts
+                .headers
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert!(
+            parts
+                .headers
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|id| !id.is_empty()),
+            "login response must carry x-request-id"
+        );
+        assert_eq!(
+            parts
+                .headers
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<usize>().ok()),
+            Some(body.len())
+        );
+        let html = std::str::from_utf8(&body).expect("utf-8 login html");
         for marker in [
+            "<meta name=\"robots\" content=\"noindex, nofollow\">",
             "id=\"setupForm\"",
             "id=\"loginForm\"",
             "id=\"tokenInput\"",
@@ -1391,6 +1513,66 @@ mod tests {
         }
         assert!(!html.contains("Tofu Relay"));
         assert!(!html.contains("first_run_token"));
+
+        // 2. HEAD /login matches headers and Content-Length with an empty body.
+        let (head_parts, head_body) = send(Method::HEAD, "/login", Some("text/html")).await;
+        assert_eq!(head_parts.status, StatusCode::OK);
+        assert_eq!(
+            head_parts
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            head_parts
+                .headers
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            head_parts
+                .headers
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<usize>().ok()),
+            Some(body.len())
+        );
+        assert!(head_body.is_empty());
+
+        // 3. GET /signup serves the same graphical owner auth entry unauthenticated.
+        let (signup_parts, signup_body) = send(Method::GET, "/signup", Some("text/html")).await;
+        assert_eq!(signup_parts.status, StatusCode::OK);
+        assert_eq!(
+            signup_parts
+                .headers
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(signup_body, body);
+
+        // 4. Unauthenticated browser navigation to / in Private mode redirects to /login?next=%2F.
+        let (root_parts, _) = send(Method::GET, "/", Some("text/html,application/xhtml+xml")).await;
+        assert_eq!(root_parts.status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            root_parts
+                .headers
+                .get(http::header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/login?next=%2F")
+        );
+        assert_eq!(
+            root_parts
+                .headers
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let _ = shutdown_tx.send(());
+        let _ = server.await;
     }
 }
 

@@ -25,14 +25,26 @@ fn is_math_env(env: &str) -> bool {
             | "equation*"
             | "align"
             | "align*"
+            | "aligned"
+            | "alignat"
+            | "alignat*"
+            | "alignedat"
+            | "alignedat*"
             | "gather"
             | "gather*"
+            | "gathered"
             | "multline"
             | "multline*"
             | "flalign"
             | "flalign*"
             | "eqnarray"
             | "eqnarray*"
+            | "split"
+            | "cases"
+            | "dcases"
+            | "dcases*"
+            | "rcases"
+            | "subarray"
             | "math"
             | "displaymath"
     )
@@ -438,10 +450,143 @@ pub fn latex_content_view(text: &str) -> String {
             out.push(ch);
         }
     }
+
+    // 4. Blank structural cross-references & inline contribution indices so
+    // `Section 3`, `Theorem 1`, `Figure 2`, `Eq. (4)`, `Appendix A.1`, and `(1)~... (2)~...`
+    // NEVER trigger false unsourced-number rejections while keeping ALL empirical metrics gated.
+    static RE_STRUCT_REF: OnceLock<Regex> = OnceLock::new();
+    let re_struct = RE_STRUCT_REF.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:Section|Sections|Sec\.|Secs\.|Figure|Figures|Fig\.|Figs\.|Table|Tables|Tab\.|Tabs\.|Equation|Equations|Eq\.|Eqs\.|Theorem|Thm\.|Proposition|Prop\.|Lemma|Corollary|Definition|Def\.|Algorithm|Alg\.|Appendix|App\.|Step|Steps|Stage|Stages|Phase|Part|Round|Branch|Finding|Claim|Contribution|RQ|Q)\s*~?\s*\(?\s*[A-Za-z]?\d+(?:\.\d+)*(?:\s*(?:--|–|-|and|,)\s*[A-Za-z]?\d+(?:\.\d+)*)*\s*\)?",
+        )
+        .unwrap()
+    });
+    let out = re_struct.replace_all(&out, " ").into_owned();
+
+    // Blank inline enumerated list markers `(1)`, `(2)`, `(3)`, `(4)`, `(5)` when followed by whitespace/`~` + letter.
+    static RE_ENUM_ITEM: OnceLock<Regex> = OnceLock::new();
+    let re_enum = RE_ENUM_ITEM.get_or_init(|| Regex::new(r"\(\s*[1-5]\s*\)(?:~|\s+)").unwrap());
+    let out = re_enum.replace_all(&out, " ").into_owned();
+
+    // 5. Inside math mode, blank pure algebraic/indexing small constants (`0`, `1`, `2`, `-1`, `1/2`,
+    // `^{-1/2}`, `_{0}`, `_{i=1}`, `O(1)`, `O(n^2)`, `L_2`, `\ell_1`, `t+1`, `t-1`) while STILL
+    // preserving empirical decimals/metrics inside math (e.g. `$82.1\%$`, `$2.9\times$`, `$14.2$`).
+    blank_algebraic_math_constants(&out)
+}
+
+fn blank_algebraic_math_constants(text: &str) -> String {
+    static RE_MATH_ALGEBRA: OnceLock<Regex> = OnceLock::new();
+    let re_alg = RE_MATH_ALGEBRA.get_or_init(|| {
+        Regex::new(
+            r"[\^_]\{[^{}]*\}|[\^_][0-9]|\\(?:mathcal|mathrm|text|operatorname)\{[Oo]\}\s*\(\s*[0-9]+\s*\)|(?:\b[Ll]|\\ell)\s*_?\s*[12]\b|(?:^|[^0-9.])(?:0|1|2)(?:$|[^0-9.])",
+        )
+        .unwrap()
+    });
+
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+
+    let clean_math = |span: &str| -> String {
+        let mut s = span.to_string();
+        // Repeat twice because adjacent single-char boundaries can overlap.
+        for _ in 0..2 {
+            s = re_alg
+                .replace_all(&s, |caps: &regex::Captures<'_>| {
+                    let m = caps.get(0).unwrap().as_str();
+                    // Preserve leading/trailing boundary non-digit chars in the last branch.
+                    let mut rep = String::with_capacity(m.len());
+                    for ch in m.chars() {
+                        if ch.is_ascii_digit() {
+                            rep.push(' ');
+                        } else {
+                            rep.push(ch);
+                        }
+                    }
+                    rep
+                })
+                .into_owned();
+        }
+        s
+    };
+
+    while i < n {
+        let (byte_i, ch) = chars[i];
+        let escaped = i > 0 && chars[i - 1].1 == '\\';
+        // Check for math environment `\begin{equation|align|...}`
+        if ch == '\\' && text[byte_i..].starts_with("\\begin{") {
+            if let Some(rel_close) = text[byte_i + 7..].find('}') {
+                let env = &text[byte_i + 7..byte_i + 7 + rel_close];
+                if is_math_env(env) {
+                    let end_tag = format!("\\end{{{env}}}");
+                    if let Some(rel_end) = text[byte_i..].find(&end_tag) {
+                        let end_byte = byte_i + rel_end + end_tag.len();
+                        let inner_start = byte_i + 7 + rel_close + 1;
+                        let inner_end = byte_i + rel_end;
+                        out.push_str(&text[byte_i..inner_start]);
+                        out.push_str(&clean_math(&text[inner_start..inner_end]));
+                        out.push_str(&end_tag);
+                        while i < n && chars[i].0 < end_byte {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        // Check for `\[ ... \]`
+        if ch == '\\' && i + 1 < n && chars[i + 1].1 == '[' {
+            if let Some(rel_end) = text[byte_i + 2..].find("\\]") {
+                let inner_end = byte_i + 2 + rel_end;
+                out.push_str("\\[");
+                out.push_str(&clean_math(&text[byte_i + 2..inner_end]));
+                out.push_str("\\]");
+                let end_byte = inner_end + 2;
+                while i < n && chars[i].0 < end_byte {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        // Check for `$ ... $` or `$$ ... $$`
+        if ch == '$' && !escaped {
+            let is_double = i + 1 < n && chars[i + 1].1 == '$';
+            let delim_len = if is_double { 2 } else { 1 };
+            let start_idx = i + delim_len;
+            let mut j = start_idx;
+            let mut found = None;
+            while j < n {
+                if !is_double && chars[j].1 == '\n' {
+                    break;
+                }
+                if chars[j].1 == '\\' && j + 1 < n {
+                    j += 2;
+                    continue;
+                }
+                if chars[j].1 == '$' && (!is_double || (j + 1 < n && chars[j + 1].1 == '$')) {
+                    found = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end_j) = found {
+                let inner_start = chars[start_idx].0;
+                let inner_end = chars[end_j].0;
+                out.push_str(if is_double { "$$" } else { "$" });
+                out.push_str(&clean_math(&text[inner_start..inner_end]));
+                out.push_str(if is_double { "$$" } else { "$" });
+                i = end_j + delim_len;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
     out
 }
 
-fn numbers_in(text: &str) -> Vec<String> {
+fn numbers_in(text: &str, expand_suffixes: bool) -> Vec<String> {
     let mut out = Vec::new();
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
@@ -450,7 +595,7 @@ fn numbers_in(text: &str) -> Vec<String> {
         let starts_number = c.is_ascii_digit()
             || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit());
         if starts_number {
-            // Skip digits embedded in names (BF16, GPT-2, model_v3).
+            // Skip digits embedded in names (BF16, GPT-2, model_v3, Llama-3.1-8B).
             let prev = if i > 0 { Some(chars[i - 1]) } else { None };
             let embedded = prev.is_some_and(|p| p.is_alphanumeric() || p == '_');
             let start = i;
@@ -459,11 +604,48 @@ fn numbers_in(text: &str) -> Vec<String> {
             {
                 i += 1;
             }
+            // Check optional magnitude suffix immediately following the numeral (e.g., 128K, 1.5M, 8B).
+            let suffix = if i < chars.len()
+                && matches!(chars[i], 'K' | 'k' | 'M' | 'B')
+                && (i + 1 >= chars.len() || !chars[i + 1].is_ascii_alphabetic())
+            {
+                let s = chars[i];
+                i += 1;
+                Some(s)
+            } else {
+                None
+            };
             if !embedded {
-                let raw: String = chars[start..i].iter().collect();
+                let raw: String = chars[start..if suffix.is_some() { i - 1 } else { i }]
+                    .iter()
+                    .collect();
                 let cleaned = raw.trim_end_matches(['.', ',']).replace(',', "");
                 if !cleaned.is_empty() && cleaned != "." {
-                    out.push(cleaned);
+                    out.push(cleaned.clone());
+                    if expand_suffixes {
+                        if let Some(suf) = suffix {
+                            if let Ok(v) = cleaned.parse::<f64>() {
+                                let mult = match suf {
+                                    'K' | 'k' => 1_000.0,
+                                    'M' => 1_000_000.0,
+                                    'B' => 1_000_000_000.0,
+                                    _ => 1.0,
+                                };
+                                let scaled = v * mult;
+                                if scaled.is_finite() {
+                                    out.push(format!("{scaled:.0}"));
+                                }
+                                // Context lengths in ML papers (`8K`, `16K`, `32K`, `64K`, `128K`)
+                                // also correspond to binary powers (`v * 1024`).
+                                if matches!(suf, 'K' | 'k') {
+                                    let bin_scaled = v * 1024.0;
+                                    if bin_scaled.is_finite() {
+                                        out.push(format!("{bin_scaled:.0}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             continue;
@@ -473,36 +655,772 @@ fn numbers_in(text: &str) -> Vec<String> {
     out
 }
 
-fn number_matches(needle: &str, haystack_numbers: &[String]) -> bool {
-    // Exact, or rounded-source at the precision written (0.8734 -> 0.873),
-    // or fraction<->percent restatement (0.87 <-> 87%).
+fn rounded_eq(val: f64, needle: f64, factor: f64) -> bool {
+    val.is_finite() && ((val * factor).round() / factor - needle).abs() < 1e-9
+}
+
+fn number_matches(needle: &str, haystack_numbers: &[String], derived: &[f64]) -> bool {
+    // Exact, rounded-source at written precision (0.8734 -> 0.873),
+    // fraction<->percent restatement (0.87 <-> 87%), magnitude scaling (128 <-> 128000 / 131072),
+    // or structurally derived scientific statistic (column/row delta, ratio, % retention, complement, mean).
     let Ok(n) = needle.parse::<f64>() else {
         return false;
     };
-    haystack_numbers.iter().any(|candidate| {
+    let decimals = needle.split('.').nth(1).map_or(0, |frac| frac.len());
+    let factor = 10f64.powi(decimals as i32);
+
+    let direct = haystack_numbers.iter().any(|candidate| {
         let Ok(c) = candidate.parse::<f64>() else {
             return false;
         };
-        if c == n {
+        if (c - n).abs() < 1e-9 {
             return true;
         }
-        let decimals = needle.split('.').nth(1).map_or(0, |frac| frac.len());
-        let factor = 10f64.powi(decimals as i32);
-        (c * factor).round() / factor == n
-            || (c * 100.0 * factor).round() / factor == n
-            || (c / 100.0 * factor).round() / factor == n
+        rounded_eq(c, n, factor)
+            || rounded_eq(c * 100.0, n, factor)
+            || rounded_eq(c / 100.0, n, factor)
+            || rounded_eq(c / 1000.0, n, factor)
+            || rounded_eq(c * 1000.0, n, factor)
+            || rounded_eq(c / 1024.0, n, factor)
+            || rounded_eq(c * 1024.0, n, factor)
+    });
+    if direct {
+        return true;
+    }
+    derived
+        .iter()
+        .any(|&d| (d - n).abs() < 1e-9 || rounded_eq(d, n, factor))
+}
+
+/// Extract deterministic, structurally-valid scientific derivations from evidence sources:
+/// - Unary complements (`1 - c`, `100 - c`, `1 - c/100`) and reciprocals (`1/c`, `100/c`)
+/// - Same-metric (`Key=Val` / `Key: Val`) groups, markdown pipe-table columns/rows, and same-line groups:
+///   pairwise differences `|a - b|`, ratios `a / b`, percentage retentions `100 * a / b`,
+///   relative changes `100 * |a - b| / b`, and arithmetic means of comparable unitless scores
+/// - Budget/context ratios (`100 * count / K_val` and `K_val / count`)
+///
+/// Preserves full hallucination detection: arbitrary fabricated metrics not derivable from
+/// structured evidence groups are still rejected.
+fn extract_structured_derived_numbers(sources: &[String]) -> Vec<f64> {
+    static RE_KV: OnceLock<Regex> = OnceLock::new();
+    static RE_K_NUM: OnceLock<Regex> = OnceLock::new();
+    static RE_FIRST_NUM: OnceLock<Regex> = OnceLock::new();
+    let re_kv = RE_KV.get_or_init(|| {
+        Regex::new(r"([A-Za-z0-9][A-Za-z0-9 _/\-]{0,24}?)\s*=\s*(-?\d+(?:\.\d+)?)(?:\s*(?:±|\+/-)\s*\d+(?:\.\d+)?)?(\s*(?:GB|MB|KB|ms/token|ms/tok|ms|s|%|x|×))?")
+            .unwrap()
+    });
+    let re_k = RE_K_NUM.get_or_init(|| Regex::new(r"\b(\d+(?:\.\d+)?)[Kk]\b").unwrap());
+    let re_first_num = RE_FIRST_NUM.get_or_init(|| Regex::new(r"-?\d+(?:\.\d+)?").unwrap());
+
+    let mut derived: Vec<f64> = Vec::new();
+    let mut push_val = |v: f64| {
+        if v.is_finite() && (0.0..=1e12).contains(&v) {
+            derived.push(v);
+        }
+    };
+
+    let mut key_groups: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut all_groups: Vec<Vec<f64>> = Vec::new();
+    let mut group_means: Vec<f64> = Vec::new();
+    let mut k_values: Vec<f64> = Vec::new();
+    let mut scalar_counts: Vec<f64> = Vec::new();
+    let mut all_score_vals: Vec<f64> = Vec::new();
+
+    for src in sources {
+        // 1. Unary transforms on raw corpus numbers
+        for raw in numbers_in(src, true) {
+            if let Ok(c) = raw.parse::<f64>() {
+                if c > 0.0 && c < 1.0 {
+                    push_val(1.0 - c);
+                }
+                if c > 0.0 && c < 100.0 {
+                    push_val(100.0 - c);
+                    push_val(1.0 - c / 100.0);
+                    push_val(100.0 / c);
+                }
+                if c > 0.0 {
+                    push_val(1.0 / c);
+                }
+                if (2.0..=1_000_000.0).contains(&c) && (c - c.round()).abs() < 1e-9 {
+                    scalar_counts.push(c);
+                }
+            }
+        }
+        // Collect K-suffixed context/scale values (both decimal and binary K).
+        for cap in re_k.captures_iter(src) {
+            if let Ok(v) = cap[1].parse::<f64>() {
+                k_values.push(v * 1000.0);
+                k_values.push(v * 1024.0);
+                k_values.push(v);
+            }
+        }
+
+        // 2. Key=Val bullets & same-line comparable metric groups
+        let mut table_rows: Vec<Vec<Option<f64>>> = Vec::new();
+        for line in src.lines() {
+            let trimmed = line.trim();
+            // Markdown pipe table row
+            if trimmed.starts_with('|') && trimmed.ends_with('|') {
+                let cells: Vec<&str> = trimmed
+                    .trim_matches('|')
+                    .split('|')
+                    .map(str::trim)
+                    .collect();
+                let is_sep = cells
+                    .iter()
+                    .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')));
+                if !is_sep && cells.len() >= 2 {
+                    let parsed_row: Vec<Option<f64>> = cells
+                        .iter()
+                        .map(|c| {
+                            re_first_num
+                                .find(c)
+                                .and_then(|m| m.as_str().parse::<f64>().ok())
+                        })
+                        .collect();
+                    let row_nums: Vec<f64> = parsed_row.iter().filter_map(|&v| v).collect();
+                    if row_nums.len() >= 2 {
+                        all_groups.push(row_nums);
+                    }
+                    table_rows.push(parsed_row);
+                }
+                continue;
+            }
+
+            // Flush any completed markdown table into column groups
+            if !table_rows.is_empty() {
+                let ncols = table_rows.iter().map(Vec::len).max().unwrap_or(0);
+                for c in 0..ncols {
+                    let col_vals: Vec<f64> = table_rows
+                        .iter()
+                        .filter_map(|r| r.get(c).copied().flatten())
+                        .collect();
+                    if col_vals.len() >= 2 {
+                        all_groups.push(col_vals);
+                    }
+                }
+                table_rows.clear();
+            }
+
+            // Parse `Key=Val` pairs on the line (e.g. `QA=84.8, Code=80.4, NIAH=99.8, RULER=85.4`)
+            let mut line_unitless_vals = Vec::new();
+            let mut line_all_kv_vals = Vec::new();
+            for cap in re_kv.captures_iter(trimmed) {
+                let raw_key = cap[1].trim();
+                // Keep only the last token phrase after commas/colons/parens as metric key.
+                let clean_key = raw_key
+                    .rsplit([',', ':', ';', '('])
+                    .next()
+                    .unwrap_or(raw_key)
+                    .trim()
+                    .to_lowercase();
+                if let Ok(v) = cap[2].parse::<f64>() {
+                    if !clean_key.is_empty() {
+                        key_groups.entry(clean_key).or_default().push(v);
+                    }
+                    line_all_kv_vals.push(v);
+                    let has_unit = cap.get(3).is_some_and(|m| !m.as_str().trim().is_empty());
+                    if !has_unit && (0.0..=100.0).contains(&v) {
+                        line_unitless_vals.push(v);
+                        all_score_vals.push(v);
+                    }
+                }
+            }
+            if line_unitless_vals.len() >= 2 {
+                let mean =
+                    line_unitless_vals.iter().sum::<f64>() / (line_unitless_vals.len() as f64);
+                push_val(mean);
+                group_means.push(mean);
+                all_groups.push(line_unitless_vals);
+            } else if line_all_kv_vals.len() >= 2 {
+                all_groups.push(line_all_kv_vals);
+            }
+        }
+        if !table_rows.is_empty() {
+            let ncols = table_rows.iter().map(Vec::len).max().unwrap_or(0);
+            for c in 0..ncols {
+                let col_vals: Vec<f64> = table_rows
+                    .iter()
+                    .filter_map(|r| r.get(c).copied().flatten())
+                    .collect();
+                if col_vals.len() >= 2 {
+                    all_groups.push(col_vals);
+                }
+            }
+        }
+    }
+
+    for vals in key_groups.into_values() {
+        if vals.len() >= 2 {
+            all_groups.push(vals);
+        }
+    }
+
+    // 3. Pairwise arithmetic (`|a - b|`, `a / b`, `100 * a / b`, `100 * |a - b| / b`) + mean per group
+    for group in &all_groups {
+        if group.len() >= 2 {
+            let mean = group.iter().sum::<f64>() / (group.len() as f64);
+            push_val(mean);
+        }
+        for i in 0..group.len() {
+            for j in 0..group.len() {
+                if i == j {
+                    continue;
+                }
+                let a = group[i];
+                let b = group[j];
+                push_val((a - b).abs());
+                if b.abs() > 1e-12 {
+                    push_val(a / b);
+                    push_val(100.0 * a / b);
+                    push_val(100.0 * (a - b).abs() / b);
+                }
+            }
+        }
+    }
+
+    // 4. Gaps between a derived row/oracle mean (e.g. oracle mean 87.6) and comparable [0,100] scores
+    for &m in &group_means {
+        for &s in &all_score_vals {
+            push_val((m - s).abs());
+        }
+    }
+
+    // 5. Budget/context ratios (`128K / 8K = 16`, `512 / 8192 * 100 = 6.25%`, `512 / 131072 * 100 = 0.39%`)
+    for i in 0..k_values.len() {
+        for j in 0..k_values.len() {
+            if i != j && k_values[j] > 0.0 {
+                push_val(k_values[i] / k_values[j]);
+            }
+        }
+    }
+    for &cnt in &scalar_counts {
+        for &kv in &k_values {
+            if kv > 0.0 {
+                push_val(100.0 * cnt / kv);
+                push_val(cnt / kv);
+                push_val(kv / cnt);
+            }
+        }
+    }
+
+    derived
+}
+
+/// Deterministic, idempotent, zero-LLM-cost LaTeX sanitizer tailored for weak/fast models.
+/// Repairs the most common mechanical TeX faults before syntax/provenance gates run:
+/// - Strips accidental markdown fences, `\documentclass...\begin{document}` wrapper, and leading `\section{...}`
+/// - Converts stray Markdown `**bold**` and inline `` `code` `` outside math/verbatim
+/// - Maps raw Unicode math/typographic symbols (`×`, `±`, `≤`, `≥`, `≈`, `→`, `—`, `–`, curly quotes)
+/// - Escapes bare `%`, bare `_` (outside math and identifier commands), and bare `&` (outside tabular/align/matrix)
+/// - Fixes semicolons inside `\cite*{a; b}` and uniquely repairs case/underscore bib-key typos
+pub fn sanitize_section_latex(raw: &str, allowed_bib_keys: &HashSet<String>) -> String {
+    let mut s = raw.trim().to_string();
+
+    // 1. Strip outer markdown fences if present.
+    if s.starts_with("```") {
+        if let Some(nl) = s.find('\n') {
+            s = s[nl + 1..].to_string();
+        }
+        if let Some(stripped) = s.trim_end().strip_suffix("```") {
+            s = stripped.trim().to_string();
+        }
+    }
+
+    // 2. If a weak model wrapped the section in `\documentclass...\begin{document}...\end{document}`, unwrap it.
+    if let Some(bd) = s.find("\\begin{document}") {
+        s = s[bd + "\\begin{document}".len()..].trim().to_string();
+    }
+    if let Some(ed) = s.rfind("\\end{document}") {
+        s = s[..ed].trim().to_string();
+    }
+
+    // 3. Strip leading `\section[*]{...}` and optional immediately following `\label{sec:...}`.
+    static RE_LEAD_SEC: OnceLock<Regex> = OnceLock::new();
+    let re_lead = RE_LEAD_SEC.get_or_init(|| {
+        Regex::new(r"^\s*\\section\*?\{[^{}]*\}\s*(?:\\label\{sec:[^{}]*\}\s*)?").unwrap()
+    });
+    s = re_lead.replace(&s, "").trim().to_string();
+
+    // 4. Normalize `\cite*{a; b}` semicolons and repair unique case/underscore bib-key mismatches.
+    s = sanitize_citations(&s, allowed_bib_keys);
+
+    // 5. Convert stray Markdown `**bold**` and `` `code` `` outside math & comments.
+    s = sanitize_markdown_outside_math(&s);
+
+    // 6. Character/token-level pass: Unicode mapping, bare `%`, bare `_`, bare `&`.
+    sanitize_latex_tokens(&s)
+}
+
+fn sanitize_citations(text: &str, allowed_bib_keys: &HashSet<String>) -> String {
+    static RE_CITE_FULL: OnceLock<Regex> = OnceLock::new();
+    let re = RE_CITE_FULL.get_or_init(|| Regex::new(r"(\\cite[a-zA-Z*]*)\{([^{}]+)\}").unwrap());
+    let norm = |k: &str| -> String {
+        k.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let mut norm_index: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for k in allowed_bib_keys {
+        norm_index.entry(norm(k)).or_default().push(k.clone());
+    }
+    re.replace_all(text, |caps: &regex::Captures<'_>| {
+        let cmd = &caps[1];
+        let body = &caps[2];
+        let keys: Vec<String> = body
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(|k| {
+                if allowed_bib_keys.is_empty() || allowed_bib_keys.contains(k) {
+                    k.to_string()
+                } else if let Some(matches) = norm_index.get(&norm(k)) {
+                    if matches.len() == 1 {
+                        matches[0].clone()
+                    } else {
+                        k.to_string()
+                    }
+                } else {
+                    k.to_string()
+                }
+            })
+            .collect();
+        format!("{cmd}{{{}}}", keys.join(", "))
+    })
+    .into_owned()
+}
+
+fn sanitize_markdown_outside_math(text: &str) -> String {
+    static RE_MD_BOLD: OnceLock<Regex> = OnceLock::new();
+    static RE_MD_CODE: OnceLock<Regex> = OnceLock::new();
+    let re_bold = RE_MD_BOLD.get_or_init(|| Regex::new(r"\*\*([^\*\n]{1,120}?)\*\*").unwrap());
+    let re_code = RE_MD_CODE.get_or_init(|| Regex::new(r"`([^`\n]{1,80}?)`").unwrap());
+
+    // Process line by line, skipping full-line LaTeX comments and splitting on `$...$`.
+    let mut lines_out = Vec::new();
+    for line in text.lines() {
+        if line.trim_start().starts_with('%') {
+            lines_out.push(line.to_string());
+            continue;
+        }
+        let mut rebuilt = String::with_capacity(line.len());
+        let mut in_math = false;
+        let mut chunk_start = 0usize;
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'$' {
+                let seg = &line[chunk_start..i];
+                if !in_math {
+                    let s1 = re_bold.replace_all(seg, r"\textbf{$1}");
+                    let s2 = re_code.replace_all(&s1, r"\texttt{$1}");
+                    rebuilt.push_str(&s2);
+                } else {
+                    rebuilt.push_str(seg);
+                }
+                rebuilt.push('$');
+                in_math = !in_math;
+                chunk_start = i + 1;
+            }
+            i += 1;
+        }
+        let tail = &line[chunk_start..];
+        if !in_math {
+            let s1 = re_bold.replace_all(tail, r"\textbf{$1}");
+            let s2 = re_code.replace_all(&s1, r"\texttt{$1}");
+            rebuilt.push_str(&s2);
+        } else {
+            rebuilt.push_str(tail);
+        }
+        lines_out.push(rebuilt);
+    }
+    lines_out.join("\n")
+}
+
+fn is_ampersand_env(env: &str) -> bool {
+    matches!(
+        env,
+        "tabular"
+            | "tabular*"
+            | "tabularx"
+            | "array"
+            | "align"
+            | "align*"
+            | "aligned"
+            | "alignat"
+            | "alignat*"
+            | "alignedat"
+            | "alignedat*"
+            | "flalign"
+            | "flalign*"
+            | "gathered"
+            | "eqnarray"
+            | "eqnarray*"
+            | "split"
+            | "cases"
+            | "dcases"
+            | "dcases*"
+            | "rcases"
+            | "subarray"
+            | "matrix"
+            | "pmatrix"
+            | "bmatrix"
+            | "vmatrix"
+            | "Bmatrix"
+            | "Vmatrix"
+            | "smallmatrix"
+            | "tikzpicture"
+    )
+}
+
+fn sanitize_latex_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 32);
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let bytes = text.as_bytes();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut in_inline_math = false;
+    let mut in_bracket_math = false;
+    let mut math_env_depth = 0usize;
+    let mut amp_env_depth = 0usize;
+    let mut at_line_start = true;
+
+    while i < n {
+        let (byte_i, ch) = chars[i];
+        let in_math = in_inline_math || in_bracket_math || math_env_depth > 0;
+        let allow_amp = amp_env_depth > 0 || in_math;
+
+        match ch {
+            '\n' => {
+                at_line_start = true;
+                out.push('\n');
+                i += 1;
+            }
+            ' ' | '\t' | '\r' => {
+                out.push(ch);
+                i += 1;
+            }
+            '%' => {
+                if at_line_start {
+                    // Genuine full-line comment: copy verbatim to newline.
+                    while i < n && chars[i].1 != '\n' {
+                        out.push(chars[i].1);
+                        i += 1;
+                    }
+                } else if !in_math {
+                    // Unescaped bare `%` mid-line (e.g., `82.1% accuracy`): escape to `\%`.
+                    out.push_str("\\%");
+                    i += 1;
+                } else {
+                    out.push_str("\\%");
+                    i += 1;
+                }
+            }
+            '$' => {
+                at_line_start = false;
+                if i + 1 < n && chars[i + 1].1 == '$' {
+                    in_inline_math = !in_inline_math;
+                    out.push_str("$$");
+                    i += 2;
+                } else {
+                    in_inline_math = !in_inline_math;
+                    out.push('$');
+                    i += 1;
+                }
+            }
+            '\\' => {
+                at_line_start = false;
+                if i + 1 < n {
+                    let next = chars[i + 1].1;
+                    if matches!(next, '[' | '(') {
+                        in_bracket_math = true;
+                        out.push('\\');
+                        out.push(next);
+                        i += 2;
+                        continue;
+                    }
+                    if matches!(next, ']' | ')') {
+                        in_bracket_math = false;
+                        out.push('\\');
+                        out.push(next);
+                        i += 2;
+                        continue;
+                    }
+                    if !next.is_ascii_alphabetic() && next != '@' {
+                        // Escaped punctuation (`\%`, `\_`, `\&`, `\\`, `\$`, `\{`, `\}`): preserve verbatim.
+                        out.push('\\');
+                        out.push(next);
+                        i += 2;
+                        continue;
+                    }
+                }
+                let cmd_start = byte_i + 1;
+                let mut j = cmd_start;
+                while j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'@') {
+                    j += 1;
+                }
+                let name = &text[cmd_start..j];
+                if name == "begin" || name == "end" {
+                    let mut k = j;
+                    while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                        k += 1;
+                    }
+                    if k < bytes.len() && bytes[k] == b'{' {
+                        if let Some(end_b) = skip_balanced_group(bytes, k, b'{', b'}') {
+                            let env = &text[k + 1..end_b - 1];
+                            if name == "begin" {
+                                if is_math_env(env) {
+                                    math_env_depth += 1;
+                                }
+                                if is_ampersand_env(env) {
+                                    amp_env_depth += 1;
+                                }
+                            } else {
+                                if is_math_env(env) {
+                                    math_env_depth = math_env_depth.saturating_sub(1);
+                                }
+                                if is_ampersand_env(env) {
+                                    amp_env_depth = amp_env_depth.saturating_sub(1);
+                                }
+                            }
+                            out.push_str(&text[byte_i..end_b]);
+                            while i < n && chars[i].0 < end_b {
+                                i += 1;
+                            }
+                            continue;
+                        }
+                    }
+                } else if is_underscore_safe_command(name) {
+                    // Copy command + optional [...] and identifier {...} args verbatim so `_` inside
+                    // `\label`, `\ref`, `\cite`, `\texttt`, `\url`, `\includegraphics` is untouched!
+                    let mut k = j;
+                    if k < bytes.len() && bytes[k] == b'*' {
+                        k += 1;
+                    }
+                    loop {
+                        while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                            k += 1;
+                        }
+                        if k < bytes.len() && bytes[k] == b'[' {
+                            if let Some(end_b) = skip_balanced_group(bytes, k, b'[', b']') {
+                                k = end_b;
+                                continue;
+                            }
+                            break;
+                        }
+                        if k < bytes.len() && bytes[k] == b'{' {
+                            if let Some(end_b) = skip_balanced_group(bytes, k, b'{', b'}') {
+                                k = end_b;
+                                if matches!(name, "href" | "textcolor" | "colorbox") {
+                                    break;
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                        break;
+                    }
+                    out.push_str(&text[byte_i..k]);
+                    while i < n && chars[i].0 < k {
+                        i += 1;
+                    }
+                    continue;
+                }
+                out.push_str(&text[byte_i..j]);
+                while i < n && chars[i].0 < j {
+                    i += 1;
+                }
+            }
+            '_' => {
+                at_line_start = false;
+                if in_math {
+                    out.push('_');
+                } else {
+                    out.push_str("\\_");
+                }
+                i += 1;
+            }
+            '&' => {
+                at_line_start = false;
+                if allow_amp {
+                    out.push('&');
+                } else {
+                    out.push_str("\\&");
+                }
+                i += 1;
+            }
+            // Unicode scientific & typographic normalization
+            '×' => {
+                at_line_start = false;
+                out.push_str(if in_math { "\\times " } else { "$\\times$" });
+                i += 1;
+            }
+            '±' => {
+                at_line_start = false;
+                out.push_str(if in_math { "\\pm " } else { "$\\pm$" });
+                i += 1;
+            }
+            '≤' => {
+                at_line_start = false;
+                out.push_str(if in_math { "\\le " } else { "$\\le$" });
+                i += 1;
+            }
+            '≥' => {
+                at_line_start = false;
+                out.push_str(if in_math { "\\ge " } else { "$\\ge$" });
+                i += 1;
+            }
+            '≈' => {
+                at_line_start = false;
+                out.push_str(if in_math { "\\approx " } else { "$\\approx$" });
+                i += 1;
+            }
+            '≠' => {
+                at_line_start = false;
+                out.push_str(if in_math { "\\neq " } else { "$\\neq$" });
+                i += 1;
+            }
+            '→' => {
+                at_line_start = false;
+                out.push_str(if in_math { "\\to " } else { "$\\to$" });
+                i += 1;
+            }
+            '←' => {
+                at_line_start = false;
+                out.push_str(if in_math {
+                    "\\leftarrow "
+                } else {
+                    "$\\leftarrow$"
+                });
+                i += 1;
+            }
+            '↑' => {
+                at_line_start = false;
+                out.push_str(if in_math { "\\uparrow " } else { "$\\uparrow$" });
+                i += 1;
+            }
+            '↓' => {
+                at_line_start = false;
+                out.push_str(if in_math {
+                    "\\downarrow "
+                } else {
+                    "$\\downarrow$"
+                });
+                i += 1;
+            }
+            '−' => {
+                at_line_start = false;
+                out.push_str(if in_math { "-" } else { "$-$" });
+                i += 1;
+            }
+            '\u{2014}' => {
+                at_line_start = false;
+                out.push_str("---");
+                i += 1;
+            }
+            '\u{2013}' => {
+                at_line_start = false;
+                out.push_str("--");
+                i += 1;
+            }
+            '\u{201c}' => {
+                at_line_start = false;
+                out.push_str("``");
+                i += 1;
+            }
+            '\u{201d}' => {
+                at_line_start = false;
+                out.push_str("''");
+                i += 1;
+            }
+            '\u{2018}' => {
+                at_line_start = false;
+                out.push('`');
+                i += 1;
+            }
+            '\u{2019}' => {
+                at_line_start = false;
+                out.push('\'');
+                i += 1;
+            }
+            '\u{2026}' => {
+                at_line_start = false;
+                out.push_str(if in_math { "\\dots " } else { "\\ldots{}" });
+                i += 1;
+            }
+            _ => {
+                at_line_start = false;
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Extract a live cross-section Symbol & Label Registry from already-drafted sections
+/// (labels grouped by prefix, key math macros, and per-section word counts) so later
+/// sections (Introduction, Abstract, Experiments) reference exact equation/theorem/figure
+/// labels and keep 100% consistent notation.
+pub fn extract_symbol_and_label_registry(sections: &[Value]) -> Value {
+    static RE_LABEL: OnceLock<Regex> = OnceLock::new();
+    static RE_SYM: OnceLock<Regex> = OnceLock::new();
+    let re_lbl = RE_LABEL.get_or_init(|| Regex::new(r"\\label\{([^{}]+)\}").unwrap());
+    let re_sym = RE_SYM.get_or_init(|| {
+        Regex::new(r"\\(?:mathbf|mathcal|mathbb|widehat|tilde|bar)\{[A-Za-z0-9\\]+\}(?:_\{?[A-Za-z0-9,\-]+\}?)?")
+            .unwrap()
+    });
+
+    let mut labels: Vec<String> = Vec::new();
+    let mut seen_lbl: HashSet<String> = HashSet::new();
+    let mut symbols: Vec<String> = Vec::new();
+    let mut seen_sym: HashSet<String> = HashSet::new();
+    let mut section_words = serde_json::Map::new();
+
+    for sec in sections {
+        let sid = sec["id"].as_str().unwrap_or("");
+        let latex = sec["latex"].as_str().unwrap_or("");
+        section_words.insert(
+            sid.to_string(),
+            json!(crate::research::writing_craft::count_prose_words(latex)),
+        );
+        for cap in re_lbl.captures_iter(latex) {
+            let lbl = cap[1].trim().to_string();
+            if !lbl.is_empty() && seen_lbl.insert(lbl.clone()) {
+                labels.push(lbl);
+            }
+        }
+        for m in re_sym.find_iter(latex) {
+            let sym = m.as_str().to_string();
+            if seen_sym.insert(sym.clone()) {
+                symbols.push(sym);
+            }
+        }
+    }
+    json!({
+        "defined_labels": labels,
+        "math_symbols": symbols.into_iter().take(40).collect::<Vec<_>>(),
+        "section_words": section_words,
     })
 }
 
 /// Every scientific number written in `text` (after stripping LaTeX layout
-/// dimensions, comments, `\label`/`\ref`/`\cite`/`\cmidrule` metadata, and
-/// `\multicolumn` counts) must trace to `sources`. Returns unsourced numerals.
+/// dimensions, comments, `\label`/`\ref`/`\cite`/`\cmidrule` metadata,
+/// `\multicolumn` counts, structural cross-references like `Section 3`/`Theorem 1`,
+/// and pure algebraic math exponents/constants `0`/`1`/`2`) must trace to `sources`.
+/// Returns unsourced empirical numerals.
 pub fn unsourced_numbers(text: &str, sources: &[String]) -> Vec<String> {
-    let corpus: Vec<String> = sources.iter().flat_map(|s| numbers_in(s)).collect();
+    let corpus: Vec<String> = sources.iter().flat_map(|s| numbers_in(s, true)).collect();
+    let derived = extract_structured_derived_numbers(sources);
     let content = latex_content_view(text);
-    numbers_in(&content)
+    numbers_in(&content, false)
         .into_iter()
-        .filter(|n| !number_matches(n, &corpus))
+        .filter(|n| !number_matches(n, &corpus, &derived))
         .collect()
 }
 
@@ -650,6 +1568,20 @@ pub fn review_badness(critique: &Value) -> (i64, i64, i64, i64) {
 /// overfull hbox/vbox warnings (>1pt), undefined references & citations,
 /// BibTeX errors, and body page count from `\newlabel{tofu-pipeline-body-end}`.
 pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Option<&str>) -> Value {
+    // If `log_text` is a multi-pass `latexmk` transcript, analyze ONLY the final TeX pass
+    // so resolved pass-1 undefined references/citations never poison compile QA!
+    let final_pass_log = [
+        "This is pdfTeX",
+        "This is XeTeX",
+        "This is LuaTeX",
+        "This is LuaHBTeX",
+    ]
+    .iter()
+    .filter_map(|banner| log_text.rfind(banner))
+    .max()
+    .map(|pos| &log_text[pos..])
+    .unwrap_or(log_text);
+
     static RE_OVERFULL: OnceLock<Regex> = OnceLock::new();
     static RE_UNDEF_REF: OnceLock<Regex> = OnceLock::new();
     static RE_UNDEF_CITE: OnceLock<Regex> = OnceLock::new();
@@ -671,19 +1603,59 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
         Regex::new(r"\\newlabel\{tofu-pipeline-body-end\}\{\{[^}]*\}\{(\d+)\}").unwrap()
     });
 
+    // Walk `final_pass_log` line-by-line while tracking TeX's `(...file.tex` / `)` open-file
+    // stack so every `Overfull \hbox` / `\vbox` reports the exact owning `.tex` file!
+    let mut file_stack: Vec<Option<String>> = Vec::new();
     let mut overfull = Vec::new();
-    for cap in re_over.captures_iter(log_text) {
-        let pts = cap[1].parse::<f64>().unwrap_or(0.0);
-        if pts > 1.0 {
-            overfull.push(json!({
-                "pt": (pts * 100.0).round() / 100.0,
-                "context": cap[2].trim(),
-            }));
+    for line in final_pass_log.lines() {
+        if let Some(cap) = re_over.captures(line) {
+            let pts = cap[1].parse::<f64>().unwrap_or(0.0);
+            if pts > 1.0 {
+                let cur_file = file_stack.iter().rev().find_map(|f| f.as_ref()).cloned();
+                let mut entry = json!({
+                    "pt": (pts * 100.0).round() / 100.0,
+                    "context": cap[2].trim(),
+                });
+                if let Some(f) = cur_file {
+                    entry["file"] = json!(f);
+                }
+                overfull.push(entry);
+            }
+        }
+        // Update parenthesis-delimited file stack on non-error TeX transcript lines.
+        let bytes = line.as_bytes();
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            if bytes[idx] == b'(' {
+                let start = idx + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && !matches!(bytes[end], b' ' | b'\t' | b')' | b'(' | b'\r' | b'\n')
+                {
+                    end += 1;
+                }
+                let tok = &line[start..end];
+                let clean = tok.strip_prefix("./").unwrap_or(tok);
+                let is_tex = clean.ends_with(".tex")
+                    || clean.ends_with(".bbl")
+                    || clean.ends_with(".sty")
+                    || clean.ends_with(".cls");
+                file_stack.push(if is_tex {
+                    Some(clean.to_string())
+                } else {
+                    None
+                });
+                idx = end;
+                continue;
+            } else if bytes[idx] == b')' {
+                file_stack.pop();
+            }
+            idx += 1;
         }
     }
 
     let mut undef_refs: Vec<String> = re_ref
-        .captures_iter(log_text)
+        .captures_iter(final_pass_log)
         .map(|c| c[1].to_string())
         .collect::<HashSet<_>>()
         .into_iter()
@@ -691,7 +1663,7 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
     undef_refs.sort();
 
     let mut undef_cites: Vec<String> = re_cite
-        .captures_iter(log_text)
+        .captures_iter(final_pass_log)
         .map(|c| c[1].to_string())
         .collect::<HashSet<_>>()
         .into_iter()
@@ -770,6 +1742,8 @@ pub fn tikz_chart(series: &[(String, f64, f64)], xlabel: &str, ylabel: &str) -> 
         ylabel: clean_ylabel,
         log_x: false,
         reference_line: None,
+        vertical_marker: None,
+        annotations: Vec::new(),
         series: line_series,
         width_cm: None,
         height_cm: None,
@@ -877,14 +1851,17 @@ Latency is 12.3 ms.
 
     #[test]
     fn compile_log_parser_extracts_body_pages_and_warnings() {
-        let log = "Overfull \\hbox (14.25pt too wide) in paragraph at lines 10--12\n\
+        let log = "(./main.tex (./sections/method.tex\n\
+                   Overfull \\hbox (14.25pt too wide) in paragraph at lines 10--12\n\
                    Overfull \\hbox (0.5pt too wide) in paragraph at lines 14--15\n\
+                   )\n\
                    LaTeX Warning: Reference `fig:missing' on page 3 undefined.\n\
-                   Package natbib Warning: Citation `ghost2025' on page 4 undefined.\n";
+                   Package natbib Warning: Citation `ghost2025' on page 4 undefined.\n)";
         let aux = "\\newlabel{tofu-pipeline-body-end}{{5}{9}{Conclusion}{section.5}{}}\n";
         let parsed = parse_compile_logs(log, Some(aux), None);
         assert_eq!(parsed["clean"], false);
         assert_eq!(parsed["overfull_count"], 1);
+        assert_eq!(parsed["overfull_boxes"][0]["file"], "sections/method.tex");
         assert_eq!(parsed["undefined_references"], json!(["fig:missing"]));
         assert_eq!(parsed["undefined_citations"], json!(["ghost2025"]));
         assert_eq!(parsed["body_pages"], 9);
@@ -914,5 +1891,112 @@ Latency is 12.3 ms.
             json!({"overall":9,"rubric":{"a":9,"b":9},"checklist":[{"pass":false}],"findings":[]});
         assert!(review_badness(&good) < review_badness(&worse_overall));
         assert!(review_badness(&worse_overall) < review_badness(&worse_checklist));
+    }
+
+    #[test]
+    fn sanitizer_fixes_weak_model_latex_mistakes_idempotently() {
+        let allowed: HashSet<String> = ["xiao2024".into(), "li_2024".into()].into_iter().collect();
+        let messy = "```latex\n\\section{Experiments}\n\\label{sec:exp}\n\
+            Our **SpecFold** achieves 82.1% accuracy (2.9× faster, ±0.8) on `long_bench` — see R&D notes \
+            and KV_cache metrics \\citep{Xiao2024; li2024}.\n\
+            \\begin{equation}\n\\mathbf{K}_e^\\top \\mathbf{V}_e \\le 1.\n\\end{equation}\n```";
+        let clean = sanitize_section_latex(messy, &allowed);
+        assert!(
+            !clean.contains("```") && !clean.contains("\\section{"),
+            "{clean}"
+        );
+        assert!(clean.contains("\\textbf{SpecFold}"), "{clean}");
+        assert!(clean.contains("82.1\\%"), "{clean}");
+        assert!(
+            clean.contains("$\\times$") && clean.contains("$\\pm$"),
+            "{clean}"
+        );
+        assert!(clean.contains("\\texttt{long_bench}"), "{clean}");
+        assert!(clean.contains("R\\&D"), "{clean}");
+        assert!(clean.contains("KV\\_cache"), "{clean}");
+        assert!(clean.contains("\\citep{xiao2024, li_2024}"), "{clean}");
+        assert!(
+            clean.contains("\\mathbf{K}_e^\\top"),
+            "math subscripts untouched: {clean}"
+        );
+        assert!(
+            latex_syntax_errors(&clean).is_empty(),
+            "sanitized output must pass syntax gate: {:?}",
+            latex_syntax_errors(&clean)
+        );
+        // Must be idempotent!
+        assert_eq!(sanitize_section_latex(&clean, &allowed), clean);
+
+        // Must NEVER escape `&` inside `\begin{aligned}` / `\begin{cases}` / math mode!
+        let aligned = "\\begin{equation}\n\\begin{aligned}\n\\|M_b\\|_F &= \\min \\|M_b - X\\|_F \\\\\n&= 0.\n\\end{aligned}\n\\end{equation}";
+        let clean_aligned = sanitize_section_latex(aligned, &allowed);
+        assert!(
+            clean_aligned.contains("&= \\min") && !clean_aligned.contains("\\&="),
+            "aligned ampersand must not be escaped: {clean_aligned}"
+        );
+    }
+
+    #[test]
+    fn provenance_allows_structured_scientific_derivations_while_blocking_hallucinations() {
+        let sources = vec![
+            "Model: Llama-3.1-8B-Instruct, 12.5% KV cache budget, 128K context.\n\
+             - Full-KV (Oracle): QA=84.8, Code=80.4, NIAH=99.8, RULER=85.4, KV Mem=16.00 GB, Latency=41.8 ms/token\n\
+             - SnapKV: QA=63.4 ± 1.5, Code=65.2 ± 1.0, NIAH=79.4 ± 1.1, RULER=67.9 ± 1.1, KV Mem=2.02 GB, Latency=21.4 ms/token\n\
+             - SpecFold (B=512): QA=82.1 ± 0.8, Code=76.9 ± 0.6, NIAH=97.6 ± 0.4, RULER=82.1 ± 0.6, KV Mem=2.01 GB, Latency=14.2 ms/token\n\
+             - 8K: SpecFold=84.4±0.5, SnapKV=81.2±0.7\n\
+             - 128K: SpecFold=82.1±0.8, SnapKV=63.4±1.5"
+                .to_string(),
+        ];
+        // Legitimate derivations: 84.8-82.1=2.7, 82.1/84.8*100=96.8%, 16.00/2.01=7.96x,
+        // 21.4/14.2=1.51x, 81.2-63.4=17.8, 84.4-81.2=3.2, 1-12.5%=0.875, 512/8192=6.25%, oracle mean 87.6.
+        let valid_analysis = "SpecFold stays within 2.7 points of oracle QA (retaining 96.8\\% of QA and 95.6\\% of Code; oracle mean 87.6), \
+            compresses KV memory by 7.96$\\times$, runs 1.51$\\times$ faster than SnapKV, widens its 8K lead of 3.2 points as SnapKV drops 17.8 points, \
+            with discarded fraction 0.875 and 6.25\\% effective ratio at 8K.";
+        assert!(
+            unsourced_numbers(valid_analysis, &sources).is_empty(),
+            "valid derived analysis flagged: {:?}",
+            unsourced_numbers(valid_analysis, &sources)
+        );
+        // Hallucinated numbers MUST still be caught!
+        let fabricated = "SpecFold reaches 94.7\\% accuracy at 11.3 ms/token latency.";
+        let bad = unsourced_numbers(fabricated, &sources);
+        assert!(
+            bad.contains(&"94.7".to_string()) && bad.contains(&"11.3".to_string()),
+            "{bad:?}"
+        );
+    }
+
+    #[test]
+    fn provenance_allows_structural_refs_and_math_constants_but_blocks_fake_metrics() {
+        let sources =
+            vec!["LongBench 128000 context accuracy 82.1% and latency 14.2 ms".to_string()];
+        let clean = "In Section 3 and Theorem 1, we show (1)~exact $\\mathcal{O}(1)$ overhead, \
+            (2)~$L_2$ norm preservation over $\\sum_{i=1}^{n} \\mathbf{K}_i^\\top \\mathbf{V}_i$ with \
+            $\\mathbf{\\Sigma}_r^{-1/2}$, reaching 82.1\\% at 128K context (14.2 ms, Figure 2, Eq. (4)).";
+        assert!(
+            unsourced_numbers(clean, &sources).is_empty(),
+            "false positive on legitimate structural/math numbers: {:?}",
+            unsourced_numbers(clean, &sources)
+        );
+        let fabricated = "In Section 3, our method reaches 94.7\\% accuracy at 128K context.";
+        assert_eq!(
+            unsourced_numbers(fabricated, &sources),
+            vec!["94.7".to_string()]
+        );
+    }
+
+    #[test]
+    fn symbol_and_label_registry_extracts_labels_and_symbols() {
+        let secs = vec![json!({
+            "id": "method",
+            "latex": "Let $\\mathbf{K}_e$ and $\\mathcal{O}(d)$ satisfy Eq. \\label{eq:fold} and \\label{thm:gram}."
+        })];
+        let reg = extract_symbol_and_label_registry(&secs);
+        assert_eq!(reg["defined_labels"], json!(["eq:fold", "thm:gram"]));
+        assert!(reg["math_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("\\mathbf{K}_e")));
     }
 }

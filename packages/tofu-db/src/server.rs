@@ -634,6 +634,24 @@ impl StorageV2Session {
         self.finish_admitted(admitted, result, notices)
     }
 
+    pub(crate) fn dispatch_admitted_compiled(
+        &self,
+        database: &mut AuthorityDatabase,
+        admitted: crate::semantic::AdmittedRequest<'_>,
+        ir: &crate::transaction_ir::TransactionIr,
+        now_unix_ms: u64,
+    ) -> DispatchedResponse {
+        let mut notices = Vec::new();
+        let result = crate::semantic_executor::execute_compiled_ir_with_notices(
+            database,
+            admitted,
+            ir,
+            now_unix_ms,
+            &mut notices,
+        );
+        self.finish_admitted(admitted, result, notices)
+    }
+
     fn finish_admitted(
         &self,
         admitted: crate::semantic::AdmittedRequest<'_>,
@@ -2008,23 +2026,56 @@ fn dispatch_one_request_inner_mode_with_cancel(
                 }
             }
             Ok(mut admitted) => {
-                if allow_parallel {
-                    if let Some(outcome) = try_parallel_command(
-                        stores,
-                        session,
+                // Request-scoped memo: parallel preparation / exclusive
+                // rehearsal compresses chunks once off-lock; exclusive
+                // execution and any defer_spill replay reuse exact frames
+                // without re-running Zstd under the authority mutex.
+                let mut chunk_memo = Some(crate::blob_codec::ChunkEncodingMemoGuard::enter());
+                let (mut compiled_ir, parallel_safe) = {
+                    let _probe = crate::request_profile::Probe::new(
+                        crate::request_profile::PARALLEL_COMPILE,
+                    );
+                    match crate::semantic_executor::compile_admitted_command_once(
                         admitted,
-                        now_unix_ms,
-                        connection_alive,
-                    )? {
-                        return Ok(outcome);
+                        now_unix_ms(),
+                    ) {
+                        Ok(Some((ir, safe))) => (Some(ir), safe),
+                        Ok(None) => (None, false),
+                        Err(error) => {
+                            let response = RequestDispatch::Responded(session.finish_admitted(
+                                admitted,
+                                Err(error),
+                                Vec::new(),
+                            ));
+                            return Ok(response);
+                        }
+                    }
+                };
+                let mut parallel_warmed = false;
+                if allow_parallel && parallel_safe {
+                    if let Some(ir) = compiled_ir.as_ref() {
+                        match try_parallel_command_compiled(
+                            stores,
+                            session,
+                            admitted,
+                            ir,
+                            now_unix_ms,
+                            connection_alive,
+                        )? {
+                            ParallelCommandOutcome::Dispatched(outcome) => return Ok(outcome),
+                            ParallelCommandOutcome::FallbackWarmed => {
+                                parallel_warmed = true;
+                            }
+                            ParallelCommandOutcome::FallbackCold => {}
+                        }
                     }
                 }
                 let is_command = admitted.request.command_id.is_some();
-                // Request-scoped memo: rehearsal compresses chunks once off-lock;
-                // exclusive execution and any defer_spill replay reuse exact frames
-                // without re-running Zstd under the authority mutex.
-                let mut chunk_memo = Some(crate::blob_codec::ChunkEncodingMemoGuard::enter());
-                rehearse_exclusive_execution(stores, admitted, now_unix_ms());
+                if !parallel_warmed {
+                    if let Some(ir) = compiled_ir.as_ref() {
+                        rehearse_exclusive_ir(stores, admitted, ir, now_unix_ms());
+                    }
+                }
                 let mut parks = 0_u8;
                 // Open from a deferred spill until its replay has committed.
                 let mut spill_window: Option<DeferredSpillWindow> = None;
@@ -2049,12 +2100,20 @@ fn dispatch_one_request_inner_mode_with_cancel(
                                 let spill = spill_window
                                     .is_none()
                                     .then(crate::engine::SpillDeferralScope::allow);
-                                let response = session.dispatch_admitted(
-                                    &mut authority,
-                                    admitted,
-                                    now_unix_ms(),
-                                    stores.authority_gc_budget,
-                                );
+                                let response = match compiled_ir.as_ref() {
+                                    Some(ir) => session.dispatch_admitted_compiled(
+                                        &mut authority,
+                                        admitted,
+                                        ir,
+                                        now_unix_ms(),
+                                    ),
+                                    None => session.dispatch_admitted(
+                                        &mut authority,
+                                        admitted,
+                                        now_unix_ms(),
+                                        stores.authority_gc_budget,
+                                    ),
+                                };
                                 (response, spill.and_then(|spill| spill.take_deferred()))
                             };
                             if let Some(references) = deferred_spill {
@@ -2069,9 +2128,11 @@ fn dispatch_one_request_inner_mode_with_cancel(
                                 );
                                 drop(authority);
                                 drop(response);
-                                if let Err(error) =
-                                    window.blocks.publish_deferred_spill(&references)
-                                {
+                                if let Err(error) = publish_deferred_spill_outside_authority(
+                                    stores,
+                                    &window.blocks,
+                                    &references,
+                                ) {
                                     crate::engine_log::warn("spill_deferral", &format!(
                                         "off-lock publication failed; the replay spills inline: {error}"));
                                 }
@@ -2181,6 +2242,7 @@ fn dispatch_one_request_inner_mode_with_cancel(
                         break attempt;
                     }
                     parks += 1;
+                    compiled_ir = None;
                     admitted = match admit(now_unix_ms()) {
                         Ok(admitted) => admitted,
                         Err(response) => break response.into(),
@@ -2207,10 +2269,18 @@ pub(crate) use command_continuation::{CompiledOwnedCommand, OwnedCommandOutcome}
 #[allow(clippy::large_enum_variant)]
 enum ParallelPreparationOutcome {
     Fallback,
+    FallbackWarmed,
     Finished(RequestDispatch),
     Prepared(crate::transaction_ir::PreparedTransactionIr),
 }
 
+enum ParallelCommandOutcome {
+    Dispatched(RequestDispatch),
+    FallbackWarmed,
+    FallbackCold,
+}
+
+#[cfg(test)]
 fn try_parallel_command(
     stores: &StorageV2Stores<'_>,
     session: &StorageV2Session,
@@ -2218,8 +2288,79 @@ fn try_parallel_command(
     now_unix_ms: &mut impl FnMut() -> u64,
     connection_alive: &mut impl FnMut() -> bool,
 ) -> io::Result<Option<RequestDispatch>> {
-    match prepare_parallel_command(stores, session, admitted, now_unix_ms, connection_alive)? {
-        ParallelPreparationOutcome::Fallback => Ok(None),
+    let ir = match crate::semantic_executor::compile_parallel_transaction(admitted, now_unix_ms()) {
+        Ok(Some(ir)) => ir,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            return Ok(Some(RequestDispatch::Responded(session.finish_admitted(
+                admitted,
+                Err(error),
+                Vec::new(),
+            ))));
+        }
+    };
+    match try_parallel_command_compiled(
+        stores,
+        session,
+        admitted,
+        &ir,
+        now_unix_ms,
+        connection_alive,
+    )? {
+        ParallelCommandOutcome::Dispatched(response) => Ok(Some(response)),
+        ParallelCommandOutcome::FallbackWarmed | ParallelCommandOutcome::FallbackCold => Ok(None),
+    }
+}
+
+#[cfg(test)]
+fn prepare_parallel_command(
+    stores: &StorageV2Stores<'_>,
+    session: &StorageV2Session,
+    admitted: crate::semantic::AdmittedRequest<'_>,
+    now_unix_ms: &mut impl FnMut() -> u64,
+    connection_alive: &mut impl FnMut() -> bool,
+) -> io::Result<ParallelPreparationOutcome> {
+    let ir = match crate::semantic_executor::compile_parallel_transaction(admitted, now_unix_ms()) {
+        Ok(Some(ir)) => ir,
+        Ok(None) => return Ok(ParallelPreparationOutcome::Fallback),
+        Err(error) => {
+            return Ok(ParallelPreparationOutcome::Finished(
+                RequestDispatch::Responded(session.finish_admitted(
+                    admitted,
+                    Err(error),
+                    Vec::new(),
+                )),
+            ));
+        }
+    };
+    prepare_parallel_command_compiled(
+        stores,
+        session,
+        admitted,
+        &ir,
+        now_unix_ms,
+        connection_alive,
+    )
+}
+
+fn try_parallel_command_compiled(
+    stores: &StorageV2Stores<'_>,
+    session: &StorageV2Session,
+    admitted: crate::semantic::AdmittedRequest<'_>,
+    ir: &crate::transaction_ir::TransactionIr,
+    now_unix_ms: &mut impl FnMut() -> u64,
+    connection_alive: &mut impl FnMut() -> bool,
+) -> io::Result<ParallelCommandOutcome> {
+    match prepare_parallel_command_compiled(
+        stores,
+        session,
+        admitted,
+        ir,
+        now_unix_ms,
+        connection_alive,
+    )? {
+        ParallelPreparationOutcome::Fallback => Ok(ParallelCommandOutcome::FallbackCold),
+        ParallelPreparationOutcome::FallbackWarmed => Ok(ParallelCommandOutcome::FallbackWarmed),
         ParallelPreparationOutcome::Finished(response) => {
             // A refusal can report state its preparation replica read before
             // the WAL acknowledged it; answer once everything requested is.
@@ -2230,44 +2371,31 @@ fn try_parallel_command(
                 barrier
                     .wait_requested_acknowledged(Instant::now() + crate::wal::MAX_BARRIER_WAIT)?;
             }
-            Ok(Some(response))
+            Ok(ParallelCommandOutcome::Dispatched(response))
         }
-        ParallelPreparationOutcome::Prepared(prepared) => finish_parallel_command(
+        ParallelPreparationOutcome::Prepared(prepared) => match finish_parallel_command(
             stores,
             session,
             admitted,
             prepared,
             now_unix_ms,
             connection_alive,
-        ),
+        )? {
+            Some(response) => Ok(ParallelCommandOutcome::Dispatched(response)),
+            None => Ok(ParallelCommandOutcome::FallbackWarmed),
+        },
     }
 }
 
-fn prepare_parallel_command(
+fn prepare_parallel_command_compiled(
     stores: &StorageV2Stores<'_>,
     session: &StorageV2Session,
     admitted: crate::semantic::AdmittedRequest<'_>,
+    ir: &crate::transaction_ir::TransactionIr,
     now_unix_ms: &mut impl FnMut() -> u64,
     connection_alive: &mut impl FnMut() -> bool,
 ) -> io::Result<ParallelPreparationOutcome> {
     let request = admitted.request;
-    let compiled = {
-        let _probe = crate::request_profile::Probe::new(crate::request_profile::PARALLEL_COMPILE);
-        crate::semantic_executor::compile_parallel_transaction(admitted, now_unix_ms())
-    };
-    let ir = match compiled {
-        Ok(Some(ir)) => ir,
-        Ok(None) => return Ok(ParallelPreparationOutcome::Fallback),
-        Err(error) => {
-            return Ok(ParallelPreparationOutcome::Finished(
-                RequestDispatch::Responded(session.finish_admitted(
-                    admitted,
-                    Err(error),
-                    Vec::new(),
-                )),
-            ))
-        }
-    };
     let remaining = request.deadline_unix_ms.saturating_sub(now_unix_ms());
     // Pin saturation is admission pressure, not a reason to execute the whole
     // command under the writer mutex. Share the query lane's bounded,
@@ -2315,7 +2443,7 @@ fn prepare_parallel_command(
             ))
         }
     };
-    prepare_parallel_ir(replica, session, admitted, &ir, now_unix_ms)
+    prepare_parallel_ir(replica, session, admitted, ir, now_unix_ms)
 }
 
 fn prepare_parallel_ir(
@@ -2347,7 +2475,7 @@ fn prepare_parallel_ir(
                 crate::fsync_stats::ParallelFallbackPhase::Preparation,
                 &error,
             );
-            return Ok(ParallelPreparationOutcome::Fallback);
+            return Ok(ParallelPreparationOutcome::FallbackWarmed);
         }
         Err(error) => {
             return Ok(ParallelPreparationOutcome::Finished(
@@ -2584,21 +2712,55 @@ fn prepared_commit_refused_off_lock(
     }
 }
 
-/// Executes the command once on a lock-free, preparation-capable replica of
-/// the newest published head and drops everything it produced, so the pages
-/// its exclusive execution reads are cached before it queues for the writer.
-/// The command still executes exactly once, in FIFO order under the writer,
-/// so the exclusive lane keeps its progress guarantee.
-fn rehearse_exclusive_execution(
+/// DB-5 Route 2: publishes a multi-block deferred spill by packing its staged
+/// payloads into bounded `TDBSEG01` payload segment(s) off the authority mutex
+/// and adopting them via the 3-phase lock-free catalog publication funnel
+/// (zero block-store I/O under the authority mutex). Single-block spills,
+/// legacy stores, and busy/full catalogs fall back transparently to the loose
+/// deferred-spill path.
+fn publish_deferred_spill_outside_authority(
+    stores: &StorageV2Stores<'_>,
+    blocks: &Arc<crate::block::BlockStore>,
+    references: &std::collections::BTreeSet<crate::block::BlockId>,
+) -> io::Result<()> {
+    let (payloads, sync_only) = blocks.collect_deferred_spill_payloads(references)?;
+    if let Some(batch) = blocks.pack_payloads_into_segments(payloads)? {
+        let prepared = {
+            let mut authority =
+                crate::authority_admission::lock_authority_notifying(stores.authority)?;
+            authority.try_prepare_external_segment_adoption(batch)?
+        };
+        if let Ok(prepared) = prepared {
+            let outcome = crate::engine::publish_prepared_external_segment_adoption(&prepared);
+            let finish_result = {
+                let mut authority =
+                    crate::authority_admission::lock_authority_notifying(stores.authority)?;
+                authority.finish_external_segment_adoption(prepared, outcome)
+            };
+            finish_result?;
+            if !sync_only.is_empty() {
+                blocks.flush_pending_references(&sync_only)?;
+            }
+            return Ok(());
+        }
+        // Catalog full or another physical publication owns the lane: the
+        // unadopted batch's Drop defers segment retirement and we fall back to
+        // loose publication off-lock.
+    }
+    blocks.publish_deferred_spill(references)
+}
+
+/// Executes the already-compiled command IR once on a lock-free,
+/// preparation-capable replica of the newest published head and drops
+/// everything it produced, so the pages its exclusive execution reads are
+/// cached before it queues for the writer.
+fn rehearse_exclusive_ir(
     stores: &StorageV2Stores<'_>,
     admitted: crate::semantic::AdmittedRequest<'_>,
+    ir: &crate::transaction_ir::TransactionIr,
     now_unix_ms: u64,
 ) {
     let Some(view) = &stores.published_queries else {
-        return;
-    };
-    let Some(ir) = crate::semantic_executor::compile_exclusive_rehearsal(admitted, now_unix_ms)
-    else {
         return;
     };
     let _rehearsal =
@@ -2615,8 +2777,7 @@ fn rehearse_exclusive_execution(
     if let Ok(crate::transaction_ir::PreparedTransactionIr {
         transaction: Some(mut transaction),
         ..
-    }) =
-        crate::transaction_ir::prepare_transaction_ir_with_deadline(&mut replica, &ir, remaining)
+    }) = crate::transaction_ir::prepare_transaction_ir_with_deadline(&mut replica, ir, remaining)
     {
         let _ = replica.rehearse_commit_owned_effects(&mut transaction);
     }

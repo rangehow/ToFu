@@ -12,6 +12,7 @@ pub(crate) enum RotationPublication {
 pub(crate) struct PreparedRotationPublication {
     manifest: HistoryManifest,
     manifest_pages: Vec<Vec<u8>>,
+    pub(super) present_manifest_pages: BTreeSet<BlockId>,
     manifest_id: BlockId,
     catchup: Option<ControlState>,
     next: ControlState,
@@ -77,6 +78,13 @@ impl Engine {
             };
             let manifest_pages = manifest.encode_pages()?;
             let manifest_id = BlockId::for_payload(manifest_pages.last().unwrap());
+            let present_manifest_pages: BTreeSet<BlockId> = self
+                .history_manifest
+                .as_ref()
+                .into_iter()
+                .flat_map(|existing| existing.manifest_page_ids.iter().copied())
+                .chain(self.state.history_manifest_block_id)
+                .collect();
             let mut generation = self.state.generation;
             let catchup = if self.control_dirty {
                 generation = generation.checked_add(1).ok_or_else(|| {
@@ -107,6 +115,7 @@ impl Engine {
             let prepared = PreparedRotationPublication {
                 manifest,
                 manifest_pages,
+                present_manifest_pages,
                 manifest_id,
                 catchup,
                 next,
@@ -209,7 +218,11 @@ pub(crate) fn publish_rotation_publication(
         let _timer = crate::fsync_stats::StageTimer::diagnostic(
             crate::fsync_stats::STAGE_ROTATION_INSTALL_MANIFEST,
         );
-        HistoryManifest::publish_pages(&prepared.manifest_pages, &prepared.blocks)?;
+        HistoryManifest::publish_pages_skipping_present(
+            &prepared.manifest_pages,
+            &prepared.blocks,
+            &prepared.present_manifest_pages,
+        )?;
     }
     let _timer = crate::fsync_stats::StageTimer::diagnostic(
         crate::fsync_stats::STAGE_ROTATION_INSTALL_CONTROL,

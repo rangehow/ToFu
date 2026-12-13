@@ -3327,4 +3327,156 @@ mod tests {
         .unwrap();
         assert_eq!(row["message"], "PDF 1.00 MiB, 8 pages (build abcdef012345)");
     }
+
+    #[test]
+    fn tex_diagnostics_overfull_fonts_images_and_quality_report() {
+        let log = "./main.tex:8: LaTeX Error: File `foo.sty' not found.\n\
+                   ./main.tex:8: LaTeX Error: File `foo.sty' not found.\n\
+                   LaTeX Warning: Citation `bar2025' on page 1 undefined on input line 14.\n\
+                   LaTeX Warning: Reference `fig:arch' on page 2 undefined on input line 22.\n\
+                   ! Undefined control sequence.\nl.31 \\bogus\n";
+        let diags = parse_tex_diagnostics(log, None, None, 10);
+        assert_eq!(diags.len(), 4);
+        assert_eq!(diags[0]["code"], "missing_package");
+        assert_eq!(diags[0]["line"], 8);
+        assert_eq!(diags[1]["code"], "undefined_citation");
+        assert_eq!(diags[1]["line"], 14);
+        assert_eq!(diags[2]["code"], "undefined_reference");
+        assert_eq!(diags[2]["line"], 22);
+        assert_eq!(diags[3]["code"], "tex_error");
+        assert_eq!(diags[3]["line"], 31);
+
+        let ov = overfull_diagnostics(
+            "(./main.tex\nOverfull \\hbox (15.2pt too wide) in paragraph at lines 40--44\n",
+            None,
+            None,
+        );
+        assert_eq!(ov.len(), 1);
+        assert_eq!(ov[0]["code"], "overfull_hbox");
+        assert_eq!(ov[0]["file"], "main.tex");
+        assert_eq!(ov[0]["line"], 40);
+
+        let pdffonts_out = "\
+name                                 type              encoding         emb sub uni object ID\n\
+------------------------------------ ----------------- ---------------- --- --- --- ---------\n\
+ABCDEF+CMR10                         Type 1            Builtin          yes yes no       4  0\n\
+Helvetica                            Type 1            Standard         no  no  no       7  0\n";
+        let font_rows = fonts_rows(Some(pdffonts_out));
+        assert_eq!(font_rows.len(), 1);
+        assert_eq!(font_rows[0]["severity"], "error");
+        assert!(font_rows[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Helvetica"));
+        assert_eq!(fonts_rows(None)[0]["code"], "fonts_check_failed");
+
+        let pdfimages_out = "\
+page   num  type   width height color comp bpc  enc interp  object ID x-ppi y-ppi size ratio\n\
+   1     0  image    400    300  rgb     3   8  dct no            9  0    96    96  12K  3.4%\n\
+   2     1  image    800    600  rgb     3   8  dct no           10  0   150   150  48K  3.4%\n\
+   3     2  image   1600   1200  rgb     3   8  dct no           11  0   300   300  96K  3.4%\n";
+        let img_rows = image_dpi_rows(Some(pdfimages_out));
+        assert_eq!(img_rows.len(), 2);
+        assert_eq!(img_rows[0]["severity"], "error");
+        assert!(img_rows[0]["message"].as_str().unwrap().contains("96 DPI"));
+        assert_eq!(img_rows[1]["severity"], "warning");
+        assert!(img_rows[1]["message"].as_str().unwrap().contains("150 DPI"));
+
+        let report = format_quality_report(&diags[..1], &font_rows);
+        assert!(report.contains("Helvetica"));
+    }
+
+    #[test]
+    fn synctex_forward_inverse_and_geometry_mapping_roundtrip() {
+        // 1 bp = 65781.76 sp roughly; use 6578176 sp (~100 bp) for clean coordinates.
+        let synctex = "\
+SyncTeX Version:1\n\
+Input:1:./main.tex\n\
+Input:2:@toolchain/latex.ltx\n\
+{1\n\
+h1,10:6578176,13156352:13156352,657818,0\n\
+h1,25:6578176,26312704:13156352,657818,0\n\
+h2,5:6578176,26312704:13156352,657818,0\n\
+}\n";
+        let fwd = synctex_locate(synctex, "b-1", "main.tex", 11);
+        assert_eq!(fwd["page"], 1);
+        assert_eq!(fwd["rects"].as_array().unwrap().len(), 1);
+        let rect = &fwd["rects"][0];
+        let h = rect["h"].as_f64().unwrap();
+        let v = rect["v"].as_f64().unwrap() + rect["height"].as_f64().unwrap() * 0.5;
+
+        // Inverse lookup at those coordinates resolves back to `main.tex` line 10 (never `@toolchain/`).
+        let inv = synctex_inverse(synctex, "b-1", 1, h + 1.0, v);
+        assert_eq!(inv["file"], "./main.tex");
+        assert_eq!(inv["line"], 10);
+
+        // Missing file in forward lookup returns null page & empty rects.
+        let missing = synctex_locate(synctex, "b-1", "other.tex", 1);
+        assert!(missing["page"].is_null());
+        assert!(missing["rects"].as_array().unwrap().is_empty());
+
+        let sections = iter_section_headings("\\section{Intro}\nBody\n\\subsection*{Details}\n");
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0], (1, "section".into(), "Intro".into()));
+        assert_eq!(sections[1], (3, "subsection".into(), "Details".into()));
+
+        assert!(has_pdf_cross_reference(
+            b"%PDF-1.4\nxref\n0 1\n0000000000 65535 f \ntrailer\n<< /Root 1 0 R >>\nstartxref\n9\n%%EOF\n"
+        ));
+        assert!(!has_pdf_cross_reference(b"%PDF-1.4\nxref\n0 1\n%%EOF"));
+        assert!(!has_pdf_cross_reference(b"plain text without xref"));
+    }
+
+    #[test]
+    fn validate_source_records_enforces_path_confinement_and_main_presence() {
+        for bad_path in [
+            "../escape.tex",
+            "/abs/main.tex",
+            "a\\b.tex",
+            "a:b.tex",
+            "a\0b.tex",
+        ] {
+            let err =
+                validate_source_records(&[json!({"path": bad_path, "content": "hi"})], bad_path)
+                    .unwrap_err();
+            assert_eq!(
+                err.code.as_deref(),
+                Some("source_path"),
+                "path={bad_path:?}"
+            );
+        }
+        let empty = validate_source_records(&[], "main.tex").unwrap_err();
+        assert_eq!(empty.code.as_deref(), Some("source_limit"));
+
+        let missing_main =
+            validate_source_records(&[json!({"path": "sec.tex", "content": "x"})], "main.tex")
+                .unwrap_err();
+        assert_eq!(missing_main.code.as_deref(), Some("main_file"));
+
+        let ok = validate_source_records(
+            &[
+                json!({"path": "sections/b.tex", "content": "B"}),
+                json!({"path": "main.tex", "content": "M"}),
+            ],
+            "main.tex",
+        )
+        .unwrap();
+        assert_eq!(ok["files"][0][0], "main.tex");
+        assert_eq!(ok["files"][1][0], "sections/b.tex");
+        assert_eq!(ok["manifest_digest"].as_str().unwrap().len(), 64);
+
+        let merged = merge_and_cap_check_rows(&json!({
+            "row_groups": [
+                [{"severity": "info", "file": "b.tex", "line": 2}],
+                [{"severity": "error", "file": "a.tex", "line": 5}, {"severity": "warning", "file": "a.tex", "line": 1}]
+            ],
+            "max_rows": 2,
+            "sort": true,
+        }))
+        .unwrap();
+        let arr = merged.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["severity"], "error");
+        assert_eq!(arr[1]["severity"], "warning");
+    }
 }

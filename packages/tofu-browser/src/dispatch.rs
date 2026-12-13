@@ -329,39 +329,200 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_normalize_args() {
-        let out = normalize_browser_args(&json!({"tab_id": 7, "full_page": false})).unwrap();
+    fn normalize_args_translates_snake_case_and_rejects_camel_case_or_non_object() {
+        let out = normalize_browser_args(&json!({
+            "tab_id": 7,
+            "full_page": false,
+            "max_elements": 120,
+            "custom_flag": "keep",
+        }))
+        .unwrap();
         assert_eq!(out["tabId"], 7);
         assert_eq!(out["fullPage"], false);
-        assert!(normalize_browser_args(&json!({"tabId": 7})).is_err());
+        assert_eq!(out["maxElements"], 120);
+        assert_eq!(out["custom_flag"], "keep");
+        assert!(out.get("tab_id").is_none());
+
+        let camel_err = normalize_browser_args(&json!({"tabId": 7, "fullPage": true})).unwrap_err();
+        assert_eq!(camel_err.error_type, "ValueError");
+        assert_eq!(
+            camel_err.message,
+            "Browser tool arguments must use snake_case: fullPage, tabId"
+        );
+
+        let non_obj = normalize_browser_args(&json!(["bad"])).unwrap_err();
+        assert_eq!(non_obj.error_type, "ValueError");
+        assert_eq!(non_obj.message, "Browser tool arguments must be an object");
     }
 
     #[test]
-    fn test_origin_relative_fetch() {
-        assert!(origin_relative_js_requires_explicit_tab(
-            "browser_execute_js",
-            &json!({"code": "fetch('/api/items')"})
-        ));
+    fn origin_relative_fetch_detection_handles_quotes_protocol_relative_and_explicit_tab() {
+        for code in [
+            "fetch('/api/items')",
+            "FETCH(\"/v2/user\")",
+            "await fetch( `/graphql` )",
+        ] {
+            assert!(
+                origin_relative_js_requires_explicit_tab(
+                    "browser_execute_js",
+                    &json!({"code": code})
+                ),
+                "expected explicit tab requirement for {code}"
+            );
+            assert!(origin_relative_js_requires_explicit_tab(
+                "browser_execute_js",
+                &json!({"tabId": null, "code": code})
+            ));
+        }
         assert!(!origin_relative_js_requires_explicit_tab(
             "browser_execute_js",
             &json!({"code": "fetch('//cdn.example/a.js')"})
         ));
         assert!(!origin_relative_js_requires_explicit_tab(
             "browser_execute_js",
+            &json!({"code": "fetch('https://api.example.test/items')"})
+        ));
+        assert!(!origin_relative_js_requires_explicit_tab(
+            "browser_execute_js",
             &json!({"tabId": 1, "code": "fetch('/api/items')"})
+        ));
+        assert!(!origin_relative_js_requires_explicit_tab(
+            "browser_read_page",
+            &json!({"code": "fetch('/api/items')"})
         ));
     }
 
     #[test]
-    fn test_sticky_client_cache() {
+    fn sticky_client_cache_picks_highest_last_poll_preserves_sticky_and_evicts_lru() {
         let mut cache = StickyClientCache::new();
+        // Put the more recently polled client FIRST to prove selection uses `last_poll` rather than slice order.
         let owned = vec![
-            json!({"client_id": "c1", "last_poll_ago_s": 5.0}),
-            json!({"client_id": "c2", "last_poll_ago_s": 1.0}),
+            json!({"client_id": "c-recent", "last_poll": 200.0}),
+            json!({"client_id": "c-older", "last_poll": 100.0}),
         ];
-        assert_eq!(cache.pick("u1", &owned, 2), "c2");
-        assert_eq!(cache.pick("u1", &owned, 2), "c2");
-        assert_eq!(cache.pick("u1", &owned[..1], 2), "c1");
-        assert_eq!(cache.clear(), 1);
+        assert_eq!(cache.pick("u1", &owned, 2), "c-recent");
+
+        // Sticky preference survives even if another client later polls more recently.
+        let updated = vec![
+            json!({"client_id": "c-recent", "last_poll": 200.0}),
+            json!({"client_id": "c-older", "last_poll": 300.0}),
+        ];
+        assert_eq!(cache.pick("u1", &updated, 2), "c-recent");
+
+        // When the sticky client disconnects, cache falls back to the most recent remaining client.
+        assert_eq!(cache.pick("u1", &updated[1..], 2), "c-older");
+
+        // Capacity cap evicts least-recently-used owner.
+        assert_eq!(cache.pick("u2", &owned, 2), "c-recent");
+        assert_eq!(cache.pick("u3", &owned, 2), "c-recent");
+        assert_eq!(cache.clear(), 2);
+        assert_eq!(cache.clear(), 0);
+    }
+
+    #[test]
+    fn route_unpinned_client_enforces_single_default_offline_and_ambiguous_policies() {
+        let single = vec![json!({"client_id": "dev-1", "name": "Laptop"})];
+        assert_eq!(
+            route_unpinned_client(&single, None),
+            json!({"client_id": "dev-1", "refusal": null})
+        );
+
+        let two = vec![
+            json!({"client_id": "dev-b", "name": "Work"}),
+            json!({"client_id": "dev-a", "name": ""}),
+        ];
+        assert_eq!(
+            route_unpinned_client(&two, Some("dev-b")),
+            json!({"client_id": "dev-b", "refusal": null})
+        );
+
+        let offline = route_unpinned_client(&two, Some("dev-missing"));
+        assert!(offline["client_id"].is_null());
+        assert_eq!(offline["refusal"]["code"], "device_offline");
+        assert_eq!(offline["refusal"]["retryable"], true);
+        let msg = offline["refusal"]["message"].as_str().unwrap();
+        assert!(msg.contains("dev-missing"), "{msg}");
+        assert!(msg.contains("Work (dev-b), dev-a (dev-a)"), "{msg}");
+
+        let ambiguous = route_unpinned_client(&two, None);
+        assert!(ambiguous["client_id"].is_null());
+        assert_eq!(ambiguous["refusal"]["code"], "device_ambiguous");
+        assert_eq!(ambiguous["refusal"]["retryable"], false);
+        assert!(ambiguous["refusal"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("2 of your browsers are connected"));
+    }
+
+    #[test]
+    fn terminal_access_and_dispatch_error_specs_and_result_formatting() {
+        let js_write = terminal_access_error_spec(
+            "browser_write_authorization_required",
+            "ignored",
+            "app.test",
+            "browser_execute_js",
+            Some(&json!({"tabId": 12})),
+        );
+        assert_eq!(js_write["code"], "browser_write_authorization_required");
+        assert_eq!(js_write["retryable"], false);
+        assert!(js_write["message"]
+            .as_str()
+            .unwrap()
+            .contains("tab #12 on app.test"));
+
+        let generic_deny = terminal_access_error_spec(
+            "browser_access_denied",
+            "denied by policy",
+            "",
+            "browser_click",
+            None,
+        );
+        assert_eq!(generic_deny["message"], "denied by policy");
+        assert!(generic_deny["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("unknown-domain"));
+
+        assert_eq!(
+            dispatch_error_spec("owner_required")["code"],
+            "browser_owner_required"
+        );
+        assert_eq!(dispatch_error_spec("owner_required")["retryable"], false);
+        assert_eq!(
+            dispatch_error_spec("explicit_tab_required")["code"],
+            "browser_explicit_tab_required"
+        );
+        assert_eq!(
+            dispatch_error_spec("client_disconnected")["code"],
+            "browser_client_disconnected"
+        );
+        assert_eq!(
+            dispatch_error_spec("other")["code"],
+            "browser_extension_disconnected"
+        );
+
+        assert!(is_working_tab_tool("browser_click"));
+        assert!(!is_working_tab_tool("browser_list_tabs"));
+        assert!(validate_dispatch_owner("42"));
+        assert!(!validate_dispatch_owner("0"));
+
+        let ok_fmt = format_advanced_result(
+            "browser_fill_form",
+            &json!({"success": true, "steps_completed": 3, "details": {"filled": 2}}),
+            "\n[receipt]",
+        );
+        assert!(ok_fmt.starts_with("browser_fill_form succeeded (3 steps)\n"));
+        assert!(ok_fmt.contains("\"filled\": 2"));
+        assert!(ok_fmt.ends_with("\n[receipt]"));
+
+        let fail_fmt = format_advanced_result(
+            "browser_fill_form",
+            &json!({"success": false, "error": "selector missing", "steps_completed": 1}),
+            "",
+        );
+        assert_eq!(
+            fail_fmt,
+            "browser_fill_form failed: selector missing (completed 1 steps)"
+        );
     }
 }

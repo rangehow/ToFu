@@ -3552,15 +3552,77 @@ mod tests {
     }
 
     #[test]
-    fn video_slice_and_timeline_valid() {
-        let beats = slice_abstract_beats(
-            "# Title\n\nFirst sentence. Second sentence! Third sentence?",
-            3,
+    fn video_slice_and_timeline_enforce_duration_clamping_text_fidelity_and_continuity() {
+        let src = "First sentence explains caching. \
+            Second sentence introduces adaptive eviction! \
+            Third sentence reports a 2.4x gain?";
+        let beats = slice_abstract_beats(src, 3, "en");
+        assert_eq!(beats.len(), 3);
+        assert_eq!(beats[0]["text"], "First sentence explains caching.");
+        assert_eq!(
+            beats[1]["text"],
+            "Second sentence introduces adaptive eviction!"
+        );
+        assert_eq!(beats[2]["text"], "Third sentence reports a 2.4x gain?");
+        assert!(beats
+            .iter()
+            .all(|b| b["text"].as_str().unwrap().chars().count() <= BEAT_CHAR_BUDGET));
+
+        // Long sentences exceeding BEAT_CHAR_BUDGET are bounded cleanly without panicking.
+        let long_beats = slice_abstract_beats(
+            "A very long opening sentence with many extra technical words that deliberately exceeds the beat character budget.",
+            1,
             "en",
         );
-        assert!(!beats.is_empty());
-        let scenes = video_timeline(&beats, CHARS_PER_SECOND, MIN_SCENE_S, MAX_SCENE_S).unwrap();
-        assert_eq!(scenes.len(), beats.len());
+        assert_eq!(long_beats.len(), 1);
+        assert!(long_beats[0]["text"].as_str().unwrap().chars().count() <= BEAT_CHAR_BUDGET);
+
+        // Short beat clamps up to MIN_SCENE_S; longer beat scales linearly at chars / CHARS_PER_SECOND.
+        let custom_beats = vec![
+            json!({"text": "Short.", "on_screen": "Slide 1", "visual": "diagram", "assets": ["fig1.png"]}),
+            json!({"text": "A".repeat(45), "on_screen": "Slide 2", "visual": "chart", "assets": []}),
+            json!({"text": "B".repeat(30), "on_screen": "Slide 3", "visual": "table", "assets": []}),
+        ];
+        let scenes = video_timeline(&custom_beats, 5.0, 4.0, 12.0).unwrap();
+        assert_eq!(scenes.len(), 3);
+        assert_eq!(scenes[0]["id"], "scene-001");
+        assert_eq!(scenes[0]["start"], 0.0);
+        assert_eq!(scenes[0]["end"], 4.0); // 6 / 5.0 = 1.2 -> clamped to min_scene_s = 4.0
+        assert_eq!(scenes[0]["text"], "Short.");
+        assert_eq!(scenes[0]["on_screen"], "Slide 1");
+        assert_eq!(scenes[0]["assets"], json!(["fig1.png"]));
+
+        assert_eq!(scenes[1]["id"], "scene-002");
+        assert_eq!(scenes[1]["start"], 4.0);
+        assert_eq!(scenes[1]["end"], 13.0); // 45 / 5.0 = 9.0s -> 4.0 + 9.0 = 13.0
+        assert_eq!(scenes[1]["text"], "A".repeat(45));
+
+        assert_eq!(scenes[2]["id"], "scene-003");
+        assert_eq!(scenes[2]["start"], 13.0);
+        assert_eq!(scenes[2]["end"], 19.0); // 30 / 5.0 = 6.0s -> 13.0 + 6.0 = 19.0
+        for pair in scenes.windows(2) {
+            assert_eq!(pair[0]["end"], pair[1]["start"]);
+        }
+
+        // Beat reaching or exceeding max_scene_s ceiling fails closed with ValueError.
+        let over_ceiling =
+            video_timeline(&[json!({"text": "X".repeat(60)})], 5.0, 4.0, 12.0).unwrap_err();
+        assert_eq!(over_ceiling.error_type, "ValueError");
+        assert!(
+            over_ceiling
+                .message
+                .contains("beat 1 needs 12.0s (> 12s ceiling)"),
+            "{}",
+            over_ceiling.message
+        );
+
+        // Non-object beat entry fails closed with ValueError.
+        let bad_beat = video_timeline(&[json!("not-an-object")], 5.0, 4.0, 12.0).unwrap_err();
+        assert_eq!(bad_beat.error_type, "ValueError");
+        assert_eq!(bad_beat.message, "beat must be an object");
+
+        // Blank/whitespace input produces zero beats.
+        assert!(slice_abstract_beats("   \n\n  ", 3, "en").is_empty());
     }
 
     #[test]

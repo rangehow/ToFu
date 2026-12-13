@@ -44,6 +44,7 @@ const BODY_RENDERERS: Readonly<Record<string, MotionBodyRenderer>> = {
   slides_render: renderProduce,
   slides_create: renderProduce,
   slides_qa: renderSlidesQa,
+  slides_import: renderSlidesQa,
   edit_video: renderEditVideo,
   patch_slides: renderPatchSlides,
   restyle_slides: renderRestyleSlides,
@@ -96,7 +97,11 @@ export function renderMotionCard(round: MotionRound, svg: string, badgeHtml: str
   }
   const rawPayload = p as unknown as Record<string, unknown>;
   const hasDirectDeliverableFile = Boolean(rawPayload.out_path || rawPayload.output_path || rawPayload.pptx_path || rawPayload.pdf_path);
-  const autoOpen = Boolean(cinemaMeta || deliverableMeta || (tn === "produce_slides" && hasDirectDeliverableFile));
+  const autoOpen = Boolean(
+    cinemaMeta
+    || deliverableMeta
+    || ((tn === "produce_slides" || tn === "patch_slides" || tn === "restyle_slides" || tn === "revert_slides") && hasDirectDeliverableFile),
+  );
   const openAttr = autoOpen ? " open" : "";
   return `<details class="ptool-convmeta-block ptool-motion-block${autoOpen ? " ptool-cinema-block" : ""}" data-rn="${escapeValue(String(round.roundNum))}"${openAttr}>
        <summary class="ptool-line ptool-convmeta-header">

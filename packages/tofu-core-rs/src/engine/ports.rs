@@ -169,6 +169,13 @@ pub trait ToolPort: Send + Sync {
         None
     }
 
+    /// Cheap pre-check so the session loop skips `estimate_messages_tokens`
+    /// on rounds where no working-fact context is attached. Defaults to `true`
+    /// so mock `ToolPort`s overriding `select_working_fact_input` always run.
+    fn has_working_facts(&self) -> bool {
+        true
+    }
+
     fn select_working_fact_input(
         &self,
         _tokens: u64,
@@ -208,6 +215,30 @@ pub trait ToolPort: Send + Sync {
         self.run_with_live_events(call, round, operation_id, publish, cancel)
     }
 
+    /// Variant of [`Self::run_with_live_events_in_llm_round`] that forwards
+    /// already-parsed JSON arguments so implementations skip redundant JSON
+    /// parsing on the hot path.
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_live_events_in_llm_round_parsed(
+        &self,
+        call: &ToolCall,
+        _parsed_args: Option<&Value>,
+        round: u32,
+        llm_round: u32,
+        operation_id: &str,
+        publish: ToolEventPublisher,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        self.run_with_live_events_in_llm_round(
+            call,
+            round,
+            llm_round,
+            operation_id,
+            publish,
+            cancel,
+        )
+    }
+
     fn prepare_human_guidance<'a>(
         &'a self,
         _call: &ToolCall,
@@ -244,6 +275,12 @@ pub trait ToolPort: Send + Sync {
         true
     }
 
+    /// Variant of [`Self::permits_speculation`] receiving already-parsed JSON
+    /// arguments.
+    fn permits_speculation_parsed(&self, call: &ToolCall, _parsed_args: Option<&Value>) -> bool {
+        self.permits_speculation(call)
+    }
+
     /// Bind an existing invocation to a durably offloaded body and its exact preview.
     fn stage_offloaded_result(
         &self,
@@ -261,9 +298,30 @@ pub trait ToolPort: Send + Sync {
     /// itself; the engine never abandons a running call.
     fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun;
 
+    /// Variant of [`Self::run`] receiving already-parsed JSON arguments.
+    fn run_parsed(
+        &self,
+        call: &ToolCall,
+        _parsed_args: Option<&Value>,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        self.run(call, cancel)
+    }
+
     /// Execute a call with its verified round identity.
     fn run_in_round(&self, call: &ToolCall, _round: u32, cancel: &CancelToken) -> ToolRun {
         self.run(call, cancel)
+    }
+
+    /// Variant of [`Self::run_in_round`] receiving already-parsed JSON arguments.
+    fn run_in_round_parsed(
+        &self,
+        call: &ToolCall,
+        _parsed_args: Option<&Value>,
+        round: u32,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        self.run_in_round(call, round, cancel)
     }
 
     /// Drain any sub-agent ledger frames completed during the just-finished tool
@@ -367,6 +425,15 @@ pub trait DurableStore: Send + Sync {
 /// Where emitted events go after their durable commit (SSE/push mirrors).
 pub trait EventSink: Send + Sync {
     fn publish(&self, event: &Value);
+}
+
+/// No-op [`EventSink`] used when the storage authority itself wakes SSE and
+/// commit-watch subscribers atomically inside `turn.event.record`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NullEventSink;
+
+impl EventSink for NullEventSink {
+    fn publish(&self, _event: &Value) {}
 }
 
 /// Outcome of checking an interactive human-approval policy gate before a tool

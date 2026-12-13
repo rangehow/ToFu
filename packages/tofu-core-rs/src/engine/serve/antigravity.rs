@@ -1,16 +1,34 @@
-//! Execute an authorized personal Antigravity Turn through the native ACP adapter.
+//! Execute authorized personal/delegated external runtime Turns through
+//! `tofu-agent-runtime` adapters:
+//! - `"acp"` (`antigravity`) and `"opencode_acp"` (`opencode`) via `AcpRuntime`
+//! - `"codex_app_server"` (`codex`) via `CodexRuntime` + `RuntimeSessionPool<CodexRuntime>`
+//! - `"claude_code"` (`claude`) via `ClaudeRuntime` (+ Linux systemd user scope when available)
+//!
+//! Session continuity across turns is planned via `decide_session_transition`
+//! and tracked per owner/conversation in `MemorySessionStore`.
 
 use super::*;
 use crate::engine::events::Emitter;
 use crate::engine::provider_routing::ModelRoutingStore;
 use crate::engine::settlement::{self, TerminalCandidate, TurnSettlement};
 use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
 use tofu_agent_runtime::acp::AcpRuntime;
+use tofu_agent_runtime::claude::ClaudeRuntime;
+use tofu_agent_runtime::codex::CodexRuntime;
 use tofu_agent_runtime::context::{render_handoff, HandoffSummary};
 use tofu_agent_runtime::contracts::{
-    EventKind, RuntimeBinding, RuntimeError, RuntimeUsage, TurnRequest, TurnStatus,
+    EventKind, RuntimeBinding, RuntimeError, RuntimeEvent, RuntimeSession, RuntimeUsage,
+    TurnRequest, TurnStatus,
 };
+use tofu_agent_runtime::pool::{PoolKey, RuntimeSessionPool};
 use tofu_agent_runtime::routing::{require_runtime_for_purpose, ExecutionPurpose};
+use tofu_agent_runtime::scope::ScopeEnvironment;
+use tofu_agent_runtime::session::{MemorySessionStore, RuntimeSessionBinding, RuntimeSessionStore};
+use tofu_agent_runtime::transition::{
+    decide_session_transition, HandoffStrategy, SessionTransition, SessionTransitionState,
+    SessionTransitionTarget, TransitionRejectReason,
+};
 use tofu_contracts::coordinator_report::ATTEMPT_SCOPE as COORDINATOR_REPORT_SCOPE;
 use tofu_conversation_sync::execution_identity::{
     has_external_runtime_admission, has_external_runtime_antigravity_admission, IdentityContract,
@@ -36,7 +54,474 @@ pub(super) fn selection(config: &Value) -> Option<(&'static str, &'static str)> 
     ) {
         (Some("acp"), Some("antigravity")) => Some(("acp", "antigravity")),
         (Some("opencode_acp"), Some("opencode")) => Some(("opencode_acp", "opencode")),
+        (Some("codex_app_server"), Some("codex" | "openai") | None) => {
+            Some(("codex_app_server", "codex"))
+        }
+        (Some("claude_code"), Some("claude" | "anthropic") | None) => {
+            Some(("claude_code", "claude"))
+        }
         _ => None,
+    }
+}
+
+/// Parameters for executing a single external runtime turn through
+/// [`ExternalSessionCoordinator`].
+pub(super) struct ExternalDispatchRequest<'a> {
+    pub driver: &'a str,
+    pub subscription: &'a str,
+    pub owner_id: String,
+    pub conversation_id: &'a str,
+    pub turn_id: &'a str,
+    pub attempt_id: &'a str,
+    pub cwd: &'a str,
+    pub model: &'a str,
+    pub prompt_only: &'a str,
+    pub full_handoff_text: &'a str,
+    pub system_prompt: &'a str,
+    pub approval_policy: &'a str,
+    pub executable: &'a str,
+    pub options: BTreeMap<String, Value>,
+    pub turn_metadata: BTreeMap<String, Value>,
+}
+
+/// Outcome of dispatching one turn through [`ExternalSessionCoordinator`].
+pub(super) struct ExternalDispatchResult {
+    pub status: TurnStatus,
+    pub usage: Option<RuntimeUsage>,
+    pub text: String,
+    pub transition: SessionTransition,
+    pub external_session_id: String,
+}
+
+/// Coordinates owner-scoped `RuntimeSessionPool<CodexRuntime>`,
+/// `MemorySessionStore`, and `decide_session_transition` across external
+/// runtime turns.
+#[derive(Default)]
+pub(super) struct ExternalSessionCoordinator {
+    codex_pool: RuntimeSessionPool<CodexRuntime>,
+    sessions: MemorySessionStore,
+    active_states: Mutex<BTreeMap<(String, String), SessionTransitionState>>,
+}
+
+fn default_external_coordinator() -> &'static ExternalSessionCoordinator {
+    static COORD: OnceLock<ExternalSessionCoordinator> = OnceLock::new();
+    COORD.get_or_init(ExternalSessionCoordinator::default)
+}
+
+impl ExternalSessionCoordinator {
+    #[cfg(test)]
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn runtime_instance_id(driver: &str, subscription: &str, owner_id: &str) -> String {
+        format!("{driver}:{subscription}:u{owner_id}")
+    }
+
+    #[cfg(test)]
+    pub(super) fn codex_live_daemon_count(&self) -> usize {
+        self.codex_pool.live_daemon_count()
+    }
+
+    #[cfg(test)]
+    pub(super) fn stored_binding(
+        &self,
+        owner_id: &str,
+        conversation_id: &str,
+        driver: &str,
+        subscription: &str,
+    ) -> Option<RuntimeSessionBinding> {
+        let instance_id = Self::runtime_instance_id(driver, subscription, owner_id);
+        self.sessions.get(owner_id, conversation_id, &instance_id)
+    }
+
+    pub(super) fn dispatch_turn(
+        &self,
+        req: &ExternalDispatchRequest<'_>,
+        cancel: &CancelToken,
+        events: &mut dyn FnMut(&RuntimeEvent),
+    ) -> Result<ExternalDispatchResult, StoreError> {
+        let err = |error: RuntimeError| runtime_error_for(req.subscription, error);
+        let runtime_instance_id =
+            Self::runtime_instance_id(req.driver, req.subscription, &req.owner_id);
+        let mcp_enabled = req.options.contains_key("mcp_servers");
+        let target_caps = match req.driver {
+            "codex_app_server" => tofu_agent_runtime::codex::capabilities(mcp_enabled),
+            "claude_code" => tofu_agent_runtime::claude::capabilities(mcp_enabled),
+            _ => tofu_agent_runtime::acp::capabilities(false, true, false, mcp_enabled),
+        };
+        let state_key = (req.owner_id.clone(), req.conversation_id.to_owned());
+        let current_state = self
+            .active_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&state_key)
+            .cloned();
+        let prior_binding =
+            self.sessions
+                .get(&req.owner_id, req.conversation_id, &runtime_instance_id);
+        let target = SessionTransitionTarget {
+            owner_id: req.owner_id.clone(),
+            driver: req.driver.to_owned(),
+            runtime_instance_id: runtime_instance_id.clone(),
+            environment_id: "local".to_owned(),
+            workspace_id: req.cwd.to_owned(),
+            model: req.model.to_owned(),
+            approval_policy: req.approval_policy.to_owned(),
+            available: true,
+            capabilities: target_caps,
+            supports_in_session_model_switch: req.driver == "codex_app_server",
+        };
+        let transition =
+            decide_session_transition(current_state.as_ref(), &target, prior_binding.as_ref());
+        if let SessionTransition::Reject { reason } = &transition {
+            let (code, detail) = match reason {
+                TransitionRejectReason::CrossOwnerForbidden => (
+                    "external_runtime_admission_required",
+                    "Cross-owner external runtime session transition refused",
+                ),
+                TransitionRejectReason::TargetUnavailable => (
+                    "external_runtime_unavailable",
+                    "Target external runtime is unavailable",
+                ),
+                TransitionRejectReason::InvalidTarget => (
+                    "external_runtime_unavailable",
+                    "Target external runtime transition configuration is invalid",
+                ),
+            };
+            return Err(failure(code, detail));
+        }
+
+        let resume_id: Option<String> = match &transition {
+            SessionTransition::Reuse | SessionTransition::SwitchModelInSession => current_state
+                .as_ref()
+                .map(|s| s.external_session_id.clone())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    prior_binding
+                        .as_ref()
+                        .map(|b| b.external_session_id.clone())
+                        .filter(|s| !s.is_empty())
+                }),
+            SessionTransition::RestartAndResume {
+                external_session_id,
+            } => (!external_session_id.is_empty()).then(|| external_session_id.clone()),
+            SessionTransition::CreateWithHandoff {
+                strategy: HandoffStrategy::DeltaSinceLastSeen,
+                resume_external_session_id,
+                ..
+            } => {
+                (!resume_external_session_id.is_empty()).then(|| resume_external_session_id.clone())
+            }
+            SessionTransition::CreateWithHandoff { .. } | SessionTransition::Reject { .. } => None,
+        };
+
+        let reuse_text = match &transition {
+            SessionTransition::Reuse
+            | SessionTransition::SwitchModelInSession
+            | SessionTransition::RestartAndResume { .. } => req.prompt_only,
+            SessionTransition::CreateWithHandoff {
+                strategy: HandoffStrategy::DeltaSinceLastSeen,
+                ..
+            } => {
+                if req.full_handoff_text.is_empty() {
+                    req.prompt_only
+                } else {
+                    req.full_handoff_text
+                }
+            }
+            SessionTransition::CreateWithHandoff { .. } | SessionTransition::Reject { .. } => {
+                req.full_handoff_text
+            }
+        };
+
+        let (status, usage, text, committed_session, outcome_session_id) = match req.driver {
+            "codex_app_server" => {
+                let pool_key =
+                    PoolKey::new(&req.owner_id, &runtime_instance_id, "local").map_err(err)?;
+                if matches!(transition, SessionTransition::RestartAndResume { .. }) {
+                    self.codex_pool.detach(&pool_key, req.conversation_id);
+                }
+                let binding = RuntimeBinding {
+                    runtime_instance_id: runtime_instance_id.clone(),
+                    driver: req.driver.to_owned(),
+                    environment_id: "local".to_owned(),
+                    executable: req.executable.to_owned(),
+                    cwd: req.cwd.to_owned(),
+                    model_provider: req.subscription.to_owned(),
+                    options: req.options.clone(),
+                };
+                let attachment = self
+                    .codex_pool
+                    .attach(pool_key.clone(), req.conversation_id, || {
+                        CodexRuntime::new(binding.clone())
+                    })
+                    .map_err(err)?;
+                let rt = Arc::clone(&attachment.runtime);
+                require_runtime_for_purpose(&rt.capabilities(), ExecutionPurpose::AgentTurn)
+                    .map_err(err)?;
+
+                let mut open_meta = BTreeMap::new();
+                if !req.model.is_empty() {
+                    open_meta.insert("model".to_owned(), json!(req.model));
+                }
+                if !req.system_prompt.trim().is_empty() {
+                    open_meta.insert("system_prompt".to_owned(), json!(req.system_prompt));
+                }
+
+                let mut effective_text = reuse_text.to_owned();
+                let session = if let Some(ext_id) = resume_id.as_deref() {
+                    let prev_gen = prior_binding.as_ref().map_or(1, |b| b.generation);
+                    let candidate = RuntimeSession {
+                        runtime_instance_id: runtime_instance_id.clone(),
+                        external_session_id: ext_id.to_owned(),
+                        conversation_id: req.conversation_id.to_owned(),
+                        environment_id: "local".to_owned(),
+                        workspace_id: req.cwd.to_owned(),
+                        generation: prev_gen,
+                        metadata: BTreeMap::new(),
+                    };
+                    if attachment.reused_process
+                        && rt.is_process_running()
+                        && matches!(
+                            transition,
+                            SessionTransition::Reuse | SessionTransition::SwitchModelInSession
+                        )
+                    {
+                        candidate
+                    } else if rt.is_process_running() {
+                        match rt.resume(&candidate) {
+                            Ok(resumed) => resumed,
+                            Err(_) => {
+                                effective_text = req.full_handoff_text.to_owned();
+                                rt.open_session(req.conversation_id, req.cwd, &open_meta)
+                                    .map_err(err)?
+                            }
+                        }
+                    } else {
+                        // Process not yet booted: open_session boots the process; if
+                        // native resume is desired we can resume once initialized.
+                        let opened = rt
+                            .open_session(req.conversation_id, req.cwd, &open_meta)
+                            .map_err(err)?;
+                        match rt.resume(&candidate) {
+                            Ok(resumed) => {
+                                let _ = rt.close_session(&opened);
+                                resumed
+                            }
+                            Err(_) => {
+                                effective_text = req.full_handoff_text.to_owned();
+                                opened
+                            }
+                        }
+                    }
+                } else {
+                    effective_text = req.full_handoff_text.to_owned();
+                    rt.open_session(req.conversation_id, req.cwd, &open_meta)
+                        .map_err(err)?
+                };
+
+                let _cancel_guard = rt
+                    .cancel_handle()
+                    .map(|handle| cancel.on_cancel(move || handle.request_cancel()));
+                let turn_result = rt
+                    .run_turn(
+                        &session,
+                        &TurnRequest {
+                            text: effective_text,
+                            model: req.model.to_owned(),
+                            workspace: req.cwd.to_owned(),
+                            approval_policy: req.approval_policy.to_owned(),
+                            metadata: req.turn_metadata.clone(),
+                        },
+                        events,
+                    )
+                    .map_err(err);
+                let still_alive = rt.is_process_running();
+                drop(_cancel_guard);
+                drop(rt);
+                if !still_alive {
+                    self.codex_pool.detach(&pool_key, req.conversation_id);
+                }
+                let result = turn_result?;
+                if still_alive {
+                    self.codex_pool.bind_session(
+                        &pool_key,
+                        req.conversation_id,
+                        result.session.clone(),
+                    );
+                }
+                let session_id = result.session.external_session_id.clone();
+                (
+                    result.status,
+                    result.usage,
+                    result.text,
+                    Some(result.session),
+                    session_id,
+                )
+            }
+            "claude_code" => {
+                let mut options = req.options.clone();
+                if !options.contains_key("use_systemd_scope") {
+                    let host_env: BTreeMap<String, String> = std::env::vars().collect();
+                    let scope_env = ScopeEnvironment::detect(&host_env);
+                    options.insert(
+                        "use_systemd_scope".to_owned(),
+                        json!(scope_env.supports_systemd_scope()),
+                    );
+                }
+                let binding = RuntimeBinding {
+                    runtime_instance_id: runtime_instance_id.clone(),
+                    driver: req.driver.to_owned(),
+                    environment_id: "local".to_owned(),
+                    executable: req.executable.to_owned(),
+                    cwd: req.cwd.to_owned(),
+                    model_provider: req.subscription.to_owned(),
+                    options,
+                };
+                let mut rt = ClaudeRuntime::new(binding).map_err(err)?;
+                require_runtime_for_purpose(&rt.capabilities(), ExecutionPurpose::AgentTurn)
+                    .map_err(err)?;
+                let cancel_handle = rt.cancel_handle();
+                let _cancel_guard = cancel.on_cancel(move || cancel_handle.request_cancel());
+                let resume_session = resume_id.as_deref().map(|ext_id| RuntimeSession {
+                    runtime_instance_id: runtime_instance_id.clone(),
+                    external_session_id: ext_id.to_owned(),
+                    conversation_id: req.conversation_id.to_owned(),
+                    environment_id: "local".to_owned(),
+                    workspace_id: req.cwd.to_owned(),
+                    generation: prior_binding.as_ref().map_or(1, |b| b.generation),
+                    metadata: BTreeMap::new(),
+                });
+                let result = rt
+                    .run_turn(
+                        req.conversation_id,
+                        resume_session.as_ref(),
+                        false,
+                        req.system_prompt,
+                        &TurnRequest {
+                            text: reuse_text.to_owned(),
+                            model: req.model.to_owned(),
+                            workspace: req.cwd.to_owned(),
+                            approval_policy: req.approval_policy.to_owned(),
+                            metadata: req.turn_metadata.clone(),
+                        },
+                        &mut |ev| events(&ev),
+                    )
+                    .map_err(err)?;
+                let session_id = result.session.external_session_id.clone();
+                (
+                    result.status,
+                    result.usage,
+                    result.text,
+                    Some(result.session),
+                    session_id,
+                )
+            }
+            _ => {
+                // Existing Antigravity (`acp`) and OpenCode (`opencode_acp`) path.
+                let runtime_cancel = cancel.clone();
+                let mut runtime = AcpRuntime::new(RuntimeBinding {
+                    runtime_instance_id: req.attempt_id.to_owned(),
+                    driver: req.driver.to_owned(),
+                    environment_id: "local".to_owned(),
+                    executable: req.executable.to_owned(),
+                    cwd: req.cwd.to_owned(),
+                    model_provider: req.subscription.to_owned(),
+                    options: req.options.clone(),
+                })
+                .map_err(err)?
+                .observe_cancellation(move |handle| {
+                    Box::new(runtime_cancel.on_cancel(move || handle.request_cancel()))
+                });
+                let metadata = if !req.system_prompt.is_empty() {
+                    BTreeMap::from([("system_prompt".to_owned(), json!(req.system_prompt))])
+                } else {
+                    BTreeMap::new()
+                };
+                let session = runtime
+                    .open_session(req.conversation_id, req.cwd, &metadata)
+                    .map_err(err)?;
+                require_runtime_for_purpose(&runtime.capabilities(), ExecutionPurpose::AgentTurn)
+                    .map_err(err)?;
+                // The vendor catalog is authoritative for model ids: refuse models the
+                // CLI did not list instead of letting set_config_option fail obscurely.
+                if req.subscription == "opencode" {
+                    let catalog = runtime.models();
+                    if !catalog.is_empty() && !catalog.iter().any(|model| model.id == req.model) {
+                        return Err(failure(
+                            "external_runtime_model_unavailable",
+                            "The selected OpenCode model is not in the CLI catalog",
+                        ));
+                    }
+                }
+                let result = runtime
+                    .run_turn(
+                        &session,
+                        &TurnRequest {
+                            text: req.full_handoff_text.to_owned(),
+                            model: req.model.to_owned(),
+                            workspace: req.cwd.to_owned(),
+                            approval_policy: req.approval_policy.to_owned(),
+                            metadata: req.turn_metadata.clone(),
+                        },
+                        events,
+                    )
+                    .map_err(err)?;
+                let session_id = result.session.external_session_id.clone();
+                (
+                    result.status,
+                    result.usage,
+                    result.text,
+                    Some(result.session),
+                    session_id,
+                )
+            }
+        };
+
+        if status == TurnStatus::Completed {
+            if let Some(session) = committed_session.as_ref() {
+                if let Ok(binding) = RuntimeSessionBinding::from_session(
+                    req.conversation_id,
+                    &req.owner_id,
+                    session,
+                    req.cwd,
+                ) {
+                    let digest = tofu_bytes_util::sha256_hex(req.full_handoff_text.as_bytes());
+                    let committed = binding.committed(
+                        req.turn_id,
+                        &digest,
+                        None,
+                        (now_unix_ms() as f64) / 1000.0,
+                    );
+                    self.sessions.put(committed);
+                }
+            }
+            self.active_states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    state_key,
+                    SessionTransitionState {
+                        owner_id: req.owner_id.clone(),
+                        driver: req.driver.to_owned(),
+                        runtime_instance_id,
+                        environment_id: "local".to_owned(),
+                        workspace_id: req.cwd.to_owned(),
+                        model: req.model.to_owned(),
+                        approval_policy: req.approval_policy.to_owned(),
+                        external_session_id: outcome_session_id.clone(),
+                    },
+                );
+        }
+
+        Ok(ExternalDispatchResult {
+            status,
+            usage,
+            text,
+            transition,
+            external_session_id: outcome_session_id,
+        })
     }
 }
 
@@ -94,7 +579,7 @@ pub(super) fn admitted(
         let scope = &config["_delegatedWorkerScope"];
         let read_only = scope["readOnly"].as_bool().unwrap_or(false)
             || config["workerReadOnly"].as_bool().unwrap_or(false);
-        return (!read_only || subscription == "opencode")
+        return (!read_only || matches!(subscription, "opencode" | "codex" | "claude"))
             && scope["assignmentId"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
@@ -213,10 +698,9 @@ fn execute(
     turn: &Value,
     cancel: &CancelToken,
     events: &mut dyn FnMut(&tofu_agent_runtime::contracts::RuntimeEvent),
-) -> Result<(TurnStatus, Option<RuntimeUsage>), StoreError> {
+) -> Result<(TurnStatus, Option<RuntimeUsage>, String), StoreError> {
     let (driver, subscription) =
         selection(&Value::Object(config.clone())).unwrap_or(("acp", "antigravity"));
-    let err = |error: RuntimeError| runtime_error_for(subscription, error);
     if turn["actor"] != "assistant"
         || turn["laneId"] != "main"
         || turn["currentAttemptId"] != identity.attempt_id
@@ -301,7 +785,7 @@ fn execute(
             render_handoff(s, max_chars)
         })
         .unwrap_or_default();
-    let text = if handoff.is_empty() {
+    let full_handoff_text = if handoff.is_empty() {
         prompt.to_owned()
     } else {
         format!("{handoff}\n\n{prompt}")
@@ -367,9 +851,8 @@ fn execute(
     let cwd = cwd_owned.as_str();
     verify_account(ctx, config, subscription)?;
     if cancel.is_cancelled() {
-        return Ok((TurnStatus::Cancelled, None));
+        return Ok((TurnStatus::Cancelled, None, String::new()));
     }
-    let runtime_cancel = cancel.clone();
     // Delegated writable workers run unattended inside their scoped worktree with
     // the same OS authority as native workers, so vendor permission prompts are
     // allowed. Read-only workers and interactive turns keep the strict deny default.
@@ -382,49 +865,33 @@ fn execute(
             .get("workerReadOnly")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-    let options = if worker && !worker_read_only {
+    let mut options = if worker && !worker_read_only {
         BTreeMap::from([("approval_mode".to_owned(), json!("allow"))])
     } else {
         BTreeMap::new()
     };
-    let mut runtime = AcpRuntime::new(RuntimeBinding {
-        runtime_instance_id: identity.attempt_id.clone(),
-        driver: driver.into(),
-        environment_id: "local".into(),
-        executable: String::new(),
-        cwd: cwd.into(),
-        model_provider: subscription.into(),
-        options,
-    })
-    .map_err(err)?
-    .observe_cancellation(move |handle| {
-        Box::new(runtime_cancel.on_cancel(move || handle.request_cancel()))
-    });
-    let metadata = config
-        .get("systemPrompt")
+    if let Some(extra_opts) = config
+        .get("externalRuntime")
+        .and_then(|v| v.get("options"))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in extra_opts {
+            options.insert(k.clone(), v.clone());
+        }
+    }
+    let executable = config
+        .get("externalRuntime")
+        .and_then(|v| v.get("executable"))
         .and_then(Value::as_str)
-        .map(|prompt| BTreeMap::from([("system_prompt".to_owned(), json!(prompt))]))
         .unwrap_or_default();
-    let session = runtime
-        .open_session(&identity.conversation_id, cwd, &metadata)
-        .map_err(|error| runtime_error_for(subscription, error))?;
-    require_runtime_for_purpose(&runtime.capabilities(), ExecutionPurpose::AgentTurn)
-        .map_err(|error| runtime_error_for(subscription, error))?;
     let requested_model = config
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    // The vendor catalog is authoritative for model ids: refuse models the
-    // CLI did not list instead of letting set_config_option fail obscurely.
-    if subscription == "opencode" {
-        let catalog = runtime.models();
-        if !catalog.is_empty() && !catalog.iter().any(|model| model.id == requested_model) {
-            return Err(failure(
-                "external_runtime_model_unavailable",
-                "The selected OpenCode model is not in the CLI catalog",
-            ));
-        }
-    }
+    let system_prompt = config
+        .get("systemPrompt")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let mut turn_meta = BTreeMap::new();
     if let Some(depth) = config
         .get("thinkingDepth")
@@ -434,20 +901,29 @@ fn execute(
     {
         turn_meta.insert("thinking_depth".to_owned(), json!(depth));
     }
-    let outcome = runtime
-        .run_turn(
-            &session,
-            &TurnRequest {
-                text,
-                model: requested_model.into(),
-                workspace: cwd.into(),
-                approval_policy: "never".into(),
-                metadata: turn_meta,
-            },
-            events,
-        )
-        .map_err(|error| runtime_error_for(subscription, error))?;
-    Ok((outcome.status, outcome.usage))
+    let req = ExternalDispatchRequest {
+        driver,
+        subscription,
+        owner_id: identity.owner_user_id.to_string(),
+        conversation_id: &identity.conversation_id,
+        turn_id: &identity.turn_id,
+        attempt_id: &identity.attempt_id,
+        cwd,
+        model: requested_model,
+        prompt_only: prompt,
+        full_handoff_text: &full_handoff_text,
+        system_prompt,
+        approval_policy: "never",
+        executable,
+        options,
+        turn_metadata: turn_meta,
+    };
+    let outcome = default_external_coordinator().dispatch_turn(&req, cancel, events)?;
+    eprintln!(
+        "tofu-engine serve: external runtime driver={driver} subscription={subscription} conv={} transition={:?} session={}",
+        identity.conversation_id, outcome.transition, outcome.external_session_id,
+    );
+    Ok((outcome.status, outcome.usage, outcome.text))
 }
 
 /// Outcome of executing an external runtime attempt (`antigravity` or `opencode_acp`).
@@ -521,13 +997,6 @@ pub(super) fn run(
         )),
     )?
     .with_publication_fence(claim.to_json(), None);
-    let sink = ConversationWakeSink::new(
-        Arc::clone(&ctx.client),
-        identity.owner_user_id,
-        &identity.conversation_id,
-        &identity.task_id,
-        &identity.attempt_id,
-    );
     let mut emitter = Emitter::new(&identity.task_id, &identity.attempt_id);
     let mut emit = |kind, fields| -> Result<(), StoreError> {
         let event = emitter.emit(kind, fields).map_err(|_| {
@@ -537,7 +1006,6 @@ pub(super) fn run(
             )
         })?;
         store.record_events(std::slice::from_ref(&event))?;
-        sink.publish(&event);
         Ok(())
     };
 
@@ -580,10 +1048,11 @@ pub(super) fn run(
 
     let mut trail: Vec<Value> = Vec::new();
     let mut round_num: u32 = 0;
-    let mut last_result: Result<(TurnStatus, Option<RuntimeUsage>), StoreError> = Err(failure(
-        "external_runtime_turn_failed",
-        "The external runtime did not complete the Turn",
-    ));
+    let mut last_result: Result<(TurnStatus, Option<RuntimeUsage>, String), StoreError> =
+        Err(failure(
+            "external_runtime_turn_failed",
+            "The external runtime did not complete the Turn",
+        ));
     let mut last_model = primary_model.clone();
     let mut content = String::new();
 
@@ -604,7 +1073,10 @@ pub(super) fn run(
             if matches!(event.kind, EventKind::ToolCall | EventKind::Plan) {
                 let fields = json!({
                     "toolCallId": event.payload["tool_call_id"].as_str().unwrap_or_default(),
-                    "title": event.payload["title"].as_str().unwrap_or("plan"),
+                    "title": event.payload["title"]
+                        .as_str()
+                        .or_else(|| event.payload["name"].as_str())
+                        .unwrap_or("plan"),
                     "status": event.payload["status"].as_str().unwrap_or("running"),
                 });
                 if let Err(error) = emit("tool_progress", fields) {
@@ -615,6 +1087,7 @@ pub(super) fn run(
             }
             let Some(text) = event.payload["text"]
                 .as_str()
+                .or_else(|| event.payload["delta"].as_str())
                 .filter(|text| !text.is_empty())
             else {
                 return;
@@ -634,19 +1107,25 @@ pub(super) fn run(
         if let Some(error) = event_error {
             return Err(error);
         }
+        if let Ok((TurnStatus::Completed, _, ref final_text)) = result {
+            if content.is_empty() && !final_text.is_empty() {
+                emit("delta", json!({"content": final_text}))?;
+                content.push_str(final_text);
+            }
+        }
 
         // User cancellation: stop immediately, NEVER failover!
-        if cancel.is_cancelled() || matches!(result, Ok((TurnStatus::Cancelled, _))) {
+        if cancel.is_cancelled() || matches!(result, Ok((TurnStatus::Cancelled, _, _))) {
             last_result = result;
             break;
         }
 
         // Healthy non-empty completion: mark free supply healthy (self-healing!) and settle.
-        let empty_output = matches!(result, Ok((TurnStatus::Completed, _)))
+        let empty_output = matches!(result, Ok((TurnStatus::Completed, _, _)))
             && content.trim().is_empty()
             && subscription == "opencode"
             && worker;
-        if matches!(result, Ok((TurnStatus::Completed, _))) && !empty_output {
+        if matches!(result, Ok((TurnStatus::Completed, _, _))) && !empty_output {
             if subscription == "opencode" {
                 super::super::tools::resource_brief::record_supply_success(
                     &ctx.client,
@@ -742,7 +1221,7 @@ pub(super) fn run(
 
     let model = last_model.as_str();
     let usage = match &last_result {
-        Ok((_, usage)) => usage.clone(),
+        Ok((_, usage, _)) => usage.clone(),
         Err(_) => None,
     };
     let usage_fields = |terminal: &mut Value| {
@@ -756,7 +1235,7 @@ pub(super) fn run(
         }
     };
     let (terminal, status, settlement_status, reason, error) = match last_result {
-        _ if cancel.is_cancelled() || matches!(last_result, Ok((TurnStatus::Cancelled, _))) => {
+        _ if cancel.is_cancelled() || matches!(last_result, Ok((TurnStatus::Cancelled, _, _))) => {
             let done = settlement::stop_done_event(
                 &cancel.reason().unwrap_or_default(),
                 "user",
@@ -767,7 +1246,7 @@ pub(super) fn run(
             usage_fields(&mut terminal);
             (terminal, "cancelled", "aborted", "aborted", json!({}))
         }
-        Ok((TurnStatus::Completed, _)) => {
+        Ok((TurnStatus::Completed, _, _)) => {
             let mut terminal = json!({"finishReason":"stop","model":model});
             usage_fields(&mut terminal);
             (terminal, "succeeded", "done", "complete", json!({}))
@@ -808,7 +1287,7 @@ pub(super) fn run(
         })
         .expect("fresh Antigravity settlement");
     loop {
-        match settlement.commit(&store, &sink) {
+        match settlement.commit(&store, &super::super::ports::NullEventSink) {
             Ok(_) => break,
             Err(settlement::CommitError::Store(error))
                 if error.transient && !cancel.is_cancelled() =>
@@ -877,6 +1356,400 @@ mod tests {
             }
         });
         assert_eq!(selection(&ag), Some(("acp", "antigravity")));
+
+        let codex = json!({
+            "externalRuntime": {
+                "runtime": "codex_app_server",
+                "subscription": "codex"
+            }
+        });
+        assert_eq!(selection(&codex), Some(("codex_app_server", "codex")));
+
+        let claude = json!({
+            "externalRuntime": {
+                "runtime": "claude_code",
+                "subscription": "claude"
+            }
+        });
+        assert_eq!(selection(&claude), Some(("claude_code", "claude")));
         assert_eq!(selection(&json!({})), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_and_claude_dispatch_with_mock_binaries_pooling_and_session_transitions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-ext-runtime-dispatch-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let ws1 = dir.join("ws1");
+        let ws2 = dir.join("ws2");
+        std::fs::create_dir_all(&ws1).unwrap();
+        std::fs::create_dir_all(&ws2).unwrap();
+
+        let write_script = |name: &str, body: &str| -> String {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+
+        // Deterministic fake Codex app-server v2 (pure POSIX sh, zero external CLI).
+        let fake_codex = write_script(
+            "fake-codex.sh",
+            r#"thr_seq=0
+turn_seq=0
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"serverInfo":{"name":"fake-codex"}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      thr_seq=$((thr_seq + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thr_%s"},"model":"gpt-5.3-codex","modelProvider":"codex"}}\n' "$id" "$thr_seq"
+      ;;
+    *'"method":"thread/read"'*)
+      req_thr=$(printf '%s\n' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"%s"}}}\n' "$id" "$req_thr"
+      ;;
+    *'"method":"thread/resume"'*)
+      req_thr=$(printf '%s\n' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"%s"}}}\n' "$id" "$req_thr"
+      ;;
+    *'"method":"turn/start"'*)
+      turn_seq=$((turn_seq + 1))
+      req_thr=$(printf '%s\n' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
+      req_model=$(printf '%s\n' "$line" | sed -n 's/.*"model":"\([^"]*\)".*/\1/p')
+      turn_id="turn_${turn_seq}"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"%s"}}}\n' "$id" "$turn_id"
+      printf '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"%s","turnId":"%s"}}\n' "$req_thr" "$turn_id"
+      printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"%s","turnId":"%s","delta":"codex:%s:%s:%s"}}\n' "$req_thr" "$turn_id" "$req_thr" "$turn_id" "$req_model"
+      printf '{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"%s","turnId":"%s","tokenUsage":{"last":{"inputTokens":42,"outputTokens":18,"totalTokens":60}}}}\n' "$req_thr" "$turn_id"
+      printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"%s","turnId":"%s","turn":{"id":"%s","status":"completed"}}}\n' "$req_thr" "$turn_id" "$turn_id"
+      ;;
+    *'"method":"thread/unsubscribe"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done"#,
+        );
+
+        let claude_args_log = dir.join("claude-args.log");
+        let fake_claude = write_script(
+            "fake-claude.sh",
+            &format!(
+                r#"printf '%s\n---\n' "$*" >> "{}"
+resumed=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--resume" ]; then resumed="$a"; fi
+  prev="$a"
+done
+if [ -n "$resumed" ]; then
+  sid="$resumed"
+else
+  sid="cl-sess-fresh-$$"
+fi
+printf '{{"type":"system","subtype":"init","session_id":"%s"}}\n' "$sid"
+printf '{{"type":"stream_event","session_id":"%s","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"claude:%s"}}}}}}\n' "$sid" "$sid"
+printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s","result":"claude:%s","total_cost_usd":0.002,"usage":{{"input_tokens":50,"output_tokens":10}}}}\n' "$sid" "$sid"
+"#,
+                claude_args_log.display()
+            ),
+        );
+
+        let coord = ExternalSessionCoordinator::new();
+        let ws1_str = ws1.to_string_lossy().into_owned();
+        let ws2_str = ws2.to_string_lossy().into_owned();
+        let cancel = CancelToken::new();
+
+        // ── Codex Turn 1: fresh session, spawns pooled daemon ────────────────
+        let mut deltas = Vec::new();
+        let r1 = coord
+            .dispatch_turn(
+                &ExternalDispatchRequest {
+                    driver: "codex_app_server",
+                    subscription: "codex",
+                    owner_id: "1".into(),
+                    conversation_id: "conv-codex",
+                    turn_id: "t1",
+                    attempt_id: "a1",
+                    cwd: &ws1_str,
+                    model: "gpt-5.3-codex",
+                    prompt_only: "hello 1",
+                    full_handoff_text: "HANDOFF\nhello 1",
+                    system_prompt: "be terse",
+                    approval_policy: "never",
+                    executable: &fake_codex,
+                    options: BTreeMap::new(),
+                    turn_metadata: BTreeMap::new(),
+                },
+                &cancel,
+                &mut |ev| {
+                    if ev.kind == EventKind::AgentMessageDelta {
+                        if let Some(t) = ev.payload["text"].as_str() {
+                            deltas.push(t.to_owned());
+                        }
+                    }
+                },
+            )
+            .expect("codex turn 1 succeeds");
+        assert_eq!(r1.status, TurnStatus::Completed);
+        assert_eq!(
+            r1.transition,
+            SessionTransition::CreateWithHandoff {
+                strategy: HandoffStrategy::FullSummary,
+                resume_external_session_id: String::new(),
+                since_turn_id: String::new(),
+            }
+        );
+        assert_eq!(r1.external_session_id, "thr_1");
+        assert_eq!(r1.text, "codex:thr_1:turn_1:gpt-5.3-codex");
+        assert_eq!(r1.usage.as_ref().and_then(|u| u.total_tokens), Some(60));
+        assert_eq!(deltas, vec!["codex:thr_1:turn_1:gpt-5.3-codex"]);
+        assert_eq!(coord.codex_live_daemon_count(), 1);
+        assert_eq!(
+            coord
+                .stored_binding("1", "conv-codex", "codex_app_server", "codex")
+                .map(|b| (b.external_session_id, b.last_committed_turn_id)),
+            Some(("thr_1".into(), "t1".into()))
+        );
+
+        // ── Codex Turn 2: identical params -> Reuse same daemon & thread ─────
+        let r2 = coord
+            .dispatch_turn(
+                &ExternalDispatchRequest {
+                    driver: "codex_app_server",
+                    subscription: "codex",
+                    owner_id: "1".into(),
+                    conversation_id: "conv-codex",
+                    turn_id: "t2",
+                    attempt_id: "a2",
+                    cwd: &ws1_str,
+                    model: "gpt-5.3-codex",
+                    prompt_only: "hello 2",
+                    full_handoff_text: "HANDOFF\nhello 2",
+                    system_prompt: "",
+                    approval_policy: "never",
+                    executable: &fake_codex,
+                    options: BTreeMap::new(),
+                    turn_metadata: BTreeMap::new(),
+                },
+                &cancel,
+                &mut |_| {},
+            )
+            .expect("codex turn 2 succeeds");
+        assert_eq!(r2.transition, SessionTransition::Reuse);
+        assert_eq!(r2.external_session_id, "thr_1");
+        assert_eq!(r2.text, "codex:thr_1:turn_2:gpt-5.3-codex");
+        assert_eq!(coord.codex_live_daemon_count(), 1);
+
+        // ── Codex Turn 3: model change -> SwitchModelInSession ───────────────
+        let r3 = coord
+            .dispatch_turn(
+                &ExternalDispatchRequest {
+                    driver: "codex_app_server",
+                    subscription: "codex",
+                    owner_id: "1".into(),
+                    conversation_id: "conv-codex",
+                    turn_id: "t3",
+                    attempt_id: "a3",
+                    cwd: &ws1_str,
+                    model: "gpt-5.4",
+                    prompt_only: "hello 3",
+                    full_handoff_text: "HANDOFF\nhello 3",
+                    system_prompt: "",
+                    approval_policy: "never",
+                    executable: &fake_codex,
+                    options: BTreeMap::new(),
+                    turn_metadata: BTreeMap::new(),
+                },
+                &cancel,
+                &mut |_| {},
+            )
+            .expect("codex turn 3 succeeds");
+        assert_eq!(r3.transition, SessionTransition::SwitchModelInSession);
+        assert_eq!(r3.external_session_id, "thr_1");
+        assert_eq!(r3.text, "codex:thr_1:turn_3:gpt-5.4");
+
+        // ── Codex Turn 4: workspace change -> reset to fresh thread ──────────
+        let r4 = coord
+            .dispatch_turn(
+                &ExternalDispatchRequest {
+                    driver: "codex_app_server",
+                    subscription: "codex",
+                    owner_id: "1".into(),
+                    conversation_id: "conv-codex",
+                    turn_id: "t4",
+                    attempt_id: "a4",
+                    cwd: &ws2_str,
+                    model: "gpt-5.4",
+                    prompt_only: "hello 4",
+                    full_handoff_text: "HANDOFF\nhello 4",
+                    system_prompt: "",
+                    approval_policy: "never",
+                    executable: &fake_codex,
+                    options: BTreeMap::new(),
+                    turn_metadata: BTreeMap::new(),
+                },
+                &cancel,
+                &mut |_| {},
+            )
+            .expect("codex turn 4 succeeds");
+        assert_eq!(
+            r4.transition,
+            SessionTransition::CreateWithHandoff {
+                strategy: HandoffStrategy::FullSummary,
+                resume_external_session_id: String::new(),
+                since_turn_id: String::new(),
+            }
+        );
+        assert_eq!(r4.external_session_id, "thr_2");
+
+        // ── Codex Turn 5: distinct owner spawns isolated daemon ──────────────
+        let r5 = coord
+            .dispatch_turn(
+                &ExternalDispatchRequest {
+                    driver: "codex_app_server",
+                    subscription: "codex",
+                    owner_id: "2".into(),
+                    conversation_id: "conv-owner2",
+                    turn_id: "t5",
+                    attempt_id: "a5",
+                    cwd: &ws1_str,
+                    model: "gpt-5.3-codex",
+                    prompt_only: "owner 2",
+                    full_handoff_text: "owner 2",
+                    system_prompt: "",
+                    approval_policy: "never",
+                    executable: &fake_codex,
+                    options: BTreeMap::new(),
+                    turn_metadata: BTreeMap::new(),
+                },
+                &cancel,
+                &mut |_| {},
+            )
+            .expect("owner 2 codex turn succeeds");
+        assert_eq!(r5.status, TurnStatus::Completed);
+        assert_eq!(coord.codex_live_daemon_count(), 2);
+
+        // ── Claude Code Turn 1 -> fresh; Turn 2 -> Reuse (--resume); Turn 3 ws2 -> reset ──
+        let claude_opts = BTreeMap::from([("use_systemd_scope".to_owned(), json!(false))]);
+        let mut cl_deltas = Vec::new();
+        let c1 = coord
+            .dispatch_turn(
+                &ExternalDispatchRequest {
+                    driver: "claude_code",
+                    subscription: "claude",
+                    owner_id: "1".into(),
+                    conversation_id: "conv-claude",
+                    turn_id: "ct1",
+                    attempt_id: "ca1",
+                    cwd: &ws1_str,
+                    model: "claude-sonnet-4-6",
+                    prompt_only: "first claude prompt",
+                    full_handoff_text: "HANDOFF\nfirst claude prompt",
+                    system_prompt: "audit strictly",
+                    approval_policy: "never",
+                    executable: &fake_claude,
+                    options: claude_opts.clone(),
+                    turn_metadata: BTreeMap::new(),
+                },
+                &cancel,
+                &mut |ev| {
+                    if ev.kind == EventKind::AgentMessageDelta {
+                        if let Some(t) = ev.payload["delta"].as_str() {
+                            cl_deltas.push(t.to_owned());
+                        }
+                    }
+                },
+            )
+            .expect("claude turn 1 succeeds");
+        assert_eq!(c1.status, TurnStatus::Completed);
+        assert_eq!(
+            c1.transition,
+            SessionTransition::CreateWithHandoff {
+                strategy: HandoffStrategy::FullSummary,
+                resume_external_session_id: String::new(),
+                since_turn_id: String::new(),
+            }
+        );
+        let first_claude_sid = c1.external_session_id.clone();
+        assert!(first_claude_sid.starts_with("cl-sess-fresh-"));
+        assert_eq!(cl_deltas, vec![format!("claude:{first_claude_sid}")]);
+        assert_eq!(c1.usage.as_ref().and_then(|u| u.input_tokens), Some(50));
+
+        let c2 = coord
+            .dispatch_turn(
+                &ExternalDispatchRequest {
+                    driver: "claude_code",
+                    subscription: "claude",
+                    owner_id: "1".into(),
+                    conversation_id: "conv-claude",
+                    turn_id: "ct2",
+                    attempt_id: "ca2",
+                    cwd: &ws1_str,
+                    model: "claude-sonnet-4-6",
+                    prompt_only: "second claude prompt",
+                    full_handoff_text: "HANDOFF\nsecond claude prompt",
+                    system_prompt: "",
+                    approval_policy: "never",
+                    executable: &fake_claude,
+                    options: claude_opts.clone(),
+                    turn_metadata: BTreeMap::new(),
+                },
+                &cancel,
+                &mut |_| {},
+            )
+            .expect("claude turn 2 succeeds");
+        assert_eq!(c2.transition, SessionTransition::Reuse);
+        assert_eq!(c2.external_session_id, first_claude_sid);
+
+        let c3 = coord
+            .dispatch_turn(
+                &ExternalDispatchRequest {
+                    driver: "claude_code",
+                    subscription: "claude",
+                    owner_id: "1".into(),
+                    conversation_id: "conv-claude",
+                    turn_id: "ct3",
+                    attempt_id: "ca3",
+                    cwd: &ws2_str,
+                    model: "claude-sonnet-4-6",
+                    prompt_only: "workspace switched",
+                    full_handoff_text: "HANDOFF\nworkspace switched",
+                    system_prompt: "",
+                    approval_policy: "never",
+                    executable: &fake_claude,
+                    options: claude_opts,
+                    turn_metadata: BTreeMap::new(),
+                },
+                &cancel,
+                &mut |_| {},
+            )
+            .expect("claude turn 3 succeeds");
+        assert_eq!(
+            c3.transition,
+            SessionTransition::CreateWithHandoff {
+                strategy: HandoffStrategy::FullSummary,
+                resume_external_session_id: String::new(),
+                since_turn_id: String::new(),
+            }
+        );
+        assert_ne!(c3.external_session_id, first_claude_sid);
+
+        let logged_args = std::fs::read_to_string(&claude_args_log).unwrap();
+        assert!(
+            logged_args.contains(&format!("--resume {first_claude_sid}")),
+            "expected turn 2 to pass --resume {first_claude_sid}, got:\n{logged_args}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -101,6 +101,11 @@ enum MotionRoute {
     AudioContract,
     CinemaFile,
     CinemaWorkspace,
+    CinemaSlidesManifest,
+    CinemaSlidesPageHtml,
+    CinemaSlidesPatch,
+    CinemaSlidesToVideo,
+    CinemaVideoSubtitles,
     CinemaApproveQuote,
     CinemaTaste,
     StartVideo,
@@ -130,6 +135,21 @@ fn match_route(path: &str) -> Option<MotionRoute> {
     }
     if path == "/api/v4/motion/cinema/workspace" {
         return Some(MotionRoute::CinemaWorkspace);
+    }
+    if path == "/api/v4/motion/cinema/slides/manifest" {
+        return Some(MotionRoute::CinemaSlidesManifest);
+    }
+    if path == "/api/v4/motion/cinema/slides/page-html" {
+        return Some(MotionRoute::CinemaSlidesPageHtml);
+    }
+    if path == "/api/v4/motion/cinema/slides/patch" {
+        return Some(MotionRoute::CinemaSlidesPatch);
+    }
+    if path == "/api/v4/motion/cinema/slides/to-video" {
+        return Some(MotionRoute::CinemaSlidesToVideo);
+    }
+    if path == "/api/v4/motion/cinema/video/subtitles" {
+        return Some(MotionRoute::CinemaVideoSubtitles);
     }
     if path == "/api/v4/motion/cinema/approve-quote" {
         return Some(MotionRoute::CinemaApproveQuote);
@@ -191,6 +211,9 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             match_route(path),
             Some(
                 MotionRoute::StartVideo
+                    | MotionRoute::CinemaSlidesPatch
+                    | MotionRoute::CinemaSlidesToVideo
+                    | MotionRoute::CinemaVideoSubtitles
                     | MotionRoute::CinemaApproveQuote
                     | MotionRoute::CinemaTaste
                     | MotionRoute::AbortTask(_)
@@ -519,6 +542,8 @@ pub(crate) async fn handle(
         | MotionRoute::AudioContract
         | MotionRoute::CinemaFile
         | MotionRoute::CinemaWorkspace
+        | MotionRoute::CinemaSlidesManifest
+        | MotionRoute::CinemaSlidesPageHtml
         | MotionRoute::PollTask(_)
         | MotionRoute::VideoFile { .. }
         | MotionRoute::Scenes { .. }
@@ -527,7 +552,14 @@ pub(crate) async fn handle(
                 return None;
             }
         }
+        MotionRoute::CinemaVideoSubtitles => {
+            if !matches!(method, &Method::GET | &Method::HEAD | &Method::POST) {
+                return None;
+            }
+        }
         MotionRoute::StartVideo
+        | MotionRoute::CinemaSlidesPatch
+        | MotionRoute::CinemaSlidesToVideo
         | MotionRoute::CinemaApproveQuote
         | MotionRoute::CinemaTaste
         | MotionRoute::AbortTask(_)
@@ -1032,6 +1064,45 @@ pub(crate) async fn handle(
             )
             .await,
         ),
+        MotionRoute::CinemaSlidesManifest => Some(
+            cinema_api::handle_slides_manifest(
+                routes, owner_id, method, path, query, headers, request_id,
+            )
+            .await,
+        ),
+        MotionRoute::CinemaSlidesPageHtml => Some(
+            cinema_api::handle_slides_page_html(routes, owner_id, method, path, query, request_id)
+                .await,
+        ),
+        MotionRoute::CinemaSlidesPatch => Some(
+            cinema_api::handle_slides_patch(
+                routes, owner_id, method, path, headers, body, request_id,
+            )
+            .await,
+        ),
+        MotionRoute::CinemaSlidesToVideo => Some(
+            cinema_api::handle_slides_to_video(
+                routes, owner_id, method, path, headers, body, request_id,
+            )
+            .await,
+        ),
+        MotionRoute::CinemaVideoSubtitles => {
+            if *method == Method::POST {
+                Some(
+                    cinema_api::handle_video_subtitles_post(
+                        routes, owner_id, method, path, headers, body, request_id,
+                    )
+                    .await,
+                )
+            } else {
+                Some(
+                    cinema_api::handle_video_subtitles_get(
+                        routes, owner_id, method, path, query, headers, request_id,
+                    )
+                    .await,
+                )
+            }
+        }
         MotionRoute::CinemaApproveQuote => Some(
             cinema_api::handle_approve_quote(
                 routes, owner_id, method, path, headers, body, request_id,

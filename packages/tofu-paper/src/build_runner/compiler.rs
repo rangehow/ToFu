@@ -541,3 +541,84 @@ fn compile(
 pub(crate) fn parse_diagnostics(text: &str, source_root: &Path, base_dir: &Path) -> Vec<Value> {
     diagnostics(text, source_root, base_dir)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_classifies_packages_deduplicates_passes_and_evicts_warnings_for_late_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let log = "./sections/a.tex:12: LaTeX Error: File `missingpkg.sty' not found.\r\n\
+                   ./sections/a.tex:12: LaTeX Error: File `missingpkg.sty' not found.\r\n\
+                   LaTeX Warning: Reference `sec:intro' on page 2 undefined on input line 19.\r\n";
+        let rows = diagnostics(log, root, root);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["code"], "missing_package");
+        assert_eq!(rows[0]["file"], "sections/a.tex");
+        assert_eq!(rows[0]["line"], 12);
+        assert_eq!(rows[1]["code"], "undefined_reference");
+        assert_eq!(rows[1]["line"], 19);
+
+        // Fill diagnostics to cap with warnings, then emit a late error: error evicts a warning.
+        let cap = limit("diagnostics") as usize;
+        let mut full_log = String::new();
+        for i in 1..=(cap + 5) {
+            full_log.push_str(&format!(
+                "LaTeX Warning: Reference `r{i}' on page 1 undefined on input line {i}.\n"
+            ));
+        }
+        full_log.push_str("! Fatal error occurred.\nl.99 \\bad\n");
+        let capped = diagnostics(&full_log, root, root);
+        assert_eq!(capped.len(), cap);
+        assert!(capped
+            .iter()
+            .any(|r| r["severity"] == "error" && r["line"] == 99));
+    }
+
+    #[test]
+    fn validate_pdf_artifact_metadata_and_output_bytes_enforce_file_envelopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let never = || false;
+        let valid = dir.path().join("ok.pdf");
+        fs::write(&valid, b"%PDF-1.4\nbody\n%%EOF\n").unwrap();
+        assert_eq!(validate_pdf(&valid, &never), Ok(()));
+        let meta = artifact_metadata(&valid).unwrap();
+        assert_eq!(meta["name"], "ok.pdf");
+        assert_eq!(meta["size_bytes"], 20);
+        assert_eq!(meta["sha256"].as_str().unwrap().len(), 64);
+
+        let no_eof = dir.path().join("no_eof.pdf");
+        fs::write(&no_eof, b"%PDF-1.4\ntruncated").unwrap();
+        assert_eq!(
+            validate_pdf(&no_eof, &never).unwrap_err().code(),
+            Some("pdf_invalid")
+        );
+
+        let bad_hdr = dir.path().join("bad_hdr.pdf");
+        fs::write(&bad_hdr, b"NOTPDF\n%%EOF").unwrap();
+        assert_eq!(
+            validate_pdf(&bad_hdr, &never).unwrap_err().code(),
+            Some("pdf_invalid")
+        );
+
+        let empty = dir.path().join("empty.pdf");
+        fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            artifact_metadata(&empty).unwrap_err().code(),
+            Some("output_path")
+        );
+
+        #[cfg(unix)]
+        {
+            let sym_dir = dir.path().join("out");
+            fs::create_dir(&sym_dir).unwrap();
+            std::os::unix::fs::symlink(&valid, sym_dir.join("link.pdf")).unwrap();
+            assert_eq!(
+                output_bytes(&sym_dir).unwrap_err().code(),
+                Some("output_path")
+            );
+        }
+    }
+}

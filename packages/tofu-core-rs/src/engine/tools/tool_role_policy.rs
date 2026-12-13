@@ -193,7 +193,7 @@ pub fn prune_human_gate_schemas(
         .count()
 }
 
-/// Native file and verification tools advertised to scoped DAG workers.
+/// Native file, visual/media QA, and verification tools advertised to scoped DAG workers.
 pub fn dag_worker_tool(name: &str, can_write: bool) -> bool {
     matches!(
         name,
@@ -214,6 +214,19 @@ pub fn dag_worker_tool(name: &str, can_write: bool) -> bool {
             | "search_memories"
             | "recall_span"
             | "rule_board"
+            | "inspect_image"
+            | "inspect_video"
+            | "slides_plan"
+            | "slides_qa"
+            | "slides_import"
+            | "cinema_analyze_reference"
+            | "cinema_check_clip"
+            | "cinema_audio_analyze"
+            | "cinema_cost_quote"
+            | "cinema_taste_summary"
+            | "motion_video_env_check"
+            | "motion_video_storyboard_check"
+            | "motion_video_check"
     ) || (can_write
         && matches!(
             name,
@@ -227,6 +240,24 @@ pub fn dag_worker_tool(name: &str, can_write: bool) -> bool {
                 | "poll"
                 | "kill"
                 | "integration_checkpoint"
+                | "produce_slides"
+                | "patch_slides"
+                | "restyle_slides"
+                | "revert_slides"
+                | "slides_to_video"
+                | "cinema_lock_anchor"
+                | "cinema_prepare_first_frame"
+                | "cinema_retime_clip"
+                | "cinema_render_cutlist"
+                | "cinema_mux_av"
+                | "cinema_compare_versions"
+                | "cinema_score_render"
+                | "cinema_blender_render"
+                | "generate_image"
+                | "generate_video"
+                | "generate_audio_stem"
+                | "generate_speech"
+                | "produce_report"
         ))
 }
 

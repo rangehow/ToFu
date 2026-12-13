@@ -187,7 +187,10 @@ mod tests {
 
     #[test]
     fn validates_mime_manifest_and_indices() {
-        assert!(op_check_mime(&json!({"mime": PPTX_MIME})).is_ok());
+        assert_eq!(
+            op_check_mime(&json!({"mime": PPTX_MIME})).unwrap(),
+            Value::Bool(true)
+        );
         assert_eq!(
             op_check_mime(&json!({"mime": "application/pdf"}))
                 .unwrap_err()

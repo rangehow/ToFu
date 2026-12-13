@@ -217,3 +217,41 @@ pub fn matches_template(
     );
     normalise_for_compare(html) == normalise_for_compare(&rebuilt)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn render_scene_html_escapes_headline_and_matches_template_across_gsap_url_variants() {
+        let scene =
+            json!({"id": "s\"1", "start": 0.0, "end": 4.0, "on_screen": "Gain <50%> & \"fast\""});
+        let html = render_scene_html(&scene, 1080, 1440, None, 1, 3, None);
+        assert!(is_template_composition(&html));
+        assert!(
+            html.contains("Gain &lt;50%&gt; &amp; &quot;fast&quot;"),
+            "{html}"
+        );
+        assert!(super::super::gates::check_composition_html(&html).is_empty());
+
+        // Even with marker stripped and CDN gsap URL swapped in, matches_template recognizes it.
+        let disguised = html.replace(TEMPLATE_MARKER, "").replace(
+            "assets/gsap-3.14.2.min.js",
+            "https://cdn.example.com/gsap.min.js",
+        );
+        assert!(matches_template(
+            &disguised, &scene, 1080, 1440, None, 1, 3, None
+        ));
+        assert!(!matches_template(
+            "<div>custom authored</div>",
+            &scene,
+            1080,
+            1440,
+            None,
+            1,
+            3,
+            None
+        ));
+    }
+}

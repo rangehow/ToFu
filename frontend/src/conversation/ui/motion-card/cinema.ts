@@ -12,93 +12,32 @@ export interface CinemaToolDisplayMeta {
   source: string;
 }
 
-export const CINEMA_TOOL_META: Readonly<Record<string, CinemaToolDisplayMeta>> = {
-  inspect_image: {
-    title: "Inspected an image visually",
-    purpose: "Loads, transforms (crop/zoom/grid/anchor line), and attaches a workspace image to the model's vision context.",
-    source: "Vision",
-  },
-  inspect_video: {
-    title: "Inspected a video contact sheet",
-    purpose: "Samples video frames into an annotated contact sheet with cadence metrics and attaches it to vision context.",
-    source: "Vision",
-  },
-  cinema_analyze_reference: {
-    title: "Analyzed film forensics & rules",
-    purpose: "Extracts shot pacing, camera/subject motion, anchor crest IQR, Lab polarity flips, saliency jump, and glitch scan.",
-    source: "Cinema",
-  },
-  cinema_lock_anchor: {
-    title: "Locked geometric anchor across plates",
-    purpose: "Fits parabola/horizon/focal anchor across candidate plates and solves subpixel framing to eliminate cut jump.",
-    source: "Cinema",
-  },
-  cinema_prepare_first_frame: {
-    title: "Prepared locked I2V first frame",
-    purpose: "Warps a plate into an exact anchor-locked first-frame PNG with a SHA-256 framing digest before video generation.",
-    source: "Cinema",
-  },
-  cinema_check_clip: {
-    title: "Checked clip cadence & anchor drift",
-    purpose: "Detects 30→24 drop-frame judder (exact jump_frame_mod4), speed drift, and anchor crest drift.",
-    source: "Cinema",
-  },
-  cinema_retime_clip: {
-    title: "Retimed clip via dense optical flow",
-    purpose: "Rebuilds clean 24fps frames (drop_frame / even_speed / fill_gaps) and self-verifies even cadence.",
-    source: "Cinema",
-  },
-  cinema_render_cutlist: {
-    title: "Rendered versioned cinema cut-list",
-    purpose: "Composites multi-modality shots with unified print grade, curved anchor title, and immutable cut_vN.json snapshot.",
-    source: "Cinema",
-  },
-  cinema_compare_versions: {
-    title: "Rendered A/B version comparison",
-    purpose: "Stacks previous vs current cuts vertically with live motion bars and white cut-boundary markers.",
-    source: "Cinema",
-  },
-  cinema_audio_analyze: {
-    title: "Analyzed audio stem / cut sync",
-    purpose: "Runs pure-Rust FFT/YIN analysis (key, BPM, strokes, held notes, cut-to-onset sync ms, and drop arc).",
-    source: "Audio",
-  },
-  cinema_score_render: {
-    title: "Rendered cut-synced multi-bus score",
-    purpose: "Assembles declarative motion-audio-v2 stems with EQ, FFT reverb, 4× soft-clipper, and EBU R128 loudnorm.",
-    source: "Audio",
-  },
-  cinema_cost_quote: {
-    title: "Quoted media generation cost",
-    purpose: "Computes itemised USD cost, retry ceiling, cheaper verified tiers, and quote_hash prior to human spend approval.",
-    source: "Budget",
-  },
-  cinema_taste_summary: {
-    title: "Summarized candidate taste ratings",
-    purpose: "Correlates liked vs rejected candidate plates by motion, modality, and tags into actionable director guidance.",
-    source: "Tasting",
-  },
-  cinema_blender_render: {
-    title: "Rendered headless Blender 3D frames",
-    purpose: "Executes headless Blender (--factory-startup) to output deterministic PNG frame sequences.",
-    source: "3D",
-  },
-  generate_image: {
-    title: "Generated image plate (budget-gated)",
-    purpose: "Generates T2I/I2I plates after verifying pre-spend approval and updating ledger.jsonl.",
-    source: "Media",
-  },
-  generate_video: {
-    title: "Generated video clip (budget-gated)",
-    purpose: "Generates locked first-frame I2V or T2V clips after verifying pre-spend approval and updating ledger.jsonl.",
-    source: "Media",
-  },
-  generate_audio_stem: {
-    title: "Generated solo audio stem (budget-gated)",
-    purpose: "Generates a solo-instrument music stem after verifying pre-spend approval and updating ledger.jsonl.",
-    source: "Audio",
-  },
+const CINEMA_META_ROWS: Readonly<Record<string, readonly [string, string, string]>> = {
+  inspect_image: ["Inspected an image visually", "Transforms and attaches a workspace image to vision context.", "Vision"],
+  inspect_video: ["Inspected a video contact sheet", "Samples frames into an annotated cadence sheet for vision.", "Vision"],
+  cinema_analyze_reference: ["Analyzed film forensics & rules", "Extracts shot pacing, motion, anchor IQR, Lab flips, and glitches.", "Cinema"],
+  cinema_lock_anchor: ["Locked geometric anchor across plates", "Solves subpixel anchor framing across plates to eliminate cut jump.", "Cinema"],
+  cinema_prepare_first_frame: ["Prepared locked I2V first frame", "Warps a plate into an anchor-locked first-frame PNG with SHA-256.", "Cinema"],
+  cinema_check_clip: ["Checked clip cadence & anchor drift", "Detects 30→24 drop-frame judder, speed drift, and anchor drift.", "Cinema"],
+  cinema_retime_clip: ["Retimed clip via dense optical flow", "Rebuilds even 24fps frames and self-verifies cadence.", "Cinema"],
+  cinema_render_cutlist: ["Rendered versioned cinema cut-list", "Composites shots, ducked narration+BGM, subtitles, and A/V QA.", "Cinema"],
+  cinema_mux_av: ["Muxed audio & subtitles onto video", "Attaches narration, ducked BGM, and captions onto MP4.", "Cinema"],
+  cinema_compare_versions: ["Rendered A/B version comparison", "Stacks previous vs current cuts with live motion bars.", "Cinema"],
+  cinema_audio_analyze: ["Analyzed audio stem / cut sync", "Pure-Rust FFT/YIN analysis for key, BPM, and cut-to-onset sync.", "Audio"],
+  cinema_score_render: ["Rendered cut-synced multi-bus score", "Assembles motion-audio-v2 stems with EQ, reverb, and loudnorm.", "Audio"],
+  cinema_cost_quote: ["Quoted media generation cost", "Computes itemised USD cost, retry ceiling, and quote_hash.", "Budget"],
+  cinema_taste_summary: ["Summarized candidate taste ratings", "Correlates liked vs rejected plates into director guidance.", "Tasting"],
+  cinema_blender_render: ["Rendered headless Blender 3D frames", "Runs headless Blender to output deterministic PNG sequences.", "3D"],
+  generate_image: ["Generated image plate (budget-gated)", "Generates T2I/I2I plates after verifying spend approval.", "Media"],
+  generate_video: ["Generated video clip (budget-gated)", "Generates I2V/T2V clips after verifying spend approval.", "Media"],
+  generate_audio_stem: ["Generated solo audio stem (budget-gated)", "Generates a solo music stem after verifying spend approval.", "Audio"],
+  generate_speech: ["Synthesized narration voiceover & subtitles", "Cached multi-segment TTS WAV with synced SRT/VTT captions.", "Voiceover"],
+  slides_to_video: ["Rendered narrated slide video", "One-step PPTX-to-MP4 with cached frames/TTS, vector captions, ducked BGM, and -14 LUFS.", "Video"],
 };
+
+export const CINEMA_TOOL_META: Readonly<Record<string, CinemaToolDisplayMeta>> = Object.fromEntries(
+  Object.entries(CINEMA_META_ROWS).map(([k, [title, purpose, source]]) => [k, { title, purpose, source }]),
+);
 
 const TASTE_TAG_CHIPS: readonly { id: string; label: string }[] = [
   { id: "moving", label: "动感好" },
@@ -108,19 +47,19 @@ const TASTE_TAG_CHIPS: readonly { id: string; label: string }[] = [
   { id: "needs_regen", label: "重绘" },
 ];
 
-function asObj(v: unknown): Record<string, unknown> {
+export function asObj(v: unknown): Record<string, unknown> {
   return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
 }
 
-function numStr(v: unknown, digits = 2, suffix = ""): string {
+export function numStr(v: unknown, digits = 2, suffix = ""): string {
   return typeof v === "number" && Number.isFinite(v) ? `${v.toFixed(digits)}${suffix}` : "";
 }
 
-function strVal(v: unknown): string {
+export function strVal(v: unknown): string {
   return typeof v === "string" ? v.trim() : "";
 }
 
-function resolveConvId(ports?: MotionCardPorts): string {
+export function resolveConvId(ports?: MotionCardPorts): string {
   if (!ports || !ports.convId) return "";
   try {
     const raw = typeof ports.convId === "function" ? ports.convId() : ports.convId;
@@ -130,7 +69,7 @@ function resolveConvId(ports?: MotionCardPorts): string {
   }
 }
 
-function cinemaFileUrl(ports: MotionCardPorts | undefined, filePath: unknown): string {
+export function cinemaFileUrl(ports: MotionCardPorts | undefined, filePath: unknown): string {
   const clean = strVal(filePath);
   const convId = resolveConvId(ports);
   if (!clean || !convId) return "";
@@ -148,16 +87,29 @@ function mediaKindFromPath(filePath: string): "image" | "video" | "audio" | "" {
   return "";
 }
 
-function baseName(filePath: string): string {
+export function baseName(filePath: string): string {
   const parts = filePath.replace(/\\/g, "/").split("/");
   return parts[parts.length - 1] || filePath;
 }
 
-function renderMediaPreview(
+export function renderQuickActions(actions: { label: string; prompt: string; primary?: boolean }[]): string {
+  if (!actions.length) return "";
+  const btns = actions
+    .map((a) => {
+      const cls = a.primary ? "cinema-btn cinema-btn-primary" : "cinema-btn cinema-btn-secondary";
+      return `<button type="button" class="${cls}" data-cinema-action="quick-prompt"`
+        + ` data-cinema-prompt="${escapeValue(a.prompt)}">${escapeValue(a.label)}</button>`;
+    })
+    .join("");
+  return `<div class="cinema-quick-actions">${btns}</div>`;
+}
+
+export function renderMediaPreview(
   ports: MotionCardPorts | undefined,
   filePath: unknown,
   caption: string,
   expectedKind?: "image" | "video" | "audio",
+  subtitleVttPath?: unknown,
 ): string {
   const clean = strVal(filePath);
   if (!clean) return "";
@@ -176,11 +128,21 @@ function renderMediaPreview(
       + `</div></div>`;
   }
   if (kind === "video") {
+    const vttUrl = subtitleVttPath ? cinemaFileUrl(ports, subtitleVttPath) : "";
+    const trackHtml = vttUrl
+      ? `<track kind="subtitles" srclang="zh" label="字幕" src="${escapeValue(vttUrl)}" default />`
+      : "";
     return `<div class="cinema-media-card cinema-media-video">`
-      + `<video class="cinema-preview-video" src="${escUrl}" controls playsinline preload="metadata"></video>`
+      + `<video class="cinema-preview-video" src="${escUrl}" controls playsinline preload="metadata" crossorigin="use-credentials">${trackHtml}</video>`
       + `<div class="cinema-media-meta"><span>${escCap}</span>`
+      + `<span class="cinema-media-meta-links">`
+      + `<button type="button" class="cinema-link-btn" data-cinema-action="zoom-video" data-cinema-src="${escUrl}"`
+      + ` data-video-path="${escapeValue(clean)}"`
+      + (vttUrl ? ` data-cinema-vtt="${escapeValue(vttUrl)}"` : "")
+      + ` data-cinema-caption="${escCap}">⛶ 影院放大</button>`
+      + (vttUrl ? `<a class="cinema-media-dl" href="${escapeValue(vttUrl)}" download="${escapeValue(baseName(strVal(subtitleVttPath)))}">字幕 VTT</a>` : "")
       + `<a class="cinema-media-dl" href="${escUrl}" download="${escapeValue(baseName(clean))}">下载视频</a>`
-      + `</div></div>`;
+      + `</span></div></div>`;
   }
   return `<div class="cinema-media-card cinema-media-audio">`
     + `<audio class="cinema-preview-audio" src="${escUrl}" controls preload="metadata"></audio>`
@@ -189,17 +151,42 @@ function renderMediaPreview(
     + `</div></div>`;
 }
 
-function renderQuickActions(actions: { label: string; prompt: string; primary?: boolean }[]): string {
-  if (!actions.length) return "";
-  const btns = actions
-    .map((a) => {
-      const cls = a.primary ? "cinema-btn cinema-btn-primary" : "cinema-btn cinema-btn-secondary";
-      return `<button type="button" class="${cls}" data-cinema-action="quick-prompt"`
-        + ` data-cinema-prompt="${escapeValue(a.prompt)}">${escapeValue(a.label)}</button>`;
-    })
-    .join("");
-  return `<div class="cinema-quick-actions">${btns}</div>`;
+function qaPill(ok: boolean, label: string): string {
+  return `<span class="av-qa-pill ${ok ? "av-qa-ok" : "av-qa-warn"}">${label}</span>`;
 }
+
+function renderAvQaStrip(raw: Record<string, unknown>): string {
+  const avQa = asObj(raw.av_qa);
+  const audioQa = asObj(raw.audio_qa);
+  const pills: string[] = [];
+  if (Object.keys(avQa).length > 0) {
+    if (avQa.has_audio === true) {
+      const codec = strVal(avQa.audio_codec).toUpperCase() || "AAC";
+      const sr = typeof avQa.audio_sample_rate === "number" ? `${Math.round(avQa.audio_sample_rate / 1000)}kHz` : "";
+      pills.push(qaPill(true, `🔊 含音轨 ${escapeValue([codec, sr].filter(Boolean).join(" · "))}`));
+    } else if (avQa.has_audio === false) {
+      pills.push(qaPill(false, "🔇 无音轨"));
+    }
+    if (typeof avQa.sync_delta_s === "number" && Number.isFinite(avQa.sync_delta_s)) {
+      const ms = Math.round(Math.abs(avQa.sync_delta_s) * 1000);
+      pills.push(qaPill(ms <= 120, `⏱️ 音画差 ${ms}ms`));
+    }
+  }
+  if (raw.subtitle_vtt_path) pills.push(qaPill(true, "💬 WebVTT 字幕"));
+  else if (raw.subtitles_burned === true) pills.push(qaPill(true, "💬 字幕已烧录"));
+  if (typeof audioQa.integrated_lufs === "number" && Number.isFinite(audioQa.integrated_lufs)) {
+    pills.push(qaPill(audioQa.is_silent !== true, `🎚️ ${audioQa.integrated_lufs.toFixed(1)} LUFS`));
+  } else if (typeof audioQa.rms_dbfs === "number" && Number.isFinite(audioQa.rms_dbfs)) {
+    pills.push(qaPill(audioQa.is_silent !== true, `🎚️ ${audioQa.rms_dbfs.toFixed(1)} dBFS`));
+  }
+  const ducked = Array.isArray(audioQa.ducked_buses) ? audioQa.ducked_buses.map(String) : [];
+  if (ducked.length > 0) pills.push(qaPill(true, `🦆 自动闪避 ${escapeValue(ducked.join(", "))}`));
+  if (raw.typography_engine === "chromium_truetype_vector") pills.push(qaPill(true, "🔤 TrueType 矢量字幕"));
+  if (raw.budget_mode === "zero_cost_local") pills.push(qaPill(true, "⚡ 零成本本地"));
+  return pills.length ? `<div class="av-qa-strip">${pills.join("")}</div>` : "";
+}
+
+
 
 function renderBudgetApprovalBar(raw: Record<string, unknown>, ports?: MotionCardPorts): string {
   const quoteHash = strVal(raw.quote_hash);
@@ -406,35 +393,74 @@ export function renderCinemaReceipt(
     return sheet + rows.join("") + section("Detected glitches", list(glitches, "ptool-motion-err", 10));
   }
 
-  if (toolName === "cinema_render_cutlist" || toolName === "cinema_compare_versions") {
+  if (toolName === "slides_to_video") {
+    const outPath = strVal(raw.mp4_path || raw.output_path);
+    const vttPath = strVal(raw.subtitle_vtt_path);
+    const srtPath = strVal(raw.subtitle_srt_path);
+    if (raw.slide_count != null) rows.push(detailRow("Slides", `${raw.slide_count} 页 · ${numStr(raw.duration_s, 2, "s")}`, true));
+    if (raw.tts_backend) rows.push(detailRow("TTS", String(raw.tts_backend), true));
+    const cache = asObj(raw.cache);
+    if (cache.frame_hits != null || cache.audio_hits != null) {
+      rows.push(detailRow("Incremental cache", `frames ${cache.frame_hits ?? 0}/${raw.slide_count ?? "?"} · audio ${cache.audio_hits ?? 0}/${raw.slide_count ?? "?"}`, true));
+    }
+    if (outPath) rows.push(detailRow("Output", outPath, true));
+    if (vttPath || srtPath) rows.push(detailRow("Subtitles", [vttPath, srtPath].filter(Boolean).join(" · "), true));
+    const video = renderMediaPreview(ports, outPath, `Narrated Deck: ${baseName(outPath)}`, "video", vttPath);
+    const sheet = renderMediaPreview(ports, raw.contact_sheet || raw.sheet_path, "Video Contact Sheet", "image");
+    const qaStrip = renderAvQaStrip(raw);
+    const dlLinks: string[] = [];
+    const srtUrl = cinemaFileUrl(ports, srtPath);
+    if (srtUrl) dlLinks.push(`<a class="cinema-btn cinema-btn-secondary" href="${escapeValue(srtUrl)}" download="${escapeValue(baseName(srtPath))}">⬇ 字幕 .srt</a>`);
+    const dlBar = dlLinks.length ? `<div class="cinema-quick-actions">${dlLinks.join("")}</div>` : "";
+    return video + qaStrip + sheet + rows.join("") + dlBar;
+  }
+
+  if (toolName === "cinema_render_cutlist" || toolName === "cinema_compare_versions" || toolName === "cinema_mux_av") {
     if (raw.version != null) rows.push(detailRow("Cut version", `v${raw.version}`, true));
     if (raw.shots != null) rows.push(detailRow("Shots", raw.shots, true));
     if (raw.total_frames != null) rows.push(detailRow("Duration", `${raw.total_frames}f (${numStr(raw.duration_s, 2, "s")})`, true));
     if (raw.output_path) rows.push(detailRow("Output", raw.output_path, true));
+    if (raw.subtitle_vtt_path) rows.push(detailRow("Subtitles", raw.subtitle_vtt_path, true));
     if (raw.sheet_path) rows.push(detailRow("Contact sheet", raw.sheet_path, true));
+    const avQa = asObj(raw.av_qa);
+    const caption = toolName === "cinema_compare_versions"
+      ? "A/B Version Comparison"
+      : (toolName === "cinema_mux_av" ? `A/V Master: ${baseName(strVal(raw.output_path))}` : `Cut v${raw.version ?? 1}`);
     const video = renderMediaPreview(
       ports,
       raw.output_path,
-      toolName === "cinema_compare_versions" ? "A/B Version Comparison" : `Cut v${raw.version ?? 1}`,
+      caption,
       "video",
+      raw.subtitle_vtt_path,
     );
     const sheet = renderMediaPreview(ports, raw.sheet_path, "Cut Contact Sheet", "image");
+    const qaStrip = renderAvQaStrip(raw);
     const actions: { label: string; prompt: string; primary?: boolean }[] = [];
+    const outMp4 = strVal(raw.output_path);
+    if (avQa.has_audio === false && outMp4) {
+      actions.push({
+        label: "🎙️ 添加旁白配音与闪避配乐",
+        prompt: `视频 ${outMp4} 当前没有音轨。请先通过 cinema_cost_quote 报一次 TTS 旁白配音 + 背景音乐预算（等我批准），批准后用 generate_speech 生成分段旁白与字幕，再用 cinema_mux_av 合成为带音轨和字幕的成片。`,
+        primary: true,
+      });
+    }
     if (toolName === "cinema_render_cutlist") {
       const ver = Number(raw.version ?? 0);
       if (Number.isFinite(ver) && ver >= 2) {
         actions.push({
           label: `🔀 生成 v${ver - 1} vs v${ver} A/B 对比视频`,
           prompt: `请调用 cinema_compare_versions 将上一版 v${ver - 1} 与当前 v${ver} 合成为上下分屏的 A/B 对比视频，并总结两版画质与节奏改进点。`,
-          primary: true,
+          primary: avQa.has_audio !== false,
         });
       }
-      actions.push({
-        label: "🎵 为本版剪辑生成卡点配乐",
-        prompt: `请根据当前剪辑（v${raw.version ?? 1}）的切点时间轴规划单乐器分轨配乐，先通过 cinema_cost_quote 报价，批准后再生成并卡点混音。`,
-      });
+      if (avQa.has_audio !== false) {
+        actions.push({
+          label: "🎵 精调配乐与闪避比例",
+          prompt: `请使用 cinema_mux_av 微调 ${outMp4 || "当前剪辑"} 的背景音乐音量与人声闪避深度，并复检音画同步。`,
+        });
+      }
     }
-    return video + sheet + rows.join("") + renderQuickActions(actions);
+    return video + qaStrip + sheet + rows.join("") + renderQuickActions(actions);
   }
 
   if (toolName === "cinema_audio_analyze" || toolName === "cinema_score_render") {
@@ -454,12 +480,79 @@ export function renderCinemaReceipt(
       toolName === "cinema_score_render" ? "Master Score Mix" : "Analyzed Stem",
       "audio",
     );
-    return audio + rows.join("");
+    return audio + renderAvQaStrip(raw) + rows.join("");
+  }
+
+  if (toolName === "generate_speech") {
+    if (raw.provider || raw.model) rows.push(detailRow("TTS Model", `${raw.provider ?? ""} · ${raw.model ?? ""}`, true));
+    if (raw.voice) rows.push(detailRow("Voice", raw.voice, true));
+    if (raw.segment_count != null) {
+      const dur = numStr(raw.total_duration_s, 2, "s");
+      const f24 = raw.recommended_total_frames_24fps != null ? ` · ${raw.recommended_total_frames_24fps}f@24fps` : "";
+      rows.push(detailRow("Narration", `${raw.segment_count} 段 · ${dur}${f24}`, true));
+    }
+    if (typeof raw.cache_hits === "number" && raw.cache_hits > 0) {
+      rows.push(detailRow("Cache", `${raw.cache_hits} 段命中缓存（零重复计费）`, true));
+    }
+    if (raw.output_path) rows.push(detailRow("Audio WAV", raw.output_path, true));
+    if (raw.vtt_path || raw.srt_path) {
+      rows.push(detailRow("Subtitles", [strVal(raw.vtt_path), strVal(raw.srt_path)].filter(Boolean).join(" · "), true));
+    }
+    const ledger = asObj(raw.ledger);
+    if (ledger.cumulative_usd != null) {
+      const cap = ledger.budget_cap_usd != null ? ` / $${numStr(ledger.budget_cap_usd, 2)}` : "";
+      rows.push(detailRow("Spend ledger", `$${numStr(ledger.cumulative_usd, 4)}${cap} USD`, true));
+    }
+    const audio = renderMediaPreview(ports, raw.output_path, `旁白配音: ${baseName(strVal(raw.output_path))}`, "audio");
+    const qaStrip = renderAvQaStrip(raw);
+
+    const cues = Array.isArray(raw.timeline_cues) ? raw.timeline_cues : [];
+    let cuesHtml = "";
+    if (cues.length > 0) {
+      const cueRows = cues.slice(0, 14).map((c) => {
+        const obj = asObj(c);
+        const start = numStr(obj.start_s, 1, "s");
+        const end = numStr(obj.end_s, 1, "s");
+        const id = strVal(obj.id);
+        const txt = strVal(obj.text);
+        return `<div class="speech-cue-row">`
+          + `<span class="speech-cue-time">${escapeValue(`${start}–${end}`)}</span>`
+          + (id ? `<span class="speech-cue-id">${escapeValue(id)}</span>` : "")
+          + `<span class="speech-cue-text">${escapeValue(txt)}</span>`
+          + `</div>`;
+      }).join("");
+      cuesHtml = `<div class="speech-cue-list"><div class="ptool-motion-section-title">旁白时间轴与字幕节点</div>${cueRows}</div>`;
+    }
+
+    const dlLinks: string[] = [];
+    const vttUrl = cinemaFileUrl(ports, raw.vtt_path);
+    const srtUrl = cinemaFileUrl(ports, raw.srt_path);
+    if (vttUrl) dlLinks.push(`<a class="cinema-btn cinema-btn-secondary" href="${escapeValue(vttUrl)}" download="${escapeValue(baseName(strVal(raw.vtt_path)))}">⬇ 字幕 .vtt</a>`);
+    if (srtUrl) dlLinks.push(`<a class="cinema-btn cinema-btn-secondary" href="${escapeValue(srtUrl)}" download="${escapeValue(baseName(strVal(raw.srt_path)))}">⬇ 字幕 .srt</a>`);
+    const dlBar = dlLinks.length ? `<div class="cinema-quick-actions">${dlLinks.join("")}</div>` : "";
+
+    const narrPath = strVal(raw.output_path);
+    const subPath = strVal(raw.vtt_path || raw.srt_path);
+    const actions = renderQuickActions([
+      {
+        label: "🎬 按旁白时间轴合成带字幕视频",
+        prompt: `请基于刚生成的旁白 ${narrPath}${subPath ? ` 与字幕 ${subPath}` : ""}（严格对齐 timeline_cues 帧数），调用 cinema_render_cutlist 或 cinema_mux_av 合成带音频与字幕的成片 MP4，并检查 av_qa 与 inspect_video。`,
+        primary: true,
+      },
+      {
+        label: "🎵 混入背景音乐（自动闪避）",
+        prompt: `请为旁白 ${narrPath} 搭配轻柔背景音乐，并在 cinema_score_render / cinema_mux_av 中启用人声侧链闪避（duck_bgm_db=-10）使人声清晰突出。`,
+      },
+    ]);
+    return audio + qaStrip + cuesHtml + rows.join("") + dlBar + actions;
   }
 
   // Budget-gated media generation (`generate_image`, `generate_video`, `generate_audio_stem`) & Blender
   if (raw.provider || raw.model) rows.push(detailRow("Provider / Model", `${raw.provider ?? ""} · ${raw.model ?? ""}`, true));
   if (raw.mode) rows.push(detailRow("Mode", raw.mode, true));
+  if (toolName === "generate_video") {
+    rows.push(detailRow("Native audio", raw.generate_audio === true ? "enabled" : "muted (ready for TTS+BGM mix)", true));
+  }
   if (raw.output_path || raw.output_dir) rows.push(detailRow("Output", raw.output_path ?? raw.output_dir, true));
   if (raw.frame_count != null) rows.push(detailRow("Frames", raw.frame_count, true));
   const ledger = asObj(raw.ledger);
@@ -480,6 +573,12 @@ export function renderCinemaReceipt(
       label: "🔍 检测帧率与卡顿",
       prompt: `请对刚生成的视频片段 ${strVal(raw.output_path)} 运行 cinema_check_clip 检查是否存在掉帧卡顿或锚点漂移。`,
     });
+    if (raw.generate_audio !== true) {
+      actions.push({
+        label: "🎙️ 添加旁白配音与配乐",
+        prompt: `请为视频片段 ${strVal(raw.output_path)} 规划旁白配音与背景音乐，先 cinema_cost_quote 报价，批准后通过 generate_speech 与 cinema_mux_av 合成有声成片。`,
+      });
+    }
   }
   return preview + rows.join("") + renderQuickActions(actions);
 }

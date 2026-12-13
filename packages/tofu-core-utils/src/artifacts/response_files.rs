@@ -823,14 +823,30 @@ mod tests {
             ("[Content_Types].xml", b"<Types/>"),
             ("word/document.xml", b"<doc/>"),
         ]);
-        assert!(compute_file_info(&docx, "report.docx").is_ok());
-        assert!(compute_file_info(&zip, "bad.docx").is_err());
+        let (docx_fmt, docx_info) = compute_file_info(&docx, "report.docx").unwrap();
+        assert_eq!(docx_fmt, "file");
+        assert_eq!(
+            docx_info["mime"],
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        let bad_docx = compute_file_info(&zip, "bad.docx").unwrap_err();
+        assert_eq!(bad_docx.error_type, "ValueError");
+        assert!(
+            bad_docx.message.contains("missing")
+                || bad_docx.message.contains("invalid")
+                || bad_docx.message.contains("OOXML")
+                || !bad_docx.message.is_empty(),
+            "unexpected bad_docx error: {}",
+            bad_docx.message
+        );
 
         let odt = build_stored_zip(&[
             ("mimetype", b"application/vnd.oasis.opendocument.text"),
             ("content.xml", b"<c/>"),
         ]);
-        assert!(compute_file_info(&odt, "doc.odt").is_ok());
+        let (odt_fmt, odt_info) = compute_file_info(&odt, "doc.odt").unwrap();
+        assert_eq!(odt_fmt, "file");
+        assert_eq!(odt_info["mime"], "application/vnd.oasis.opendocument.text");
 
         let bad_odt = build_stored_zip(&[
             ("mimetype", b"application/vnd.oasis.opendocument.textX"),

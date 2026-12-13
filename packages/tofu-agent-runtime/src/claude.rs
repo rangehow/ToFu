@@ -14,9 +14,9 @@ use crate::process::DEFAULT_MAX_LINE_BYTES;
 use crate::scope::{stop_unit, unit_was_oom_killed, wrap_scoped_command, ScopeEnvironment};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -67,7 +67,7 @@ pub fn capabilities(mcp: bool) -> RuntimeCapabilities {
         supports_native_resume: true,
         supports_native_fork: true,
         supports_native_compaction: false,
-        supports_steering: false,
+        supports_steering: true,
         supports_mcp: mcp,
         supports_approvals: false,
         supports_usage: true,
@@ -75,9 +75,57 @@ pub fn capabilities(mcp: bool) -> RuntimeCapabilities {
         protocol_version: PROTOCOL.to_string(),
         evidence: vec![
             "claude -p --output-format stream-json --verbose".to_string(),
+            "claude -p --input-format stream-json --output-format stream-json".to_string(),
             "claude --resume / --fork-session".to_string(),
         ],
     }
+}
+
+/// Concurrent steering handle for an active steerable [`ClaudeRuntime`] turn.
+#[derive(Clone)]
+pub struct ClaudeSteerHandle {
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    steering_enabled: Arc<AtomicBool>,
+}
+
+impl ClaudeSteerHandle {
+    /// Deliver a mid-turn user steering frame over Claude's `--input-format stream-json` stdin pipe.
+    pub fn steer(&self, text: &str) -> Result<(), RuntimeError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(RuntimeError::invalid("steer text must be non-empty"));
+        }
+        if !self.steering_enabled.load(Ordering::SeqCst) {
+            return Err(RuntimeError::unsupported("supports_steering"));
+        }
+        let mut guard = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(stdin) = guard.as_mut() else {
+            return Err(RuntimeError::unavailable("claude_turn_not_active"));
+        };
+        write_stream_json_user_frame(stdin, trimmed)
+    }
+
+    /// Close stdin cleanly to signal EOF to the running Claude child.
+    pub fn finish_input(&self) {
+        let _ = self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+fn write_stream_json_user_frame(stdin: &mut ChildStdin, text: &str) -> Result<(), RuntimeError> {
+    let frame = json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": text,
+        },
+    });
+    let mut encoded = serde_json::to_vec(&frame)
+        .map_err(|_| RuntimeError::protocol("could not encode Claude stream-json frame"))?;
+    encoded.push(b'\n');
+    stdin
+        .write_all(&encoded)
+        .and_then(|_| stdin.flush())
+        .map_err(|_| RuntimeError::unavailable("claude_stdin_closed"))
 }
 
 #[derive(Clone)]
@@ -108,6 +156,8 @@ pub struct ClaudeRuntime {
     sequence: u64,
     cancelled: Arc<AtomicBool>,
     active_pid: Arc<Mutex<Option<u32>>>,
+    active_stdin: Arc<Mutex<Option<ChildStdin>>>,
+    steering_active: Arc<AtomicBool>,
 }
 
 impl ClaudeRuntime {
@@ -121,6 +171,8 @@ impl ClaudeRuntime {
             sequence: 0,
             cancelled: Arc::new(AtomicBool::new(false)),
             active_pid: Arc::new(Mutex::new(None)),
+            active_stdin: Arc::new(Mutex::new(None)),
+            steering_active: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -137,6 +189,29 @@ impl ClaudeRuntime {
             cancelled: Arc::clone(&self.cancelled),
             child_pid: Arc::clone(&self.active_pid),
         }
+    }
+
+    pub fn steer_handle(&self) -> ClaudeSteerHandle {
+        ClaudeSteerHandle {
+            stdin: Arc::clone(&self.active_stdin),
+            steering_enabled: Arc::clone(&self.steering_active),
+        }
+    }
+
+    pub fn steer(&self, text: &str) -> Result<(), RuntimeError> {
+        self.steer_handle().steer(text)
+    }
+
+    fn steering_enabled(&self, request: &TurnRequest) -> bool {
+        self.binding
+            .option_value("steering")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || request
+                .metadata
+                .get("steering")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
     }
 
     /// Passive probe: resolves the executable and runs `claude --version`
@@ -252,6 +327,7 @@ impl ClaudeRuntime {
             .ok_or_else(|| RuntimeError::unavailable("claude_command_missing"))?;
         let cwd = resolve_cwd(&self.binding, request)?;
 
+        let steerable = self.steering_enabled(request);
         let mut args = vec![
             "-p".to_string(),
             "--output-format".to_string(),
@@ -259,6 +335,10 @@ impl ClaudeRuntime {
             "--verbose".to_string(),
             "--include-partial-messages".to_string(),
         ];
+        if steerable {
+            args.push("--input-format".to_string());
+            args.push("stream-json".to_string());
+        }
         if !request.model.trim().is_empty() {
             args.push("--model".to_string());
             args.push(request.model.trim().to_string());
@@ -281,10 +361,12 @@ impl ClaudeRuntime {
             args.push("--mcp-config".to_string());
             args.push(config);
         }
-        // Prompt passed as final positional argument after `--` so prompts
-        // starting with `-` can never be parsed as flags.
-        args.push("--".to_string());
-        args.push(request.text.clone());
+        if !steerable {
+            // Prompt passed as final positional argument after `--` so prompts
+            // starting with `-` can never be parsed as flags.
+            args.push("--".to_string());
+            args.push(request.text.clone());
+        }
 
         let scope_env = if self
             .binding
@@ -312,7 +394,11 @@ impl ClaudeRuntime {
         command
             .args(&scoped.args)
             .current_dir(&cwd)
-            .stdin(Stdio::null())
+            .stdin(if steerable {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .env_clear()
@@ -327,6 +413,23 @@ impl ClaudeRuntime {
             .spawn()
             .map_err(|_| RuntimeError::unavailable("claude_spawn_failed"))?;
         *self.active_pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(child.id());
+
+        if steerable {
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| RuntimeError::unavailable("claude_stdin_missing"))?;
+            if let Err(error) = write_stream_json_user_frame(&mut stdin, &request.text) {
+                drop(stdin);
+                cleanup_child(&mut child, scoped.unit.as_deref(), &scope_env);
+                *self.active_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return Err(error);
+            }
+            *self.active_stdin.lock().unwrap_or_else(|e| e.into_inner()) = Some(stdin);
+            self.steering_active.store(true, Ordering::SeqCst);
+        } else {
+            self.steering_active.store(false, Ordering::SeqCst);
+        }
 
         let stdout = child
             .stdout
@@ -483,11 +586,26 @@ impl ClaudeRuntime {
                             terminal_error = Some(classified);
                         }
                     }
+                    if steerable {
+                        // Drop stdin so the stream-json child observes EOF and exits cleanly.
+                        let _ = self
+                            .active_stdin
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        break;
+                    }
                 }
                 _ => {}
             }
         }
 
+        self.steering_active.store(false, Ordering::SeqCst);
+        let _ = self
+            .active_stdin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         cleanup_child(&mut child, scoped.unit.as_deref(), &scope_env);
         *self.active_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
@@ -844,5 +962,89 @@ echo '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-se
             .unwrap_err();
         assert_eq!(err, RuntimeError::unavailable("usage_limit_exceeded"));
         assert!(!err.to_string().contains("secret@example.com"));
+    }
+
+    #[test]
+    fn delivers_mid_turn_steer_frame_over_stream_json_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let args_log = dir.path().join("args.txt");
+        let stdin_log = dir.path().join("stdin.jsonl");
+        let script = write_fixture_script(
+            dir.path(),
+            &format!(
+                r#"printf '%s\n' "$@" > "{}"
+IFS= read -r first_line || exit 1
+printf '%s\n' "$first_line" >> "{}"
+echo '{{"type":"system","subtype":"init","session_id":"cl-steer-1"}}'
+echo '{{"type":"stream_event","session_id":"cl-steer-1","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"Step 1. "}}}}}}'
+IFS= read -r steer_line || exit 2
+printf '%s\n' "$steer_line" >> "{}"
+echo '{{"type":"stream_event","session_id":"cl-steer-1","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"Steered!"}}}}}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-steer-1","result":"Step 1. Steered!","usage":{{"input_tokens":40,"output_tokens":12}}}}'
+"#,
+                args_log.display(),
+                stdin_log.display(),
+                stdin_log.display(),
+            ),
+        );
+
+        let mut options = BTreeMap::new();
+        options.insert("steering".to_string(), json!(true));
+        let binding = RuntimeBinding {
+            runtime_instance_id: "claude-steer".to_string(),
+            driver: DRIVER.to_string(),
+            environment_id: "local".to_string(),
+            executable: script.to_string_lossy().into_owned(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            model_provider: "anthropic".to_string(),
+            options,
+        };
+        let mut runtime = ClaudeRuntime::new(binding).unwrap();
+        assert!(runtime.capabilities().supports_steering);
+        let steer_handle = runtime.steer_handle();
+        let req = TurnRequest {
+            text: "Start initial task".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
+            workspace: dir.path().to_string_lossy().into_owned(),
+            approval_policy: "never".to_string(),
+            metadata: BTreeMap::new(),
+        };
+
+        let mut steered = false;
+        let mut deltas = Vec::new();
+        let result = runtime
+            .run_turn("conv-steer", None, false, "", &req, &mut |ev| {
+                if ev.kind == EventKind::AgentMessageDelta {
+                    if let Some(d) = ev.payload.get("delta").and_then(Value::as_str) {
+                        deltas.push(d.to_string());
+                    }
+                    if !steered {
+                        steered = true;
+                        steer_handle.steer("Switch to tests").unwrap();
+                    }
+                }
+            })
+            .unwrap();
+
+        assert!(steered);
+        assert_eq!(result.status, TurnStatus::Completed);
+        assert_eq!(result.text, "Step 1. Steered!");
+        assert_eq!(deltas, vec!["Step 1. ", "Steered!"]);
+
+        let recorded_args = std::fs::read_to_string(&args_log).unwrap();
+        assert!(recorded_args.contains("--input-format"));
+        assert!(recorded_args.contains("--output-format"));
+        assert!(recorded_args.contains("stream-json"));
+
+        let stdin_lines: Vec<Value> = std::fs::read_to_string(&stdin_log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(stdin_lines.len(), 2);
+        assert_eq!(stdin_lines[0]["type"], "user");
+        assert_eq!(stdin_lines[0]["message"]["content"], "Start initial task");
+        assert_eq!(stdin_lines[1]["type"], "user");
+        assert_eq!(stdin_lines[1]["message"]["content"], "Switch to tests");
     }
 }

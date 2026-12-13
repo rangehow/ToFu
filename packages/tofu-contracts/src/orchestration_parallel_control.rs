@@ -419,3 +419,173 @@ fn maximum_run_state_bytes() -> usize {
             .expect("orchestration run state byte limit") as usize
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: &str, kind: &str) -> Value {
+        json!({"id": id, "type": "control", "kind": kind})
+    }
+
+    fn edge(from: &str, to: &str) -> Value {
+        json!({"from": from, "to": to})
+    }
+
+    #[test]
+    fn plans_simple_and_sequential_passive_forks_and_verifies_merged_context() {
+        let def = json!({
+            "nodes": [
+                {"id": "s", "type": "control", "kind": "start", "params": {"seed": "seeded"}},
+                node("f1", "parallel"),
+                node("a1", "barrier"),
+                node("b1", "barrier"),
+                node("j1", "barrier"),
+                node("f2", "parallel"),
+                node("a2", "barrier"),
+                node("b2", "barrier"),
+                node("j2", "barrier"),
+                node("e", "stop"),
+            ],
+            "edges": [
+                edge("s", "f1"),
+                edge("f1", "a1"), edge("f1", "b1"),
+                edge("a1", "j1"), edge("b1", "j1"),
+                edge("j1", "f2"),
+                edge("f2", "a2"), edge("f2", "b2"),
+                edge("a2", "j2"), edge("b2", "j2"),
+                edge("j2", "e"),
+            ]
+        });
+        let planned = plan(def.as_object().unwrap()).expect("valid sequential fork topology");
+        assert_eq!(planned.start_id, "s");
+        assert_eq!(planned.stages.len(), 2);
+
+        let events: Vec<Value> = planned.events().collect();
+        assert_eq!(
+            events,
+            vec![
+                json!({"type": "parallel_start", "node_id": "f1", "branches": 2}),
+                json!({"type": "parallel_start", "node_id": "f2", "branches": 2}),
+            ]
+        );
+
+        // Two 2-branch sequential forks produce (2+1)*(2+1) = 9 copies of the start context.
+        let expected_9 = std::iter::repeat_n("seeded", 9)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        assert!(
+            planned.matches_final("   ", &expected_9),
+            "blank input falls back to seed"
+        );
+        assert!(!planned.matches_final("   ", "seeded"));
+
+        let explicit_9 = std::iter::repeat_n("hi", 9)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        assert!(planned.matches_final("hi", &explicit_9));
+        assert!(planned.context_fits("hi"));
+        assert!(planned.matches_final("", &expected_9));
+
+        // merge_outputs handles empty context cleanly without leading separator.
+        assert_eq!(merge_outputs("", ["x", "y"]), "x\n\ny");
+        assert_eq!(planned.stages[0].fork.merge_context("k"), "k\n\nk\n\nk");
+        assert!(planned.stages[0].fork.matches_context("k", "k\n\nk\n\nk"));
+        assert!(planned.stages[0].fork.matches_context("", ""));
+    }
+
+    #[test]
+    fn plans_nested_inner_fork_inside_outer_arm_and_counts_copies_accurately() {
+        let def = json!({
+            "nodes": [
+                node("s", "start"),
+                node("outer", "parallel"),
+                node("arm1", "barrier"),
+                node("inner", "parallel"),
+                node("i1", "barrier"),
+                node("i2", "barrier"),
+                node("ijoin", "barrier"),
+                node("arm2", "barrier"),
+                node("ojoin", "barrier"),
+                node("e", "stop"),
+            ],
+            "edges": [
+                edge("s", "outer"),
+                edge("outer", "arm1"), edge("outer", "arm2"),
+                edge("arm1", "inner"),
+                edge("inner", "i1"), edge("inner", "i2"),
+                edge("i1", "ijoin"), edge("i2", "ijoin"),
+                edge("ijoin", "ojoin"),
+                edge("arm2", "ojoin"),
+                edge("ojoin", "e"),
+            ]
+        });
+        let planned = plan(def.as_object().unwrap()).expect("nested fork topology valid");
+        assert_eq!(planned.stages.len(), 1);
+        assert_eq!(planned.stages[0].nested.len(), 1);
+        assert_eq!(planned.stages[0].nested[0].arm_id, "arm1");
+        assert_eq!(planned.events().count(), 2);
+
+        // Outer 2 branches = 3 copies; inner 2-branch fork expands arm1 from 1 -> 3 (+2 extra) => 5 total copies.
+        let expected_5 = std::iter::repeat_n("ctx", 5)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        assert!(planned.matches_final("ctx", &expected_5));
+        assert!(!planned.matches_final("ctx", "ctx\n\nctx\n\nctx"));
+    }
+
+    #[test]
+    fn rejects_invalid_topologies_agent_nodes_unreachable_nodes_and_duplicate_edges() {
+        // No parallel stage at all (start -> stop).
+        let linear = json!({
+            "nodes": [node("s", "start"), node("e", "stop")],
+            "edges": [edge("s", "e")],
+        });
+        assert!(plan(linear.as_object().unwrap()).is_none());
+
+        // Non-control node rejected.
+        let agent = json!({
+            "nodes": [
+                node("s", "start"),
+                {"id": "f", "type": "agent", "kind": "worker"},
+                node("e", "stop"),
+            ],
+            "edges": [edge("s", "f"), edge("f", "e")],
+        });
+        assert!(plan(agent.as_object().unwrap()).is_none());
+
+        // Outgoing edge from stop rejected.
+        let bad_stop = json!({
+            "nodes": [
+                node("s", "start"), node("f", "parallel"),
+                node("a", "barrier"), node("b", "barrier"),
+                node("j", "barrier"), node("e", "stop"),
+            ],
+            "edges": [
+                edge("s", "f"), edge("f", "a"), edge("f", "b"),
+                edge("a", "j"), edge("b", "j"), edge("j", "e"), edge("e", "s"),
+            ],
+        });
+        assert!(plan(bad_stop.as_object().unwrap()).is_none());
+
+        // Orphan unreachable node rejected.
+        let orphan = json!({
+            "nodes": [
+                node("s", "start"), node("f", "parallel"),
+                node("a", "barrier"), node("b", "barrier"),
+                node("j", "barrier"), node("e", "stop"),
+                node("orphan", "barrier"),
+            ],
+            "edges": [
+                edge("s", "f"), edge("f", "a"), edge("f", "b"),
+                edge("a", "j"), edge("b", "j"), edge("j", "e"),
+            ],
+        });
+        assert!(plan(orphan.as_object().unwrap()).is_none());
+
+        // Context exceeding maximumRunStateBytes rejected by repeated_context_fits.
+        let huge = "x".repeat(maximum_run_state_bytes());
+        assert!(!repeated_context_fits(&huge, Some(2)));
+        assert!(repeated_context_fits("", None));
+    }
+}

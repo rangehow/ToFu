@@ -1,0 +1,1491 @@
+//! Native interactive CCF-A Paper Studio tools wired directly into `ProductionToolPort`.
+//!
+//! Six modeless, workspace-confined, pure-Rust tools that turn even lightweight/fast
+//! models (e.g. DeepSeek V4.1 Flash) into reliable CCF-A publication authors:
+//! 1. `paper_frame` — scaffold publication-grade CCF-A LaTeX project + `refs.bib` + `sections/`
+//! 2. `paper_figure` — render any of the 12 pure-vector TikZ/pgfplots archetypes (or CSV),
+//!    standalone-compile with `pdflatex`, and auto-attach a 200-DPI PNG to vision
+//! 3. `paper_table` — render zero-overhang `booktabs` + `adjustbox` ranked table with PNG preview
+//! 4. `paper_algorithm` — render guaranteed-balanced `algorithm`/`algorithmic` pseudocode or
+//!    left-accented pure-TikZ Key Insight/Takeaway callout box
+//! 5. `paper_compile` — auto-sanitize sections (optional), compile locally with multi-pass
+//!    `pdflatex`/`xelatex`/`lualatex` + `bibtex`, run full log/aux/font QA,
+//!    and auto-attach a labeled multi-page PDF contact sheet to vision
+//! 6. `paper_audit` — run the full CCF-A readiness gate suite (LaTeX syntax, tabular columns,
+//!    smart numeric provenance vs. source files, citation audit, ablation arms,
+//!    figure QA, anti-AI-slop & transition stuffing, empirical depth & orphan floats)
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{json, Value};
+use tofu_paper::bib_citations;
+use tofu_paper::document_engine;
+use tofu_research::research::document as gates;
+use tofu_research::research::figures::{self, PalettePreset};
+use tofu_research::research::venue;
+use tofu_research::research::writing_craft;
+
+use super::fs_ops::resolve_confined_path;
+use super::media_inspect::load_sheet_as_verified_image;
+use crate::engine::types::MessageImage;
+
+/// Execute any native `paper_frame | paper_figure | paper_table | paper_algorithm | paper_compile | paper_audit`
+/// tool in-process, returning `(json_output, optional_staged_vision_image)`.
+pub fn run_paper_studio_tool(
+    workspace: &Path,
+    owner_user_id: u64,
+    tool_name: &str,
+    args: &Value,
+) -> Result<(String, Option<(String, MessageImage)>), String> {
+    match tool_name {
+        "paper_frame" => run_paper_frame(workspace, args).map(|out| (out, None)),
+        "paper_figure" => run_paper_figure(workspace, args),
+        "paper_table" => run_paper_table(workspace, args),
+        "paper_algorithm" => run_paper_algorithm(workspace, args).map(|out| (out, None)),
+        "paper_compile" => run_paper_compile(workspace, owner_user_id, args),
+        "paper_audit" => run_paper_audit(workspace, args).map(|out| (out, None)),
+        other => Err(format!("unsupported Paper Studio tool '{other}'")),
+    }
+}
+
+fn rel_display(workspace: &Path, path: &Path) -> String {
+    path.strip_prefix(workspace)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn run_pdflatex_cmd(
+    work_dir: &Path,
+    tex_name: &str,
+    engine: &str,
+    passes: usize,
+) -> (bool, String) {
+    let mut last_log = String::new();
+    for _ in 0..passes {
+        let out = match Command::new(engine)
+            .args(["-interaction=nonstopmode", "-halt-on-error", tex_name])
+            .current_dir(work_dir)
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) => return (false, format!("failed to launch {engine}: {e}")),
+        };
+        let stem = tex_name.strip_suffix(".tex").unwrap_or(tex_name);
+        let log_path = work_dir.join(format!("{stem}.log"));
+        last_log = std::fs::read_to_string(&log_path)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&out.stdout).into_owned());
+        if !out.status.success() {
+            return (false, last_log);
+        }
+    }
+    (true, last_log)
+}
+
+fn render_single_pdf_png(pdf_path: &Path, png_stem: &Path, dpi: u32) -> Option<PathBuf> {
+    let ok = Command::new("pdftoppm")
+        .args(["-png", "-r", &dpi.to_string(), "-singlefile"])
+        .arg(pdf_path)
+        .arg(png_stem)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        return None;
+    }
+    let png = png_stem.with_extension("png");
+    png.is_file().then_some(png)
+}
+
+fn check_embedded_fonts(pdf_path: &Path) -> Option<bool> {
+    let output = Command::new("pdffonts").arg(pdf_path).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut saw_font = false;
+    for line in stdout.lines().skip(2) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 5 {
+            saw_font = true;
+            if let Some(pos) = cols
+                .windows(2)
+                .position(|w| (w[0] == "yes" || w[0] == "no") && (w[1] == "yes" || w[1] == "no"))
+            {
+                if cols[pos] != "yes" {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    Some(saw_font)
+}
+
+fn render_pdf_pages(pdf_path: &Path, out_dir: &Path, dpi: u32) -> Vec<PathBuf> {
+    let _ = std::fs::create_dir_all(out_dir);
+    // Clean stale page PNGs from prior shorter/longer builds so the contact sheet is exact.
+    if let Ok(entries) = std::fs::read_dir(out_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("page-") && n.ends_with(".png"))
+            {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let prefix = out_dir.join("page");
+    let ok = Command::new("pdftoppm")
+        .args(["-png", "-r", &dpi.to_string()])
+        .arg(pdf_path)
+        .arg(&prefix)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        return Vec::new();
+    }
+    let mut pngs: Vec<PathBuf> = std::fs::read_dir(out_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("page-") && n.ends_with(".png"))
+        })
+        .collect();
+    // Sort numerically by page number (`page-1.png`, `page-2.png`, ..., `page-10.png`).
+    pngs.sort_by_key(|p| {
+        p.file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("page-"))
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(usize::MAX)
+    });
+    pngs
+}
+
+fn compose_pages_contact_sheet(page_pngs: &[PathBuf], out_path: &Path) -> Option<PathBuf> {
+    use tofu_media_studio::motion::cinema::image_ops::{
+        compose_grid, draw_label, encode_jpeg_bytes, load_rgb_f32, resize_rgb,
+    };
+    if page_pngs.is_empty() {
+        return None;
+    }
+    let tile_w = 520usize;
+    let tile_h = 674usize;
+    let mut tiles = Vec::new();
+    for (idx, p) in page_pngs.iter().take(12).enumerate() {
+        if let Ok(img) = load_rgb_f32(p) {
+            let mut tile = resize_rgb(&img, tile_w, tile_h);
+            draw_label(
+                &mut tile,
+                12,
+                12,
+                &format!("PAGE {}", idx + 1),
+                2,
+                [0.12, 0.35, 0.59],
+            );
+            tiles.push(tile);
+        }
+    }
+    if tiles.is_empty() {
+        return None;
+    }
+    let cols = match tiles.len() {
+        1 => 1,
+        2..=4 => 2,
+        _ => 3,
+    };
+    let grid = compose_grid(&tiles, cols);
+    let bytes = encode_jpeg_bytes(&grid, 86).ok()?;
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(out_path, bytes).ok()?;
+    Some(out_path.to_path_buf())
+}
+
+// ── 1. `paper_frame` ─────────────────────────────────────────────────────
+
+fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
+    let raw_dir = args
+        .get("project_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("paper");
+    let project_dir = resolve_confined_path(workspace, raw_dir)?;
+    let sections_dir = project_dir.join("sections");
+    let figures_dir = project_dir.join("figures");
+    let tables_dir = project_dir.join("tables");
+    for d in [&project_dir, &sections_dir, &figures_dir, &tables_dir] {
+        std::fs::create_dir_all(d).map_err(|e| format!("failed to create {}: {e}", d.display()))?;
+    }
+
+    let venue_label = args
+        .get("venue")
+        .or_else(|| args.get("venue_label"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ICML 2026 Conference Submission");
+    let title = args
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "paper_frame requires a non-empty 'title'".to_string())?;
+    let authors = args
+        .get("authors")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Anonymous Authors");
+    let palette = PalettePreset::from_name(args.get("palette").and_then(Value::as_str));
+    let two_column = args
+        .get("two_column")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| venue::venue_is_two_column(venue_label));
+
+    // Handle bibliography: copy `bib_path` into `<project_dir>/refs.bib` if supplied,
+    // or detect existing `refs.bib` in workspace/project_dir.
+    let target_bib = project_dir.join("refs.bib");
+    if let Some(raw_bib) = args
+        .get("bib_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let src_bib = resolve_confined_path(workspace, raw_bib)?;
+        if !src_bib.is_file() {
+            return Err(format!("bib_path not found: {}", src_bib.display()));
+        }
+        if src_bib != target_bib {
+            std::fs::copy(&src_bib, &target_bib)
+                .map_err(|e| format!("failed to copy bib_path to refs.bib: {e}"))?;
+        }
+    } else if !target_bib.is_file() {
+        let ws_bib = workspace.join("refs.bib");
+        if ws_bib.is_file() {
+            let _ = std::fs::copy(&ws_bib, &target_bib);
+        } else {
+            let _ = std::fs::write(&target_bib, "% BibTeX entries for this paper\n");
+        }
+    }
+    let bib_content = std::fs::read_to_string(&target_bib).unwrap_or_default();
+    let mut bib_keys: Vec<String> = gates::bib_keys(&bib_content).into_iter().collect();
+    bib_keys.sort();
+
+    // Abstract file (sections/abstract.tex)
+    let abstract_path = sections_dir.join("abstract.tex");
+    if let Some(abs_text) = args
+        .get("abstract")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        std::fs::write(&abstract_path, abs_text)
+            .map_err(|e| format!("failed to write abstract.tex: {e}"))?;
+    } else if !abstract_path.is_file() {
+        std::fs::write(
+            &abstract_path,
+            "% Replace with a crisp 150-210 word single-paragraph abstract (write last, after Method & Experiments).\n",
+        )
+        .map_err(|e| format!("failed to create starter abstract.tex: {e}"))?;
+    }
+
+    // Sections list
+    let default_sections = vec![
+        ("introduction", "Introduction"),
+        ("related_work", "Related Work"),
+        ("method", "Method"),
+        ("experiments", "Experiments"),
+        ("limitations", "Limitations"),
+        ("conclusion", "Conclusion"),
+    ];
+    let sections: Vec<(String, String)> =
+        if let Some(arr) = args.get("sections").and_then(Value::as_array) {
+            let parsed: Vec<(String, String)> = arr
+                .iter()
+                .filter_map(|item| {
+                    if let Some(s) = item.as_str() {
+                        let id = s
+                            .trim()
+                            .to_lowercase()
+                            .replace([' ', '-'], "_")
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect::<String>();
+                        if id.is_empty() {
+                            None
+                        } else {
+                            Some((id, s.trim().to_string()))
+                        }
+                    } else {
+                        let id = item.get("id").and_then(Value::as_str)?.trim().to_string();
+                        let title = item
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&id)
+                            .trim()
+                            .to_string();
+                        (!id.is_empty()).then_some((id, title))
+                    }
+                })
+                .filter(|(id, _)| id != "abstract")
+                .collect();
+            if parsed.is_empty() {
+                default_sections
+                    .into_iter()
+                    .map(|(a, b)| (a.to_string(), b.to_string()))
+                    .collect()
+            } else {
+                parsed
+            }
+        } else {
+            default_sections
+                .into_iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect()
+        };
+
+    let mut body_lines = Vec::new();
+    let mut section_files = Vec::new();
+    let mut blueprints = serde_json::Map::new();
+    blueprints.insert(
+        "abstract".into(),
+        json!(writing_craft::section_writing_blueprint(
+            "abstract",
+            venue_label
+        )),
+    );
+    for (sid, stitle) in &sections {
+        let sec_file = sections_dir.join(format!("{sid}.tex"));
+        if !sec_file.is_file() {
+            let _ = std::fs::write(
+                &sec_file,
+                format!("% Write the LaTeX body for {stitle} here (no \\section heading).\n"),
+            );
+        }
+        body_lines.push(format!(
+            "\\section{{{stitle}}}\n\\label{{sec:{sid}}}\n\\input{{sections/{sid}.tex}}"
+        ));
+        section_files.push(rel_display(workspace, &sec_file));
+        blueprints.insert(
+            sid.clone(),
+            json!(writing_craft::section_writing_blueprint(sid, venue_label)),
+        );
+    }
+
+    let bib_style = if venue::venue_uses_author_year(venue_label) {
+        "plainnat"
+    } else {
+        "unsrtnat"
+    };
+    let bib_block = format!("\\bibliographystyle{{{bib_style}}}\n\\bibliography{{refs}}");
+    let extra_preamble = figures::figure_preamble_packages(palette);
+    let clean_title = title.replace(['{', '}'], "");
+    let main_tex = venue::frame_fallback_ccfa_tex(
+        venue_label,
+        &clean_title,
+        authors,
+        "\\input{sections/abstract.tex}",
+        &body_lines.join("\n\n"),
+        &bib_block,
+        &extra_preamble,
+        two_column,
+    );
+    let main_path = project_dir.join("main.tex");
+    std::fs::write(&main_path, main_tex).map_err(|e| format!("failed to write main.tex: {e}"))?;
+
+    Ok(json!({
+        "ok": true,
+        "project_dir": rel_display(workspace, &project_dir),
+        "main_tex": rel_display(workspace, &main_path),
+        "refs_bib": rel_display(workspace, &target_bib),
+        "bib_keys": bib_keys,
+        "two_column": two_column,
+        "abstract_file": rel_display(workspace, &abstract_path),
+        "section_files": section_files,
+        "writing_blueprints": blueprints,
+        "next_step_hint": "1) Generate pure-vector CCF-A figures via `paper_figure`, main table via `paper_table`, and algorithm/takeaway via `paper_algorithm` (batch in parallel). 2) NEVER overwrite `refs.bib` with invented references — cite ONLY keys listed in `bib_keys`. 3) Draft sections in scientist order (method -> experiments -> introduction -> related_work -> limitations -> conclusion -> abstract) via `write_file` (batch independent sections in parallel). 4) Compile & visually inspect via `paper_compile`, then verify CCF-A readiness via `paper_audit`."
+    })
+    .to_string())
+}
+
+// ── 2. `paper_figure` ────────────────────────────────────────────────────
+
+fn run_paper_figure(
+    workspace: &Path,
+    args: &Value,
+) -> Result<(String, Option<(String, MessageImage)>), String> {
+    let raw_out = args
+        .get("out_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "paper_figure requires 'out_path' (e.g. 'paper/figures/fig_overview.tex')".to_string()
+        })?;
+    let out_path = resolve_confined_path(workspace, raw_out)?;
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("failed to create figure dir: {e}"))?;
+    }
+
+    let palette = PalettePreset::from_name(args.get("palette").and_then(Value::as_str));
+    let (spec_kind, tex_body) = if let Some(spec) = args.get("spec").filter(|v| v.is_object()) {
+        (
+            spec["kind"].as_str().unwrap_or("").to_string(),
+            figures::render_figure_spec_json(spec)?,
+        )
+    } else if let Some(csv) = args
+        .get("csv_text")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let xl = args.get("xlabel").and_then(Value::as_str).unwrap_or("x");
+        let yl = args.get("ylabel").and_then(Value::as_str).unwrap_or("y");
+        let rendered = figures::render_csv_auto_figure(csv, xl, yl)
+            .ok_or_else(|| "csv_text did not contain >= 2 valid numeric rows".to_string())?;
+        ("csv_auto".to_string(), rendered)
+    } else if args.get("kind").and_then(Value::as_str).is_some() {
+        (
+            args["kind"].as_str().unwrap_or("").to_string(),
+            figures::render_figure_spec_json(args)?,
+        )
+    } else {
+        return Err(format!(
+            "paper_figure requires either a typed 'spec' object (kind in {:?}) or 'csv_text'",
+            figures::FIGURE_KINDS
+        ));
+    };
+
+    if tex_body.trim().is_empty() {
+        return Err(
+            "figure renderer produced empty LaTeX (check non-empty series/steps/values)".into(),
+        );
+    }
+
+    std::fs::write(&out_path, &tex_body)
+        .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+
+    let fname = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("fig.tex")
+        .to_string();
+    let figure_audit =
+        document_engine::pgfplots_figure_quality_audit(&[(fname.clone(), tex_body.clone())]);
+
+    let default_wide = matches!(
+        spec_kind.as_str(),
+        "paradigm_contrast"
+            | "contrast"
+            | "staged_pipeline"
+            | "pipeline"
+            | "architecture_flow"
+            | "architecture"
+            | "multibranch"
+            | "multipanel"
+            | "groupplot"
+            | "qualitative_case"
+            | "case_study"
+            | "composite"
+    );
+    let wide = args
+        .get("wide")
+        .and_then(Value::as_bool)
+        .unwrap_or(default_wide);
+    let label = args
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let stem = out_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("figure");
+            format!("fig:{stem}")
+        });
+    let caption = args
+        .get("caption")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Empirical results.");
+    let rel_include = format!("figures/{fname}");
+    let include_snippet = figures::wrap_figure_float(
+        &rel_include,
+        &figures::tex_escape_math_aware(caption),
+        &label,
+        wide,
+    );
+
+    let compile_preview = args
+        .get("compile_preview")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let attach_preview = args
+        .get("attach_preview")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let mut compiled_ok = None;
+    let mut compile_error = None;
+    let mut preview_rel = None;
+    let mut staged = None;
+
+    if compile_preview {
+        let stem = out_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("fig");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tofu-paper-fig-{}-{}-{}",
+            std::process::id(),
+            stem,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        if std::fs::create_dir_all(&tmp_dir).is_ok() {
+            let standalone = figures::wrap_standalone_tex(&tex_body, palette);
+            let tex_name = format!("{stem}.tex");
+            let _ = std::fs::write(tmp_dir.join(&tex_name), standalone);
+            let (ok, log) = run_pdflatex_cmd(&tmp_dir, &tex_name, "pdflatex", 2);
+            compiled_ok = Some(ok);
+            if ok {
+                let pdf = tmp_dir.join(format!("{stem}.pdf"));
+                let preview_stem = out_path.with_file_name(format!("{stem}_preview"));
+                if let Some(png_path) = render_single_pdf_png(&pdf, &preview_stem, 200) {
+                    let rel = rel_display(workspace, &png_path);
+                    if attach_preview {
+                        if let Some(img) = load_sheet_as_verified_image(&png_path) {
+                            staged = Some((format!("paper_figure preview ({rel})"), img));
+                        }
+                    }
+                    preview_rel = Some(rel);
+                }
+            } else {
+                let err_lines: Vec<&str> = log
+                    .lines()
+                    .filter(|l| l.starts_with('!') || l.contains("Error"))
+                    .take(6)
+                    .collect();
+                compile_error = Some(err_lines.join("\n"));
+            }
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+    }
+
+    let ok = compiled_ok.unwrap_or(true) && figure_audit["passed"] != false;
+    let out = json!({
+        "ok": ok,
+        "kind": spec_kind,
+        "tex_path": rel_display(workspace, &out_path),
+        "label": label,
+        "wide": wide,
+        "compiled_standalone": compiled_ok,
+        "compile_error": compile_error,
+        "preview_png": preview_rel,
+        "attached_preview_for_vision": staged.is_some(),
+        "figure_audit": figure_audit,
+        "include_snippet": include_snippet,
+        "next_step_hint": if ok {
+            "Visually inspect the attached PNG preview for label clarity and layout balance, then paste `include_snippet` into the target section and reference it via Figure~\\ref{...}."
+        } else {
+            "Inspect `compile_error` / `figure_audit`, fix the spec fields, and re-run `paper_figure`."
+        }
+    });
+    Ok((out.to_string(), staged))
+}
+
+// ── 3. `paper_table` ─────────────────────────────────────────────────────
+
+fn run_paper_table(
+    workspace: &Path,
+    args: &Value,
+) -> Result<(String, Option<(String, MessageImage)>), String> {
+    let raw_out = args
+        .get("out_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "paper_table requires 'out_path' (e.g. 'paper/tables/tab_main.tex')".to_string()
+        })?;
+    let out_path = resolve_confined_path(workspace, raw_out)?;
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("failed to create table dir: {e}"))?;
+    }
+
+    let spec_val = args.get("spec").filter(|v| v.is_object()).unwrap_or(args);
+    let spec: figures::TableSpec = serde_json::from_value(spec_val.clone()).map_err(|e| {
+        format!(
+            "invalid TableSpec JSON: {e}. Expected template: {}",
+            figures::TABLE_SPEC_TEMPLATE
+        )
+    })?;
+    let tex = figures::render_booktabs_table_tex(&spec);
+    if tex.trim().is_empty() {
+        return Err(
+            "table renderer produced empty LaTeX (ensure non-empty columns and rows)".into(),
+        );
+    }
+    std::fs::write(&out_path, &tex)
+        .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+
+    let palette = PalettePreset::from_name(args.get("palette").and_then(Value::as_str));
+    let compile_preview = args
+        .get("compile_preview")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let attach_preview = args
+        .get("attach_preview")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let mut compiled_ok = None;
+    let mut preview_rel = None;
+    let mut staged = None;
+
+    if compile_preview {
+        let stem = out_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("tab");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tofu-paper-tab-{}-{}-{}",
+            std::process::id(),
+            stem,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        if std::fs::create_dir_all(&tmp_dir).is_ok() {
+            // Strip float wrapper for standalone preview while keeping exact adjustbox + tabular + booktabs!
+            let inner: String = tex
+                .lines()
+                .filter(|l| {
+                    let t = l.trim();
+                    !t.starts_with("\\begin{table")
+                        && !t.starts_with("\\end{table")
+                        && !t.starts_with("\\caption{")
+                        && !t.starts_with("\\label{")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let standalone = format!(
+                "\\documentclass[border=6pt]{{standalone}}\n\
+                 \\usepackage[T1]{{fontenc}}\n\
+                 \\usepackage[utf8]{{inputenc}}\n\
+                 \\usepackage{{amsmath,amssymb,times}}\n\
+                 \\providecommand{{\\citep}}[1]{{[#1]}}\n\
+                 {}\
+                 \\begin{{document}}\n\
+                 \\begin{{minipage}}{{15.8cm}}\n\
+                 \\centering\n\
+                 {{\\small\\textbf{{Table Preview:}} {}}}\\\\[5pt]\n\
+                 {inner}\n\
+                 \\end{{minipage}}\n\
+                 \\end{{document}}\n",
+                figures::figure_preamble_packages(palette),
+                spec.caption.trim()
+            );
+            let tex_name = format!("{stem}.tex");
+            let _ = std::fs::write(tmp_dir.join(&tex_name), standalone);
+            let (ok, _) = run_pdflatex_cmd(&tmp_dir, &tex_name, "pdflatex", 1);
+            compiled_ok = Some(ok);
+            if ok {
+                let pdf = tmp_dir.join(format!("{stem}.pdf"));
+                let preview_stem = out_path.with_file_name(format!("{stem}_preview"));
+                if let Some(png_path) = render_single_pdf_png(&pdf, &preview_stem, 200) {
+                    let rel = rel_display(workspace, &png_path);
+                    if attach_preview {
+                        if let Some(img) = load_sheet_as_verified_image(&png_path) {
+                            staged = Some((format!("paper_table preview ({rel})"), img));
+                        }
+                    }
+                    preview_rel = Some(rel);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+    }
+
+    let fname = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tab.tex");
+    let include_snippet = format!("\\input{{tables/{fname}}}");
+
+    Ok((
+        json!({
+            "ok": compiled_ok.unwrap_or(true),
+            "tex_path": rel_display(workspace, &out_path),
+            "label": spec.label,
+            "compiled_standalone": compiled_ok,
+            "preview_png": preview_rel,
+            "attached_preview_for_vision": staged.is_some(),
+            "include_snippet": include_snippet,
+            "next_step_hint": "Inspect the attached table PNG preview, paste `include_snippet` at top-level paragraph scope in your experiments section (NEVER wrap it inside another \\begin{table} or \\begin{figure}, as the generated file already contains \\begin{table*}[t]...\\end{table*}), and write an analytical paragraph discussing Table~\\ref{...} (lead with takeaway + causal explanation, never passive cell recitation)."
+        })
+        .to_string(),
+        staged,
+    ))
+}
+
+// ── 4. `paper_algorithm` ─────────────────────────────────────────────────
+
+fn run_paper_algorithm(workspace: &Path, args: &Value) -> Result<String, String> {
+    let raw_out = args
+        .get("out_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "paper_algorithm requires 'out_path' (e.g. 'paper/sections/alg_method.tex')".to_string()
+        })?;
+    let out_path = resolve_confined_path(workspace, raw_out)?;
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("failed to create dir: {e}"))?;
+    }
+
+    let kind = args
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("algorithm")
+        .trim()
+        .to_lowercase();
+    let spec_val = args.get("spec").filter(|v| v.is_object()).unwrap_or(args);
+
+    let (tex, label) = if kind == "takeaway_box" || kind == "callout" || kind == "insight_box" {
+        let spec: figures::TakeawayBoxSpec = serde_json::from_value(spec_val.clone())
+            .map_err(|e| format!("invalid TakeawayBoxSpec JSON: {e}"))?;
+        (figures::render_takeaway_box_tex(&spec), String::new())
+    } else {
+        let spec: figures::AlgorithmSpec =
+            serde_json::from_value(spec_val.clone()).map_err(|e| {
+                format!(
+                    "invalid AlgorithmSpec JSON: {e}. Expected template: {}",
+                    figures::ALGORITHM_SPEC_TEMPLATE
+                )
+            })?;
+        let lbl = spec.label.clone();
+        (figures::render_algorithm_tex(&spec), lbl)
+    };
+
+    std::fs::write(&out_path, &tex)
+        .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+
+    let rel_from_parent = out_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|d| d.to_str())
+        .zip(out_path.file_name().and_then(|n| n.to_str()))
+        .map(|(dir, file)| format!("{dir}/{file}"))
+        .unwrap_or_else(|| rel_display(workspace, &out_path));
+
+    Ok(json!({
+        "ok": true,
+        "kind": kind,
+        "tex_path": rel_display(workspace, &out_path),
+        "label": label,
+        "include_snippet": format!("\\input{{{rel_from_parent}}}"),
+        "next_step_hint": "Include via `include_snippet` inside your section and reference Algorithm~\\ref{...} in prose."
+    })
+    .to_string())
+}
+
+// ── 5. `paper_compile` ───────────────────────────────────────────────────
+
+fn copy_project_for_build(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        // Skip rendered previews/PDFs and stale aux build artifacts when staging clean build.
+        if matches!(name_str.as_ref(), "previews" | ".git" | "target") {
+            continue;
+        }
+        let path = entry.path();
+        let target = dst.join(&name);
+        if path.is_dir() {
+            copy_project_for_build(&path, &target)?;
+        } else if path.is_file() {
+            if matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("aux" | "bbl" | "blg" | "log" | "out" | "fls" | "fdb_latexmk" | "synctex")
+            ) {
+                continue;
+            }
+            std::fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_paper_compile(
+    workspace: &Path,
+    _owner_user_id: u64,
+    args: &Value,
+) -> Result<(String, Option<(String, MessageImage)>), String> {
+    let raw_dir = args
+        .get("project_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("paper");
+    let project_dir = resolve_confined_path(workspace, raw_dir)?;
+    if !project_dir.is_dir() {
+        return Err(format!(
+            "project_dir does not exist: {} (call paper_frame first)",
+            project_dir.display()
+        ));
+    }
+    let main_file = args
+        .get("main_file")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main.tex");
+    if !project_dir.join(main_file).is_file() {
+        return Err(format!(
+            "main_file {main_file:?} not found in {}",
+            project_dir.display()
+        ));
+    }
+    let engine = args
+        .get("engine")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| matches!(*s, "pdflatex" | "xelatex" | "lualatex"))
+        .unwrap_or("pdflatex");
+
+    // Optional automatic zero-cost LaTeX sanitization on `sections/*.tex` before compiling!
+    let auto_sanitize = args
+        .get("auto_sanitize_sections")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut sanitized_files = Vec::new();
+    if auto_sanitize {
+        let bib_text = std::fs::read_to_string(project_dir.join("refs.bib")).unwrap_or_default();
+        let allowed_bib = gates::bib_keys(&bib_text);
+        let sections_dir = project_dir.join("sections");
+        if sections_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&sections_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|e| e == "tex") {
+                        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        // Skip algorithm/callout helper files that start with `\begin{algorithm}` or `\par`
+                        if fname.starts_with("alg_") || fname.starts_with("box_") {
+                            continue;
+                        }
+                        if let Ok(raw) = std::fs::read_to_string(&path) {
+                            let clean = gates::sanitize_section_latex(&raw, &allowed_bib);
+                            if clean != raw.trim() && !clean.is_empty() {
+                                let _ = std::fs::write(&path, format!("{clean}\n"));
+                                sanitized_files.push(rel_display(workspace, &path));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage clean copy in temp dir and run multi-pass engine -> bibtex (if needed) -> 2x engine
+    // so final `.log`, `.aux`, `.blg`, and `body_pages` (`\newlabel{tofu-pipeline-body-end}`) are exact!
+    let stem = main_file.strip_suffix(".tex").unwrap_or("main");
+    let build_dir = std::env::temp_dir().join(format!(
+        "tofu-paper-build-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    copy_project_for_build(&project_dir, &build_dir)
+        .map_err(|e| format!("failed to stage paper build dir: {e}"))?;
+
+    let (ok1, log1) = run_pdflatex_cmd(&build_dir, main_file, engine, 1);
+    if !ok1 {
+        let err_lines: Vec<&str> = log1
+            .lines()
+            .filter(|l| l.starts_with('!') || l.contains("LaTeX Error:") || l.starts_with("l."))
+            .take(16)
+            .collect();
+        let _ = std::fs::remove_dir_all(&build_dir);
+        return Ok((
+            json!({
+                "ok": false,
+                "error": if err_lines.is_empty() { log1.chars().take(1200).collect::<String>() } else { err_lines.join("\n") },
+                "sanitized_sections": sanitized_files,
+                "next_step_hint": "Read the LaTeX error diagnostic above, repair the offending section/figure/table file, and re-run `paper_compile`."
+            })
+            .to_string(),
+            None,
+        ));
+    }
+
+    // Run BibTeX whenever `.aux` declares `\bibdata` and `\citation`.
+    let aux_after_1 =
+        std::fs::read_to_string(build_dir.join(format!("{stem}.aux"))).unwrap_or_default();
+    if aux_after_1.contains("\\bibdata{") && aux_after_1.contains("\\citation{") {
+        let _ = Command::new("bibtex")
+            .arg(stem)
+            .current_dir(&build_dir)
+            .output();
+    }
+
+    // Final 2 passes resolve all citations, `\ref`/`\eqref`, and `\FloatBarrier\label{tofu-pipeline-body-end}`.
+    let (ok_final, log_final) = run_pdflatex_cmd(&build_dir, main_file, engine, 2);
+    if !ok_final {
+        let err_lines: Vec<&str> = log_final
+            .lines()
+            .filter(|l| l.starts_with('!') || l.contains("LaTeX Error:") || l.starts_with("l."))
+            .take(16)
+            .collect();
+        let _ = std::fs::remove_dir_all(&build_dir);
+        return Ok((
+            json!({
+                "ok": false,
+                "error": if err_lines.is_empty() { log_final.chars().take(1200).collect::<String>() } else { err_lines.join("\n") },
+                "sanitized_sections": sanitized_files,
+                "next_step_hint": "Read the LaTeX error diagnostic above, repair the offending file, and re-run `paper_compile`."
+            })
+            .to_string(),
+            None,
+        ));
+    }
+
+    let built_pdf = build_dir.join(format!("{stem}.pdf"));
+    let pdf_out_path = project_dir.join(format!("{stem}.pdf"));
+    if built_pdf.is_file() {
+        std::fs::copy(&built_pdf, &pdf_out_path)
+            .map_err(|e| format!("failed to copy compiled PDF: {e}"))?;
+    }
+    let aux_text = std::fs::read_to_string(build_dir.join(format!("{stem}.aux"))).ok();
+    let blg_text = std::fs::read_to_string(build_dir.join(format!("{stem}.blg"))).ok();
+    let _ = std::fs::remove_dir_all(&build_dir);
+
+    let compile_qa =
+        gates::parse_compile_logs(&log_final, aux_text.as_deref(), blg_text.as_deref());
+    let embedded_fonts_ok = pdf_out_path
+        .is_file()
+        .then(|| check_embedded_fonts(&pdf_out_path))
+        .flatten();
+
+    let preview_dpi = args
+        .get("preview_dpi")
+        .and_then(Value::as_u64)
+        .map(|d| d.clamp(100, 220) as u32)
+        .unwrap_or(150);
+    let previews_dir = project_dir.join("previews");
+    let _ = std::fs::create_dir_all(&previews_dir);
+    let compile_log_path = previews_dir.join("compile.log");
+    let _ = std::fs::write(&compile_log_path, &log_final);
+    let page_pngs = if pdf_out_path.is_file() {
+        render_pdf_pages(&pdf_out_path, &previews_dir, preview_dpi)
+    } else {
+        Vec::new()
+    };
+    let total_pages = if !page_pngs.is_empty() {
+        page_pngs.len()
+    } else {
+        std::fs::read(&pdf_out_path)
+            .ok()
+            .map(|b| tofu_paper::pdf_text::extract_pdf_text(&b).0)
+            .unwrap_or(0)
+    };
+    let body_pages = compile_qa["body_pages"]
+        .as_u64()
+        .filter(|&p| p > 0)
+        .unwrap_or(total_pages as u64);
+
+    let sheet_path = compose_pages_contact_sheet(&page_pngs, &previews_dir.join("pages_sheet.jpg"));
+    let attach_sheet = args
+        .get("attach_sheet")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut staged = None;
+    if attach_sheet {
+        if let Some(ref sp) = sheet_path {
+            if let Some(img) = load_sheet_as_verified_image(sp) {
+                staged = Some((
+                    format!(
+                        "paper_compile multi-page contact sheet ({})",
+                        rel_display(workspace, sp)
+                    ),
+                    img,
+                ));
+            }
+        }
+    }
+    let clean = compile_qa["clean"] == true && total_pages > 0;
+    let page_rels: Vec<String> = page_pngs
+        .iter()
+        .map(|p| rel_display(workspace, p))
+        .collect();
+    let out = json!({
+        "ok": true,
+        "clean_qa": clean,
+        "pdf_path": rel_display(workspace, &pdf_out_path),
+        "total_pages": total_pages,
+        "body_pages": body_pages,
+        "embedded_fonts_ok": embedded_fonts_ok,
+        "compile_qa": compile_qa,
+        "compile_log": rel_display(workspace, &compile_log_path),
+        "sanitized_sections": sanitized_files,
+        "preview_pngs": page_rels,
+        "contact_sheet": sheet_path.as_ref().map(|p| rel_display(workspace, p)),
+        "attached_sheet_for_vision": staged.is_some(),
+        "next_step_hint": if clean {
+            "Visually inspect the attached multi-page contact sheet (use `inspect_image` on individual `previews/page-N.png` for close-up inspection), then run `paper_audit` to verify provenance, citations, prose craft, and CCF-A depth."
+        } else {
+            "Fix every overfull box, undefined reference, or undefined citation reported in `compile_qa`, then re-run `paper_compile`."
+        }
+    });
+    Ok((out.to_string(), staged))
+}
+
+// ── 6. `paper_audit` ─────────────────────────────────────────────────────
+
+fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
+    let raw_dir = args
+        .get("project_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("paper");
+    let project_dir = resolve_confined_path(workspace, raw_dir)?;
+    if !project_dir.is_dir() {
+        return Err(format!("project_dir not found: {}", project_dir.display()));
+    }
+    let page_limit = args.get("page_limit").and_then(Value::as_u64).unwrap_or(8);
+
+    // Load bibliography
+    let bib_path = if let Some(raw_bib) = args
+        .get("bib_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        resolve_confined_path(workspace, raw_bib)?
+    } else {
+        project_dir.join("refs.bib")
+    };
+    let bib_text = std::fs::read_to_string(&bib_path).unwrap_or_default();
+    let allowed_bib = gates::bib_keys(&bib_text);
+
+    // Load optional provenance source files (`experiment_results.md`, CSVs, etc.)
+    let mut source_corpus = Vec::new();
+    if let Some(files) = args.get("source_files").and_then(Value::as_array) {
+        for item in files {
+            if let Some(raw_p) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                let p = resolve_confined_path(workspace, raw_p)?;
+                if let Ok(txt) = std::fs::read_to_string(&p) {
+                    source_corpus.push(txt);
+                }
+            }
+        }
+    }
+    let check_provenance = !source_corpus.is_empty();
+    if check_provenance {
+        source_corpus.push(bib_text.clone());
+    }
+
+    // Collect sections (`sections/*.tex` or fallback to `main.tex`)
+    let mut sections_map: BTreeMap<String, String> = BTreeMap::new();
+    let sections_dir = project_dir.join("sections");
+    if sections_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&sections_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|ext| ext == "tex") {
+                    if let (Some(stem), Ok(txt)) = (
+                        p.file_stem().and_then(|s| s.to_str()),
+                        std::fs::read_to_string(&p),
+                    ) {
+                        sections_map.insert(stem.to_string(), txt);
+                    }
+                }
+            }
+        }
+    }
+    if sections_map.is_empty() {
+        let main_tex = project_dir.join("main.tex");
+        if let Ok(txt) = std::fs::read_to_string(&main_tex) {
+            sections_map.insert("main".to_string(), txt);
+        }
+    }
+
+    // Collect figures & tables
+    let mut figures_vec: Vec<(String, String)> = Vec::new();
+    let figures_dir = project_dir.join("figures");
+    if figures_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&figures_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|ext| ext == "tex") {
+                    if let (Some(name), Ok(txt)) = (
+                        p.file_name().and_then(|s| s.to_str()),
+                        std::fs::read_to_string(&p),
+                    ) {
+                        figures_vec.push((name.to_string(), txt));
+                    }
+                }
+            }
+        }
+    }
+    let mut table_labels: Vec<String> = Vec::new();
+    let tables_dir = project_dir.join("tables");
+    if tables_dir.is_dir() {
+        let re_lbl = regex::Regex::new(r"\\label\{([^{}]+)\}").unwrap();
+        if let Ok(entries) = std::fs::read_dir(&tables_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|ext| ext == "tex") {
+                    if let Ok(txt) = std::fs::read_to_string(&p) {
+                        for cap in re_lbl.captures_iter(&txt) {
+                            table_labels.push(cap[1].trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut syntax_issues = Vec::new();
+    let mut prose_issues = Vec::new();
+    let mut provenance_issues = Vec::new();
+    let mut missing_citations = HashSet::new();
+    let mut sec_json_rows = Vec::new();
+    let mut sec_map_val = serde_json::Map::new();
+
+    for (sid, tex) in &sections_map {
+        sec_json_rows.push(json!({"id": sid, "latex": tex}));
+        sec_map_val.insert(sid.clone(), json!(tex));
+
+        // 1. LaTeX syntax + tabular column audit
+        for err in gates::latex_syntax_errors(tex) {
+            syntax_issues.push(format!("{sid}: {err}"));
+        }
+        for err in document_engine::latex_syntax_audit(sid, tex, true) {
+            if !syntax_issues.iter().any(|s| s == &err) {
+                syntax_issues.push(err);
+            }
+        }
+
+        // 2. Prose craft (anti-AI-slop, throat-clearing, fences, transition stuffing)
+        for issue in writing_craft::lint_academic_prose(sid, tex) {
+            prose_issues.push(format!("{sid}: {issue}"));
+        }
+
+        // 3. Citations vs refs.bib
+        for key in gates::cited_keys(tex) {
+            if !allowed_bib.contains(&key) {
+                missing_citations.insert(key);
+            }
+        }
+
+        // 4. Smart numeric provenance vs supplied source_files
+        if check_provenance {
+            let unsourced = gates::unsourced_numbers(tex, &source_corpus);
+            if !unsourced.is_empty() {
+                provenance_issues.push(format!(
+                    "{sid}: unsourced empirical number(s): {:?}",
+                    unsourced.into_iter().take(8).collect::<Vec<_>>()
+                ));
+            }
+        }
+    }
+
+    errors.extend(syntax_issues.iter().cloned());
+    errors.extend(provenance_issues.iter().cloned());
+    if !missing_citations.is_empty() {
+        let mut sorted: Vec<String> = missing_citations.into_iter().collect();
+        sorted.sort();
+        errors.push(format!("cited keys missing from refs.bib: {sorted:?}"));
+    }
+
+    // 5. Figure quality audit
+    let figure_audit = document_engine::pgfplots_figure_quality_audit(&figures_vec);
+    if let Some(arr) = figure_audit["errors"].as_array() {
+        for e in arr {
+            if let Some(s) = e.as_str() {
+                errors.push(s.to_string());
+            }
+        }
+    }
+    if let Some(arr) = figure_audit["warnings"].as_array() {
+        for w in arr {
+            if let Some(s) = w.as_str() {
+                warnings.push(s.to_string());
+            }
+        }
+    }
+
+    // 6. Promise-to-table & ablation completeness: include `main.tex`, `tables/*.tex`, and
+    // `figures/*.tex` in the label/cross-reference universe so `\ref{sec:method}` and
+    // `\ref{tab:main}` defined in `main.tex` / `tables/` never trigger false unresolved warnings!
+    let mut ref_universe = sec_map_val.clone();
+    if let Ok(main_txt) = std::fs::read_to_string(project_dir.join("main.tex")) {
+        ref_universe.insert("_main".to_string(), json!(main_txt));
+    }
+    if tables_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&tables_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|ext| ext == "tex") {
+                    if let (Some(stem), Ok(txt)) = (
+                        p.file_stem().and_then(|s| s.to_str()),
+                        std::fs::read_to_string(&p),
+                    ) {
+                        ref_universe.insert(format!("_table_{stem}"), json!(txt));
+                    }
+                }
+            }
+        }
+    }
+    for (fname, ftex) in &figures_vec {
+        ref_universe.insert(format!("_figure_{fname}"), json!(ftex));
+    }
+    let required_arms: Vec<String> = args
+        .get("required_arms")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let ablation_audit =
+        document_engine::promise_table_ablation_audit(&ref_universe, &required_arms);
+    if let Some(arr) = ablation_audit["errors"].as_array() {
+        for e in arr {
+            if let Some(s) = e.as_str() {
+                errors.push(s.to_string());
+            }
+        }
+    }
+    if let Some(arr) = ablation_audit["warnings"].as_array() {
+        for w in arr {
+            if let Some(s) = w.as_str() {
+                warnings.push(s.to_string());
+            }
+        }
+    }
+
+    // 7. Empirical CCF-A Best Paper depth, equation, citation & orphan-float audit
+    let depth_audit =
+        writing_craft::audit_manuscript_depth(&sec_json_rows, page_limit, &table_labels);
+    if let Some(arr) = depth_audit["warnings"].as_array() {
+        for w in arr {
+            if let Some(s) = w.as_str() {
+                warnings.push(s.to_string());
+            }
+        }
+    }
+    warnings.extend(prose_issues.iter().cloned());
+
+    // 8. BibTeX local field integrity
+    let bib_entries = bib_citations::collect_bib_entries(&bib_text, "refs.bib");
+    let mut malformed_bib = Vec::new();
+    for e in &bib_entries {
+        let k = e["key"].as_str().unwrap_or("");
+        if e["author"].as_str().unwrap_or("").is_empty()
+            || e["title"].as_str().unwrap_or("").is_empty()
+            || e["year"].as_str().unwrap_or("").is_empty()
+        {
+            malformed_bib.push(k.to_string());
+        }
+    }
+    if !malformed_bib.is_empty() {
+        warnings.push(format!(
+            "refs.bib entries missing author/title/year: {malformed_bib:?}"
+        ));
+    }
+
+    let ready = errors.is_empty();
+    Ok(json!({
+        "ok": true,
+        "ready_for_submission": ready,
+        "errors": errors,
+        "warnings": warnings,
+        "syntax_issues": syntax_issues,
+        "prose_issues": prose_issues,
+        "provenance_checked": check_provenance,
+        "provenance_issues": provenance_issues,
+        "figure_audit": figure_audit,
+        "ablation_audit": ablation_audit,
+        "depth_audit": depth_audit,
+        "bib_entry_count": bib_entries.len(),
+        "next_step_hint": if ready && warnings.is_empty() {
+            "All CCF-A gates passed cleanly! Your paper is ready for final delivery."
+        } else if ready {
+            "Zero hard errors! Polish the remaining `warnings` (depth, prose craft, or orphan labels) and re-run `paper_compile` + `paper_audit` to elevate the paper to Oral/Best-Paper polish."
+        } else {
+            "Fix every item in `errors` (LaTeX syntax, unsourced numbers, missing citations, or required ablation arms) and re-run `paper_compile` + `paper_audit`."
+        }
+    })
+    .to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paper_studio_frame_figure_table_algorithm_compile_and_audit_end_to_end() {
+        let ws = std::env::temp_dir().join(format!(
+            "tofu-paper-studio-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("experiment_results.md"),
+            "LongBench 128K QA: SpecFold 82.1 +/- 0.8 vs SnapKV 63.4 +/- 1.5 (+18.7 pts). Latency: 14.2 ms vs 21.4 ms.",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("refs.bib"),
+            "@inproceedings{li2024,\n  title={SnapKV: LLM Knows What You are Looking for Before Generation},\n  author={Yuhong Li and others},\n  booktitle={NeurIPS},\n  year={2024}\n}\n",
+        )
+        .unwrap();
+
+        // 1. Frame
+        let (frame_out, _) = run_paper_studio_tool(
+            &ws,
+            1,
+            "paper_frame",
+            &json!({
+                "project_dir": "paper",
+                "venue": "ICML 2026",
+                "title": "SpecFold: Spectral-Invariant KV Folding",
+                "bib_path": "refs.bib"
+            }),
+        )
+        .unwrap();
+        let frame_v: Value = serde_json::from_str(&frame_out).unwrap();
+        assert_eq!(frame_v["ok"], true);
+        assert!(ws.join("paper/main.tex").is_file());
+
+        // 2. Figure (compile_preview=false for fast unit test; live pdflatex tested separately)
+        let (fig_out, _) = run_paper_studio_tool(
+            &ws,
+            1,
+            "paper_figure",
+            &json!({
+                "out_path": "paper/figures/fig_overview.tex",
+                "label": "fig:overview",
+                "caption": "Paradigm contrast between hard eviction and SpecFold.",
+                "compile_preview": false,
+                "spec": {
+                    "kind": "paradigm_contrast",
+                    "prior_title": "(a) Hard Eviction",
+                    "prior_steps": [{"title": "Stream", "role": "input"}, {"title": "Drop", "role": "failure"}],
+                    "failure_callout": "Breaks Gram conservation",
+                    "ours_title": "(b) SpecFold (Ours)",
+                    "ours_steps": [{"title": "Stream", "role": "input"}, {"title": "Fold $\\mathbf{K}_e^\\top \\mathbf{V}_e$", "role": "invariant"}],
+                    "invariant_callout": "Zero first-order bias"
+                }
+            }),
+        )
+        .unwrap();
+        let fig_v: Value = serde_json::from_str(&fig_out).unwrap();
+        assert_eq!(fig_v["ok"], true);
+        assert!(fig_v["include_snippet"]
+            .as_str()
+            .unwrap()
+            .contains("adjustbox"));
+
+        // 3. Table
+        let (tab_out, _) = run_paper_studio_tool(
+            &ws,
+            1,
+            "paper_table",
+            &json!({
+                "out_path": "paper/tables/tab_main.tex",
+                "compile_preview": false,
+                "spec": {
+                    "caption": "Main results on LongBench 128K.",
+                    "label": "tab:main",
+                    "wide": true,
+                    "columns": [
+                        {"name": "QA", "higher_is_better": true, "decimals": 1},
+                        {"name": "Latency (ms)", "higher_is_better": false, "decimals": 1}
+                    ],
+                    "rows": [
+                        {"method": "SnapKV", "citation": "li2024", "cells": [{"value": 63.4, "std": 1.5}, 21.4]},
+                        {"method": "SpecFold (Ours)", "is_ours": true, "rule_before": true, "cells": [{"value": 82.1, "std": 0.8, "delta": 18.7}, 14.2]}
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+        let tab_v: Value = serde_json::from_str(&tab_out).unwrap();
+        assert_eq!(tab_v["ok"], true);
+
+        // 4. Algorithm
+        let (alg_out, _) = run_paper_studio_tool(
+            &ws,
+            1,
+            "paper_algorithm",
+            &json!({
+                "out_path": "paper/sections/alg_fold.tex",
+                "spec": {
+                    "title": "SpecFold",
+                    "label": "alg:fold",
+                    "inputs": ["KV chunk $(\\mathbf{K}_e, \\mathbf{V}_e)$"],
+                    "outputs": ["Folded basis $(\\widehat{\\mathbf{K}}_r, \\widehat{\\mathbf{V}}_r)$"],
+                    "steps": [{"kind": "stmt", "text": "Compute rank-$r$ SVD"}]
+                }
+            }),
+        )
+        .unwrap();
+        let alg_v: Value = serde_json::from_str(&alg_out).unwrap();
+        assert_eq!(alg_v["ok"], true);
+
+        // 5. Write grounded sections & audit
+        std::fs::write(
+            ws.join("paper/sections/experiments.tex"),
+            "Table~\\ref{tab:main} shows SpecFold reaches 82.1\\% QA accuracy (+18.7 points over SnapKV \\citep{li2024}) at 14.2 ms latency because Gram folding preserves long-range retrieval.\n\\input{tables/tab_main.tex}\n",
+        )
+        .unwrap();
+        let (audit_out, _) = run_paper_studio_tool(
+            &ws,
+            1,
+            "paper_audit",
+            &json!({
+                "project_dir": "paper",
+                "source_files": ["experiment_results.md"],
+                "required_arms": ["SnapKV", "SpecFold"]
+            }),
+        )
+        .unwrap();
+        let audit_v: Value = serde_json::from_str(&audit_out).unwrap();
+        assert_eq!(audit_v["ready_for_submission"], true, "{audit_v}");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}

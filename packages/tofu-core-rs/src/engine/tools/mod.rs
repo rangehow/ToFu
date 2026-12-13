@@ -48,6 +48,7 @@ pub mod media_provider_exec;
 pub mod media_studio_tools;
 pub mod os_sandbox;
 pub(crate) mod paper_build;
+pub mod paper_studio;
 #[cfg(unix)]
 pub(crate) mod project_files;
 pub mod ptc_runtime;
@@ -477,6 +478,54 @@ impl ProductionToolPort {
             }
         }
         self.workspace.clone()
+    }
+
+    /// Collect candidate canonical project roots that may hold Lead-approved
+    /// `.tofu_cinema/approvals.json` for delegated Workers running inside isolated
+    /// git worktrees.
+    fn approval_fallback_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for root in self
+            .extra_workspace_roots
+            .iter()
+            .chain(self.read_only_roots.iter())
+        {
+            if !roots.contains(root) {
+                roots.push(root.clone());
+            }
+        }
+        // If `self.workspace` is a linked git worktree (`.git` is a file containing
+        // `gitdir: /path/to/main/.git/worktrees/<name>`), include `/path/to/main`.
+        let dot_git = self.workspace.join(".git");
+        if dot_git.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&dot_git) {
+                if let Some(gitdir_str) = raw
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("gitdir:"))
+                    .map(str::trim)
+                {
+                    let gitdir = {
+                        let p = PathBuf::from(gitdir_str);
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            self.workspace.join(p)
+                        }
+                    };
+                    if let Some(parent_repo) = gitdir
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .and_then(|p| p.parent())
+                    {
+                        let parent_buf = parent_repo.to_path_buf();
+                        if parent_buf.is_dir() && !roots.contains(&parent_buf) {
+                            roots.push(parent_buf);
+                        }
+                    }
+                }
+            }
+        }
+        roots
     }
 
     /// Resolve which approved root owns a read path (primary workspace, extra
@@ -935,6 +984,17 @@ impl ToolPort for ProductionToolPort {
         self.attended_tool_limit
     }
 
+    fn has_working_facts(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.working_files.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     #[cfg(unix)]
     fn select_working_fact_input(
         &self,
@@ -1013,9 +1073,31 @@ impl ToolPort for ProductionToolPort {
         publish: super::ports::ToolEventPublisher,
         cancel: &CancelToken,
     ) -> ToolRun {
+        self.run_with_live_events_in_llm_round_parsed(
+            call,
+            None,
+            round,
+            llm_round,
+            operation_id,
+            publish,
+            cancel,
+        )
+    }
+
+    fn run_with_live_events_in_llm_round_parsed(
+        &self,
+        call: &ToolCall,
+        parsed_args: Option<&Value>,
+        round: u32,
+        llm_round: u32,
+        operation_id: &str,
+        publish: super::ports::ToolEventPublisher,
+        cancel: &CancelToken,
+    ) -> ToolRun {
         if crate::tools_catalog::gateway_schema::is_execution_gateway_name(&call.name) {
             let run = self.run_execute_gateway_live(
                 call,
+                parsed_args,
                 round,
                 llm_round,
                 operation_id,
@@ -1048,15 +1130,33 @@ impl ToolPort for ProductionToolPort {
                 })
                 .flatten()
         });
-        self.run_in_round(call, round, cancel)
+        self.run_in_round_parsed(call, parsed_args, round, cancel)
     }
 
     fn run_in_round(&self, call: &ToolCall, round: u32, cancel: &CancelToken) -> ToolRun {
+        self.run_in_round_parsed(call, None, round, cancel)
+    }
+
+    fn run_in_round_parsed(
+        &self,
+        call: &ToolCall,
+        parsed_args: Option<&Value>,
+        round: u32,
+        cancel: &CancelToken,
+    ) -> ToolRun {
         #[cfg(unix)]
         if call.name == "read_files" {
-            if let Ok(args) = serde_json::from_str::<Value>(&call.arguments) {
+            let owned;
+            let args = match parsed_args {
+                Some(v) => Some(v),
+                None => {
+                    owned = serde_json::from_str::<Value>(&call.arguments).ok();
+                    owned.as_ref()
+                }
+            };
+            if let Some(args) = args {
                 if args["bind_sources"] == true {
-                    let run = self.run_bound_file_read(round, call, &args, cancel);
+                    let run = self.run_bound_file_read(round, call, args, cancel);
                     if let Some(scope) = &self.working_files {
                         scope.tools.stage(round, call, &run);
                     }
@@ -1069,7 +1169,7 @@ impl ToolPort for ProductionToolPort {
                 .then(|| registry.bind_command_round(&self.task_id, &call.id, round))
                 .flatten()
         });
-        let run = self.run(call, cancel);
+        let run = self.run_parsed(call, parsed_args, cancel);
         #[cfg(unix)]
         if let Some(scope) = &self.working_files {
             scope.tools.stage(round, call, &run);
@@ -1091,12 +1191,21 @@ impl ToolPort for ProductionToolPort {
     }
 
     fn permits_speculation(&self, call: &ToolCall) -> bool {
+        self.permits_speculation_parsed(call, None)
+    }
+
+    fn permits_speculation_parsed(&self, call: &ToolCall, parsed_args: Option<&Value>) -> bool {
         if crate::tools_catalog::gateway_schema::is_execution_gateway_name(&call.name) {
             return false;
         }
-        call.name != "read_files"
-            || serde_json::from_str::<Value>(&call.arguments)
-                .is_ok_and(|args| args["bind_sources"] != true)
+        if call.name != "read_files" {
+            return true;
+        }
+        match parsed_args {
+            Some(args) => args["bind_sources"] != true,
+            None => serde_json::from_str::<Value>(&call.arguments)
+                .is_ok_and(|args| args["bind_sources"] != true),
+        }
     }
 
     fn stage_offloaded_result(
@@ -1209,7 +1318,16 @@ impl ToolPort for ProductionToolPort {
     }
 
     fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun {
-        let run = self.run_inner(call, cancel);
+        self.run_parsed(call, None, cancel)
+    }
+
+    fn run_parsed(
+        &self,
+        call: &ToolCall,
+        parsed_args: Option<&Value>,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        let run = self.run_inner(call, parsed_args, cancel);
         self.pulse_tool_completion(call, &run);
         run
     }
@@ -1482,22 +1600,38 @@ impl ProductionToolPort {
         None
     }
 
-    fn run_inner(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun {
+    fn run_inner(
+        &self,
+        call: &ToolCall,
+        parsed_args: Option<&Value>,
+        cancel: &CancelToken,
+    ) -> ToolRun {
         if let Some(refused) = self.check_tool_admission(call, cancel) {
             return refused;
         }
-        let schema = self.tool_schemas.get(&call.name);
-        let args: Value = match serde_json::from_str::<Value>(&call.arguments) {
-            Ok(v) if v.is_object() => v,
-            _ => match parse_and_repair_tool_arguments(&call.name, &call.arguments, schema) {
-                Ok(repaired) => repaired.args,
-                Err(failure) => {
-                    return ToolRun::Finished {
-                        output: format!("Error: invalid tool arguments JSON: {}", failure.message),
-                        is_error: true,
-                    };
-                }
-            },
+        let owned_args: Value;
+        let args: &Value = match parsed_args.filter(|v| v.is_object()) {
+            Some(v) => v,
+            None => {
+                let schema = self.tool_schemas.get(&call.name);
+                owned_args = match serde_json::from_str::<Value>(&call.arguments) {
+                    Ok(v) if v.is_object() => v,
+                    _ => match parse_and_repair_tool_arguments(&call.name, &call.arguments, schema)
+                    {
+                        Ok(repaired) => repaired.args,
+                        Err(failure) => {
+                            return ToolRun::Finished {
+                                output: format!(
+                                    "Error: invalid tool arguments JSON: {}",
+                                    failure.message
+                                ),
+                                is_error: true,
+                            };
+                        }
+                    },
+                };
+                &owned_args
+            }
         };
 
         // `router_project`: unify snake_case/camelCase (`project_path` <-> `projectPath`),
@@ -1599,7 +1733,7 @@ impl ProductionToolPort {
 
         if call.name == "read_tool_artifact" {
             return self.run_storage_tool(call, |ctx| {
-                storage_tools::tool_read_tool_artifact_shim(ctx, &args, cancel)
+                storage_tools::tool_read_tool_artifact_shim(ctx, args, cancel)
             });
         }
 
@@ -1617,7 +1751,7 @@ impl ProductionToolPort {
                         &deliverable_ws,
                         &self.extra_workspace_roots,
                         &self.read_only_roots,
-                        &args,
+                        args,
                     ) {
                         Ok((output, image, caption)) => {
                             self.stage_tool_image(caption, image);
@@ -1638,7 +1772,7 @@ impl ProductionToolPort {
                         &deliverable_ws,
                         &self.extra_workspace_roots,
                         &self.read_only_roots,
-                        &args,
+                        args,
                     ) {
                         Ok((output, image, caption)) => {
                             self.stage_tool_image(caption, image);
@@ -1659,6 +1793,7 @@ impl ProductionToolPort {
                 | "cinema_check_clip"
                 | "cinema_retime_clip"
                 | "cinema_render_cutlist"
+                | "cinema_mux_av"
                 | "cinema_compare_versions"
                 | "cinema_audio_analyze"
                 | "cinema_score_render"
@@ -1666,7 +1801,12 @@ impl ProductionToolPort {
                 | "cinema_taste_summary"
                 | "cinema_blender_render" => {
                     let deliverable_ws = self.deliverable_workspace();
-                    match media_studio_tools::run_cinema_tool(&deliverable_ws, &call.name, &args) {
+                    match media_studio_tools::run_cinema_tool_for_role(
+                        &deliverable_ws,
+                        self.session_role,
+                        &call.name,
+                        args,
+                    ) {
                         Ok((output, staged)) => {
                             if let Some((caption, img)) = staged {
                                 self.stage_tool_image(caption, img);
@@ -1689,7 +1829,7 @@ impl ProductionToolPort {
                     match media_studio_tools::run_motion_video_tool(
                         &deliverable_ws,
                         &call.name,
-                        &args,
+                        args,
                     ) {
                         Ok(output) => ToolRun::Finished {
                             output,
@@ -1701,13 +1841,45 @@ impl ProductionToolPort {
                         },
                     }
                 }
-                "generate_image" | "generate_video" | "generate_audio_stem" => {
+                "slides_to_video" => {
                     let deliverable_ws = self.deliverable_workspace();
-                    match media_studio_tools::run_paid_media_generation(
+                    let fallback_roots = self.approval_fallback_roots();
+                    match media_studio_tools::run_slides_to_video_with_context(
                         &deliverable_ws,
                         self.owner_user_id,
+                        self.session_role,
+                        &fallback_roots,
+                        args,
+                        self.media_provider.as_deref(),
+                    ) {
+                        Ok((output, staged)) => {
+                            if let Some((caption, img)) = staged {
+                                self.stage_tool_image(caption, img);
+                            }
+                            ToolRun::Finished {
+                                output,
+                                is_error: false,
+                            }
+                        }
+                        Err(output) => ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        },
+                    }
+                }
+                "generate_image"
+                | "generate_video"
+                | "generate_audio_stem"
+                | "generate_speech" => {
+                    let deliverable_ws = self.deliverable_workspace();
+                    let fallback_roots = self.approval_fallback_roots();
+                    match media_studio_tools::run_paid_media_generation_with_context(
+                        &deliverable_ws,
+                        self.owner_user_id,
+                        self.session_role,
+                        &fallback_roots,
                         &call.name,
-                        &args,
+                        args,
                         self.media_provider.as_deref(),
                     ) {
                         Ok((mut output, staged)) => {
@@ -1790,7 +1962,35 @@ impl ProductionToolPort {
                         },
                     }
                 }
-                "paper_build" => self.run_paper_build(call, &args, cancel),
+                "paper_build" => self.run_paper_build(call, args, cancel),
+                "paper_frame"
+                | "paper_figure"
+                | "paper_table"
+                | "paper_algorithm"
+                | "paper_compile"
+                | "paper_audit" => {
+                    let deliverable_ws = self.deliverable_workspace();
+                    match paper_studio::run_paper_studio_tool(
+                        &deliverable_ws,
+                        self.owner_user_id,
+                        &call.name,
+                        args,
+                    ) {
+                        Ok((output, staged)) => {
+                            if let Some((caption, img)) = staged {
+                                self.stage_tool_image(caption, img);
+                            }
+                            ToolRun::Finished {
+                                output,
+                                is_error: false,
+                            }
+                        }
+                        Err(output) => ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        },
+                    }
+                }
                 "read_file" | "read_files" => {
                     if args["bind_sources"] == true {
                         return ToolRun::RefusedBeforeEntry {
@@ -1799,11 +1999,11 @@ impl ProductionToolPort {
                     }
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
                     let (mut output, is_error) =
-                        fs_ops::tool_read_file_with(root, &args, |uri, max_bytes| {
+                        fs_ops::tool_read_file_with(root, args, |uri, max_bytes| {
                             self.read_workspace_file(uri, max_bytes, cancel)
                         });
                     if !is_error {
-                        let paths = fs_ops::collect_read_paths(root, &args);
+                        let paths = fs_ops::collect_read_paths(root, args);
                         if let Ok(mut seen) = self.read_files_seen.lock() {
                             for p in &paths {
                                 seen.insert(p.clone());
@@ -1820,7 +2020,7 @@ impl ProductionToolPort {
                     if let Some(reason) = self.read_only_write_refusal(args.get("path").and_then(Value::as_str)) {
                         return ToolRun::RefusedBeforeEntry { reason };
                     }
-                    let run = fs_ops::tool_write_file(&self.workspace, &self.file_mutex, &args, |request| {
+                    let run = fs_ops::tool_write_file(&self.workspace, &self.file_mutex, args, |request| {
                         self.mutate_workspace_file(request, cancel)
                     });
                     if let ToolRun::Finished { mut output, is_error: false } = run {
@@ -1853,7 +2053,7 @@ impl ProductionToolPort {
                             }
                         }
                     }
-                    let edit_paths = fs_ops::collect_edit_paths(&self.workspace, &args);
+                    let edit_paths = fs_ops::collect_edit_paths(&self.workspace, args);
                     if self.enforce_read_before_edit && !edit_paths.is_empty() {
                         let seen = self
                             .read_files_seen
@@ -1870,7 +2070,7 @@ impl ProductionToolPort {
                             }
                         }
                     }
-                    let run = fs_ops::tool_edit_file(&self.workspace, &self.file_mutex, &args, |request| {
+                    let run = fs_ops::tool_edit_file(&self.workspace, &self.file_mutex, args, |request| {
                         self.mutate_workspace_file(request, cancel)
                     });
                     if let ToolRun::Finished { mut output, is_error: false } = run {
@@ -1885,7 +2085,7 @@ impl ProductionToolPort {
                         return ToolRun::RefusedBeforeEntry { reason };
                     }
                     let (output, is_error) =
-                        fs_ops::tool_delete_file(&self.workspace, &self.file_mutex, &args);
+                        fs_ops::tool_delete_file(&self.workspace, &self.file_mutex, args);
                     ToolRun::Finished { output, is_error }
                 }
                 "move_file" => {
@@ -1896,7 +2096,7 @@ impl ProductionToolPort {
                         return ToolRun::RefusedBeforeEntry { reason };
                     }
                     let (output, is_error) =
-                        fs_ops::tool_move_file(&self.workspace, &self.file_mutex, &args);
+                        fs_ops::tool_move_file(&self.workspace, &self.file_mutex, args);
                     ToolRun::Finished { output, is_error }
                 }
                 "apply_patch" => {
@@ -1913,7 +2113,7 @@ impl ProductionToolPort {
                         }
                     }
                     let (mut output, is_error, modified_paths) =
-                        fs_ops::tool_apply_patch_with_paths(&self.workspace, &self.file_mutex, &args);
+                        fs_ops::tool_apply_patch_with_paths(&self.workspace, &self.file_mutex, args);
                     if !is_error {
                         self.after_file_mutation(&mut output, &modified_paths);
                     }
@@ -1952,7 +2152,7 @@ impl ProductionToolPort {
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
                     let (output, is_error) = search::tool_list_dir_with(
                         root,
-                        &args,
+                        args,
                         |uri, options| {
                             let request = WorkspaceDirectoryRequest { uri: uri.into(), directory: options };
                             let prefix = self.read_workspace(WorkspaceReadRequest::Directory(request), cancel)?;
@@ -1963,32 +2163,32 @@ impl ProductionToolPort {
                 }
                 "glob" | "find_files" => {
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
-                    let (output, is_error) = search::tool_glob(root, &args);
+                    let (output, is_error) = search::tool_glob(root, args);
                     ToolRun::Finished { output, is_error }
                 }
                 "grep_search" | "search_files" => {
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
-                    let (output, is_error) = search::tool_grep_search(root, &args);
+                    let (output, is_error) = search::tool_grep_search(root, args);
                     ToolRun::Finished { output, is_error }
                 }
                 "repo_map" => {
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
-                    let (output, is_error) = repo_map::tool_repo_map(root, &args);
+                    let (output, is_error) = repo_map::tool_repo_map(root, args);
                     ToolRun::Finished { output, is_error }
                 }
                 "code_symbols" => {
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
-                    let (output, is_error) = lsp::tool_code_symbols(root, &args);
+                    let (output, is_error) = lsp::tool_code_symbols(root, args);
                     ToolRun::Finished { output, is_error }
                 }
-                "search_tools" => self.run_search_tools(&args),
+                "search_tools" => self.run_search_tools(args),
                 "execute" | "execute_tools" | "execute_program" => {
-                    self.run_execute_gateway_live(call, 1, 0, "", None, cancel)
+                    self.run_execute_gateway_live(call, Some(args), 1, 0, "", None, cancel)
                 }
                 "run_command" if args.get("workspace").is_some() || args.get("workspace_candidates").is_some() || args.get("runtimes").is_some() || args["cwd"].as_str().is_some_and(|path| {
                     path.starts_with(tofu_resource_fabric::workspace::WORKSPACE_URI_PREFIX)
                 }) => {
-                    self.run_registered_workspace_command(&call.id, &args, cancel)
+                    self.run_registered_workspace_command(&call.id, args, cancel)
                 }
                 "run_command" => {
                     let background = if args["background"] == true {
@@ -2013,7 +2213,7 @@ impl ProductionToolPort {
                         scratch_env,
                         self.web_config.home_resources.as_ref(),
                         self.web_config.timeout,
-                        &args,
+                        args,
                         cancel,
                         background,
                         self.exposes_resource_reviews(),
@@ -2021,9 +2221,9 @@ impl ProductionToolPort {
                         self.data_root.as_deref(),
                     )
                 }
-                "kill" | "kill_background_command" => command_background::kill(self, &args, cancel),
+                "kill" | "kill_background_command" => command_background::kill(self, args, cancel),
                 "poll" | "check_background_command" => {
-                    command_background::poll(self, &call.name, &args, cancel)
+                    command_background::poll(self, &call.name, args, cancel)
                 }
                 "git_status" => self.run_git_readonly(call, "status --short --branch", cancel),
                 "git_diff" => {
@@ -2051,11 +2251,11 @@ impl ProductionToolPort {
                 let run = match call.name.as_str() {
                     "web_fetch" | "fetch_url" => web::tool_web_fetch(
                         &self.web_config,
-                        &args,
+                        args,
                         cancel,
                         self.exposes_resource_reviews(),
                     ),
-                    resource_download::NAME => self.download_file(&args, cancel),
+                    resource_download::NAME => self.download_file(args, cancel),
                     "web_search" => {
                         let managed_search = self
                             .managed_search_host
@@ -2066,7 +2266,7 @@ impl ProductionToolPort {
                         web::tool_web_search(
                             &self.web_config,
                             managed_search,
-                            &args,
+                            args,
                             cancel,
                         )
                     }
@@ -2121,22 +2321,22 @@ impl ProductionToolPort {
                 #[cfg(unix)]
                 file_effect_inspection::NAME => match &self.managed_file_write {
                     Some(binding) => self.run_storage_tool(call, |context| {
-                        file_effect_inspection::run(context, binding, &args, cancel)
+                        file_effect_inspection::run(context, binding, args, cancel)
                     }),
                     None => ToolRun::RefusedBeforeEntry {
                         reason: "File publication inspection requires an owned managed conversation Turn".into(),
                     },
                 },
                 "produce_research" => match self.research_discovery_model.as_deref() {
-                    Some(model) => self.run_storage_tool(call, |ctx| research_discovery::produce(ctx, model, &args)),
+                    Some(model) => self.run_storage_tool(call, |ctx| research_discovery::produce(ctx, model, args)),
                     None => ToolRun::RefusedBeforeEntry { reason: "Research discovery requires a resident owner-scoped Turn".into() },
                 },
                 "research_document" => match self.research_discovery_model.as_deref() {
-                    Some(model) => self.run_storage_tool(call, |ctx| research_document::produce(ctx, model, &args)),
+                    Some(model) => self.run_storage_tool(call, |ctx| research_document::produce(ctx, model, args)),
                     None => ToolRun::RefusedBeforeEntry { reason: "research_document requires a resident owner-scoped Turn".into() },
                 },
                 "research_workspace" => match self.research_discovery_model.as_deref() {
-                    Some(_) => self.run_storage_tool(call, |ctx| research_workspace::run(ctx, &args)),
+                    Some(_) => self.run_storage_tool(call, |ctx| research_workspace::run(ctx, args)),
                     None => ToolRun::RefusedBeforeEntry { reason: "Research workspace requires a resident owner-scoped Turn".into() },
                 },
                 "resource_brief" => self.run_storage_tool(call, |ctx| {
@@ -2146,45 +2346,45 @@ impl ProductionToolPort {
                         self.data_root.as_deref(),
                         project.as_deref(),
                         self.session_role,
-                        &args,
+                        args,
                     )
                 }),
                 "resource_execute" => match &self.colab_execution {
                     Some((config, host, workspace)) => self.run_storage_tool(call, |ctx| {
-                        resource_tools::colab::execute(ctx, host, config, workspace, &args, cancel)
+                        resource_tools::colab::execute(ctx, host, config, workspace, args, cancel)
                     }),
                     None => ToolRun::RefusedBeforeEntry { reason: "Colab execution is unavailable for this Turn.".into() },
                 },
                 "resource_query" if self.tool_schemas.contains_key("resource_query") => {
-                    self.run_storage_tool(call, |ctx| resource_tools::query(ctx, &args, &self.web_config, cancel))
+                    self.run_storage_tool(call, |ctx| resource_tools::query(ctx, args, &self.web_config, cancel))
                 }
                 "resource_storage" if self.tool_schemas.contains_key("resource_storage") => {
                     let config_dir = self.colab_execution.as_ref().map(|(cfg, _, _)| cfg.as_path());
                     let mcp_host = self.colab_execution.as_ref().map(|(_, host, _)| host.as_ref());
                     self.run_storage_tool(call, |ctx| {
-                        resource_tools::storage::execute(ctx, &args, config_dir, mcp_host, cancel)
+                        resource_tools::storage::execute(ctx, args, config_dir, mcp_host, cancel)
                     })
                 }
                 "resource_change" if self.tool_schemas.contains_key("resource_change") => {
-                    self.run_storage_tool(call, |ctx| resource_tools::draft(ctx, &args))
+                    self.run_storage_tool(call, |ctx| resource_tools::draft(ctx, args))
                 }
                 "search_memories" | "recall_memory" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_search_memories_with_roots(
                         ctx,
                         self.data_root.as_deref(),
                         Some(self.workspace.as_path()),
-                        &args,
+                        args,
                         cancel,
                     )
                 }),
                 "knowledge_search" | "search_knowledge" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_search_knowledge(ctx, &args, cancel)
+                    storage_tools::tool_search_knowledge(ctx, args, cancel)
                 }),
                 "knowledge_get" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_knowledge_get(ctx, &args, cancel)
+                    storage_tools::tool_knowledge_get(ctx, args, cancel)
                 }),
                 "knowledge_list" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_knowledge_list(ctx, &args, cancel)
+                    storage_tools::tool_knowledge_list(ctx, args, cancel)
                 }),
                 #[cfg(unix)]
                 "read_working_facts" | "record_working_fact" => {
@@ -2194,7 +2394,7 @@ impl ProductionToolPort {
                         };
                     };
                     self.run_storage_tool(call, |ctx| {
-                        working_facts::execute(ctx, scope, &call.name, &args, cancel)
+                        working_facts::execute(ctx, scope, &call.name, args, cancel)
                     })
                 }
                 "create_memory" | "save_memory" => self.run_storage_tool(call, |ctx| {
@@ -2202,18 +2402,18 @@ impl ProductionToolPort {
                         ctx,
                         self.data_root.as_deref(),
                         Some(self.workspace.as_path()),
-                        &args,
+                        args,
                         cancel,
                     )
                 }),
                 "update_memory" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_update_memory(ctx, &args, cancel)
+                    storage_tools::tool_update_memory(ctx, args, cancel)
                 }),
                 "delete_memory" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_delete_memory(ctx, &args, cancel)
+                    storage_tools::tool_delete_memory(ctx, args, cancel)
                 }),
                 "merge_memories" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_merge_memories(ctx, &args, cancel)
+                    storage_tools::tool_merge_memories(ctx, args, cancel)
                 }),
                 "project_memory" => {
                     let allow_write = self.session_role != SessionRole::TaskWorkerL2
@@ -2223,19 +2423,19 @@ impl ProductionToolPort {
                             ctx,
                             Some(self.workspace.as_path()),
                             allow_write,
-                            &args,
+                            args,
                             cancel,
                         )
                     })
                 }
                 "schedule_create" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_schedule_create(ctx, &args, cancel)
+                    storage_tools::tool_schedule_create(ctx, args, cancel)
                 }),
                 "schedule_list" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_schedule_list(ctx, &args, cancel)
+                    storage_tools::tool_schedule_list(ctx, args, cancel)
                 }),
                 "schedule_manage" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_schedule_manage(ctx, &args, cancel)
+                    storage_tools::tool_schedule_manage(ctx, args, cancel)
                 }),
                 coordinator_board::NAME => {
                     let Some(binding) = self.coordinator_report.as_ref().filter(|binding| binding.accepts_board_updates) else {
@@ -2255,7 +2455,7 @@ impl ProductionToolPort {
                     };
                     self.run_storage_tool(call, |ctx| {
                         coordinator_board::execute(
-                            ctx, binding, &self.coordinator_board_observed, &self.checklist, &args, cancel,
+                            ctx, binding, &self.coordinator_board_observed, &self.checklist, args, cancel,
                         )
                     })
                 }
@@ -2266,7 +2466,7 @@ impl ProductionToolPort {
                         };
                     };
                     self.run_storage_tool(call, |ctx| {
-                        coordinator_report::execute(ctx, binding, self.response_publication.as_ref(), &args, cancel)
+                        coordinator_report::execute(ctx, binding, self.response_publication.as_ref(), args, cancel)
                     })
                 }
                 device_wait::NAME => {
@@ -2275,7 +2475,7 @@ impl ProductionToolPort {
                             reason:"await_device requires the current owned conversation and its saved desktop capability".into(),
                         };
                     };
-                    self.run_storage_tool(call, |ctx| device_wait::execute(ctx, binding, &args, cancel))
+                    self.run_storage_tool(call, |ctx| device_wait::execute(ctx, binding, args, cancel))
                 }
                 "timer_manage" => {
                     if !self.tool_schemas.contains_key("timer_manage") {
@@ -2283,7 +2483,7 @@ impl ProductionToolPort {
                             reason: "Timer management is unavailable for this Turn.".into(),
                         };
                     }
-                    self.run_storage_tool(call, |ctx| storage_tools::tool_timer_manage(ctx, &args, cancel))
+                    self.run_storage_tool(call, |ctx| storage_tools::tool_timer_manage(ctx, args, cancel))
                 }
                 tofu_contracts::timer_management::CREATE_NAME => {
                     let Some(binding) = &self.timer_creation else {
@@ -2291,27 +2491,27 @@ impl ProductionToolPort {
                             reason: "Timer creation is unavailable for this Turn.".into(),
                         };
                     };
-                    self.run_storage_tool(call, |ctx| timer_create::execute(ctx, binding, &args, cancel))
+                    self.run_storage_tool(call, |ctx| timer_create::execute(ctx, binding, args, cancel))
                 }
                 "spawn_agents" | "spawn_subagent" => self.run_storage_tool(call, |ctx| {
                     if let Err(refused) = ctx.verify_owner() {
                         return refused;
                     }
                     match &self.native_swarm {
-                        Some(launch) => launch.spawn(call, &args, cancel),
+                        Some(launch) => launch.spawn(call, args, cancel),
                         None => ToolRun::RefusedBeforeEntry {
                             reason: "Native Swarm requires an admitted zero-price local model for this Turn".into(),
                         },
                     }
                 }),
                 swarm_archive::NAME if args.get("swarm_run_id").is_some() => self
-                    .run_storage_tool(call, |ctx| swarm_archive::run(ctx, &args, cancel)),
+                    .run_storage_tool(call, |ctx| swarm_archive::run(ctx, args, cancel)),
                 "get_agent_result" | "list_agents" | "subagent_status" => self
                     .run_storage_tool(call, |ctx| {
-                        storage_tools::tool_get_agent_result(ctx, &args, cancel)
+                        storage_tools::tool_get_agent_result(ctx, args, cancel)
                     }),
                 "manage_agents" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_manage_agents(ctx, &args, cancel)
+                    storage_tools::tool_manage_agents(ctx, args, cancel)
                 }),
                 "terminate_subagent" => {
                     let mut normalized = args.clone();
@@ -2329,7 +2529,7 @@ impl ProductionToolPort {
                             reason: "No verified workspace for response file publication".into(),
                         };
                     };
-                    self.run_storage_tool(call, |ctx| response_documents::publish(root, ctx, &args, cancel))
+                    self.run_storage_tool(call, |ctx| response_documents::publish(root, ctx, args, cancel))
                 }
                 response_documents::ASSET_NAME => {
                     let Some(root) = &self.response_publication else {
@@ -2340,7 +2540,7 @@ impl ProductionToolPort {
                     let mut published_draft = None;
                     let run = self.run_storage_tool(call, |ctx| {
                         let (run, draft) =
-                            response_documents::publish_asset(root, ctx, &args, cancel);
+                            response_documents::publish_asset(root, ctx, args, cancel);
                         published_draft = draft;
                         run
                     });
@@ -2389,7 +2589,7 @@ impl ProductionToolPort {
                     let mut frontend_row = None;
                     let run = self.run_storage_tool(call, |ctx| {
                         let (run, row) =
-                            response_documents::publish_rich_response(root, ctx, &args, cancel);
+                            response_documents::publish_rich_response(root, ctx, args, cancel);
                         frontend_row = row;
                         run
                     });
@@ -2405,16 +2605,16 @@ impl ProductionToolPort {
                     run
                 }
                 "store_artifact" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_store_artifact(ctx, &args, cancel)
+                    storage_tools::tool_store_artifact(ctx, args, cancel)
                 }),
                 "read_artifact" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_read_artifact(ctx, &args, cancel)
+                    storage_tools::tool_read_artifact(ctx, args, cancel)
                 }),
                 "list_artifacts" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_list_artifacts(ctx, &args, cancel)
+                    storage_tools::tool_list_artifacts(ctx, args, cancel)
                 }),
                 "recall_span" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_recall_span(ctx, &args, cancel)
+                    storage_tools::tool_recall_span(ctx, args, cancel)
                 }),
                 "rule_board" => {
                     let mirror = self.session_role.is_coordination_role()
@@ -2424,7 +2624,7 @@ impl ProductionToolPort {
                             ctx,
                             Some(self.workspace.as_path()),
                             mirror,
-                            &args,
+                            args,
                             cancel,
                         )
                     })
@@ -2541,7 +2741,7 @@ impl ProductionToolPort {
                                 }
                                 _ => None,
                             } {
-                                return pool.run_tool(domain, op, &args, cancel);
+                                return pool.run_tool(domain, op, args, cancel);
                             }
                         }
                     }
@@ -2559,77 +2759,77 @@ impl ProductionToolPort {
                         channel_outbox_wake: self.channel_outbox_wake.as_ref(),
                     };
                     match call.name.as_str() {
-                        "delegate_project_work" => coordination_runtime::tool_delegate_project_work(&cc, &args, cancel),
-                        "get_project_workers" => coordination_runtime::tool_get_project_workers(&cc, &args),
-                        "get_project_assignment" => coordination_runtime::tool_get_project_assignment(&cc, &args),
-                        "dispatch_project_assignment" => coordination_runtime::tool_dispatch_project_assignment(&cc, &args),
-                        "cancel_project_work" => coordination_runtime::tool_cancel_project_work(&cc, &args),
-                        "review_project_work" => coordination_runtime::tool_review_project_work(&cc, &args),
-                        "finish_project_request" => coordination_runtime::tool_finish_project_request(&cc, &args),
-                        "request_user_decision" => coordination_runtime::tool_request_user_decision(&cc, &args),
+                        "delegate_project_work" => coordination_runtime::tool_delegate_project_work(&cc, args, cancel),
+                        "get_project_workers" => coordination_runtime::tool_get_project_workers(&cc, args),
+                        "get_project_assignment" => coordination_runtime::tool_get_project_assignment(&cc, args),
+                        "dispatch_project_assignment" => coordination_runtime::tool_dispatch_project_assignment(&cc, args),
+                        "cancel_project_work" => coordination_runtime::tool_cancel_project_work(&cc, args),
+                        "review_project_work" => coordination_runtime::tool_review_project_work(&cc, args),
+                        "finish_project_request" => coordination_runtime::tool_finish_project_request(&cc, args),
+                        "request_user_decision" => coordination_runtime::tool_request_user_decision(&cc, args),
                         "list_project_leads" => coordination_runtime::tool_list_project_leads(&cc),
-                        "repair_project" => coordination_runtime::tool_repair_project(&cc, &args),
-                        "restart_server" => coordination_runtime::tool_restart_server(&cc, &args),
-                        "list_conversations" => coordination_runtime::tool_list_conversations(&cc, &args),
-                        "get_conversation" => coordination_runtime::tool_get_conversation(&cc, &args),
-                        "get_conversation_status" => coordination_runtime::tool_get_conversation_status(&cc, &args),
-                        "create_conversation" => coordination_runtime::tool_create_conversation(&cc, &args),
-                        "control_conversation" => coordination_runtime::tool_control_conversation(&cc, &args),
-                        "send_project_message" => coordination_runtime::tool_send_project_message(&cc, &args),
-                        "get_project_messages" => coordination_runtime::tool_get_project_messages(&cc, &args),
-                        "consider_project_message" => coordination_runtime::tool_consider_project_message(&cc, &args),
-                        "get_router_projects" | "router_inspect" => router_channel_watchdog::tool_get_router_projects(&cc, &args),
-                        "router_project" => router_channel_watchdog::tool_router_project(&cc, &args),
-                        "route_to_project" | "router_route" => router_channel_watchdog::tool_route_to_project(&cc, &args),
-                        "router_portfolio" => router_channel_watchdog::tool_router_portfolio(&cc, &args),
-                        "router_instruction_create" => router_channel_watchdog::tool_router_instruction_create(&cc, &args),
-                        "router_instruction_list" => router_channel_watchdog::tool_router_instruction_list(&cc, &args),
-                        "router_instruction_cancel" => router_channel_watchdog::tool_router_instruction_cancel(&cc, &args),
-                        "owner_settings" => router_channel_watchdog::tool_owner_settings(&cc, &args),
-                        "channels_list" | "channel_threads" => router_channel_watchdog::tool_channel_threads(&cc, &args),
-                        "channel_read" => router_channel_watchdog::tool_channel_read(&cc, &args),
-                        "channel_send" | "channels_send" => router_channel_watchdog::tool_channel_send(&cc, &args),
-                        "channel_configure_thread" => router_channel_watchdog::tool_channel_configure_thread(&cc, &args),
-                        "channel_subscribe" => router_channel_watchdog::tool_channel_subscription(&cc, &args, true),
-                        "channel_unsubscribe" => router_channel_watchdog::tool_channel_subscription(&cc, &args, false),
-                        "channel_outbox" => router_channel_watchdog::tool_channel_outbox(&cc, &args),
-                        "channel_outbox_approve" => router_channel_watchdog::tool_channel_outbox_approve(&cc, &args),
+                        "repair_project" => coordination_runtime::tool_repair_project(&cc, args),
+                        "restart_server" => coordination_runtime::tool_restart_server(&cc, args),
+                        "list_conversations" => coordination_runtime::tool_list_conversations(&cc, args),
+                        "get_conversation" => coordination_runtime::tool_get_conversation(&cc, args),
+                        "get_conversation_status" => coordination_runtime::tool_get_conversation_status(&cc, args),
+                        "create_conversation" => coordination_runtime::tool_create_conversation(&cc, args),
+                        "control_conversation" => coordination_runtime::tool_control_conversation(&cc, args),
+                        "send_project_message" => coordination_runtime::tool_send_project_message(&cc, args),
+                        "get_project_messages" => coordination_runtime::tool_get_project_messages(&cc, args),
+                        "consider_project_message" => coordination_runtime::tool_consider_project_message(&cc, args),
+                        "get_router_projects" | "router_inspect" => router_channel_watchdog::tool_get_router_projects(&cc, args),
+                        "router_project" => router_channel_watchdog::tool_router_project(&cc, args),
+                        "route_to_project" | "router_route" => router_channel_watchdog::tool_route_to_project(&cc, args),
+                        "router_portfolio" => router_channel_watchdog::tool_router_portfolio(&cc, args),
+                        "router_instruction_create" => router_channel_watchdog::tool_router_instruction_create(&cc, args),
+                        "router_instruction_list" => router_channel_watchdog::tool_router_instruction_list(&cc, args),
+                        "router_instruction_cancel" => router_channel_watchdog::tool_router_instruction_cancel(&cc, args),
+                        "owner_settings" => router_channel_watchdog::tool_owner_settings(&cc, args),
+                        "channels_list" | "channel_threads" => router_channel_watchdog::tool_channel_threads(&cc, args),
+                        "channel_read" => router_channel_watchdog::tool_channel_read(&cc, args),
+                        "channel_send" | "channels_send" => router_channel_watchdog::tool_channel_send(&cc, args),
+                        "channel_configure_thread" => router_channel_watchdog::tool_channel_configure_thread(&cc, args),
+                        "channel_subscribe" => router_channel_watchdog::tool_channel_subscription(&cc, args, true),
+                        "channel_unsubscribe" => router_channel_watchdog::tool_channel_subscription(&cc, args, false),
+                        "channel_outbox" => router_channel_watchdog::tool_channel_outbox(&cc, args),
+                        "channel_outbox_approve" => router_channel_watchdog::tool_channel_outbox_approve(&cc, args),
                         "watchdog_snapshot" => router_channel_watchdog::tool_watchdog_snapshot(&cc),
-                        "watchdog_resolve_signals" => router_channel_watchdog::tool_watchdog_resolve_signals(&cc, &args),
-                        "watchdog_schedule_recheck" => router_channel_watchdog::tool_watchdog_schedule_recheck(&cc, &args),
-                        "watchdog_message" => router_channel_watchdog::tool_watchdog_message(&cc, &args),
-                        "watchdog_notify_router" => router_channel_watchdog::tool_watchdog_notify_router(&cc, &args),
-                        "watchdog_configure_review" => router_channel_watchdog::tool_watchdog_configure_review(&cc, &args),
-                        "resume_stalled_continuation" => router_channel_watchdog::tool_resume_stalled_continuation(&cc, &args),
+                        "watchdog_resolve_signals" => router_channel_watchdog::tool_watchdog_resolve_signals(&cc, args),
+                        "watchdog_schedule_recheck" => router_channel_watchdog::tool_watchdog_schedule_recheck(&cc, args),
+                        "watchdog_message" => router_channel_watchdog::tool_watchdog_message(&cc, args),
+                        "watchdog_notify_router" => router_channel_watchdog::tool_watchdog_notify_router(&cc, args),
+                        "watchdog_configure_review" => router_channel_watchdog::tool_watchdog_configure_review(&cc, args),
+                        "resume_stalled_continuation" => router_channel_watchdog::tool_resume_stalled_continuation(&cc, args),
                         "emit_scoped_directive" | "router_directive_emit" => {
-                            autonomy_dag_tools::tool_emit_scoped_directive(&cc, &args)
+                            autonomy_dag_tools::tool_emit_scoped_directive(&cc, args)
                         }
                         "revoke_scoped_directive" | "router_directive_revoke" => {
-                            autonomy_dag_tools::tool_revoke_scoped_directive(&cc, &args)
+                            autonomy_dag_tools::tool_revoke_scoped_directive(&cc, args)
                         }
                         "evaluate_decision_proposal" | "router_decision_evaluate" => {
-                            autonomy_dag_tools::tool_evaluate_decision_proposal(&cc, &args)
+                            autonomy_dag_tools::tool_evaluate_decision_proposal(&cc, args)
                         }
                         "resolve_decision_proposal" | "router_decision_resolve" => {
-                            autonomy_dag_tools::tool_resolve_decision_proposal(&cc, &args)
+                            autonomy_dag_tools::tool_resolve_decision_proposal(&cc, args)
                         }
                         "rework_decision_memo" | "router_memo_rework" => {
-                            autonomy_dag_tools::tool_rework_decision_memo(&cc, &args)
+                            autonomy_dag_tools::tool_rework_decision_memo(&cc, args)
                         }
                         "admit_dag" | "pd_dag_compile_and_pump" => {
-                            autonomy_dag_tools::tool_admit_dag(&cc, &args)
+                            autonomy_dag_tools::tool_admit_dag(&cc, args)
                         }
                         "verify_dag_node" | "pd_dag_on_verified" => {
-                            autonomy_dag_tools::tool_verify_dag_node(&cc, &args)
+                            autonomy_dag_tools::tool_verify_dag_node(&cc, args)
                         }
                         "topology_board" | "pd_dag_board_snapshot" => {
-                            autonomy_dag_tools::tool_topology_board(&cc, &args)
+                            autonomy_dag_tools::tool_topology_board(&cc, args)
                         }
                         "pd_dag_park_redline"
                         | "pd_dag_resolve_redline"
                         | "pd_dag_cancel_directive"
                         | "pd_dag_watchdog_sweep" => {
-                            autonomy_dag_tools::tool_pd_dag_mutation(&cc, call.name.as_str(), &args)
+                            autonomy_dag_tools::tool_pd_dag_mutation(&cc, call.name.as_str(), args)
                         }
                         other => ToolRun::RefusedBeforeEntry {
                             reason: format!("unhandled coordination tool {other:?}"),
@@ -2646,7 +2846,7 @@ impl ProductionToolPort {
                     self.mcp_client.as_ref(),
                     self.owner_user_id,
                     &call.name,
-                    &args,
+                    args,
                     cancel,
                 );
                 for (caption, img) in staged_images {
@@ -2659,7 +2859,7 @@ impl ProductionToolPort {
                     let run = browser.run_with_image_sink(
                         self.owner_user_id,
                         &call.name,
-                        &args,
+                        args,
                         cancel,
                         |caption, img| self.stage_tool_image(caption, img),
                     );
@@ -2669,7 +2869,7 @@ impl ProductionToolPort {
                     reason: "Browser tools are unavailable for this Turn.".into(),
                 },
             },
-            ToolRoute::Interactive => self.run_interactive(call, &args, cancel),
+            ToolRoute::Interactive => self.run_interactive(call, args, cancel),
             ToolRoute::DomainCli { domain, op } => {
                 let Some(ref pool) = self.domain_cli else {
                     return ToolRun::RefusedBeforeEntry {
@@ -2694,7 +2894,18 @@ impl ProductionToolPort {
                     _ => self.workspace.clone(),
                 };
                 if matches!(domain, DomainKind::MediaStudio | DomainKind::Research) {
-                    for path_key in ["out_path", "path", "output_path", "cutlist_path", "out_mp4"] {
+                    for path_key in [
+                        "out_path",
+                        "path",
+                        "pptx_path",
+                        "source_path",
+                        "output_path",
+                        "cutlist_path",
+                        "out_mp4",
+                        "narration_path",
+                        "bgm_path",
+                        "subtitle_path",
+                    ] {
                         if let Some(raw) = payload
                             .get(path_key)
                             .and_then(Value::as_str)
@@ -2738,7 +2949,75 @@ impl ProductionToolPort {
                 payload
                     .entry("tool_name".to_owned())
                     .or_insert_with(|| json!(call.name));
-                pool.run_tool(domain, resolved_op, &Value::Object(payload), cancel)
+                let run = pool.run_tool(domain, resolved_op, &Value::Object(payload), cancel);
+                if domain == DomainKind::MediaStudio {
+                    if let ToolRun::Finished {
+                        output,
+                        is_error: false,
+                    } = run
+                    {
+                        if let Ok(mut parsed) = serde_json::from_str::<Value>(&output) {
+                            let default_attach = matches!(
+                                resolved_op,
+                                "slides_render"
+                                    | "slides_create"
+                                    | "produce_slides"
+                                    | "slides_qa"
+                                    | "slides_inspect"
+                            );
+                            let want_sheet = args
+                                .get("attach_sheet")
+                                .or_else(|| args.get("render_contact_sheet"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(default_attach);
+                            if want_sheet {
+                                let pptx_opt = parsed
+                                    .get("pptx_path")
+                                    .or_else(|| parsed.get("out_path"))
+                                    .or_else(|| parsed.get("path"))
+                                    .or_else(|| args.get("pptx_path"))
+                                    .or_else(|| args.get("out_path"))
+                                    .or_else(|| args.get("path"))
+                                    .and_then(Value::as_str)
+                                    .map(|raw| {
+                                        let p = PathBuf::from(raw);
+                                        if p.is_absolute() {
+                                            p
+                                        } else {
+                                            self.workspace.join(p)
+                                        }
+                                    });
+                                if let Some(pptx_path) = pptx_opt {
+                                    if let Some((sheet_path, caption, img)) =
+                                        media_studio_tools::attach_deck_contact_sheet_if_possible(
+                                            &pptx_path, true,
+                                        )
+                                    {
+                                        if let Some(obj) = parsed.as_object_mut() {
+                                            obj.insert("contact_sheet".into(), json!(sheet_path));
+                                            obj.insert("sheet_path".into(), json!(sheet_path));
+                                            obj.insert(
+                                                "attached_sheet_for_vision".into(),
+                                                json!(true),
+                                            );
+                                        }
+                                        self.stage_tool_image(caption, img);
+                                    }
+                                }
+                            }
+                            let slimmed = media_studio_tools::slim_tool_receipt(parsed);
+                            return ToolRun::Finished {
+                                output: slimmed.to_string(),
+                                is_error: false,
+                            };
+                        }
+                        return ToolRun::Finished {
+                            output,
+                            is_error: false,
+                        };
+                    }
+                }
+                run
             }
             ToolRoute::Retired { reason } => ToolRun::RefusedBeforeEntry {
                 reason: format!("tool {:?} is unavailable: {reason}", call.name),
@@ -2830,9 +3109,10 @@ impl ProductionToolPort {
         }
 
         // Record disclosed tools into per-task `_toolDisclosureState` and attach
-        // self-guiding workflow playbooks whenever cinema or slides tools are discovered.
+        // self-guiding workflow playbooks whenever cinema, slides, or paper tools are discovered.
         let mut disclosed_cinema = false;
         let mut disclosed_slides = false;
+        let mut disclosed_paper = false;
         if let Some(items) = res.get("items").and_then(Value::as_array) {
             if let Ok(mut guard) = self.disclosed_tools.lock() {
                 for item in items {
@@ -2841,14 +3121,18 @@ impl ProductionToolPort {
                         match surface::tool_namespace_for_name(name).as_str() {
                             "cinema" => disclosed_cinema = true,
                             "slides" => disclosed_slides = true,
+                            "paper" => disclosed_paper = true,
                             _ => {}
                         }
                     }
                 }
             }
         }
-        if disclosed_cinema || disclosed_slides {
+        if disclosed_cinema || disclosed_slides || disclosed_paper {
             let mut guides = Vec::new();
+            if disclosed_paper {
+                guides.push(surface::PAPER_WORKFLOW_GUIDE);
+            }
             if disclosed_cinema {
                 guides.push(surface::CINEMA_WORKFLOW_GUIDE);
             }
@@ -3224,9 +3508,11 @@ impl ProductionToolPort {
         self.run_in_round(child_call, child_round_num as u32, cancel)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_execute_gateway_live(
         &self,
         call: &ToolCall,
+        parsed_args: Option<&Value>,
         _round: u32,
         llm_round: u32,
         operation_id: &str,
@@ -3239,19 +3525,30 @@ impl ProductionToolPort {
             drop(publish);
             return refused;
         }
-        let schema = self.tool_schemas.get(&call.name);
-        let args: Value = match serde_json::from_str::<Value>(&call.arguments) {
-            Ok(v) if v.is_object() => v,
-            _ => match parse_and_repair_tool_arguments(&call.name, &call.arguments, schema) {
-                Ok(repaired) => repaired.args,
-                Err(failure) => {
-                    drop(publish);
-                    return ToolRun::Finished {
-                        output: format!("Error: invalid tool arguments JSON: {}", failure.message),
-                        is_error: true,
-                    };
-                }
-            },
+        let owned_args: Value;
+        let args: &Value = match parsed_args.filter(|v| v.is_object()) {
+            Some(v) => v,
+            None => {
+                let schema = self.tool_schemas.get(&call.name);
+                owned_args = match serde_json::from_str::<Value>(&call.arguments) {
+                    Ok(v) if v.is_object() => v,
+                    _ => match parse_and_repair_tool_arguments(&call.name, &call.arguments, schema)
+                    {
+                        Ok(repaired) => repaired.args,
+                        Err(failure) => {
+                            drop(publish);
+                            return ToolRun::Finished {
+                                output: format!(
+                                    "Error: invalid tool arguments JSON: {}",
+                                    failure.message
+                                ),
+                                is_error: true,
+                            };
+                        }
+                    },
+                };
+                &owned_args
+            }
         };
 
         let normalized = match call.name.as_str() {
@@ -3278,7 +3575,7 @@ impl ProductionToolPort {
                 {
                     json!({"program": prog})
                 } else {
-                    match gateway_search::normalize_unified_execute_payload(&args) {
+                    match gateway_search::normalize_unified_execute_payload(args) {
                         Ok(v) => v,
                         Err(err) => {
                             drop(publish);
@@ -3290,7 +3587,7 @@ impl ProductionToolPort {
                     }
                 }
             }
-            _ => match gateway_search::normalize_unified_execute_payload(&args) {
+            _ => match gateway_search::normalize_unified_execute_payload(args) {
                 Ok(v) => v,
                 Err(err) => {
                     drop(publish);

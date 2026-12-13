@@ -23,8 +23,10 @@ pub mod cutlist;
 pub mod flow;
 pub mod forensics;
 pub mod image_ops;
+pub mod narrated_deck;
 pub mod retime;
 pub mod score;
+pub mod typography;
 pub mod vfx;
 
 #[cfg(test)]
@@ -40,7 +42,9 @@ use serde_json::{json, Value};
 use anchor_lock::{lock_plates_batch, AnchorHint, AnchorMode, PlateLockRecord};
 use budget::{build_cost_quote, CostQuoteRequest};
 use cadence::check_clip_full;
-use compositor::{render_ab_comparison_video, render_cutlist_frames, render_cutlist_video};
+use compositor::{
+    mux_av_video, render_ab_comparison_video, render_cutlist_frames, render_cutlist_video,
+};
 use cutlist::{
     prepare_first_frame, save_versioned_cutlist, summarize_taste_ratings, CandidateRating,
     CinemaCutList,
@@ -71,6 +75,15 @@ pub fn resolve_binary(explicit: Option<&str>, env_var: &str, name: &str) -> Opti
             if cand.is_file() {
                 return Some(cand);
             }
+        }
+    }
+    if let Ok(data_dir) = std::env::var("TOFU_DATA_DIR") {
+        let cand = PathBuf::from(data_dir.trim())
+            .join("motion_video")
+            .join("bin")
+            .join(name);
+        if cand.is_file() {
+            return Some(cand);
         }
     }
     None
@@ -158,9 +171,19 @@ fn require_ffmpeg(payload: &Value) -> Result<PathBuf, String> {
         "TOFU_FFMPEG_PATH",
         "ffmpeg",
     )
+    .or_else(|| resolve_binary(None, "TOFU_FFMPEG", "ffmpeg"))
     .ok_or_else(|| {
-        "ffmpeg binary not found on PATH or TOFU_FFMPEG_PATH (pass ffmpeg_path explicitly if installed elsewhere)".to_string()
+        "ffmpeg binary not found on PATH, TOFU_FFMPEG_PATH, or TOFU_FFMPEG (pass ffmpeg_path explicitly if installed elsewhere)".to_string()
     })
+}
+
+fn optional_ffprobe(payload: &Value) -> Option<PathBuf> {
+    resolve_binary(
+        payload.get("ffprobe_path").and_then(Value::as_str),
+        "TOFU_FFPROBE_PATH",
+        "ffprobe",
+    )
+    .or_else(|| resolve_binary(None, "TOFU_FFPROBE", "ffprobe"))
 }
 
 fn parse_anchor_mode(payload: &Value) -> AnchorMode {
@@ -597,6 +620,76 @@ pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
                 .map(PathBuf::from);
             summarize_taste_ratings(&ratings, out_path.as_deref())
                 .map_err(|e| format!("cinema_taste_summary failed: {e}"))
+        }
+
+        "cinema_mux_av" | "mux_av" => {
+            let ffmpeg = require_ffmpeg(payload)?;
+            let ffprobe = optional_ffprobe(payload);
+            let video_path = PathBuf::from(require_str(payload, "video_path")?);
+            let out_mp4 = PathBuf::from(require_str(payload, "out_mp4")?);
+            let base_dir = payload
+                .get("base_dir")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let audio_path = payload
+                .get("audio_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from);
+            let narration_path = payload
+                .get("narration_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from);
+            let bgm_path = payload
+                .get("bgm_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from);
+            let subtitle_path = payload
+                .get("subtitle_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from);
+            let bgm_gain_db = payload
+                .get("bgm_gain_db")
+                .and_then(Value::as_f64)
+                .unwrap_or(-12.0) as f32;
+            let duck_bgm_db = payload
+                .get("duck_bgm_db")
+                .and_then(Value::as_f64)
+                .unwrap_or(-10.0) as f32;
+            let burn_subtitles = payload
+                .get("burn_subtitles")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            mux_av_video(
+                &ffmpeg,
+                ffprobe.as_deref(),
+                &video_path,
+                audio_path.as_deref(),
+                narration_path.as_deref(),
+                bgm_path.as_deref(),
+                bgm_gain_db,
+                duck_bgm_db,
+                subtitle_path.as_deref(),
+                burn_subtitles,
+                &out_mp4,
+                &base_dir,
+            )
+            .map_err(|e| format!("cinema_mux_av failed: {e}"))
+        }
+
+        "slides_to_video" | "narrated_deck" => {
+            let ffmpeg = require_ffmpeg(payload)?;
+            let base_dir = payload
+                .get("base_dir")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let req = narrated_deck::NarratedDeckRequest::from_payload(payload, &base_dir)?;
+            narrated_deck::render_narrated_deck(&req, &ffmpeg, None, None)
         }
 
         "cinema_blender_render" | "blender_render" => {

@@ -25,12 +25,18 @@ use super::anchor_lock::{
 };
 use super::cadence::{decode_video_frames, load_frame_sequence};
 use super::cutlist::{
-    validate_cutlist, CinemaCutList, CreditWatermarkSpec, CurvedTitleSpec, CutShot, ShotModality,
+    validate_cutlist, CinemaCutList, CreditWatermarkSpec, CurvedTitleSpec, CutShot, LowerThirdSpec,
+    ShotModality, ShotTransition,
 };
 use super::image_ops::{
     apply_print_grade, compose_grid, draw_label, draw_line, draw_polyline, gaussian_blur_gray,
     glyph_5x7, load_rgb_f32, resize_rgb, save_rgb_f32, warp_scale_offset, zoom_about, GrayF32,
     RgbF32,
+};
+use super::score::{compute_audio_qa, load_audio_file, mix_narration_with_bgm, srt_to_vtt};
+use super::typography::{
+    build_credit_watermark_html, build_curved_title_html, build_lower_third_html,
+    build_subtitle_cue_html, rasterize_html_batch_default, HtmlBatchRasterizer, RgbaLayer,
 };
 use super::vfx::apply_vfx;
 
@@ -368,6 +374,256 @@ fn load_shot_source(
     }
 }
 
+struct PreRenderedOverlays {
+    engine: &'static str,
+    title_layer: Option<RgbaLayer>,
+    credit_layer: Option<RgbaLayer>,
+    lower_thirds: Vec<(LowerThirdSpec, RgbaLayer)>,
+    subtitle_cues: Vec<(f64, f64, RgbaLayer)>,
+}
+
+impl PreRenderedOverlays {
+    fn empty() -> Self {
+        Self {
+            engine: "none",
+            title_layer: None,
+            credit_layer: None,
+            lower_thirds: Vec::new(),
+            subtitle_cues: Vec::new(),
+        }
+    }
+
+    fn has_vector_subtitles(&self) -> bool {
+        !self.subtitle_cues.is_empty()
+    }
+}
+
+fn parse_subtitle_cues_from_file(path: &Path) -> Vec<(f64, f64, String)> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let normalized = raw
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("WEBVTT"))
+        .map(|line| {
+            if line.contains("-->") {
+                line.replace('.', ",")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (entries, _) = crate::motion::srt::parse_srt(&normalized);
+    entries
+        .into_iter()
+        .filter(|e| !e.text.trim().is_empty() && e.end > e.start)
+        .map(|e| (e.start, e.end, e.text.trim().to_owned()))
+        .collect()
+}
+
+fn prebuild_typography_overlays(
+    cutlist: &CinemaCutList,
+    locks: &BTreeMap<String, PlateLockRecord>,
+    subtitle_path: Option<&Path>,
+    rasterizer: Option<HtmlBatchRasterizer<'_>>,
+) -> PreRenderedOverlays {
+    let want_title = cutlist
+        .title_overlay
+        .as_ref()
+        .is_some_and(|t| !t.text.trim().is_empty());
+    let want_credit = cutlist
+        .credit_overlay
+        .as_ref()
+        .is_some_and(|c| !c.text.trim().is_empty());
+    let want_lt = !cutlist.lower_thirds.is_empty();
+    let sub_cues = if cutlist.burn_subtitles {
+        subtitle_path
+            .filter(|p| p.is_file())
+            .map(parse_subtitle_cues_from_file)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let want_subs = !sub_cues.is_empty();
+    if !want_title && !want_credit && !want_lt && !want_subs {
+        return PreRenderedOverlays::empty();
+    }
+
+    let w = cutlist.width.max(64);
+    let h = cutlist.height.max(64);
+    let mut batch: Vec<(String, u32, u32, bool)> = Vec::new();
+    let mut title_idx: Option<usize> = None;
+    let mut credit_idx: Option<usize> = None;
+    let mut lt_indices: Vec<(usize, LowerThirdSpec)> = Vec::new();
+    let mut sub_indices: Vec<(usize, f64, f64)> = Vec::new();
+
+    if let Some(title) = cutlist.title_overlay.as_ref().filter(|_| want_title) {
+        let mut cursor = 0usize;
+        let mut active_shot = cutlist.shots.first();
+        for s in &cutlist.shots {
+            if title.start_frame >= cursor && title.start_frame < cursor + s.frames {
+                active_shot = Some(s);
+                break;
+            }
+            cursor += s.frames;
+        }
+        let arc_model = active_shot.map(|s| {
+            let lock = s
+                .plate_name
+                .as_deref()
+                .and_then(|n| locks.get(n))
+                .or_else(|| locks.get(&s.id));
+            ShotArcModel::from_lock(lock, cutlist, s)
+        });
+        let html = if let Some(am) = &arc_model {
+            let z = active_shot.map(|s| s.zoom_start_scale).unwrap_or(1.0);
+            let arc_fn = |x: f64| am.y_at(x, z, cutlist.target_x);
+            build_curved_title_html(w, h, title, &arc_fn)
+        } else {
+            let flat = |_x: f64| cutlist.target_y * h as f64;
+            build_curved_title_html(w, h, title, &flat)
+        };
+        title_idx = Some(batch.len());
+        batch.push((html, w as u32, h as u32, true));
+    }
+
+    if let Some(credit) = cutlist.credit_overlay.as_ref().filter(|_| want_credit) {
+        let html = build_credit_watermark_html(w, h, credit);
+        credit_idx = Some(batch.len());
+        batch.push((html, w as u32, h as u32, true));
+    }
+
+    for lt in &cutlist.lower_thirds {
+        if lt.title.trim().is_empty() {
+            continue;
+        }
+        let html = build_lower_third_html(w, h, lt);
+        lt_indices.push((batch.len(), lt.clone()));
+        batch.push((html, w as u32, h as u32, true));
+    }
+
+    for (start_s, end_s, text) in &sub_cues {
+        let html = build_subtitle_cue_html(w, h, text);
+        sub_indices.push((batch.len(), *start_s, *end_s));
+        batch.push((html, w as u32, h as u32, true));
+    }
+
+    let rendered = match rasterizer {
+        Some(f) => f(&batch),
+        None => rasterize_html_batch_default(&batch),
+    };
+    let Ok(pngs) = rendered else {
+        return PreRenderedOverlays {
+            engine: "fallback_ascii_bitmap",
+            title_layer: None,
+            credit_layer: None,
+            lower_thirds: Vec::new(),
+            subtitle_cues: Vec::new(),
+        };
+    };
+
+    let title_layer = title_idx
+        .and_then(|i| pngs.get(i))
+        .and_then(|b| RgbaLayer::from_png_bytes(b).ok());
+    let credit_layer = credit_idx
+        .and_then(|i| pngs.get(i))
+        .and_then(|b| RgbaLayer::from_png_bytes(b).ok());
+    let mut lower_thirds = Vec::new();
+    for (i, spec) in lt_indices {
+        if let Some(layer) = pngs.get(i).and_then(|b| RgbaLayer::from_png_bytes(b).ok()) {
+            lower_thirds.push((spec, layer));
+        }
+    }
+    let mut subtitle_cues = Vec::new();
+    for (i, s, e) in sub_indices {
+        if let Some(layer) = pngs.get(i).and_then(|b| RgbaLayer::from_png_bytes(b).ok()) {
+            subtitle_cues.push((s, e, layer));
+        }
+    }
+
+    PreRenderedOverlays {
+        engine: "chromium_truetype_vector",
+        title_layer,
+        credit_layer,
+        lower_thirds,
+        subtitle_cues,
+    }
+}
+
+fn apply_prerendered_overlays(
+    frame: &mut RgbF32,
+    cutlist: &CinemaCutList,
+    arc_model: &ShotArcModel,
+    zoom_scale: f64,
+    global_idx: usize,
+    overlays: &PreRenderedOverlays,
+) {
+    if let Some(title) = &cutlist.title_overlay {
+        if global_idx >= title.start_frame && global_idx < title.end_frame {
+            if let Some(layer) = &overlays.title_layer {
+                let fade_frames = 6usize.min((title.end_frame - title.start_frame) / 4);
+                let in_a = if fade_frames > 0 && global_idx - title.start_frame < fade_frames {
+                    (global_idx - title.start_frame + 1) as f32 / (fade_frames + 1) as f32
+                } else {
+                    1.0
+                };
+                let out_a = if fade_frames > 0 && title.end_frame - 1 - global_idx < fade_frames {
+                    (title.end_frame - global_idx) as f32 / (fade_frames + 1) as f32
+                } else {
+                    1.0
+                };
+                layer.composite_onto(frame, in_a.min(out_a));
+            } else {
+                let arc_fn = |x: f64| arc_model.y_at(x, zoom_scale, cutlist.target_x);
+                overlay_curved_title(frame, title, &arc_fn);
+            }
+        }
+    }
+
+    for (lt, layer) in &overlays.lower_thirds {
+        if global_idx >= lt.start_frame && global_idx < lt.end_frame {
+            let span = lt.end_frame.saturating_sub(lt.start_frame).max(1);
+            let fade = 8usize.min(span / 4);
+            let in_a = if fade > 0 && global_idx - lt.start_frame < fade {
+                (global_idx - lt.start_frame + 1) as f32 / (fade + 1) as f32
+            } else {
+                1.0
+            };
+            let out_a = if fade > 0 && lt.end_frame - 1 - global_idx < fade {
+                (lt.end_frame - global_idx) as f32 / (fade + 1) as f32
+            } else {
+                1.0
+            };
+            layer.composite_onto(frame, in_a.min(out_a));
+        }
+    }
+
+    if !overlays.subtitle_cues.is_empty() {
+        let t_s = global_idx as f64 / cutlist.fps.max(1.0);
+        for (start_s, end_s, layer) in &overlays.subtitle_cues {
+            if t_s >= *start_s && t_s <= *end_s {
+                layer.composite_onto(frame, 1.0);
+                break;
+            }
+        }
+    }
+
+    if let Some(credit) = &cutlist.credit_overlay {
+        if global_idx >= credit.fade_in_start_frame && !credit.text.is_empty() {
+            let elapsed = global_idx - credit.fade_in_start_frame;
+            let t = (elapsed as f32 / credit.fade_in_frames.max(1) as f32).clamp(0.0, 1.0);
+            let alpha = t * credit.opacity.clamp(0.0, 1.0);
+            if let Some(layer) = &overlays.credit_layer {
+                layer.composite_onto(frame, alpha);
+            } else {
+                overlay_credit_watermark(frame, credit, global_idx);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_single_shot_frame(
     source: &LoadedShotSource,
     shot: &CutShot,
@@ -376,6 +632,7 @@ fn render_single_shot_frame(
     cutlist: &CinemaCutList,
     arc_model: &ShotArcModel,
     has_lock: bool,
+    overlays: &PreRenderedOverlays,
 ) -> RgbF32 {
     let w = cutlist.width;
     let h = cutlist.height;
@@ -445,16 +702,9 @@ fn render_single_shot_frame(
         frame = apply_print_grade(&frame, cutlist.grade.soften, cutlist.grade.chroma_scale);
     }
 
-    if let Some(title) = &cutlist.title_overlay {
-        if global_idx >= title.start_frame && global_idx < title.end_frame {
-            let arc_fn = |x: f64| arc_model.y_at(x, zoom_scale, cutlist.target_x);
-            overlay_curved_title(&mut frame, title, &arc_fn);
-        }
-    }
-
-    if let Some(credit) = &cutlist.credit_overlay {
-        overlay_credit_watermark(&mut frame, credit, global_idx);
-    }
+    apply_prerendered_overlays(
+        &mut frame, cutlist, arc_model, zoom_scale, global_idx, overlays,
+    );
 
     frame
 }
@@ -510,6 +760,58 @@ fn annotate_sheet_tile(
     tile
 }
 
+fn blend_rgb(a: &RgbF32, b: &RgbF32, alpha: f32) -> RgbF32 {
+    let t = alpha.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    let mut out = RgbF32::zeros(b.width, b.height);
+    let len = a.data.len().min(b.data.len());
+    for i in 0..len {
+        out.data[i] = a.data[i] * inv + b.data[i] * t;
+    }
+    out
+}
+
+fn scale_rgb_brightness(src: &RgbF32, factor: f32) -> RgbF32 {
+    let f = factor.clamp(0.0, 1.0);
+    let mut out = src.clone();
+    for v in &mut out.data {
+        *v *= f;
+    }
+    out
+}
+
+fn apply_shot_transition(
+    frame: RgbF32,
+    prev_tail: Option<&RgbF32>,
+    shot: &CutShot,
+    local_idx: usize,
+) -> RgbF32 {
+    let tf = shot.transition_frames.min(shot.frames / 2);
+    if tf == 0 || local_idx >= tf {
+        return frame;
+    }
+    let alpha = (local_idx + 1) as f32 / (tf + 1) as f32;
+    match shot.transition {
+        ShotTransition::Cut => frame,
+        ShotTransition::Crossfade => match prev_tail {
+            Some(prev) if prev.width == frame.width && prev.height == frame.height => {
+                blend_rgb(prev, &frame, alpha)
+            }
+            _ => scale_rgb_brightness(&frame, alpha),
+        },
+        ShotTransition::FadeBlack => match prev_tail {
+            Some(prev) if prev.width == frame.width && prev.height == frame.height => {
+                if alpha < 0.5 {
+                    scale_rgb_brightness(prev, 1.0 - alpha * 2.0)
+                } else {
+                    scale_rgb_brightness(&frame, (alpha - 0.5) * 2.0)
+                }
+            }
+            _ => scale_rgb_brightness(&frame, alpha),
+        },
+    }
+}
+
 /// Pure-Rust in-memory cut-list renderer (great for unit tests & preview sheets without FFmpeg).
 /// Also writes an optional 4-column annotated contact sheet if `sheet_out` is provided.
 pub fn render_cutlist_frames(
@@ -527,9 +829,17 @@ pub fn render_cutlist_frames(
         ));
     }
 
+    let resolved_sub = cutlist
+        .subtitle_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| resolve_rel(base_dir, s));
+    let overlays = prebuild_typography_overlays(cutlist, locks, resolved_sub.as_deref(), None);
+
     let mut all_frames = Vec::with_capacity(cutlist.total_frames());
     let mut sheet_tiles = Vec::with_capacity(cutlist.shots.len());
     let mut global_idx = 0usize;
+    let mut prev_tail_frame: Option<RgbF32> = None;
 
     for (shot_idx, shot) in cutlist.shots.iter().enumerate() {
         let lock_rec = shot
@@ -541,9 +851,10 @@ pub fn render_cutlist_frames(
         // Load shot source once and drop at cut boundary (strict memory eviction).
         let source = load_shot_source(shot, base_dir, ffmpeg, cutlist.width, cutlist.height)?;
         let mid_local = shot.frames / 2;
+        let mut last_shot_frame: Option<RgbF32> = None;
 
         for local_idx in 0..shot.frames {
-            let frame = render_single_shot_frame(
+            let raw_frame = render_single_shot_frame(
                 &source,
                 shot,
                 local_idx,
@@ -551,7 +862,9 @@ pub fn render_cutlist_frames(
                 cutlist,
                 &arc_model,
                 lock_rec.is_some(),
+                &overlays,
             );
+            let frame = apply_shot_transition(raw_frame, prev_tail_frame.as_ref(), shot, local_idx);
             if sheet_out.is_some() && local_idx == mid_local {
                 sheet_tiles.push(annotate_sheet_tile(
                     &frame,
@@ -563,9 +876,13 @@ pub fn render_cutlist_frames(
                     lock_rec.is_some(),
                 ));
             }
+            if local_idx + 1 == shot.frames {
+                last_shot_frame = Some(frame.clone());
+            }
             all_frames.push(frame);
             global_idx += 1;
         }
+        prev_tail_frame = last_shot_frame;
         drop(source);
     }
 
@@ -583,12 +900,165 @@ pub fn render_cutlist_frames(
         "duration_s": (all_frames.len() as f64 / cutlist.fps.max(1.0) * 1000.0).round() / 1000.0,
         "cut_frames": cutlist.cut_frames(),
         "cut_timestamps_s": cutlist.cut_timestamps_s(),
+        "typography_engine": overlays.engine,
         "sheet_path": sheet_out.map(|p| p.to_string_lossy().into_owned()),
     });
     Ok((all_frames, receipt))
 }
 
-/// Stream a cut-list directly into FFmpeg (`libx264`, bt.709, `yuv420p`, optional audio mux)
+fn resolve_rel(base_dir: &Path, raw: &str) -> std::path::PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
+}
+
+/// Publish a browser-playable WebVTT sidecar (`<out_mp4>.vtt` with `.vtt` extension)
+/// from `.srt` or `.vtt` subtitle input so `<video><track kind="subtitles">` works cleanly.
+fn publish_companion_vtt(subtitle_src: &Path, out_mp4: &Path) -> io::Result<std::path::PathBuf> {
+    let vtt_path = out_mp4.with_extension("vtt");
+    let ext = subtitle_src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let raw = std::fs::read_to_string(subtitle_src)?;
+    let vtt_content = if ext == "vtt" {
+        raw
+    } else if ext == "srt" {
+        srt_to_vtt(&raw)
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("companion VTT conversion expects .srt or .vtt, got .{ext}"),
+        ));
+    };
+    if let Some(parent) = vtt_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&vtt_path, vtt_content)?;
+    Ok(vtt_path)
+}
+
+fn escape_ffmpeg_filter_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .replace(':', "\\:")
+        .replace('\'', "\\'")
+}
+
+/// Probe a rendered MP4 with `ffprobe` to verify video + audio stream presence,
+/// codecs, geometry, and A/V duration synchronization.
+pub fn probe_av_qa(
+    ffprobe: Option<&Path>,
+    mp4_path: &Path,
+    expected_duration_s: f64,
+    audio_requested: bool,
+) -> Value {
+    let file_bytes = std::fs::metadata(mp4_path).map(|m| m.len()).unwrap_or(0);
+    let Some(probe_bin) = ffprobe else {
+        return json!({
+            "ok": file_bytes > 0,
+            "probed": false,
+            "bytes": file_bytes,
+            "audio_requested": audio_requested,
+            "note": "ffprobe unavailable; verified non-empty MP4 bytes only",
+        });
+    };
+    let Ok(out) = Command::new(probe_bin)
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(mp4_path)
+        .output()
+    else {
+        return json!({
+            "ok": file_bytes > 0,
+            "probed": false,
+            "bytes": file_bytes,
+            "audio_requested": audio_requested,
+        });
+    };
+    if !out.status.success() {
+        return json!({
+            "ok": false,
+            "probed": true,
+            "bytes": file_bytes,
+            "error": String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    let Ok(doc) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return json!({"ok": false, "probed": true, "error": "invalid ffprobe JSON"});
+    };
+    let streams = doc["streams"].as_array().cloned().unwrap_or_default();
+    let vstream = streams.iter().find(|s| s["codec_type"] == "video");
+    let astream = streams.iter().find(|s| s["codec_type"] == "audio");
+    let parse_dur = |s: Option<&Value>| -> Option<f64> {
+        s.and_then(|v| v.get("duration"))
+            .and_then(Value::as_str)
+            .and_then(|d| d.parse::<f64>().ok())
+    };
+    let fmt_dur = doc["format"]["duration"]
+        .as_str()
+        .and_then(|d| d.parse::<f64>().ok());
+    let vdur = parse_dur(vstream).or(fmt_dur);
+    let adur = parse_dur(astream);
+    let av_drift_s = match (vdur, adur) {
+        (Some(v), Some(a)) => Some(((v - a).abs() * 1000.0).round() / 1000.0),
+        _ => None,
+    };
+    let has_video = vstream.is_some();
+    let has_audio = astream.is_some();
+    let mut findings = Vec::new();
+    if !has_video {
+        findings.push("rendered MP4 is missing a video stream".to_string());
+    }
+    if audio_requested && !has_audio {
+        findings.push("audio was requested but rendered MP4 contains no audio stream".to_string());
+    }
+    if let Some(drift) = av_drift_s {
+        if drift > 0.5 {
+            findings.push(format!(
+                "audio/video duration drift is {drift:.3}s (> 0.5s)"
+            ));
+        }
+    }
+    if let Some(v) = vdur {
+        if expected_duration_s > 0.2 && (v - expected_duration_s).abs() > 0.6 {
+            findings.push(format!(
+                "video duration {v:.2}s differs from expected {expected_duration_s:.2}s"
+            ));
+        }
+    }
+    json!({
+        "ok": findings.is_empty(),
+        "probed": true,
+        "bytes": file_bytes,
+        "has_video": has_video,
+        "has_audio": has_audio,
+        "audio_requested": audio_requested,
+        "video_codec": vstream.and_then(|s| s["codec_name"].as_str()),
+        "audio_codec": astream.and_then(|s| s["codec_name"].as_str()),
+        "width": vstream.and_then(|s| s["width"].as_u64()),
+        "height": vstream.and_then(|s| s["height"].as_u64()),
+        "sample_rate": astream.and_then(|s| s["sample_rate"].as_str()),
+        "channels": astream.and_then(|s| s["channels"].as_u64()),
+        "video_duration_s": vdur.map(|d| (d * 1000.0).round() / 1000.0),
+        "audio_duration_s": adur.map(|d| (d * 1000.0).round() / 1000.0),
+        "av_drift_s": av_drift_s,
+        "findings": findings,
+    })
+}
+
+/// Stream a cut-list directly into FFmpeg (`libx264`, bt.709, `yuv420p`, optional multi-track
+/// sidechain-ducked audio mix, companion WebVTT / burned subtitles, and post-render `av_qa`)
 /// while evicting each shot's decoded source immediately at every cut boundary.
 #[allow(clippy::too_many_arguments)]
 pub fn render_cutlist_video(
@@ -599,6 +1069,25 @@ pub fn render_cutlist_video(
     out_mp4: &Path,
     sheet_out: Option<&Path>,
     crf: u8,
+) -> io::Result<Value> {
+    render_cutlist_video_with_rasterizer(
+        ffmpeg, cutlist, locks, base_dir, out_mp4, sheet_out, crf, None,
+    )
+}
+
+/// Same as [`render_cutlist_video`] with an optional caller-supplied batch HTML rasterizer
+/// (e.g. `tofu-browser::pdf_print::capture_html_batch`) for network-isolated vector titles,
+/// lower-thirds, and CJK+Latin burned-in subtitles.
+#[allow(clippy::too_many_arguments)]
+pub fn render_cutlist_video_with_rasterizer(
+    ffmpeg: &Path,
+    cutlist: &CinemaCutList,
+    locks: &BTreeMap<String, PlateLockRecord>,
+    base_dir: &Path,
+    out_mp4: &Path,
+    sheet_out: Option<&Path>,
+    crf: u8,
+    rasterizer: Option<HtmlBatchRasterizer<'_>>,
 ) -> io::Result<Value> {
     let findings = validate_cutlist(cutlist);
     if !findings.is_empty() {
@@ -611,27 +1100,91 @@ pub fn render_cutlist_video(
         std::fs::create_dir_all(parent)?;
     }
 
+    let expected_duration_s = cutlist.total_frames() as f64 / cutlist.fps.max(1.0);
+    let mut temp_mix_wav: Option<std::path::PathBuf> = None;
+    let mut audio_qa: Option<Value> = None;
+
+    let resolved_audio = if let Some(a) = cutlist
+        .audio_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let p = resolve_rel(base_dir, a);
+        if let Ok(loaded) = load_audio_file(&p, Some(ffmpeg), Some(48000)) {
+            audio_qa = Some(compute_audio_qa(&loaded, &[], None));
+        }
+        Some(p)
+    } else if cutlist.narration_path.is_some() || cutlist.bgm_path.is_some() {
+        let narr = cutlist
+            .narration_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|p| resolve_rel(base_dir, p));
+        let bgm = cutlist
+            .bgm_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|p| resolve_rel(base_dir, p));
+        if narr.is_some() || bgm.is_some() {
+            let mix_path = out_mp4.with_extension("mix.tmp.wav");
+            let mix_receipt = mix_narration_with_bgm(
+                narr.as_deref(),
+                bgm.as_deref(),
+                expected_duration_s,
+                cutlist.bgm_gain_db,
+                cutlist.duck_bgm_db,
+                &mix_path,
+                base_dir,
+                Some(ffmpeg),
+            )?;
+            audio_qa = mix_receipt.get("audio_qa").cloned();
+            temp_mix_wav = Some(mix_path.clone());
+            Some(mix_path)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let resolved_sub = cutlist
+        .subtitle_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| resolve_rel(base_dir, s));
+    let companion_vtt = match &resolved_sub {
+        Some(sp) if sp.is_file() => publish_companion_vtt(sp, out_mp4).ok(),
+        _ => None,
+    };
+
+    let overlays =
+        prebuild_typography_overlays(cutlist, locks, resolved_sub.as_deref(), rasterizer);
+
     let size_arg = format!("{}x{}", cutlist.width, cutlist.height);
     let fps_arg = format!("{:.6}", cutlist.fps);
+    let dur_arg = format!("{expected_duration_s:.4}");
     let mut cmd = Command::new(ffmpeg);
     cmd.args([
         "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &size_arg, "-r",
         &fps_arg, "-i", "pipe:0",
     ]);
 
-    let resolved_audio = cutlist.audio_path.as_deref().map(|a| {
-        let p = Path::new(a);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            base_dir.join(p)
-        }
-    });
     if let Some(audio) = &resolved_audio {
         cmd.args(["-i"]).arg(audio);
     }
 
+    if cutlist.burn_subtitles && !overlays.has_vector_subtitles() {
+        if let Some(sub) = &resolved_sub {
+            if sub.is_file() {
+                let escaped = escape_ffmpeg_filter_path(sub);
+                cmd.args(["-vf", &format!("subtitles='{escaped}'")]);
+            }
+        }
+    }
+
     cmd.args([
+        "-map",
+        "0:v:0",
         "-c:v",
         "libx264",
         "-crf",
@@ -650,7 +1203,12 @@ pub fn render_cutlist_video(
         "+faststart",
     ]);
     if resolved_audio.is_some() {
-        cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
+        let fade_dur = 0.20f64.min(expected_duration_s * 0.2);
+        let fade_st = (expected_duration_s - fade_dur).max(0.0);
+        let af = format!("apad,afade=t=out:st={fade_st:.3}:d={fade_dur:.3}");
+        cmd.args([
+            "-map", "1:a:0", "-af", &af, "-t", &dur_arg, "-c:a", "aac", "-b:a", "192k",
+        ]);
     }
     cmd.arg(out_mp4)
         .stdin(Stdio::piped())
@@ -665,6 +1223,7 @@ pub fn render_cutlist_video(
 
     let mut sheet_tiles = Vec::with_capacity(cutlist.shots.len());
     let mut global_idx = 0usize;
+    let mut prev_tail_frame: Option<RgbF32> = None;
 
     for (shot_idx, shot) in cutlist.shots.iter().enumerate() {
         let lock_rec = shot
@@ -675,9 +1234,10 @@ pub fn render_cutlist_video(
         let arc_model = ShotArcModel::from_lock(lock_rec, cutlist, shot);
         let source = load_shot_source(shot, base_dir, Some(ffmpeg), cutlist.width, cutlist.height)?;
         let mid_local = shot.frames / 2;
+        let mut last_shot_frame: Option<RgbF32> = None;
 
         for local_idx in 0..shot.frames {
-            let frame = render_single_shot_frame(
+            let raw_frame = render_single_shot_frame(
                 &source,
                 shot,
                 local_idx,
@@ -685,7 +1245,9 @@ pub fn render_cutlist_video(
                 cutlist,
                 &arc_model,
                 lock_rec.is_some(),
+                &overlays,
             );
+            let frame = apply_shot_transition(raw_frame, prev_tail_frame.as_ref(), shot, local_idx);
             if sheet_out.is_some() && local_idx == mid_local {
                 sheet_tiles.push(annotate_sheet_tile(
                     &frame,
@@ -699,13 +1261,20 @@ pub fn render_cutlist_video(
             }
             let raw = frame.to_raw_rgb24();
             stdin.write_all(&raw)?;
+            if local_idx + 1 == shot.frames {
+                last_shot_frame = Some(frame);
+            }
             global_idx += 1;
         }
+        prev_tail_frame = last_shot_frame;
         drop(source);
     }
 
     drop(stdin);
     let output = child.wait_with_output()?;
+    if let Some(tmp) = temp_mix_wav {
+        let _ = std::fs::remove_file(tmp);
+    }
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "ffmpeg cinema encode failed: {}",
@@ -716,6 +1285,21 @@ pub fn render_cutlist_video(
     if let Some(sheet_path) = sheet_out {
         let grid = compose_grid(&sheet_tiles, 4);
         save_rgb_f32(&grid, sheet_path, 90)?;
+    }
+
+    let ffprobe = super::resolve_binary(None, "TOFU_FFPROBE_PATH", "ffprobe")
+        .or_else(|| super::resolve_binary(None, "TOFU_FFPROBE", "ffprobe"));
+    let av_qa = probe_av_qa(
+        ffprobe.as_deref(),
+        out_mp4,
+        expected_duration_s,
+        resolved_audio.is_some(),
+    );
+    if av_qa.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(io::Error::other(format!(
+            "post-render av_qa failed: {}",
+            av_qa
+        )));
     }
 
     Ok(json!({
@@ -729,7 +1313,147 @@ pub fn render_cutlist_video(
         "cut_frames": cutlist.cut_frames(),
         "cut_timestamps_s": cutlist.cut_timestamps_s(),
         "audio_muxed": resolved_audio.is_some(),
+        "audio_qa": audio_qa,
+        "av_qa": av_qa,
+        "subtitle_vtt_path": companion_vtt.map(|p| p.to_string_lossy().into_owned()),
+        "subtitles_burned": cutlist.burn_subtitles && resolved_sub.is_some(),
+        "typography_engine": overlays.engine,
         "sheet_path": sheet_out.map(|p| p.to_string_lossy().into_owned()),
+    }))
+}
+
+/// Fast-path audio/subtitle muxing onto an existing MP4 without re-rendering video frames
+/// (copies video stream when `burn_subtitles` is false). Mixes `narration_path` + `bgm_path`
+/// in pure Rust with automatic broadcast sidechain ducking when both are supplied.
+#[allow(clippy::too_many_arguments)]
+pub fn mux_av_video(
+    ffmpeg: &Path,
+    ffprobe: Option<&Path>,
+    video_path: &Path,
+    audio_path: Option<&Path>,
+    narration_path: Option<&Path>,
+    bgm_path: Option<&Path>,
+    bgm_gain_db: f32,
+    duck_bgm_db: f32,
+    subtitle_path: Option<&Path>,
+    burn_subtitles: bool,
+    out_mp4: &Path,
+    base_dir: &Path,
+) -> io::Result<Value> {
+    if !video_path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("video_path not found: {}", video_path.display()),
+        ));
+    }
+    if let Some(parent) = out_mp4.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let initial_probe = probe_av_qa(ffprobe, video_path, 0.0, false);
+    let video_dur = initial_probe
+        .get("video_duration_s")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+
+    let mut temp_mix: Option<std::path::PathBuf> = None;
+    let mut audio_qa: Option<Value> = None;
+
+    let effective_audio = if let Some(ap) = audio_path {
+        if let Ok(loaded) = load_audio_file(ap, Some(ffmpeg), Some(48000)) {
+            audio_qa = Some(compute_audio_qa(&loaded, &[], None));
+        }
+        Some(ap.to_path_buf())
+    } else if narration_path.is_some() || bgm_path.is_some() {
+        let mix_path = out_mp4.with_extension("mux_mix.tmp.wav");
+        let mix_receipt = mix_narration_with_bgm(
+            narration_path,
+            bgm_path,
+            video_dur.max(0.5),
+            bgm_gain_db,
+            duck_bgm_db,
+            &mix_path,
+            base_dir,
+            Some(ffmpeg),
+        )?;
+        audio_qa = mix_receipt.get("audio_qa").cloned();
+        temp_mix = Some(mix_path.clone());
+        Some(mix_path)
+    } else {
+        None
+    };
+
+    let companion_vtt = match subtitle_path {
+        Some(sp) if sp.is_file() => publish_companion_vtt(sp, out_mp4).ok(),
+        _ => None,
+    };
+
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-y", "-v", "error", "-i"]).arg(video_path);
+    if let Some(ap) = &effective_audio {
+        cmd.args(["-i"]).arg(ap);
+    }
+    if burn_subtitles {
+        if let Some(sp) = subtitle_path.filter(|p| p.is_file()) {
+            let escaped = escape_ffmpeg_filter_path(sp);
+            cmd.args([
+                "-vf",
+                &format!("subtitles='{escaped}'"),
+                "-c:v",
+                "libx264",
+                "-crf",
+                "18",
+                "-pix_fmt",
+                "yuv420p",
+            ]);
+        } else {
+            cmd.args(["-c:v", "copy"]);
+        }
+    } else {
+        cmd.args(["-c:v", "copy"]);
+    }
+
+    cmd.args(["-map", "0:v:0"]);
+    if effective_audio.is_some() {
+        cmd.args(["-map", "1:a:0"]);
+        if video_dur > 0.2 {
+            let fade_dur = 0.20f64.min(video_dur * 0.2);
+            let fade_st = (video_dur - fade_dur).max(0.0);
+            let af = format!("apad,afade=t=out:st={fade_st:.3}:d={fade_dur:.3}");
+            cmd.args(["-af", &af, "-t", &format!("{video_dur:.4}")]);
+        }
+        cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+    } else {
+        cmd.args(["-map", "0:a?", "-c:a", "copy"]);
+    }
+    cmd.args(["-movflags", "+faststart"]).arg(out_mp4);
+
+    let out = cmd.output()?;
+    if let Some(tmp) = temp_mix {
+        let _ = std::fs::remove_file(tmp);
+    }
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "ffmpeg cinema_mux_av failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+
+    let av_qa = probe_av_qa(ffprobe, out_mp4, video_dur, effective_audio.is_some());
+    if av_qa.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(io::Error::other(format!(
+            "cinema_mux_av av_qa failed: {av_qa}"
+        )));
+    }
+
+    Ok(json!({
+        "ok": true,
+        "output_path": out_mp4.to_string_lossy(),
+        "audio_muxed": effective_audio.is_some(),
+        "audio_qa": audio_qa,
+        "av_qa": av_qa,
+        "subtitle_vtt_path": companion_vtt.map(|p| p.to_string_lossy().into_owned()),
+        "subtitles_burned": burn_subtitles && subtitle_path.is_some(),
     }))
 }
 

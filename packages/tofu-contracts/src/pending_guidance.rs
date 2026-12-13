@@ -174,3 +174,152 @@ impl PendingGuidanceWitness {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_witness() -> PendingGuidanceWitness {
+        PendingGuidanceWitness {
+            guidance_id: "hg_op-1".into(),
+            tool_call_id: "call-1".into(),
+            operation_id: "op-1".into(),
+            arguments: json!({"question": "  Proceed with deploy?  "}).to_string(),
+            assistant_content: "Asking the user".into(),
+            question: "Proceed with deploy?".into(),
+        }
+    }
+
+    #[test]
+    fn requested_answer_and_unanswered_guidance_enforce_attended_and_unattended_shapes() {
+        // Attended accepts exact single key {"response": non-blank}.
+        assert_eq!(
+            requested_answer(&json!({"response": "Yes"}), true),
+            Some("Yes")
+        );
+        assert_eq!(requested_answer(&json!({"response": "   "}), true), None);
+        assert_eq!(
+            requested_answer(&json!({"response": "Yes", "guidanceId": "hg_1"}), true),
+            None
+        );
+
+        // Unattended requires guidanceId and allows non-empty response.
+        assert_eq!(
+            requested_answer(&json!({"response": "Yes", "guidanceId": "hg_1"}), false),
+            Some("Yes")
+        );
+        assert_eq!(requested_answer(&json!({"response": "Yes"}), false), None);
+        assert_eq!(
+            requested_answer(&json!({"response": "Yes", "guidanceId": ""}), false),
+            None
+        );
+
+        assert!(has_unanswered_guidance(&json!({
+            "toolRounds": [{"toolName": "ask_human", "status": "awaiting_human", "toolContent": null}]
+        })));
+        assert!(!has_unanswered_guidance(&json!({
+            "toolRounds": [{"toolName": "ask_human", "status": "awaiting_human", "toolContent": "answered"}]
+        })));
+        assert!(!has_unanswered_guidance(&json!({
+            "toolRounds": [{"toolName": "shell", "status": "awaiting_human", "toolContent": null}]
+        })));
+    }
+
+    #[test]
+    fn witness_validation_checkpoint_extraction_paid_round_and_anchor() {
+        let w = sample_witness();
+        assert!(w.is_valid());
+
+        // Mismatched guidance_id prefix or non-free_text response_type rejected.
+        assert!(!PendingGuidanceWitness {
+            guidance_id: "hg_wrong".into(),
+            ..w.clone()
+        }
+        .is_valid());
+        assert!(!PendingGuidanceWitness {
+            arguments: json!({"question": "Proceed with deploy?", "response_type": "choice"})
+                .to_string(),
+            ..w.clone()
+        }
+        .is_valid());
+
+        let receipt = json!({
+            "resumeWitness": {
+                "toolRoundCount": 0,
+                PENDING_GUIDANCE_KEY: w,
+            }
+        });
+        assert_eq!(
+            PendingGuidanceWitness::from_checkpoint(&receipt),
+            Some(w.clone())
+        );
+        assert_eq!(
+            PendingGuidanceWitness::from_checkpoint(&json!({
+                "resumeWitness": {"toolRoundCount": 1, PENDING_GUIDANCE_KEY: w}
+            })),
+            None
+        );
+
+        // Full ordered round-1 event sequence proves paid_round; missing/reordered steps fail.
+        let events = vec![
+            json!({"type": "round_start", "roundNum": 1}),
+            json!({"type": "text_delta", "text": "ignored non-source event"}),
+            json!({
+                "type": "round_usage",
+                "roundNum": 1,
+                "tag": "R1",
+                "model": "gpt-5",
+                "tokensIn": 100,
+                "tokensOut": 20,
+                "usage": {"estimated_cost_usd": 0.002}
+            }),
+            json!({"type": "tool_start", "roundNum": 1, "toolName": "ask_human", "query": w.arguments}),
+            json!({
+                "type": "tool_effect",
+                "toolCallId": "call-1",
+                "toolName": "ask_human",
+                "executionEffect": {"state": "entered", "operationId": "op-1"}
+            }),
+            json!({
+                "type": "human_guidance_request",
+                "roundNum": 1,
+                "toolCallId": "call-1",
+                "guidanceId": "hg_op-1",
+                "responseType": "free_text",
+                "question": "Proceed with deploy?"
+            }),
+        ];
+        let paid = w
+            .paid_round(&events)
+            .expect("complete sequence yields paid usage");
+        assert_eq!(paid["model"], "gpt-5");
+
+        // Incomplete (without human_guidance_request) or unexpected retry_reset returns None.
+        assert_eq!(w.paid_round(&events[..events.len() - 1]), None);
+        let mut with_retry = events;
+        with_retry.push(json!({"type": "retry_reset"}));
+        assert_eq!(w.paid_round(&with_retry), None);
+
+        // Anchor matches exact single awaiting_human tool round.
+        let projection = json!({
+            "toolRounds": [{
+                "status": "awaiting_human",
+                "roundNum": 1,
+                "toolName": "ask_human",
+                "guidanceId": "hg_op-1",
+                "toolCallId": "call-1",
+                "guidanceType": "free_text",
+                "guidanceQuestion": "Proceed with deploy?",
+                "toolContent": null,
+                "guidanceAnswerCommandId": null,
+            }]
+        });
+        let anchor = w.anchor(&projection).expect("anchor builds");
+        assert_eq!(anchor["type"], "human_guidance");
+        assert_eq!(anchor["guidanceId"], "hg_op-1");
+
+        let mut answered = projection;
+        answered["toolRounds"][0]["guidanceAnswerCommandId"] = json!("cmd-ans");
+        assert_eq!(w.anchor(&answered), None);
+    }
+}

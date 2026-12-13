@@ -267,7 +267,23 @@ function mount(surface: Surface, signal: AbortSignal): void {
   const planCount = byId('oauthPlanCount');
   const filterEmpty = byId('oauthFilterEmpty');
 
+  function sortConnectedFirst(container: HTMLElement) {
+    const tiles = [...container.querySelectorAll<HTMLButtonElement>(':scope > .oauth-subscription-tile')];
+    if (tiles.length < 2) return;
+    tiles.forEach((btn, idx) => {
+      if (!btn.dataset.subOrder) btn.dataset.subOrder = String(idx);
+    });
+    const sorted = [...tiles].sort((a, b) => {
+      const diff = Number(isTileConnected(b)) - Number(isTileConnected(a));
+      return diff !== 0 ? diff : Number(a.dataset.subOrder) - Number(b.dataset.subOrder);
+    });
+    const changed = sorted.some((btn, idx) => btn !== tiles[idx]);
+    if (changed) container.append(...sorted);
+  }
+
   function applyFilterAndCounts() {
+    sortConnectedFirst(signInTiles);
+    sortConnectedFirst(planTiles);
     const signInButtons = [...signInTiles.querySelectorAll<HTMLButtonElement>('.oauth-subscription-tile')];
     const planButtons = [...planTiles.querySelectorAll<HTMLButtonElement>('.oauth-subscription-tile')];
 

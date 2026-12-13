@@ -331,3 +331,97 @@ pub fn assemble_report(boundaries: &[Value]) -> Value {
         "limitations": "Sampled DOM/SVG identity, geometry and seek repeatability only. Not an artistic score, occlusion/mask proof, or a check of undeclared cuts. Inspect the contact sheets and watch the rendered film.",
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_continuity_plan_checks_contiguity_handoffs_and_cut_carrier_exclusivity() {
+        let good = json!({
+            "version": CONTINUITY_VERSION,
+            "duration_s": 6.0,
+            "beats": [
+                {"id": "b1", "purpose": "Open", "start_s": 0.0, "end_s": 3.0},
+                {"id": "b2", "purpose": "Morph", "start_s": 3.0, "end_s": 6.0, "handoff": {"kind": "transform", "carrier_id": "hero-card", "reason": "Keep focal object"}}
+            ]
+        });
+        assert!(validate_continuity_plan(&good).is_empty());
+
+        let bad = json!({
+            "version": "old",
+            "duration_s": 6.0,
+            "beats": [
+                {"id": "b1", "purpose": "Open", "start_s": 0.0, "end_s": 2.0, "handoff": {"kind": "cut", "reason": "bad"}},
+                {"id": "b1", "purpose": "", "start_s": 2.5, "end_s": 5.0, "handoff": {"kind": "cut", "carrier_id": "hero", "reason": "illegal carrier"}}
+            ]
+        });
+        let errs = validate_continuity_plan(&bad).join("\n");
+        assert!(
+            errs.contains("version must be motion-continuity-v1"),
+            "{errs}"
+        );
+        assert!(
+            errs.contains("opening beat cannot have a handoff"),
+            "{errs}"
+        );
+        assert!(errs.contains("duplicate beat id b1"), "{errs}");
+        assert!(errs.contains("beats must be contiguous from t=0"), "{errs}");
+        assert!(errs.contains("a cut must not claim a carrier"), "{errs}");
+        assert!(
+            errs.contains("beats must cover the exact declared duration_s"),
+            "{errs}"
+        );
+    }
+
+    #[test]
+    fn boundary_errors_and_assemble_report_detect_jumps_identity_loss_and_seek_drift() {
+        let sample = |id: i64, x: f64, digest: &str| {
+            json!({
+                "identity": id,
+                "visible": true,
+                "opacity": 1.0,
+                "x": x,
+                "y": 500.0,
+                "width": 200.0,
+                "height": 200.0,
+                "area_ratio": 0.08,
+                "frame_width": 1000.0,
+                "frame_height": 1000.0,
+                "pixel_digest": digest
+            })
+        };
+
+        // Smooth transform across boundary passes cleanly.
+        let smooth = vec![
+            sample(1, 300.0, "a"),
+            sample(1, 380.0, "b"),
+            sample(1, 400.0, "c"),
+            sample(1, 420.0, "d"),
+            sample(1, 500.0, "e"),
+            sample(1, 300.0, "a"),
+            sample(1, 500.0, "e"),
+        ];
+        assert!(boundary_errors(&smooth, "transform").is_empty());
+
+        // Identity replacement + boundary jump + reverse-seek mismatch all flagged.
+        let broken = vec![
+            sample(1, 300.0, "a"),
+            sample(1, 300.0, "b"),
+            sample(2, 700.0, "c"),
+            sample(2, 700.0, "d"),
+            sample(2, 700.0, "e"),
+            sample(1, 300.0, "DIFFERENT"),
+            sample(2, 700.0, "e"),
+        ];
+        let errs = boundary_errors(&broken, "transform").join("\n");
+        assert!(errs.contains("carrier DOM identity was replaced"), "{errs}");
+        assert!(errs.contains("carrier jumps at the boundary"), "{errs}");
+        assert!(errs.contains("reverse seek changed pixels"), "{errs}");
+
+        // Cuts-only report fails continuity check.
+        let cuts_only = assemble_report(&[json!({"beat_id": "b2", "kind": "cut", "errors": []})]);
+        assert_eq!(cuts_only["ok"], json!(false));
+        assert_eq!(cuts_only["status"], json!("failed"));
+    }
+}

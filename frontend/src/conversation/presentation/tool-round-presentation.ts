@@ -108,6 +108,8 @@ export const MOTION_TOOL_PRESENTATION_NAMES: readonly string[] = Object.freeze([
   'slides_render',
   'slides_create',
   'slides_qa',
+  'slides_import',
+  'slides_to_video',
   'edit_slides',
   'edit_video',
   'patch_slides',
@@ -122,6 +124,7 @@ export const MOTION_TOOL_PRESENTATION_NAMES: readonly string[] = Object.freeze([
   'cinema_check_clip',
   'cinema_retime_clip',
   'cinema_render_cutlist',
+  'cinema_mux_av',
   'cinema_compare_versions',
   'cinema_audio_analyze',
   'cinema_score_render',
@@ -131,6 +134,7 @@ export const MOTION_TOOL_PRESENTATION_NAMES: readonly string[] = Object.freeze([
   'generate_image',
   'generate_video',
   'generate_audio_stem',
+  'generate_speech',
 ]);
 
 const PROJECT_TOOLS = new Set(PROJECT_TOOL_PRESENTATION_NAMES);
@@ -173,6 +177,8 @@ const EXPLICIT_TOOL_ROUND_DISPLAYS: Readonly<Record<string, ToolRoundDisplay>> =
     desktop_type: frozenDisplay('Desktop', '#94a3b8', 'keyboard'),
     desktop_screenshot: frozenDisplay('Desktop', '#94a3b8'),
     generate_image: frozenDisplay('Image', '#e879f9'),
+    generate_speech: frozenDisplay('Voiceover', '#a78bfa'),
+    cinema_mux_av: frozenDisplay('A/V Mux', '#f472b6'),
     ask_human: frozenDisplay('Guidance', '#a5b4fc'),
     produce_video: frozenDisplay('Video', '#f472b6'),
     produce_report: frozenDisplay('Report', '#f472b6'),
@@ -182,6 +188,8 @@ const EXPLICIT_TOOL_ROUND_DISPLAYS: Readonly<Record<string, ToolRoundDisplay>> =
     slides_render: frozenDisplay('Slides', '#38bdf8'),
     slides_create: frozenDisplay('Slides', '#38bdf8'),
     slides_qa: frozenDisplay('Slides QA', '#38bdf8'),
+    slides_import: frozenDisplay('Inspect PPTX', '#38bdf8'),
+    slides_to_video: frozenDisplay('Narrated Deck', '#f472b6'),
     edit_slides: frozenDisplay('Edit Slide', '#38bdf8'),
     edit_video: frozenDisplay('Edit Scene', '#f472b6'),
     patch_slides: frozenDisplay('Patch Slide', '#38bdf8'),
@@ -284,6 +292,7 @@ const MOTION_ICON_KEYS: Readonly<Record<string, string>> = Object.freeze({
   slides_render: 'mv_report',
   slides_create: 'mv_report',
   slides_qa: 'mv_check',
+  slides_to_video: 'mv_render',
   edit_slides: 'mv_report',
   edit_video: 'mv_render',
   patch_slides: 'mv_report',
@@ -307,6 +316,8 @@ const MOTION_ICON_KEYS: Readonly<Record<string, string>> = Object.freeze({
   generate_image: 'mv_render',
   generate_video: 'mv_render',
   generate_audio_stem: 'mv_narrate',
+  generate_speech: 'mv_narrate',
+  cinema_mux_av: 'mv_mux',
 });
 
 export function plainToolStatus(value: unknown, fallback?: unknown): string {

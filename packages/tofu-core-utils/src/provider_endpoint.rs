@@ -12,3 +12,32 @@ pub fn openai_chat(base_url: &str) -> String {
         format!("{prefix}/chat/completions{suffix}")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openai_chat_appends_endpoint_preserving_query_fragment_and_idempotence() {
+        assert_eq!(
+            openai_chat("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            openai_chat("https://api.openai.com/v1///"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            openai_chat("https://example.azure.com/openai/deployments/d1?api-version=2024-06-01"),
+            "https://example.azure.com/openai/deployments/d1/chat/completions?api-version=2024-06-01"
+        );
+        assert_eq!(
+            openai_chat("https://proxy.local/v1/#frag"),
+            "https://proxy.local/v1/chat/completions#frag"
+        );
+        assert_eq!(
+            openai_chat("https://api.openai.com/v1/chat/completions?api-version=1"),
+            "https://api.openai.com/v1/chat/completions?api-version=1"
+        );
+    }
+}

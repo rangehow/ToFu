@@ -1089,7 +1089,10 @@ mod tests {
         .unwrap();
         assert_eq!(res["retired"], 2);
         assert_eq!(res["candidates"][0]["tenant_id"], "");
-        assert!(validate_boot_retirement(&json!({"retired": true})).is_err());
+        assert_eq!(
+            validate_boot_retirement(&json!({"retired": true})),
+            Err("Malformed orchestration startup recovery result".to_string())
+        );
     }
 
     #[test]

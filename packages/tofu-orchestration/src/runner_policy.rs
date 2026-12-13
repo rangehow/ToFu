@@ -592,9 +592,19 @@ mod tests {
 
     #[test]
     fn runner_config_and_route_planning() {
-        assert!(validate_runner_config("handoff", "role_tier", "").is_ok());
-        assert!(validate_runner_config("bad", "role_tier", "").is_err());
-        assert!(validate_runner_config("handoff", "selected", "").is_err());
+        assert_eq!(validate_runner_config("handoff", "role_tier", ""), Ok(()));
+        assert_eq!(
+            validate_runner_config("bad", "role_tier", ""),
+            Err("unsupported worker context policy: 'bad'".to_string())
+        );
+        assert_eq!(
+            validate_runner_config("handoff", "unknown_routing", ""),
+            Err("unsupported orchestration model routing policy: 'unknown_routing'".to_string())
+        );
+        assert_eq!(
+            validate_runner_config("handoff", "selected", ""),
+            Err("selected-model orchestration requires a model".to_string())
+        );
         let r = plan_model_route(
             &json!({"id": "w", "role": "worker", "params": {"tier": "heavy"}}),
             "gpt-5",

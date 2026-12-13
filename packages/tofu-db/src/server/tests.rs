@@ -429,7 +429,15 @@ fn validation_fence_names_its_literal_while_other_invalid_input_stays_opaque() {
     );
     assert_eq!(
         opaque.error_message.as_deref(),
-        Some("database_protocol_error")
+        Some("turn.event.record: invalid payload")
+    );
+    assert!(
+        !opaque
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("private user-body"),
+        "opaque invalid-input refusal must never echo request bytes"
     );
 }
 

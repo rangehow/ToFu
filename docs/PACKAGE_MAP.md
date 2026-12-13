@@ -75,10 +75,10 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-core-rs` | `call_ids`, `canonical`, `engine`, `engine_cli`, `family`, `pyjson`, `reasoning`, `round`, … |
 | `tofu-core-utils` | `artifacts`, `cost_engine`, `cost_experiments`, `design_sys`, `error`, `experiments`, `git_checkpoint`, `json_store`, … |
 | `tofu-db` | `at_rest`, `authority`, `authority_gc`, `authority_gc_online`, `authority_watch`, `verify`, `background_pack`, `backup`, … |
-| `tofu-front-host` | `auth`, `auth_mode`, `authz`, `conversation_sse`, `credential`, `desktop_domain`, `licensing`, `llm_wire`, … |
+| `tofu-front-host` | `auth`, `auth_mode`, `authz`, `conversation_sse`, `credential`, `desktop_domain`, `frontend_bundle`, `licensing`, … |
 | `tofu-harness-index` | `bm25`, `cache`, `hybrid`, `kv`, `tokenizer`, `vector` |
 | `tofu-knowledge-studio` | `daily_report`, `error`, `knowledge`, `skills`, `util`, `zip_util` |
-| `tofu-manager` | `certification`, `child`, `datapaths`, `envpolicy`, `execution_plan`, `fingerprint`, `flock`, `front_door`, … |
+| `tofu-manager` | `certification`, `child`, `datapaths`, `deploy_receipt`, `engine_control`, `envpolicy`, `execution_plan`, `fingerprint`, … |
 | `tofu-mcp` | `bridge`, `browser_credentials`, `callback`, `coerce`, `connector_guidance`, `errors`, `health_probe`, `host`, … |
 | `tofu-media-studio` | `common`, `motion`, `slides` |
 | `tofu-memory` | `contracts`, `frontmatter`, `fs_util`, `project_memory`, `redact`, `storage`, `working_facts` |

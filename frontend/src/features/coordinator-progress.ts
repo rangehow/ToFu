@@ -156,8 +156,8 @@ export interface CoordinatorProgressPorts {
   finishedOpen: boolean;
   toggle(open: boolean): void;
   toggleFinished(open: boolean): void;
-  /** Owner control kept attached at the start of the footer for the card's lifetime. */
-  footer?: HTMLElement;
+  /** Owner control(s) kept attached at the start of the footer for the card's lifetime. */
+  footer?: HTMLElement | readonly HTMLElement[];
   now?(): number;
 }
 
@@ -430,7 +430,10 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
   const commandSlot = document.createElement('span');
   commandSlot.className = 'coordinator-progress-command-slot';
   commands.append(originalToggle, commandSlot);
-  if (ports.footer) actions.append(ports.footer);
+  if (ports.footer) {
+    const footerNodes = Array.isArray(ports.footer) ? ports.footer : [ports.footer];
+    actions.append(...footerNodes);
+  }
   actions.append(commands);
   body.append(content, actions);
   card.append(head, body);

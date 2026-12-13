@@ -17,17 +17,19 @@
 //!   automatically running `tofu-db::lib`'s `fastpath::` tests on the caller's
 //!   real-disk `$TMPDIR` because native fastpath rejects `tmpfs` by design).
 
-use std::collections::{BTreeMap, HashSet};
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 static RAM_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const TIMINGS_CACHE_FILE: &str = ".tofu-test-timings.json";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TestBinary {
@@ -81,6 +83,316 @@ impl Drop for RamTempDir {
     }
 }
 
+struct ScheduledJob {
+    estimated_ms: u64,
+    seq: usize,
+    invocation: TestInvocation,
+    ram_sub: Option<PathBuf>,
+    bin_env: BTreeMap<String, PathBuf>,
+    cert_env: Option<PathBuf>,
+}
+
+impl PartialEq for ScheduledJob {
+    fn eq(&self, other: &Self) -> bool {
+        self.estimated_ms == other.estimated_ms && self.seq == other.seq
+    }
+}
+
+impl Eq for ScheduledJob {}
+
+impl PartialOrd for ScheduledJob {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScheduledJob {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        // Longest-Processing-Time-first (LPT) priority; break ties FIFO.
+        self.estimated_ms
+            .cmp(&other.estimated_ms)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+struct SchedulerState {
+    ready: BinaryHeap<ScheduledJob>,
+    free_slots: usize,
+    closed: bool,
+    outcomes: Vec<BinaryOutcome>,
+}
+
+struct ThreadScheduler {
+    hw_threads: usize,
+    auto_test_threads: bool,
+    state: Mutex<SchedulerState>,
+    wake: Condvar,
+}
+
+impl ThreadScheduler {
+    fn new(hw_threads: usize, auto_test_threads: bool) -> Self {
+        let hw_threads = hw_threads.max(1);
+        Self {
+            hw_threads,
+            auto_test_threads,
+            state: Mutex::new(SchedulerState {
+                ready: BinaryHeap::new(),
+                free_slots: hw_threads,
+                closed: false,
+                outcomes: Vec::new(),
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn enqueue(&self, job: ScheduledJob) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.ready.push(job);
+        self.wake.notify_one();
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        self.wake.notify_all();
+    }
+
+    fn next_job(&self) -> Option<(ScheduledJob, usize)> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(top) = state.ready.peek() {
+                if state.free_slots > 0 {
+                    let _ = top;
+                    let job = state.ready.pop().expect("peeked ready job");
+                    let alloc = if self.auto_test_threads {
+                        compute_thread_allocation(
+                            self.hw_threads,
+                            state.free_slots,
+                            state.ready.len(),
+                        )
+                    } else {
+                        1
+                    };
+                    state.free_slots = state.free_slots.saturating_sub(alloc);
+                    return Some((job, alloc));
+                }
+            } else if state.closed {
+                return None;
+            }
+            state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn finish_job(&self, alloc: usize, outcome: BinaryOutcome) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.free_slots = (state.free_slots + alloc).min(self.hw_threads);
+        state.outcomes.push(outcome);
+        self.wake.notify_all();
+    }
+
+    fn take_outcomes(&self) -> Vec<BinaryOutcome> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut state.outcomes)
+    }
+}
+
+/// Partition available hardware threads across currently queued test binaries so
+/// many concurrent binaries never oversubscribe libtest threads while tail
+/// binaries expand automatically to saturate idle cores.
+pub(crate) fn compute_thread_allocation(
+    hw_threads: usize,
+    free_slots: usize,
+    waiting_others: usize,
+) -> usize {
+    let hw = hw_threads.max(1);
+    let free = free_slots.max(1);
+    let demand = 1usize.saturating_add(waiting_others);
+    (hw / demand).max(1).min(free)
+}
+
+fn caller_sets_test_threads(test_args: &[String]) -> bool {
+    if std::env::var_os("RUST_TEST_THREADS").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    test_args
+        .iter()
+        .any(|arg| arg == "--test-threads" || arg.starts_with("--test-threads="))
+}
+
+#[derive(Default)]
+struct PackageBinReadiness {
+    /// Required `[[bin]]` target names per package manifest directory.
+    required_by_dir: HashMap<PathBuf, HashSet<String>>,
+    produced_bins: HashSet<String>,
+    waiting_by_dir: HashMap<PathBuf, Vec<TestBinary>>,
+    metadata_loaded: bool,
+}
+
+impl PackageBinReadiness {
+    fn from_map(required_by_dir: HashMap<PathBuf, HashSet<String>>) -> Self {
+        Self {
+            required_by_dir,
+            produced_bins: HashSet::new(),
+            waiting_by_dir: HashMap::new(),
+            metadata_loaded: true,
+        }
+    }
+
+    fn is_ready(&self, manifest_dir: &Path) -> bool {
+        if !self.metadata_loaded {
+            return false;
+        }
+        let key = normalize_manifest_dir(manifest_dir);
+        let Some(required) = self
+            .required_by_dir
+            .get(&key)
+            .or_else(|| self.required_by_dir.get(manifest_dir))
+        else {
+            return false;
+        };
+        required.iter().all(|bin| self.produced_bins.contains(bin))
+    }
+
+    fn record_bin(&mut self, bin_name: &str) -> Vec<TestBinary> {
+        self.produced_bins.insert(bin_name.to_owned());
+        if !self.metadata_loaded || self.waiting_by_dir.is_empty() {
+            return Vec::new();
+        }
+        let ready_dirs: Vec<PathBuf> = self
+            .waiting_by_dir
+            .keys()
+            .filter(|dir| self.is_ready(dir))
+            .cloned()
+            .collect();
+        let mut released = Vec::new();
+        for dir in ready_dirs {
+            if let Some(items) = self.waiting_by_dir.remove(&dir) {
+                released.extend(items);
+            }
+        }
+        released
+    }
+
+    fn defer(&mut self, binary: TestBinary) {
+        self.waiting_by_dir
+            .entry(normalize_manifest_dir(&binary.manifest_dir))
+            .or_default()
+            .push(binary);
+    }
+
+    fn drain_remaining(&mut self) -> Vec<TestBinary> {
+        let mut out = Vec::new();
+        for (_, items) in self.waiting_by_dir.drain() {
+            out.extend(items);
+        }
+        out
+    }
+}
+
+fn normalize_manifest_dir(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn load_package_bins(root: &Path, cargo: &std::ffi::OsStr) -> PackageBinReadiness {
+    let output = Command::new(cargo)
+        .current_dir(root)
+        .args([
+            "metadata",
+            "--locked",
+            "--offline",
+            "--no-deps",
+            "--format-version",
+            "1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(out) = output else {
+        return PackageBinReadiness::default();
+    };
+    if !out.status.success() {
+        return PackageBinReadiness::default();
+    }
+    let Ok(doc) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return PackageBinReadiness::default();
+    };
+    let Some(packages) = doc.get("packages").and_then(Value::as_array) else {
+        return PackageBinReadiness::default();
+    };
+    let mut map = HashMap::new();
+    for pkg in packages {
+        let Some(manifest_path) = pkg.get("manifest_path").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(dir) = Path::new(manifest_path).parent() else {
+            continue;
+        };
+        let mut bins = HashSet::new();
+        if let Some(targets) = pkg.get("targets").and_then(Value::as_array) {
+            for target in targets {
+                let is_bin = target
+                    .get("kind")
+                    .and_then(Value::as_array)
+                    .is_some_and(|kinds| kinds.iter().any(|k| k.as_str() == Some("bin")));
+                if is_bin {
+                    if let Some(name) = target.get("name").and_then(Value::as_str) {
+                        bins.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+        map.insert(normalize_manifest_dir(dir), bins);
+    }
+    PackageBinReadiness::from_map(map)
+}
+
+fn timings_cache_path(root: &Path) -> PathBuf {
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target"));
+    target_dir.join(TIMINGS_CACHE_FILE)
+}
+
+fn load_timings_cache(path: &Path) -> HashMap<String, u64> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return HashMap::new();
+    };
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
+        return HashMap::new();
+    };
+    map.into_iter()
+        .filter_map(|(k, v)| v.as_u64().map(|ms| (k, ms)))
+        .collect()
+}
+
+fn save_timings_cache(path: &Path, existing: &HashMap<String, u64>, outcomes: &[BinaryOutcome]) {
+    let mut merged: BTreeMap<String, Value> = existing
+        .iter()
+        .map(|(k, &v)| (k.clone(), Value::from(v)))
+        .collect();
+    for outcome in outcomes {
+        let ms = outcome.elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
+        merged.insert(outcome.label.clone(), Value::from(ms.max(1)));
+    }
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let tmp = parent.join(format!("{TIMINGS_CACHE_FILE}.tmp-{}", std::process::id()));
+    let Ok(bytes) = serde_json::to_vec(&Value::Object(merged.into_iter().collect())) else {
+        return;
+    };
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
     let parsed = parse_cli_args(args)?;
     if parsed.help {
@@ -88,7 +400,8 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
             "usage: tofu-xtask test-parallel [--with-server-test-authority] \
              [cargo test args...] [--then <cargo test args...>] [-- <libtest args...>]\n\
              Streams test binaries from `cargo test --locked --offline --no-run` and runs\n\
-             every produced test executable concurrently with --no-fail-fast reporting."
+             every produced test executable concurrently with hardware-sized thread budgets,\n\
+             LPT scheduling, per-crate integration streaming, and --no-fail-fast reporting."
         );
         return Ok(ExitCode::SUCCESS);
     }
@@ -97,6 +410,13 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
     let ram_tmp = create_ram_temp_dir();
     let started = Instant::now();
     let output_lock = Mutex::new(());
+    let hw_threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    let auto_test_threads = !caller_sets_test_threads(&parsed.test_args);
+    let cache_path = timings_cache_path(root);
+    let prior_timings = load_timings_cache(&cache_path);
+    let mut readiness = load_package_bins(root, &cargo);
     let mut cert_bin = std::env::var_os("TOFUDB_CERTIFICATION_BIN")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
@@ -105,9 +425,75 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
     let mut invocation_seq = 0usize;
     let mut build_failure: Option<ExitCode> = None;
 
+    let scheduler = ThreadScheduler::new(hw_threads, auto_test_threads);
+    let mut workers_spawned = 0usize;
+
     let outcomes: Vec<BinaryOutcome> =
         std::thread::scope(|scope| -> Result<Vec<BinaryOutcome>, String> {
-            let mut handles = Vec::new();
+            let mut worker_handles = Vec::new();
+            let scheduler_ref = &scheduler;
+            let test_args_ref = parsed.test_args.as_slice();
+            let output_lock_ref = &output_lock;
+
+            let mut ensure_worker = |desired: usize| {
+                while workers_spawned < desired.min(hw_threads) {
+                    workers_spawned += 1;
+                    worker_handles.push(scope.spawn(move || {
+                        while let Some((job, alloc)) = scheduler_ref.next_job() {
+                            let injected_threads = scheduler_ref.auto_test_threads.then_some(alloc);
+                            let outcome = execute_invocation(
+                                &job.invocation,
+                                test_args_ref,
+                                injected_threads,
+                                &job.bin_env,
+                                job.cert_env.as_deref(),
+                                job.ram_sub.as_deref(),
+                                output_lock_ref,
+                            );
+                            scheduler_ref.finish_job(alloc, outcome);
+                        }
+                    }));
+                }
+            };
+
+            let mut enqueue_binary =
+                |binary: &TestBinary,
+                 bin_exes: &BTreeMap<String, PathBuf>,
+                 cert_bin: Option<&Path>| {
+                    let invocations = plan_invocations(
+                        binary,
+                        test_args_ref,
+                        ram_tmp.is_some(),
+                        ram_tmp.as_ref().is_some_and(|guard| guard.under_dev),
+                    );
+                    let default_est = if is_lib_kind(&binary.kind) { 0 } else { 1 };
+                    for invocation in invocations {
+                        let seq = invocation_seq;
+                        invocation_seq += 1;
+                        let ram_sub = if invocation.use_ram_tmp {
+                            ram_tmp.as_ref().and_then(|guard| {
+                                let dir = guard.path.join(format!("b{seq}"));
+                                std::fs::create_dir(&dir).ok().map(|()| dir)
+                            })
+                        } else {
+                            None
+                        };
+                        let estimated_ms = prior_timings
+                            .get(&invocation.label)
+                            .copied()
+                            .unwrap_or(default_est);
+                        scheduler_ref.enqueue(ScheduledJob {
+                            estimated_ms,
+                            seq,
+                            invocation,
+                            ram_sub,
+                            bin_env: bin_exes.clone(),
+                            cert_env: cert_bin.map(Path::to_path_buf),
+                        });
+                        ensure_worker(invocation_seq);
+                    }
+                };
+
             for group_args in &parsed.groups {
                 if parsed.with_server_test_authority
                     && cert_bin.is_none()
@@ -137,7 +523,6 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
                     .take()
                     .ok_or_else(|| "cargo test --no-run did not expose stdout pipe".to_owned())?;
                 let reader = BufReader::new(stdout);
-                let mut pending_integration: Vec<TestBinary> = Vec::new();
                 for line_res in reader.lines() {
                     let line = line_res
                         .map_err(|error| format!("reading cargo JSON output failed: {error}"))?;
@@ -152,31 +537,20 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
                             {
                                 cert_bin = Some(executable.clone());
                             }
-                            bin_exes.insert(name, executable);
+                            bin_exes.insert(name.clone(), executable);
+                            for ready_test in readiness.record_bin(&name) {
+                                enqueue_binary(&ready_test, &bin_exes, cert_bin.as_deref());
+                            }
                         }
                         ArtifactEvent::Test(binary) => {
                             if !seen_execs.insert(binary.executable.clone()) {
                                 continue;
                             }
-                            if is_lib_kind(&binary.kind) {
-                                // Library unit tests do not depend on `CARGO_BIN_EXE_*`;
-                                // start them immediately while Cargo links remaining targets.
-                                spawn_binary_invocations(
-                                    scope,
-                                    &binary,
-                                    &parsed.test_args,
-                                    ram_tmp.as_ref(),
-                                    &bin_exes,
-                                    cert_bin.as_deref(),
-                                    &output_lock,
-                                    &mut invocation_seq,
-                                    &mut handles,
-                                );
+                            if is_lib_kind(&binary.kind) || readiness.is_ready(&binary.manifest_dir)
+                            {
+                                enqueue_binary(&binary, &bin_exes, cert_bin.as_deref());
                             } else {
-                                // Integration/bin tests may exec `CARGO_BIN_EXE_*` binaries
-                                // compiled in parallel with the test target; launch them once
-                                // this Cargo group finishes linking all binaries.
-                                pending_integration.push(binary);
+                                readiness.defer(binary);
                             }
                         }
                     }
@@ -193,36 +567,21 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
                     ));
                     break;
                 }
-                for binary in pending_integration {
-                    spawn_binary_invocations(
-                        scope,
-                        &binary,
-                        &parsed.test_args,
-                        ram_tmp.as_ref(),
-                        &bin_exes,
-                        cert_bin.as_deref(),
-                        &output_lock,
-                        &mut invocation_seq,
-                        &mut handles,
-                    );
+                for binary in readiness.drain_remaining() {
+                    enqueue_binary(&binary, &bin_exes, cert_bin.as_deref());
                 }
             }
 
-            let collected = handles
-                .into_iter()
-                .map(|handle| {
-                    handle.join().unwrap_or_else(|_| BinaryOutcome {
-                        label: "<panicked>".into(),
-                        ok: false,
-                        status_code: None,
-                        elapsed: Duration::ZERO,
-                        stdout: Vec::new(),
-                        stderr: b"test-parallel worker thread panicked\n".to_vec(),
-                    })
-                })
-                .collect();
-            Ok(collected)
+            scheduler_ref.close();
+            for handle in worker_handles {
+                let _ = handle.join();
+            }
+            Ok(scheduler_ref.take_outcomes())
         })?;
+
+    if !outcomes.is_empty() {
+        save_timings_cache(&cache_path, &prior_timings, &outcomes);
+    }
 
     if let Some(code) = build_failure {
         return Ok(code);
@@ -266,7 +625,7 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
         None => "disk-tmpdir".to_owned(),
     };
     println!(
-        "test-parallel: {} passed, {} failed across {total} test runs in {:.2}s ({scratch_mode})",
+        "test-parallel: {} passed, {} failed across {total} test runs in {:.2}s ({scratch_mode}, cores={hw_threads})",
         total - failed.len(),
         failed.len(),
         started.elapsed().as_secs_f64()
@@ -275,52 +634,6 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
         Ok(ExitCode::SUCCESS)
     } else {
         Ok(ExitCode::FAILURE)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_binary_invocations<'scope, 'env>(
-    scope: &'scope std::thread::Scope<'scope, 'env>,
-    binary: &TestBinary,
-    test_args: &'env [String],
-    ram_tmp: Option<&RamTempDir>,
-    bin_exes: &BTreeMap<String, PathBuf>,
-    cert_bin: Option<&Path>,
-    output_lock: &'env Mutex<()>,
-    invocation_seq: &mut usize,
-    handles: &mut Vec<std::thread::ScopedJoinHandle<'scope, BinaryOutcome>>,
-) {
-    let invocations = plan_invocations(
-        binary,
-        test_args,
-        ram_tmp.is_some(),
-        ram_tmp.is_some_and(|guard| guard.under_dev),
-    );
-    let bin_snapshot = bin_exes.clone();
-    let cert_snapshot = cert_bin.map(Path::to_path_buf);
-    for invocation in invocations {
-        let seq = *invocation_seq;
-        *invocation_seq += 1;
-        let ram_sub = if invocation.use_ram_tmp {
-            ram_tmp.and_then(|guard| {
-                let dir = guard.path.join(format!("b{seq}"));
-                std::fs::create_dir(&dir).ok().map(|()| dir)
-            })
-        } else {
-            None
-        };
-        let bin_env = bin_snapshot.clone();
-        let cert_env = cert_snapshot.clone();
-        handles.push(scope.spawn(move || {
-            execute_invocation(
-                &invocation,
-                test_args,
-                &bin_env,
-                cert_env.as_deref(),
-                ram_sub.as_deref(),
-                output_lock,
-            )
-        }));
     }
 }
 
@@ -334,6 +647,7 @@ fn is_lib_kind(kind: &str) -> bool {
 fn execute_invocation(
     invocation: &TestInvocation,
     test_args: &[String],
+    injected_test_threads: Option<usize>,
     bin_exes: &BTreeMap<String, PathBuf>,
     cert_bin: Option<&Path>,
     ram_tmpdir: Option<&Path>,
@@ -343,8 +657,11 @@ fn execute_invocation(
     let mut cmd = Command::new(&invocation.executable);
     cmd.current_dir(&invocation.manifest_dir)
         .env("CARGO_MANIFEST_DIR", &invocation.manifest_dir)
-        .args(&invocation.extra_args)
-        .args(test_args)
+        .args(&invocation.extra_args);
+    if let Some(threads) = injected_test_threads {
+        cmd.arg("--test-threads").arg(threads.to_string());
+    }
+    cmd.args(test_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(dir) = ram_tmpdir {
@@ -836,5 +1153,179 @@ mod tests {
             select_ram_tmpfs_root(info, None),
             Some((PathBuf::from("/dev/shm"), true))
         );
+    }
+
+    #[test]
+    fn thread_allocation_balances_parallel_binaries_and_saturates_tail() {
+        // 96 cores with 100 queued binaries: 1 thread each so 96 binaries run at once.
+        assert_eq!(compute_thread_allocation(96, 96, 99), 1);
+        // 96 cores with 4 binaries total (1 current + 3 waiting): 24 threads each.
+        assert_eq!(compute_thread_allocation(96, 96, 3), 24);
+        // Tail binary with 0 waiting and 64 free slots gets all 64 free slots.
+        assert_eq!(compute_thread_allocation(96, 64, 0), 64);
+        // Never returns 0 even on 1-core hosts.
+        assert_eq!(compute_thread_allocation(1, 1, 10), 1);
+    }
+
+    #[test]
+    fn detects_caller_test_threads_flag() {
+        assert!(caller_sets_test_threads(&[
+            "--test-threads".into(),
+            "4".into()
+        ]));
+        assert!(caller_sets_test_threads(&["--test-threads=2".into()]));
+        if std::env::var_os("RUST_TEST_THREADS").is_none() {
+            assert!(!caller_sets_test_threads(&["--nocapture".into()]));
+        }
+    }
+
+    #[test]
+    fn scheduler_dispatches_longest_estimated_jobs_first() {
+        let sched = ThreadScheduler::new(16, true);
+        let mk = |label: &str, est: u64, seq: usize| ScheduledJob {
+            estimated_ms: est,
+            seq,
+            invocation: TestInvocation {
+                label: label.into(),
+                executable: PathBuf::from("/bin/true"),
+                manifest_dir: PathBuf::from("/tmp"),
+                use_ram_tmp: false,
+                extra_args: Vec::new(),
+            },
+            ram_sub: None,
+            bin_env: BTreeMap::new(),
+            cert_env: None,
+        };
+        sched.enqueue(mk("fast", 50, 0));
+        sched.enqueue(mk("slow", 12_000, 1));
+        sched.enqueue(mk("medium", 800, 2));
+        sched.close();
+
+        let (j1, a1) = sched.next_job().unwrap();
+        assert_eq!(j1.invocation.label, "slow");
+        assert_eq!(a1, 5); // 16 / (1 + 2) = 5
+        sched.finish_job(
+            a1,
+            BinaryOutcome {
+                label: j1.invocation.label,
+                ok: true,
+                status_code: Some(0),
+                elapsed: Duration::from_millis(10),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            },
+        );
+
+        let (j2, a2) = sched.next_job().unwrap();
+        assert_eq!(j2.invocation.label, "medium");
+        assert_eq!(a2, 8); // 16 / (1 + 1) = 8
+        sched.finish_job(
+            a2,
+            BinaryOutcome {
+                label: j2.invocation.label,
+                ok: true,
+                status_code: Some(0),
+                elapsed: Duration::from_millis(5),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            },
+        );
+
+        let (j3, a3) = sched.next_job().unwrap();
+        assert_eq!(j3.invocation.label, "fast");
+        assert_eq!(a3, 16); // tail binary gets all 16 cores
+        sched.finish_job(
+            a3,
+            BinaryOutcome {
+                label: j3.invocation.label,
+                ok: true,
+                status_code: Some(0),
+                elapsed: Duration::from_millis(1),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            },
+        );
+        assert!(sched.next_job().is_none());
+        assert_eq!(sched.take_outcomes().len(), 3);
+    }
+
+    #[test]
+    fn package_bin_readiness_streams_lib_only_and_releases_on_bin_link() {
+        let mut required = HashMap::new();
+        let lib_only_dir = PathBuf::from("/repo/packages/tofu-contracts");
+        let bin_pkg_dir = PathBuf::from("/repo/packages/tofu-cli");
+        required.insert(lib_only_dir.clone(), HashSet::new());
+        required.insert(bin_pkg_dir.clone(), HashSet::from(["tofu".to_owned()]));
+        let mut readiness = PackageBinReadiness::from_map(required);
+
+        // Library-only package has zero bin deps -> ready immediately!
+        assert!(readiness.is_ready(&lib_only_dir));
+        // Package with `tofu` bin waits until `tofu` links.
+        assert!(!readiness.is_ready(&bin_pkg_dir));
+        let cli_test = TestBinary {
+            pkg_name: "tofu-cli".into(),
+            kind: "test".into(),
+            label: "tofu-cli::integration (test)".into(),
+            executable: PathBuf::from("/repo/target/debug/deps/integration-1"),
+            manifest_dir: bin_pkg_dir.clone(),
+        };
+        readiness.defer(cli_test.clone());
+        assert!(readiness.record_bin("unrelated-bin").is_empty());
+        let released = readiness.record_bin("tofu");
+        assert_eq!(released, vec![cli_test]);
+        assert!(readiness.is_ready(&bin_pkg_dir));
+        assert!(readiness.drain_remaining().is_empty());
+    }
+
+    #[test]
+    fn timings_cache_persists_and_merges_durations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TIMINGS_CACHE_FILE);
+        assert!(load_timings_cache(&path).is_empty());
+        let existing = HashMap::from([("old::lib".to_owned(), 42u64)]);
+        let outcomes = vec![BinaryOutcome {
+            label: "new::integration (test)".into(),
+            ok: true,
+            status_code: Some(0),
+            elapsed: Duration::from_millis(1234),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }];
+        save_timings_cache(&path, &existing, &outcomes);
+        let reloaded = load_timings_cache(&path);
+        assert_eq!(reloaded.get("old::lib"), Some(&42));
+        assert_eq!(reloaded.get("new::integration (test)"), Some(&1234));
+
+        // Corrupt cache file gracefully degrades to empty map.
+        std::fs::write(&path, b"{corrupt").unwrap();
+        assert!(load_timings_cache(&path).is_empty());
+    }
+
+    #[test]
+    fn help_flag_package_bins_and_unloaded_readiness_work() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        assert_eq!(run(&["--help".into()], root).unwrap(), ExitCode::SUCCESS);
+        assert!(timings_cache_path(root).ends_with(TIMINGS_CACHE_FILE));
+
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let readiness = load_package_bins(root, &cargo);
+        assert!(readiness.is_ready(&root.join("packages/tofu-contracts")));
+        assert!(!readiness.is_ready(&root.join("packages/tofu-project")));
+
+        let mut unloaded = PackageBinReadiness::default();
+        assert!(!unloaded.is_ready(&root.join("packages/tofu-contracts")));
+        let dummy = TestBinary {
+            pkg_name: "tofu-xtask".into(),
+            kind: "test".into(),
+            label: "tofu-xtask::smoke (test)".into(),
+            executable: PathBuf::from("/bin/true"),
+            manifest_dir: root.join("packages/tofu-xtask"),
+        };
+        unloaded.defer(dummy.clone());
+        assert!(unloaded.record_bin("tofu-xtask").is_empty());
+        assert_eq!(unloaded.drain_remaining(), vec![dummy]);
     }
 }

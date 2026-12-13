@@ -423,13 +423,14 @@ impl RestartTriggerObservation {
     ///   inFlightAtStart=0 inFlightAtRelease=0 waitedS=0.1`) next to the engine's
     ///   `runningAtStart=8`.
     /// * **engine unobservable → not quiet.** Fail closed. The front door's
-    ///   `quiet` is a hardcoded constant (`GET /health/quiescence` in
-    ///   `packages/tofu-front-rs/host/src/routes/non_v4.rs` answers
-    ///   `{"quiet":true,"quiescent":true,"in_flight":0}`), so it is not evidence
-    ///   that anything settled. Treating it as evidence is what made every `None`
-    ///   return of [`crate::engine_control::live_attempts`] release the restart at
-    ///   probe 1. The caller's budget bounds the hold, so failing closed costs
-    ///   time, never work.
+    ///   `quiet` is a second opinion about a registry it does not own, and is
+    ///   `null` when it cannot measure (`GET /health/quiescence` now reports
+    ///   `state: "measured"` with the engine's count or `state: "unknown"` with
+    ///   no count at all), so it is not evidence that anything settled.
+    ///   Treating a constant as evidence is what made every `None` return of
+    ///   [`crate::engine_control::live_attempts`] release the restart at probe 1.
+    ///   The caller's budget bounds the hold, so failing closed costs time,
+    ///   never work.
     /// * **no source at all** — the caller reports [`RestartProbe::NotServing`] for a
     ///   worker that is not running, never a guessed zero.
     pub fn combine(front_door: FrontDoorProof, engine: Option<usize>) -> Self {
@@ -1654,9 +1655,11 @@ impl Server {
     /// two of them and must never read the third as a zero:
     ///
     /// * `2xx` with an integer `in_flight` → [`FrontDoorProof::Counted`]. The body's
-    ///   own `quiet`/`quiescent` booleans are not read: the front host answers them
-    ///   as constants (`{"quiet":true,"quiescent":true,"in_flight":0}`), so only
-    ///   the integer is evidence.
+    ///   own `quiet`/`quiescent` booleans are not read: they are the front host's
+    ///   second opinion about a registry it may not own, and it leaves them
+    ///   `null` whenever it could not measure (`state: "unknown"`, see
+    ///   `packages/tofu-front-rs/host/src/routes/quiescence.rs`), so only the
+    ///   integer is evidence.
     /// * a refused connect (or no port at all) → [`FrontDoorProof::Refused`]:
     ///   positive proof no attempt can be accepted on that port.
     /// * anything else → [`FrontDoorProof::Unknown`]: a non-`2xx` (a `500` whose

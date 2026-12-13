@@ -13,7 +13,7 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,7 +23,6 @@ const CANARY_ORIGIN = 'http://tofu-frontend-canary.test';
 // No-progress window, not a total deadline: every request, console line,
 // binding call or document mutation renews it.
 const BOOT_TIMEOUT_MS = 20_000;
-const BOOT_POLL_MS = 1_000;
 const MAX_ASSET_BYTES = 16 * 1024 * 1024;
 // The build reports the canary's own message instead of a stack trace.
 const EXIT_CHROMIUM_UNAVAILABLE = 69;
@@ -226,9 +225,48 @@ function connect(url) {
   });
 }
 
+function mountinfoHasRwTmpfs(mountinfo, targetPath) {
+  const normalized = path.resolve(targetPath);
+  let bestLen = 0;
+  let bestOk = false;
+  for (const line of mountinfo.split('\n')) {
+    const sep = line.indexOf(' - ');
+    if (sep < 0) continue;
+    const pre = line.slice(0, sep).split(' ');
+    const post = line.slice(sep + 3).split(' ');
+    if (pre.length < 6 || post.length < 1) continue;
+    const mountPoint = pre[4].replace(/\\040/g, ' ');
+    const mountOpts = pre[5].split(',');
+    const fsType = post[0];
+    const matches = normalized === mountPoint
+      || (mountPoint === '/' ? normalized.startsWith('/') : normalized.startsWith(`${mountPoint}/`));
+    if (matches && mountPoint.length >= bestLen) {
+      bestLen = mountPoint.length;
+      bestOk = fsType === 'tmpfs' && mountOpts.includes('rw');
+    }
+  }
+  return bestOk;
+}
+
+export function canaryScratchRoot() {
+  if (process.platform === 'linux') {
+    try {
+      const mountinfo = readFileSync('/proc/self/mountinfo', 'utf8');
+      for (const candidate of [process.env.XDG_RUNTIME_DIR, '/dev/shm']) {
+        if (candidate && existsSync(candidate) && mountinfoHasRwTmpfs(mountinfo, candidate)) {
+          return candidate;
+        }
+      }
+    } catch {
+      // Fall back to OS tmpdir when /proc/self/mountinfo is unavailable.
+    }
+  }
+  return tmpdir();
+}
+
 function launch(executable) {
   return new Promise(async (resolve, reject) => {
-    const profile = await mkdtemp(path.join(tmpdir(), 'tofu-canary-'));
+    const profile = await mkdtemp(path.join(canaryScratchRoot(), 'tofu-canary-'));
     const child = spawn(executable, [
       '--no-sandbox',
       '--disable-dev-shm-usage',
@@ -239,9 +277,11 @@ function launch(executable) {
     ], { stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = '';
     let settled = false;
+    let launchTimer = null;
     const finish = (error, value) => {
       if (settled) return;
       settled = true;
+      if (launchTimer) clearTimeout(launchTimer);
       if (error) {
         child.kill('SIGKILL');
         rm(profile, { recursive: true, force: true }).catch(() => {});
@@ -258,7 +298,10 @@ function launch(executable) {
       const match = stderr.match(/DevTools listening on (ws:\/\/\S+)/);
       if (match) finish(null, { ws: match[1] });
     });
-    setTimeout(() => finish(new ChromiumUnavailable('Chromium did not expose a CDP endpoint')), 20_000);
+    launchTimer = setTimeout(
+      () => finish(new ChromiumUnavailable('Chromium did not expose a CDP endpoint')),
+      20_000,
+    );
   });
 }
 
@@ -313,6 +356,10 @@ async function runCanary(artifactDir, manifestPath) {
   const fatalConsole = [];
   const progress = { count: 0 };
   const ready = { value: false };
+  let bootSignal = null;
+  const notifyBoot = () => {
+    if (bootSignal) bootSignal();
+  };
 
   try {
     const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
@@ -322,11 +369,13 @@ async function runCanary(artifactDir, manifestPath) {
       if (message.method === 'Runtime.bindingCalled') {
         progress.count += 1;
         if (message.params.name === '__tofuCanaryReady') ready.value = true;
+        notifyBoot();
         return;
       }
       if (message.method === 'Runtime.exceptionThrown') {
         const details = message.params.exceptionDetails;
         pageErrors.push(details.exception?.description || details.text || 'exception');
+        notifyBoot();
         return;
       }
       if (message.method === 'Runtime.consoleAPICalled') {
@@ -337,10 +386,12 @@ async function runCanary(artifactDir, manifestPath) {
             .join(' ');
           if (text.includes('[boot]') || text.includes('[main.js]')) fatalConsole.push(text);
         }
+        notifyBoot();
         return;
       }
       if (message.method === 'Fetch.requestPaused') {
         progress.count += 1;
+        notifyBoot();
         const { requestId, request } = message.params;
         void fulfill(cdp, sessionId, requestId, request, artifactDir, document, observed);
       }
@@ -354,7 +405,7 @@ async function runCanary(artifactDir, manifestPath) {
     await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }, sessionId);
     await cdp.send('Page.navigate', { url: `${CANARY_ORIGIN}/` }, sessionId);
 
-    await awaitBoot(cdp, sessionId, progress, pageErrors, fatalConsole, ready);
+    await awaitBoot(progress, pageErrors, fatalConsole, ready, (fn) => { bootSignal = fn; });
     await new Promise((resolve) => setTimeout(resolve, 250));
     const evaluated = await cdp.send('Runtime.evaluate', {
       expression: 'window.__tofuCanary.unhandled',
@@ -377,24 +428,43 @@ async function runCanary(artifactDir, manifestPath) {
   }
 }
 
-async function awaitBoot(cdp, sessionId, progress, pageErrors, fatalConsole, ready) {
-  let deadline = Date.now() + BOOT_TIMEOUT_MS;
-  let seen = 0;
-  while (true) {
-    if (pageErrors.length || fatalConsole.length) return;
-    if (ready.value) return;
-    if (progress.count !== seen) {
-      seen = progress.count;
-      deadline = Date.now() + BOOT_TIMEOUT_MS;
-    } else if (Date.now() >= deadline) {
-      throw new Error(
-        `frontend bundle canary made no progress for ${BOOT_TIMEOUT_MS / 1000}s; `
-        + `page errors=${JSON.stringify(pageErrors.slice(0, 3))}, `
-        + `console errors=${JSON.stringify(fatalConsole.slice(0, 3))}`,
-      );
-    }
-    await new Promise((resolve) => setTimeout(resolve, BOOT_POLL_MS));
-  }
+function awaitBoot(progress, pageErrors, fatalConsole, ready, setSignal) {
+  return new Promise((resolve, reject) => {
+    let seen = progress.count;
+    let settled = false;
+    let timer = null;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      setSignal(null);
+      if (timer) clearTimeout(timer);
+      if (error) reject(error);
+      else resolve();
+    };
+    const armWatchdog = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        finish(new Error(
+          `frontend bundle canary made no progress for ${BOOT_TIMEOUT_MS / 1000}s; `
+          + `page errors=${JSON.stringify(pageErrors.slice(0, 3))}, `
+          + `console errors=${JSON.stringify(fatalConsole.slice(0, 3))}`,
+        ));
+      }, BOOT_TIMEOUT_MS);
+    };
+    const check = () => {
+      if (pageErrors.length || fatalConsole.length || ready.value) {
+        finish(null);
+        return;
+      }
+      if (progress.count !== seen) {
+        seen = progress.count;
+        armWatchdog();
+      }
+    };
+    setSignal(check);
+    armWatchdog();
+    check();
+  });
 }
 
 async function fulfill(cdp, sessionId, requestId, request, artifactDir, document, observed) {
@@ -409,11 +479,11 @@ async function fulfill(cdp, sessionId, requestId, request, artifactDir, document
       type = 'text/html; charset=utf-8';
     } else if (requestPath.startsWith('/static/vite/')) {
       const target = safeFile(artifactDir, requestPath.slice('/static/vite/'.length));
-      body = readFileSync(target);
+      body = await readFile(target);
       type = contentType(target);
     } else if (requestPath.startsWith('/static/')) {
       const target = safeFile(path.join(ROOT, 'static'), requestPath.slice('/static/'.length));
-      body = readFileSync(target);
+      body = await readFile(target);
       type = contentType(target);
     } else if (requestPath.startsWith('/api/')) {
       if (requestPath.endsWith('/conversations')) observed.conversations = true;

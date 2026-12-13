@@ -172,20 +172,25 @@ class LocalKernelLifecycleTest {
         assertEquals("turning the toggle off re-decides at once", 1, world.stops)
     }
 
-    @Test fun an_unknown_answer_never_stops_it_nor_holds_the_wakelock() = runTest {
+    @Test fun an_unknown_answer_never_stops_it_and_keeps_the_wakelock_for_the_kernel_it_leaves() = runTest {
         val world = World(this)
         world.activity.work = null
         world.appVisible.value = false
         advanceTimeBy(3 * cadence)
         runCurrent()
-        assertEquals(0, world.stops)
-        assertEquals(false, world.wakeLock.last())
+        assertEquals("an answer the kernel could not make is never a reason to stop", 0, world.stops)
+        assertEquals(
+            "the kernel stays, so the work it may be running keeps the CPU it needs",
+            true,
+            world.wakeLock.last(),
+        )
 
         world.activity.work = false
         world.activity.schedule = null
         advanceTimeBy(3 * cadence)
         runCurrent()
         assertEquals(0, world.stops)
+        assertEquals(false, world.wakeLock.last())
     }
 
     @Test fun coming_back_to_this_phone_ends_the_watch() = runTest {
@@ -233,7 +238,7 @@ class LocalKernelLifecycleTest {
 
     @Test fun activity_is_read_from_the_kernels_existing_endpoints_with_the_secret() = runTest {
         val busy = KernelHttp(
-            200 to """{"ok":true,"quiet":false,"runningTasks":2}""",
+            200 to """{"ok":true,"state":"measured","quiet":false,"quiescent":false,"in_flight":2,"source":"engine_control_health"}""",
             200 to """{"data":{"tasks":[{"id":"t1","enabled":true,"prompt":"ignore \"tasks\":[]"}]},"meta":{"requestId":"r1","serverTimeMs":1}}""",
         )
         assertEquals(true, activity(busy).runningWork(endpoint))
@@ -242,14 +247,14 @@ class LocalKernelLifecycleTest {
         assertTrue(busy.requests.all { it.header("Authorization") == "Bearer tofu_admin_secret" })
 
         val idle = KernelHttp(
-            200 to """{"ok":true,"quiet":true,"runningTasks":0}""",
+            200 to """{"ok":true,"state":"measured","quiet":true,"quiescent":true,"in_flight":0,"source":"engine_control_health"}""",
             200 to """{"data":{"tasks":[ ]},"meta":{"requestId":"r2","serverTimeMs":2}}""",
         )
         assertEquals(false, activity(idle).runningWork(endpoint))
         assertEquals(false, activity(idle).enabledSchedule(endpoint))
 
         // Direct legacy {"tasks":[...]} bodies and reversed meta/data ordering remain handled.
-        val directBusy = KernelHttp(200 to """{"ok":true,"quiet":true}""", 200 to """{"ok":true,"tasks":[{"id":"t1"}]}""")
+        val directBusy = KernelHttp(200 to """{"ok":true,"quiet":false}""", 200 to """{"ok":true,"tasks":[{"id":"t1"}]}""")
         assertEquals(true, activity(directBusy).enabledSchedule(endpoint))
         val directIdle = KernelHttp(200 to """{"ok":true,"quiet":true}""", 200 to """{"ok":true,"tasks":[]}""")
         assertEquals(false, activity(directIdle).enabledSchedule(endpoint))
@@ -259,8 +264,14 @@ class LocalKernelLifecycleTest {
         )
         assertEquals(true, activity(metaFirst).enabledSchedule(endpoint))
 
-        val registryFailure = KernelHttp(200 to """{"ok":true,"quiet":false,"runningTasks":null}""", 401 to "{}")
-        assertEquals("the server reports busy when it cannot tell", true, activity(registryFailure).runningWork(endpoint))
+        val registryFailure = KernelHttp(
+            200 to """{"ok":true,"state":"unknown","quiet":null,"quiescent":null,"in_flight":null,"reason":"no engine live-attempt source is attached to this front door"}""",
+            401 to "{}",
+        )
+        assertNull(
+            "a front door that cannot read its engine is not evidence of an idle one",
+            activity(registryFailure).runningWork(endpoint),
+        )
         assertNull(activity(registryFailure).enabledSchedule(endpoint))
 
         val broken = KernelHttp(503 to "{}", 200 to "<html>")
@@ -269,5 +280,41 @@ class LocalKernelLifecycleTest {
 
         val unreachable = HttpLocalKernelActivity(OkHttpClient.Builder().addInterceptor { throw java.io.IOException("refused") }.build(), { "s" }) { it() }
         assertNull(unreachable.runningWork(endpoint))
+    }
+
+    /**
+     * The front door used to answer `{"quiet":true,"quiescent":true,"in_flight":0}`
+     * with no engine behind it, and this reader took that constant as an idle
+     * kernel. Only a `"state":"measured"` answer may now say idle, and the old
+     * constant is not evidence of anything.
+     */
+    @Test fun only_a_measured_answer_decides_and_the_old_constant_is_not_evidence() {
+        assertEquals(
+            true,
+            HttpLocalKernelActivity.parseRunningWork("""{"ok":true,"state":"measured","quiet":false,"in_flight":3}"""),
+        )
+        assertEquals(
+            false,
+            HttpLocalKernelActivity.parseRunningWork("""{"ok":true,"state":"measured","quiet":true,"in_flight":0}"""),
+        )
+        assertNull(
+            "unknown must never read as idle",
+            HttpLocalKernelActivity.parseRunningWork("""{"ok":true,"state":"unknown","quiet":null,"in_flight":null,"reason":"x"}"""),
+        )
+        assertNull(
+            "a measured answer with no verdict decides nothing",
+            HttpLocalKernelActivity.parseRunningWork("""{"ok":true,"state":"measured","in_flight":2}"""),
+        )
+        assertNull(
+            "the old constant quiet:true never read the engine",
+            HttpLocalKernelActivity.parseRunningWork("""{"ok":true,"quiet":true,"quiescent":true,"in_flight":0}"""),
+        )
+        assertEquals(
+            "the old constant never claimed work either, so its false still proves it",
+            true,
+            HttpLocalKernelActivity.parseRunningWork("""{"ok":true,"quiet":false,"quiescent":false,"in_flight":2}"""),
+        )
+        assertNull(HttpLocalKernelActivity.parseRunningWork("{}"))
+        assertNull(HttpLocalKernelActivity.parseRunningWork("<html>"))
     }
 }

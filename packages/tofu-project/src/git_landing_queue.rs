@@ -698,6 +698,10 @@ impl LandingQueue {
         if records.is_empty() {
             return Ok(progressed);
         }
+        // Verify the checkout path and landing source pin once per reconcile
+        // batch instead of re-hashing the crate on every queued branch.
+        let (verified_top, verified_index) =
+            publication::verify_queue_checkout(&self.checkout, &self.env)?;
         let mut head = cl_rev(&self.checkout, &self.target, &self.env)?;
         let mut errors = Vec::new();
         for record in records {
@@ -716,8 +720,9 @@ impl LandingQueue {
                 errors.push(format!("invalid commit ID for queued branch {branch}"));
                 continue;
             }
-            let result = match publication::land_queued(
-                &self.checkout,
+            let result = match publication::land_queued_verified(
+                &verified_top,
+                &verified_index,
                 &self.target,
                 branch,
                 source,

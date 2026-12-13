@@ -14,6 +14,7 @@ import type { RouterState } from '../api/router.generated';
 import { t } from '../i18n';
 import { createRouterInstructions, type RouterInstructionPorts } from './router-instructions';
 import { createRouterWorkerModel, type RouterWorkerModelControl, type RouterWorkerModelPorts } from './router-worker-model';
+import { createRouterResourceCharter, type RouterResourceCharterControl, type RouterResourceCharterPorts } from './router-resource-charter';
 import { createCoordinatorConversationId } from './coordinator-conversation-id';
 import { setStableAttribute, setStableHidden } from '../conversation/ui/renderers/stable-dom';
 import '../styles/application/33-project-coordination.css';
@@ -31,6 +32,7 @@ export interface GlobalRouterPorts {
   /** An ensure answered with an available router; the server ensures its health checks with it. */
   ensured?(): void;
   workerModel: RouterWorkerModelPorts;
+  resourceCharter?: RouterResourceCharterPorts;
   instructions: RouterInstructionPorts;
 }
 
@@ -76,6 +78,7 @@ export function createGlobalRouterEntry(ports: GlobalRouterPorts, hosts: GlobalR
   // The router home path, known from any read (also while unbound).
   let home = '';
   let workerModel: RouterWorkerModelControl | null = null;
+  let resourceCharter: RouterResourceCharterControl | null = null;
   let instructions: ReturnType<typeof createRouterInstructions> | null = null;
   const reading = new AbortController();
 
@@ -121,8 +124,18 @@ export function createGlobalRouterEntry(ports: GlobalRouterPorts, hosts: GlobalR
       workerModel?.destroy(); workerModel = null;
       if (state) {
         workerModel = createRouterWorkerModel(ports.workerModel, state.projectPath, state);
-        header.insertBefore(workerModel.el, instructions?.el ?? contributed);
+        header.insertBefore(workerModel.el, resourceCharter?.el ?? instructions?.el ?? contributed);
       }
+    }
+    if (state && ports.resourceCharter) {
+      if (resourceCharter?.path !== state.projectPath) {
+        resourceCharter?.destroy();
+        resourceCharter = createRouterResourceCharter(state.projectPath, ports.resourceCharter);
+        header.insertBefore(resourceCharter.el, instructions?.el ?? contributed);
+      }
+    } else if (!state) {
+      resourceCharter?.destroy();
+      resourceCharter = null;
     }
     if (state && !instructions) {
       instructions = createRouterInstructions(ports.instructions);
@@ -193,7 +206,7 @@ export function createGlobalRouterEntry(ports: GlobalRouterPorts, hosts: GlobalR
     conversationId: () => state?.conversationId ?? '',
     destroy() {
       alive = false; reading.abort();
-      workerModel?.destroy(); instructions?.destroy();
+      workerModel?.destroy(); resourceCharter?.destroy(); instructions?.destroy();
       card.remove(); header.remove();
     },
   };

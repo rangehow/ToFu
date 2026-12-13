@@ -37,12 +37,13 @@ function lazyOutputPaths() {
   });
 }
 
-/** Share parsed files and filesystem probes across the per-bundle programs.
+/** Share parsed files and filesystem probes across all lazy ES-module bundles.
  *
- * One check reads an unchanging checkout. Without sharing, every bundle
- * program re-resolves the ~60 default lib files (about 3,000 directory probes
- * each on a network-mounted checkout) and re-parses lib.dom.d.ts. Programs stay
- * separate, so names declared by one bundle's imports never resolve another's.
+ * Every generated lazy bundle begins with static ESM `import` declarations, so
+ * TypeScript evaluates each file in its own isolated module scope inside one
+ * program: bindings from one bundle never resolve in another, while `lib.dom.d.ts`,
+ * `lib.es2022.d.ts`, and shared TypeScript modules are parsed and bound once
+ * instead of once per bundle.
  */
 function createSharedCompilerHost(compilerOptions) {
   const host = ts.createCompilerHost(compilerOptions);
@@ -55,54 +56,60 @@ function createSharedCompilerHost(compilerOptions) {
       return results.get(target);
     };
   }
-  const sourceFiles = new Map();
-  const getSourceFile = host.getSourceFile;
-  host.getSourceFile = (fileName, ...rest) => {
-    let sourceFile = sourceFiles.get(fileName);
-    if (sourceFile === undefined) {
-      sourceFile = getSourceFile.call(host, fileName, ...rest);
-      if (sourceFile !== undefined) sourceFiles.set(fileName, sourceFile);
-    }
-    return sourceFile;
-  };
   return host;
 }
 
 export function checkLazyRuntimeBindings() {
   const failures = [];
   const outputs = lazyOutputPaths();
-  const compilerOptions = {
-    allowJs: true,
-    checkJs: true,
-    noEmit: true,
-    target: ts.ScriptTarget.ES2022,
-    module: ts.ModuleKind.ESNext,
-    moduleResolution: ts.ModuleResolutionKind.Bundler,
-    lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'],
-    noImplicitAny: false,
-    skipLibCheck: true,
-  };
-  const host = createSharedCompilerHost(compilerOptions);
+  const present = [];
   for (const bundle of outputs) {
     if (!fs.existsSync(bundle.output)) {
       failures.push(`${bundle.name}: generated output is missing`);
-      continue;
+    } else {
+      present.push(bundle);
     }
-    const program = ts.createProgram([bundle.output], compilerOptions, host);
-    // Only the bundle's own diagnostics are reported, and a bundle exports
-    // nothing another file could resolve, so imported modules go unchecked.
-    const sourceFile = program.getSourceFile(bundle.output);
-    for (const diagnostic of ts.getPreEmitDiagnostics(program, sourceFile)) {
-      if (!diagnostic.file
-          || path.resolve(diagnostic.file.fileName) !== bundle.output
-          || !unresolvedDiagnosticCodes.has(diagnostic.code)) continue;
-      const position = diagnostic.file.getLineAndCharacterOfPosition(
-        diagnostic.start || 0,
-      );
-      const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, ' ');
-      failures.push(
-        `${bundle.name}:${position.line + 1}:${position.character + 1}: ${message}`,
-      );
+  }
+  if (present.length > 0) {
+    const compilerOptions = {
+      allowJs: true,
+      checkJs: true,
+      noEmit: true,
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext,
+      moduleResolution: ts.ModuleResolutionKind.Bundler,
+      lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'],
+      noImplicitAny: false,
+      skipLibCheck: true,
+    };
+    const host = createSharedCompilerHost(compilerOptions);
+    const program = ts.createProgram(
+      present.map((bundle) => bundle.output),
+      compilerOptions,
+      host,
+    );
+    for (const bundle of present) {
+      const sourceFile = program.getSourceFile(bundle.output);
+      if (!sourceFile) {
+        failures.push(`${bundle.name}: compiler could not load generated output`);
+        continue;
+      }
+      if (!ts.isExternalModule(sourceFile)) {
+        failures.push(`${bundle.name}: lazy runtime must remain an ES module with isolated scope`);
+        continue;
+      }
+      for (const diagnostic of ts.getPreEmitDiagnostics(program, sourceFile)) {
+        if (!diagnostic.file
+            || path.resolve(diagnostic.file.fileName) !== bundle.output
+            || !unresolvedDiagnosticCodes.has(diagnostic.code)) continue;
+        const position = diagnostic.file.getLineAndCharacterOfPosition(
+          diagnostic.start || 0,
+        );
+        const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, ' ');
+        failures.push(
+          `${bundle.name}:${position.line + 1}:${position.character + 1}: ${message}`,
+        );
+      }
     }
   }
   if (failures.length > 0) {

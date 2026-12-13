@@ -26,7 +26,11 @@ object LocalKernelPolicy {
 
 /** What the running local kernel reports about its own activity; null = could not tell. */
 interface LocalKernelActivity {
-    /** A task is running (`GET /health/quiescence`). */
+    /**
+     * A task is running (`GET /health/quiescence`). `null` means the kernel could
+     * not tell — it has no engine to look at, or it answered a body this app
+     * cannot read as a measurement. `null` is never "idle".
+     */
     suspend fun runningWork(endpoint: LocalKernelEndpoint): Boolean?
 
     /** At least one schedule is enabled (`GET /api/v4/scheduler/tasks`). */
@@ -47,9 +51,11 @@ interface LocalKernelActivity {
  * ([ServerLifecycle.START_POLL_INTERVAL_MS], also the cadence at which the
  * desktop supervisor polls the same `/health/quiescence` before a deferred
  * restart): it holds the partial wakelock while a task runs, and stops the
- * kernel once nothing runs and no schedule is enabled. Schedules are read when
- * that decision first comes up and again whenever a task has just finished
- * (a one-shot schedule may have been its trigger).
+ * kernel once nothing runs and no schedule is enabled. An answer the kernel
+ * cannot make (`null`) neither stops it nor releases the wakelock: the kernel
+ * stays, so the work it may be running keeps the CPU it needs. Schedules are
+ * read when that decision first comes up and again whenever a task has just
+ * finished (a one-shot schedule may have been its trigger).
  */
 class LocalKernelLifecycle(
     private val kernel: StateFlow<LocalKernelState>,
@@ -78,7 +84,9 @@ class LocalKernelLifecycle(
         var schedule: Boolean? = null
         while (true) {
             val work = activity.runningWork(ready.endpoint)
-            setHasRunningWork(work == true)
+            // Unknown is not idle: the kernel keeps running on an unknown answer
+            // (`LocalKernelPolicy`), so it keeps the wakelock too.
+            setHasRunningWork(work != false)
             if (!inputs.keepRunning && work == false) {
                 if (schedule == null || previousWork != false) schedule = activity.enabledSchedule(ready.endpoint)
                 if (!LocalKernelPolicy.keepRunning(inputs.keepRunning, inputs.inFront, inputs.appVisible, work, schedule)) {
@@ -96,9 +104,15 @@ class LocalKernelLifecycle(
 /**
  * [LocalKernelActivity] over the kernel's existing HTTP surface, as native
  * calls with `Authorization: Bearer <install secret>` (launch contract §6):
- * - `GET /health/quiescence` (`packages/tofu-front-rs/host/src/routes/non_v4.rs`): the process-wide running-
- *   task count, the same judge as the update-restart guard; a registry failure
- *   already answers busy (`quiet: false`);
+ * - `GET /health/quiescence`
+ *   (`packages/tofu-front-rs/host/src/routes/quiescence.rs`): the engine's live
+ *   attempt count. The body says which of the two it is — `"state":"measured"`
+ *   with `quiet`/`in_flight` a reading of the engine's registry, or
+ *   `"state":"unknown"` with `quiet: null` and the reason it could not look.
+ *   Only a measured answer decides anything. A kernel that predates `state`
+ *   answered the constant `"quiet":true` without reading anything, so its
+ *   `true` is not evidence (its `false` still is: a constant never claimed
+ *   work);
  * - `GET /api/v4/scheduler/tasks`: enabled scheduled tasks only (v4
  *   `{"data":{"tasks":[...]},"meta":{...}}` envelope, with fallback for direct
  *   `{"tasks":[...]}`).
@@ -112,13 +126,7 @@ class HttpLocalKernelActivity(
 ) : LocalKernelActivity {
 
     override suspend fun runningWork(endpoint: LocalKernelEndpoint): Boolean? = call {
-        get(endpoint, "health/quiescence") { body ->
-            when (QUIET.find(body)?.groupValues?.get(1)) {
-                "true" -> false
-                "false" -> true
-                else -> null
-            }
-        }
+        get(endpoint, "health/quiescence") { body -> parseRunningWork(body) }
     }
 
     override suspend fun enabledSchedule(endpoint: LocalKernelEndpoint): Boolean? = call {
@@ -137,7 +145,43 @@ class HttpLocalKernelActivity(
     }
 
     internal companion object {
+        private val STATE = Regex("\"state\"\\s*:\\s*\"(measured|unknown)\"")
         private val QUIET = Regex("\"quiet\"\\s*:\\s*(true|false)")
+
+        /**
+         * Read `GET /health/quiescence` without `org.json`.
+         *
+         * `state` is the kernel's own word about what it did: `measured` means
+         * `quiet` is a reading of the engine's registry, `unknown` means the
+         * front door could not see the engine (no attached source, a dead or
+         * still booting execution host) and printed no boolean at all. Unknown
+         * is `null` here: neither idle nor busy.
+         *
+         * A body with no `state` comes from a kernel that answered the constant
+         * `{"quiet":true,"quiescent":true,"in_flight":0}` without reading the
+         * engine at all. Its `true` is therefore not evidence of an idle engine —
+         * but a constant never said `false`, so `quiet:false` still proves work.
+         */
+        fun parseRunningWork(body: String): Boolean? {
+            val quiet = when (QUIET.find(body)?.groupValues?.get(1)) {
+                "true" -> true
+                "false" -> false
+                else -> null
+            }
+            return when (STATE.find(body)?.groupValues?.get(1)) {
+                "measured" -> when (quiet) {
+                    true -> false
+                    false -> true
+                    null -> null // a measured answer without a verdict is not a verdict
+                }
+                "unknown" -> null
+                else -> when (quiet) {
+                    false -> true
+                    null -> null
+                    true -> null // the old front door's constant: no reading, no verdict
+                }
+            }
+        }
 
         /**
          * Parse `GET /api/v4/scheduler/tasks` (`{"data":{"tasks":[...]},"meta":{...}}`)

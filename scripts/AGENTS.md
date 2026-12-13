@@ -13,7 +13,9 @@ add Python scripts.
   `compose_frontend_styles.mjs`, `compose_settings_panels.mjs`,
   `frontend_vendor_assets.mjs`, `vite_asset_manifest.mjs`,
   `vite_asset_publication.mjs`, `vite_asset_retention.mjs`, `vite_test_bundle.mjs`.
-- **Frontend & i18n generators / gates**: `gen_i18n_contract.mjs`,
+- **Frontend & i18n generators / gates**: `check_frontend_parallel.mjs`
+  (parallel runner for `check:frontend:fast` / `check:frontend`),
+  `gen_i18n_contract.mjs`,
   `gen_system_note_presentation.mjs`, `gen_ui_nav_targets.mjs`,
   `update_runtime_actions.mjs`, `check_i18n_usage.mjs`, `check_i18n_dead_keys.mjs`,
   `check_frontend_tdz.mjs`, `check_style_tokens.mjs`, `check_lazy_runtime_bindings.mjs`,

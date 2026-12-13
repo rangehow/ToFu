@@ -1,0 +1,310 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tofu.local/contracts/resource_supply_v1.schema.json",
+  "title": "ToFu Unified Resource Supply, Charter, and Resilience Contract v1",
+  "description": "Machine-readable schema for multi-tier intelligence supply (free quotas, local hosted GPU inference, expiring subscription windows, companion API credits, standalone BYO), owner/project Resource Charters, typed free-resource failure classification, self-healing circuit-breaker health records, and Resource Hub leverage opportunities.",
+  "type": "object",
+  "$defs": {
+    "supply_tier": {
+      "type": "string",
+      "enum": [
+        "free",
+        "local_hosted",
+        "expiring_quota",
+        "companion_credit",
+        "subscription",
+        "paid_byo"
+      ],
+      "description": "Economic and locality tier ordered deterministically from zero marginal cost and soonest-expiring external quotas down to pay-as-you-go cash APIs."
+    },
+    "work_class": {
+      "type": "string",
+      "enum": [
+        "bulk_free",
+        "standard_coding",
+        "deep_reasoning",
+        "independent_review",
+        "local_private"
+      ],
+      "description": "Intent class declared by a Coordinator/Lead when delegating work so the Rust supply broker picks the optimal owner-authorized route without letting an LLM invent unapproved model slugs."
+    },
+    "resource_strategy": {
+      "type": "string",
+      "enum": [
+        "free_first",
+        "balanced",
+        "quality_first",
+        "local_private"
+      ],
+      "description": "Owner/project default resource utilization strategy."
+    },
+    "supply_failure_class": {
+      "type": "string",
+      "enum": [
+        "rate_limited",
+        "quota_exhausted",
+        "model_removed",
+        "transport_or_process",
+        "quality_or_empty",
+        "auth_or_policy"
+      ],
+      "description": "Typed classification of a resource or model supply failure driving deterministic rotation, cooldown, and cross-tier failover."
+    },
+    "worker_resource_grants": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "compute",
+        "storage",
+        "network",
+        "isolated_browser",
+        "desktop_nodes",
+        "personal_browser_domains"
+      ],
+      "properties": {
+        "compute": {
+          "type": "boolean",
+          "description": "Allow delegated writable Workers to execute on owner-connected Colab GPUs and paired compute workspaces."
+        },
+        "storage": {
+          "type": "boolean",
+          "description": "Allow delegated Workers to access owner-mounted cloud drives and storage via resource_storage."
+        },
+        "network": {
+          "type": "boolean",
+          "description": "Allow delegated Workers to traverse owner-authorized single-hop network exits and named services."
+        },
+        "isolated_browser": {
+          "type": "boolean",
+          "description": "Allow delegated Workers to use an isolated (cookie-free) browser runtime when available."
+        },
+        "desktop_nodes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "maxItems": 32,
+          "description": "Explicit paired node IDs whose authorized tiers may be leased to delegated Workers."
+        },
+        "personal_browser_domains": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253
+          },
+          "maxItems": 64,
+          "description": "Explicit domain allowlist when owner grants scoped read access to the personal logged-in browser."
+        }
+      }
+    },
+    "resource_charter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "scope",
+        "strategy",
+        "allow_free_external_workers",
+        "auto_fallback_on_free_failure",
+        "worker_grants",
+        "updated_at_ms"
+      ],
+      "properties": {
+        "schema": {
+          "const": "tofu.resource-charter/v1"
+        },
+        "scope": {
+          "type": "string",
+          "description": "'global' or 'project:<canonical-path>'."
+        },
+        "strategy": {
+          "$ref": "#/$defs/resource_strategy"
+        },
+        "allow_free_external_workers": {
+          "type": "boolean",
+          "description": "Permit Coordinators to automatically route eligible delegated Workers through verified free external runtimes such as OpenCode ACP."
+        },
+        "auto_fallback_on_free_failure": {
+          "type": "boolean",
+          "description": "Automatically rotate across healthy free models and seamlessly fall back to native ToFu subscription/credit/BYO routes when a free runtime fails."
+        },
+        "worker_grants": {
+          "$ref": "#/$defs/worker_resource_grants"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "updated_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "supply_health_record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "supply_id",
+        "status",
+        "consecutive_failures",
+        "updated_at_ms"
+      ],
+      "properties": {
+        "supply_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "healthy",
+            "cooled",
+            "exhausted",
+            "evicted",
+            "attention"
+          ]
+        },
+        "failure_class": {
+          "$ref": "#/$defs/supply_failure_class"
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "consecutive_failures": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cooled_until_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "last_failure_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "last_success_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "updated_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "supply_waterfall_tier": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tier",
+        "total",
+        "healthy",
+        "cooled",
+        "sources"
+      ],
+      "properties": {
+        "tier": {
+          "$ref": "#/$defs/supply_tier"
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "healthy": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cooled": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "soonest_reset_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "resource_opportunity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "title",
+        "detail",
+        "tone"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "free_ready",
+            "expiring_quota",
+            "companion_credit",
+            "idle_gpu",
+            "failover_active",
+            "unconfigured_free"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "tone": {
+          "type": "string",
+          "enum": [
+            "accent",
+            "info",
+            "warn"
+          ]
+        },
+        "action_kind": {
+          "type": "string"
+        },
+        "action_target": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "properties": {
+    "charter": {
+      "$ref": "#/$defs/resource_charter"
+    },
+    "waterfall": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/supply_waterfall_tier"
+      }
+    },
+    "health": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/supply_health_record"
+      }
+    },
+    "opportunities": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/resource_opportunity"
+      }
+    }
+  }
+}

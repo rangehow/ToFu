@@ -1976,6 +1976,67 @@ global `AuthMode::Private` toggle were rejected because intranet users need
 zero-config tunneling and fail-closed per-host tunnel protection even when
 local desktop access stays in `AuthMode::Open`.
 
+## Multi-tier intelligence supply, Resource Charter, and free-resource failover (2026-12-13)
+
+**Problem.** Leads (`GlobalRouterL0`, `ProjectCoordinatorL1`) and Workers
+(`TaskWorkerL2`) previously saw zero resource context and zero resource tools
+because `execute_job.rs` gated `resource_tools_allowed` on
+`conversation_input_allowed`. Owners also lacked a unified control plane to
+exhaust zero-marginal-cost supply (OpenCode free CLI models, `:free` API
+offerings, local GPU LLMs, expiring subscription quotas, companion bonus
+credits, free Colab GPUs, and Google Drive) before paid APIs, or to survive
+inevitable free-tier failures (HTTP 429, daily cap exhaustion, model
+retirement, silent timeouts) without halting delegated work.
+
+**Decision.**
+- **Contract & pure Rust supply planner**: added
+  `contracts/resource_supply_v1.schema.json` and
+  `packages/tofu-resource-fabric/src/supply.rs` modeling 6 supply tiers
+  (`free`, `local_hosted`, `expiring_quota`, `companion_credit`,
+  `subscription`, `paid_byo`), 4 routing strategies (`free_first`, `balanced`,
+  `quality_first`, `local_private`), deterministic zero-hyperparameter ranking
+  over real external facts (`cost == 0`, `resets_at_ms`, `expires_at_ms`,
+  locality), typed failure classification (`SupplyFailureClass`), and a
+  self-healing circuit-breaker ledger (`SupplyHealthLedger`) backed by
+  `resource_supply_health.v1` using upstream `Retry-After` or the existing
+  `[5, 15, 30, 60, 120]s` backoff ladder. Cooled units rotate away first and
+  auto-heal on expiry or success, never refusing or queuing work (Standing
+  Principle 3).
+- **Per-project & global Resource Charter**: persisted in `resource_charter.v1`
+  via `GET/PUT /api/v4/resources/charter` (and cooldown reset via
+  `POST /api/v4/resources/supply/reset-health`) in
+  `packages/tofu-front-rs/host/src/routes/resources_hub.rs`. Project charters
+  inherit the owner's global charter unless explicitly overridden.
+- **Role-wide awareness without breaking KV prompt cache**: added read-only
+  `resource_brief` (`packages/tofu-core-rs/src/engine/tools/resource_brief.rs`)
+  for all roles, static Layer-1 resource doctrine (`surface.rs`) + KV-stable
+  inventory summary (`resource_context.rs`), and charter-gated `resource_query`,
+  `resource_storage`, and `resource_execute` (Colab) for Leads and Workers.
+  Volatile cooldown/failover notices stay out of Layer 1 and move to
+  on-demand `resource_brief` and Layer-4 `<free_supply_failover>` tail notes.
+- **5-layer free-resource failover**: `delegate_project_work` accepts
+  `work_class` and `resource_hints`, selects healthy OpenCode free models
+  first under `free_first`/`balanced` (including read-only workers via
+  `approval_mode: deny`), skips pre-cooled models (or skips directly to native
+  when all free models are cooled), rotates across healthy free models when
+  the worktree is clean, and falls back losslessly into ToFu's native Rust
+  worker loop (`ExternalRunOutcome::FallbackToNative`) preserving all partial
+  worktree edits when free supply fails mid-task.
+- **Frontend Resource Hub v3 & Lead controls**: enriched
+  `GET /api/v4/resources/hub` with `supply_waterfall`, `charter`, `resilience`,
+  `opportunities`, and free/bonus presets; rendered the Supply Waterfall Strip,
+  Charter & Worker Grants policy bar, and Failover/Opportunity Radar in
+  `frontend/src/surfaces/resource-hub/`, plus a compact Lead strategy selector
+  (`frontend/src/features/router-resource-charter.ts`) in the Global Router
+  header and Project Coordinator board footer.
+
+**Alternatives considered.** Injecting live cooldown timestamps or quota
+percentages directly into the Layer-1 system prompt (rejected: invalidates
+provider KV prompt caches on every turn); letting Leads pick arbitrary raw
+model IDs (rejected: violates `docs/ROUTER.md` R5 — Leads choose `work_class`
+and Rust resolves owner-authorized routes); adding hardcoded numeric score
+weights or retry/cooldown knobs (rejected: violates Standing Principle 5).
+
 ## Verification and limits
 
 ```sh

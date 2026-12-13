@@ -395,9 +395,21 @@ fn settle_attempt<T>(
     env: &HashMap<String, String>,
 ) -> ProjectResult<T> {
     let state = match read_pending(index) {
-        // Absent: the attempt finished and already withdrew its own record.
+        // Absent on Ok: the attempt finished and already withdrew its own record.
+        // Absent on Err: the attempt failed before publishing its recovery
+        // record (or right after withdrawing it); only note pre-mutation when
+        // the checkout itself still proves nothing changed.
+        PendingRecord::Absent => {
+            return match outcome {
+                Ok(value) => Ok(value),
+                Err(error) if aborted_before_mutation(top, index, record, env) => {
+                    Err(note_aborted(error, ABORTED_NOTE))
+                }
+                Err(error) => Err(error),
+            };
+        }
         // Unreadable: leave it for recovery to read rather than guess.
-        PendingRecord::Absent | PendingRecord::Unreadable => return outcome,
+        PendingRecord::Unreadable => return outcome,
         PendingRecord::Record(pending) => pending.state,
     };
     // The writing attempt knows its own ordering: it flipped the record before
@@ -626,6 +638,7 @@ fn finish_inner(
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
     let root = Path::new(top);
+    let is_fresh = fresh.is_some();
     let (head, owned_prepared_index, fresh_prepared_index): (
         String,
         Option<Vec<u8>>,
@@ -762,62 +775,200 @@ fn finish_inner(
     let (_config_lock, pending_admin) =
         managed_adoption::prepare_admin(index, &record.managed_admin)?;
 
-    let mut current_steps = Vec::new();
-    let mut changed = Vec::new();
-    for step in &record.steps {
-        if step["action"] == "keep" {
-            continue;
-        }
+    let active_steps: Vec<&Value> = record
+        .steps
+        .iter()
+        .filter(|step| step["action"] != "keep")
+        .collect();
+    for step in &active_steps {
         let path = string(step, "path")?;
         if !valid_landing_path(path) {
             return Err(landing_err("invalid path in landing recovery record"));
         }
-        let current = cl_read_current(top, path, true)?;
+    }
+    let observed_pre: Vec<Value> = if active_steps.len() <= 1 {
+        let mut out = Vec::with_capacity(active_steps.len());
+        for step in &active_steps {
+            out.push(cl_read_current(top, string(step, "path")?, true)?);
+        }
+        out
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(active_steps.len());
+        let chunk_size = active_steps.len().div_ceil(workers);
+        let parts: Vec<ProjectResult<Vec<Value>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = active_steps
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || -> ProjectResult<Vec<Value>> {
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for step in chunk {
+                            local.push(cl_read_current(top, string(step, "path")?, true)?);
+                        }
+                        Ok(local)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(landing_err("pre-check worker panicked")))
+                })
+                .collect()
+        });
+        let mut out = Vec::with_capacity(active_steps.len());
+        for part in parts {
+            out.extend(part?);
+        }
+        out
+    };
+    let mut current_steps = Vec::new();
+    let mut changed = Vec::new();
+    for (step, current) in active_steps.iter().copied().zip(observed_pre) {
         if same_file(&current, &after(step)) {
             continue;
         }
         if head == record.head && same_file(&current, &step["current"]) {
             current_steps.push((step, current));
         } else {
-            changed.push(path.to_owned());
+            changed.push(string(step, "path")?.to_owned());
         }
     }
     if !changed.is_empty() {
         return Ok(conflicts(changed));
     }
-    // Everything up to here only read the checkout, so the record must still say
-    // that this landing has mutated nothing. From this statement on a crash may
-    // leave a partial landing behind, which is what recovery exists for.
-    begin_mutation(record_path, record)?;
+    // Everything up to here only read the checkout. Publish the recovery record
+    // in `interrupted-mid-mutation` state immediately before the first write:
+    // for fresh publications that avoids a redundant pre-mutation write/fsync
+    // of the full base64 `.git/index`, while `settle_attempt` still withdraws
+    // the record if the first write fails without mutating a byte.
+    if is_fresh {
+        write_record(record_path, record)?;
+    } else {
+        begin_mutation(record_path, record)?;
+    }
 
     // Validate the entire remaining delta before writing, then check each
-    // path again immediately before its atomic replacement.
-    for (step, expected) in current_steps {
-        let path = string(step, "path")?;
-        let observed = cl_read_current(top, path, false)?;
-        // Installing one new file may create the missing directory observed
-        // for a later sibling. The sibling is still safe while its leaf is absent.
-        let still_missing = expected["kind"] == "missing" && observed["kind"] == "missing";
-        if !still_missing && observed["fingerprint"] != expected["fingerprint"] {
-            return Ok(conflicts(vec![path.into()]));
+    // path again immediately before its atomic replacement. Disjoint regular
+    // file writes run concurrently once their parent directories exist.
+    let all_disjoint_writes = current_steps.len() > 1
+        && current_steps
+            .iter()
+            .all(|(step, _)| step["action"] == "write" && step["create_only"] != true);
+    if all_disjoint_writes {
+        let pid = std::process::id();
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(current_steps.len());
+        let chunk_size = current_steps.len().div_ceil(workers);
+        let outcomes: Vec<ProjectResult<Option<String>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = current_steps
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || -> ProjectResult<Option<String>> {
+                        for (step, expected) in chunk {
+                            let path = string(step, "path")?;
+                            let observed = cl_read_current(top, path, false)?;
+                            let still_missing =
+                                expected["kind"] == "missing" && observed["kind"] == "missing";
+                            if !still_missing && observed["fingerprint"] != expected["fingerprint"]
+                            {
+                                return Ok(Some(path.to_owned()));
+                            }
+                            cl_apply_steps(top, std::slice::from_ref(*step), pid)?;
+                        }
+                        Ok(None)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(landing_err("step apply worker panicked")))
+                })
+                .collect()
+        });
+        for outcome in outcomes {
+            if let Some(conflict_path) = outcome? {
+                return Ok(conflicts(vec![conflict_path]));
+            }
         }
-        if step["create_only"] == true {
-            managed_adoption::install_guidance(root, step)?;
-        } else {
-            cl_apply_steps(top, std::slice::from_ref(step), std::process::id())?;
+    } else {
+        for (step, expected) in current_steps {
+            let path = string(step, "path")?;
+            let observed = cl_read_current(top, path, false)?;
+            // Installing one new file may create the missing directory observed
+            // for a later sibling. The sibling is still safe while its leaf is absent.
+            let still_missing = expected["kind"] == "missing" && observed["kind"] == "missing";
+            if !still_missing && observed["fingerprint"] != expected["fingerprint"] {
+                return Ok(conflicts(vec![path.into()]));
+            }
+            if step["create_only"] == true {
+                managed_adoption::install_guidance(root, step)?;
+            } else {
+                cl_apply_steps(top, std::slice::from_ref(step), std::process::id())?;
+            }
         }
+    }
+
+    let post_conflicts: Vec<String> = if active_steps.len() <= 1 {
+        let mut bad = Vec::new();
+        for step in &active_steps {
+            let relative = string(step, "path")?;
+            if !same_file(&cl_read_current(top, relative, true)?, &after(step)) {
+                bad.push(relative.to_owned());
+            }
+        }
+        bad
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(active_steps.len());
+        let chunk_size = active_steps.len().div_ceil(workers);
+        let parts: Vec<ProjectResult<Vec<String>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = active_steps
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || -> ProjectResult<Vec<String>> {
+                        let mut bad = Vec::new();
+                        for step in chunk {
+                            let relative = string(step, "path")?;
+                            if !same_file(&cl_read_current(top, relative, true)?, &after(step)) {
+                                bad.push(relative.to_owned());
+                            }
+                        }
+                        Ok(bad)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(landing_err("post-verify worker panicked")))
+                })
+                .collect()
+        });
+        let mut bad = Vec::new();
+        for part in parts {
+            bad.extend(part?);
+        }
+        bad
+    };
+    if let Some(first_bad) = post_conflicts.into_iter().next() {
+        return Ok(conflicts(vec![first_bad]));
     }
 
     let mut files_to_sync = Vec::new();
     let mut parents = BTreeSet::new();
-    for step in &record.steps {
-        if step["action"] == "keep" {
-            continue;
-        }
+    for step in &active_steps {
         let relative = string(step, "path")?;
-        if !same_file(&cl_read_current(top, relative, true)?, &after(step)) {
-            return Ok(conflicts(vec![relative.into()]));
-        }
         let path = root.join(relative);
         if step["action"] == "write" && step["new"]["mode"] != "120000" {
             files_to_sync.push(path.clone());
@@ -1117,15 +1268,29 @@ pub fn land(start: &Path, branch: &str, env: &HashMap<String, String>) -> Projec
     publish(start, branch, PublicationMode::Publish, env)
 }
 
-pub(super) fn land_queued(
+pub(super) fn verify_queue_checkout(
     start: &Path,
+    env: &HashMap<String, String>,
+) -> ProjectResult<(String, PathBuf)> {
+    let (top, index) = checkout(start, env)?;
+    landing_source_pin::verify_for_operation(Path::new(&top), &SourcePin::running())?;
+    Ok((top, index))
+}
+
+pub(super) fn land_queued_verified(
+    top: &str,
+    index: &Path,
     target: &str,
     branch: &str,
     source: &str,
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
-    publish(
-        start,
+    if source.is_empty() || source.starts_with('-') {
+        return Err(ProjectError::value("expected a branch name or commit"));
+    }
+    publish_verified(
+        top.to_owned(),
+        index.to_path_buf(),
         source,
         PublicationMode::Queued { target, branch },
         env,
@@ -1280,7 +1445,7 @@ fn publish_with_pin(
         return Err(ProjectError::value("expected a branch name or commit"));
     }
     let (top, index) = checkout(start, env)?;
-    landing_source_pin::verify(Path::new(&top), pin)?;
+    landing_source_pin::verify_for_operation(Path::new(&top), pin)?;
     publish_verified(top, index, branch, mode, env)
 }
 
@@ -1310,25 +1475,17 @@ fn publish_verified(
             "Run recover-landing.",
         ));
     }
-    let preflight = bl_land_now_preflight_rust(&top, branch, env)?;
+    let expected_target = match mode {
+        PublicationMode::Queued { target, .. } => Some(target),
+        _ => None,
+    };
+    let preflight = bl_land_now_preflight_and_validate_rust(&top, branch, expected_target, env)?;
     if !ok(&preflight) {
         return Ok(preflight);
     }
     let target = string(&preflight, "branch_ref")?;
-    if let PublicationMode::Queued {
-        target: expected, ..
-    } = mode
-    {
-        if expected != target {
-            return Err(landing_err("the integration checkout changed branches"));
-        }
-    }
-    let validation =
-        bl_land_now_validate_rust(&top, branch, target, string(&preflight, "source_ref")?, env)?;
-    if !ok(&validation) {
-        return Ok(validation);
-    }
-    let source = string(&validation, "source")?;
+    let source = string(&preflight, "source")?;
+    let file_mode = preflight["file_mode"] == true;
     let auto_replan = matches!(
         mode,
         PublicationMode::Publish | PublicationMode::Queued { .. }
@@ -1447,7 +1604,7 @@ fn publish_verified(
             &top,
             head,
             tree,
-            validation["file_mode"] == true,
+            file_mode,
             &[],
             &Map::new(),
             Some(&changes),
@@ -1684,13 +1841,12 @@ fn publish_verified(
             index_after: hash(&index_bytes),
             prepared_index: encode_b64(&index_bytes),
             steps,
-            state: LandingState::AbortedBeforeMutation,
+            state: LandingState::InterruptedMidMutation,
             input_snapshot: false,
             managed_admin: Vec::new(),
             delivery_ref: None,
             delivery_mode: DeliveryMode::WorkingTree,
         };
-        write_record(&record_path, &record)?;
         let settled = settle_attempt(
             &top,
             &index,
@@ -1723,7 +1879,7 @@ fn recover_with_pin(
     pin: &SourcePin,
 ) -> ProjectResult<Value> {
     let (top, index) = checkout(start, env)?;
-    landing_source_pin::verify(Path::new(&top), pin)?;
+    landing_source_pin::verify_for_operation(Path::new(&top), pin)?;
     recover_verified(top, index, env)
 }
 

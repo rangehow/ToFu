@@ -533,7 +533,12 @@ pub(super) async fn handle_coordination_reports_read(
     routes.notify_project_push(
         owner,
         &project,
-        &json!({"projectKey": project, "kind": "coordinator_report"}),
+        &json!({
+            "type": "project_brain_changed",
+            "projectSequence": now_millis(),
+            "projectKey": project,
+            "kind": "coordinator_report",
+        }),
     );
 
     match read_coordinator_reports(routes, owner, &project).await {

@@ -497,3 +497,267 @@ pub fn mark_started(head: &mut Value, due: &[(usize, u64)], now_ms: u64, command
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::hash::{Hash, Hasher};
+
+    use super::*;
+
+    fn hex_digest(text: &str) -> String {
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h1);
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        "salt".hash(&mut h2);
+        text.hash(&mut h2);
+        format!(
+            "{:016x}{:016x}{:016x}{:016x}",
+            h1.finish(),
+            h2.finish(),
+            h1.finish().rotate_left(13),
+            h2.finish().rotate_right(7)
+        )
+    }
+
+    fn sample_scope() -> ReportScope {
+        ReportScope {
+            owner: 7,
+            project_path: "/repo".into(),
+            coordinator_id: "coordinator-1".into(),
+            binding_revision: 3,
+        }
+    }
+
+    fn sample_board(scope: &ReportScope) -> Value {
+        json!({
+            "scope": scope,
+            "board": {
+                "tasks": [
+                    {"title": "Deliver patch", "status": "in_progress", "due": "2026-12-01T10:00:00Z"},
+                    {"title": "Done task", "status": "done", "due": "2026-12-01T09:00:00Z"},
+                    {"title": "Later task", "status": "pending", "due": "2026-12-01T12:00:00Z"},
+                ]
+            },
+            "commitments": [
+                {"title": "Deliver patch", "dueAt": 1_700_000_000_000u64, "state": "open", "wake": null},
+                {"title": "Later task", "dueAt": 1_700_000_600_000u64, "state": "open", "wake": null},
+            ]
+        })
+    }
+
+    #[test]
+    fn pending_next_notice_mark_started_and_due_witness_board_matching() {
+        let scope = sample_scope();
+        let mut head = sample_board(&scope);
+
+        assert_eq!(minute(0), Some(0));
+        assert_eq!(minute(1), Some(MINUTE_MS));
+        assert_eq!(minute(MINUTE_MS), Some(MINUTE_MS));
+        assert_eq!(minute(u64::MAX), None);
+
+        let items = pending(&head).expect("pending commitments");
+        assert_eq!(items, vec![(0, 1_700_000_000_000), (1, 1_700_000_600_000)]);
+        assert_eq!(next(&head), Some(Some(1_700_000_000_000)));
+
+        let witness = DueWitness {
+            scope: scope.clone(),
+            board_version: 5,
+            source_assignment_id: "assign-1".into(),
+            source_grant_revision: 2,
+            source_attempt_id: "att-1".into(),
+            commitments: vec![DueCommitment {
+                title: "Deliver patch".into(),
+                due_at: 1_700_000_000_000,
+            }],
+        };
+        assert!(witness.valid());
+        assert!(witness.matches_board(&head, 5, 1_700_000_000_000));
+        assert!(!witness.matches_board(&head, 4, 1_700_000_000_000));
+        assert!(!witness.matches_board(&head, 5, 1_699_999_999_999));
+
+        let (cmd, input) = notice(&head, &items[..1], 7, "coordinator-1", hex_digest);
+        assert!(cmd.starts_with("commitment-due:"));
+        assert!(input["content"].as_str().unwrap().contains("Deliver patch"));
+        assert!(matches_notice(
+            &json!({"actor": "virtual_user", "projection": input}),
+            &input
+        ));
+
+        mark_started(&mut head, &items[..1], 1_700_000_001_000, &cmd);
+        assert_eq!(
+            pending(&head),
+            Some(vec![(1, 1_700_000_600_000)]),
+            "started commitment must no longer appear pending"
+        );
+    }
+
+    #[test]
+    fn proposed_wake_extracts_from_dispatch_and_verifies_source_record() {
+        let scope = sample_scope();
+        let witness = DueWitness {
+            scope: scope.clone(),
+            board_version: 5,
+            source_assignment_id: "assign-worker".into(),
+            source_grant_revision: 2,
+            source_attempt_id: "att-worker".into(),
+            commitments: vec![DueCommitment {
+                title: "Deliver patch".into(),
+                due_at: 1_700_000_000_000,
+            }],
+        };
+        let delegation = json!({"attemptId": "att-worker", "policy": {"continuation": {"max": 1}}});
+        let auth_source = json!({"conversationId": "coordinator-1", "turnId": "turn-1"});
+        let wake_id = "assign-wake-1";
+        let payload = json!({
+            "head": {},
+            "coordination_binding_version": 3,
+            DUE_WITNESS: witness,
+            "changes": [{
+                "collection": "assignments",
+                "id": hex_digest(wake_id),
+                "expected_version": 0,
+                "value": {
+                    "record": {
+                        "id": wake_id,
+                        "execution": null,
+                        "request": {
+                            "coordinatorId": "coordinator-1",
+                            "recipientId": "coordinator-1",
+                            "projectPath": "/repo",
+                            "profile": {"mode": "coordinator"},
+                            "delegation": delegation,
+                            "authorizationSource": auth_source,
+                            "coordinatorWake": {
+                                "reason": "commitment_due",
+                                "commitments": witness.commitments,
+                            }
+                        },
+                        "grant": {
+                            "owner": 7,
+                            "bindingRevision": 3,
+                            "revision": 1,
+                            "revoked": false,
+                            "subject": "user-7",
+                            "tenant": null,
+                        }
+                    }
+                }
+            }]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let proposed = ProposedWake::from_dispatch(&payload, 7, "/repo", hex_digest)
+            .expect("valid proposed wake");
+        assert_eq!(proposed.subject, "user-7");
+
+        let source_record = json!({
+            "id": "assign-worker",
+            "request": {
+                "projectPath": "/repo",
+                "coordinatorId": "coordinator-1",
+                "profile": {"mode": "worker"},
+                "delegation": delegation,
+                "authorizationSource": auth_source,
+            },
+            "grant": {
+                "owner": 7,
+                "bindingRevision": 3,
+                "revision": 2,
+                "revoked": false,
+                "subject": "user-7",
+                "tenant": null,
+            }
+        });
+        assert!(proposed.source_matches(&source_record));
+
+        let mut revoked_source = source_record;
+        revoked_source["grant"]["revoked"] = json!(true);
+        assert!(!proposed.source_matches(&revoked_source));
+    }
+
+    #[test]
+    fn job_delivery_recovery_and_retained_schedule_enforce_identities() {
+        let scope = sample_scope();
+        let job = Job::new(&scope, 1_700_000_000_001, "gpt-5").expect("valid job");
+        assert_eq!(job.minute_ms % MINUTE_MS, 0);
+        assert!(Job::new(&scope, 1_700_000_000_001, "   ").is_none());
+
+        let jid = job.id(hex_digest);
+        assert!(jid.starts_with(JOB_PREFIX));
+        let row = job.scheduler_row(&jid, 1_700_000_000_000);
+        assert!(job.matches_scheduler(&row));
+        assert!(is_resident_notice(&job.principal(None), 7));
+        assert!(!is_resident_notice(&job.principal(None), 8));
+        assert_eq!(job.reply_config()["model"], "gpt-5");
+        assert_eq!(
+            recovery_model(&json!({"model": "  custom-m  "}), "default-m"),
+            "custom-m"
+        );
+        assert_eq!(
+            recovery_model(&json!({"model": "   "}), "default-m"),
+            "default-m"
+        );
+
+        // Delivery from_payload enforces 64-hex task_id, scope, and worker claim.
+        let delivery = Delivery {
+            user_id: 7,
+            task_id: jid.clone(),
+            worker_claim: WorkerClaim {
+                worker_id: "w-1".into(),
+                fencing_token: 4,
+            },
+        };
+        assert!(delivery.valid());
+        let delivery_payload = json!({
+            "user_id": 7,
+            "namespace": super::super::coordinator_board::namespace(),
+            "key": jid,
+            DELIVERY: delivery,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(Delivery::from_payload(&delivery_payload).is_some());
+
+        // Recovery & retained_schedule verify 24-hex historical task IDs.
+        let local = "2026-12-01 10:30";
+        let identity = super::super::router_report_notice::json_dumps_ascii_compact(&json!([
+            7,
+            "coordinator-1",
+            local,
+        ]));
+        let legacy_id = format!("{JOB_PREFIX}{}", &hex_digest(&identity)[..24]);
+        let recovery = Recovery {
+            user_id: 7,
+            task_id: legacy_id.clone(),
+            default_model: "gpt-5".into(),
+        };
+        let rec_payload = json!({
+            "user_id": 7,
+            "namespace": super::super::coordinator_board::namespace(),
+            "key": legacy_id,
+            RECOVERY: recovery,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(Recovery::from_payload(&rec_payload).is_some());
+
+        let legacy_row = json!({
+            "id": legacy_id,
+            "task_type": TASK_TYPE,
+            "user_id": 7,
+            "enabled": 1,
+            "schedule": format!("once:{local}"),
+            "target_conv_id": "coordinator-1",
+            "command": json!({"projectPath": "/repo", "coordinatorId": "coordinator-1", "bindingRevision": 3}).to_string(),
+        });
+        let (parsed_scope, at_ms) =
+            retained_schedule(&legacy_row, 7, hex_digest).expect("valid retained schedule");
+        assert_eq!(json!(parsed_scope), json!(scope));
+        assert!(at_ms > 0);
+        assert!(retained_schedule(&legacy_row, 8, hex_digest).is_none());
+    }
+}

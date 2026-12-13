@@ -180,9 +180,134 @@ fn closed_problem_envelope_round_trips_and_refuses_undeclared_members() {
     let original: serde_json::Value = serde_json::from_str(text).unwrap();
     let decoded: api::Problem = serde_json::from_value(original.clone()).expect("problem");
     assert_eq!(serde_json::to_value(&decoded).unwrap(), original);
-    let mut extended = original;
+    let mut extended = original.clone();
     extended["traceId"] = serde_json::Value::from("t");
-    assert!(serde_json::from_value::<api::Problem>(extended).is_err());
+    let err = serde_json::from_value::<api::Problem>(extended)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("unknown field `traceId`"),
+        "expected unknown field rejection, got: {err}"
+    );
+}
+
+#[test]
+fn api_wire_types_reject_missing_required_fields_null_and_wrong_primitives() {
+    let problem_base: serde_json::Value = serde_json::from_str(
+        r#"{"type":"about:blank","title":"Not Found","status":404,"detail":"x","instance":"/api/v4/x","code":"not_found","requestId":"r"}"#,
+    )
+    .unwrap();
+
+    // Missing required field (`status` and `title`).
+    for required in ["type", "title", "status", "code", "requestId"] {
+        let mut missing = problem_base.clone();
+        missing.as_object_mut().unwrap().remove(required);
+        let err = serde_json::from_value::<api::Problem>(missing)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("missing field `{required}`")),
+            "expected missing field `{required}`, got: {err}"
+        );
+    }
+
+    // Wrong primitive type (`status` as string instead of integer).
+    let mut bad_status = problem_base.clone();
+    bad_status["status"] = serde_json::json!("404");
+    let err = serde_json::from_value::<api::Problem>(bad_status)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("invalid type"),
+        "expected invalid type error for status, got: {err}"
+    );
+
+    // Explicit `null` for non-nullable required field `title`.
+    let mut null_title = problem_base;
+    null_title["title"] = serde_json::Value::Null;
+    let err = serde_json::from_value::<api::Problem>(null_title)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("invalid type: null"),
+        "expected null rejection for title, got: {err}"
+    );
+
+    // SyncHeartbeat fixture negative controls: missing field, wrong primitive, null, undeclared field.
+    let hb_path = repository().join("contracts/fixtures/sync_v3/SyncHeartbeat.json");
+    let hb_base: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(hb_path).unwrap()).unwrap();
+    for required in [
+        "conversationId",
+        "cursor",
+        "degraded",
+        "serverBootId",
+        "type",
+    ] {
+        let mut hb_missing = hb_base.clone();
+        hb_missing.as_object_mut().unwrap().remove(required);
+        let err = serde_json::from_value::<api::ConversationSyncV3SyncHeartbeat>(hb_missing)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("missing field `{required}`")),
+            "expected missing `{required}`, got: {err}"
+        );
+    }
+
+    let mut hb_bad_bool = hb_base.clone();
+    hb_bad_bool["degraded"] = serde_json::json!("true");
+    let err = serde_json::from_value::<api::ConversationSyncV3SyncHeartbeat>(hb_bad_bool)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("invalid type"),
+        "expected invalid type for degraded, got: {err}"
+    );
+
+    let mut hb_null_cursor = hb_base.clone();
+    hb_null_cursor["cursor"] = serde_json::Value::Null;
+    let err = serde_json::from_value::<api::ConversationSyncV3SyncHeartbeat>(hb_null_cursor)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("invalid type: null"),
+        "expected null rejection for cursor, got: {err}"
+    );
+
+    let mut hb_extra = hb_base;
+    hb_extra["unexpectedField"] = serde_json::json!(1);
+    let err = serde_json::from_value::<api::ConversationSyncV3SyncHeartbeat>(hb_extra)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("unknown field `unexpectedField`"),
+        "expected unknown field rejection on SyncHeartbeat, got: {err}"
+    );
+
+    // SyncResetRequired fixture: wrong enum/discriminator value and null reason.
+    let reset_path = repository().join("contracts/fixtures/sync_v3/SyncResetRequired.json");
+    let reset_base: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(reset_path).unwrap()).unwrap();
+    let mut reset_null = reset_base.clone();
+    reset_null["reason"] = serde_json::Value::Null;
+    let err = serde_json::from_value::<api::ConversationSyncV3SyncResetRequired>(reset_null)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("invalid type: null"),
+        "expected null rejection for reason, got: {err}"
+    );
+
+    let mut reset_bad_reason = reset_base;
+    reset_bad_reason["reason"] = serde_json::json!("bogus_reset_reason");
+    let err = serde_json::from_value::<api::ConversationSyncV3SyncResetRequired>(reset_bad_reason)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("unknown variant `bogus_reset_reason`"),
+        "expected unknown variant rejection for reason, got: {err}"
+    );
 }
 
 #[test]

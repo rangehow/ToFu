@@ -62,12 +62,16 @@ pub(in crate::routes::project_workspace) async fn update_refs(
             request_id,
         );
     };
+    let project_for_push = project.to_string_lossy().into_owned();
     match tokio::task::spawn_blocking(move || {
         port.update_project_integration_refs(owner, &project, action)
     })
     .await
     {
-        Ok(Ok(value)) => v4_json_response(method, StatusCode::OK, &value, request_id),
+        Ok(Ok(value)) => {
+            routes.notify_project_integration(owner, &project_for_push);
+            v4_json_response(method, StatusCode::OK, &value, request_id)
+        }
         Ok(Err(error)) => v4_problem_with_code(
             method,
             error.status,
@@ -81,6 +85,7 @@ pub(in crate::routes::project_workspace) async fn update_refs(
 }
 
 pub(in crate::routes::project_workspace) async fn prune(
+    routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -88,9 +93,10 @@ pub(in crate::routes::project_workspace) async fn prune(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    if let Err(response) = integration_owner(principal, method, path, request_id) {
-        return *response;
-    }
+    let owner = match integration_owner(principal, method, path, request_id) {
+        Ok(owner) => owner,
+        Err(response) => return *response,
+    };
     let input = match parse_json_body(body, headers, false, false, Some(&["path"])) {
         Ok(input) => input,
         Err(detail) => return v4_bad_request(method, &detail, path, request_id),
@@ -102,8 +108,12 @@ pub(in crate::routes::project_workspace) async fn prune(
     let Some(project) = active_project_path_opt(explicit) else {
         return v4_bad_request(method, "No project path is active", path, request_id);
     };
+    let project_for_push = project.to_string_lossy().into_owned();
     match tokio::task::spawn_blocking(move || prune_integration_worktrees(&project)).await {
-        Ok(Ok(())) => v4_json_response(method, StatusCode::OK, &json!({"ok":true}), request_id),
+        Ok(Ok(())) => {
+            routes.notify_project_integration(owner, &project_for_push);
+            v4_json_response(method, StatusCode::OK, &json!({"ok":true}), request_id)
+        }
         Ok(Err(error)) => v4_problem_with_code(
             method,
             StatusCode::CONFLICT,

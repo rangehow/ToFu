@@ -986,19 +986,62 @@ mod tests {
 
     #[test]
     fn a_contract_that_admits_frames_by_count_is_refused() {
-        let text = include_str!("../../../contracts/storage_v2.json").replace(
-            "\"activeFrameCountAdmission\": \"none\"",
-            "\"activeFrameCountAdmission\": \"bounded\"",
-        );
-        assert!(load(&text).is_err());
+        let mut doc: Value =
+            serde_json::from_str(include_str!("../../../contracts/storage_v2.json"))
+                .expect("committed storage_v2.json parses");
+        doc["frame"]["activeFrameCountAdmission"] = json!("bounded");
+        let text = serde_json::to_string(&doc).expect("serialize mutated contract");
+        let err = load(&text).unwrap_err();
+        assert_eq!(err, "storage.v2 must not admit frames by count");
     }
 
     #[test]
     fn a_contract_with_duplicate_exhaustion_reasons_is_refused() {
-        let text = include_str!("../../../contracts/storage_v2.json").replace(
-            "\"nonRetryableReasons\": [\n      \"domain_resource_bound\"\n    ]",
-            "\"nonRetryableReasons\": [\n      \"domain_resource_bound\",\n      \"domain_resource_bound\"\n    ]",
+        let mut doc: Value =
+            serde_json::from_str(include_str!("../../../contracts/storage_v2.json"))
+                .expect("committed storage_v2.json parses");
+        doc["nativeResourceExhaustionDiagnostics"]["nonRetryableReasons"] =
+            json!(["domain_resource_bound", "domain_resource_bound"]);
+        let text = serde_json::to_string(&doc).expect("serialize mutated contract");
+        let err = load(&text).unwrap_err();
+        assert_eq!(
+            err,
+            "storage.v2 non-retryable exhaustion reasons are invalid"
         );
-        assert!(load(&text).is_err());
+    }
+
+    #[test]
+    fn structural_contract_mutations_surface_exact_semantic_errors() {
+        let base: Value = serde_json::from_str(include_str!("../../../contracts/storage_v2.json"))
+            .expect("committed storage_v2.json parses");
+
+        let mut bad_format = base.clone();
+        bad_format["format"] = json!("tofu.storage-protocol.v99");
+        assert_eq!(
+            load(&serde_json::to_string(&bad_format).unwrap()).unwrap_err(),
+            "storage_v2.json has an unexpected format"
+        );
+
+        let mut bad_fields = base.clone();
+        bad_fields["fields"].as_array_mut().unwrap().pop();
+        assert_eq!(
+            load(&serde_json::to_string(&bad_fields).unwrap()).unwrap_err(),
+            "storage_v2.json field IDs must be exactly 0..21"
+        );
+
+        let mut bad_fastpath = base.clone();
+        bad_fastpath["nativeFastpath"]["intervalMilliseconds"]["minimum"] = json!(5000);
+        bad_fastpath["nativeFastpath"]["intervalMilliseconds"]["maximum"] = json!(100);
+        assert_eq!(
+            load(&serde_json::to_string(&bad_fastpath).unwrap()).unwrap_err(),
+            "storage_v2.json native fastpath bounds are invalid"
+        );
+
+        let mut bad_lineage = base;
+        bad_lineage["applicationSemantics"]["conversationSyncLineage"]["hexDigits"] = json!(32);
+        assert_eq!(
+            load(&serde_json::to_string(&bad_lineage).unwrap()).unwrap_err(),
+            "storage.v2 conversation sync lineage is incomplete"
+        );
     }
 }

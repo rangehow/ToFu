@@ -1844,7 +1844,13 @@ mod tests {
             fs::read_to_string(root.join(API_RELEASE_CONTRACT)).expect("read release");
 
         let dup = format!("{contract_yaml}\nopenapi: 3.1.0\n");
-        assert!(load(&dup, &release_yaml).is_err());
+        let dup_err = load(&dup, &release_yaml)
+            .err()
+            .expect("duplicate top-level key must be rejected");
+        assert!(
+            dup_err.contains("duplicate entry with key \"openapi\""),
+            "unexpected duplicate-key error: {dup_err}"
+        );
 
         let mut loaded = load(&contract_yaml, &release_yaml).unwrap();
         loaded.document["x-tofu-command-retry"]["maxAttempts"] = Value::from(1);

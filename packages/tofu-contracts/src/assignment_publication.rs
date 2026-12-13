@@ -341,3 +341,243 @@ pub fn authorize_file_publication(
 fn hex(value: &str, length: usize) -> bool {
     value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex_str(ch: char, len: usize) -> String {
+        std::iter::repeat_n(ch, len).collect()
+    }
+
+    fn sample_pub() -> AssignmentPublication {
+        AssignmentPublication {
+            contract: JOB_CONTRACT.into(),
+            job_id: format!("{JOB_KIND}:{}", hex_str('a', 64)),
+            owner: 7,
+            project_path: "/repo".into(),
+            assignment_id: "asgn-1".into(),
+            grant_revision: 2,
+            result_revision: 3,
+            conversation_id: "worker-1".into(),
+            turn_id: "turn-1".into(),
+            attempt_id: "att-1".into(),
+            executor_task_id: "exec-1".into(),
+            workspace_id: 9,
+            work_id: "work-1".into(),
+            base_sha: hex_str('1', 40),
+            checkpoint_sha: hex_str('2', 40),
+            write_paths: vec!["src/lib.rs".into()],
+        }
+    }
+
+    fn sample_workspace(pub_req: &AssignmentPublication, phase: &str) -> Value {
+        json!({
+            "id": pub_req.workspace_id,
+            "user_id": pub_req.owner,
+            "project_root": pub_req.project_path,
+            "task_id": pub_req.work_id,
+            "base_sha": pub_req.base_sha,
+            "checkpoint_sha": pub_req.checkpoint_sha,
+            "state": "checkpointed",
+            "origin": {
+                "_projectDispatchAdmission": {
+                    "owner": pub_req.owner,
+                    "projectPath": pub_req.project_path,
+                    "assignmentId": pub_req.assignment_id,
+                    "revision": pub_req.grant_revision,
+                    "recipientId": pub_req.conversation_id,
+                },
+                "delivery": {
+                    "taskOutcome": "completed",
+                    "executorTaskId": pub_req.executor_task_id,
+                    "checkpointSha": pub_req.checkpoint_sha,
+                    "state": "pending",
+                },
+                WORKSPACE_PUBLICATION_FIELD: {
+                    "jobId": pub_req.job_id,
+                    "phase": phase,
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn publication_validation_key_derivation_and_pinning_checks() {
+        let mut p = sample_pub();
+        assert!(p.valid(7));
+        assert!(!p.valid(8));
+        assert!(!p.valid(0));
+
+        // Mismatched SHA length (40 vs 64) or bad path rejected.
+        p.checkpoint_sha = hex_str('2', 64);
+        assert!(!p.valid(7));
+        p = sample_pub();
+        p.project_path = "relative/path".into();
+        assert!(!p.valid(7));
+        p = sample_pub();
+        p.write_paths = (0..33).map(|i| format!("f{i}")).collect();
+        assert!(!p.valid(7));
+
+        let key = sample_pub().durable_key(|_| hex_str('f', 64));
+        assert_eq!(key, format!("{JOB_KIND}:{}", hex_str('f', 64)));
+
+        assert!(workspace_is_pinned(
+            &json!({WORKSPACE_PUBLICATION_FIELD: {"phase": "queued"}})
+        ));
+        assert!(workspace_is_pinned(
+            &json!({WORKSPACE_PUBLICATION_FIELD: {"phase": "applying"}})
+        ));
+        assert!(workspace_is_pinned(
+            &json!({WORKSPACE_PUBLICATION_FIELD: {"phase": "delivered"}})
+        ));
+        assert!(!workspace_is_pinned(
+            &json!({WORKSPACE_PUBLICATION_FIELD: {"phase": "cancelled"}})
+        ));
+        assert!(!workspace_is_pinned(&json!({})));
+    }
+
+    #[test]
+    fn authorization_matching_and_unsettled_effect_guards() {
+        let p = sample_pub();
+        let assignment = json!({
+            "id": p.assignment_id,
+            "grant": {"owner": 7, "revision": 2, "revoked": false},
+            "request": {
+                "projectPath": "/repo",
+                "recipientId": "worker-1",
+                "profile": {"mode": "files", "writePaths": ["src/lib.rs"]}
+            },
+            "execution": {"attemptId": "att-1", "turnId": "turn-1", "taskId": "work-1"},
+            "review": {"decision": "accept", "note": "LGTM", "resultRevision": 3},
+            "publication": null,
+            "modelAttempts": [{"phase": "settled"}],
+            "toolAttempts": [{"phase": "executor_returned"}],
+        });
+        assert!(p.matches_reviewed_assignment(&assignment));
+        assert!(!p.matches_approval(&assignment));
+        assert!(p.no_unsettled_effects(&assignment));
+
+        // Pending dispatch_intent fails no_unsettled_effects.
+        let mut unsettled = assignment.clone();
+        unsettled["modelAttempts"] = json!([{"phase": "dispatch_intent"}]);
+        assert!(!p.no_unsettled_effects(&unsettled));
+
+        // authorize_file_publication attaches immutable approval and allows exact idempotent replay.
+        let approved =
+            authorize_file_publication(&assignment, 2, 3, &p.checkpoint_sha, "7", 1234.0)
+                .expect("authorizes cleanly");
+        assert!(p.matches_approval(&approved));
+        assert_eq!(
+            authorize_file_publication(&approved, 2, 3, &p.checkpoint_sha, "7", 9999.0).unwrap(),
+            approved
+        );
+        assert_eq!(
+            authorize_file_publication(&approved, 2, 3, &hex_str('9', 40), "7", 9999.0)
+                .unwrap_err(),
+            "Publication authorization is immutable"
+        );
+        assert_eq!(
+            authorize_file_publication(&assignment, 99, 3, &p.checkpoint_sha, "7", 1234.0)
+                .unwrap_err(),
+            "Publication requires an accepted exact completed file-task result"
+        );
+    }
+
+    #[test]
+    fn advance_origin_state_machine_transitions_and_receipt_guards() {
+        let p = sample_pub();
+        let mut ws = sample_workspace(&p, "queued");
+        assert!(p.ready_workspace(&ws));
+
+        // Approved queued -> applying.
+        let applying_origin = p
+            .advance_origin(&ws, None, true, 1000)
+            .expect("queued -> applying ok")
+            .expect("origin changed");
+        assert_eq!(
+            applying_origin[WORKSPACE_PUBLICATION_FIELD]["phase"],
+            "applying"
+        );
+
+        // Unapproved queued -> cancelled/closed.
+        let cancelled_origin = p
+            .advance_origin(&ws, None, false, 1000)
+            .expect("queued -> cancelled ok")
+            .expect("origin changed");
+        assert_eq!(
+            cancelled_origin[WORKSPACE_PUBLICATION_FIELD]["phase"],
+            "cancelled"
+        );
+        assert_eq!(cancelled_origin["delivery"]["state"], "closed");
+
+        // Receipt while still queued is rejected.
+        let receipt = WorktreeReceipt {
+            commit: hex_str('3', 40),
+            head: hex_str('4', 40),
+            checkpoint: p.checkpoint_sha.clone(),
+            mode: DeliveryMode::Committed,
+        };
+        assert_eq!(
+            p.advance_origin(&ws, Some(&receipt), true, 2000)
+                .unwrap_err(),
+            "File publication has no authorized Git effect"
+        );
+
+        // Receipt with mismatched checkpoint is rejected.
+        ws["origin"] = applying_origin;
+        let bad_receipt = WorktreeReceipt {
+            commit: receipt.commit.clone(),
+            head: receipt.head.clone(),
+            checkpoint: hex_str('9', 40),
+            mode: DeliveryMode::Committed,
+        };
+        assert_eq!(
+            p.advance_origin(&ws, Some(&bad_receipt), true, 2000)
+                .unwrap_err(),
+            "File publication Git receipt escaped its checkpoint"
+        );
+
+        // Applying + valid receipt -> delivered, and exact replay returns Ok(None).
+        let delivered_origin = p
+            .advance_origin(&ws, Some(&receipt), true, 2000)
+            .expect("applying -> delivered ok")
+            .expect("origin updated");
+        assert_eq!(
+            delivered_origin[WORKSPACE_PUBLICATION_FIELD]["phase"],
+            "delivered"
+        );
+        assert_eq!(delivered_origin["delivery"]["publicationMode"], "committed");
+        assert_eq!(delivered_origin["delivery"]["targetSha"], receipt.commit);
+
+        ws["origin"] = delivered_origin;
+        assert_eq!(
+            p.advance_origin(&ws, Some(&receipt), true, 3000).unwrap(),
+            None
+        );
+
+        // Unchanged delivery mode sets phase=no_changes and targetSha=head.
+        let mut ws_unchanged = sample_workspace(&p, "applying");
+        let unchanged_receipt = WorktreeReceipt {
+            mode: DeliveryMode::Unchanged,
+            ..receipt
+        };
+        let unchanged_origin = p
+            .advance_origin(&ws_unchanged, Some(&unchanged_receipt), true, 4000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged_origin["delivery"]["phase"], "no_changes");
+        assert_eq!(
+            unchanged_origin["delivery"]["targetSha"],
+            unchanged_receipt.head
+        );
+
+        // Mismatched jobId rejected.
+        ws_unchanged["origin"][WORKSPACE_PUBLICATION_FIELD]["jobId"] = json!("wrong-job");
+        assert_eq!(
+            p.advance_origin(&ws_unchanged, None, true, 4000)
+                .unwrap_err(),
+            "File publication workspace generation changed"
+        );
+    }
+}

@@ -472,7 +472,9 @@ function metadataRow(
     updatedAt: timestamp(source.updatedAt ?? source.createdAt, now),
     cachedAt: now,
     rev: typeof source.rev === 'number' && Number.isFinite(source.rev)
-      ? source.rev : null,
+      ? source.rev
+      : (typeof source._serverRev === 'number' && Number.isFinite(source._serverRev)
+        ? source._serverRev : null),
     msgCount: nonNegativeInteger(source._serverTurnCount),
     settings: extractConversationCacheSettings(source),
   };
@@ -508,7 +510,9 @@ function sidebarRow(
     ),
     cachedAt: now,
     rev: typeof source.rev === 'number' && Number.isFinite(source.rev)
-      ? source.rev : null,
+      ? source.rev
+      : (typeof source._serverRev === 'number' && Number.isFinite(source._serverRev)
+        ? source._serverRev : null),
     msgCount: nonNegativeInteger(count),
     settings: record(source.settings) ?? {},
   };

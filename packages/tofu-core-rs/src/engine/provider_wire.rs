@@ -2210,6 +2210,26 @@ pub fn stream_decode(
     let mut stream_done = false;
     let mut feed_error: Option<canonical::Error> = None;
 
+    let mut pending_text = String::new();
+    let mut pending_thinking = String::new();
+    let flush_pending = |pending_text: &mut String,
+                         pending_thinking: &mut String,
+                         on_item: &mut dyn FnMut(StreamItem),
+                         cancel: &CancelToken| {
+        if !pending_thinking.is_empty() {
+            let chunk = std::mem::take(pending_thinking);
+            if !cancel.is_cancelled() {
+                on_item(StreamItem::Thinking(chunk));
+            }
+        }
+        if !pending_text.is_empty() {
+            let chunk = std::mem::take(pending_text);
+            if !cancel.is_cancelled() {
+                on_item(StreamItem::Text(chunk));
+            }
+        }
+    };
+
     loop {
         if cancel.is_cancelled() {
             let partial_text = parser.partial_text().to_owned();
@@ -2230,9 +2250,44 @@ pub fn stream_decode(
                 if stream_done {
                     continue;
                 }
-                match parser.feed(&buf[..n], &mut |delta| {
-                    dispatch_delta(delta, on_item, cancel)
-                }) {
+                let feed_outcome = parser.feed(&buf[..n], &mut |delta| {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    match delta {
+                        IncrementalDelta::Text(text) => {
+                            if text.is_empty() {
+                                return;
+                            }
+                            if !pending_thinking.is_empty() {
+                                let chunk = std::mem::take(&mut pending_thinking);
+                                on_item(StreamItem::Thinking(chunk));
+                            }
+                            pending_text.push_str(&text);
+                        }
+                        IncrementalDelta::Thinking(thinking) => {
+                            if thinking.is_empty() {
+                                return;
+                            }
+                            if !pending_text.is_empty() {
+                                let chunk = std::mem::take(&mut pending_text);
+                                on_item(StreamItem::Text(chunk));
+                            }
+                            pending_thinking.push_str(&thinking);
+                        }
+                        other => {
+                            flush_pending(
+                                &mut pending_text,
+                                &mut pending_thinking,
+                                on_item,
+                                cancel,
+                            );
+                            dispatch_delta(other, on_item, cancel);
+                        }
+                    }
+                });
+                flush_pending(&mut pending_text, &mut pending_thinking, on_item, cancel);
+                match feed_outcome {
                     Ok(FeedResult::Continue) => {}
                     Ok(FeedResult::Done) => {
                         stream_done = true;

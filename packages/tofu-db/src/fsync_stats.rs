@@ -1042,7 +1042,12 @@ fn foreground_counters() -> ForegroundCounters {
     ForegroundCounters {
         requests: FOREGROUND_REQUESTS.load(Ordering::Relaxed),
         commits: component_stage_calls(COMPONENT_FOREGROUND, STAGE_ENGINE_COMMIT),
-        wait_nanos: FOREGROUND_WAIT_NANOS.load(Ordering::Relaxed),
+        wait_nanos: FOREGROUND_WAIT_NANOS
+            .load(Ordering::Relaxed)
+            .saturating_add(component_stage_nanos(
+                COMPONENT_FOREGROUND,
+                STAGE_WAL_BARRIER_WAIT,
+            )),
     }
 }
 

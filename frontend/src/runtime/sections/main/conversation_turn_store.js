@@ -1392,28 +1392,35 @@ const _conversationSurfaceController = createConversationSurfaceController({
    * appears. The signature makes the fill visible to that compare. Cache
    * misses return null and simply rejoin the already-queued batch — no extra
    * requests. */
-  costSignatureSnapshot(state) {
-    const signatures = new Map();
-    if (typeof calcCostCny !== 'function') return signatures;
-    const turnsById = state?.turnsById || {};
-    for (const turnId of entityRecordKeys(turnsById)) {
-      const turn = turnsById[turnId];
-      if (!turn || turn.actor !== 'assistant') continue;
-      if (!['completed', 'interrupted', 'truncated', 'failed']
-          .includes(turn.status)) continue;
-      const projection = turn.projection || {};
-      if (projection.cost || !projection.usage) continue;
-      const cost = calcCostCny(
-        projection.usage,
-        projection.model || '',
-        projection.providerId || projection.provider_id || '',
-      );
-      if (cost && cost.costCny > 0) {
-        signatures.set(turnId, String(cost.costCny));
+  costSignatureSnapshot: (() => {
+    const SETTLED = new Set(['completed', 'interrupted', 'truncated', 'failed']);
+    const unpriced = new WeakMap();
+    const priced = new WeakMap();
+    return function costSignatureSnapshot(state) {
+      const signatures = new Map();
+      const turnsById = typeof calcCostCny === 'function' ? state?.turnsById : null;
+      if (!turnsById) return signatures;
+      let list = unpriced.get(turnsById);
+      if (!list) {
+        list = entityRecordKeys(turnsById).flatMap((id) => {
+          const turn = turnsById[id];
+          return turn && turn.actor === 'assistant' && SETTLED.has(turn.status)
+            && turn.projection && !turn.projection.cost && turn.projection.usage ? [[id, turn]] : [];
+        });
+        if (isPublishedEntityRecord(turnsById)) unpriced.set(turnsById, list);
       }
-    }
-    return signatures;
-  },
+      for (const [id, turn] of list) {
+        let value = priced.get(turn);
+        if (value === undefined) {
+          const p = turn.projection;
+          const cost = calcCostCny(p.usage, p.model || '', p.providerId || p.provider_id || '');
+          if (cost && cost.costCny > 0) priced.set(turn, value = String(cost.costCny));
+        }
+        if (value !== undefined) signatures.set(id, value);
+      }
+      return signatures;
+    };
+  })(),
   getScrollViewport() {
     return document.getElementById('chatContainer');
   },
@@ -1849,6 +1856,23 @@ runtimeScope.ConversationTurnRead = Object.freeze({
 });
 
 const _backgroundActivityEvidenceChanged = createBackgroundActivityEvidenceObserver();
+let _lastSurfaceComp = null;
+function _bridgeComposedUpdate(conv, state, transientState, presentationState, repaint) {
+  const prev = _lastSurfaceComp;
+  const ids = runtimeScope.ConversationSwarmPresentation?.overlaidTurnIds?.(presentationState) || [];
+  _lastSurfaceComp = conv?.id ? { convId: conv.id, state, presentationState, plain: transientState === state, ids } : null;
+  const u = repaint?.update;
+  if (!u || presentationState === state || !prev || prev.convId !== conv?.id || u.previousState !== prev.state
+      || !u.changes || u.changes.reset || transientState !== state || !prev.plain || ids.length !== prev.ids.length) {
+    return repaint || {};
+  }
+  const dirty = new Set(u.changes.turnIds);
+  const prevSet = new Set(prev.ids);
+  if (!ids.every((id) => prevSet.has(id) && (dirty.has(id) || presentationState.turnsById[id] === prev.presentationState.turnsById[id]))) {
+    return repaint || {};
+  }
+  return { ...repaint, update: { ...u, previousState: prev.presentationState } };
+}
 function _renderConversationSurfaceState(conv, state, repaint) {
   _pageCrashJournal.noteContext();
 
@@ -1865,10 +1889,13 @@ function _renderConversationSurfaceState(conv, state, repaint) {
   const presentationState = runtimeScope.ConversationSwarmPresentation?.compose?.(
     conv, state, transientState,
   ) || transientState;
+  const effectiveRepaint = _bridgeComposedUpdate(
+    conv, state, transientState, presentationState, repaint,
+  );
   return _conversationSurfaceController.render(
     conv,
     presentationState,
-    repaint || {},
+    effectiveRepaint,
   );
 }
 
@@ -1948,6 +1975,27 @@ runtimeScope.requestAuthoritativeConversationRender = function (
 
 (function installConversationTurnStore(global) {
   'use strict';
+  const _mountedTurnNodeById = new Map();
+  let _mountedTurnCacheConvId = '';
+  function _findMountedTurnNode(conversationId, turnId) {
+    if (activeConvId !== conversationId) return null;
+    const chatInner = document.getElementById('chatInner');
+    if (!chatInner) return null;
+    if (_mountedTurnCacheConvId !== conversationId) {
+      _mountedTurnNodeById.clear();
+      _mountedTurnCacheConvId = conversationId;
+    }
+    const cached = _mountedTurnNodeById.get(turnId);
+    if (cached && cached.isConnected
+        && cached.getAttribute('data-turn-id') === turnId
+        && chatInner.contains(cached)) {
+      return cached;
+    }
+    const found = chatInner.querySelector(`[data-turn-id="${CSS.escape(turnId)}"]`) || null;
+    if (found) _mountedTurnNodeById.set(turnId, found);
+    else _mountedTurnNodeById.delete(turnId);
+    return found;
+  }
   runtimeScope.ConversationTurnStore = createConversationTurnRuntime({
     api: conversationSyncApi,
     streamClientId: requiredApiTransport.pageRequestId(),
@@ -2022,14 +2070,11 @@ runtimeScope.requestAuthoritativeConversationRender = function (
     },
     getTurnMountToken: (() => {
       const tracker = createTurnMountTracker({
-        root: typeof document === 'undefined' ? undefined : document,
+        root: typeof document === 'undefined'
+          ? undefined
+          : (document.getElementById('chatContainer') || document),
         observer: typeof MutationObserver === 'function' ? MutationObserver : undefined,
-        findTurn(conversationId, turnId) {
-          return activeConvId === conversationId
-            ? document.getElementById('chatInner')?.querySelector(
-              `[data-turn-id="${CSS.escape(turnId)}"]`,
-            ) || null : null;
-        },
+        findTurn: _findMountedTurnNode,
       });
       if (typeof retainedCompositionLifecycle !== 'undefined') {
         retainedCompositionLifecycle.add(() => tracker.destroy());
@@ -2037,13 +2082,16 @@ runtimeScope.requestAuthoritativeConversationRender = function (
       return tracker.getToken;
     })(),
     isTurnMounted(conversationId, turnId) {
-      const node = activeConvId === conversationId && document.getElementById('chatInner')?.querySelector(
-        `[data-turn-id="${CSS.escape(turnId)}"]`,
-      );
+      const node = _findMountedTurnNode(conversationId, turnId);
       // The office keeps the chat column mounted but hidden: a hidden turn has no paint opportunity.
       return Boolean(node) && node.checkVisibility?.() !== false;
     },
     disposeRenderedState(conversationId) {
+      if (_mountedTurnCacheConvId === conversationId) {
+        _mountedTurnNodeById.clear();
+        _mountedTurnCacheConvId = '';
+      }
+      if (_lastSurfaceComp?.convId === conversationId) _lastSurfaceComp = null;
       _turnReviewPresentation.disposeConversation(conversationId);
       const modelNotice = document.getElementById('composerModelNotice');
       if (modelNotice?.dataset.conversationId === conversationId) {
@@ -2065,6 +2113,10 @@ runtimeScope.requestAuthoritativeConversationRender = function (
       if (typeof showToast === 'function') showToast('停止请求未确认，请重试', 'warning');
     },
     buildNavigation(conv) {
+      // When a Surface paint is already pending, afterConversationCommit will
+      // update the scroll-to-bottom button and turn nav immediately after the
+      // DOM commits — avoiding a duplicate pre-rAF synchronous layout read.
+      if (conv?.id && !_conversationSurfaceController.ownsConversation(conv.id)) return;
       _updateScrollToBottomBtn();
       if (typeof buildTurnNav === 'function') buildTurnNav(conv);
     },

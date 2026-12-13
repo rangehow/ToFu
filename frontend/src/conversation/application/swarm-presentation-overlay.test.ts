@@ -67,3 +67,18 @@ it('follows a lane change to its new newest Turn', () => {
   expect(composed.turnsById.launch).not.toBe(next.turnsById.launch);
   expect(composed.turnsById.launch?.projection.toolRounds?.[0]?._swarmRunId).toBe('run-launch');
 });
+
+it('preserves rebased Turn references for unchanged swarm turns across streaming deltas', () => {
+  const base = transcript(0, 10, (index) => index === 1, true);
+  const first = swarmPresentationOverlay.compose('conv', base, base, () => null);
+  const turns = editEntityRecord(base.turnsById as Record<string, unknown>);
+  turns.record['recent-9'] = {
+    ...(base.turnsById['recent-9'] as object),
+    projectionRevision: 2,
+    projection: { content: 'streamed delta', toolRounds: [] },
+  };
+  const updated = { ...base, turnsById: turns.finish() } as unknown as TurnState;
+  const second = swarmPresentationOverlay.compose('conv', updated, updated, () => null);
+  expect(second.turnsById['recent-1']).toBe(first.turnsById['recent-1']);
+  expect(second.turnsById['recent-9']).toBe(updated.turnsById['recent-9']);
+});

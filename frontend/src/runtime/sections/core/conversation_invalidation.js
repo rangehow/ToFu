@@ -194,7 +194,9 @@ function _activeConversationWake() {
 
 function _revalidateOnResume(trigger) {
 
-  _modelPickerStartup.recover();
+  _modelPickerStartup.recover({
+    refreshIfLoaded: trigger !== 'visibilitychange' && trigger !== 'periodic',
+  });
   const refreshCatalog = _acquireBootLoad();
   const identityRefresh = typeof initCurrentUserId === 'function'
     ? initCurrentUserId() : Promise.resolve(null);

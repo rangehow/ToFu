@@ -134,6 +134,17 @@ mod tests {
             node_id: None,
             capability: None,
         };
-        assert!(policy.validate().is_err());
+        let err = policy.validate().unwrap_err();
+        assert_eq!(err.code, codes::INVALID);
+        assert_eq!(err.message, "pinned placement requires node_id");
+
+        let pref = PlacementPolicy {
+            mode: PlacementMode::Preferred,
+            node_id: None,
+            capability: None,
+        };
+        let pref_err = pref.validate().unwrap_err();
+        assert_eq!(pref_err.code, codes::INVALID);
+        assert_eq!(pref_err.message, "preferred placement requires capability");
     }
 }

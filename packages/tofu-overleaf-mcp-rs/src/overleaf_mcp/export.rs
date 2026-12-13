@@ -220,37 +220,190 @@ pub fn export_build_release(payload: &Value) -> RpcResult<Value> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn validates_export_config_edge_cases() {
-        assert!(
-            export_validate_config(&json!({"cache_bytes": 0, "compile_seconds": null})).is_ok()
-        );
-        assert!(export_validate_config(&json!({"cache_bytes": true})).is_err());
-        assert!(export_validate_config(&json!({"cache_bytes": -1})).is_err());
-        assert!(export_validate_config(&json!({"compile_seconds": 0})).is_err());
-        assert!(export_validate_config(&json!({"compile_seconds": true})).is_err());
-    }
-
-    #[test]
-    fn manifest_enforces_main_file_and_pdf_consistency() {
-        let id = json!({
+    fn sample_identity() -> Value {
+        json!({
             "schema_version": 1,
             "owner_user_id": 7,
             "project_id": "a".repeat(24),
             "request_id": "b".repeat(32)
-        });
-        let err = export_build_manifest(&json!({
+        })
+    }
+
+    #[test]
+    fn validates_export_config_edge_cases() {
+        assert_eq!(
+            export_validate_config(&json!({"cache_bytes": 0, "compile_seconds": null})).unwrap(),
+            json!({"ok": true})
+        );
+        assert_eq!(
+            export_validate_config(&json!({"cache_bytes": 4096, "compile_seconds": 30.5})).unwrap(),
+            json!({"ok": true})
+        );
+        for bad in [
+            json!({"cache_bytes": true}),
+            json!({"cache_bytes": -1}),
+            json!({"compile_seconds": 0}),
+            json!({"compile_seconds": -5.0}),
+            json!({"compile_seconds": true}),
+        ] {
+            let err = export_validate_config(&bad).unwrap_err();
+            assert_eq!(err.error_type, "ExportError", "case {bad}");
+            assert_eq!(err.message, "export_configuration", "case {bad}");
+        }
+    }
+
+    #[test]
+    fn manifest_enforces_main_file_and_pdf_consistency() {
+        let id = sample_identity();
+        let artifact_pdf =
+            json!({"name": "document.pdf", "size_bytes": 10, "sha256": "c".repeat(64)});
+        let artifact_log = json!({"name": "build.log", "size_bytes": 12, "sha256": "d".repeat(64)});
+
+        // Changed main file refused.
+        let changed = export_build_manifest(&json!({
             "identity": id,
             "lease_token": "e".repeat(64),
             "build_id": "compile-1",
             "status": "success",
             "files": ["document.pdf"],
-            "artifacts": [{"name": "document.pdf", "size_bytes": 10, "sha256": "c".repeat(64)}],
+            "artifacts": [artifact_pdf],
             "main_file": "main.tex",
             "expected_main": "other.tex",
             "lease_seconds": 120
         }))
         .unwrap_err();
-        assert_eq!(err.message, "overleaf_main_file_changed");
+        assert_eq!(changed.error_type, "ExportError");
+        assert_eq!(changed.message, "overleaf_main_file_changed");
+
+        // Success without PDF refused.
+        let no_pdf = export_build_manifest(&json!({
+            "identity": id,
+            "lease_token": "e".repeat(64),
+            "build_id": "compile-1",
+            "status": "success",
+            "files": ["build.log"],
+            "artifacts": [artifact_log],
+            "main_file": "main.tex",
+            "lease_seconds": 120
+        }))
+        .unwrap_err();
+        assert_eq!(no_pdf.message, "export_artifact");
+
+        // Failed with PDF refused.
+        let failed_pdf = export_build_manifest(&json!({
+            "identity": id,
+            "lease_token": "e".repeat(64),
+            "build_id": "compile-1",
+            "status": "failed",
+            "files": ["document.pdf"],
+            "artifacts": [artifact_pdf],
+            "lease_seconds": 120
+        }))
+        .unwrap_err();
+        assert_eq!(failed_pdf.message, "export_artifact");
+
+        // Success with missing main_file refused.
+        let no_main = export_build_manifest(&json!({
+            "identity": id,
+            "lease_token": "e".repeat(64),
+            "build_id": "compile-1",
+            "status": "success",
+            "files": ["document.pdf"],
+            "artifacts": [artifact_pdf],
+            "lease_seconds": 120
+        }))
+        .unwrap_err();
+        assert_eq!(no_main.message, "overleaf_main_file_unavailable");
+    }
+
+    #[test]
+    fn lease_identity_refresh_prepare_read_chunk_and_release_contracts() {
+        let id = sample_identity();
+        let lease_id = export_lease_identity(&json!({
+            "request": id,
+            "schema_name": "PaperMcpBuildRequestV1",
+        }))
+        .unwrap();
+        assert_eq!(lease_id["identity"], id);
+        assert_eq!(lease_id["key"], json!([7, "a".repeat(24), "b".repeat(32)]));
+
+        let manifest = export_build_manifest(&json!({
+            "identity": id,
+            "lease_token": "e".repeat(64),
+            "build_id": "compile-1",
+            "status": "success",
+            "files": ["document.pdf"],
+            "artifacts": [{"name": "document.pdf", "size_bytes": 100, "sha256": "c".repeat(64)}],
+            "main_file": "main.tex",
+            "lease_seconds": 120
+        }))
+        .unwrap();
+        let refreshed = export_refresh_manifest(&json!({
+            "manifest": manifest,
+            "expires": 200.2,
+            "now": 199.0,
+        }))
+        .unwrap();
+        assert_eq!(refreshed["expires_in_seconds"], json!(2));
+        let floor_refreshed = export_refresh_manifest(&json!({
+            "manifest": manifest,
+            "expires": 100.0,
+            "now": 200.0,
+        }))
+        .unwrap();
+        assert_eq!(floor_refreshed["expires_in_seconds"], json!(1));
+
+        let read_req = json!({
+            "schema_version": 1,
+            "owner_user_id": 7,
+            "project_id": "a".repeat(24),
+            "request_id": "b".repeat(32),
+            "lease_token": "e".repeat(64),
+            "artifact": "document.pdf",
+            "offset": 40
+        });
+        let prep = export_prepare_read(&json!({
+            "request": read_req,
+            "artifacts": manifest["artifacts"],
+        }))
+        .unwrap();
+        assert_eq!(
+            prep,
+            json!({"artifact": "document.pdf", "offset": 40, "size_bytes": 100})
+        );
+
+        let mut oob = read_req.clone();
+        oob["offset"] = json!(101);
+        let oob_err = export_prepare_read(&json!({
+            "request": oob,
+            "artifacts": manifest["artifacts"],
+        }))
+        .unwrap_err();
+        assert_eq!(oob_err.message, "export_artifact_range");
+
+        let chunk = export_build_chunk(&json!({
+            "identity": id,
+            "artifact": "document.pdf",
+            "offset": 40,
+            "data_b64": "AAAA",
+            "chunk_len": 60,
+            "size_bytes": 100,
+        }))
+        .unwrap();
+        assert_eq!(chunk["eof"], json!(true));
+
+        let mid_chunk = export_build_chunk(&json!({
+            "identity": id,
+            "artifact": "document.pdf",
+            "offset": 0,
+            "data_b64": "AAAA",
+            "chunk_len": 40,
+            "size_bytes": 100,
+        }))
+        .unwrap();
+        assert_eq!(mid_chunk["eof"], json!(false));
+
+        let release = export_build_release(&json!({"identity": id, "released": true})).unwrap();
+        assert_eq!(release["released"], json!(true));
     }
 }

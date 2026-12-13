@@ -926,8 +926,7 @@ function describe(verdict) {
     return `release ${shortSlot(verdict.slot)} is LIVE ON A DEV HOST, NOT VERIFIED`
       + ` (${verdict.reason}): deploy ${str(verdict.receipt.deployId) || "?"} recorded`
       + ` '${str(verdict.receipt.state) || "none"}' at ${str(verdict.receipt.updatedAt) || "unknown"}`
-      + `${managerLine(verdict.receipt)}${servingLine(verdict)}`
-      + " — a published release is not what serves this, so no receipt about it can read verified";
+      + `${managerLine(verdict.receipt)}${servingLine(verdict)}`;
   }
   if (verdict.trust === "absent") {
     const tail = servingLine(verdict);

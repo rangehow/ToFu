@@ -23,6 +23,7 @@
 //! 5. a reader that looks at nothing (`--serving off`) keeps the tree-only
 //!    verdict, which is what makes the gate the measurement.
 
+use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -30,7 +31,6 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use serde_json::{json, Value};
 
 const REVISION: &str = "f2527d3ea2174a79fbf71d806072b254e2883564";
 
@@ -79,7 +79,9 @@ fn fixture(label: &str) -> (PathBuf, PathBuf, String) {
     .unwrap();
 
     // The published manager: the bytes a deploy would have put in the slot.
-    let manager_dir = releases.join("manager").join("16c76f0170c37bdd2f122355d09bc150bac987cfee439eadcf1ed7ba7ca11b1b");
+    let manager_dir = releases
+        .join("manager")
+        .join("16c76f0170c37bdd2f122355d09bc150bac987cfee439eadcf1ed7ba7ca11b1b");
     std::fs::create_dir_all(&manager_dir).unwrap();
     let manager = manager_dir.join("tofu-manager");
     let source = ["/bin/sleep", "/usr/bin/sleep"]
@@ -335,10 +337,7 @@ fn a_running_debug_manager_names_itself_and_the_receipt_it_serves_is_a_dev_host(
         !executable["mtime"].as_str().unwrap_or_default().is_empty(),
         "a path without its mtime cannot be told apart from a rebuild: {health}"
     );
-    assert!(
-        executable["published"].as_bool() == Some(false),
-        "{health}"
-    );
+    assert!(executable["published"].as_bool() == Some(false), "{health}");
 
     // 2. The receipt for that release may not read verified while a debug build
     //    serves it — and it must NAME what serves, not merely refuse.
@@ -352,8 +351,7 @@ fn a_running_debug_manager_names_itself_and_the_receipt_it_serves_is_a_dev_host(
     assert_eq!(verdict["servingRelation"], "debug-build", "{verdict}");
     assert_eq!(verdict["serving"]["path"], json!(path), "{verdict}");
     assert_eq!(
-        verdict["serving"]["sha256"],
-        executable["sha256"],
+        verdict["serving"]["sha256"], executable["sha256"],
         "{verdict}"
     );
     assert_eq!(
@@ -452,7 +450,8 @@ fn the_published_bytes_from_another_path_stay_verified_and_say_so() {
         "a path swap must be visible: {verdict}"
     );
     assert_eq!(
-        verdict["servingRelation"], "same-bytes-other-path", "{verdict}"
+        verdict["servingRelation"], "same-bytes-other-path",
+        "{verdict}"
     );
     let summary = verdict["summary"].as_str().unwrap_or_default();
     assert!(
@@ -470,7 +469,10 @@ fn a_supervisor_that_answers_nothing_does_not_fall_back_to_the_record() {
 
     let (verdict, code) = show_json(&show_arguments(&root, &url));
     assert_eq!(verdict["trust"], "unverified", "{verdict}");
-    assert_eq!(verdict["reason"], "serving-artefact-unmeasured", "{verdict}");
+    assert_eq!(
+        verdict["reason"], "serving-artefact-unmeasured",
+        "{verdict}"
+    );
     assert_eq!(code, 3, "{verdict}");
     assert_eq!(verdict["serving"]["reachable"], false, "{verdict}");
     let summary = verdict["summary"].as_str().unwrap_or_default();

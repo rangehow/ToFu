@@ -15,7 +15,7 @@ use crate::domain::{
     CONTRACT_VERSION, ENTITY_COLLECTIONS, MANAGED_TIER_TAGS,
 };
 use crate::error::RoutingError;
-use crate::headers::split_header_secrecy;
+use crate::headers::{is_credential_header, split_header_secrecy, FORBIDDEN_EXTRA_HEADERS};
 use crate::inference::{profile_from_metadata, resolve_inference_profile};
 use crate::json_util::{
     as_exact_i64, as_finite_f64, as_plain_object, canonical_json_string, json_f64, py_int_or,
@@ -252,7 +252,7 @@ fn redacted_legacy(value: &Value) -> Value {
             for (k, child) in map {
                 if matches!(
                     k.as_str(),
-                    "api_key" | "api_keys" | "secret" | "token" | "password"
+                    "api_key" | "api_keys" | "oauth" | "secret" | "token" | "password"
                 ) {
                     if let Some(arr) = child.as_array() {
                         out.insert(
@@ -263,6 +263,24 @@ fn redacted_legacy(value: &Value) -> Value {
                         out.insert(k.clone(), Value::String("***".into()));
                     } else {
                         out.insert(k.clone(), Value::String(String::new()));
+                    }
+                } else if k == "extra_headers" {
+                    if let Some(hdrs) = child.as_object() {
+                        let mut redacted_hdrs = Map::with_capacity(hdrs.len());
+                        for (hk, hv) in hdrs {
+                            let lowered = hk.trim().to_lowercase();
+                            if is_credential_header(hk)
+                                || FORBIDDEN_EXTRA_HEADERS.contains(&lowered.as_str())
+                            {
+                                let replacement = if py_truthy(Some(hv)) { "***" } else { "" };
+                                redacted_hdrs.insert(hk.clone(), Value::String(replacement.into()));
+                            } else {
+                                redacted_hdrs.insert(hk.clone(), redacted_legacy(hv));
+                            }
+                        }
+                        out.insert(k.clone(), Value::Object(redacted_hdrs));
+                    } else {
+                        out.insert(k.clone(), redacted_legacy(child));
                     }
                 } else {
                     out.insert(k.clone(), redacted_legacy(child));
@@ -1608,4 +1626,372 @@ pub fn validate_migration_plan(
         "candidate_routes": candidate_count,
         "pending_identities": pending_identities,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_helpers_normalize_protocols_pricing_lifecycle_and_quality_rank() {
+        assert_eq!(
+            normalize_protocol(Some(&json!("responses")), "https://api.openai.com/v1"),
+            "openai_responses"
+        );
+        assert_eq!(
+            normalize_protocol(Some(&json!("openai-responses")), "https://api.x/v1"),
+            "openai_responses"
+        );
+        assert_eq!(
+            normalize_protocol(Some(&json!("anthropic")), "https://api.x/v1"),
+            "anthropic"
+        );
+        assert_eq!(
+            normalize_protocol(None, "https://api.anthropic.com/v1"),
+            "anthropic"
+        );
+        assert_eq!(
+            normalize_protocol(None, "https://api.example.com/v1"),
+            "openai"
+        );
+
+        // Pricing clamps negatives to 0, uppercases currency, supports camelCase & snake_case cache fields.
+        let parsed = parse_pricing(Some(&json!({
+            "currency": "usd",
+            "input": 2.5,
+            "output": -1.0,
+            "cacheRead": 0.25,
+            "cache_write": 3.0,
+        })))
+        .unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "currency": "USD",
+                "unit": "per_million_tokens",
+                "input": 2.5,
+                "output": 0.0,
+                "cache_read": 0.25,
+                "cache_write": 3.0,
+            })
+        );
+        assert_eq!(parse_pricing(Some(&json!({"input": "bad"}))), None);
+        assert_eq!(parse_pricing(None), None);
+
+        assert_eq!(model_lifecycle("gemini-3-preview"), "preview");
+        assert_eq!(model_lifecycle("gpt-4o-2025-11-20"), "dated_snapshot");
+        assert_eq!(model_lifecycle("gpt-5.4"), "stable");
+
+        let explicit_rank = json!({"quality_rank": 88.5}).as_object().unwrap().clone();
+        assert_eq!(quality_rank_of(&explicit_rank), 88.5);
+        let intel_rank = json!({"capability_profile": {"intelligence": 92}})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(quality_rank_of(&intel_rank), 92.0);
+        let heavy_rank = json!({"capability_profile": {"quality": "heavy"}})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(quality_rank_of(&heavy_rank), 80.0);
+        let light_rank = json!({"capability_profile": {"quality": "light"}})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(quality_rank_of(&light_rank), 25.0);
+        assert_eq!(quality_rank_of(&Map::new()), 50.0);
+
+        let cr = creator_row("meta-llama_ai");
+        assert_eq!(cr["creator_id"], "meta-llama_ai");
+        assert_eq!(cr["name"], "Meta Llama Ai");
+    }
+
+    fn sample_legacy_inputs() -> (Value, Vec<Value>, Vec<Value>) {
+        let server_config = json!({
+            "providers": [
+                {
+                    "id": "openai",
+                    "name": "OpenAI",
+                    "base_url": "https://api.openai.com/v1",
+                    "protocol": "responses",
+                    "api_key": "sk-live-secret-12345",
+                    "extra_headers": {
+                        "X-Custom-Token": "hdr-secret-xyz",
+                        "X-App-Name": "Tofu"
+                    },
+                    "models": [
+                        {
+                            "id": "gpt-5.4",
+                            "capabilities": ["chat"],
+                            "context_window": 128_000,
+                            "pricing": {"currency": "USD", "input": 3.0, "output": 15.0}
+                        },
+                        {
+                            "id": "custom-unmapped-alpha",
+                            "capabilities": ["chat"],
+                            "context_window": 32_768
+                        }
+                    ]
+                }
+            ]
+        });
+        let byo_providers = vec![json!({
+            "id": "my-byo",
+            "name": "My BYO",
+            "base_url": "https://byo.example.com/v1",
+            "api_key": "sk-byo-secret-99999",
+            "models": [
+                {"id": "gpt-5.4", "capabilities": ["chat"], "context_window": 128_000}
+            ]
+        })];
+        let official_directory = vec![json!({
+            "creator_id": "openai",
+            "model_id": "gpt-5.4",
+            "display_name": "GPT 5.4",
+            "capabilities": ["chat", "vision"],
+            "context_window": 128_000,
+            "quality_rank": 95,
+            "pricing": {"currency": "USD", "input": 3.0, "output": 15.0}
+        })];
+        (server_config, byo_providers, official_directory)
+    }
+
+    #[test]
+    fn plan_and_validate_legacy_migration_redacts_secrets_is_idempotent_and_enforces_gates() {
+        let (server_config, byo_providers, official) = sample_legacy_inputs();
+        let price_names = Map::new();
+        let defaults = ModelDefaultsTable::default();
+
+        // Malformed non-object server_config refused.
+        let bad = plan_legacy_migration(
+            &json!(["not-an-object"]),
+            &[],
+            &official,
+            &price_names,
+            &defaults,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(bad.message, "server_config must be an object");
+
+        // Run migration twice and assert full deterministic idempotency.
+        let plan1 = plan_legacy_migration(
+            &server_config,
+            &byo_providers,
+            &official,
+            &price_names,
+            &defaults,
+            &[],
+        )
+        .unwrap();
+        let plan2 = plan_legacy_migration(
+            &server_config,
+            &byo_providers,
+            &official,
+            &price_names,
+            &defaults,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(plan1["source_digest"], plan2["source_digest"]);
+        assert_eq!(plan1["document"], plan2["document"]);
+        assert_eq!(plan1["secrets"], plan2["secrets"]);
+
+        // Redacted backup must NOT leak any raw API key, OAuth token, or secret header.
+        let backup_str = serde_json::to_string(&plan1["redacted_backup"]).unwrap();
+        assert!(!backup_str.contains("sk-live-secret-12345"));
+        assert!(!backup_str.contains("sk-byo-secret-99999"));
+        assert!(!backup_str.contains("hdr-secret-xyz"));
+        assert!(backup_str.contains("\"***\""));
+        assert!(backup_str.contains("X-App-Name"));
+        assert_eq!(
+            plan1["redacted_backup"]["server_config"]["providers"][0]["extra_headers"]
+                ["X-Custom-Token"],
+            "***"
+        );
+        assert_eq!(
+            plan1["redacted_backup"]["server_config"]["providers"][0]["extra_headers"]
+                ["X-App-Name"],
+            "Tofu"
+        );
+
+        // Regression test: OAuth secret tokens and Authorization headers are also redacted in redacted_backup.
+        let oauth_plan = plan_legacy_migration(
+            &json!({
+                "providers": [{
+                    "id": "oauth-prov",
+                    "name": "OAuth Prov",
+                    "base_url": "https://oauth.example/v1",
+                    "oauth": "raw-oauth-token-secret",
+                    "extra_headers": {"Authorization": "Bearer secret-bearer", "X-Safe": "ok"},
+                    "models": [{"id": "gpt-5.4"}]
+                }]
+            }),
+            &[],
+            &official,
+            &price_names,
+            &defaults,
+            &[],
+        )
+        .unwrap();
+        let oauth_backup = serde_json::to_string(&oauth_plan["redacted_backup"]).unwrap();
+        assert!(!oauth_backup.contains("raw-oauth-token-secret"));
+        assert!(!oauth_backup.contains("secret-bearer"));
+        assert_eq!(
+            oauth_plan["redacted_backup"]["server_config"]["providers"][0]["oauth"],
+            "***"
+        );
+        assert_eq!(
+            oauth_plan["redacted_backup"]["server_config"]["providers"][0]["extra_headers"]
+                ["Authorization"],
+            "***"
+        );
+        assert_eq!(
+            oauth_plan["redacted_backup"]["server_config"]["providers"][0]["extra_headers"]
+                ["X-Safe"],
+            "ok"
+        );
+
+        // Document itself contains zero raw secrets; public connection header survived while secret header moved to envelope.
+        let doc_str = serde_json::to_string(&plan1["document"]).unwrap();
+        assert!(!doc_str.contains("sk-live-secret-12345"));
+        assert!(!doc_str.contains("hdr-secret-xyz"));
+        assert!(doc_str.contains("X-App-Name"));
+
+        // Official model confirmed, unmapped model becomes pending_identity.
+        let offerings = plan1["document"]["offerings"].as_array().unwrap();
+        assert!(offerings.iter().any(|o| {
+            o["identity_state"] == "confirmed" && o["model"]["model_id"] == "gpt-5.4"
+        }));
+        assert!(offerings.iter().any(|o| {
+            o["identity_state"] == "pending_identity"
+                && o["pending_model_id"] == "custom-unmapped-alpha"
+        }));
+
+        // Secrets contain `tofu.credential-secret/v1` envelopes with secret header extracted.
+        let secrets = plan1["secrets"].as_array().unwrap();
+        assert_eq!(secrets.len(), 2);
+        let planned_refs: Vec<String> = secrets
+            .iter()
+            .map(|s| s["secret_reference"].as_str().unwrap().to_owned())
+            .collect();
+        let oa_secret = secrets
+            .iter()
+            .find(|s| {
+                s["plaintext"]
+                    .as_str()
+                    .unwrap()
+                    .contains("sk-live-secret-12345")
+            })
+            .unwrap();
+        let oa_env: Value = serde_json::from_str(oa_secret["plaintext"].as_str().unwrap()).unwrap();
+        assert_eq!(oa_env["format"], "tofu.credential-secret/v1");
+        assert_eq!(oa_env["extra_headers"]["X-Custom-Token"], "hdr-secret-xyz");
+
+        // validate_migration_plan succeeds when all planned secret refs are supplied.
+        let summary = validate_migration_plan(
+            &plan1["document"],
+            false,
+            &planned_refs,
+            &[],
+            &defaults,
+            &[],
+            1000.0,
+        )
+        .unwrap();
+        assert_eq!(summary["secret_references"], 2);
+        assert_eq!(summary["pending_identities"], 1);
+        assert!(summary["candidate_routes"].as_u64().unwrap() >= 2);
+
+        // Blocking issues refused.
+        let blocked = validate_migration_plan(
+            &plan1["document"],
+            true,
+            &planned_refs,
+            &[],
+            &defaults,
+            &[],
+            1000.0,
+        )
+        .unwrap_err();
+        assert_eq!(blocked.kind, "model_routing_migration_blocked");
+
+        // Missing secret references refused.
+        let missing_sec =
+            validate_migration_plan(&plan1["document"], false, &[], &[], &defaults, &[], 1000.0)
+                .unwrap_err();
+        assert_eq!(missing_sec.kind, "model_routing_migration_secret_missing");
+
+        // Document with confirmed offering but all credentials disabled -> model_routing_migration_no_candidates.
+        let mut disabled_doc = plan1["document"].clone();
+        for cred in disabled_doc["credentials"].as_array_mut().unwrap() {
+            cred["enabled"] = json!(false);
+        }
+        let no_cands = validate_migration_plan(
+            &disabled_doc,
+            false,
+            &planned_refs,
+            &[],
+            &defaults,
+            &[],
+            1000.0,
+        )
+        .unwrap_err();
+        assert_eq!(no_cands.kind, "model_routing_migration_no_candidates");
+    }
+
+    #[test]
+    fn plan_legacy_migration_reports_blocking_issues_on_duplicate_wires_and_unknown_request_faces()
+    {
+        let (_, _, official) = sample_legacy_inputs();
+        let bad_config = json!({
+            "providers": [
+                {
+                    "id": "dup-prov",
+                    "name": "Dup Provider",
+                    "base_url": "https://dup.example.com/v1",
+                    "api_key": "sk-dup-1",
+                    "faces": {
+                        "face-a": {
+                            "base_url": "https://dup.example.com/face-a/v1",
+                            "extra_headers": {"X-Auth-Secret": "leak"}
+                        }
+                    },
+                    "models": [
+                        {
+                            "id": "gpt-5.4",
+                            "request_ids": ["same-wire", "bad-face-wire"],
+                            "request_faces": {"bad-face-wire": "missing-face"}
+                        },
+                        {
+                            "id": "custom-other",
+                            "request_ids": ["same-wire"]
+                        }
+                    ]
+                }
+            ]
+        });
+        let plan = plan_legacy_migration(
+            &bad_config,
+            &[],
+            &official,
+            &Map::new(),
+            &ModelDefaultsTable::default(),
+            &[],
+        )
+        .unwrap();
+        let issues = plan["issues"].as_array().unwrap();
+        assert!(issues
+            .iter()
+            .any(|i| i["code"] == "unknown_request_face" && i["severity"] == "error"));
+        assert!(issues
+            .iter()
+            .any(|i| i["code"] == "ambiguous_wire_model_id" && i["severity"] == "error"));
+        assert!(issues
+            .iter()
+            .any(|i| i["code"] == "face_secret_headers_ignored" && i["severity"] == "warning"));
+        // Face secret header must not leak into redacted_backup either.
+        let backup_str = serde_json::to_string(&plan["redacted_backup"]).unwrap();
+        assert!(!backup_str.contains("leak"));
+    }
 }

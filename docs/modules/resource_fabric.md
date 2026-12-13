@@ -2049,7 +2049,7 @@ zero-setup workflows, and custom resources lacked real authenticated quota
 probes, concurrent health sweeps, or zero-config local discovery.
 
 **Decision.**
-- **Pure-Rust native cloud-drive protocol engine (`packages/tofu-resource-fabric/src/cloud_drive.rs`)**:
+- **Pure-Rust native cloud-drive protocol engine (`packages/tofu-resource-fabric/src/cloud_drive/mod.rs`)**:
   implements 9 native remote drivers under `#![forbid(unsafe_code)]` with zero
   extra crate dependencies (`BaiduPan` Open API + `BDUSS` web mode, `QuarkPan`,
   `AliyunDrive`, `Pan123` with `clientID:clientSecret` token exchange, `Alist`

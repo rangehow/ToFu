@@ -47,12 +47,12 @@
   - **Action**: Add audited `constant_time_eq` and `python_float_repr` to `tofu-bytes-util` with thorough characterization tests; replace duplicate crate-local copies across crates already depending on `tofu-bytes-util` (keeping `tofu-contracts` leaf dependency invariant intact per `make architecture-check`).
   - **Verify**: `make architecture-check && cargo test --locked --offline -p tofu-bytes-util -p tofu-oauth -p tofu-knowledge-studio -p tofu-core-utils -p tofu-paper -p tofu-research -p tofu-mcp -p tofu-sql-authority -p tofu-resource-fabric`
 
-- [ ] **[IN_PROGRESS] P1-02: Remove redundant workspace-covered `#[allow(clippy::too_many_arguments / result_large_err / type_complexity)]` clutter**
+- [x] **[DONE] `4fe455cc2` P1-02: Remove redundant workspace-covered `#[allow(clippy::too_many_arguments / result_large_err / type_complexity)]` clutter (removed 566 lines across 250 files)**
   - **Target**: `packages/tofu-front-rs/host/src/**` and sibling crates inheriting `[lints] workspace = true`
   - **Action**: Strip redundant per-function `#[allow(clippy::too_many_arguments)]`, `#[allow(clippy::result_large_err)]`, and `#[allow(clippy::type_complexity)]` attributes where `[workspace.lints.clippy]` already covers them, improving code SNR without relaxing any lint.
   - **Verify**: `cargo clippy --workspace --all-targets --locked --offline && make fmt`
 
-- [ ] **[TODO] P1-03: Decompose `packages/tofu-resource-fabric/src/cloud_drive.rs` (5,423 LOC, L0)**
+- [ ] **[IN_PROGRESS] P1-03: Decompose `packages/tofu-resource-fabric/src/cloud_drive.rs` (5,423 LOC, L0)**
   - **Target**: `packages/tofu-resource-fabric/src/cloud_drive/`
   - **Action**: Split into cohesive semantic submodules (`mod.rs`, `types.rs`, `encoding.rs`, provider-specific modules, and `tests.rs`) preserving all public re-exports and keeping every production module well under 800 LOC.
   - **Verify**: `cargo test --locked --offline -p tofu-resource-fabric && make architecture-check`

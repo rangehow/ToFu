@@ -9,6 +9,7 @@
 //! blocked-term sanitizing, image projection/validation, Claude/Gemini
 //! reasoning replay and tool-call ID respelling.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::{json, Map, Value};
@@ -826,6 +827,181 @@ pub(crate) fn build_body_for_engine(
     build_body_inner(messages, spec, verified_media, true)
 }
 
+fn open_fence_marker(line: &str) -> Option<(char, usize, &str)> {
+    let trimmed = line
+        .strip_prefix("   ")
+        .or_else(|| line.strip_prefix("  "))
+        .or_else(|| line.strip_prefix(' '))
+        .unwrap_or(line);
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    let info = trimmed[count..].trim_end_matches(['\r', '\n']);
+    if first == '`' && info.contains('`') {
+        return None;
+    }
+    Some((first, count, info.trim()))
+}
+
+fn is_closing_fence(line: &str, ch: char, min_len: usize) -> bool {
+    let trimmed = line
+        .strip_prefix("   ")
+        .or_else(|| line.strip_prefix("  "))
+        .or_else(|| line.strip_prefix(' '))
+        .unwrap_or(line);
+    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    if count < min_len {
+        return false;
+    }
+    trimmed[count..].trim().is_empty()
+}
+
+fn summarize_rich_ui_stub(raw_json: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(raw_json.trim()).ok()?;
+    let obj = parsed.as_object()?;
+    if obj.get("version").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let title = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let blocks = obj.get("blocks").and_then(Value::as_array)?;
+    if blocks.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let Some(bobj) = block.as_object() else {
+            continue;
+        };
+        let kind = bobj.get("type").and_then(Value::as_str).unwrap_or("block");
+        let label = bobj
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| bobj.get("id").and_then(Value::as_str));
+        let count_hint = match kind {
+            "image_gallery" => bobj
+                .get("images")
+                .and_then(Value::as_array)
+                .map(|a| format!(" ({} images)", a.len())),
+            "citations" => bobj
+                .get("sources")
+                .and_then(Value::as_array)
+                .map(|a| format!(" ({} sources)", a.len())),
+            "table" => bobj
+                .get("rows")
+                .and_then(Value::as_array)
+                .map(|a| format!(" ({} rows)", a.len())),
+            _ => None,
+        }
+        .unwrap_or_default();
+        if let Some(lbl) = label {
+            parts.push(format!("{kind}:{lbl}{count_hint}"));
+        } else {
+            parts.push(format!("{kind}{count_hint}"));
+        }
+    }
+    Some(format!(
+        "[Rendered interactive UI: \"{title}\" (blocks: {})]",
+        parts.join(", ")
+    ))
+}
+
+/// Deterministically fold closed ` ```tofu-ui ` rich-response JSON blocks in
+/// historical assistant turns into a compact one-line semantic stub before
+/// replaying history to the model. Durable Turn projections remain untouched.
+pub fn fold_rich_ui_blocks_for_replay(text: &str) -> Cow<'_, str> {
+    if !text.contains("tofu-ui") {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut in_outer_fence: Option<(char, usize)> = None;
+    let mut in_rich_fence: Option<(char, usize, String, String)> = None;
+
+    for chunk in text.split_inclusive('\n') {
+        if let Some((ch, min_len, ref mut opening, ref mut payload)) = in_rich_fence {
+            if is_closing_fence(chunk, ch, min_len) {
+                if let Some(stub) = summarize_rich_ui_stub(payload) {
+                    out.push_str(&stub);
+                    if chunk.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    changed = true;
+                } else {
+                    out.push_str(opening);
+                    out.push_str(payload);
+                    out.push_str(chunk);
+                }
+                in_rich_fence = None;
+            } else {
+                payload.push_str(chunk);
+            }
+            continue;
+        }
+        if let Some((ch, min_len)) = in_outer_fence {
+            out.push_str(chunk);
+            if is_closing_fence(chunk, ch, min_len) {
+                in_outer_fence = None;
+            }
+            continue;
+        }
+        if let Some((ch, count, info)) = open_fence_marker(chunk) {
+            if info == "tofu-ui" {
+                in_rich_fence = Some((ch, count, chunk.to_owned(), String::new()));
+                continue;
+            }
+            in_outer_fence = Some((ch, count));
+        }
+        out.push_str(chunk);
+    }
+    if let Some((_, _, opening, payload)) = in_rich_fence {
+        out.push_str(&opening);
+        out.push_str(&payload);
+    }
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn fold_assistant_rich_ui_for_replay(messages: &mut [Msg]) {
+    for message in messages.iter_mut() {
+        if message.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        match message.get_mut("content") {
+            Some(Value::String(s)) => {
+                if let Cow::Owned(folded) = fold_rich_ui_blocks_for_replay(s) {
+                    *s = folded;
+                }
+            }
+            Some(Value::Array(blocks)) => {
+                for block in blocks.iter_mut() {
+                    if block.get("type").and_then(Value::as_str) == Some("text") {
+                        if let Some(Value::String(s)) = block.get_mut("text") {
+                            if let Cow::Owned(folded) = fold_rich_ui_blocks_for_replay(s) {
+                                *s = folded;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn build_body_inner(
     messages: &[Value],
     spec: &BodySpec<'_>,
@@ -840,6 +1016,7 @@ fn build_body_inner(
     }
     crate::route::check_profile(spec.inference_profile)?;
     let mut clean = strip_non_api_fields(messages, verified_media, allow_engine_reasoning)?;
+    fold_assistant_rich_ui_for_replay(&mut clean);
     strip_empty_text_blocks(&mut clean);
     let clean = fix_tool_call_wire_shape(clean)?;
     let clean = fix_orphaned_tool_calls(clean);
@@ -942,5 +1119,45 @@ mod tests {
             json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}),
         ];
         assert!(build_body(&messages, &spec()).is_err());
+    }
+
+    #[test]
+    fn folds_historical_assistant_tofu_ui_blocks_without_mutating_user_or_code_fences() {
+        let rich = json!({
+            "version": 1,
+            "title": "Latency Comparison",
+            "blocks": [
+                {"type": "data_chart", "id": "lat", "title": "P95 Latency", "kind": "bar", "series": []},
+                {"type": "image_gallery", "id": "gal", "title": "Frames", "images": [{"id": "a1", "alt": "A"}, {"id": "a2", "alt": "B"}]}
+            ]
+        });
+        let assistant_text = format!(
+            "Summary [S1].\n\n```tofu-ui\n{rich}\n```\n\n````markdown\n```tofu-ui\n{rich}\n```\n````\nDone."
+        );
+        let user_text = format!("Keep user literal:\n```tofu-ui\n{rich}\n```");
+        let messages = vec![
+            json!({"role": "user", "content": user_text}),
+            json!({"role": "assistant", "content": assistant_text}),
+            json!({"role": "user", "content": "follow up"}),
+        ];
+        let body = build_body_for_engine(&messages, &spec(), false).unwrap();
+        let wire = body["messages"].as_array().unwrap();
+        assert!(wire[0]["content"].as_str().unwrap().contains("```tofu-ui"));
+        let replayed = wire[1]["content"].as_str().unwrap();
+        assert!(replayed.contains("Summary [S1]."));
+        assert!(replayed.contains(
+            "[Rendered interactive UI: \"Latency Comparison\" (blocks: data_chart:P95 Latency, image_gallery:Frames (2 images))]"
+        ));
+        // Nested example inside a 4-backtick markdown fence remains untouched.
+        assert!(replayed.contains("````markdown\n```tofu-ui\n"));
+        assert!(replayed.ends_with("Done."));
+    }
+
+    #[test]
+    fn invalid_or_unclosed_tofu_ui_block_stays_verbatim() {
+        let unclosed = "Intro\n```tofu-ui\n{\"version\":1";
+        assert_eq!(fold_rich_ui_blocks_for_replay(unclosed), unclosed);
+        let invalid = "Intro\n```tofu-ui\n{\"version\":99}\n```\nTail";
+        assert_eq!(fold_rich_ui_blocks_for_replay(invalid), invalid);
     }
 }

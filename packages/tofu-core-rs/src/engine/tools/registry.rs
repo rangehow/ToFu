@@ -338,7 +338,12 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         }),
 
         // ── Research (`tofu-research`) ────────────────────────────────────────
-        "produce_research" | "research_workspace" | "research_document" | super::response_documents::NAME => Some(ToolRoute::Storage),
+        "produce_research"
+        | "research_workspace"
+        | "research_document"
+        | super::response_documents::NAME
+        | super::response_documents::ASSET_NAME
+        | super::response_documents::RICH_RESPONSE_NAME => Some(ToolRoute::Storage),
         "research_search" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Research,
             op: "research_search",

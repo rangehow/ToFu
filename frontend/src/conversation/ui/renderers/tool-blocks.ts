@@ -148,7 +148,7 @@ function renderToolBlockContent(
     if (value === null) { if (bodyState.rich) { disposeRichResponse(bodyState.rich); bodyState.rich.remove(); bodyState.rich = undefined; } return; }
     bodyState.rich ??= node.ownerDocument.createElement('div');
     bodyState.rich.dataset.toolRichResponse = 'true';
-    renderRichResponse(bodyState.rich,value,{conversationId:turn.source.conversationId,surfaceContext:turn.source.conversationId && turn.turnId ? {conversationId:turn.source.conversationId,turnId:turn.turnId} : undefined,choices:bodyState.choices,text:(key,fallback) => ports.localizedText?.(key,fallback) ?? fallback});
+    renderRichResponse(bodyState.rich,value,{conversationId:turn.source.conversationId,surfaceContext:turn.source.conversationId && turn.turnId ? {conversationId:turn.source.conversationId,turnId:turn.turnId} : undefined,choices:bodyState.choices,previewImage:ports.previewImage,text:(key,fallback) => ports.localizedText?.(key,fallback) ?? fallback});
     node.append(bodyState.rich);
   };
   bodyState.rich?.remove();

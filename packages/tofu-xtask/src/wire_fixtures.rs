@@ -65,6 +65,8 @@ fn pattern_sample(pattern: &str, schema_name: &str) -> Result<String, String> {
         "^[0-9a-f]{64}$" => "a".repeat(64),
         "^sha256:[0-9a-f]{64}$" => format!("sha256:{}", "a".repeat(64)),
         "^[A-Za-z0-9][A-Za-z0-9._:~-]*$" => "s".to_string(),
+        "^S[1-9][0-9]{0,5}$" => "S1".to_string(),
+        "^M[1-9][0-9]{0,5}$" => "M1".to_string(),
         _ => {
             return Err(format!(
                 "pattern string needs an explicit matching sample in _PATTERN_SAMPLES: {schema_name} ({pattern:?})"

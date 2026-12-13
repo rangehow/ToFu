@@ -113,6 +113,32 @@ projected into stable block identities. Published assets are content-addressed
 or owner-scoped; a stale/deleted asset is an explicit unavailable state, not a
 broken image with no explanation.
 
+<a id="turn-evidence-ledger-and-side-by-side-media"></a>
+### Turn evidence ledger, streaming citations, and side-by-side media (2026-12-13)
+
+**Problem:** inline prose citations (`[[cite:blockId/sourceId]]`) previously
+required the model to copy every source title, URL, and excerpt into a trailing
+`tofu-ui` JSON fence, inflating output tokens, delaying citation activation
+until stream completion, and creating URL-hallucination risk. Multi-image
+replies also stacked vertically with heavy per-image disclosure chrome.
+
+**Decision:** dual-channel tool execution populates a Turn-scoped
+`TurnProjection.evidenceLedger` (`contracts/conversation_sync_v3.yaml`:
+`sources[]` with `S1..`, `media[]` with `M1..`) before the model streams prose.
+`frontend/src/rich-response/evidence-presenter.ts` projects `[S#]` handles into
+streaming inline domain pills (backed by native `<dialog>` excerpt previews with
+zero remote favicon/preview fetches), renders a Turn-level Sources bar opening a
+native right-docked `createDrawer` Sources panel, and renders inline
+`![[M1,M2]]`, unembedded Turn media, `image_gallery` blocks, and multi-image
+Markdown paragraphs (`p.md-image-only[data-image-count]`) as responsive
+side-by-side grids or horizontal snap strips with shared Lightbox zoom.
+
+**Alternatives rejected:** forcing the model to emit JSON citations or HTML
+layouts wastes frontier output tokens and pollutes subsequent turns; fetching
+remote third-party favicons leaks reading activity and fails offline/intranet
+deployments; deriving inline citations solely from `toolRounds[].results` breaks
+when lazy history projection strips large tool payloads.
+
 ## Projection and DOM rules
 
 - Edit behavior in `frontend/src/`; never patch `app-runtime.js`,

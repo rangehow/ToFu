@@ -92327,6 +92327,109 @@ components:
           maxLength: 4096
           type: string
       type: object
+    ConversationSyncV3_TurnEvidenceLedger:
+      additionalProperties: false
+      description: Turn-scoped grounded evidence handles (S1.., M1..) emitted by tool execution for streaming citations and side-by-side media presentation without inflating model prose.
+      properties:
+        media:
+          items:
+            $ref: '#/components/schemas/ConversationSyncV3_TurnEvidenceMedia'
+          type: array
+        sources:
+          items:
+            $ref: '#/components/schemas/ConversationSyncV3_TurnEvidenceSource'
+          type: array
+        version:
+          const: 1
+      required:
+      - version
+      - sources
+      - media
+      type: object
+    ConversationSyncV3_TurnEvidenceMedia:
+      additionalProperties: false
+      properties:
+        alt:
+          maxLength: 1000
+          minLength: 1
+          type: string
+        assetId:
+          maxLength: 256
+          type: string
+        caption:
+          maxLength: 1000
+          type: string
+        height:
+          maximum: 65536
+          minimum: 1
+          type: integer
+        id:
+          pattern: ^M[1-9][0-9]{0,5}$
+          type: string
+        kind:
+          enum:
+          - image
+          type: string
+        mime:
+          maxLength: 64
+          type: string
+        sourceId:
+          pattern: ^S[1-9][0-9]{0,5}$
+          type: string
+        toolCallId:
+          maxLength: 256
+          type: string
+        url:
+          maxLength: 2048
+          type: string
+        width:
+          maximum: 65536
+          minimum: 1
+          type: integer
+      required:
+      - id
+      - kind
+      - alt
+      type: object
+    ConversationSyncV3_TurnEvidenceSource:
+      additionalProperties: false
+      properties:
+        domain:
+          maxLength: 256
+          type: string
+        excerpt:
+          maxLength: 4000
+          type: string
+        fetched:
+          type: boolean
+        id:
+          pattern: ^S[1-9][0-9]{0,5}$
+          type: string
+        published:
+          maxLength: 128
+          type: string
+        publisher:
+          maxLength: 256
+          type: string
+        source:
+          maxLength: 128
+          type: string
+        title:
+          maxLength: 1000
+          minLength: 1
+          type: string
+        toolCallId:
+          maxLength: 256
+          type: string
+        url:
+          maxLength: 2048
+          minLength: 1
+          type: string
+      required:
+      - id
+      - url
+      - title
+      type: object
     ConversationSyncV3_TurnFileChange:
       additionalProperties: true
       properties:
@@ -92984,6 +93087,8 @@ components:
         cost:
           $ref: '#/components/schemas/ConversationSyncV3_JsonObject'
         error: {}
+        evidenceLedger:
+          $ref: '#/components/schemas/ConversationSyncV3_TurnEvidenceLedger'
         fallbackFrom:
           type: string
         fallbackKind:

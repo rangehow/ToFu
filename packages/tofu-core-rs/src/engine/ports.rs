@@ -272,6 +272,16 @@ pub trait ToolPort: Send + Sync {
     fn drain_pending_tool_images(&self) -> Vec<(String, super::types::MessageImage)> {
         Vec::new()
     }
+
+    /// Take any non-model dual-channel evidence metadata (structured `results`
+    /// rows and/or updated Turn `evidenceLedger` snapshot) emitted by the just-settled
+    /// tool call. Kept strictly out of LLM message history.
+    fn take_tool_evidence_delta(
+        &self,
+        _tool_call_id: &str,
+    ) -> Option<super::evidence_ledger::ToolEvidenceDelta> {
+        None
+    }
 }
 
 /// A storage failure as the storage.v2 client reports it

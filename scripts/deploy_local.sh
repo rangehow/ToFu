@@ -1599,11 +1599,23 @@ else
     EXPECTED_SHA="$(sha256sum "$SERVER_BIN" | awk '{print $1}')"
 fi
 
+# The slot manifest names the tree the published bytes came from. Say it here
+# instead of letting `release_server.sh` default to `git rev-parse HEAD` at
+# publish time: the gate verified HEAD a moment ago, and another landing in
+# between would stamp the manifest with a tree whose bytes are NOT in the slot —
+# the same mislabelling the build receipt just stopped making, one step further
+# down the chain (and the manager trusts this manifest to decide whether a
+# release may be reused).
+PUBLISH_PROVENANCE_ARGS=()
+if [ -n "${BUILD_SOURCE_REVISION:-}" ]; then
+    PUBLISH_PROVENANCE_ARGS=(--source-revision "$BUILD_SOURCE_REVISION")
+fi
 say "Publishing unified release tuple (server=$EXPECTED_SHA)..."
 guard publish "$PROJECT/scripts/release_server.sh" "$SERVER_BIN" \
     --engine "$ENGINE_BIN" \
     --sql-authority "$SQL_BIN" \
     --manager "$MANAGER_BIN" \
+    ${PUBLISH_PROVENANCE_ARGS[@]+"${PUBLISH_PROVENANCE_ARGS[@]}"} \
     --no-restart
 RELEASE_DIR="$(readlink -f "$PROJECT/data/releases/current" 2>/dev/null || true)"
 say "Release $EXPECTED_SHA is published but NOT yet verified (receipt: ${RELEASE_DIR:-none})."

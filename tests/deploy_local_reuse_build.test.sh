@@ -273,28 +273,35 @@ set -euo pipefail
 PROJECT="$(cd "$(dirname "$0")/.." && pwd -P)"
 SERVER_BIN="$1"; shift
 MANAGER_BIN=""
+SOURCE_REVISION_ARG=""
+[ -z "${STUB_RELEASE_ARGV_LOG:-}" ] || printf '%s\n' "$*" >> "$STUB_RELEASE_ARGV_LOG"
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --engine|--sql-authority|--no-restart) shift ;;
         --manager) MANAGER_BIN="$2"; shift 2 ;;
+        # The deploy states the revision the published bytes came from; this stub
+        # honours it, so a deploy that did NOT state it falls back to HEAD and the
+        # assertion in case 1 can tell the difference.
+        --source-revision) SOURCE_REVISION_ARG="$2"; shift 2 ;;
         *) shift ;;
     esac
 done
+REVISION="${SOURCE_REVISION_ARG:-${STUB_REVISION:?}}"
 SHA="$(sha256sum "$SERVER_BIN" | awk '{print $1}')"
 SLOT="$PROJECT/data/releases/$SHA"
 mkdir -p "$SLOT"
 cp "$SERVER_BIN" "$SLOT/tofu-server"
-printf '{"sha256":"%s","sourceRevision":"%s"}\n' "$SHA" "${STUB_REVISION:?}" > "$SLOT/manifest.json"
+printf '{"sha256":"%s","sourceRevision":"%s"}\n' "$SHA" "$REVISION" > "$SLOT/manifest.json"
 ln -sfn "$SLOT" "$PROJECT/data/releases/current"
 if [ -n "$MANAGER_BIN" ]; then
     mkdir -p "$PROJECT/data/releases/manager-current"
     cp "$MANAGER_BIN" "$PROJECT/data/releases/manager-current/tofu-manager"
     "$PROJECT/scripts/deploy_receipt.sh" begin --release-dir "$SLOT" \
-        --revision "$STUB_REVISION" --server-sha "$SHA" \
+        --revision "$REVISION" --server-sha "$SHA" \
         --manager-sha "$(sha256sum "$MANAGER_BIN" | awk '{print $1}')" >/dev/null
 else
     "$PROJECT/scripts/deploy_receipt.sh" begin --release-dir "$SLOT" \
-        --revision "$STUB_REVISION" --server-sha "$SHA" >/dev/null
+        --revision "$REVISION" --server-sha "$SHA" >/dev/null
 fi
 STUB
 
@@ -340,7 +347,11 @@ STUB
         "$dir/project/scripts/smoke_server.sh"
 
     # A real git repository, because "the receipt names the source revision" is
-    # only checkable against one.
+    # only checkable against one. Build output is ignored exactly as the real
+    # checkout ignores it: a landing commit made while cargo runs must not sweep
+    # `target/` or `static/vite` into git, or resetting onto the built tree would
+    # delete the very artifacts the case is about.
+    printf '/target/\n/static/vite/\n' > "$dir/project/.gitignore"
     printf 'source revision one\n' > "$dir/project/labeled.txt"
     git -C "$dir/project" init -q
     git -C "$dir/project" add -A
@@ -464,7 +475,7 @@ run_deploy() { # fixture-dir [deploy args...]
         PATH="$dir/bin:$PATH" TMPDIR="$dir/tmp" PORT=1 TOFU_SUPERVISOR_PORT=2 \
             STUB_PROJECT="$dir/project" STUB_REVISION="$(git -C "$dir/project" rev-parse HEAD)" \
             STUB_SMOKE_RC="${STUB_SMOKE_RC:-0}" STUB_CARGO_LOG="$dir/cargo.log" \
-            STUB_NPM_LOG="$dir/npm.log" \
+            STUB_NPM_LOG="$dir/npm.log" STUB_RELEASE_ARGV_LOG="$dir/release-argv.log" \
             bash "$dir/project/scripts/deploy_local.sh" "$@" 2>&1
     )" || DEPLOY_RC=$?
 }
@@ -549,6 +560,14 @@ assert_equals "$(receipt_field "$SLOT1" build.receiptSha256)" "$RECEIPT1_SHA" \
     "case 1: the receipt names the sha256 of the build receipt it published"
 assert_equals "$(receipt_field "$SLOT1" build.sourceRevision)" "$(git -C "$CASE1/project" rev-parse HEAD)" \
     "case 1: the receipt names the source revision it was built from"
+# The published slot must name the tree the bytes came from as a MEASUREMENT the
+# deploy states, not as whatever HEAD happens to hold while it publishes.
+assert_contains "$(cat "$CASE1/release-argv.log" 2>/dev/null)" \
+    "--source-revision $(git -C "$CASE1/project" rev-parse HEAD)" \
+    "case 1: the deploy tells release_server which revision the audited bytes came from"
+assert_equals "$(node -e 'process.stdout.write(String(require(process.argv[1]).sourceRevision || ""))' \
+    "$SLOT1/manifest.json" 2>/dev/null)" "$(git -C "$CASE1/project" rev-parse HEAD)" \
+    "case 1: the published slot manifest names that revision"
 assert_equals "$(receipt_field "$SLOT1" build.locked)" "true" "case 1: the receipt records --locked"
 assert_equals "$(receipt_field "$SLOT1" build.artifacts.0.role)" "server" \
     "case 1: the receipt lists the artifacts it published"

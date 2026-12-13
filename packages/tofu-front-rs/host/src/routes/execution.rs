@@ -128,6 +128,11 @@ pub enum CodexDeviceRequest {
     },
 }
 
+pub enum OAuthTokenExchangeRequest {
+    CodexForm { form: Vec<u8> },
+    ClaudeJson { body: Vec<u8> },
+}
+
 pub struct CodexTextRequest {
     pub owner: i64,
     pub endpoint: String,
@@ -459,6 +464,21 @@ pub trait TaskExecutionPort: Send + Sync {
         _request: CodexDeviceRequest,
     ) -> CodexRefreshFuture<'_> {
         Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
+    }
+
+    fn oauth_token_exchange(
+        &self,
+        owner: i64,
+        request: OAuthTokenExchangeRequest,
+    ) -> CodexRefreshFuture<'_> {
+        match request {
+            OAuthTokenExchangeRequest::CodexForm { form } => {
+                self.codex_device_request(owner, CodexDeviceRequest::Exchange { form })
+            }
+            OAuthTokenExchangeRequest::ClaudeJson { .. } => {
+                Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
+            }
+        }
     }
 
     fn send_codex_text(&self, _request: CodexTextRequest) -> CodexTextFuture<'_> {

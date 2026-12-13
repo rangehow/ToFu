@@ -325,4 +325,45 @@ describe('external runtime model picker projection', () => {
     expect(selected[1].model_id).toBe('gemini-4-neon-high');
     picker.destroy();
   });
+
+  it('hides non-current no_route models, disables unavailable provider options, and filters non-chat pending models', async () => {
+    const { createModelCapabilityTaxonomy } = await import('../../core/model-capability-taxonomy');
+    const taxonomy = createModelCapabilityTaxonomy();
+    expect(taxonomy.isChatModel({ model_id: 'models/nano-banana-pro-preview', pending_identity: true, capabilities: ['text'] })).toBe(false);
+    expect(taxonomy.isChatModel({ model_id: 'omni-moderation-latest', pending_identity: true, capabilities: ['text'] })).toBe(false);
+    expect(taxonomy.isChatModel({ model_id: 'gpt-realtime-2.1', pending_identity: true, capabilities: ['text'] })).toBe(false);
+    expect(taxonomy.isChatModel({ model_id: 'models/gemini-3.8-live', pending_identity: true, capabilities: ['text'] })).toBe(false);
+    expect(taxonomy.isChatModel({ model_id: 'models/aqa', pending_identity: true, capabilities: ['text'] })).toBe(false);
+    expect(taxonomy.isChatModel({ model_id: 'wan3.0-video', pending_identity: true, capabilities: ['text'] })).toBe(false);
+    expect(taxonomy.isChatModel({ model_id: 'gpt-5.4', pending_identity: true, capabilities: ['text'] })).toBe(true);
+
+    const models: PickerModel[] = [
+      { model_id: 'healthy', creator_id: 'openai', creator_name: 'OpenAI', routing_v2: true, availability: 'available', capabilities: ['text'] },
+      { model_id: 'dead-other', creator_id: 'openai', creator_name: 'OpenAI', routing_v2: true, availability: 'no_route', capabilities: ['text'] },
+      { model_id: 'dead-current', creator_id: 'openai', creator_name: 'OpenAI', routing_v2: true, availability: 'no_route', capabilities: ['text'] },
+    ];
+    const plan = planModelPicker(models, {
+      document,
+      window,
+      list: document.createElement('div'),
+      selection: () => ({
+        modelId: 'dead-current',
+        preferredProviderId: '',
+        modelRef: { creator_id: 'openai', model_id: 'dead-current' },
+        externalRuntime: null,
+      }),
+      hiddenModels: () => new Set<string>(),
+      isChatModel: m => taxonomy.isChatModel(m),
+      groupKey: m => m.creator_id || 'other',
+      groupLabel: (_k, m) => m.creator_name || 'Models',
+      recentIds: () => [],
+      shortName: id => id,
+      brand: () => 'openai',
+      icon: () => '',
+      text: k => k,
+      select: () => {},
+      openSettings: () => {},
+    });
+    expect(plan.visible.map(m => m.model_id)).toEqual(['healthy', 'dead-current']);
+  });
 });

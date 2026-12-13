@@ -621,9 +621,25 @@ fn responses_effort(body: &Msg, route: &RouteSpec<'_>) -> Result<Option<String>>
     Ok(effort)
 }
 
+fn is_codex_responses_route(route: &RouteSpec<'_>) -> bool {
+    if route
+        .base_url
+        .to_ascii_lowercase()
+        .contains("chatgpt.com/backend-api/codex")
+    {
+        return true;
+    }
+    route
+        .inference_profile
+        .and_then(|p| p.pointer("/responses/feature_profile"))
+        .and_then(Value::as_str)
+        == Some("codex")
+}
+
 fn to_responses(body: &Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result<Msg> {
     let messages = body["messages"].as_array().expect("canonical messages");
     let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+    let is_codex = is_codex_responses_route(route);
     // Without a selected route, the GPT-5.6 family opens stateful legacy
     // gates (prompt-cache key, breakpoints, compaction) this port lacks.
     if route.inference_profile.is_none() && model.to_lowercase().contains("gpt-5.6") {
@@ -669,13 +685,15 @@ fn to_responses(body: &Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result
             convert_responses_tool_choice(choice)?,
         );
     }
-    for key in ["temperature", "top_p"] {
-        if let Some(value) = body.get(key) {
-            out.insert(key.to_owned(), value.clone());
+    if !is_codex {
+        for key in ["temperature", "top_p"] {
+            if let Some(value) = body.get(key) {
+                out.insert(key.to_owned(), value.clone());
+            }
         }
-    }
-    if let Some(value) = body.get("max_tokens") {
-        out.insert("max_output_tokens".to_owned(), value.clone());
+        if let Some(value) = body.get("max_tokens") {
+            out.insert("max_output_tokens".to_owned(), value.clone());
+        }
     }
     let effort = responses_effort(body, route)?;
     // A selected route declares no `responses_reasoning_summary` binding the
@@ -694,9 +712,27 @@ fn to_responses(body: &Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result
         out.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
     }
     let mut input: Vec<Value> = Vec::new();
+    let mut codex_instructions: Vec<String> = Vec::new();
     for message in messages {
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
         let content = message.get("content");
+        if is_codex && matches!(role, "system" | "developer") {
+            let text = match content {
+                Some(Value::String(s)) => s.trim().to_owned(),
+                Some(Value::Array(blocks)) => blocks
+                    .iter()
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .trim()
+                    .to_owned(),
+                _ => String::new(),
+            };
+            if !text.is_empty() {
+                codex_instructions.push(text);
+            }
+            continue;
+        }
         let mut calls = Vec::new();
         if role == "assistant" {
             if let Some(Value::Array(tool_calls)) = message.get("tool_calls") {
@@ -781,6 +817,12 @@ fn to_responses(body: &Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result
             input.push(json!({"type": "message", "role": api_role, "content": parts}));
         }
         input.extend(calls);
+    }
+    if is_codex {
+        out.insert(
+            "instructions".to_owned(),
+            json!(codex_instructions.join("\n\n")),
+        );
     }
     out.insert("input".to_owned(), Value::Array(input));
     if let Some(Value::Array(tools)) = body.get("tools").filter(|tools| truthy(Some(tools))) {
@@ -1255,6 +1297,12 @@ fn prepare_scoped(
                 ("Content-Type".to_owned(), "application/json".to_owned()),
                 ("Authorization".to_owned(), format!("Bearer {api_key}")),
             ];
+            if is_codex_responses_route(route) && !model.trim().is_empty() {
+                headers.push((
+                    "x-codex-routing-hint".to_owned(),
+                    format!("model={}", model.trim()),
+                ));
+            }
             headers.extend(extra);
             (
                 to_responses(&body, route, owned_media)?,
@@ -1380,5 +1428,42 @@ mod tests {
         assert_eq!(wire["messages"].as_array().unwrap().len(), 3);
         assert_eq!(wire["messages"][2]["content"].as_array().unwrap().len(), 2);
         assert_eq!(wire["messages"][1]["content"][1]["input"], json!({"k": 1}));
+    }
+
+    #[test]
+    fn codex_responses_extracts_instructions_omits_max_output_tokens_and_sets_routing_hint() {
+        let body: Msg = serde_json::from_value(json!({
+            "model": "gpt-5.5",
+            "max_tokens": 2048,
+            "temperature": 0.2,
+            "stream": true,
+            "messages": [
+                {"role": "system", "content": "Follow repo rules"},
+                {"role": "user", "content": "hi"}
+            ]
+        }))
+        .unwrap();
+        let sealed = prepare(
+            body,
+            Protocol::Responses,
+            &RouteSpec::plain("https://chatgpt.com/backend-api/codex", "tok"),
+        )
+        .unwrap();
+        let wire: Value = serde_json::from_slice(&sealed.payload).unwrap();
+        assert_eq!(
+            sealed.url,
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        assert_eq!(wire["instructions"], "Follow repo rules");
+        assert_eq!(wire["store"], false);
+        assert_eq!(wire["stream"], true);
+        assert!(wire.get("max_output_tokens").is_none());
+        assert!(wire.get("temperature").is_none());
+        assert_eq!(wire["input"].as_array().unwrap().len(), 1);
+        assert_eq!(wire["input"][0]["role"], "user");
+        assert!(sealed
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-codex-routing-hint") && v == "model=gpt-5.5"));
     }
 }

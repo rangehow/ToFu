@@ -66,6 +66,7 @@ saved snapshot intact. The read does not start or rerun a probe.
 | Unified subscription identity, companion API credits, and channel tiers | `packages/tofu-model-routing/src/subscriptions.rs`, `subscriptions_py.rs` |
 | Kimi Code plan-key connection and retained OAuth status | `frontend/src/features/settings/oauth-accounts.ts`, `packages/tofu-core-rs/src/engine/oauth.rs` |
 | Codex device login | `packages/tofu-front-rs/host/src/routes/oauth_device.rs` |
+| OAuth PKCE browser flow, loopback relay, and local Codex shared login | `packages/tofu-front-rs/host/src/routes/oauth_flow.rs`, `packages/tofu-front-rs/host/src/routes/non_v4.rs`, `packages/tofu-core-rs/src/engine/oauth.rs` |
 | Coding-plan key templates (`subscription` category) | `lib/model_info/data/*.json`, packages/tofu-model-routing/src |
 | Codex account usage / earned resets | `packages/tofu-oauth/` |
 | Provider-specific outbound identity | `packages/tofu-oauth/` |

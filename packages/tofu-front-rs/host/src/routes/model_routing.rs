@@ -328,16 +328,47 @@ async fn unavailable_local_cli_connections(
     });
     let mut opencode_ready: Option<bool> = None;
     let mut antigravity_ready: Option<bool> = None;
+    let mut codex_usable: Option<bool> = None;
+    let codex_access_ids: BTreeSet<&str> = document
+        .get("provider_accesses")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter(|a| a.get("provider_id").and_then(Value::as_str) == Some("oauth_codex"))
+        .filter_map(|a| a.get("provider_access_id").and_then(Value::as_str))
+        .collect();
     for conn in connections {
         let Some(cobj) = conn.as_object() else {
             continue;
         };
-        if cobj.get("protocol").and_then(Value::as_str) != Some("local_cli") {
-            continue;
-        }
         let Some(cid) = cobj.get("connection_id").and_then(Value::as_str) else {
             continue;
         };
+        if let Some(aid) = cobj.get("provider_access_id").and_then(Value::as_str) {
+            if codex_access_ids.contains(aid) && can_host {
+                let usable = if let Some(cached) = codex_usable {
+                    cached
+                } else {
+                    let owner = principal.and_then(|ctx| ctx.owner_user_id).unwrap_or(0);
+                    let cfg = routes.config_dir();
+                    let ok = tokio::task::spawn_blocking(move || {
+                        super::oauth_flow::host_codex_is_usable_sync(&cfg, owner)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    codex_usable = Some(ok);
+                    ok
+                };
+                if !usable {
+                    excluded.insert(cid.to_owned());
+                }
+                continue;
+            }
+        }
+        if cobj.get("protocol").and_then(Value::as_str) != Some("local_cli") {
+            continue;
+        }
         let sub = cobj
             .get("external_runtime")
             .and_then(|e| e.get("subscription"))
@@ -361,11 +392,9 @@ async fn unavailable_local_cli_connections(
                     if let Some(cached) = antigravity_ready {
                         cached
                     } else {
+                        let wrapped = json!({"document": document});
                         let ok = tofu_oauth::antigravity::find_cli().is_some()
-                            && tofu_oauth::antigravity::verified_account(&Value::Object(
-                                document.clone(),
-                            ))
-                            .is_some()
+                            && tofu_oauth::antigravity::verified_account(&wrapped).is_some()
                             && super::oauth::antigravity_turn_ready(routes).await;
                         antigravity_ready = Some(ok);
                         ok

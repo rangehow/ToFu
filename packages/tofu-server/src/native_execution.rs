@@ -1367,6 +1367,25 @@ impl TaskExecutionPort for NativeExecution {
         Box::pin(self.post_codex_authorization(owner, endpoint, content_type, body))
     }
 
+    fn oauth_token_exchange(
+        &self,
+        owner: i64,
+        request: tofu_front_host::routes::execution::OAuthTokenExchangeRequest,
+    ) -> tofu_front_host::routes::execution::CodexRefreshFuture<'_> {
+        use tofu_front_host::routes::execution::OAuthTokenExchangeRequest;
+        use tofu_oauth::providers::{CLAUDE_TOKEN_URL, CODEX_TOKEN_URL};
+
+        let (endpoint, content_type, body) = match request {
+            OAuthTokenExchangeRequest::CodexForm { form } => {
+                (CODEX_TOKEN_URL, "application/x-www-form-urlencoded", form)
+            }
+            OAuthTokenExchangeRequest::ClaudeJson { body } => {
+                (CLAUDE_TOKEN_URL, "application/json", body)
+            }
+        };
+        Box::pin(self.post_codex_authorization(owner, endpoint, content_type, body))
+    }
+
     fn send_codex_text(
         &self,
         request: tofu_front_host::routes::execution::CodexTextRequest,

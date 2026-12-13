@@ -31,8 +31,10 @@ const BUILTIN_WIRE_FORMATS: &[&str] = &[
 ];
 const CHAT_PROTOCOLS: &[&str] = &[
     "openai",
+    "openai_chat",
     "openai_responses",
     "anthropic",
+    "anthropic_messages",
     "local",
     "local_cli",
 ];
@@ -861,5 +863,91 @@ mod tests {
             }}),
             &empty
         ));
+    }
+
+    #[test]
+    fn companion_credit_openai_chat_and_anthropic_messages_project_available() {
+        let doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [
+                {"creator_id": "google", "name": "Google"},
+                {"creator_id": "anthropic", "name": "Anthropic"}
+            ],
+            "models": [
+                {"creator_id": "google", "model_id": "gemini-3-flash", "display_name": "Gemini 3 Flash", "capabilities": ["text"], "context_window": 128000, "quality_rank": 1.0, "registration_state": "ready"},
+                {"creator_id": "anthropic", "model_id": "claude-sonnet-5", "display_name": "Claude Sonnet 5", "capabilities": ["text"], "context_window": 200000, "quality_rank": 1.0, "registration_state": "ready"}
+            ],
+            "providers": [
+                {"provider_id": "sub_credit_antigravity", "name": "Antigravity Credit", "scope": "owner"},
+                {"provider_id": "sub_credit_claude", "name": "Claude Credit", "scope": "owner"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa_ag", "provider_id": "sub_credit_antigravity", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa_cl", "provider_id": "sub_credit_claude", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c_ag", "provider_access_id": "pa_ag", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "protocol": "openai_chat", "enabled": true, "priority": 100, "extra_headers": {}},
+                {"connection_id": "c_cl", "provider_access_id": "pa_cl", "base_url": "https://api.anthropic.com/v1", "protocol": "anthropic_messages", "enabled": true, "priority": 100, "extra_headers": {}}
+            ],
+            "credentials": [
+                {"credential_id": "cr_ag", "provider_access_id": "pa_ag", "kind": "api_key", "secret_reference": "mrs_ag", "enabled": true, "authorization": {"connection_ids": ["c_ag"], "models": [{"creator_id": "google", "model_id": "gemini-3-flash"}]}, "quota_policy": {}},
+                {"credential_id": "cr_cl", "provider_access_id": "pa_cl", "kind": "api_key", "secret_reference": "mrs_cl", "enabled": true, "authorization": {"connection_ids": ["c_cl"], "models": [{"creator_id": "anthropic", "model_id": "claude-sonnet-5"}]}, "quota_policy": {}}
+            ],
+            "offerings": [
+                {"offering_id": "o_ag", "provider_access_id": "pa_ag", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3-flash"}, "enabled": true, "stale": false, "capabilities": ["text"], "context_window": 128000, "priority": 100},
+                {"offering_id": "o_cl", "provider_access_id": "pa_cl", "identity_state": "confirmed", "model": {"creator_id": "anthropic", "model_id": "claude-sonnet-5"}, "enabled": true, "stale": false, "capabilities": ["text"], "context_window": 200000, "priority": 100}
+            ],
+            "deployments": [
+                {"deployment_id": "d_ag", "offering_id": "o_ag", "connection_id": "c_ag", "wire_model_id": "models/gemini-3-flash", "identity_confidence": "high", "probe_status": "unprobed", "priority": 100},
+                {"deployment_id": "d_cl", "offering_id": "o_cl", "connection_id": "c_cl", "wire_model_id": "claude-sonnet-5", "identity_confidence": "high", "probe_status": "unprobed", "priority": 100}
+            ]
+        });
+        let defaults = ModelDefaultsTable::default();
+        let (controls, _) = reasoning_controls_with_excluded(
+            &doc,
+            &defaults,
+            &[],
+            &BTreeSet::new(),
+            false,
+            1_700_000_000.0,
+            &BTreeSet::new(),
+        )
+        .expect("controls projection");
+        let ag = controls
+            .iter()
+            .find(|c| {
+                c["provider_id"] == "sub_credit_antigravity" && c["model_id"] == "gemini-3-flash"
+            })
+            .expect("antigravity credit control");
+        assert_eq!(ag["availability"], "available");
+        let cl = controls
+            .iter()
+            .find(|c| c["provider_id"] == "sub_credit_claude" && c["model_id"] == "claude-sonnet-5")
+            .expect("claude credit control");
+        assert_eq!(cl["availability"], "available");
+    }
+
+    #[test]
+    fn non_chat_model_id_inference_classifies_media_and_embeddings() {
+        use crate::providers::infer_non_chat_capability;
+        assert_eq!(
+            infer_non_chat_capability("models/nano-banana-pro-preview"),
+            Some("image_gen")
+        );
+        assert_eq!(
+            infer_non_chat_capability("models/genie-4"),
+            Some("video_gen")
+        );
+        assert_eq!(infer_non_chat_capability("wan3.0-video"), Some("video_gen"));
+        assert_eq!(
+            infer_non_chat_capability("models/gemini-2.5-flash-preview-tts"),
+            Some("tts")
+        );
+        assert_eq!(
+            infer_non_chat_capability("models/gemini-embedding-001"),
+            Some("embedding")
+        );
+        assert_eq!(infer_non_chat_capability("gpt-5.4"), None);
     }
 }

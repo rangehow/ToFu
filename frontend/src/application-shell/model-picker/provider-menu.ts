@@ -30,9 +30,11 @@ export function createProviderMenu(ports: ModelPickerPorts, select: (model: Pick
       })];
       const buttons = options.map(option => {
         const cliBlocked = coordinatorMode && Boolean(option.is_local_cli);
+        const unavailable = option.availability === 'no_route';
+        const blocked = cliBlocked || unavailable;
         const entry = createMenuItem({ id: option.provider_id, label: '' }, document);
         entry.classList.add('ps-dd-provider-menu-item'); entry.setAttribute('role', 'option');
-        if (cliBlocked) { entry.disabled = true; entry.setAttribute('aria-disabled', 'true'); }
+        if (blocked) { entry.disabled = true; entry.setAttribute('aria-disabled', 'true'); }
         const active = option.provider_id === selected; entry.classList.toggle('active', active);
         entry.setAttribute('aria-selected', String(active));
         const check = document.createElement('span'); check.className = 'ps-dd-provider-check'; check.setAttribute('aria-hidden', 'true');
@@ -59,7 +61,7 @@ export function createProviderMenu(ports: ModelPickerPorts, select: (model: Pick
           entry.append(notice);
         }
         menu.append(entry);
-        if (!cliBlocked) {
+        if (!blocked) {
           scope.listen(entry, 'click', event => { event.stopPropagation(); close(); select(option.provider_id ? { ...model, ...option } : model); });
         }
         return entry;

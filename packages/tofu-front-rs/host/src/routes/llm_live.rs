@@ -106,6 +106,14 @@ fn require_scope<'a>(
     Ok((ctx, owner_id))
 }
 
+fn is_anthropic_protocol(protocol: &str) -> bool {
+    matches!(protocol, "anthropic" | "anthropic_messages")
+}
+
+fn is_openai_chat_protocol(protocol: &str) -> bool {
+    matches!(protocol, "openai" | "openai_chat")
+}
+
 fn normalize_messages(obj: &Map<String, Value>) -> Result<Vec<Value>, &'static str> {
     if let Some(arr) = obj.get("messages").and_then(Value::as_array) {
         if arr.is_empty() {
@@ -166,7 +174,7 @@ pub(crate) fn build_upstream_chat_request(
         hdrs.push((k.clone(), v.clone()));
     }
 
-    if target.protocol == "anthropic" {
+    if is_anthropic_protocol(&target.protocol) {
         if !target.api_key.is_empty() {
             hdrs.push(("x-api-key".to_owned(), target.api_key.clone()));
         }
@@ -282,7 +290,7 @@ pub(super) fn parse_blocking_completion(
             .as_str()
             .is_some_and(|reason| !reason.trim().is_empty())
     };
-    let terminal = if protocol == "anthropic" {
+    let terminal = if is_anthropic_protocol(protocol) {
         raw["content"].is_array() && has_finish_reason(&raw["stop_reason"])
     } else {
         let choice = &raw["choices"][0];
@@ -294,7 +302,7 @@ pub(super) fn parse_blocking_completion(
 }
 
 pub(crate) fn extract_completion_parts(protocol: &str, raw: &Value) -> (String, Value, String) {
-    if protocol == "anthropic" {
+    if is_anthropic_protocol(protocol) {
         let mut text = String::new();
         if let Some(blocks) = raw.get("content").and_then(Value::as_array) {
             for b in blocks {
@@ -485,7 +493,7 @@ fn stream_headless_task(
         } else {
             let failure = provider_stream_failure(
                 result,
-                target.protocol == "anthropic" || terminal_chunk.is_some(),
+                is_anthropic_protocol(&target.protocol) || terminal_chunk.is_some(),
             );
             (if failure.is_some() { "error" } else { "done" }, failure)
         };
@@ -572,7 +580,7 @@ fn translate_sse_line_to_openai_chunk(
     if parsed.get("error").is_some_and(|error| !error.is_null()) {
         return None;
     }
-    if protocol == "anthropic" {
+    if is_anthropic_protocol(protocol) {
         let kind = parsed.get("type").and_then(Value::as_str).unwrap_or("");
         if kind == "content_block_delta" {
             let delta_text = parsed
@@ -810,7 +818,7 @@ async fn handle_chat_completions(
     {
         match (stream, target.protocol.as_str()) {
             (false, _) => Some(TaskJournalMode::Blocking),
-            (true, "openai") => Some(TaskJournalMode::Streaming),
+            (true, p) if is_openai_chat_protocol(p) => Some(TaskJournalMode::Streaming),
             _ => None,
         }
     } else {
@@ -921,7 +929,7 @@ async fn handle_chat_completions(
         &content,
         &finish_reason,
         usage,
-        (target.protocol != "anthropic").then_some(&raw_json),
+        (!is_anthropic_protocol(&target.protocol)).then_some(&raw_json),
     );
     out.insert("task_id".to_owned(), Value::String(task_id.clone()));
     if let Some(cid) = conv_id {
@@ -1065,7 +1073,7 @@ async fn handle_chat_stream_direct(
             if settlement.is_some() {
                 paid_usage.observe(&line);
             }
-            if protocol == "anthropic" {
+            if is_anthropic_protocol(&protocol) {
                 anthropic_stopped |= line
                     .trim()
                     .strip_prefix("data:")

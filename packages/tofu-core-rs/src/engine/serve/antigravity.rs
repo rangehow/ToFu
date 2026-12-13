@@ -521,13 +521,6 @@ pub(super) fn run(
         )),
     )?
     .with_publication_fence(claim.to_json(), None);
-    let sink = ConversationWakeSink::new(
-        Arc::clone(&ctx.client),
-        identity.owner_user_id,
-        &identity.conversation_id,
-        &identity.task_id,
-        &identity.attempt_id,
-    );
     let mut emitter = Emitter::new(&identity.task_id, &identity.attempt_id);
     let mut emit = |kind, fields| -> Result<(), StoreError> {
         let event = emitter.emit(kind, fields).map_err(|_| {
@@ -537,7 +530,6 @@ pub(super) fn run(
             )
         })?;
         store.record_events(std::slice::from_ref(&event))?;
-        sink.publish(&event);
         Ok(())
     };
 
@@ -808,7 +800,7 @@ pub(super) fn run(
         })
         .expect("fresh Antigravity settlement");
     loop {
-        match settlement.commit(&store, &sink) {
+        match settlement.commit(&store, &super::super::ports::NullEventSink) {
             Ok(_) => break,
             Err(settlement::CommitError::Store(error))
                 if error.transient && !cancel.is_cancelled() =>

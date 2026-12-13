@@ -257,7 +257,7 @@ impl ExternalSessionCoordinator {
                         CodexRuntime::new(binding.clone())
                     })
                     .map_err(err)?;
-                let mut rt = attachment.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                let rt = Arc::clone(&attachment.runtime);
                 require_runtime_for_purpose(&rt.capabilities(), ExecutionPurpose::AgentTurn)
                     .map_err(err)?;
 

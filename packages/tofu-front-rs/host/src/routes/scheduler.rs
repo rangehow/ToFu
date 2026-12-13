@@ -934,6 +934,17 @@ async fn handle_trigger_task(
                     .await,
             )
         }
+        Ok(Value::Object(obj))
+            if matches!(
+                obj.get("task_type").and_then(Value::as_str),
+                Some("command" | "shell")
+            ) =>
+        {
+            Some(
+                trigger_command_task(routes, &obj, owner_id, task_id, method, path, request_id)
+                    .await,
+            )
+        }
         Ok(Value::Object(obj)) => {
             if obj.get("task_type").and_then(Value::as_str) != Some("agent") {
                 return Some(v4_bad_request(
@@ -955,6 +966,115 @@ async fn handle_trigger_task(
         Ok(_) => Some(v4_not_found(method, "Task not found", path, request_id)),
         Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
     }
+}
+
+async fn trigger_command_task(
+    routes: &NativeRoutes,
+    task: &Map<String, Value>,
+    owner_id: i64,
+    task_id: &str,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let task_type = task
+        .get("task_type")
+        .and_then(Value::as_str)
+        .unwrap_or("command");
+    let command_text = task
+        .get("command")
+        .or_else(|| task.get("prompt"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if command_text.is_empty() {
+        return v4_bad_request(
+            method,
+            "Scheduled command task has empty command",
+            path,
+            request_id,
+        );
+    }
+    if let Some(rule) = tofu_project::dangerous_cmd::dangerous_command_rule(command_text) {
+        return v4_bad_request(
+            method,
+            &format!("Refused dangerous scheduled command ({rule})"),
+            path,
+            request_id,
+        );
+    }
+    let task_val = Value::Object(task.clone());
+    let cwd = crate::project_dispatch_service::task_command_cwd(routes, &task_val);
+    let max_runtime = task
+        .get("max_runtime")
+        .and_then(Value::as_u64)
+        .unwrap_or(60)
+        .clamp(5, 300);
+    let now_iso = local_iso_now();
+    let suffix = random_hex(8).unwrap_or_else(|_| "0".to_owned());
+    let exec_task_id = format!("sched-cmd-manual:{task_id}:{suffix}");
+
+    let (ok, output) = crate::project_dispatch_service::run_bounded_scheduler_shell(
+        command_text,
+        &cwd,
+        max_runtime,
+    )
+    .await;
+
+    let mut record_payload = Map::new();
+    record_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+    record_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    record_payload.insert("now".to_owned(), Value::String(now_iso.clone()));
+    record_payload.insert("success".to_owned(), Value::Bool(ok));
+    record_payload.insert("result".to_owned(), Value::String(output.clone()));
+    let _ = routes
+        .command(
+            "scheduler.task.record_result",
+            record_payload,
+            Some(format!("scheduler.manual.result:{task_id}:{suffix}")),
+        )
+        .await;
+
+    let prev_count = task
+        .get("execution_count")
+        .or_else(|| task.get("run_count"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let status_label = if ok { "ok" } else { "error" };
+    let mut update_payload = Map::new();
+    update_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+    update_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    update_payload.insert("updated_at".to_owned(), Value::String(now_iso.clone()));
+    update_payload.insert(
+        "last_execution_status".to_owned(),
+        Value::String(status_label.to_owned()),
+    );
+    update_payload.insert(
+        "last_execution_task_id".to_owned(),
+        Value::String(exec_task_id.clone()),
+    );
+    update_payload.insert("last_execution_at".to_owned(), Value::String(now_iso));
+    update_payload.insert("execution_count".to_owned(), Value::from(prev_count + 1));
+    let _ = routes
+        .command(
+            "scheduler.task.update",
+            update_payload,
+            Some(format!("scheduler.manual.meta:{task_id}:{suffix}")),
+        )
+        .await;
+
+    v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "execution_task_id": exec_task_id,
+            "ok": ok,
+            "status": status_label,
+            "output": output,
+            "task_type": task_type,
+        }),
+        request_id,
+    )
 }
 
 async fn handle_timer_cancel(

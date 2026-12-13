@@ -13,20 +13,25 @@ function choose(id: string, value: string): HTMLSelectElement {
   return select;
 }
 
-function sampleStatus(tier: 'community' | 'pro', hasStored = false): LicensingStatusResponse {
+function sampleStatus(
+  tier: 'self_hosted' | 'community' | 'pro',
+  hasStored = false,
+): LicensingStatusResponse {
+  const unrestricted = tier === 'self_hosted' || tier === 'pro';
   return {
     schema: 'tofu.commercial-entitlements/v1',
     tier,
-    status: tier === 'pro' ? 'active' : 'community_default',
+    status: tier === 'self_hosted' ? 'self_hosted' : tier === 'pro' ? 'active' : 'community_default',
     subject: { owner_user_id: '1' },
     license_id: tier === 'pro' ? 'lic_pro_1' : null,
     key_id: tier === 'pro' ? '9f8e7d6c' : null,
     issued_at: tier === 'pro' ? 1_700_000_000 : null,
     expires_at: tier === 'pro' ? 1_900_000_000 : null,
     seats: 1,
-    max_devices: tier === 'pro' ? 5 : 1,
+    max_devices: tier === 'self_hosted' ? null : tier === 'pro' ? 5 : 1,
     has_stored_license: hasStored,
-    trusted_keys_configured: 1,
+    trusted_keys_configured: tier === 'self_hosted' ? 0 : 1,
+    commercial_enforced: tier !== 'self_hosted',
     plans: [
       { tier: 'community', priceUsdMonthly: 0, priceUsdYearly: 0, priceCnyMonthly: 0,
         priceCnyYearly: 0, maxDevices: 1, seats: 1, recommended: false },
@@ -37,7 +42,7 @@ function sampleStatus(tier: 'community' | 'pro', hasStored = false): LicensingSt
     ],
     features: {
       paper_studio_clean_export:
-        tier === 'pro'
+        unrestricted
           ? { verdict: 'allowed' }
           : {
               verdict: 'preview_only',
@@ -46,7 +51,7 @@ function sampleStatus(tier: 'community' | 'pro', hasStored = false): LicensingSt
               reason: 'Upgrade to Pro',
             },
       cloud_channel_relay:
-        tier === 'pro'
+        unrestricted
           ? { verdict: 'allowed' }
           : { verdict: 'requires_upgrade', required_tier: 'pro', reason: 'Pro required' },
     },
@@ -245,6 +250,21 @@ describe('settings/edition controller', () => {
     document.querySelector<HTMLButtonElement>('[data-edition-copy-cert]')?.click();
     await vi.waitFor(() => expect(certificate).toHaveBeenCalledTimes(1));
 
+    ctrl.destroy();
+  });
+
+  it('renders self-hosted source builds as unrestricted Self-Hosted with active seal and unlimited devices', async () => {
+    const status = vi.fn(async () => sampleStatus('self_hosted', false));
+    const ctrl = createEditionPanelController({ status, activate: vi.fn(), deactivate: vi.fn() }, document);
+
+    await ctrl.refresh();
+    expect(document.getElementById('edHeroCard')?.dataset.tier).toBe('self_hosted');
+    expect(document.getElementById('edTierName')?.textContent).toBe(t('settings.editionTierSelfHosted'));
+    expect(document.getElementById('edStatusSeal')?.dataset.tone).toBe('active');
+    expect(document.getElementById('edStatusSeal')?.textContent).toBe(t('settings.editionStatusSelfHosted'));
+    expect(document.getElementById('edStatsStrip')?.textContent).toContain(t('settings.editionUnlimited'));
+    expect(document.querySelector('[data-feature="paper_studio_clean_export"] .ed-verdict')?.getAttribute('data-verdict')).toBe('allowed');
+    expect(document.querySelector('[data-feature="cloud_channel_relay"] .ed-verdict')?.getAttribute('data-verdict')).toBe('allowed');
     ctrl.destroy();
   });
 });

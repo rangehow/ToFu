@@ -27,7 +27,7 @@ use crate::licensing::ledger::{CachedLedger, DeliverableLedgerSummary};
 use crate::licensing::model::{
     AccessDecision, CommercialFeature, EntitlementReport, LicenseStatus, LicenseSubject,
 };
-use crate::licensing::policy::community_report;
+use crate::licensing::policy::{community_report, self_hosted_report};
 
 static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -111,6 +111,7 @@ pub struct OwnerLicenseSnapshot {
     pub report: EntitlementReport,
     pub has_stored_license: bool,
     pub trusted_keys_configured: usize,
+    pub commercial_enforced: bool,
     pub cache_hit: bool,
 }
 
@@ -144,6 +145,15 @@ impl LicenseStore {
             ledger_lock: Mutex::new(()),
             admin_lock: Mutex::new(()),
         }
+    }
+
+    /// Returns `true` when this deployment carries distribution-configured
+    /// commercial verification keys (`TOFU_LICENSE_PUBLIC_KEYS` / static keys).
+    ///
+    /// Source builds and self-hosted deployments with no distribution key run in
+    /// unrestricted `SelfHosted` mode unless an explicit license token is stored.
+    pub fn is_commercial_enforced(&self) -> bool {
+        !self.static_public_keys.is_empty()
     }
 
     pub(crate) fn root_dir(&self) -> &Path {
@@ -318,6 +328,7 @@ impl LicenseStore {
                         report: entry.report.clone(),
                         has_stored_license: entry.has_stored_license,
                         trusted_keys_configured: cfg.public_keys.len(),
+                        commercial_enforced: self.is_commercial_enforced(),
                         cache_hit: true,
                     });
                 }
@@ -358,7 +369,10 @@ impl LicenseStore {
             None if has_stored_license => {
                 community_report(LicenseStatus::Malformed, fallback_subject)
             }
-            None => community_report(LicenseStatus::CommunityDefault, fallback_subject),
+            None if self.is_commercial_enforced() => {
+                community_report(LicenseStatus::CommunityDefault, fallback_subject)
+            }
+            None => self_hosted_report(fallback_subject),
         };
 
         let valid_through_unix = Self::valid_through(&report);
@@ -380,6 +394,7 @@ impl LicenseStore {
             report,
             has_stored_license,
             trusted_keys_configured: cfg.public_keys.len(),
+            commercial_enforced: self.is_commercial_enforced(),
             cache_hit: false,
         })
     }
@@ -495,6 +510,7 @@ impl LicenseStore {
             report,
             has_stored_license: true,
             trusted_keys_configured: cfg.public_keys.len(),
+            commercial_enforced: self.is_commercial_enforced(),
             cache_hit: false,
         })
     }
@@ -695,6 +711,89 @@ mod tests {
         let after = store.status("1", None, 1_700_000_200).expect("status");
         assert!(!after.has_stored_license);
         assert_eq!(after.report.tier, CommercialTier::Community);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_hosted_source_build_runs_unrestricted_even_after_issuer_init() {
+        let dir = temp_dir("self_hosted");
+        let store = LicenseStore::new(&dir, vec![]);
+        assert!(!store.is_commercial_enforced());
+
+        // Without distribution enforcement keys, owner runs unrestricted SelfHosted
+        let s0 = store.status("1", None, 1_700_000_000).expect("status");
+        assert_eq!(s0.report.tier, CommercialTier::SelfHosted);
+        assert_eq!(s0.report.status, LicenseStatus::SelfHosted);
+        assert_eq!(s0.report.max_devices, None);
+        assert!(!s0.commercial_enforced);
+        assert!(!s0.has_stored_license);
+        assert!(s0.report.features.values().all(AccessDecision::is_allowed));
+
+        // Unlimited device registration works without hitting Community's 1-device cap
+        let d1 = store
+            .register_device("1", None, "ws-1", "Mac Studio", "macOS", 1_700_000_010)
+            .expect("device 1");
+        assert_eq!(d1.max_devices, None);
+        let d2 = store
+            .register_device("1", None, "ws-2", "Linux GPU", "Linux", 1_700_000_020)
+            .expect("device 2");
+        assert_eq!(d2.used_devices, 2);
+
+        // Export gate allows clean export directly (no Community preview nag)
+        let export = store
+            .evaluate_export_gate(
+                "1",
+                None,
+                crate::licensing::model::CommercialFeature::PaperStudioCleanExport,
+                crate::licensing::ledger::DeliverableKind::PaperPdf,
+                "Author Manuscript",
+                Some(10),
+                1_700_000_030,
+            )
+            .expect("export gate");
+        assert!(export.allowed);
+        assert_eq!(export.tier, CommercialTier::SelfHosted);
+
+        // Initializing the local /admin issuer key writes public_keys.json, yet
+        // the owner's own workspace remains unrestricted SelfHosted
+        store
+            .init_issuer_key(false, 1_700_000_040)
+            .expect("init issuer");
+        let after_init = store.status("1", None, 1_700_000_050).expect("after init");
+        assert_eq!(after_init.report.tier, CommercialTier::SelfHosted);
+        assert_eq!(after_init.report.status, LicenseStatus::SelfHosted);
+        assert_eq!(after_init.trusted_keys_configured, 1);
+
+        // Owner can still test activating a minted token and cleanly deactivate back to SelfHosted
+        let minted = store
+            .admin_mint(
+                crate::licensing::admin::AdminMintRequest {
+                    tier: CommercialTier::Pro,
+                    owner_prefix: "test_pro".to_owned(),
+                    display_name: None,
+                    billing_email: None,
+                    seats: Some(1),
+                    max_devices: Some(5),
+                    days: Some(30),
+                    grace_days: Some(7),
+                    order_ref: None,
+                    note: None,
+                    count: Some(1),
+                },
+                1_700_000_060,
+            )
+            .expect("mint");
+        let activated = store
+            .activate("1", None, &minted.minted[0].token, 1_700_000_070)
+            .expect("activate");
+        assert_eq!(activated.report.tier, CommercialTier::Pro);
+        assert_eq!(activated.report.status, LicenseStatus::Active);
+
+        let reset = store.deactivate("1", None).expect("deactivate");
+        assert_eq!(reset.report.tier, CommercialTier::SelfHosted);
+        assert_eq!(reset.report.status, LicenseStatus::SelfHosted);
+        assert!(!reset.has_stored_license);
 
         let _ = fs::remove_dir_all(&dir);
     }

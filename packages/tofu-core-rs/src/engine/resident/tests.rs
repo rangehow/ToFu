@@ -1269,30 +1269,3 @@ fn all_contracted_command_control_v1_methods_work_end_to_end_with_owner_isolatio
 
     server.close();
 }
-
-#[test]
-fn command_control_reuses_keepalive_connection_and_shuts_down_immediately() {
-    let registry = ActiveTurnRegistry::new();
-    let handler = ResidentControlHandler::new(Arc::clone(&registry));
-    let server = CommandControlServer::start("svc-keepalive", handler, Some(registry)).unwrap();
-    let ep = server.endpoint().clone();
-
-    for _ in 0..8 {
-        let reply = CommandControlClient::call(&ep, "health", "", 7, json!({}), None).unwrap();
-        assert_eq!(reply["state"], "ready");
-    }
-    assert_eq!(
-        server.accepted_connections(),
-        1,
-        "sequential control RPCs must reuse one keep-alive loopback TCP socket"
-    );
-
-    // Server shutdown must wake the idle keep-alive socket immediately without
-    // waiting on any read timeout.
-    let started = std::time::Instant::now();
-    server.close();
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "close() with an idle pooled keep-alive socket must finish promptly"
-    );
-}

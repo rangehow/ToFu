@@ -73,64 +73,7 @@ pub(super) fn reply_read_timeout(method: &str, deadline_unix_ms: u64) -> Option<
     ))
 }
 
-type PoolKey = (String, String, u16);
-
-fn control_pool() -> &'static Mutex<HashMap<PoolKey, Vec<TcpStream>>> {
-    static POOL: std::sync::OnceLock<Mutex<HashMap<PoolKey, Vec<TcpStream>>>> =
-        std::sync::OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Non-blocking liveness probe before reusing a pooled keep-alive socket.
-/// Returns `true` ONLY when the peer has neither closed the connection (EOF)
-/// nor left unread stray bytes, preserving strict at-most-once RPC semantics.
-fn pooled_stream_is_alive(stream: &TcpStream) -> bool {
-    if stream.set_nonblocking(true).is_err() {
-        return false;
-    }
-    let mut byte = [0u8; 1];
-    let alive = matches!(
-        stream.peek(&mut byte),
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock
-    );
-    if stream.set_nonblocking(false).is_err() {
-        return false;
-    }
-    alive
-}
-
-fn take_pooled_stream(endpoint: &ControlEndpoint) -> Option<TcpStream> {
-    let key = (
-        endpoint.service_id.clone(),
-        endpoint.host.clone(),
-        endpoint.port,
-    );
-    let mut pool = control_pool().lock().unwrap_or_else(|e| e.into_inner());
-    // Evict stale generations sharing the same (host, port) after an engine restart.
-    pool.retain(|(sid, host, port), _| {
-        !(host == &endpoint.host && *port == endpoint.port && sid != &endpoint.service_id)
-    });
-    let bucket = pool.get_mut(&key)?;
-    while let Some(stream) = bucket.pop() {
-        if pooled_stream_is_alive(&stream) {
-            return Some(stream);
-        }
-    }
-    None
-}
-
-fn return_pooled_stream(endpoint: &ControlEndpoint, stream: TcpStream) {
-    let key = (
-        endpoint.service_id.clone(),
-        endpoint.host.clone(),
-        endpoint.port,
-    );
-    let mut pool = control_pool().lock().unwrap_or_else(|e| e.into_inner());
-    pool.entry(key).or_default().push(stream);
-}
-
-/// Loopback `command_control_v1` client with keep-alive socket reuse and strict
-/// at-most-once delivery (no automatic replay after dispatch).
+/// One-shot loopback `command_control_v1` client (no automatic replay).
 pub struct CommandControlClient;
 
 impl CommandControlClient {
@@ -214,8 +157,7 @@ impl CommandControlClient {
             "params": params,
             "deadlineUnixMs": deadline,
         });
-        let allow_pool = cancel.is_none() && method != "paper_build";
-        let response = Self::send_json(endpoint, &payload, cancel, allow_pool)?;
+        let response = Self::send_json(endpoint, &payload, cancel)?;
         let obj = response.as_object().ok_or_else(|| ControlClientError {
             code: "control_unavailable".into(),
             detail: "response is not a JSON object".into(),
@@ -243,14 +185,13 @@ impl CommandControlClient {
         endpoint: &ControlEndpoint,
         payload: &Value,
     ) -> Result<Value, ControlClientError> {
-        Self::send_json(endpoint, payload, None, false)
+        Self::send_json(endpoint, payload, None)
     }
 
     fn send_json(
         endpoint: &ControlEndpoint,
         payload: &Value,
         cancel: Option<&CancelToken>,
-        allow_pool: bool,
     ) -> Result<Value, ControlClientError> {
         let addr: SocketAddr = format!("{}:{}", endpoint.host, endpoint.port)
             .parse()
@@ -265,35 +206,13 @@ impl CommandControlClient {
             });
         }
         let timeout = Duration::from_millis(ACKNOWLEDGEMENT_MS);
-        let method = payload["method"].as_str().unwrap_or("");
-        let deadline_unix_ms = payload["deadlineUnixMs"].as_u64().unwrap_or(0);
-        let encoded = encode_frame(payload).map_err(|err| ControlClientError {
-            code: "control_failed".into(),
-            detail: format!("encode failed: {err}"),
-        })?;
-        if payload["method"] == "browser_poll"
-            && encoded.len().saturating_sub(4) > MAX_CONTROL_FRAME_BYTES
-        {
-            return Err(ControlClientError {
-                code: "browser_poll_too_large".into(),
-                detail: "browser poll exceeds the private frame limit".into(),
-            });
-        }
-        let mut stream = if allow_pool {
-            if let Some(pooled) = take_pooled_stream(endpoint) {
-                pooled
-            } else {
-                TcpStream::connect_timeout(&addr, timeout).map_err(|err| ControlClientError {
-                    code: "control_unavailable".into(),
-                    detail: format!("connect failed: {err}"),
-                })?
-            }
-        } else {
+        let mut stream =
             TcpStream::connect_timeout(&addr, timeout).map_err(|err| ControlClientError {
                 code: "control_unavailable".into(),
                 detail: format!("connect failed: {err}"),
-            })?
-        };
+            })?;
+        let method = payload["method"].as_str().unwrap_or("");
+        let deadline_unix_ms = payload["deadlineUnixMs"].as_u64().unwrap_or(0);
         stream
             .set_read_timeout(reply_read_timeout(method, deadline_unix_ms))
             .map_err(|err| ControlClientError {
@@ -308,6 +227,18 @@ impl CommandControlClient {
             })?;
         // Best-effort TCP_NODELAY latency hint for small loopback control frames.
         let _ = stream.set_nodelay(true);
+        let encoded = encode_frame(payload).map_err(|err| ControlClientError {
+            code: "control_failed".into(),
+            detail: format!("encode failed: {err}"),
+        })?;
+        if payload["method"] == "browser_poll"
+            && encoded.len().saturating_sub(4) > MAX_CONTROL_FRAME_BYTES
+        {
+            return Err(ControlClientError {
+                code: "browser_poll_too_large".into(),
+                detail: "browser poll exceeds the private frame limit".into(),
+            });
+        }
         stream
             .write_all(&encoded)
             .and_then(|()| stream.flush())
@@ -328,18 +259,9 @@ impl CommandControlClient {
         } else {
             None
         };
-        let response = read_frame(&mut stream).map_err(|err| ControlClientError {
+        read_frame(&mut stream).map_err(|err| ControlClientError {
             code: "control_unavailable".into(),
             detail: format!("read response failed: {err}"),
-        })?;
-        // Only return the socket to the pool when the server explicitly
-        // advertised keep-alive on this response frame and no error occurred.
-        if allow_pool
-            && response.get("error").is_none_or(Value::is_null)
-            && response.get("keepAlive").and_then(Value::as_bool) == Some(true)
-        {
-            return_pooled_stream(endpoint, stream);
-        }
-        Ok(response)
+        })
     }
 }

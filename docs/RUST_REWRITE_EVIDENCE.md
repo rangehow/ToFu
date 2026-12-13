@@ -77,11 +77,6 @@ projection — process recovery reuses it, never a stripped sibling):
   instead of whole-document replacements. Storage authorities wake
   `conversation_watch` atomically inside `turn.event.record`, so the resident
   engine binds `NullEventSink` rather than writing duplicate wake records.
-- Resident control channel (`engine/resident/control_{server,client}.rs`):
-  loopback `command_control_v1` connections reuse persistent keep-alive TCP
-  sockets across sequential RPCs (keeping `paper_build` half-close cancellation
-  isolated on dedicated sockets and waking idle readers immediately on
-  `close()`).
 - Frontend: batch shells hide only when classified from preserved
   `toolArgs` (`execution-gateway.ts`, shared by the retained runtime
   sections); unknown/unclassifiable rows stay visible.

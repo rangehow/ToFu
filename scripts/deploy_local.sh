@@ -9,8 +9,10 @@
 #    ./scripts/deploy_local.sh --status         # check running vs disk drift
 #    ./scripts/deploy_local.sh --skip-frontend  # Rust-only deploy
 #    ./scripts/deploy_local.sh --no-prune       # keep older data/releases/<sha> directories
-#    ./scripts/deploy_local.sh --reuse-build data/releases/build-<rev>-<artifact>.json --skip-frontend
-#                                               # publish an audited build: no cargo compile, no bundle rebuild
+#    ./scripts/deploy_local.sh --reuse-build data/releases/build-<rev>-<artifact>.json
+#                                               # publish an audited build: no cargo
+#                                               # compile, no bundle rebuild (the
+#                                               # frontend is asserted, not built)
 #    ./scripts/deploy_local.sh --rebuild        # explicit: compile in this deploy (the default)
 #    ./scripts/deploy_local.sh --no-build       # publish target/release as-is (nothing proves it)
 #    ./scripts/deploy_local.sh --print-build-plan  # the cargo argv + artifact roles, as JSON
@@ -164,13 +166,20 @@ if [ -n "$BUILD_REUSE_RECEIPT" ] && [ "${BUILD_REUSE_RECEIPT#-}" != "$BUILD_REUS
     exit 2
 fi
 # An audited build is a tuple: the binaries AND the frontend bundle that build
-# produced. Publishing its binaries while rebuilding the bundle in the same
-# command would ship a frontend no receipt ever measured, under a command that
-# says "publish the audited build". So the bundle comes from the audited tree
-# (`--skip-frontend`) or the command is a different one.
+# produced, and a run that recompiles the bundle while publishing that tuple would
+# ship a frontend no receipt ever measured. That used to be prevented by demanding
+# `--skip-frontend` — which turned the command `build_release_binaries.sh` prints
+# into a dead end: it failed two seconds after the build told the operator to run
+# it. The requirement is therefore implied rather than demanded, and the property
+# is enforced where it can be MEASURED instead of declared: the bundle on disk is
+# compared with the digests the receipt recorded (frontend-bundle-mismatch, exit
+# 30), so a bundle rebuilt after the audit is refused by name with both digests.
+# Explicit rebuild requests remain contradictions (--rebuild, --frontend-only,
+# --no-build) and are refused above.
+REUSE_IMPLIED_SKIP=0
 if [ -n "$BUILD_REUSE_RECEIPT" ] && [ "$SKIP_FRONTEND" -eq 0 ] && [ "$MODE" = "full" ]; then
-    echo "--reuse-build publishes the frontend bundle the audited build produced, so it cannot rebuild that bundle in the same command: add --skip-frontend (and build the bundle first with --frontend-only if it changed)." >&2
-    exit 2
+    SKIP_FRONTEND=1
+    REUSE_IMPLIED_SKIP=1
 fi
 
 say() { printf '[deploy %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
@@ -439,11 +448,31 @@ BUILD_ARTIFACT_PATHS=(
     static/vite
 )
 BUILD_ARTIFACT_KINDS=(file file file file tree)
-# Where the served frontend comes from, recorded in the receipt. A release slot
-# holds binaries (`scripts/release_server.sh` copies nothing else) and the host
-# serves `$PROJECT/static`, so the truth today is "the checkout" — declared here
-# so a reader of a receipt knows which bytes were on the wire, and so a future
-# slot-served frontend has to name itself instead of silently changing meaning.
+# Where the served frontend comes from, recorded in the receipt. This is the one
+# claim in the deploy about ANOTHER process's configuration, so it is pinned to
+# the code that decides it: `packages/tofu-server/src/config.rs`
+# (`ServerConfig::from_env`) resolves the static root as `TOFU_FRONT_STATIC` ->
+# `<project_root>/static` (if a directory) -> `<project_root>/current/static` ->
+# `<project_root>/static`, with `project_root` = `TOFU_PROJECT_PATH` or the
+# process CWD. A release slot holds binaries only (`scripts/release_server.sh`
+# copies nothing else) and the live server (`data/releases/current/tofu-server
+# serve`) runs with the project CWD, so the directory it serves is the checkout's
+# `static/vite`: measured on the live host, the slot has no `static/`, yet
+# `GET /static/vite/assets/application-CTIoU2KL.js` answers 200 with the real
+# 1.9 MB chunk and an entry-graph prologue. Declared here so a receipt says which
+# bytes were on the wire, and so a future slot-served frontend has to name itself
+# instead of silently changing meaning.
+#
+# Inputs this file DELIBERATELY IGNORES: `TOFU_FRONT_STATIC` and
+# `TOFU_PROJECT_PATH`. Re-deriving the served root in bash would be a second
+# definition of a rule that already lives in `config.rs` — and a shell copy cannot
+# follow the file, so it would drift silently and start describing a directory the
+# server does not read. Instead the disagreement is caught where it is measurable:
+# this deploy measures the checkout tree it publishes, then compares the SERVED
+# manifest digest to that measurement after restart (`frontend-bundle-mismatch`,
+# exit 30, and `--reuse-build` refuses the same way before publishing). So the
+# receipt can only reach `verified` when the bytes the server hands out ARE the
+# bytes the receipt names — whatever environment the server happens to run with.
 BUILD_FRONTEND_SOURCE="checkout"
 BUILD_FRONTEND_PATH="static/vite"
 BUILD_FRONTEND_MANIFEST="static/vite/manifest.json"
@@ -1295,6 +1324,14 @@ if [ "$MODE" = "frontend" ]; then
     exit 0
 fi
 
+if [ "$REUSE_IMPLIED_SKIP" -eq 1 ]; then
+    # Say it out loud: the operator typed the command the build script printed, and
+    # the frontend is ASSERTED against the receipt rather than rebuilt, which is a
+    # decision worth a line in the run log (a bundle rebuilt since the audit is
+    # refused by name, not silently published).
+    say "--reuse-build publishes the audited tuple, so the frontend is asserted against the receipt, not rebuilt (implied --skip-frontend)"
+fi
+
 if [ "$SKIP_FRONTEND" -eq 0 ]; then
     build_frontend
 else
@@ -1527,7 +1564,10 @@ if [ -n "$EXPECTED_FRONTEND_MANIFEST_SHA" ]; then
         say "REFUSED (frontend-bundle-mismatch) in phase '${DEPLOY_PHASE}' — exit 30"
         say "  published manifest: ${EXPECTED_FRONTEND_MANIFEST_SHA} (${BUILD_FRONTEND_MANIFEST})"
         say "  live manifest:      ${LIVE_FRONTEND_SHA:-none} (HTTP $LIVE_FRONTEND_CODE from $SERVER/static/vite/manifest.json)"
-        say "  the server publishes binaries from the slot and serves static/ from a checkout: this deploy must not be called verified while the live bundle is not the measured one."
+        say "  the slot carries binaries only; the served static root is the server's own resolution"
+        say "  (packages/tofu-server/src/config.rs: TOFU_FRONT_STATIC -> project_root/static -> project_root/current/static)."
+        say "  So this is either another project_root/TOFU_FRONT_STATIC than this checkout, or a bundle rebuilt"
+        say "  under the running server. Nothing is verified while the live bytes are not the measured bytes."
         die "the live server is not serving the published frontend bundle (frontend-bundle-mismatch): live manifest ${LIVE_FRONTEND_SHA:-none} (HTTP $LIVE_FRONTEND_CODE) != published ${EXPECTED_FRONTEND_MANIFEST_SHA}" 30
     fi
     say "Live frontend bundle matches the published one: manifest ${LIVE_FRONTEND_SHA:0:12} (HTTP 200)."

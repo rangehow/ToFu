@@ -1279,7 +1279,8 @@ impl SteerRequeue for StorageQueueSteerRequeue {
         {
             message.insert("images".into(), Value::Array(images.clone()));
         }
-        let config_obj = self.config.as_object().cloned().unwrap_or_default();
+        let mut config_obj = self.config.as_object().cloned().unwrap_or_default();
+        super::execute_job::sanitize_queued_turn_config(&mut config_obj, is_human);
         let payload = json!({
             "user_id": identity.owner_user_id,
             "conv_id": identity.conversation_id,

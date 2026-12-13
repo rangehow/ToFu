@@ -236,29 +236,79 @@ pub struct Publication {
 
 impl Publication {
     pub fn valid(&self) -> bool {
+        self.validation_error().is_none()
+    }
+
+    /// Name the exact contract violation when `self` does not satisfy
+    /// `project_coordination_v1.schema.json`, so callers and models can fix
+    /// invalid arguments immediately without guessing.
+    pub fn validation_error(&self) -> Option<String> {
         let definitions = &contract()["$defs"];
         let scope = &definitions["reportScope"]["properties"];
         let report = &definitions["reportRequest"]["properties"];
-        self.scope.owner > 0
-            && self.scope.binding_revision > 0
-            && valid_text(&self.scope.project_path, &scope["projectPath"])
-            && valid_text(&self.scope.coordinator_id, &scope["coordinatorId"])
-            && valid_text(&self.request.title, &report["title"])
-            && !self.request.title.contains(['\r', '\n'])
-            && valid_text(&self.request.message, &report["message"])
-            && valid_text(&self.request.idempotency_key, &report["idempotency_key"])
-            && report["kind"]["enum"]
-                .as_array()
-                .is_some_and(|kinds| kinds.iter().any(|kind| kind == &self.request.kind))
-            && [
-                &self.turn_id,
-                &self.attempt_id,
-                &self.task_id,
-                &self.worker_claim.worker_id,
-            ]
+        if self.scope.owner == 0
+            || self.scope.binding_revision == 0
+            || !valid_text(&self.scope.project_path, &scope["projectPath"])
+            || !valid_text(&self.scope.coordinator_id, &scope["coordinatorId"])
+        {
+            return Some(
+                "The report scope does not satisfy the Coordinator report contract".into(),
+            );
+        }
+        if self.request.title.contains(['\r', '\n']) {
+            return Some(
+                "Invalid report `title`: must be a single line with no newline characters".into(),
+            );
+        }
+        if !valid_text(&self.request.title, &report["title"]) {
+            let max_len = report["title"]["maxLength"].as_u64().unwrap_or(120);
+            return Some(format!(
+                "Invalid report `title`: must be non-blank and at most {max_len} characters (got {})",
+                self.request.title.chars().count()
+            ));
+        }
+        if !valid_text(&self.request.message, &report["message"]) {
+            let max_len = report["message"]["maxLength"].as_u64().unwrap_or(4000);
+            return Some(format!(
+                "Invalid report `message`: must be non-blank and at most {max_len} characters (got {})",
+                self.request.message.chars().count()
+            ));
+        }
+        let allowed_kinds: Vec<&str> = report["kind"]["enum"]
+            .as_array()
             .into_iter()
-            .all(|id| !id.trim().is_empty() && id.chars().count() <= 256)
-            && (1..=i64::MAX as u64).contains(&self.worker_claim.fencing_token)
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !allowed_kinds.iter().any(|kind| *kind == self.request.kind) {
+            return Some(format!(
+                "Invalid report `kind` {:?}: expected one of [{}]",
+                self.request.kind,
+                allowed_kinds.join(", ")
+            ));
+        }
+        if !valid_text(&self.request.idempotency_key, &report["idempotency_key"]) {
+            return Some(
+                "Invalid report `idempotency_key`: does not satisfy the Coordinator report contract"
+                    .into(),
+            );
+        }
+        if ![
+            &self.turn_id,
+            &self.attempt_id,
+            &self.task_id,
+            &self.worker_claim.worker_id,
+        ]
+        .into_iter()
+        .all(|id| !id.trim().is_empty() && id.chars().count() <= 256)
+            || !(1..=i64::MAX as u64).contains(&self.worker_claim.fencing_token)
+        {
+            return Some(
+                "The report attempt identity does not satisfy the Coordinator report contract"
+                    .into(),
+            );
+        }
+        None
     }
 
     pub fn authorized_attempt(&self, config: &Value) -> bool {
@@ -669,5 +719,51 @@ mod tests {
             "sessionRole": "project_coordinator_l1",
             "projectPath": "/work/beta",
         })));
+    }
+
+    #[test]
+    fn publication_validation_error_names_invalid_kind_and_title_constraints() {
+        let base = || Publication {
+            scope: ReportScope {
+                owner: 1,
+                project_path: "/work/alpha".into(),
+                coordinator_id: "coordinator-alpha".into(),
+                binding_revision: 1,
+            },
+            request: ReportRequest {
+                kind: "delivery".into(),
+                title: "GPU root cause verified".into(),
+                message: "All evidence verified.".into(),
+                idempotency_key: "report-1".into(),
+            },
+            turn_id: "turn-1".into(),
+            attempt_id: "att-1".into(),
+            task_id: "task-1".into(),
+            worker_claim: WorkerClaim {
+                worker_id: "w-1".into(),
+                fencing_token: 1,
+            },
+            files: Vec::new(),
+        };
+        assert!(base().validation_error().is_none());
+
+        let mut bad_kind = base();
+        bad_kind.request.kind = "completed".into();
+        let err = bad_kind.validation_error().unwrap();
+        assert!(err.contains("completed"), "{err}");
+        assert!(
+            err.contains("progress") && err.contains("delivery"),
+            "{err}"
+        );
+
+        let mut multiline = base();
+        multiline.request.title = "Line 1\nLine 2".into();
+        let err = multiline.validation_error().unwrap();
+        assert!(err.contains("single line"), "{err}");
+
+        let mut blank_msg = base();
+        blank_msg.request.message = "   ".into();
+        let err = blank_msg.validation_error().unwrap();
+        assert!(err.contains("message"), "{err}");
     }
 }

@@ -914,14 +914,56 @@ pub fn validate_accepted_successor_lineage(
     })
 }
 
+fn is_gateway_child_event(obj: &Map<String, Value>) -> bool {
+    str_field(obj, "parentToolCallId").is_some_and(|parent| !parent.trim().is_empty())
+}
+
+fn normalize_round_settled_order(
+    settled_tools: &mut [SettledToolEvidence],
+    settled_call_ids: &mut BTreeMap<String, usize>,
+    round_start_idx: usize,
+    announced_order: &HashMap<String, usize>,
+) {
+    if round_start_idx >= settled_tools.len() {
+        return;
+    }
+    settled_tools[round_start_idx..].sort_by_key(|evidence| {
+        announced_order
+            .get(&evidence.call_id)
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    for (offset, evidence) in settled_tools[round_start_idx..].iter().enumerate() {
+        settled_call_ids.insert(evidence.call_id.clone(), round_start_idx + offset);
+    }
+}
+
 /// Reconstruct settled tools, unsettled intents, and committed presentation
 /// strictly from the source Attempt's authoritative task-log rows (`event.list`).
 pub fn summarize_source_task_log(task_events: &[Value]) -> Result<SourceLogSummary, RecoveryError> {
+    let mut gateway_child_ids: BTreeSet<String> = BTreeSet::new();
+    for row in task_events {
+        let event = row.get("event").unwrap_or(row);
+        let Some(obj) = event.as_object() else {
+            continue;
+        };
+        if is_gateway_child_event(obj) {
+            if let Some(call_id) = str_field(obj, "toolCallId") {
+                if !call_id.trim().is_empty() {
+                    gateway_child_ids.insert(call_id.to_owned());
+                }
+            }
+        }
+    }
+
     let mut settled_tools: Vec<SettledToolEvidence> = Vec::new();
     let mut settled_call_ids: BTreeMap<String, usize> = BTreeMap::new();
     let mut entered_effects: Vec<UnsettledEffect> = Vec::new();
     let mut settled_effect_ids: HashMap<String, ()> = HashMap::new();
     let mut announced_in_round: Vec<AnnouncedTool> = Vec::new();
+    let mut announced_order: HashMap<String, usize> = HashMap::new();
+    let mut next_announced_seq: usize = 0;
+    let mut round_settled_start: usize = 0;
     // Durable identity of each announced call: what a lost response belongs to.
     let mut announced_args: HashMap<String, (String, Option<i64>)> = HashMap::new();
     let mut content = String::new();
@@ -951,31 +993,52 @@ pub fn summarize_source_task_log(task_events: &[Value]) -> Result<SourceLogSumma
                 thinking.clear();
             }
             Some("round_start") => {
+                normalize_round_settled_order(
+                    &mut settled_tools,
+                    &mut settled_call_ids,
+                    round_settled_start,
+                    &announced_order,
+                );
+                round_settled_start = settled_tools.len();
                 announced_in_round.clear();
             }
             Some("tool_start") => {
-                announced_in_round.push(AnnouncedTool {
-                    round_num: obj.get("roundNum").and_then(Value::as_u64).unwrap_or(0),
-                    tool_name: str_field(obj, "toolName").unwrap_or("").to_owned(),
-                    query: str_field(obj, "query").unwrap_or("").to_owned(),
-                });
-                if let Some(start_call) = str_field(obj, "toolCallId") {
+                let start_call = str_field(obj, "toolCallId").unwrap_or("");
+                let is_child = is_gateway_child_event(obj)
+                    || (!start_call.is_empty() && gateway_child_ids.contains(start_call));
+                if !start_call.trim().is_empty() {
+                    announced_args.insert(
+                        start_call.to_owned(),
+                        (
+                            str_field(obj, "toolArgs").unwrap_or("").to_owned(),
+                            obj.get("tStart")
+                                .and_then(Value::as_f64)
+                                .map(|at| at.round() as i64),
+                        ),
+                    );
+                }
+                if !is_child {
+                    announced_in_round.push(AnnouncedTool {
+                        round_num: obj.get("roundNum").and_then(Value::as_u64).unwrap_or(0),
+                        tool_name: str_field(obj, "toolName").unwrap_or("").to_owned(),
+                        query: str_field(obj, "query").unwrap_or("").to_owned(),
+                    });
                     if !start_call.trim().is_empty() {
-                        announced_args.insert(
-                            start_call.to_owned(),
-                            (
-                                str_field(obj, "toolArgs").unwrap_or("").to_owned(),
-                                obj.get("tStart")
-                                    .and_then(Value::as_f64)
-                                    .map(|at| at.round() as i64),
-                            ),
-                        );
+                        announced_order
+                            .entry(start_call.to_owned())
+                            .or_insert_with(|| {
+                                let seq = next_announced_seq;
+                                next_announced_seq = next_announced_seq.saturating_add(1);
+                                seq
+                            });
                     }
                 }
             }
             Some("tool_effect") => {
                 let call_id = str_field(obj, "toolCallId").unwrap_or("").to_owned();
                 let tool_name = str_field(obj, "toolName").unwrap_or("").to_owned();
+                let is_child = is_gateway_child_event(obj)
+                    || (!call_id.is_empty() && gateway_child_ids.contains(&call_id));
                 let effect = obj.get("executionEffect").and_then(Value::as_object);
                 let state = effect
                     .and_then(|e| str_field(e, "state"))
@@ -1001,30 +1064,38 @@ pub fn summarize_source_task_log(task_events: &[Value]) -> Result<SourceLogSumma
                     if !call_id.is_empty() {
                         settled_effect_ids.insert(call_id.clone(), ());
                     }
-                    let result = str_field(obj, "toolContent").unwrap_or("").to_owned();
-                    let is_error = obj.get("isError").and_then(Value::as_bool).unwrap_or(false);
-                    let evidence = SettledToolEvidence {
-                        call_id: call_id.clone(),
-                        tool_name,
-                        effect_state: state,
-                        is_error,
-                        result,
-                        operation_id: (!op_id.is_empty()).then_some(op_id),
-                    };
-                    if let Some(&existing_idx) = settled_call_ids.get(&call_id) {
-                        settled_tools[existing_idx] = evidence;
-                    } else {
-                        settled_call_ids.insert(call_id, settled_tools.len());
-                        settled_tools.push(evidence);
+                    // Gateway/PTC child calls nest inside their outer gateway
+                    // call's result and never appear as top-level `Role::Tool`
+                    // messages in `postMessages`, so only top-level calls enter
+                    // `settled_tools`.
+                    if !is_child {
+                        let result = str_field(obj, "toolContent").unwrap_or("").to_owned();
+                        let is_error = obj.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                        let evidence = SettledToolEvidence {
+                            call_id: call_id.clone(),
+                            tool_name,
+                            effect_state: state,
+                            is_error,
+                            result,
+                            operation_id: (!op_id.is_empty()).then_some(op_id),
+                        };
+                        if let Some(&existing_idx) = settled_call_ids.get(&call_id) {
+                            settled_tools[existing_idx] = evidence;
+                        } else {
+                            settled_call_ids.insert(call_id, settled_tools.len());
+                            settled_tools.push(evidence);
+                        }
                     }
                 }
             }
             Some("tool_complete") => {
                 let call_id = str_field(obj, "toolCallId").unwrap_or("").to_owned();
                 let tool_name = str_field(obj, "toolName").unwrap_or("").to_owned();
+                let is_child = is_gateway_child_event(obj)
+                    || (!call_id.is_empty() && gateway_child_ids.contains(&call_id));
                 let result = str_field(obj, "toolContent").unwrap_or("").to_owned();
                 let is_error = obj.get("isError").and_then(Value::as_bool).unwrap_or(false);
-                if !call_id.is_empty() && !settled_call_ids.contains_key(&call_id) {
+                if !is_child && !call_id.is_empty() && !settled_call_ids.contains_key(&call_id) {
                     settled_call_ids.insert(call_id.clone(), settled_tools.len());
                     settled_tools.push(SettledToolEvidence {
                         call_id,
@@ -1041,6 +1112,13 @@ pub fn summarize_source_task_log(task_events: &[Value]) -> Result<SourceLogSumma
                 }
             }
             Some("round_end") => {
+                normalize_round_settled_order(
+                    &mut settled_tools,
+                    &mut settled_call_ids,
+                    round_settled_start,
+                    &announced_order,
+                );
+                round_settled_start = settled_tools.len();
                 announced_in_round.clear();
                 if !settled_tools.is_empty() && content.is_empty() && thinking.is_empty() {
                     empty_checkpoint_boundaries.insert(settled_tools.len());
@@ -1051,6 +1129,12 @@ pub fn summarize_source_task_log(task_events: &[Value]) -> Result<SourceLogSumma
             _ => {}
         }
     }
+    normalize_round_settled_order(
+        &mut settled_tools,
+        &mut settled_call_ids,
+        round_settled_start,
+        &announced_order,
+    );
 
     let unsettled_entered_effects: Vec<UnsettledEffect> = entered_effects
         .into_iter()
@@ -2598,5 +2682,174 @@ mod tests {
             validate_accepted_successor_lineage(target, &succ_no_source, &src_retired, &turn_ok)
                 .unwrap_err();
         assert_eq!(err.code, RecoveryRefusalCode::SuccessorLineageMismatch);
+    }
+
+    #[test]
+    fn checkpoint_validation_ignores_gateway_child_events_and_orders_mixed_round_by_tool_start() {
+        // Reproduces Global Router turn 5484363b: one round declares
+        // `[search_tools (ReadOnly), execute (Mutating)]`; inside `execute`, a
+        // gateway child `report_to_user` (`...__gw_8700000_0`) emits
+        // `tool_start(parentToolCallId)`, `tool_effect` (even without
+        // `parentToolCallId`, matching already-persisted logs), and
+        // `tool_complete(parentToolCallId)`, AND `execute`'s direct
+        // `tool_effect(returned)` commits before `search_tools`'s buffered
+        // `tool_complete`.
+        let lineage = sample_lineage();
+        let events = vec![
+            json!({"sequence": 1, "event": {"type": "round_start", "roundNum": 1}}),
+            json!({"sequence": 2, "event": {"type": "tool_start", "roundNum": 1, "toolCallId": "call_search", "toolName": "search_tools", "toolArgs": "{}"}}),
+            json!({"sequence": 3, "event": {"type": "tool_start", "roundNum": 2, "toolCallId": "call_exec", "toolName": "execute", "toolArgs": "{}"}}),
+            json!({"sequence": 4, "event": {"type": "tool_effect", "roundNum": 2, "toolCallId": "call_exec", "toolName": "execute", "executionEffect": {"operationId": "op-exec", "state": "entered", "recovery": "reconcile", "scope": "attempt"}}}),
+            json!({"sequence": 5, "event": {"type": "tool_start", "roundNum": 8700000, "toolCallId": "call_exec__gw_8700000_0", "parentToolCallId": "call_exec", "toolName": "report_to_user", "toolArgs": "{}"}}),
+            json!({"sequence": 6, "event": {"type": "tool_effect", "roundNum": 8700000, "toolCallId": "call_exec__gw_8700000_0", "toolName": "report_to_user", "executionEffect": {"operationId": "op-child", "state": "entered", "recovery": "reconcile", "scope": "attempt"}}}),
+            json!({"sequence": 7, "event": {"type": "tool_effect", "roundNum": 8700000, "toolCallId": "call_exec__gw_8700000_0", "toolName": "report_to_user", "executionEffect": {"operationId": "op-child", "state": "returned", "recovery": "reconcile", "scope": "attempt"}, "toolContent": "Refused", "isError": true}}),
+            json!({"sequence": 8, "event": {"type": "tool_complete", "roundNum": 8700000, "toolCallId": "call_exec__gw_8700000_0", "parentToolCallId": "call_exec", "toolName": "report_to_user", "toolContent": "Refused", "isError": true}}),
+            // Outer `execute` commits `tool_effect` before `search_tools`'s buffered `tool_complete`.
+            json!({"sequence": 9, "event": {"type": "tool_effect", "roundNum": 2, "toolCallId": "call_exec", "toolName": "execute", "executionEffect": {"operationId": "op-exec", "state": "returned", "recovery": "reconcile", "scope": "attempt"}, "toolContent": "EXEC_OUT", "isError": false}}),
+            json!({"sequence": 10, "event": {"type": "tool_complete", "roundNum": 1, "toolCallId": "call_search", "toolName": "search_tools", "toolContent": "SEARCH_OUT", "isError": false}}),
+            json!({"sequence": 11, "event": {"type": "tool_complete", "roundNum": 2, "toolCallId": "call_exec", "toolName": "execute", "toolContent": "EXEC_OUT", "isError": false}}),
+            json!({"sequence": 12, "event": {"type": "round_end", "roundNum": 2}}),
+        ];
+
+        let summary = summarize_source_task_log(&events).unwrap();
+        assert_eq!(summary.settled_tools.len(), 2);
+        assert_eq!(summary.settled_tools[0].call_id, "call_search");
+        assert_eq!(summary.settled_tools[1].call_id, "call_exec");
+        assert!(summary.unsettled_entered_effects.is_empty());
+
+        let archive = json!({
+            "archive": {
+                "archiveId": "arch-gw",
+                "convId": "conv-1",
+                "resultStatus": "completed",
+                "receipt": {
+                    "status": "completed",
+                    "implementation": CHECKPOINT_IMPLEMENTATION,
+                    "trigger": "checkpoint",
+                    "turnId": "turn-1",
+                    "attemptId": "att-1",
+                    "resumeWitness": {
+                        "version": 1,
+                        "turnId": "turn-1",
+                        "toolRoundCount": 2,
+                        "executionDigest": resume_execution_digest("", ""),
+                    }
+                }
+            },
+            "postMessages": [
+                {"role": "user", "content": "check status"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "call_search", "type": "function", "function": {"name": "search_tools", "arguments": "{}"}},
+                        {"id": "call_exec", "type": "function", "function": {"name": "execute", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "call_search", "content": "SEARCH_OUT"},
+                {"role": "tool", "tool_call_id": "call_exec", "content": "EXEC_OUT"}
+            ]
+        });
+        let expectations = CheckpointPolicyExpectations {
+            policy_digest: None,
+            history_digest: None,
+            tool_prefix_digest: None,
+            forbid_uncertain_effects: true,
+        };
+        let validated = validate_checkpoint_view(
+            &lineage,
+            "arch-gw",
+            &archive,
+            &summary,
+            None,
+            &expectations,
+        )
+        .expect(
+            "gateway children and within-round read-only/mutating settlement order must validate",
+        );
+        assert_eq!(validated.tool_round_count, 2);
+        assert!(validated.interrupted_effects.is_empty());
+    }
+
+    #[test]
+    fn checkpoint_validation_still_rejects_cross_round_swap_and_attributes_cut_gateway_child() {
+        // Negative control 1: swapping tool order across two distinct rounds must fail closed.
+        let lineage = sample_lineage();
+        let two_rounds = vec![
+            json!({"sequence": 1, "event": {"type": "round_start", "roundNum": 1}}),
+            json!({"sequence": 2, "event": {"type": "tool_start", "roundNum": 1, "toolCallId": "c1", "toolName": "read_file", "toolArgs": "{}"}}),
+            json!({"sequence": 3, "event": {"type": "tool_complete", "roundNum": 1, "toolCallId": "c1", "toolName": "read_file", "toolContent": "A", "isError": false}}),
+            json!({"sequence": 4, "event": {"type": "round_end", "roundNum": 1}}),
+            json!({"sequence": 5, "event": {"type": "round_start", "roundNum": 2}}),
+            json!({"sequence": 6, "event": {"type": "tool_start", "roundNum": 2, "toolCallId": "c2", "toolName": "run_command", "toolArgs": "{}"}}),
+            json!({"sequence": 7, "event": {"type": "tool_effect", "roundNum": 2, "toolCallId": "c2", "toolName": "run_command", "executionEffect": {"operationId": "op2", "state": "returned", "recovery": "reconcile", "scope": "attempt"}, "toolContent": "B", "isError": false}}),
+            json!({"sequence": 8, "event": {"type": "round_end", "roundNum": 2}}),
+        ];
+        let summary = summarize_source_task_log(&two_rounds).unwrap();
+        let swapped_archive = json!({
+            "archive": {
+                "archiveId": "arch-swap",
+                "convId": "conv-1",
+                "resultStatus": "completed",
+                "receipt": {
+                    "status": "completed",
+                    "implementation": CHECKPOINT_IMPLEMENTATION,
+                    "trigger": "checkpoint",
+                    "turnId": "turn-1",
+                    "attemptId": "att-1",
+                    "resumeWitness": {
+                        "version": 1,
+                        "turnId": "turn-1",
+                        "toolRoundCount": 2,
+                        "executionDigest": resume_execution_digest("", ""),
+                    }
+                }
+            },
+            "postMessages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c2", "type": "function", "function": {"name": "run_command", "arguments": "{}"}},
+                    {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c2", "content": "B"},
+                {"role": "tool", "tool_call_id": "c1", "content": "A"}
+            ]
+        });
+        let expectations = CheckpointPolicyExpectations {
+            policy_digest: None,
+            history_digest: None,
+            tool_prefix_digest: None,
+            forbid_uncertain_effects: true,
+        };
+        let err = validate_checkpoint_view(
+            &lineage,
+            "arch-swap",
+            &swapped_archive,
+            &summary,
+            None,
+            &expectations,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, RecoveryRefusalCode::CheckpointToolPrefixMismatch);
+
+        // Negative control 2: a gateway child mutating effect cut mid-flight by
+        // `server_restart` is still preserved in `unsettled_entered_effects` and
+        // attributed on resume (and refused on a non-restart stop).
+        let cut_child = vec![
+            json!({"sequence": 1, "event": {"type": "tool_start", "roundNum": 1, "toolCallId": "call_exec", "toolName": "execute", "toolArgs": "{}"}}),
+            json!({"sequence": 2, "event": {"type": "tool_start", "roundNum": 8700000, "toolCallId": "call_exec__gw_8700000_0", "parentToolCallId": "call_exec", "toolName": "write_file", "toolArgs": "{\"path\":\"a.txt\"}"}}),
+            json!({"sequence": 3, "event": {"type": "tool_effect", "roundNum": 8700000, "toolCallId": "call_exec__gw_8700000_0", "parentToolCallId": "call_exec", "toolName": "write_file", "executionEffect": {"operationId": "op-child-cut", "state": "entered", "recovery": "reconcile", "scope": "attempt"}}}),
+        ];
+        let cut_summary = summarize_source_task_log(&cut_child).unwrap();
+        assert!(cut_summary.settled_tools.is_empty());
+        assert_eq!(cut_summary.unsettled_entered_effects.len(), 1);
+        assert_eq!(
+            cut_summary.unsettled_entered_effects[0].call_id,
+            "call_exec__gw_8700000_0"
+        );
+        assert_eq!(
+            cut_summary.unsettled_entered_effects[0].arguments,
+            "{\"path\":\"a.txt\"}"
+        );
     }
 }

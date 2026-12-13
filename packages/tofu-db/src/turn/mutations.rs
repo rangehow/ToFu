@@ -1304,8 +1304,9 @@ pub(crate) fn create_pair(
         .get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE)
     {
         let scope: tofu_contracts::coordinator_report::ReportScope =
-            serde_json::from_value(scope.clone())
-                .map_err(|_| invalid_input("Invalid Coordinator Turn scope"))?;
+            serde_json::from_value(scope.clone()).map_err(|_| {
+                crate::semantic_executor::validation_fence("Invalid Coordinator Turn scope")
+            })?;
         if scope.owner != transaction.owner_user_id()
             || scope.coordinator_id != request.conversation_id
             || request.lane_id != "main"
@@ -1314,7 +1315,7 @@ pub(crate) fn create_pair(
             || request.dispatch_principal.is_none()
             || request.require_new_conversation
         {
-            return Err(invalid_input(
+            return Err(crate::semantic_executor::validation_fence(
                 "Coordinator scope requires an attended reply in its current conversation",
             ));
         }

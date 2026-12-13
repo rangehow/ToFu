@@ -427,7 +427,19 @@ fn source_frontend_build_command(
         .map(|node| vec![node, build_script.to_string_lossy().into_owned()]))
 }
 
-fn acquire_frontend_lock(project: &Path) -> Result<File, String> {
+struct FrontendLockLease(File);
+
+impl Drop for FrontendLockLease {
+    fn drop(&mut self) {
+        // Explicitly release the flock before closing so a concurrently forked
+        // child cannot keep the lease alive across its fork-to-exec window.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn acquire_frontend_lock(project: &Path) -> Result<FrontendLockLease, String> {
     let lock_path = project.join("data/.frontend-build.lock");
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
@@ -445,7 +457,7 @@ fn acquire_frontend_lock(project: &Path) -> Result<File, String> {
     loop {
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc == 0 {
-            return Ok(file);
+            return Ok(FrontendLockLease(file));
         }
         if Instant::now() >= deadline {
             return Err(
@@ -468,12 +480,10 @@ pub fn prepare_source_frontend_artifact(
     if !lifecycle_owns_frontend(project, environment) {
         return Ok(());
     }
-    if crate::frontend_artifact::validate(project, true).is_ok() {
-        return Ok(());
-    }
-    let initial_error = crate::frontend_artifact::validate(project, true)
-        .err()
-        .unwrap_or_else(|| "frontend artifact validation failed".into());
+    let initial_error = match crate::frontend_artifact::validate(project, true) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
     if !capture_output {
         eprintln!("Frontend artifact needs preparation: {initial_error}");
     }

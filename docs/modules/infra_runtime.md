@@ -98,6 +98,55 @@ source-identity root. Every resident plan therefore carries an executable
 digest and, where the engine gate records one, the same source revision. A new
 API can never start against a resident left over from another revision.
 
+### Restart build speed and robustness (`runtime_binaries.rs`, `deploy_local.sh`, frontend build)
+
+- **Problem**: Restart preparation and local deploys rebuilt Rust runtime
+  binaries even after docs/frontend/unrelated-crate commits or right after
+  `scripts/build_release_binaries.sh` had already produced an audited release
+  receipt; concurrent manager/prewarm builds risked clobbering `source.index.lock`
+  or partially overwriting live generation binaries; corrupted incremental
+  caches required manual cleanup; `scripts/deploy_local.sh` serialized the
+  frontend Vite build and the Cargo release build; and `scripts/frontend_bundle_canary.mjs`
+  kept a dangling 20 s launch timer open and wrote Chromium's disposable profile
+  onto network/FUSE storage.
+- **Decision**:
+  1. `packages/tofu-manager/src/runtime_binaries.rs` acquires an exclusive
+     cross-process `flock` (`target/tofu-managed-server/.build.lock`, unlocked
+     explicitly on drop and cancellation-aware), removes stale
+     `source.index.lock` files once the build lock is held, computes exact
+     transitive Git tree fingerprints (`runtimeInputDigest` over root manifests,
+     contracts, embedded assets, and transitive non-dev path dependencies of
+     `tofu-server`, `tofu-core-rs`, and `tofu-sql-authority`; plus
+     `snapshotInputDigest` including `packages/tofu-db`) so non-runtime commits
+     reuse the existing generation without re-materializing or recompiling,
+     reuses clean audited build receipts under `data/releases/` when all three
+     binaries match their recorded SHA-256 digests in parallel, stages binaries
+     atomically into immutable generation slots under
+     `target/tofu-managed-server/generations/` (pruning all slots except the
+     active and immediate previous generation), and retries once cleanly after
+     removing `target/release/incremental` on incremental-cache corruption or
+     ICE errors.
+  2. `packages/tofu-cli/src/prepare.rs` removes the duplicate
+     `frontend_artifact::validate` pass and unlocks its frontend build flock
+     explicitly on drop.
+  3. `scripts/deploy_local.sh` overlaps `build_frontend_bundle` and
+     `build_rust_runtime` when both must run (while preserving named phases,
+     exit codes `20-31`, and `assert_frontend_bundle`).
+  4. `scripts/build_frontend.mjs`, `scripts/vite_asset_publication.mjs`,
+     `scripts/compose_frontend_runtime.mjs`, `scripts/runtime_action_analysis.mjs`,
+     `scripts/check_lazy_runtime_bindings.mjs`, `scripts/check_i18n_usage.mjs`,
+     and `scripts/check_i18n_dead_keys.mjs` parallelize independent DAG stages,
+     async gzip budgeting, and content-addressed asset copies while preserving
+     the `checkBudget -> checkBoot -> copy -> manifest` publication order;
+     `scripts/frontend_bundle_canary.mjs` clears its launch timer on exit,
+     replaces 1 s polling with event-driven wakeup, and places Chromium's
+     disposable `--user-data-dir` on read-write Linux `tmpfs` (`20.07s -> 0.93s`,
+     cutting full `node scripts/build_frontend.mjs` from `48.42s` to `24.54s`).
+- **Alternatives considered**: Moving Vite's `temporaryDir` to `tmpfs`
+  (rejected because cross-mount relative paths altered `.js.map` sourcemap
+  paths); skipping SHA-256 verification on reused build receipts (rejected
+  because audited bytes must be verified before serving).
+
 Source preparation, build and executable validation run before the shutdown
 commit point. A refusal stays visible in the restart record while the old
 process serves. Once the new PID is ready and runs that digest, one recovery

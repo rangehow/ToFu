@@ -22,9 +22,17 @@ function matchesRoute(template, concrete) {
   });
 }
 
+let cachedRepoInventory = null;
+function repoInventory(root) {
+  if (!cachedRepoInventory) {
+    cachedRepoInventory = scanApiSources(collectApiSources(root));
+  }
+  return cachedRepoInventory;
+}
+
 test('browser HTTP calls resolve to published operations in the native route contract', () => {
   const root = path.resolve(import.meta.dirname, '..');
-  const inventory = scanApiSources(collectApiSources(root));
+  const inventory = repoInventory(root);
   const contract = JSON.parse(fs.readFileSync(path.join(root, 'contracts/api_endpoint_index_v1.json'), 'utf8'));
   assert.deepEqual(inventory.errors, []);
   const registryEndpoints = inventory.endpoints.filter(e => e.file.includes('/endpoint-registry/'));
@@ -49,7 +57,7 @@ test('browser HTTP calls resolve to published operations in the native route con
 
 test('real source inventory has no undocumented deferred HTTP calls', () => {
   const root = path.resolve(import.meta.dirname, '..');
-  const inventory = scanApiSources(collectApiSources(root));
+  const inventory = repoInventory(root);
   // Deferred entries are URLs the scanner cannot prove are API routes. Keep
   // this list exact: a new computed URL must either become a typed route or be
   // added here with its non-API owner. Media/asset URLs and local broker

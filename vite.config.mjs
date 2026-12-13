@@ -28,6 +28,9 @@ export default defineConfig({
     manifest: 'manifest.json',
     target: 'safari15',
     sourcemap: true,
+    // `scripts/build_frontend.mjs` computes exact startup gzip budgets in
+    // parallel via libuv; skip Vite's redundant single-threaded gzip table.
+    reportCompressedSize: false,
     rollupOptions: {
       input: Object.fromEntries(Object.entries(entries).map(([name, path]) =>
         [name, resolve(process.cwd(), path)])),

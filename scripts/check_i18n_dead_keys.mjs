@@ -135,17 +135,26 @@ const HISTORICAL_EVENT_KEYS = new Set([
   'translationWait.turn',
 ]);
 
-async function* walkScriptFiles(directory) {
-  for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+async function walkScriptFiles(directory) {
+  const entries = await fs.readdir(directory, { withFileTypes: true });
+  const files = [];
+  const subdirs = [];
+  for (const entry of entries) {
     const absolute = path.join(directory, entry.name);
     if (entry.isDirectory()) {
-      yield* walkScriptFiles(absolute);
+      subdirs.push(walkScriptFiles(absolute));
       continue;
     }
     if (!entry.isFile() || !sourceExtensions.has(path.extname(entry.name))) continue;
     if (entry.name === 'app-runtime.js' || entry.name.includes('.generated.')) continue;
-    yield absolute;
+    files.push(absolute);
   }
+  if (subdirs.length) {
+    for (const nested of await Promise.all(subdirs)) {
+      files.push(...nested);
+    }
+  }
+  return files;
 }
 
 // A catalog key is referenced when any string literal in a scanned source
@@ -207,20 +216,26 @@ async function collectTextKeys(referenced, catalogSet) {
 async function referencedKeys(catalogSet) {
   const referenced = new Set();
   const dynamicPrefixes = new Set();
-  for await (const filePath of walkScriptFiles(frontendRoot)) {
-    collectScriptKeys(
-      filePath, await fs.readFile(filePath, 'utf8'), referenced, catalogSet, dynamicPrefixes,
-    );
-  }
-  for (const filePath of await frontendI18nHtmlFiles(repositoryRoot)) {
-    try {
+  const [scriptPaths, htmlPaths] = await Promise.all([
+    walkScriptFiles(frontendRoot),
+    frontendI18nHtmlFiles(repositoryRoot),
+  ]);
+  await Promise.all([
+    Promise.all(scriptPaths.map(async (filePath) => {
       const source = await fs.readFile(filePath, 'utf8');
-      for (const match of source.matchAll(dataAttributePattern)) referenced.add(match[1]);
-    } catch (error) {
-      if (!error || error.code !== 'ENOENT') throw error;
-    }
-  }
-  await collectTextKeys(referenced, catalogSet);
+      if (!source.includes('.') && !source.includes('data-i18n')) return;
+      collectScriptKeys(filePath, source, referenced, catalogSet, dynamicPrefixes);
+    })),
+    Promise.all(htmlPaths.map(async (filePath) => {
+      try {
+        const source = await fs.readFile(filePath, 'utf8');
+        for (const match of source.matchAll(dataAttributePattern)) referenced.add(match[1]);
+      } catch (error) {
+        if (!error || error.code !== 'ENOENT') throw error;
+      }
+    })),
+    collectTextKeys(referenced, catalogSet),
+  ]);
   for (const key of catalogSet) {
     for (const prefix of dynamicPrefixes) {
       if (key.startsWith(prefix)) { referenced.add(key); break; }

@@ -45,6 +45,35 @@ process boundaries are in `docs/ARCHITECTURE.md`.
   satisfied with the first candidate on the ladder. The reply carries the
   refusal on `POST /reload` (409) and on `/health` `reload.lastRefusal` /
   `/status` `supervisorReload`, so a prover can see it without reading logs.
+- Every live reload names its requester (`src/reload_request.rs`). The requester
+  is a CLOSED set on `POST /reload`: `requestedBy` is `api` (an explicit HTTP
+  client — `tofu ctl reload`, `scripts/manager_activation.sh`), `ctl_ensure`
+  (`ensure_manager_ready`: the implicit convergence an incidental `tofu`
+  command performs), `supervisor_watch` or `drain` (reserved: no producer —
+  there is no file watcher or watch loop in this process, and a drain-triggered
+  restart restarts the WORKER under `POST /restart`), or `unknown`
+  (absent/invalid/prose). The free-text `source` stays for provenance and never
+  decides attribution. Before the exec the request is journaled to private
+  `data/manager-reload-journal.json` (bounded history, 0600) with `requestId`,
+  `candidate`+`candidateSha256`, `candidateMtimeMs`/`candidateAgeS` (how old
+  the promoted bytes were) and `prevPath`/`prevSha`. `Server::new` reads it
+  back, so `/health` and `/status` `reload.lastRequest` name the reload that
+  CREATED the running image — a reload re-execs in place, so in-memory state
+  cannot survive it. `reload.lastRequest` is `null` only when no reload was
+  ever recorded; a reload nobody named reads `requestedBy: "unknown"`, never
+  absent. That absence is the shape measured on 2026-12-13 22:16:03, when
+  pid 3683 re-exec'd onto a release build written 25.8s earlier and `/health`
+  answered `lastRefusal: null`. `reload_request::recorded(<source_root>)` is
+  the receipt's reader for the journal.
+- A plain build cannot promote bytes by itself: nothing watches the candidate
+  paths (the accept loop polls the listener and the ownership sentinel only),
+  so the sole producer of a live reload is `POST /reload`, and every in-repo
+  poster is a `tofu` command or `scripts/manager_activation.sh`. What CAN
+  promote a fresh build is an incidental `tofu` command whose
+  `ensure_manager_ready` finds the serving generation behind the checkout's —
+  hence `ctl_ensure` in the closed set, its requestId, its journal entry and
+  the line it prints on the operator's terminal. Never reintroduce an
+  unattributed promotion path.
 - Threads: never size anything from the host; requests get a thread each.
   `resource_policy.rs` never reads CPU count; only evict-only `retention`
   defaults in `personal` mode consult memory and disk observations.

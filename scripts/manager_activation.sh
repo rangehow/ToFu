@@ -608,7 +608,11 @@ post_reload() {
         say "cannot POST $SUPERVISOR/reload: the published manager reported no source fingerprint"
         return 1
     fi
-    payload="$(node -e 'process.stdout.write(JSON.stringify({ projectPath: process.argv[1], expectedFingerprint: process.argv[2], source: "manager-activation" }))' "$PROJECT" "$fingerprint")"
+    # `requestedBy` is the manager's closed requester set (api | ctl_ensure |
+    # supervisor_watch | drain | unknown) and `requestId` names this one request:
+    # a reload this script asks for must be nameable afterwards on `/health`
+    # `reload.lastRequest` and in the manager's journal, not only in this log.
+    payload="$(node -e 'process.stdout.write(JSON.stringify({ projectPath: process.argv[1], expectedFingerprint: process.argv[2], source: "manager-activation", requestedBy: "api", requestId: "manager-activation-" + process.pid + "-" + Date.now() }))' "$PROJECT" "$fingerprint")"
     body="$(mktemp)"
     # `curl ... || echo 000` can print a real status and still fail mid-body
     # ("200000"); keep the body in a private temp file.

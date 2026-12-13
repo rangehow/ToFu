@@ -1179,14 +1179,15 @@ impl ConversationSse {
             return stream_stop_response(&subscription.close_reason());
         }
 
-        // Ownership/read probe mirrors `packages/tofu-front-rs/host/src/routes/conversations.rs`.
-        match self
+        // Ownership/read probe + initial page load in one storage read so stream
+        // setup never pays two serial `turn.sync.changes` round trips.
+        let initial_page = match self
             .read_changes_page(
                 &parsed.conversation_id,
                 user_id,
                 &after,
-                1,
-                None,
+                CHANGES_PAGE_LIMIT,
+                Some(parsed.page_bytes),
                 parsed.options,
                 Some(Arc::clone(subscription.cancellation())),
             )
@@ -1201,12 +1202,12 @@ impl ConversationSse {
                     request_id,
                 );
             }
-            Ok(Some(_)) => {}
+            Ok(Some(page)) => page,
             Err(error) => {
                 subscription.close("setup_failed");
                 return storage_error_response(&error, request_id);
             }
-        }
+        };
         if subscription.is_closed() {
             return stream_stop_response(&subscription.close_reason());
         }
@@ -1231,6 +1232,7 @@ impl ConversationSse {
                     Arc::clone(&subscription),
                     after,
                     delivered_cursor,
+                    Some(initial_page),
                     parsed.catch_up_budget,
                     parsed.page_bytes,
                     parsed.options,
@@ -1295,14 +1297,14 @@ impl ConversationSse {
             return;
         }
 
-        // Initial ownership/read probe.
-        match self
+        // Initial ownership/read probe + first page load in one storage read.
+        let initial_page = match self
             .read_changes_page(
                 &conversation_id,
                 user_id,
                 &after,
-                1,
-                None,
+                CHANGES_PAGE_LIMIT,
+                Some(page_bytes),
                 options,
                 Some(Arc::clone(subscription.cancellation())),
             )
@@ -1316,7 +1318,7 @@ impl ConversationSse {
                 }
                 return;
             }
-            Ok(Some(_)) => {}
+            Ok(Some(page)) => page,
             Err(error) => {
                 subscription.close("storage_error");
                 if !disconnect.is_cancelled() {
@@ -1329,7 +1331,7 @@ impl ConversationSse {
                 }
                 return;
             }
-        }
+        };
 
         let delivered_cursor = stream
             .after
@@ -1342,6 +1344,7 @@ impl ConversationSse {
                 Arc::clone(&subscription),
                 after,
                 delivered_cursor,
+                Some(initial_page),
                 catch_up_budget,
                 page_bytes,
                 options,
@@ -1378,6 +1381,7 @@ impl ConversationSse {
         subscription: Arc<ConversationWakeSubscription>,
         after: ReplayPosition,
         delivered_cursor: String,
+        mut initial_page: Option<ChangesPage>,
         catch_up_budget: Option<u64>,
         page_bytes: u64,
         options: PayloadOptions,
@@ -1401,9 +1405,12 @@ impl ConversationSse {
         let mut needs_read = true;
 
         while !subscription.is_closed() && !disconnect.is_cancelled() {
-            let page = if needs_read {
-                match self
-                    .read_changes_page(
+            let page = if let Some(prefetched) = initial_page.take() {
+                storage_failures = 0;
+                Some(prefetched)
+            } else if needs_read {
+                let read_result = {
+                    let read_fut = self.read_changes_page(
                         conversation_id,
                         user_id,
                         &position,
@@ -1411,9 +1418,32 @@ impl ConversationSse {
                         Some(page_bytes),
                         options,
                         Some(Arc::clone(subscription.cancellation())),
-                    )
-                    .await
-                {
+                    );
+                    tokio::pin!(read_fut);
+                    loop {
+                        let wait_for = heartbeat_at.saturating_duration_since(Instant::now());
+                        tokio::select! {
+                            biased;
+                            res = &mut read_fut => break res,
+                            _ = tokio::time::sleep(wait_for) => {
+                                if subscription.is_closed() || disconnect.is_cancelled() {
+                                    return Ok(());
+                                }
+                                // A storage read still in flight across a heartbeat
+                                // deadline emits honest degraded liveness so the
+                                // client stays attached instead of hitting
+                                // `heartbeat-timeout` and tearing down the stream.
+                                let heartbeat = self.heartbeat_event(conversation_id, &delivered, true);
+                                let frame = format_sse_frame(frame_mode, &heartbeat, Some(&delivered));
+                                if subscription.is_closed() || tx.send(frame).await.is_err() {
+                                    return Ok(());
+                                }
+                                heartbeat_at = Instant::now() + heartbeat_interval;
+                            }
+                        }
+                    }
+                };
+                match read_result {
                     Ok(Some(page)) => {
                         storage_failures = 0;
                         Some(page)
@@ -1530,6 +1560,15 @@ impl ConversationSse {
 
                 if had_events {
                     if page.has_more {
+                        if catch_up.is_some() && Instant::now() >= heartbeat_at {
+                            let heartbeat =
+                                self.heartbeat_event(conversation_id, &delivered, false);
+                            let frame = format_sse_frame(frame_mode, &heartbeat, Some(&delivered));
+                            if subscription.is_closed() || tx.send(frame).await.is_err() {
+                                return Ok(());
+                            }
+                            heartbeat_at = Instant::now() + heartbeat_interval;
+                        }
                         needs_read = true;
                         continue;
                     }

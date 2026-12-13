@@ -333,22 +333,35 @@ async function _runTranslationPipeline(conv, turnId, options) {
  * page showed something else would leave already translated blocks in the
  * source language until the turn ends. Re-read the completed previews of
  * running turns; later push frames keep extending the same index. */
-async function _rehydrateRunningTurnPreviews(convId) {
-  if (!runtimeScope.ConversationTurnRead?.activeAttemptIds?.(convId)?.length) return;
-  try {
-    const previews = await Api.translate.previews(convId);
-    for (const preview of Array.isArray(previews) ? previews : []) {
-      if (preview?.turnId) {
-        _setTranslationActivity(
-          convId, preview.turnId, _translationPendingActivity(preview),
-        );
+const _previewRehydrateInFlight = new Map();
+function _rehydrateRunningTurnPreviews(convId) {
+  if (!runtimeScope.ConversationTurnRead?.activeAttemptIds?.(convId)?.length) {
+    return Promise.resolve();
+  }
+  const existing = _previewRehydrateInFlight.get(convId);
+  if (existing) return existing;
+  const promise = (async () => {
+    try {
+      const previews = await Api.translate.previews(convId);
+      for (const preview of Array.isArray(previews) ? previews : []) {
+        if (preview?.turnId) {
+          _setTranslationActivity(
+            convId, preview.turnId, _translationPendingActivity(preview),
+          );
+        }
+      }
+    } catch (error) {
+      console.debug(
+        '[Translate] preview rehydration failed:', error?.message || error,
+      );
+    } finally {
+      if (_previewRehydrateInFlight.get(convId) === promise) {
+        _previewRehydrateInFlight.delete(convId);
       }
     }
-  } catch (error) {
-    console.debug(
-      '[Translate] preview rehydration failed:', error?.message || error,
-    );
-  }
+  })();
+  _previewRehydrateInFlight.set(convId, promise);
+  return promise;
 }
 
 /* Page/tab activation resumes tasks initiated in this browser lifetime and

@@ -1669,3 +1669,340 @@ fn http_streaming_transport_reuses_keep_alive_tcp_connection() {
         "2 sequential requests must reuse 1 keep-alive TCP connection"
     );
 }
+
+#[test]
+fn http_streaming_transport_sends_basic_proxy_authorization_over_authenticated_proxy() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use tofu_core_rs::engine::provider_wire::{HttpStreamingTransport, StreamingTransportPort};
+    use tofu_core_rs::wire::SealedRequest;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let mut request_head = String::new();
+        let mut content_len = 0usize;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            request_head.push_str(&line);
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body = vec![0u8; content_len];
+        reader.read_exact(&mut body).unwrap();
+        let resp_body = "via-auth-proxy";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+            resp_body.len()
+        );
+        writer.write_all(resp.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        request_head
+    });
+
+    let proxy_url = format!("http://alice:s3cr3t@{proxy_addr}");
+    let transport = HttpStreamingTransport::new()
+        .unwrap()
+        .with_http_proxy(&proxy_url)
+        .unwrap();
+    let req = SealedRequest {
+        url: "http://example.invalid/v1/responses".into(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        payload: br#"{"model":"gpt-6.2-sol"}"#.to_vec(),
+        tool_names: Vec::new(),
+    };
+    let mut body = transport
+        .open_stream(&req, "trace-proxy-auth", &CancelToken::new())
+        .unwrap();
+    assert_eq!(body.status, 200);
+    let mut text = String::new();
+    body.reader.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "via-auth-proxy");
+
+    let head = server.join().unwrap();
+    assert!(
+        head.starts_with("POST http://example.invalid/v1/responses HTTP/1.1\r\n"),
+        "expected proxy-form request line, got: {head}"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("proxy-authorization: basic ywxpy2u6cznjcjn0"),
+        "expected Basic Proxy-Authorization header, got: {head}"
+    );
+}
+
+#[test]
+fn http_streaming_transport_with_route_service_routes_via_admitted_proxy() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use tofu_core_rs::engine::provider_wire::{
+        build_engine_route_service_with_env, HttpStreamingTransport, StreamingTransportPort,
+    };
+    use tofu_core_rs::wire::SealedRequest;
+    use tofu_core_utils::network_auth::route_specs::ProxyEnvironment;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "tofu-engine-route-svc-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(tmp_dir.join("server_config.json"), "{}").unwrap();
+
+    // Fake authenticated HTTP proxy handling both the cold HEAD probe and the POST request.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut head = String::new();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                head.push_str(&line);
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if content_len > 0 {
+                let mut body = vec![0u8; content_len];
+                reader.read_exact(&mut body).unwrap();
+            }
+            let resp = if head.starts_with("HEAD ") {
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".to_owned()
+            };
+            writer.write_all(resp.as_bytes()).unwrap();
+            writer.flush().unwrap();
+            seen.push(head);
+        }
+        seen
+    });
+
+    let proxy_url = format!("http://alice:s3cr3t@{proxy_addr}");
+    let env = ProxyEnvironment::from_lookup(|name| match name {
+        "http_proxy" | "HTTP_PROXY" | "https_proxy" | "HTTPS_PROXY" => Some(proxy_url.clone()),
+        "no_proxy" | "NO_PROXY" => Some("localhost,127.0.0.1,::1".into()),
+        _ => None,
+    });
+    let svc = build_engine_route_service_with_env(1, tmp_dir.clone(), env).unwrap();
+    let transport = HttpStreamingTransport::new()
+        .unwrap()
+        .with_route_service(1, Arc::clone(&svc));
+
+    // Use RFC 2606 `.invalid` host so direct DNS fails immediately and the admitted proxy wins.
+    let req = SealedRequest {
+        url: "http://codex-test.invalid/backend-api/codex/responses".into(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        payload: br#"{"model":"gpt-6.2-sol"}"#.to_vec(),
+        tool_names: Vec::new(),
+    };
+    let mut body = transport
+        .open_stream(&req, "trace-route-svc", &CancelToken::new())
+        .unwrap();
+    assert_eq!(body.status, 200);
+    let mut text = String::new();
+    body.reader.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "OK");
+
+    svc.close();
+    let seen = server.join().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen
+        .iter()
+        .any(|h| h.starts_with("HEAD http://codex-test.invalid/ HTTP/1.1")));
+    assert!(seen.iter().any(|h| {
+        h.starts_with("POST http://codex-test.invalid/backend-api/codex/responses HTTP/1.1")
+            && h.to_ascii_lowercase()
+                .contains("proxy-authorization: basic ywxpy2u6cznjcjn0")
+    }));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn resilient_provider_retries_without_tools_and_geo_heals_on_location_block() {
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tofu_core_rs::engine::ports::ProviderRequest;
+    use tofu_core_rs::engine::provider_wire::{
+        ResilientStreamingProvider, RetryBackoffConfig, StreamingHttpBody, StreamingTransportPort,
+        TransportFailure, WireEndpointTarget,
+    };
+    use tofu_core_rs::engine::types::{Message, ProviderOutcome, Role};
+    use tofu_core_rs::wire::{Protocol, SealedRequest};
+
+    struct SequenceTransport {
+        calls: AtomicUsize,
+        healed: AtomicBool,
+        bodies: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl StreamingTransportPort for SequenceTransport {
+        fn heal_geo_blocked(&self, _url: &str) -> bool {
+            self.healed.store(true, Ordering::SeqCst);
+            true
+        }
+
+        fn open_stream(
+            &self,
+            request: &SealedRequest,
+            _trace_id: &str,
+            _cancel: &CancelToken,
+        ) -> Result<StreamingHttpBody, TransportFailure> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let parsed: serde_json::Value = serde_json::from_slice(&request.payload).unwrap();
+            self.bodies.lock().unwrap().push(parsed);
+            match n {
+                0 => Ok(StreamingHttpBody {
+                    status: 400,
+                    retry_after_secs: None,
+                    reader: Box::new(Cursor::new(
+                        br#"[{"error":{"code":400,"message":"Function calling is not enabled for models/antigravity-preview-latest","status":"INVALID_ARGUMENT"}}]"#
+                            .to_vec(),
+                    )),
+                }),
+                1 => Ok(StreamingHttpBody {
+                    status: 400,
+                    retry_after_secs: None,
+                    reader: Box::new(Cursor::new(
+                        br#"[{"error":{"code":400,"message":"Developer instruction is not enabled for models/antigravity-preview-latest","status":"INVALID_ARGUMENT"}}]"#
+                            .to_vec(),
+                    )),
+                }),
+                2 => Ok(StreamingHttpBody {
+                    status: 400,
+                    retry_after_secs: None,
+                    reader: Box::new(Cursor::new(
+                        br#"[{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}]"#
+                            .to_vec(),
+                    )),
+                }),
+                _ => Ok(StreamingHttpBody {
+                    status: 200,
+                    retry_after_secs: None,
+                    reader: Box::new(Cursor::new(
+                        concat!(
+                            "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        )
+                        .as_bytes()
+                        .to_vec(),
+                    )),
+                }),
+            }
+        }
+    }
+
+    let transport = Arc::new(SequenceTransport {
+        calls: AtomicUsize::new(0),
+        healed: AtomicBool::new(false),
+        bodies: Mutex::new(Vec::new()),
+    });
+    let mut routes = std::collections::HashMap::new();
+    routes.insert(
+        "models/antigravity-preview-latest".to_owned(),
+        vec![WireEndpointTarget {
+            wire_model_id: "models/antigravity-preview-latest".into(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+            api_key: "test-key".into(),
+            protocol: Protocol::OpenAi,
+            extra_headers: vec![],
+            inference_profile: None,
+            max_tokens: 1024,
+        }],
+    );
+    let provider = ResilientStreamingProvider {
+        routes,
+        transport: Arc::clone(&transport),
+        retry: RetryBackoffConfig::default(),
+        temperature: None,
+        tools: Some(vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "ping",
+                "description": "ping tool",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        })]),
+        reasoning: None,
+        lineage: String::new(),
+        working_dir: String::new(),
+        trace_id: "trace-ag-heal".into(),
+        sleep_fn: None,
+        circuit_breaker: None,
+        wire_extras: None,
+    };
+    let req = ProviderRequest::new(
+        "models/antigravity-preview-latest".into(),
+        vec![
+            Message::text(Role::System, "Be concise."),
+            Message::text(Role::User, "Reply OK"),
+        ],
+        0,
+        true,
+    );
+    let (outcome, _) = provider.stream_with_stats(&req, &mut |_| {}, &CancelToken::new());
+    match outcome {
+        ProviderOutcome::Completed { text, .. } => assert_eq!(text, "OK"),
+        other => panic!(
+            "expected Completed OK after tool-less + system-fold + geo-heal retries, got {other:?}"
+        ),
+    }
+    assert!(transport.healed.load(Ordering::SeqCst));
+    let bodies = transport.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 4);
+    assert!(bodies[0].get("tools").is_some(), "attempt 0 sent tools");
+    assert!(bodies[1].get("tools").is_none(), "attempt 1 omitted tools");
+    assert!(
+        bodies[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "system"),
+        "attempt 1 kept system role before developer instruction error"
+    );
+    assert!(
+        bodies[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["role"] != "system"),
+        "attempt 2 folded system role into user message"
+    );
+    assert!(
+        bodies[3].get("tools").is_none()
+            && bodies[3]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["role"] != "system"),
+        "attempt 3 kept both tools omitted and system folded after geo-heal"
+    );
+}

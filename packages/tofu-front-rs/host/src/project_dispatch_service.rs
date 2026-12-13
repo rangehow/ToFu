@@ -2384,13 +2384,54 @@ async fn has_active_conversation_job(routes: &NativeRoutes, user_id: i64, conv_i
     })
 }
 
-async fn count_open_watchdog_signals(routes: &NativeRoutes, user_id: i64) -> usize {
+struct OpenWatchdogSignals {
+    total: usize,
+    newest_seen_ms: u64,
+}
+
+fn parse_signal_timestamp_ms(value: Option<&Value>) -> Option<u64> {
+    let val = value?;
+    if let Some(n) = val.as_u64() {
+        return if n == 0 {
+            None
+        } else if n < 1_000_000_000_000 {
+            Some(n.saturating_mul(1000))
+        } else {
+            Some(n)
+        };
+    }
+    if let Some(f) = val.as_f64() {
+        if f > 0.0 && f.is_finite() {
+            return Some(if f < 1_000_000_000_000.0 {
+                (f * 1000.0) as u64
+            } else {
+                f as u64
+            });
+        }
+    }
+    val.as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+        .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+}
+
+fn watchdog_signal_seen_ms(val: &Map<String, Value>) -> u64 {
+    parse_signal_timestamp_ms(val.get("last_seen_ms"))
+        .or_else(|| parse_signal_timestamp_ms(val.get("updatedAtMs")))
+        .or_else(|| parse_signal_timestamp_ms(val.get("createdAtMs")))
+        .or_else(|| parse_signal_timestamp_ms(val.get("last_seen_at")))
+        .or_else(|| parse_signal_timestamp_ms(val.get("updated_at")))
+        .or_else(|| parse_signal_timestamp_ms(val.get("created_at")))
+        .unwrap_or(0)
+}
+
+async fn inspect_open_watchdog_signals(routes: &NativeRoutes, user_id: i64) -> OpenWatchdogSignals {
     let open_prefix = format!("{user_id}:");
     let (live_rows, open_rows) = tokio::join!(
         record_list_all(routes, user_id, "watchdog.signals.v1", "sig:"),
         record_list_all(routes, user_id, "router.watchdog.open.v1", &open_prefix),
     );
     let mut seen = std::collections::HashSet::new();
+    let mut newest_seen_ms = 0u64;
     for row in live_rows {
         if let Some(val) = row.get("value").and_then(Value::as_object) {
             if val.get("status").and_then(Value::as_str) == Some("open") {
@@ -2401,7 +2442,9 @@ async fn count_open_watchdog_signals(routes: &NativeRoutes, user_id: i64) -> usi
                     .or_else(|| row.get("key").and_then(Value::as_str))
                     .filter(|s| !s.is_empty())
                 {
-                    seen.insert(id.to_owned());
+                    if seen.insert(id.to_owned()) {
+                        newest_seen_ms = newest_seen_ms.max(watchdog_signal_seen_ms(val));
+                    }
                 }
             }
         }
@@ -2420,12 +2463,40 @@ async fn count_open_watchdog_signals(routes: &NativeRoutes, user_id: i64) -> usi
                     .or_else(|| row.get("key").and_then(Value::as_str))
                     .filter(|s| !s.is_empty())
                 {
-                    seen.insert(id.to_owned());
+                    if seen.insert(id.to_owned()) {
+                        newest_seen_ms = newest_seen_ms.max(watchdog_signal_seen_ms(val));
+                    }
                 }
             }
         }
     }
-    seen.len()
+    OpenWatchdogSignals {
+        total: seen.len(),
+        newest_seen_ms,
+    }
+}
+
+async fn read_watchdog_last_review_ms(routes: &NativeRoutes, user_id: i64) -> u64 {
+    let mut q = Map::new();
+    q.insert(
+        "namespace".to_owned(),
+        Value::String("watchdog.meta.v1".to_owned()),
+    );
+    q.insert("user_id".to_owned(), Value::from(user_id));
+    q.insert(
+        "key".to_owned(),
+        Value::String(format!("{user_id}:last_review")),
+    );
+    routes
+        .query("record.get", q)
+        .await
+        .ok()
+        .and_then(|rec| {
+            let val = rec.get("value")?;
+            parse_signal_timestamp_ms(val.get("reviewed_at_ms"))
+                .or_else(|| parse_signal_timestamp_ms(val.get("reviewed_at")))
+        })
+        .unwrap_or(0)
 }
 
 async fn count_active_portfolio_opportunities(routes: &NativeRoutes, user_id: i64) -> usize {
@@ -2893,7 +2964,10 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                     // if Watchdog is not provisioned, skip cleanly.
                     match wd_conv {
                         Some(id) => {
-                            let open_signals = count_open_watchdog_signals(routes, user_id).await;
+                            let (open_signals, last_reviewed_ms) = tokio::join!(
+                                inspect_open_watchdog_signals(routes, user_id),
+                                read_watchdog_last_review_ms(routes, user_id),
+                            );
                             let already_queued = has_pending_queued_source_prefix(
                                 routes,
                                 user_id,
@@ -2912,15 +2986,25 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                                         .to_owned()
                                 });
                                 (None, watchdog_home.clone())
-                            } else if open_signals == 0 {
+                            } else if open_signals.total == 0 {
                                 skip_reason = Some(
                                     "No open watchdog fault signals; skipped LLM review wake"
                                         .to_owned(),
                                 );
                                 (None, watchdog_home.clone())
+                            } else if last_reviewed_ms > 0
+                                && open_signals.newest_seen_ms > 0
+                                && open_signals.newest_seen_ms <= last_reviewed_ms
+                            {
+                                skip_reason = Some(
+                                    "All open watchdog fault signals were already reviewed at or after their latest occurrence; skipped redundant LLM review wake"
+                                        .to_owned(),
+                                );
+                                (None, watchdog_home.clone())
                             } else {
                                 structured_brief = Some(format!(
-                                    "Scheduled Watchdog review: {open_signals} open fault signal(s) detected. Call watchdog_snapshot, inspect open signals and stalled leads, and take or schedule recovery."
+                                    "Scheduled Watchdog review: {} open fault signal(s) detected. Call watchdog_snapshot, inspect open signals and stalled leads, and take or schedule recovery.",
+                                    open_signals.total
                                 ));
                                 (Some(id), watchdog_home.clone())
                             }
@@ -4078,6 +4162,76 @@ mod tests {
         assert_eq!(
             wd_wakes_after_active, wd_wakes_before_active,
             "watchdog periodic review must skip while watchdog already has an active running job"
+        );
+
+        // Once Watchdog finishes a review (watermark >= newest signal `last_seen_ms`)
+        // and no active job remains, periodic sweep must NOT re-wake Watchdog until
+        // a newer or recurred fault signal arrives (change-driven invalidation).
+        store.active_jobs.lock().unwrap().clear();
+        store.records.lock().unwrap().insert(
+            ("watchdog.signals.v1".into(), "sig:fault-1".into()),
+            (
+                2,
+                json!({"id": "sig:fault-1", "status": "open", "last_seen_ms": 1_796_897_160_000u64}),
+            ),
+        );
+        store.records.lock().unwrap().insert(
+            ("watchdog.meta.v1".into(), format!("{owner}:last_review")),
+            (
+                1,
+                json!({"owner": owner, "reviewed_at_ms": 1_796_897_200_000u64}),
+            ),
+        );
+        let _ = sweep_due_router_scheduler_tasks_at(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:08:00",
+            1_796_897_280_000,
+        )
+        .await
+        .unwrap();
+        let wd_wakes_after_watermark = port
+            .wakes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, conv, _)| conv == "coordinator-watchdog")
+            .count();
+        assert_eq!(
+            wd_wakes_after_watermark, wd_wakes_before_active,
+            "watchdog periodic review must skip when no signal is newer than the last review watermark"
+        );
+
+        // A newer fault signal occurrence (`last_seen_ms > reviewed_at_ms`) must
+        // immediately re-enable the next Watchdog wake.
+        store.records.lock().unwrap().insert(
+            ("watchdog.signals.v1".into(), "sig:fault-2".into()),
+            (
+                1,
+                json!({"id": "sig:fault-2", "status": "open", "last_seen_ms": 1_796_897_300_000u64}),
+            ),
+        );
+        let _ = sweep_due_router_scheduler_tasks_at(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:09:00",
+            1_796_897_340_000,
+        )
+        .await
+        .unwrap();
+        let wd_wakes_after_new_signal = port
+            .wakes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, conv, _)| conv == "coordinator-watchdog")
+            .count();
+        assert_eq!(
+            wd_wakes_after_new_signal,
+            wd_wakes_before_active + 1,
+            "watchdog periodic review must wake immediately when a newer signal arrives"
         );
 
         let _ = std::fs::remove_dir_all(data_dir);

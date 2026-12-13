@@ -24,13 +24,20 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use rustls::pki_types::{CertificateDer, ServerName};
 use serde_json::{json, Value};
+use tofu_core_utils::network_auth::route_health::ProbeMethod;
+use tofu_core_utils::network_auth::route_service::{
+    OutboundRouteService, ProbeRequest, ProxyVault, RouteProbe, RouteServiceError,
+};
+use tofu_core_utils::network_auth::route_specs::{ProxyEnvironment, RoutePolicyError};
+use tofu_storage_client::CredentialFiles;
 
 use crate::canonical::{self, BodySpec};
 use crate::route::RouteSpec;
@@ -1301,6 +1308,14 @@ pub trait StreamingTransportPort: Send + Sync {
         true
     }
 
+    /// Best-effort hook invoked when an upstream returns a proven geo-block
+    /// HTTP rejection (zero emitted deltas, pre-execution). Returns `true`
+    /// only when the transport actively switched to a different proxy route/node
+    /// so the caller may issue one fresh attempt.
+    fn heal_geo_blocked(&self, _url: &str) -> bool {
+        false
+    }
+
     fn open_stream(
         &self,
         request: &SealedRequest,
@@ -1335,7 +1350,7 @@ fn encode_http1_post_request(
     request: &SealedRequest,
     trace_id: &str,
 ) -> Result<Vec<u8>, TransportFailure> {
-    encode_http1_post_request_mode(target, host_header, request, trace_id, false)
+    encode_http1_post_request_mode(target, host_header, request, trace_id, false, None)
 }
 
 fn encode_http1_post_request_mode(
@@ -1344,10 +1359,14 @@ fn encode_http1_post_request_mode(
     request: &SealedRequest,
     trace_id: &str,
     keep_alive: bool,
+    proxy_authorization: Option<&str>,
 ) -> Result<Vec<u8>, TransportFailure> {
     reject_header_injection("request target", target)?;
     reject_header_injection("Host header", host_header)?;
     reject_header_injection("trace_id", trace_id)?;
+    if let Some(auth) = proxy_authorization {
+        reject_header_injection("Proxy-Authorization header", auth)?;
+    }
     let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
     let mut wire = Vec::with_capacity(256 + request.payload.len());
     let _ = write!(
@@ -1355,6 +1374,9 @@ fn encode_http1_post_request_mode(
         "POST {target} HTTP/1.1\r\nHost: {host_header}\r\nConnection: {conn_hdr}\r\nContent-Length: {}\r\n",
         request.payload.len()
     );
+    if let Some(auth) = proxy_authorization {
+        let _ = write!(wire, "Proxy-Authorization: {auth}\r\n");
+    }
     let mut has_trace = false;
     for (name, value) in &request.headers {
         reject_header_injection("header name", name)?;
@@ -1362,6 +1384,8 @@ fn encode_http1_post_request_mode(
         if name.eq_ignore_ascii_case("host")
             || name.eq_ignore_ascii_case("content-length")
             || name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("proxy-authorization")
+            || name.eq_ignore_ascii_case("proxy-connection")
         {
             continue;
         }
@@ -1547,21 +1571,202 @@ impl ParsedHttpUrl {
     }
 }
 
+#[derive(Clone)]
+enum ProxyProtocol {
+    Http {
+        authorization: Option<String>,
+    },
+    Socks5 {
+        username: Option<String>,
+        password: Option<String>,
+    },
+}
+
+/// Parsed outbound proxy endpoint. Credentials are intentionally omitted from `Debug`.
+#[derive(Clone)]
+struct ParsedProxy {
+    host: String,
+    port: u16,
+    protocol: ProxyProtocol,
+}
+
+impl std::fmt::Debug for ParsedProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedProxy")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field(
+                "scheme",
+                &match self.protocol {
+                    ProxyProtocol::Http { .. } => "http",
+                    ProxyProtocol::Socks5 { .. } => "socks5h",
+                },
+            )
+            .finish()
+    }
+}
+
+fn percent_decode_userinfo(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+impl ParsedProxy {
+    fn parse_http(raw: &str) -> Result<Self, TransportFailure> {
+        let parsed = Self::parse(raw)?;
+        if !matches!(parsed.protocol, ProxyProtocol::Http { .. }) {
+            return Err(TransportFailure::Internal(
+                "HTTP proxy URL must use the http:// scheme".into(),
+            ));
+        }
+        Ok(parsed)
+    }
+
+    fn parse(raw: &str) -> Result<Self, TransportFailure> {
+        let trimmed = raw.trim();
+        let url = url::Url::parse(trimmed)
+            .map_err(|err| TransportFailure::Internal(format!("invalid proxy URL: {err}")))?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| TransportFailure::Internal("proxy URL missing host".into()))?
+            .trim_matches(&['[', ']'][..])
+            .to_owned();
+        if host.is_empty() {
+            return Err(TransportFailure::Internal(
+                "proxy URL has empty host".into(),
+            ));
+        }
+        let port = match url.port() {
+            Some(p) if p > 0 => p,
+            Some(_) => {
+                return Err(TransportFailure::Internal(
+                    "proxy URL port must be non-zero".into(),
+                ))
+            }
+            None => match url.scheme() {
+                "http" => 80,
+                "socks5" | "socks5h" => 1080,
+                other => {
+                    return Err(TransportFailure::Internal(format!(
+                        "unsupported proxy URL scheme: {other}"
+                    )))
+                }
+            },
+        };
+        let protocol = match url.scheme() {
+            "http" => {
+                let authorization = if url.username().is_empty() && url.password().is_none() {
+                    None
+                } else {
+                    let user = percent_decode_userinfo(url.username());
+                    let pass = percent_decode_userinfo(url.password().unwrap_or_default());
+                    Some(format!(
+                        "Basic {}",
+                        BASE64_STANDARD.encode(format!("{user}:{pass}").as_bytes())
+                    ))
+                };
+                ProxyProtocol::Http { authorization }
+            }
+            "socks5" | "socks5h" => {
+                let (username, password) = if url.username().is_empty() && url.password().is_none()
+                {
+                    (None, None)
+                } else {
+                    (
+                        Some(percent_decode_userinfo(url.username())),
+                        Some(percent_decode_userinfo(url.password().unwrap_or_default())),
+                    )
+                };
+                ProxyProtocol::Socks5 { username, password }
+            }
+            other => {
+                return Err(TransportFailure::Internal(format!(
+                    "unsupported proxy URL scheme: {other}"
+                )));
+            }
+        };
+        Ok(Self {
+            host,
+            port,
+            protocol,
+        })
+    }
+
+    fn authority(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    fn http_authorization(&self) -> Option<&str> {
+        match &self.protocol {
+            ProxyProtocol::Http { authorization } => authorization.as_deref(),
+            ProxyProtocol::Socks5 { .. } => None,
+        }
+    }
+
+    fn is_http(&self) -> bool {
+        matches!(self.protocol, ProxyProtocol::Http { .. })
+    }
+}
+
+enum DialFailure {
+    Cancelled,
+    ProxyAuth(TransportFailure),
+    Network(TransportFailure),
+    Internal(TransportFailure),
+}
+
+impl From<DialFailure> for TransportFailure {
+    fn from(value: DialFailure) -> Self {
+        match value {
+            DialFailure::Cancelled => TransportFailure::Cancelled,
+            DialFailure::ProxyAuth(e) | DialFailure::Network(e) | DialFailure::Internal(e) => e,
+        }
+    }
+}
+
 fn establish_http_connect_tunnel(
     stream: &mut TcpStream,
     authority: &str,
+    proxy_authorization: Option<&str>,
     cancel: &CancelToken,
-) -> Result<(), TransportFailure> {
-    reject_header_injection("CONNECT authority", authority)?;
-    let req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+) -> Result<(), DialFailure> {
+    reject_header_injection("CONNECT authority", authority).map_err(DialFailure::Internal)?;
+    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if let Some(auth) = proxy_authorization {
+        reject_header_injection("Proxy-Authorization header", auth)
+            .map_err(DialFailure::Internal)?;
+        req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+    }
+    req.push_str("\r\n");
     if let Err(err) = stream
         .write_all(req.as_bytes())
         .and_then(|()| stream.flush())
     {
         return Err(if cancel.is_cancelled() {
-            TransportFailure::Cancelled
+            DialFailure::Cancelled
         } else {
-            TransportFailure::Dropped(format!("proxy CONNECT write failed: {err}"))
+            DialFailure::Network(TransportFailure::Dropped(format!(
+                "proxy CONNECT write failed: {err}"
+            )))
         });
     }
     // Read response header byte-by-byte until `\r\n\r\n` so zero post-CONNECT
@@ -1573,17 +1778,19 @@ fn establish_http_connect_tunnel(
         match stream.read(&mut byte) {
             Ok(0) => {
                 return Err(if cancel.is_cancelled() {
-                    TransportFailure::Cancelled
+                    DialFailure::Cancelled
                 } else {
-                    TransportFailure::Dropped("proxy closed connection during CONNECT".into())
+                    DialFailure::Network(TransportFailure::Dropped(
+                        "proxy closed connection during CONNECT".into(),
+                    ))
                 });
             }
             Ok(_) => {
                 head_bytes.push(byte[0]);
                 if head_bytes.len() > MAX_CONNECT_HEAD_BYTES {
-                    return Err(TransportFailure::Dropped(
+                    return Err(DialFailure::Network(TransportFailure::Dropped(
                         "proxy CONNECT response header exceeded bound".into(),
-                    ));
+                    )));
                 }
                 if head_bytes.ends_with(b"\r\n\r\n") {
                     break;
@@ -1591,24 +1798,416 @@ fn establish_http_connect_tunnel(
             }
             Err(err) => {
                 return Err(if cancel.is_cancelled() {
-                    TransportFailure::Cancelled
+                    DialFailure::Cancelled
                 } else {
-                    TransportFailure::Dropped(format!("proxy CONNECT read failed: {err}"))
+                    DialFailure::Network(TransportFailure::Dropped(format!(
+                        "proxy CONNECT read failed: {err}"
+                    )))
                 });
             }
         }
     }
     let mut cursor = io::Cursor::new(head_bytes);
     let head = read_http1_head(&mut cursor).map_err(|err| {
-        TransportFailure::Dropped(format!("proxy CONNECT response malformed: {err}"))
+        DialFailure::Network(TransportFailure::Dropped(format!(
+            "proxy CONNECT response malformed: {err}"
+        )))
     })?;
-    if !(200..300).contains(&head.status) {
-        return Err(TransportFailure::Dropped(format!(
-            "proxy CONNECT refused with HTTP {}",
-            head.status
+    if head.status == 407 {
+        return Err(DialFailure::ProxyAuth(TransportFailure::Dropped(
+            "proxy CONNECT refused with HTTP 407".into(),
         )));
     }
+    if !(200..300).contains(&head.status) {
+        return Err(DialFailure::Network(TransportFailure::Dropped(format!(
+            "proxy CONNECT refused with HTTP {}",
+            head.status
+        ))));
+    }
     Ok(())
+}
+
+fn establish_socks5_tunnel(
+    stream: &mut TcpStream,
+    target_host: &str,
+    target_port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<(), DialFailure> {
+    let map_io = |phase: &str, err: io::Error| {
+        if cancel.is_cancelled() {
+            DialFailure::Cancelled
+        } else {
+            DialFailure::Network(TransportFailure::Dropped(format!(
+                "SOCKS5 {phase} failed: {err}"
+            )))
+        }
+    };
+    let has_auth = username.is_some() || password.is_some();
+    let greeting: &[u8] = if has_auth {
+        &[0x05, 0x02, 0x00, 0x02]
+    } else {
+        &[0x05, 0x01, 0x00]
+    };
+    stream
+        .write_all(greeting)
+        .and_then(|()| stream.flush())
+        .map_err(|err| map_io("greeting write", err))?;
+    let mut resp = [0u8; 2];
+    stream
+        .read_exact(&mut resp)
+        .map_err(|err| map_io("greeting read", err))?;
+    if resp[0] != 0x05 {
+        return Err(DialFailure::Network(TransportFailure::Dropped(
+            "SOCKS5 proxy returned unsupported protocol version".into(),
+        )));
+    }
+    match resp[1] {
+        0x00 => {}
+        0x02 => {
+            let user = username.unwrap_or_default().as_bytes();
+            let pass = password.unwrap_or_default().as_bytes();
+            if user.len() > 255 || pass.len() > 255 {
+                return Err(DialFailure::ProxyAuth(TransportFailure::Dropped(
+                    "SOCKS5 credentials exceed RFC 1929 255-byte bound".into(),
+                )));
+            }
+            let mut auth = Vec::with_capacity(3 + user.len() + pass.len());
+            auth.push(0x01);
+            auth.push(user.len() as u8);
+            auth.extend_from_slice(user);
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass);
+            stream
+                .write_all(&auth)
+                .and_then(|()| stream.flush())
+                .map_err(|err| map_io("auth write", err))?;
+            let mut auth_resp = [0u8; 2];
+            stream
+                .read_exact(&mut auth_resp)
+                .map_err(|err| map_io("auth read", err))?;
+            if auth_resp[1] != 0x00 {
+                return Err(DialFailure::ProxyAuth(TransportFailure::Dropped(
+                    "SOCKS5 proxy authentication rejected".into(),
+                )));
+            }
+        }
+        0xff => {
+            return Err(DialFailure::ProxyAuth(TransportFailure::Dropped(
+                "SOCKS5 proxy rejected offered auth methods".into(),
+            )));
+        }
+        other => {
+            return Err(DialFailure::Network(TransportFailure::Dropped(format!(
+                "SOCKS5 proxy selected unsupported auth method 0x{other:02x}"
+            ))));
+        }
+    }
+    let host_bytes = target_host.as_bytes();
+    if host_bytes.is_empty() || host_bytes.len() > 255 {
+        return Err(DialFailure::Internal(TransportFailure::Internal(
+            "SOCKS5 target hostname length out of range".into(),
+        )));
+    }
+    let mut req = Vec::with_capacity(7 + host_bytes.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
+    req.extend_from_slice(host_bytes);
+    req.extend_from_slice(&target_port.to_be_bytes());
+    stream
+        .write_all(&req)
+        .and_then(|()| stream.flush())
+        .map_err(|err| map_io("connect write", err))?;
+    let mut head = [0u8; 4];
+    stream
+        .read_exact(&mut head)
+        .map_err(|err| map_io("connect read", err))?;
+    if head[0] != 0x05 || head[1] != 0x00 {
+        return Err(DialFailure::Network(TransportFailure::Dropped(format!(
+            "SOCKS5 CONNECT rejected with reply code 0x{:02x}",
+            head[1]
+        ))));
+    }
+    let tail_len = match head[3] {
+        0x01 => 4 + 2,
+        0x04 => 16 + 2,
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream
+                .read_exact(&mut len)
+                .map_err(|err| map_io("bind domain len read", err))?;
+            usize::from(len[0]) + 2
+        }
+        other => {
+            return Err(DialFailure::Network(TransportFailure::Dropped(format!(
+                "SOCKS5 CONNECT returned invalid address type 0x{other:02x}"
+            ))));
+        }
+    };
+    let mut discard = vec![0u8; tail_len];
+    stream
+        .read_exact(&mut discard)
+        .map_err(|err| map_io("connect tail read", err))?;
+    Ok(())
+}
+
+fn connect_tcp_bounded(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<TcpStream> {
+    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "destination resolved to no socket addresses",
+        ));
+    }
+    let deadline = Instant::now() + timeout;
+    let mut last_err = None;
+    for (idx, addr) in addrs.iter().enumerate() {
+        if cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let remaining_addrs = (addrs.len() - idx) as u32;
+        let step_budget = remaining
+            .checked_div(remaining_addrs)
+            .filter(|d| !d.is_zero())
+            .unwrap_or(remaining);
+        match TcpStream::connect_timeout(addr, step_budget) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "connect timed out")))
+}
+
+fn target_is_loopback(host: &str) -> bool {
+    let normalized = host
+        .trim()
+        .trim_matches(&['[', ']'][..])
+        .to_ascii_lowercase();
+    normalized == "localhost"
+        || match normalized.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) => ip.is_loopback(),
+            Ok(IpAddr::V6(ip)) => ip.is_loopback(),
+            Err(_) => false,
+        }
+}
+
+struct EngineProxyVault(CredentialFiles);
+
+impl ProxyVault for EngineProxyVault {
+    fn resolve(&self, name: &str) -> Option<String> {
+        let name = name.trim().to_ascii_lowercase();
+        if name.starts_with("channel.") || name.starts_with("skill.") {
+            return None;
+        }
+        self.0.read_vault_entry(&name).ok().flatten()
+    }
+}
+
+struct EngineRouteProbe {
+    tls: Arc<rustls::ClientConfig>,
+}
+
+impl RouteProbe for EngineRouteProbe {
+    fn probe(&self, request: ProbeRequest) -> Option<u16> {
+        if request.cancelled() {
+            return None;
+        }
+        let target = ParsedHttpUrl::parse(request.url.as_str()).ok()?;
+        let proxy = match &request.proxy_url {
+            Some(url) => Some(ParsedProxy::parse(url.as_str()).ok()?),
+            None => None,
+        };
+        let (connect_host, connect_port) = match &proxy {
+            Some(p) => (p.host.as_str(), p.port),
+            None => (target.host.as_str(), target.port),
+        };
+        let mut stream =
+            connect_tcp_bounded(connect_host, connect_port, request.connect_timeout, || {
+                request.cancelled()
+            })
+            .ok()?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(request.read_timeout));
+        let _ = stream.set_write_timeout(Some(request.read_timeout));
+        if request.cancelled() {
+            return None;
+        }
+        let cancel = CancelToken::new();
+        if let Some(ref p) = proxy {
+            match &p.protocol {
+                ProxyProtocol::Http { authorization } => {
+                    if target.scheme == HttpScheme::Https
+                        && establish_http_connect_tunnel(
+                            &mut stream,
+                            &target.authority(),
+                            authorization.as_deref(),
+                            &cancel,
+                        )
+                        .is_err()
+                    {
+                        return None;
+                    }
+                }
+                ProxyProtocol::Socks5 { username, password } => {
+                    if establish_socks5_tunnel(
+                        &mut stream,
+                        &target.host,
+                        target.port,
+                        username.as_deref(),
+                        password.as_deref(),
+                        &cancel,
+                    )
+                    .is_err()
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+        if request.cancelled() {
+            return None;
+        }
+        let mut pooled = match target.scheme {
+            HttpScheme::Http => PooledTransportStream::Plain(stream),
+            HttpScheme::Https => {
+                let server_name = ServerName::try_from(target.host.clone()).ok()?;
+                let conn =
+                    rustls::ClientConnection::new(Arc::clone(&self.tls), server_name).ok()?;
+                let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+                while tls_stream.conn.is_handshaking() {
+                    if request.cancelled() {
+                        return None;
+                    }
+                    tls_stream.conn.complete_io(&mut tls_stream.sock).ok()?;
+                }
+                PooledTransportStream::Tls(Box::new(tls_stream))
+            }
+        };
+        let request_target = if target.scheme == HttpScheme::Http
+            && proxy.as_ref().is_some_and(ParsedProxy::is_http)
+        {
+            request.url.as_str()
+        } else {
+            target.path.as_str()
+        };
+        let proxy_auth_hdr = if target.scheme == HttpScheme::Http {
+            proxy
+                .as_ref()
+                .and_then(ParsedProxy::http_authorization)
+                .map(|a| format!("Proxy-Authorization: {a}\r\n"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let host_header = target.host_header();
+        let wire = match request.method {
+            ProbeMethod::Head => format!(
+                "HEAD {request_target} HTTP/1.1\r\nHost: {host_header}\r\n{proxy_auth_hdr}Connection: close\r\n\r\n"
+            ),
+            ProbeMethod::SubscriptionPost => format!(
+                "POST {request_target} HTTP/1.1\r\nHost: {host_header}\r\n{proxy_auth_hdr}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        };
+        pooled.write_all(wire.as_bytes()).ok()?;
+        pooled.flush().ok()?;
+        let mut reader = BufReader::new(pooled);
+        let head = read_http1_head(&mut reader).ok()?;
+        if request.cancelled() {
+            return None;
+        }
+        Some(head.status)
+    }
+}
+
+fn engine_backoff_jitter(delay: Duration) -> Duration {
+    let mut buf = [0u8; 8];
+    #[cfg(unix)]
+    let ok = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_ok();
+    #[cfg(not(unix))]
+    let ok = false;
+    let factor = if ok {
+        let value = u64::from_le_bytes(buf);
+        0.8 + 0.4 * (value as f64 / u64::MAX as f64)
+    } else {
+        1.0
+    };
+    delay.mul_f64(factor)
+}
+
+fn generate_route_report_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    #[cfg(unix)]
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut key).is_ok() {
+            return key;
+        }
+    }
+    use sha2::{Digest, Sha256};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let digest = Sha256::digest(format!("tofu-engine-route:{}:{nanos}", std::process::id()));
+    key.copy_from_slice(&digest[..32]);
+    key
+}
+
+/// Build the shared `OutboundRouteService` for `tofu-engine` using the owner's
+/// `server_config.json`, captured proxy environment, vault credentials, and
+/// Mihomo exhaustion healer (`docs/NETWORK.md`).
+pub fn build_engine_route_service(
+    owner_id: u64,
+    config_dir: PathBuf,
+) -> Result<Arc<OutboundRouteService>, TransportFailure> {
+    build_engine_route_service_with_env(owner_id, config_dir, ProxyEnvironment::capture())
+}
+
+/// Testable variant accepting an explicit `ProxyEnvironment`.
+pub fn build_engine_route_service_with_env(
+    owner_id: u64,
+    config_dir: PathBuf,
+    environment: ProxyEnvironment,
+) -> Result<Arc<OutboundRouteService>, TransportFailure> {
+    let tls = HttpStreamingTransport::default_tls_config()?;
+    let vault = EngineProxyVault(CredentialFiles::in_config_dir(&config_dir));
+    let service = OutboundRouteService::new(
+        owner_id,
+        config_dir,
+        environment,
+        Vec::new(),
+        Arc::new(vault),
+        Arc::new(EngineRouteProbe { tls }),
+        generate_route_report_key(),
+        engine_backoff_jitter,
+    );
+    service.set_exhaustion_hook(Arc::new(|url| {
+        let outcome =
+            tofu_core_utils::network_auth::mihomo_healer::heal_discovered_controller_for_url(url);
+        if !matches!(
+            outcome,
+            tofu_core_utils::network_auth::mihomo_healer::HealOutcome::NoAction { .. }
+        ) {
+            eprintln!("tofu-engine network auto-heal ({url}): {outcome:?}");
+        }
+    }));
+    Ok(service)
+}
+
+#[derive(Clone)]
+struct EngineRouteBinding {
+    owner_id: u64,
+    service: Arc<OutboundRouteService>,
 }
 
 const KEEP_ALIVE_IDLE_TTL: Duration = Duration::from_secs(45);
@@ -1808,7 +2407,9 @@ fn load_extra_ca_roots(roots: &mut rustls::RootCertStore) {
 #[derive(Clone)]
 pub struct HttpStreamingTransport {
     tls: Arc<rustls::ClientConfig>,
-    proxy: Option<ParsedHttpUrl>,
+    proxy: Option<ParsedProxy>,
+    route_service: Option<EngineRouteBinding>,
+    healed_proxies: Arc<Mutex<HashMap<String, ParsedProxy>>>,
     pool: Arc<Mutex<KeepAlivePool>>,
 }
 
@@ -1846,6 +2447,8 @@ impl HttpStreamingTransport {
         Ok(Self {
             tls: Self::default_tls_config()?,
             proxy: None,
+            route_service: None,
+            healed_proxies: Arc::new(Mutex::new(HashMap::new())),
             pool: Arc::new(Mutex::new(KeepAlivePool::default())),
         })
     }
@@ -1855,6 +2458,8 @@ impl HttpStreamingTransport {
         Ok(Self {
             tls: Self::build_tls_config(roots)?,
             proxy: None,
+            route_service: None,
+            healed_proxies: Arc::new(Mutex::new(HashMap::new())),
             pool: Arc::new(Mutex::new(KeepAlivePool::default())),
         })
     }
@@ -1864,58 +2469,103 @@ impl HttpStreamingTransport {
         Self {
             tls,
             proxy: None,
+            route_service: None,
+            healed_proxies: Arc::new(Mutex::new(HashMap::new())),
             pool: Arc::new(Mutex::new(KeepAlivePool::default())),
         }
     }
 
     /// Route outbound connections through an explicitly injected HTTP proxy
-    /// (`http://host:port`), using HTTP `CONNECT` tunneling for `https://` targets.
+    /// (`http://[user:pass@]host:port`), using HTTP `CONNECT` tunneling for `https://` targets.
     pub fn with_http_proxy(mut self, proxy_url: &str) -> Result<Self, TransportFailure> {
-        let parsed = ParsedHttpUrl::parse(proxy_url)?;
-        if parsed.scheme != HttpScheme::Http {
-            return Err(TransportFailure::Internal(
-                "HTTP proxy URL must use the http:// scheme".into(),
-            ));
-        }
+        let parsed = ParsedProxy::parse_http(proxy_url)?;
         self.proxy = Some(parsed);
         Ok(self)
     }
 
-    fn dial_fresh(
+    /// Attach the shared outbound network route authority (`docs/NETWORK.md`)
+    /// so external requests automatically use admitted proxy/direct routes.
+    pub fn with_route_service(mut self, owner_id: u64, service: Arc<OutboundRouteService>) -> Self {
+        self.route_service = Some(EngineRouteBinding { owner_id, service });
+        self
+    }
+
+    fn dial_fresh_with_proxy(
         &self,
         target: &ParsedHttpUrl,
+        proxy: Option<&ParsedProxy>,
         cancel: &CancelToken,
-    ) -> Result<(PooledTransportStream, CancelGuard), TransportFailure> {
-        let (connect_host, connect_port) = match &self.proxy {
+    ) -> Result<(PooledTransportStream, CancelGuard), DialFailure> {
+        let (connect_host, connect_port) = match proxy {
             Some(proxy) => (proxy.host.as_str(), proxy.port),
             None => (target.host.as_str(), target.port),
         };
-        let mut stream = TcpStream::connect((connect_host, connect_port))
-            .map_err(|err| TransportFailure::Dropped(format!("connect failed: {err}")))?;
+        let mut stream = TcpStream::connect((connect_host, connect_port)).map_err(|err| {
+            DialFailure::Network(TransportFailure::Dropped(format!("connect failed: {err}")))
+        })?;
         let _ = stream.set_nodelay(true);
-        let cancel_socket = stream
-            .try_clone()
-            .map_err(|err| TransportFailure::Internal(format!("socket clone failed: {err}")))?;
+        let cancel_socket = stream.try_clone().map_err(|err| {
+            DialFailure::Internal(TransportFailure::Internal(format!(
+                "socket clone failed: {err}"
+            )))
+        })?;
         let guard = cancel.on_cancel(move || {
             let _ = cancel_socket.shutdown(Shutdown::Both);
         });
         if cancel.is_cancelled() {
-            return Err(TransportFailure::Cancelled);
+            return Err(DialFailure::Cancelled);
+        }
+        if let Some(proxy) = proxy {
+            match &proxy.protocol {
+                ProxyProtocol::Http { authorization } => {
+                    if target.scheme == HttpScheme::Https {
+                        establish_http_connect_tunnel(
+                            &mut stream,
+                            &target.authority(),
+                            authorization.as_deref(),
+                            cancel,
+                        )?;
+                    }
+                }
+                ProxyProtocol::Socks5 { username, password } => {
+                    establish_socks5_tunnel(
+                        &mut stream,
+                        &target.host,
+                        target.port,
+                        username.as_deref(),
+                        password.as_deref(),
+                        cancel,
+                    )?;
+                }
+            }
         }
         let pooled = match target.scheme {
             HttpScheme::Http => PooledTransportStream::Plain(stream),
             HttpScheme::Https => {
-                if self.proxy.is_some() {
-                    establish_http_connect_tunnel(&mut stream, &target.authority(), cancel)?;
-                }
                 let server_name = ServerName::try_from(target.host.clone()).map_err(|err| {
-                    TransportFailure::Internal(format!("invalid TLS server name: {err}"))
+                    DialFailure::Internal(TransportFailure::Internal(format!(
+                        "invalid TLS server name: {err}"
+                    )))
                 })?;
                 let conn = rustls::ClientConnection::new(Arc::clone(&self.tls), server_name)
                     .map_err(|err| {
-                        TransportFailure::Internal(format!("TLS connection init failed: {err}"))
+                        DialFailure::Internal(TransportFailure::Internal(format!(
+                            "TLS connection init failed: {err}"
+                        )))
                     })?;
-                PooledTransportStream::Tls(Box::new(rustls::StreamOwned::new(conn, stream)))
+                let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+                while tls_stream.conn.is_handshaking() {
+                    if let Err(err) = tls_stream.conn.complete_io(&mut tls_stream.sock) {
+                        return Err(if cancel.is_cancelled() {
+                            DialFailure::Cancelled
+                        } else {
+                            DialFailure::Network(TransportFailure::Dropped(format!(
+                                "TLS handshake failed: {err}"
+                            )))
+                        });
+                    }
+                }
+                PooledTransportStream::Tls(Box::new(tls_stream))
             }
         };
         Ok((pooled, guard))
@@ -1928,6 +2578,7 @@ impl HttpStreamingTransport {
         guard: CancelGuard,
         cancel: &CancelToken,
         pool_key: KeepAliveKey,
+        reusable_route: bool,
     ) -> Result<StreamingHttpBody, TransportFailure> {
         if let Err(err) = stream.write_all(wire).and_then(|()| stream.flush()) {
             return Err(if cancel.is_cancelled() {
@@ -1954,44 +2605,47 @@ impl HttpStreamingTransport {
             reader: Box::new(PooledBodyReader {
                 inner: Some(body_reader),
                 _guard: guard,
-                reusable: !connection_close && self.proxy.is_none(),
+                reusable: !connection_close && reusable_route,
                 cancel: cancel.clone(),
                 pool_key,
                 pool: Arc::clone(&self.pool),
             }),
         })
     }
-}
 
-impl StreamingTransportPort for HttpStreamingTransport {
-    fn open_stream(
+    fn open_stream_with_proxy(
         &self,
+        target: &ParsedHttpUrl,
         request: &SealedRequest,
         trace_id: &str,
         cancel: &CancelToken,
+        proxy: Option<&ParsedProxy>,
     ) -> Result<StreamingHttpBody, TransportFailure> {
-        if cancel.is_cancelled() {
-            return Err(TransportFailure::Cancelled);
-        }
-        let target = ParsedHttpUrl::parse(&request.url)?;
-        let request_target = if target.scheme == HttpScheme::Http && self.proxy.is_some() {
+        let is_http_proxy = proxy.is_some_and(ParsedProxy::is_http);
+        let request_target = if target.scheme == HttpScheme::Http && is_http_proxy {
             request.url.as_str()
         } else {
             target.path.as_str()
         };
-        let keep_alive = self.proxy.is_none();
+        let proxy_authorization = if target.scheme == HttpScheme::Http {
+            proxy.and_then(ParsedProxy::http_authorization)
+        } else {
+            None
+        };
+        let keep_alive = proxy.is_none();
         let wire = encode_http1_post_request_mode(
             request_target,
             &target.host_header(),
             request,
             trace_id,
             keep_alive,
+            proxy_authorization,
         )?;
         let pool_key = KeepAliveKey {
             scheme: target.scheme,
             host: target.host.clone(),
             port: target.port,
-            proxy: self.proxy.as_ref().map(|p| p.authority()),
+            proxy: proxy.map(ParsedProxy::authority),
         };
 
         // 1. Try reusing a warm keep-alive TCP/TLS connection from the pool.
@@ -2008,7 +2662,7 @@ impl StreamingTransportPort for HttpStreamingTransport {
                 if cancel.is_cancelled() {
                     return Err(TransportFailure::Cancelled);
                 }
-                match self.send_on_stream(stream, &wire, guard, cancel, pool_key.clone()) {
+                match self.send_on_stream(stream, &wire, guard, cancel, pool_key.clone(), true) {
                     Ok(body) => return Ok(body),
                     Err(TransportFailure::Cancelled) => return Err(TransportFailure::Cancelled),
                     // Pooled idle connection closed by peer before response headers -> redial fresh.
@@ -2018,9 +2672,293 @@ impl StreamingTransportPort for HttpStreamingTransport {
             }
         }
 
-        // 2. Dial a fresh TCP (+ optional CONNECT + TLS) connection.
-        let (stream, guard) = self.dial_fresh(&target, cancel)?;
-        self.send_on_stream(stream, &wire, guard, cancel, pool_key)
+        // 2. Dial a fresh TCP (+ optional proxy tunnel + TLS) connection.
+        let (stream, guard) = self
+            .dial_fresh_with_proxy(target, proxy, cancel)
+            .map_err(TransportFailure::from)?;
+        self.send_on_stream(stream, &wire, guard, cancel, pool_key, keep_alive)
+    }
+
+    fn report_route(
+        binding: &EngineRouteBinding,
+        report_token: &str,
+        ok: bool,
+        latency_ms: Option<f64>,
+        failure: Option<&str>,
+    ) {
+        if report_token.is_empty() {
+            return;
+        }
+        let mut payload = serde_json::Map::new();
+        payload.insert("report_token".into(), json!(report_token));
+        payload.insert("ok".into(), json!(ok));
+        if let Some(ms) = latency_ms {
+            payload.insert("latency_ms".into(), json!(ms));
+        }
+        if let Some(kind) = failure {
+            payload.insert("failure".into(), json!(kind));
+        }
+        let _ =
+            binding
+                .service
+                .dispatch(binding.owner_id, "network.report", &Value::Object(payload));
+    }
+}
+
+impl StreamingTransportPort for HttpStreamingTransport {
+    fn heal_geo_blocked(&self, url: &str) -> bool {
+        if self.route_service.is_none() {
+            return false;
+        }
+        let outcome =
+            tofu_core_utils::network_auth::mihomo_healer::heal_geo_blocked_controller_for_url(url);
+        match &outcome {
+            tofu_core_utils::network_auth::mihomo_healer::HealOutcome::EgressBypassInjected {
+                listener_url,
+                ..
+            } => {
+                if let (Ok(target), Ok(parsed_proxy)) =
+                    (ParsedHttpUrl::parse(url), ParsedProxy::parse(listener_url))
+                {
+                    let origin = format!(
+                        "{}://{}",
+                        match target.scheme {
+                            HttpScheme::Http => "http",
+                            HttpScheme::Https => "https",
+                        },
+                        target.host_header()
+                    );
+                    if let Ok(mut guard) = self.healed_proxies.lock() {
+                        guard.insert(origin, parsed_proxy);
+                    }
+                }
+                eprintln!("tofu-engine geo-block auto-heal ({url}): {outcome:?}");
+                true
+            }
+            tofu_core_utils::network_auth::mihomo_healer::HealOutcome::NodeRotated { .. } => {
+                eprintln!("tofu-engine geo-block auto-heal ({url}): {outcome:?}");
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn open_stream(
+        &self,
+        request: &SealedRequest,
+        trace_id: &str,
+        cancel: &CancelToken,
+    ) -> Result<StreamingHttpBody, TransportFailure> {
+        if cancel.is_cancelled() {
+            return Err(TransportFailure::Cancelled);
+        }
+        let target = ParsedHttpUrl::parse(&request.url)?;
+        if let Some(ref proxy) = self.proxy {
+            return self.open_stream_with_proxy(&target, request, trace_id, cancel, Some(proxy));
+        }
+        let origin_key = format!(
+            "{}://{}",
+            match target.scheme {
+                HttpScheme::Http => "http",
+                HttpScheme::Https => "https",
+            },
+            target.host_header()
+        );
+        if let Some(healed_proxy) = self
+            .healed_proxies
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&origin_key).cloned())
+        {
+            match self.open_stream_with_proxy(
+                &target,
+                request,
+                trace_id,
+                cancel,
+                Some(&healed_proxy),
+            ) {
+                Ok(body) => return Ok(body),
+                Err(TransportFailure::Cancelled) => return Err(TransportFailure::Cancelled),
+                Err(_) => {
+                    // Evict stale healed listener and fall through to route authority.
+                    if let Ok(mut guard) = self.healed_proxies.lock() {
+                        guard.remove(&origin_key);
+                    }
+                }
+            }
+        }
+        let Some(ref binding) = self.route_service else {
+            return self.open_stream_with_proxy(&target, request, trace_id, cancel, None);
+        };
+
+        let candidates = match binding.service.dispatch(
+            binding.owner_id,
+            "network.route_candidates",
+            &json!({"url": request.url}),
+        ) {
+            Ok(Value::Array(items)) => items,
+            Ok(_) => Vec::new(),
+            Err(RouteServiceError::Policy(RoutePolicyError::SettingsUnavailable))
+                if target_is_loopback(&target.host) =>
+            {
+                return self.open_stream_with_proxy(&target, request, trace_id, cancel, None);
+            }
+            Err(err) => {
+                return Err(TransportFailure::Dropped(format!(
+                    "outbound network route policy failed: {err:?}"
+                )));
+            }
+        };
+        if candidates.is_empty() {
+            return Err(TransportFailure::Dropped(
+                "no healthy outbound network route available".into(),
+            ));
+        }
+
+        let mut last_err: Option<TransportFailure> = None;
+        for entry in candidates {
+            if cancel.is_cancelled() {
+                return Err(TransportFailure::Cancelled);
+            }
+            let report_token = entry
+                .get("report_token")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let proxy = match entry.get("proxy_url").and_then(Value::as_str) {
+                Some(raw) if !raw.trim().is_empty() => match ParsedProxy::parse(raw) {
+                    Ok(p) => Some(p),
+                    Err(err) => {
+                        Self::report_route(binding, report_token, false, None, Some("network"));
+                        last_err = Some(err);
+                        continue;
+                    }
+                },
+                _ => None,
+            };
+            let is_http_proxy = proxy.as_ref().is_some_and(ParsedProxy::is_http);
+            let request_target = if target.scheme == HttpScheme::Http && is_http_proxy {
+                request.url.as_str()
+            } else {
+                target.path.as_str()
+            };
+            let proxy_authorization = if target.scheme == HttpScheme::Http {
+                proxy.as_ref().and_then(ParsedProxy::http_authorization)
+            } else {
+                None
+            };
+            let keep_alive = proxy.is_none();
+            let wire = encode_http1_post_request_mode(
+                request_target,
+                &target.host_header(),
+                request,
+                trace_id,
+                keep_alive,
+                proxy_authorization,
+            )?;
+            let pool_key = KeepAliveKey {
+                scheme: target.scheme,
+                host: target.host.clone(),
+                port: target.port,
+                proxy: proxy.as_ref().map(ParsedProxy::authority),
+            };
+            let started = Instant::now();
+
+            // Reuse keep-alive stream only for direct routes; a stale pooled socket
+            // falls through to fresh dial on the same admitted route.
+            if keep_alive {
+                let cached = self.pool.lock().ok().and_then(|mut p| p.pop(&pool_key));
+                if let Some(stream) = cached {
+                    if let Ok(cancel_socket) = stream.try_clone_socket() {
+                        let guard = cancel.on_cancel(move || {
+                            let _ = cancel_socket.shutdown(Shutdown::Both);
+                        });
+                        if cancel.is_cancelled() {
+                            return Err(TransportFailure::Cancelled);
+                        }
+                        match self.send_on_stream(
+                            stream,
+                            &wire,
+                            guard,
+                            cancel,
+                            pool_key.clone(),
+                            true,
+                        ) {
+                            Ok(body) => {
+                                Self::report_route(
+                                    binding,
+                                    report_token,
+                                    true,
+                                    Some(started.elapsed().as_secs_f64() * 1000.0),
+                                    None,
+                                );
+                                return Ok(body);
+                            }
+                            Err(TransportFailure::Cancelled) => {
+                                return Err(TransportFailure::Cancelled);
+                            }
+                            Err(TransportFailure::Dropped(_)) => {}
+                            Err(other) => return Err(other),
+                        }
+                    }
+                }
+            }
+
+            // Only proven pre-write connection-setup failures advance to another route.
+            let (stream, guard) = match self.dial_fresh_with_proxy(&target, proxy.as_ref(), cancel)
+            {
+                Ok(pair) => pair,
+                Err(DialFailure::Cancelled) => return Err(TransportFailure::Cancelled),
+                Err(DialFailure::ProxyAuth(err)) => {
+                    Self::report_route(
+                        binding,
+                        report_token,
+                        false,
+                        None,
+                        Some("proxy_authentication"),
+                    );
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(DialFailure::Network(err)) => {
+                    Self::report_route(binding, report_token, false, None, Some("network"));
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(DialFailure::Internal(err)) => return Err(err),
+            };
+
+            // Once bytes are written on an established stream, never replay on another route.
+            match self.send_on_stream(stream, &wire, guard, cancel, pool_key, keep_alive) {
+                Ok(body) => {
+                    if body.status == 407 && proxy.is_some() {
+                        Self::report_route(
+                            binding,
+                            report_token,
+                            false,
+                            None,
+                            Some("proxy_authentication"),
+                        );
+                    } else {
+                        Self::report_route(
+                            binding,
+                            report_token,
+                            true,
+                            Some(started.elapsed().as_secs_f64() * 1000.0),
+                            None,
+                        );
+                    }
+                    return Ok(body);
+                }
+                Err(TransportFailure::Cancelled) => return Err(TransportFailure::Cancelled),
+                Err(err) => {
+                    Self::report_route(binding, report_token, false, None, Some("midstream"));
+                    return Err(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            TransportFailure::Dropped("all admitted outbound network routes failed".into())
+        }))
     }
 }
 
@@ -2210,6 +3148,26 @@ pub fn stream_decode(
     let mut stream_done = false;
     let mut feed_error: Option<canonical::Error> = None;
 
+    let mut pending_text = String::new();
+    let mut pending_thinking = String::new();
+    let flush_pending = |pending_text: &mut String,
+                         pending_thinking: &mut String,
+                         on_item: &mut dyn FnMut(StreamItem),
+                         cancel: &CancelToken| {
+        if !pending_thinking.is_empty() {
+            let chunk = std::mem::take(pending_thinking);
+            if !cancel.is_cancelled() {
+                on_item(StreamItem::Thinking(chunk));
+            }
+        }
+        if !pending_text.is_empty() {
+            let chunk = std::mem::take(pending_text);
+            if !cancel.is_cancelled() {
+                on_item(StreamItem::Text(chunk));
+            }
+        }
+    };
+
     loop {
         if cancel.is_cancelled() {
             let partial_text = parser.partial_text().to_owned();
@@ -2230,9 +3188,44 @@ pub fn stream_decode(
                 if stream_done {
                     continue;
                 }
-                match parser.feed(&buf[..n], &mut |delta| {
-                    dispatch_delta(delta, on_item, cancel)
-                }) {
+                let feed_outcome = parser.feed(&buf[..n], &mut |delta| {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    match delta {
+                        IncrementalDelta::Text(text) => {
+                            if text.is_empty() {
+                                return;
+                            }
+                            if !pending_thinking.is_empty() {
+                                let chunk = std::mem::take(&mut pending_thinking);
+                                on_item(StreamItem::Thinking(chunk));
+                            }
+                            pending_text.push_str(&text);
+                        }
+                        IncrementalDelta::Thinking(thinking) => {
+                            if thinking.is_empty() {
+                                return;
+                            }
+                            if !pending_text.is_empty() {
+                                let chunk = std::mem::take(&mut pending_text);
+                                on_item(StreamItem::Text(chunk));
+                            }
+                            pending_thinking.push_str(&thinking);
+                        }
+                        other => {
+                            flush_pending(
+                                &mut pending_text,
+                                &mut pending_thinking,
+                                on_item,
+                                cancel,
+                            );
+                            dispatch_delta(other, on_item, cancel);
+                        }
+                    }
+                });
+                flush_pending(&mut pending_text, &mut pending_thinking, on_item, cancel);
+                match feed_outcome {
                     Ok(FeedResult::Continue) => {}
                     Ok(FeedResult::Done) => {
                         stream_done = true;
@@ -2421,6 +3414,10 @@ impl<T: StreamingTransportPort> ProviderPort for StreamingWireProvider<'_, T> {
 impl<T: StreamingTransportPort + ?Sized> StreamingTransportPort for Arc<T> {
     fn allows_response_retry(&self) -> bool {
         (**self).allows_response_retry()
+    }
+
+    fn heal_geo_blocked(&self, url: &str) -> bool {
+        (**self).heal_geo_blocked(url)
     }
 
     fn open_stream(
@@ -2815,11 +3812,18 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         target: &WireEndpointTarget,
         metered_protocol: Option<Protocol>,
         output_cap: Option<u64>,
+        omit_tools: bool,
+        fold_system: bool,
     ) -> Result<PreparedRequest, String> {
+        let messages = if fold_system {
+            fold_system_messages(&request.messages)
+        } else {
+            request.messages.clone()
+        };
         let wire_request = ProviderRequest {
-            allow_tools: request.allow_tools,
+            allow_tools: request.allow_tools && !omit_tools,
             model: target.wire_model_id.clone(),
-            messages: request.messages.clone(),
+            messages,
             round: request.round,
         };
         let extended_cache_ttl = std::env::var("CACHE_EXTENDED_TTL").ok().is_some_and(|raw| {
@@ -2860,7 +3864,11 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             route,
             max_tokens: output_cap.map_or(target.max_tokens, |cap| cap.min(target.max_tokens)),
             temperature: self.temperature,
-            tools: self.tools.as_deref(),
+            tools: if omit_tools {
+                None
+            } else {
+                self.tools.as_deref()
+            },
             reasoning: effective_reasoning,
         };
         let mut merged_extras = self.wire_extras.clone().unwrap_or_default();
@@ -2892,6 +3900,14 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             None,
         );
         merge_extra_headers(&mut prepared.sealed, &target.extra_headers);
+        if target.protocol == Protocol::Anthropic
+            && target
+                .extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-claude-code-session-id"))
+        {
+            prepared.sealed.url = tofu_oauth::cloaking::claude_oauth_url(&prepared.sealed.url);
+        }
         if metered_protocol.is_some_and(|protocol| protocol != target.protocol) {
             return Err("The metered request protocol does not match the admitted route".into());
         }
@@ -3095,55 +4111,11 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 }
                 total_attempts += 1;
 
-                let mut prepared =
-                    match self.prepare_for_target(request, target, metered_protocol, output_cap) {
-                        Ok(p) => p,
-                        Err(detail) => {
-                            last_outcome = Some(ProviderOutcome::Internal { detail });
-                            continue;
-                        }
-                    };
-                let mut admitted_facts = false;
-                if let Some(input) = fact_input.as_mut() {
-                    admitted_facts =
-                        contains_system_section(&prepared.sealed.payload, input.content)
-                            && (input.admit)();
-                    if !admitted_facts {
-                        let base = input.without_section(request);
-                        prepared = match self.prepare_for_target(
-                            &base,
-                            target,
-                            metered_protocol,
-                            output_cap,
-                        ) {
-                            Ok(p) => p,
-                            Err(detail) => {
-                                return (ProviderOutcome::Internal { detail }, total_attempts)
-                            }
-                        };
-                    }
-                }
-
-                let attempt_trace = if total_attempts == 1 {
-                    self.trace_id.clone()
-                } else {
-                    format!("{}-a{total_attempts}", self.trace_id)
-                };
-                let ep_key = target.endpoint_key();
-                if let Some(dispatch) = dispatch.as_mut() {
-                    if let Some(authorize) = dispatch.authorize.as_mut() {
-                        if let Err(detail) = authorize() {
-                            return (ProviderOutcome::Internal { detail }, total_attempts);
-                        }
-                    }
-                    dispatch.evidence.entered_transport = true;
-                }
-
-                match self
-                    .transport
-                    .open_stream(&prepared.sealed, &attempt_trace, cancel)
-                {
-                    Err(TransportFailure::Cancelled) => {
+                let mut omit_tools = false;
+                let mut fold_system = false;
+                let mut geo_healed = false;
+                loop {
+                    if cancel.is_cancelled() {
                         return (
                             ProviderOutcome::Cancelled {
                                 partial_text: String::new(),
@@ -3151,104 +4123,233 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             total_attempts,
                         );
                     }
-                    Err(TransportFailure::Internal(detail)) => {
-                        return (ProviderOutcome::Internal { detail }, total_attempts);
-                    }
-                    Err(TransportFailure::Dropped(detail)) => {
-                        // Zero response headers arrived and zero deltas emitted:
-                        // safe to fail over / retry within bounded budget.
-                        if let Some(ref cb) = self.circuit_breaker {
-                            cb.record_transient_failure(&ep_key);
+                    let mut prepared = match self.prepare_for_target(
+                        request,
+                        target,
+                        metered_protocol,
+                        output_cap,
+                        omit_tools,
+                        fold_system,
+                    ) {
+                        Ok(p) => p,
+                        Err(detail) => {
+                            last_outcome = Some(ProviderOutcome::Internal { detail });
+                            break;
                         }
-                        had_transient = true;
-                        last_outcome = Some(ProviderOutcome::Dropped {
-                            partial_text: String::new(),
-                            detail,
-                        });
-                    }
-                    Ok(stream) => {
-                        let header_retry_after = stream.retry_after_secs;
-                        let mut emitted_any = false;
-                        let report = stream_decode(
-                            &prepared,
-                            stream,
-                            &attempt_trace,
-                            &mut |item| {
-                                emitted_any = true;
-                                on_item(item);
-                            },
-                            cancel,
-                        );
-                        if let Some(dispatch) = dispatch.as_mut() {
-                            dispatch.evidence.usage = match metered_protocol {
-                                Some(Protocol::OpenAi) => {
-                                    report.verified_openai_chat_usage(prepared.protocol)
+                    };
+                    let mut admitted_facts = false;
+                    if let Some(input) = fact_input.as_mut() {
+                        admitted_facts =
+                            contains_system_section(&prepared.sealed.payload, input.content)
+                                && (input.admit)();
+                        if !admitted_facts {
+                            let base = input.without_section(request);
+                            prepared = match self.prepare_for_target(
+                                &base,
+                                target,
+                                metered_protocol,
+                                output_cap,
+                                omit_tools,
+                                fold_system,
+                            ) {
+                                Ok(p) => p,
+                                Err(detail) => {
+                                    return (ProviderOutcome::Internal { detail }, total_attempts)
                                 }
-                                Some(Protocol::Anthropic) => {
-                                    report.verified_anthropic_messages_usage(&prepared.model)
-                                }
-                                _ => None,
                             };
                         }
-                        if retry_complete_empty_stop
-                            && prepared.protocol == Protocol::OpenAi
-                            && matches!(report.outcome, ProviderOutcome::Dropped { .. })
-                            && report.response.failure.is_none()
-                        {
-                            if let Some(Ok(StreamOutcome::Finished(done))) = &report.parsed {
-                                // Only a clean Chat stream with an explicit END and no
-                                // authoring content enters the Session's empty-stop counter.
-                                if done.state == "empty_response"
-                                    && done.saw_done
-                                    && done.saw_finish_reason
-                                    && done
-                                        .message
-                                        .keys()
-                                        .all(|key| matches!(key.as_str(), "role" | "content"))
-                                {
-                                    return (
-                                        ProviderOutcome::Completed {
-                                            text: String::new(),
-                                            tool_calls: Vec::new(),
-                                            finish_reason: "stop".to_owned(),
-                                            reasoning_blocks: Vec::new(),
-                                            usage: Value::Object(done.usage.clone()),
-                                        },
-                                        total_attempts,
-                                    );
-                                }
+                    }
+
+                    let attempt_trace =
+                        if total_attempts == 1 && !omit_tools && !fold_system && !geo_healed {
+                            self.trace_id.clone()
+                        } else {
+                            format!(
+                                "{}-a{}{}{}{}",
+                                self.trace_id,
+                                total_attempts,
+                                if omit_tools { "-notools" } else { "" },
+                                if fold_system { "-nosys" } else { "" },
+                                if geo_healed { "-geo" } else { "" }
+                            )
+                        };
+                    let ep_key = target.endpoint_key();
+                    if let Some(dispatch) = dispatch.as_mut() {
+                        if let Some(authorize) = dispatch.authorize.as_mut() {
+                            if let Err(detail) = authorize() {
+                                return (ProviderOutcome::Internal { detail }, total_attempts);
                             }
                         }
-                        match &report.outcome {
-                            ProviderOutcome::HttpError {
-                                status,
-                                partial_text,
-                                ..
-                            } if self.transport.allows_response_retry()
-                                && !emitted_any
-                                && partial_text.is_empty()
-                                && is_transient_http_status(*status) =>
+                        dispatch.evidence.entered_transport = true;
+                    }
+
+                    match self
+                        .transport
+                        .open_stream(&prepared.sealed, &attempt_trace, cancel)
+                    {
+                        Err(TransportFailure::Cancelled) => {
+                            return (
+                                ProviderOutcome::Cancelled {
+                                    partial_text: String::new(),
+                                },
+                                total_attempts,
+                            );
+                        }
+                        Err(TransportFailure::Internal(detail)) => {
+                            return (ProviderOutcome::Internal { detail }, total_attempts);
+                        }
+                        Err(TransportFailure::Dropped(detail)) => {
+                            // Zero response headers arrived and zero deltas emitted:
+                            // safe to fail over / retry within bounded budget.
+                            if let Some(ref cb) = self.circuit_breaker {
+                                cb.record_transient_failure(&ep_key);
+                            }
+                            had_transient = true;
+                            last_outcome = Some(ProviderOutcome::Dropped {
+                                partial_text: String::new(),
+                                detail,
+                            });
+                            break;
+                        }
+                        Ok(stream) => {
+                            let header_retry_after = stream.retry_after_secs;
+                            let mut emitted_any = false;
+                            let report = stream_decode(
+                                &prepared,
+                                stream,
+                                &attempt_trace,
+                                &mut |item| {
+                                    emitted_any = true;
+                                    on_item(item);
+                                },
+                                cancel,
+                            );
+                            if let Some(dispatch) = dispatch.as_mut() {
+                                dispatch.evidence.usage = match metered_protocol {
+                                    Some(Protocol::OpenAi) => {
+                                        report.verified_openai_chat_usage(prepared.protocol)
+                                    }
+                                    Some(Protocol::Anthropic) => {
+                                        report.verified_anthropic_messages_usage(&prepared.model)
+                                    }
+                                    _ => None,
+                                };
+                            }
+                            if retry_complete_empty_stop
+                                && prepared.protocol == Protocol::OpenAi
+                                && matches!(report.outcome, ProviderOutcome::Dropped { .. })
+                                && report.response.failure.is_none()
                             {
-                                if let Some(ref cb) = self.circuit_breaker {
-                                    cb.record_transient_failure(&ep_key);
+                                if let Some(Ok(StreamOutcome::Finished(done))) = &report.parsed {
+                                    // Only a clean Chat stream with an explicit END and no
+                                    // authoring content enters the Session's empty-stop counter.
+                                    if done.state == "empty_response"
+                                        && done.saw_done
+                                        && done.saw_finish_reason
+                                        && done
+                                            .message
+                                            .keys()
+                                            .all(|key| matches!(key.as_str(), "role" | "content"))
+                                    {
+                                        return (
+                                            ProviderOutcome::Completed {
+                                                text: String::new(),
+                                                tool_calls: Vec::new(),
+                                                finish_reason: "stop".to_owned(),
+                                                reasoning_blocks: Vec::new(),
+                                                usage: Value::Object(done.usage.clone()),
+                                            },
+                                            total_attempts,
+                                        );
+                                    }
                                 }
-                                had_transient = true;
-                                if let Some(secs) = header_retry_after {
-                                    pass_retry_after =
-                                        Some(pass_retry_after.map_or(secs, |prev| prev.max(secs)));
-                                }
-                                last_outcome = Some(report.outcome);
                             }
-                            ProviderOutcome::Completed { .. } => {
-                                if let Some(input) = fact_input.as_mut() {
-                                    input.returned = admitted_facts;
+                            match &report.outcome {
+                                ProviderOutcome::HttpError {
+                                    status,
+                                    partial_text,
+                                    detail,
+                                } if metered_protocol.is_none()
+                                    && self.transport.allows_response_retry()
+                                    && !emitted_any
+                                    && partial_text.is_empty()
+                                    && *status == 400
+                                    && !omit_tools
+                                    && request.allow_tools
+                                    && self.tools.as_ref().is_some_and(|t| !t.is_empty())
+                                    && is_function_calling_unsupported_error(detail) =>
+                                {
+                                    omit_tools = true;
+                                    continue;
                                 }
-                                if let Some(ref cb) = self.circuit_breaker {
-                                    cb.record_success(&ep_key);
+                                ProviderOutcome::HttpError {
+                                    status,
+                                    partial_text,
+                                    detail,
+                                } if metered_protocol.is_none()
+                                    && self.transport.allows_response_retry()
+                                    && !emitted_any
+                                    && partial_text.is_empty()
+                                    && *status == 400
+                                    && !fold_system
+                                    && request
+                                        .messages
+                                        .iter()
+                                        .any(|m| m.role == super::types::Role::System)
+                                    && is_developer_instruction_unsupported_error(detail) =>
+                                {
+                                    fold_system = true;
+                                    continue;
                                 }
-                                return (report.outcome, total_attempts);
+                                ProviderOutcome::HttpError {
+                                    status,
+                                    partial_text,
+                                    detail,
+                                } if metered_protocol.is_none()
+                                    && self.transport.allows_response_retry()
+                                    && !emitted_any
+                                    && partial_text.is_empty()
+                                    && !geo_healed
+                                    && is_geo_blocked_http_error(*status, detail) =>
+                                {
+                                    geo_healed = true;
+                                    if self.transport.heal_geo_blocked(&prepared.sealed.url) {
+                                        continue;
+                                    }
+                                    return (report.outcome, total_attempts);
+                                }
+                                ProviderOutcome::HttpError {
+                                    status,
+                                    partial_text,
+                                    ..
+                                } if self.transport.allows_response_retry()
+                                    && !emitted_any
+                                    && partial_text.is_empty()
+                                    && is_transient_http_status(*status) =>
+                                {
+                                    if let Some(ref cb) = self.circuit_breaker {
+                                        cb.record_transient_failure(&ep_key);
+                                    }
+                                    had_transient = true;
+                                    if let Some(secs) = header_retry_after {
+                                        pass_retry_after = Some(
+                                            pass_retry_after.map_or(secs, |prev| prev.max(secs)),
+                                        );
+                                    }
+                                    last_outcome = Some(report.outcome);
+                                    break;
+                                }
+                                ProviderOutcome::Completed { .. } => {
+                                    if let Some(input) = fact_input.as_mut() {
+                                        input.returned = admitted_facts;
+                                    }
+                                    if let Some(ref cb) = self.circuit_breaker {
+                                        cb.record_success(&ep_key);
+                                    }
+                                    return (report.outcome, total_attempts);
+                                }
+                                _ => return (report.outcome, total_attempts),
                             }
-                            _ => return (report.outcome, total_attempts),
                         }
                     }
                 }
@@ -3275,6 +4376,65 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             total_attempts,
         )
     }
+}
+
+fn is_function_calling_unsupported_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("function calling is not enabled")
+        || lower.contains("does not support tools")
+        || lower.contains("does not support function")
+        || lower.contains("tool use is not supported")
+        || lower.contains("tools is not supported")
+        || lower.contains("tools are not supported")
+}
+
+fn is_developer_instruction_unsupported_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("developer instruction is not enabled")
+        || lower.contains("system instruction is not enabled")
+        || lower.contains("system role is not supported")
+        || lower.contains("system messages are not supported")
+}
+
+fn fold_system_messages(messages: &[Arc<Message>]) -> Vec<Arc<Message>> {
+    let mut sys_parts: Vec<&str> = Vec::new();
+    let mut rest: Vec<Arc<Message>> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        if msg.role == super::types::Role::System {
+            let trimmed = msg.content.trim();
+            if !trimmed.is_empty() {
+                sys_parts.push(trimmed);
+            }
+        } else {
+            rest.push(Arc::clone(msg));
+        }
+    }
+    if sys_parts.is_empty() {
+        return rest;
+    }
+    let joined = sys_parts.join("\n\n");
+    if let Some(pos) = rest.iter().position(|m| m.role == super::types::Role::User) {
+        let mut first_user = (*rest[pos]).clone();
+        first_user.content = if first_user.content.is_empty() {
+            joined
+        } else {
+            format!("[Instructions]\n{joined}\n\n{}", first_user.content)
+        };
+        rest[pos] = Arc::new(first_user);
+    } else {
+        rest.insert(0, Arc::new(Message::text(super::types::Role::User, joined)));
+    }
+    rest
+}
+
+fn is_geo_blocked_http_error(status: u16, detail: &str) -> bool {
+    if !matches!(status, 400 | 403) {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("user location is not supported for the api use")
+        || lower.contains("unsupported_country_region_territory")
+        || lower.contains("country, region, or territory not supported")
 }
 
 fn default_gateway_profiles(base_url: &str, protocol: Protocol, wire_model_id: &str) -> Vec<Value> {

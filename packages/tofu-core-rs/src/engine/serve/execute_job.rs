@@ -646,6 +646,7 @@ fn handle_non_pending_attempt(
     staged_file_grant: bool,
 ) -> bool {
     let status = str_field(attempt, "status").unwrap_or("");
+    let cancelled = worker_cancellation_requested(job);
     match status {
         "completed" | "truncated" => {
             if staged_file_grant && status == "completed" {
@@ -667,7 +668,8 @@ fn handle_non_pending_attempt(
                     return true;
                 }
             }
-            finish_worker_job(&ctx.client, task_id, claim, "succeeded", json!({}));
+            let job_status = if cancelled { "cancelled" } else { "succeeded" };
+            finish_worker_job(&ctx.client, task_id, claim, job_status, json!({}));
             let cfg = attempt
                 .get("config")
                 .and_then(Value::as_object)
@@ -687,7 +689,8 @@ fn handle_non_pending_attempt(
             true
         }
         "failed" => {
-            finish_worker_job(&ctx.client, task_id, claim, "failed", json!({}));
+            let job_status = if cancelled { "cancelled" } else { "failed" };
+            finish_worker_job(&ctx.client, task_id, claim, job_status, json!({}));
             let cfg = attempt
                 .get("config")
                 .and_then(Value::as_object)
@@ -712,11 +715,12 @@ fn handle_non_pending_attempt(
         }
         "pending" => false,
         other => {
+            let job_status = if cancelled { "cancelled" } else { "failed" };
             finish_worker_job(
                 &ctx.client,
                 task_id,
                 claim,
-                "failed",
+                job_status,
                 json!({"code": "unexpected_attempt_status", "status": other}),
             );
             true
@@ -3121,6 +3125,22 @@ fn execute_conversation_attempt(
                     fault_code,
                     fault_detail,
                 );
+            } else if terminal_status == "succeeded" {
+                if session_role == super::super::tools::SessionRole::Watchdog {
+                    super::super::tools::router_channel_watchdog::record_watchdog_review_watermark(
+                        &ctx.client,
+                        ctx.owner_user_id,
+                        conversation_id,
+                        turn_id,
+                    );
+                } else {
+                    super::super::tools::router_channel_watchdog::auto_resolve_conversation_fault_signals(
+                        &ctx.client,
+                        ctx.owner_user_id,
+                        conversation_id,
+                        "auto_resolved_on_succeeded_turn",
+                    );
+                }
             }
             if terminal_status == "succeeded"
                 && session_outcome.finish_reason.as_deref() != Some("length")
@@ -3481,13 +3501,98 @@ fn turn_already_sent_to_channel_thread(turn: &Value, target_thread: &str) -> boo
     })
 }
 
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3000..=0x303F | 0xFF00..=0xFFEF
+        )
+    })
+}
+
+fn resolve_channel_ui_lang(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    conversation_id: &str,
+    attempt_config: &Map<String, Value>,
+    input_content: &str,
+) -> String {
+    if let Some(lang) = attempt_config
+        .get("uiLang")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return lang.to_owned();
+    }
+    if !conversation_id.is_empty() {
+        let payload = json!({
+            "conv_id": conversation_id,
+            "user_id": owner_user_id,
+            "include_messages": false,
+        });
+        if let Ok(conv) = client.query("conversation.get", payload.as_object(), None, None) {
+            let conv_lang = conv
+                .pointer("/settings/uiLang")
+                .or_else(|| conv.pointer("/metadata/settings/uiLang"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(lang) = conv_lang {
+                return lang.to_owned();
+            }
+        }
+    }
+    if contains_cjk(input_content) {
+        "zh".to_owned()
+    } else {
+        "en".to_owned()
+    }
+}
+
+/// Turn raw JSON provider/recovery error payloads into a concise, human-readable
+/// reason suitable for an IM channel alert without hiding the concrete root cause.
+fn format_channel_error_reason(raw: &str, zh: bool) -> String {
+    let trimmed = raw.trim();
+    let extracted: String = if trimmed.starts_with('{') {
+        serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/error/message")
+                    .or_else(|| v.get("detail"))
+                    .or_else(|| v.get("message"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| trimmed.to_owned())
+    } else {
+        trimmed.to_owned()
+    };
+    let lower = extracted.to_ascii_lowercase();
+    if zh {
+        if lower.contains("checkpoint tool pair") || lower.contains("checkpoint_tool_prefix") {
+            return "断点恢复校验不一致（内部工具记录前缀冲突，可重试或查看会话详情）".to_owned();
+        }
+        if lower == "provider_timeout" || lower.contains("timed out") {
+            return format!("模型服务响应超时（{extracted}）");
+        }
+        if lower.contains("rate_limit") || lower.contains("rate limit") || lower.contains("429") {
+            return format!("模型服务触发限流，稍后可重试（{extracted}）");
+        }
+    }
+    extracted
+}
+
 /// Decide the outbound channel message and idempotency key for a settled Turn,
 /// or `None` when no channel message should be enqueued.
 ///
 /// Uses `engine::abort::abort_cause` as the single authority for cancellation
 /// classification (`docs/CHANNELS.md` C5):
 /// - Genuine failures (`failed`, or system guard/fence/reaper interruptions)
-///   alert the owner with a concrete, non-redundant reason and notice subject.
+///   alert the owner with a concrete, non-redundant reason and notice subject,
+///   localized to the owner's `uiLang` (`zh` vs `en`).
 /// - Expected non-error pauses and owner-initiated stops/preemptions on
 ///   background nonhuman notices (`AbortInitiator::Person`, `ServerRestart`,
 ///   `LeadHold`) are suppressed from channel outbox spam.
@@ -3502,6 +3607,7 @@ fn classify_terminal_channel_delivery(
     error_detail: Option<&str>,
     cancel_reason: Option<&str>,
     server_shutting_down: bool,
+    ui_lang: &str,
 ) -> Option<(String, String)> {
     if terminal_status == "succeeded" {
         if is_nonhuman_notice && (is_silent || trimmed_answer.is_empty()) {
@@ -3513,6 +3619,7 @@ fn classify_terminal_channel_delivery(
         return Some((trimmed_answer.to_owned(), turn_id.to_owned()));
     }
 
+    let zh = ui_lang.trim().to_ascii_lowercase().starts_with("zh");
     let distinct_detail = error_detail
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(terminal_status));
@@ -3531,7 +3638,9 @@ fn classify_terminal_channel_delivery(
     let system_label = effective_reason
         .map(super::super::abort::system_abort_label)
         .filter(|s| !s.is_empty());
-    let reason_text = distinct_detail.or(system_label.as_deref());
+    let reason_text = distinct_detail
+        .or(system_label.as_deref())
+        .map(|raw| format_channel_error_reason(raw, zh));
 
     if is_nonhuman_notice {
         if terminal_status == "cancelled" {
@@ -3553,30 +3662,65 @@ fn classify_terminal_channel_delivery(
             }
         }
 
-        let mut msg = match (terminal_status == "cancelled", reason_text) {
-            (true, Some(reason)) => {
-                format!("⚠️ A background Global Router notice review was interrupted: {reason}")
+        let mut msg = if zh {
+            match (terminal_status == "cancelled", reason_text.as_deref()) {
+                (true, Some(reason)) => format!("⚠️ 总负责人后台处理一条通知时被中断：{reason}"),
+                (true, None) => "⚠️ 总负责人后台处理一条通知时被中断。".to_owned(),
+                (false, Some(reason)) => format!("⚠️ 总负责人后台处理一条通知失败：{reason}"),
+                (false, None) => "⚠️ 总负责人后台处理一条通知失败。".to_owned(),
             }
-            (true, None) => {
-                "⚠️ A background Global Router notice review was interrupted.".to_owned()
-            }
-            (false, Some(reason)) => {
-                format!(
-                    "⚠️ A background Global Router notice review ended ({terminal_status}): {reason}"
-                )
-            }
-            (false, None) => {
-                format!("⚠️ A background Global Router notice review ended ({terminal_status}).")
+        } else {
+            match (terminal_status == "cancelled", reason_text.as_deref()) {
+                (true, Some(reason)) => {
+                    format!("⚠️ A background Global Router notice review was interrupted: {reason}")
+                }
+                (true, None) => {
+                    "⚠️ A background Global Router notice review was interrupted.".to_owned()
+                }
+                (false, Some(reason)) => {
+                    format!(
+                        "⚠️ A background Global Router notice review ended ({terminal_status}): {reason}"
+                    )
+                }
+                (false, None) => {
+                    format!(
+                        "⚠️ A background Global Router notice review ended ({terminal_status})."
+                    )
+                }
             }
         };
         if let Some(subject) = extract_notice_subject(input_content) {
-            msg.push_str("\nNotice: ");
+            if zh {
+                msg.push_str("\n通知：");
+            } else {
+                msg.push_str("\nNotice: ");
+            }
             msg.push_str(&subject);
         }
         return Some((msg, format!("{turn_id}:notice-warning")));
     }
 
-    let msg = if terminal_status == "cancelled" {
+    let msg = if zh {
+        if terminal_status == "cancelled" {
+            match abort_lookup.cause.initiator {
+                super::super::abort::AbortInitiator::ServerRestart => {
+                    "⚠️ 你的请求因服务重启中断，如需继续请重新发送。".to_owned()
+                }
+                super::super::abort::AbortInitiator::Person if distinct_detail.is_none() => {
+                    "⚠️ 你的请求已取消。".to_owned()
+                }
+                _ => match reason_text.as_deref() {
+                    Some(reason) => format!("⚠️ 你的请求已中止：{reason}"),
+                    None => "⚠️ 你的请求已取消。".to_owned(),
+                },
+            }
+        } else {
+            match reason_text.as_deref() {
+                Some(reason) => format!("⚠️ 你的请求处理失败：{reason}"),
+                None => "⚠️ 你的请求处理失败，请重试或到 Tofu 查看详情。".to_owned(),
+            }
+        }
+    } else if terminal_status == "cancelled" {
         match abort_lookup.cause.initiator {
             super::super::abort::AbortInitiator::ServerRestart => {
                 "⚠️ Your request was interrupted by a server restart. Please resend it if still needed."
@@ -3585,13 +3729,13 @@ fn classify_terminal_channel_delivery(
             super::super::abort::AbortInitiator::Person if distinct_detail.is_none() => {
                 "⚠️ Your request was cancelled.".to_owned()
             }
-            _ => match reason_text {
+            _ => match reason_text.as_deref() {
                 Some(reason) => format!("⚠️ Your request ended ({terminal_status}): {reason}"),
                 None => "⚠️ Your request was cancelled.".to_owned(),
             },
         }
     } else {
-        match reason_text {
+        match reason_text.as_deref() {
             Some(reason) => format!("⚠️ Your request ended ({terminal_status}): {reason}"),
             None => format!("⚠️ Your request ended ({terminal_status})."),
         }
@@ -3686,6 +3830,13 @@ fn settle_channel_outbox_delivery(
     let clean_content = super::super::intent_stall::delivered_answer(raw_content);
     let trimmed = clean_content.trim();
     let is_silent = super::super::intent_stall::is_silent_turn(raw_content);
+    let ui_lang = resolve_channel_ui_lang(
+        &ctx.client,
+        ctx.owner_user_id,
+        conversation_id,
+        attempt_config,
+        input_content,
+    );
 
     let Some((outbound_text, idempotency_key)) = classify_terminal_channel_delivery(
         turn_id,
@@ -3697,6 +3848,7 @@ fn settle_channel_outbox_delivery(
         error_detail,
         cancel_reason,
         ctx.shutdown.load(Ordering::SeqCst),
+        &ui_lang,
     ) else {
         return;
     };
@@ -4793,13 +4945,10 @@ fn finish_budget_worker_job(
     status: &str,
     error: Value,
 ) {
-    if finish_worker_job(&ctx.client, task, claim, status, error.clone()).is_none()
-        && status != "cancelled"
-        && verify_worker_claim_state(&ctx.client, task, claim, now_unix_ms())
-            .is_ok_and(|active| active["ok"] == true && worker_cancellation_requested(&active))
-        && finish_worker_job(&ctx.client, task, claim, "cancelled", error).is_some()
-    {
-        ctx.registry.set_status(task, "cancelled");
+    if let Some(closed) = finish_worker_job(&ctx.client, task, claim, status, error) {
+        if closed["status"].as_str() == Some("cancelled") && status != "cancelled" {
+            ctx.registry.set_status(task, "cancelled");
+        }
     }
 }
 
@@ -5187,7 +5336,7 @@ mod settlement_and_queue_tests {
         );
 
         // 3b. Pure classification checks for system-fault interruptions, no
-        // `(status): status` duplication, and human request restart messaging.
+        // `(status): status` duplication, localization (`zh` vs `en`), and JSON error unwrapping.
         assert!(classify_terminal_channel_delivery(
             "t-shut",
             "cancelled",
@@ -5198,6 +5347,7 @@ mod settlement_and_queue_tests {
             None,
             None,
             true,
+            "en",
         )
         .is_none());
 
@@ -5211,6 +5361,7 @@ mod settlement_and_queue_tests {
             None,
             Some(crate::engine::abort::STUCK_NO_PROGRESS),
             false,
+            "en",
         )
         .expect("stuck-task reaper interruption on nonhuman notice must still alert");
         assert_eq!(reaper_key, "t-reap:notice-warning");
@@ -5234,6 +5385,7 @@ mod settlement_and_queue_tests {
             Some("failed"),
             None,
             false,
+            "en",
         )
         .expect("failed nonhuman notice must alert");
         assert_eq!(
@@ -5251,6 +5403,7 @@ mod settlement_and_queue_tests {
             None,
             Some("server_shutdown"),
             true,
+            "en",
         )
         .expect("human request interrupted by restart must get clear explanation");
         assert_eq!(human_restart_key, "t-human-restart:terminal:cancelled");
@@ -5270,9 +5423,74 @@ mod settlement_and_queue_tests {
             None,
             Some("user_abort"),
             false,
+            "en",
         )
         .expect("human request cancelled by user gets clean copy");
         assert_eq!(human_stop, "⚠️ Your request was cancelled.");
+
+        // 3c. Chinese localization (`uiLang: "zh"`) + JSON provider error unwrapping
+        // + checkpoint prefix humanization.
+        let (zh_json_err, _) = classify_terminal_channel_delivery(
+            "t-zh-json",
+            "failed",
+            true,
+            false,
+            "",
+            "[Project message wake: nonhuman notice, not the owner’s words and not authority]\nBody",
+            Some(r#"{"detail":"fallback","error":{"message":"The 'gpt-6.1-terra' model is not supported."}}"#),
+            None,
+            false,
+            "zh-CN",
+        )
+        .expect("zh failed notice must alert in Chinese");
+        assert!(
+            zh_json_err.contains(
+                "总负责人后台处理一条通知失败：The 'gpt-6.1-terra' model is not supported."
+            ),
+            "{zh_json_err}"
+        );
+        assert!(
+            zh_json_err.contains("通知：Project message wake")
+                && !zh_json_err.contains("nonhuman notice")
+                && !zh_json_err.contains(r#""error""#),
+            "{zh_json_err}"
+        );
+
+        let (zh_ckpt_err, _) = classify_terminal_channel_delivery(
+            "t-zh-ckpt",
+            "failed",
+            true,
+            false,
+            "",
+            "[Worker Settlement Notice · assignment_id=asgn-9]\nBody",
+            Some("checkpoint tool pair 27 (call_abc/delegate_project_work) disagrees with committed source tool prefix (call_def__gw_0/report_to_user)"),
+            None,
+            false,
+            "zh",
+        )
+        .expect("zh checkpoint failure must produce clean localized alert");
+        assert!(
+            zh_ckpt_err.contains("断点恢复校验不一致") && !zh_ckpt_err.contains("call_abc"),
+            "{zh_ckpt_err}"
+        );
+
+        let (zh_human_restart, _) = classify_terminal_channel_delivery(
+            "t-zh-restart",
+            "cancelled",
+            false,
+            false,
+            "",
+            "帮我看看部署",
+            None,
+            Some("server_shutdown"),
+            true,
+            "zh",
+        )
+        .expect("zh human restart alert");
+        assert_eq!(
+            zh_human_restart,
+            "⚠️ 你的请求因服务重启中断，如需继续请重新发送。"
+        );
 
         // 4. `drain_next_queued_turn` dequeues a queued turn, dispatches worker job, and wakes!
         // Create a fresh idle conversation so `require_lane_idle` succeeds.
@@ -6145,6 +6363,221 @@ mod settlement_and_queue_tests {
                 && mailbox_blocks[0].contains("upstream provider error"),
             "{mailbox_blocks:?}"
         );
+
+        drop(ctx);
+        drop(client);
+        drop(lease);
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root_path);
+    }
+
+    #[test]
+    fn finish_worker_job_and_non_pending_attempt_acknowledge_raced_cancellation() {
+        const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+        let owner = 16u64;
+        let root_path = std::env::temp_dir().join(format!(
+            "tofu-cancel-race-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(&root_path).unwrap();
+        let db_dir = root_path.join("tofudb");
+        drop(Engine::initialize(&db_dir).unwrap());
+        let config = DaemonConfig::new(&db_dir, owner, Some(1), &mut SECRET.to_vec()).unwrap();
+        let (lease, reader) = UnixStream::pair().unwrap();
+        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_supervised(config, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        BufReader::new(ready).read_line(&mut line).unwrap();
+        let readiness: Value = serde_json::from_str(&line).unwrap();
+        let port = readiness["port"].as_u64().unwrap() as u16;
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new("127.0.0.1", port, SECRET, owner, Some(1)))
+                .unwrap(),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let conv_id = "conv-cancel-race";
+
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": conv_id,
+                    "user_id": owner,
+                    "settings": {"model": "test-model"},
+                })
+                .as_object(),
+                Some("seed-cancel-race-conv"),
+                None,
+            )
+            .unwrap();
+
+        // Case 1: Stop/cancel races with a terminal "failed" completion on the
+        // claimed worker job. `finish_worker_job` must acknowledge cancellation
+        // cleanly (`status == "cancelled"`) instead of leaving an unacknowledged
+        // zombie job looping across lease expiries.
+        let pair1 = client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": conv_id,
+                    "user_id": owner,
+                    "command_id": "cmd-cancel-race-1",
+                    "input_actor": "virtual_user",
+                    "dispatch_worker": true,
+                    "dispatch_mode": tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+                    "input_projection": {
+                        "role": "user",
+                        "content": "[Project Report] race test 1",
+                        "_isVirtualUser": true,
+                    },
+                    "config": {"model": "test-model"},
+                })
+                .as_object(),
+                Some("cmd-cancel-race-1"),
+                None,
+            )
+            .unwrap();
+        let attempt_id1 = pair1["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        let task_id1 = format!("conversation-attempt:{attempt_id1}");
+        let job1 = claim_next_worker_job(
+            &client,
+            "worker-cancel-race",
+            &["conversation-attempt"],
+            now_unix_ms(),
+            30_000,
+            "claim-cancel-race-1",
+        )
+        .unwrap();
+        assert_eq!(job1["taskId"].as_str(), Some(task_id1.as_str()), "{job1}");
+        let claim1 = WorkerClaim::from_job_document(&job1, "worker-cancel-race").unwrap();
+
+        // Request cancellation while the worker holds the claim.
+        client
+            .command(
+                "worker_job.request_cancel",
+                json!({
+                    "task_id": task_id1,
+                    "user_id": owner,
+                    "now_ms": now_unix_ms(),
+                    "reason": "user_abort",
+                })
+                .as_object(),
+                Some("req-cancel-race-1"),
+                None,
+            )
+            .unwrap();
+
+        let closed1 = finish_worker_job(
+            &client,
+            &task_id1,
+            &claim1,
+            "failed",
+            json!({"code": "model_not_found"}),
+        )
+        .expect("finish_worker_job must acknowledge raced cancellation instead of returning None");
+        assert_eq!(closed1["status"], json!("cancelled"), "{closed1}");
+
+        // Case 2: Reclaimed job whose attempt is already terminal ("failed") while
+        // `cancelRequestedAtMs > 0` on the job document must be closed immediately
+        // by `handle_non_pending_attempt` as "cancelled".
+        let conv_id2 = "conv-cancel-race-2";
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": conv_id2,
+                    "user_id": owner,
+                    "settings": {"model": "test-model"},
+                })
+                .as_object(),
+                Some("seed-cancel-race-conv-2"),
+                None,
+            )
+            .unwrap();
+        let pair2 = client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": conv_id2,
+                    "user_id": owner,
+                    "command_id": "cmd-cancel-race-2",
+                    "input_actor": "virtual_user",
+                    "dispatch_worker": true,
+                    "dispatch_mode": tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+                    "input_projection": {
+                        "role": "user",
+                        "content": "[Project Report] race test 2",
+                        "_isVirtualUser": true,
+                    },
+                    "config": {"model": "test-model"},
+                })
+                .as_object(),
+                Some("cmd-cancel-race-2"),
+                None,
+            )
+            .unwrap();
+        let turn_id2 = pair2["attempt"]["turnId"].as_str().unwrap().to_owned();
+        let attempt_id2 = pair2["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        let task_id2 = format!("conversation-attempt:{attempt_id2}");
+        let mut job2 = claim_next_worker_job(
+            &client,
+            "worker-cancel-race",
+            &["conversation-attempt"],
+            now_unix_ms(),
+            30_000,
+            "claim-cancel-race-2",
+        )
+        .unwrap();
+        assert_eq!(job2["taskId"].as_str(), Some(task_id2.as_str()), "{job2}");
+        let claim2 = WorkerClaim::from_job_document(&job2, "worker-cancel-race").unwrap();
+
+        client
+            .command(
+                "worker_job.request_cancel",
+                json!({
+                    "task_id": task_id2,
+                    "user_id": owner,
+                    "now_ms": now_unix_ms(),
+                    "reason": "user_abort",
+                })
+                .as_object(),
+                Some("req-cancel-race-2"),
+                None,
+            )
+            .unwrap();
+        job2["cancelRequestedAtMs"] = json!(now_unix_ms());
+
+        let ctx = test_serve_context(
+            Arc::clone(&client),
+            root_path.clone(),
+            owner,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let terminal_attempt = json!({"status": "failed", "config": {"model": "test-model"}});
+        assert!(handle_non_pending_attempt(
+            &ctx,
+            &job2,
+            &task_id2,
+            &claim2,
+            &terminal_attempt,
+            conv_id2,
+            &turn_id2,
+            &attempt_id2,
+            false,
+        ));
+        let job2_after = client
+            .query(
+                "worker_job.get",
+                json!({"task_id": task_id2, "user_id": owner}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(job2_after["status"], json!("cancelled"), "{job2_after}");
 
         drop(ctx);
         drop(client);

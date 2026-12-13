@@ -21,7 +21,18 @@
 #     code, publishes nothing and rebuilds nothing;
 #   * a refusal never falls back to recompiling (cargo exits 99 if touched);
 #   * a run that passes the gate but aborts later still ends `failed` naming its
-#     phase, while keeping the provenance it recorded.
+#     phase, while keeping the provenance it recorded;
+#   * the publish command the BUILDER prints runs (cases 1b/1d). The line is read
+#     out of the build log and then executed twice over: once as the argv the
+#     harness resolves from its root-relative `./scripts/deploy_local.sh`, and
+#     once verbatim through a shell started at the project root, which is the
+#     paste an operator does. A flag the deploy requires but never prints fails
+#     HERE, not in their shell two seconds after the build;
+#   * no DOCUMENTED one-liner is a usage error either (case 1e): every line in
+#     `docs/`, `scripts/` and the repo root that spells out a
+#     `deploy_local.sh --reuse-build` invocation is checked against the flags the
+#     deploy refuses next to `--reuse-build` (`--rebuild`, `--frontend-only`,
+#     `--no-build`, `--status` — all of them exit 2).
 #
 # Run it with one command:
 #
@@ -34,11 +45,31 @@
 #   git show 9e04998c6:scripts/deploy_local.sh > /tmp/deploy_local.base.sh
 #   DEPLOY_LOCAL_OVERRIDE=/tmp/deploy_local.base.sh \
 #       bash tests/deploy_local_reuse_build.test.sh
+#
+# To prove the AUDIT'S DEAD END is red — the builder printed a publish command
+# that the deploy answered with `exit 2` (`add --skip-frontend`) two seconds
+# later — run cases 1b/1d against the pair of scripts that shipped it.
+# `BUILD_RELEASE_OVERRIDE` swaps the builder the fixture builds with, mirroring
+# `DEPLOY_LOCAL_OVERRIDE`:
+#
+#   OLD="$(mktemp -d)"
+#   git show c5f9dcc71:scripts/build_release_binaries.sh > "$OLD/build_release_binaries.sh"
+#   git show c5f9dcc71:scripts/deploy_local.sh > "$OLD/deploy_local.sh"
+#   BUILD_RELEASE_OVERRIDE="$OLD/build_release_binaries.sh" \
+#       DEPLOY_LOCAL_OVERRIDE="$OLD/deploy_local.sh" \
+#       bash tests/deploy_local_reuse_build.test.sh
+#
+# ...which fails case 1b and case 1d with `expected '0', got '2'` plus the
+# deploy's own `add --skip-frontend` sentence verbatim.
 set -uo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd -P)"
 REPO_SCRIPTS="$REPO/scripts"
 DEPLOY_LOCAL_SRC="${DEPLOY_LOCAL_OVERRIDE:-$REPO_SCRIPTS/deploy_local.sh}"
+# The builder under test. Overridable for the same reason as the deploy: the dead
+# end was a BUILDER line, so the red-before run must be able to hand the fixture
+# an older builder while every assertion stays current.
+BUILD_RELEASE_SRC="${BUILD_RELEASE_OVERRIDE:-$REPO_SCRIPTS/build_release_binaries.sh}"
 
 PASSED=0
 FAILED=0
@@ -147,8 +178,12 @@ new_fixture() { # name -> prints the fixture directory
         "$dir/project/target/release"
     cp "$DEPLOY_LOCAL_SRC" "$dir/project/scripts/deploy_local.sh"
     cp "$REPO_SCRIPTS/deploy_receipt.sh" "$dir/project/scripts/deploy_receipt.sh"
-    cp "$REPO_SCRIPTS/build_release_binaries.sh" "$dir/project/scripts/build_release_binaries.sh"
+    cp "$BUILD_RELEASE_SRC" "$dir/project/scripts/build_release_binaries.sh"
     cp "$REPO_SCRIPTS/frontend_bundle_digest.mjs" "$dir/project/scripts/frontend_bundle_digest.mjs"
+    # Executable, because case 1d runs the printed `./scripts/deploy_local.sh` path
+    # through a shell the way an operator does — and an override fed in from
+    # `git show <rev>:scripts/deploy_local.sh` arrives with no mode to carry.
+    chmod +x "$dir/project/scripts/deploy_local.sh" "$dir/project/scripts/build_release_binaries.sh"
 
     # cargo: the build only has to produce the artifacts the receipt describes.
     # `STUB_CARGO_LOG` records an invocation, so a reuse run can prove it never
@@ -354,6 +389,7 @@ build_receipt() { # fixture-dir name -> receipt path (copied into $RECEIPTS)
             | tee "$dir/build.out" | tail -1
     )" || { bad "could not build a build receipt for $dir (see $dir/build.log)"; return 1; }
     cp "$dir/deploy_local.under-test.sh" "$dir/project/scripts/deploy_local.sh"
+    chmod +x "$dir/project/scripts/deploy_local.sh"
     if [ ! -f "$built" ]; then
         bad "the builder did not name a receipt file (got '$built'; see $dir/build.log)"
         return 1
@@ -413,6 +449,24 @@ run_deploy() { # fixture-dir [deploy args...]
             STUB_SMOKE_RC="${STUB_SMOKE_RC:-0}" STUB_CARGO_LOG="$dir/cargo.log" \
             STUB_NPM_LOG="$dir/npm.log" \
             bash "$dir/project/scripts/deploy_local.sh" "$@" 2>&1
+    )" || DEPLOY_RC=$?
+}
+
+# The same stubs, but the line is handed to a SHELL started at the project root —
+# `bash -c "$line"` with cwd `$dir/project` — so the relative script path, any
+# quoting and the argument order are exactly what an operator pastes. Nothing
+# here rewrites the line: if it only runs once the harness has re-assembled it,
+# that is the failure this case exists to catch.
+run_shell_line() { # fixture-dir line
+    local dir="$1" line="$2"
+    DEPLOY_RC=0
+    DEPLOY_OUT="$(
+        cd "$dir/project" || exit 1
+        PATH="$dir/bin:$PATH" TMPDIR="$dir/tmp" PORT=1 TOFU_SUPERVISOR_PORT=2 \
+            STUB_PROJECT="$dir/project" STUB_REVISION="$(git -C "$dir/project" rev-parse HEAD)" \
+            STUB_SMOKE_RC="${STUB_SMOKE_RC:-0}" STUB_CARGO_LOG="$dir/cargo.log" \
+            STUB_NPM_LOG="$dir/npm.log" \
+            bash -c "$line" 2>&1
     )" || DEPLOY_RC=$?
 }
 
@@ -536,6 +590,61 @@ run_deploy "$CASE1C" "${PUBLISH_ARGS[@]}" --rebuild
 assert_equals "$DEPLOY_RC" "2" "case 1c: an explicit rebuild next to --reuse-build is a usage error"
 assert_contains "$DEPLOY_OUT" "contradict each other" "case 1c: it explains the contradiction"
 assert_file_absent "$CASE1C/cargo.log" "case 1c: nothing was built"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 1d: THE SAME LINE, pasted into a shell at the project root
+#
+# Case 1b resolves the printed line into argv through the harness. This case runs
+# the text itself, from the project root, through `bash -c`: the paste an operator
+# actually performs. It is the audit's finding stated as a test — "the command the
+# build prints is the command that works" — with nothing between the print and the
+# exit status except a shell.
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 1d: the printed line runs verbatim when pasted ==\n'
+CASE1D="$(new_fixture case1d)"
+RECEIPT1D="$(build_receipt "$CASE1D" case1d)" || true
+printed_publish_args "$CASE1D" >/dev/null || PRINTED_LINE=""
+PRINTED1D="$PRINTED_LINE"
+case "$PRINTED1D" in
+    './scripts/deploy_local.sh '?*)
+        ok "case 1d: the printed line is rooted at ./scripts/deploy_local.sh" ;;
+    *)
+        bad "case 1d: the printed line is rooted at ./scripts/deploy_local.sh — got '$PRINTED1D'" ;;
+esac
+run_shell_line "$CASE1D" "$PRINTED1D"
+assert_equals "$DEPLOY_RC" "0" "case 1d: the pasted line publishes (not exit 2)"
+assert_absent "$DEPLOY_OUT" "add --skip-frontend" \
+    "case 1d: the pasted line does not trip the --skip-frontend requirement"
+assert_absent "$DEPLOY_OUT" "Unknown option" "case 1d: the pasted line is not a usage error"
+assert_absent "$DEPLOY_OUT" "REFUSED (" "case 1d: the pasted line hits no named refusal"
+assert_contains "$DEPLOY_OUT" "REUSED (published the audited bytes, build skipped)" \
+    "case 1d: the pasted line published the audited bytes"
+assert_file_absent "$CASE1D/cargo.log" "case 1d: the pasted line did not compile"
+assert_file_absent "$CASE1D/npm.log" "case 1d: the pasted line did not rebuild the frontend"
+assert_file_exists "$(current_slot "$CASE1D")/tofu-server" "case 1d: the pasted line published a slot"
+assert_equals "$(receipt_field "$(current_slot "$CASE1D")" build.receiptSha256)" \
+    "$(sha256sum "$RECEIPT1D" | awk '{print $1}')" \
+    "case 1d: the pasted line published the receipt it named"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 1e: the DOCUMENTED one-liners are the same runnable shape
+#
+# The dead end was printed in three places at once (the builder, `scripts/AGENTS.md`,
+# `docs/modules/infra_runtime.md`), so "grep for the other copies" is checked too
+# instead of trusted: a line that spells out a `deploy_local.sh --reuse-build`
+# invocation may not carry a flag the deploy refuses next to `--reuse-build`.
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 1e: no documented --reuse-build invocation is a usage error ==\n'
+DOC_LINES="$(cd "$REPO" && git grep -n -E '(\./)?scripts/deploy_local\.sh --reuse-build' -- . ':(exclude)tests' 2>/dev/null || true)"
+DOC_COUNT="$(printf '%s\n' "$DOC_LINES" | grep -c 'deploy_local\.sh --reuse-build' || true)"
+if [ "$DOC_COUNT" -ge 4 ]; then
+    ok "case 1e: found $DOC_COUNT documented --reuse-build invocations to check"
+else
+    bad "case 1e: found only $DOC_COUNT documented --reuse-build invocations (expected at least the build message, both script headers, docs/ and scripts/AGENTS.md)"
+fi
+DOC_OFFENDERS="$(printf '%s\n' "$DOC_LINES" | grep -E -- '--(rebuild|frontend-only|no-build|status)' || true)"
+assert_equals "$DOC_OFFENDERS" "" \
+    "case 1e: no documented --reuse-build command carries a flag the deploy refuses (exit 2)"
 
 # ════════════════════════════════════════════════════════════════════════════
 # case 2: the checkout is no longer the revision the receipt names

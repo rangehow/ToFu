@@ -4,8 +4,10 @@
 //! credential replacement once, behind the existing refresh and file locks.
 
 use super::execution::{CodexDeviceRequest, SharedTaskExecutionPort, CODEX_CLIENT_ID};
-use super::{now_seconds, oauth_codex_store, NativeRoutes};
+use super::storage_port::RouteStore;
+use super::{now_seconds, oauth_codex_store, oauth_flow, NativeRoutes};
 use crate::auth_mode::{AuthMode, AuthModeState};
+use crate::push::hub::PushHub;
 use http::StatusCode;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -119,6 +121,8 @@ pub(super) async fn start(routes: &NativeRoutes, owner: i64) -> StartResult {
     let (ready, response) = oneshot::channel();
     let config = routes.config_dir();
     let mode = routes.auth_mode_provider.clone();
+    let store = routes.store.clone();
+    let push_hub = routes.push_hub.clone();
     tokio::spawn(async move {
         let mut ready = Some(ready);
         let attempt = DeviceAttempt {
@@ -128,6 +132,8 @@ pub(super) async fn start(routes: &NativeRoutes, owner: i64) -> StartResult {
             owner,
             execution,
             config,
+            store,
+            push_hub,
         };
         tokio::select! {
             biased;
@@ -154,6 +160,8 @@ struct DeviceAttempt {
     owner: i64,
     execution: SharedTaskExecutionPort,
     config: PathBuf,
+    store: RouteStore,
+    push_hub: Option<Arc<PushHub>>,
 }
 
 impl DeviceAttempt {
@@ -272,6 +280,7 @@ impl DeviceAttempt {
             let flights = self.flights.clone();
             let generation = self.generation.clone();
             let mode = self.mode.clone();
+            let record_for_sync = record.clone();
             tokio::task::spawn_blocking(move || {
                 let directory = config.join("oauth");
                 std::fs::create_dir_all(&directory).map_err(|_| CREDENTIAL)?;
@@ -308,7 +317,24 @@ impl DeviceAttempt {
                 Ok(())
             })
             .await
-            .map_err(|_| CREDENTIAL)?
+            .map_err(|_| CREDENTIAL)??;
+            // Sync the newly authorized Codex login into owner `model_routing`
+            // so composer controls and engine execution immediately pick it up.
+            let _ = oauth_flow::sync_oauth_provider_with_store(
+                &self.store,
+                &self.config,
+                self.push_hub.as_deref(),
+                owner,
+                "",
+                "codex",
+                &record_for_sync,
+                "tofu",
+                "device",
+                None,
+                false,
+            )
+            .await;
+            Ok(())
         })
         .await
         .map_err(|_| EXPIRED)?
@@ -317,6 +343,7 @@ impl DeviceAttempt {
 
 pub(super) async fn logout(routes: &NativeRoutes, owner: i64) -> Result<(), Failure> {
     routes.oauth_device.cancel();
+    routes.oauth_flows.cancel(owner, "codex");
     let config = routes.config_dir();
     let mode = routes.auth_mode_provider.clone();
     tokio::task::spawn_blocking(move || {
@@ -343,14 +370,21 @@ pub(super) async fn logout(routes: &NativeRoutes, owner: i64) -> Result<(), Fail
         Ok(())
     })
     .await
-    .map_err(|_| CREDENTIAL)?
+    .map_err(|_| CREDENTIAL)??;
+    oauth_flow::delete_legacy_oauth_secret(routes, owner, "", "codex").await;
+    routes.notify_model_routing_changed(owner);
+    Ok(())
 }
 
 fn load_owned_witness(config: &Path, owner: i64) -> Result<Option<Vec<u8>>, Failure> {
     let bytes = read_codex_login_witness(config).map_err(|_| CREDENTIAL)?;
     if let Some(bytes) = &bytes {
-        let record = serde_json::from_slice(bytes).map_err(|_| CREDENTIAL)?;
-        owned_codex_snapshot(&record, owner, "", Some(owner)).ok_or(CREDENTIAL)?;
+        let record: Value = serde_json::from_slice(bytes).map_err(|_| CREDENTIAL)?;
+        if owned_codex_snapshot(&record, owner, "", Some(owner)).is_none()
+            && !oauth_flow::is_owned_shared_codex_record(&record, owner)
+        {
+            return Err(CREDENTIAL);
+        }
     }
     Ok(bytes)
 }

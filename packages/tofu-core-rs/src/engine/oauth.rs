@@ -12,8 +12,14 @@ use std::fmt;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use tofu_oauth::cloaking::{
+    build_claude_headers, build_codex_headers, resolve_codex_client_identity_from_env,
+    SessionIdCache,
+};
+use tofu_oauth::jwt::codex_access_token_account_id;
 use tofu_oauth::providers::kimi_identity_headers;
+use tofu_oauth::token_store::{read_legacy_codex_login, read_owned_codex_record, LocalCodexFiles};
 use tofu_storage_client::StorageV2Client;
 
 use super::cancel::CancelToken;
@@ -111,6 +117,7 @@ pub struct OAuthTokenRecord {
     pub token_url: String,
     pub account_id: String,
     pub device_id: String,
+    pub credential_source: String,
     pub extra_headers: Vec<(String, String)>,
 }
 
@@ -128,11 +135,14 @@ impl fmt::Debug for OAuthTokenRecord {
 }
 
 impl OAuthTokenRecord {
-    fn identity_headers(&self) -> Vec<(String, String)> {
+    fn refresh_headers(&self) -> Vec<(String, String)> {
         if self.provider != OAuthProviderKind::Kimi {
             return Vec::new();
         }
+        self.kimi_headers()
+    }
 
+    fn kimi_headers(&self) -> Vec<(String, String)> {
         static HOST: LazyLock<(String, String)> = LazyLock::new(|| {
             (
                 std::env::var("HOSTNAME").unwrap_or_default(),
@@ -150,6 +160,44 @@ impl OAuthTokenRecord {
         .into_iter()
         .filter_map(|(name, value)| value.as_str().map(|value| (name, value.to_owned())))
         .collect()
+    }
+
+    fn identity_headers(&self) -> Vec<(String, String)> {
+        match self.provider {
+            OAuthProviderKind::Kimi => self.kimi_headers(),
+            OAuthProviderKind::Codex => {
+                let account_id = if !self.account_id.trim().is_empty() {
+                    self.account_id.trim().to_owned()
+                } else {
+                    codex_access_token_account_id(&self.access_token)
+                };
+                let (client_version, user_agent) = resolve_codex_client_identity_from_env();
+                build_codex_headers(
+                    &Map::new(),
+                    "",
+                    &client_version,
+                    &user_agent,
+                    None,
+                    &account_id,
+                    "",
+                )
+                .into_iter()
+                .filter_map(|(name, value)| value.as_str().map(|value| (name, value.to_owned())))
+                .collect()
+            }
+            OAuthProviderKind::Claude => {
+                static SESSIONS: LazyLock<Mutex<SessionIdCache>> =
+                    LazyLock::new(|| Mutex::new(SessionIdCache::new(256)));
+                let mut guard = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+                build_claude_headers(&Map::new(), true, &self.access_token, &mut guard)
+                    .into_iter()
+                    .filter_map(|(name, value)| {
+                        value.as_str().map(|value| (name, value.to_owned()))
+                    })
+                    .collect()
+            }
+            OAuthProviderKind::Gemini => Vec::new(),
+        }
     }
 
     pub(super) fn model_headers(&self) -> Vec<(String, String)> {
@@ -244,6 +292,11 @@ impl OAuthTokenRecord {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        let credential_source = obj
+            .get("credential_source")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
         let mut extra_headers = Vec::new();
         if let Some(hdrs) = obj.get("extra_headers").and_then(Value::as_object) {
             for (k, v) in hdrs {
@@ -263,6 +316,7 @@ impl OAuthTokenRecord {
             token_url,
             account_id,
             device_id,
+            credential_source,
             extra_headers,
         })
     }
@@ -276,6 +330,7 @@ impl OAuthTokenRecord {
             "format": "tofu.credential-secret/v1",
             "oauth": self.provider.as_str(),
             "type": self.provider.as_str(),
+            "credential_source": self.credential_source,
             "access_token": self.access_token,
             "refresh_token": self.refresh_token,
             "token_type": self.token_type,
@@ -330,6 +385,64 @@ impl OAuthRefreshTransport for RustlsOAuthRefreshTransport {
         headers.extend_from_slice(identity_headers);
         let resp = http_fetch(
             &self.web_config,
+            "POST",
+            url,
+            &headers,
+            Some(body),
+            false,
+            &CancelToken::new(),
+        )
+        .map_err(|err| err.to_string())?;
+        Ok(OAuthHttpResponse {
+            status: resp.status,
+            body: String::from_utf8_lossy(&resp.body).into_owned(),
+        })
+    }
+}
+
+/// Route-aware OAuth refresh transport backed by the shared `OutboundRouteService`
+/// (`docs/NETWORK.md`) with subscription scope so refresh exchanges traverse the
+/// same admitted proxy/direct routes as model calls.
+pub struct RoutedOAuthRefreshTransport {
+    pub web_config: WebToolConfig,
+    pub owner_id: u64,
+    pub route_service: Arc<tofu_core_utils::network_auth::route_service::OutboundRouteService>,
+}
+
+impl OAuthRefreshTransport for RoutedOAuthRefreshTransport {
+    fn post_refresh(
+        &self,
+        url: &str,
+        content_type: &str,
+        body: &[u8],
+        identity_headers: &[(String, String)],
+    ) -> Result<OAuthHttpResponse, String> {
+        let mut headers = vec![
+            ("Content-Type".to_owned(), content_type.to_owned()),
+            ("Accept".to_owned(), "application/json".to_owned()),
+        ];
+        headers.extend_from_slice(identity_headers);
+        let mut config = self.web_config.clone();
+        if config.proxy_url.is_none() {
+            if let Ok(Value::Array(candidates)) = self.route_service.dispatch(
+                self.owner_id,
+                "network.route_candidates",
+                &json!({"url": url, "scope": "subscription"}),
+            ) {
+                if let Some(proxy_url) = candidates.into_iter().find_map(|entry| {
+                    let raw = entry.get("proxy_url").and_then(Value::as_str)?;
+                    if raw.starts_with("http://") {
+                        Some(raw.to_owned())
+                    } else {
+                        None
+                    }
+                }) {
+                    config.proxy_url = Some(proxy_url);
+                }
+            }
+        }
+        let resp = http_fetch(
+            &config,
             "POST",
             url,
             &headers,
@@ -542,7 +655,25 @@ impl OAuthTokenManager {
             Some(plaintext) => parse_token_record(plaintext, fallback_provider)?,
             None => read_current()?,
         };
-        if !record.needs_refresh(self.now_secs()) {
+        let now_initial = self.now_secs();
+        // Resolve borrowed `local_codex` credentials or legacy sentinel envelopes
+        // (`{"format":"tofu.credential-secret/v1","oauth":"codex"}` with no inline tokens)
+        // from the personal host's `config/oauth/{provider}.json` (and `~/.codex/auth.json`).
+        if let Some(host_record) =
+            self.resolve_personal_host_record(owner_user_id, tenant_id, &record, now_initial)
+        {
+            if !host_record.needs_refresh(now_initial) {
+                return Ok(host_record);
+            }
+            if host_record.credential_source == "local_codex" {
+                return Err(RouteResolveError::new(
+                    RouteResolveErrorKind::CredentialRevoked,
+                    "Shared local Codex login expired — run `codex login` or sign in again",
+                ));
+            }
+            // Service-owned host file has a refresh_token: refresh under the gate below.
+        }
+        if !record.needs_refresh(now_initial) {
             return Ok(record);
         }
 
@@ -551,6 +682,22 @@ impl OAuthTokenManager {
         // Waiting callers may hold a snapshot from before a successful rotation.
         let mut record = read_current()?;
         let now = self.now_secs();
+        if let Some(host_record) =
+            self.resolve_personal_host_record(owner_user_id, tenant_id, &record, now)
+        {
+            if !host_record.needs_refresh(now) {
+                return Ok(host_record);
+            }
+            if host_record.credential_source == "local_codex" {
+                return Err(RouteResolveError::new(
+                    RouteResolveErrorKind::CredentialRevoked,
+                    "Shared local Codex login expired — run `codex login` or sign in again",
+                ));
+            }
+            if record.refresh_token.is_empty() && !host_record.refresh_token.is_empty() {
+                record = host_record;
+            }
+        }
         if !record.needs_refresh(now) {
             return Ok(record);
         }
@@ -575,7 +722,7 @@ impl OAuthTokenManager {
                 &record.token_url,
                 content_type,
                 &body,
-                &record.identity_headers(),
+                &record.refresh_headers(),
             )
             .map_err(|err| {
                 RouteResolveError::new(
@@ -647,6 +794,71 @@ impl OAuthTokenManager {
             .write_ciphertext(owner_user_id, tenant_id, secret_reference, &new_ciphertext)?;
 
         Ok(record)
+    }
+
+    fn resolve_personal_host_record(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        record: &OAuthTokenRecord,
+        now: f64,
+    ) -> Option<OAuthTokenRecord> {
+        let is_shared_ref = record.credential_source == "local_codex";
+        let is_sentinel = record.access_token.is_empty() && record.refresh_token.is_empty();
+        if !is_shared_ref && !is_sentinel {
+            return None;
+        }
+        if owner_user_id != 1 || !tenant_id.is_empty() {
+            return None;
+        }
+        let config_dir = self.key_source.config_dir()?;
+        if record.provider == OAuthProviderKind::Codex {
+            let home_dir = std::env::var("HOME")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let codex_home = std::env::var("CODEX_HOME")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            #[cfg(unix)]
+            let expected_uid = {
+                use std::os::unix::fs::MetadataExt as _;
+                std::fs::metadata("/proc/self")
+                    .or_else(|_| std::fs::metadata(&config_dir))
+                    .map(|meta| meta.uid())
+                    .ok()
+            };
+            #[cfg(not(unix))]
+            let expected_uid = None;
+            let local_files = home_dir.as_deref().map(|home| LocalCodexFiles {
+                codex_home: codex_home.as_deref(),
+                home_dir: home,
+                expected_uid,
+            });
+            if let Some(live) =
+                read_legacy_codex_login(&config_dir, 1, "", Some(1), now, local_files)
+            {
+                let mut tok = OAuthTokenRecord::from_json(&live, OAuthProviderKind::Codex).ok()?;
+                if is_shared_ref {
+                    tok.credential_source = "local_codex".to_owned();
+                }
+                return Some(tok);
+            }
+            if !is_shared_ref {
+                if let Some((stored, _)) = read_owned_codex_record(&config_dir, 1, "", Some(1)) {
+                    return OAuthTokenRecord::from_json(&stored, OAuthProviderKind::Codex).ok();
+                }
+            }
+            return None;
+        }
+        if record.provider == OAuthProviderKind::Claude && is_sentinel {
+            let path = config_dir.join("oauth").join("claude.json");
+            let bytes = std::fs::read(path).ok()?;
+            let val: Value = serde_json::from_slice(&bytes).ok()?;
+            return OAuthTokenRecord::from_json(&val, OAuthProviderKind::Claude).ok();
+        }
+        None
     }
 }
 
@@ -747,4 +959,37 @@ fn random_iv(ts: u64, owner: u64) -> [u8; 16] {
     let digest = Sha256::digest(format!("tofu-oauth-iv:{ts}:{owner}:{}", std::process::id()));
     iv.copy_from_slice(&digest[..16]);
     iv
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_model_headers_emit_required_cloaking_and_refresh_headers_stay_empty() {
+        let record = OAuthTokenRecord::from_json(
+            &json!({
+                "provider": "codex",
+                "access_token": "tok-codex",
+                "refresh_token": "rt-codex",
+                "account_id": "acct-123",
+                "expire": 2_000_000_000.0
+            }),
+            OAuthProviderKind::Codex,
+        )
+        .unwrap();
+        let headers = record.model_headers();
+        let has = |k: &str| {
+            headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(k))
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(has("originator"), Some("codex-tui"));
+        assert_eq!(has("chatgpt-account-id"), Some("acct-123"));
+        assert!(has("user-agent").is_some_and(|ua| ua.contains("codex-tui")));
+        assert!(has("session-id").is_some_and(|s| !s.is_empty()));
+        assert!(has("thread-id").is_some_and(|s| !s.is_empty()));
+        assert!(record.refresh_headers().is_empty());
+    }
 }

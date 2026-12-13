@@ -210,7 +210,7 @@ export function findStreamingPrefixEnd(
   text: string,
   options?: StreamingPrefixOptions,
 ): number {
-  if (!text || text.includes('\r')) return 0;
+  if (!text) return 0;
   const escapeRawHtml = Boolean(options?.escapeRawHtml);
   let inFence = false;
   let fenceMarker = '';
@@ -224,7 +224,16 @@ export function findStreamingPrefixEnd(
   while (offset < text.length) {
     const newline = text.indexOf('\n', offset);
     const end = newline < 0 ? text.length : newline;
-    const line = text.slice(offset, end);
+    let rawLine = text.slice(offset, end);
+    if (rawLine.includes('\r')) {
+      // Allow standard CRLF line endings while staying conservative on bare CR.
+      if (newline >= 0 && rawLine.endsWith('\r') && rawLine.indexOf('\r') === rawLine.length - 1) {
+        rawLine = rawLine.slice(0, -1);
+      } else {
+        return 0;
+      }
+    }
+    const line = rawLine;
     const fence = displayMath === '' ? line.match(FENCE_RE) : null;
     if (fence) {
       const marker = fence[2][0];

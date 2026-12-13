@@ -369,12 +369,21 @@ pub(super) fn defer_claimed_effect(ctx: &ServeContext, job: &Value, claim: &Work
     let Some(id) = job["taskId"].as_str() else {
         return;
     };
+    // Back off exponentially by claim generation (bounded by the existing
+    // `WORKER_LEASE_MS` contract constant) so repeated transient recovery
+    // failures do not create a 1 Hz `worker_watch` wake storm across engine
+    // and timer scheduler loops.
+    let defer_shift = (claim.fencing_token.saturating_sub(1)).min(5) as u32;
+    let defer_delay_ms = FAILURE_BACKOFF_MS
+        .saturating_mul(1u64 << defer_shift)
+        .min(WORKER_LEASE_MS);
+    let mut retry_sleep_ms = FAILURE_BACKOFF_MS;
     loop {
         let now = now_unix_ms();
         let args = json!({
             "task_id":id,"worker_id":claim.worker_id,
             "fencing_token":claim.fencing_token,"now_ms":now,
-            "available_at_ms":now.saturating_add(FAILURE_BACKOFF_MS),
+            "available_at_ms":now.saturating_add(defer_delay_ms),
             "replay_cursor":job["replayCursor"],
             "observed_cancel_sequence":job["cancelSequence"],
             "observed_wake_sequence":job["wakeSequence"],
@@ -386,7 +395,8 @@ pub(super) fn defer_claimed_effect(ctx: &ServeContext, job: &Value, claim: &Work
         {
             Ok(_) => break,
             Err(error) if error.retryable && !ctx.shutdown.load(Ordering::SeqCst) => {
-                thread::sleep(Duration::from_millis(FAILURE_BACKOFF_MS));
+                thread::sleep(Duration::from_millis(retry_sleep_ms));
+                retry_sleep_ms = retry_sleep_ms.saturating_mul(2).min(WORKER_LEASE_MS);
             }
             Err(error) => {
                 eprintln!(

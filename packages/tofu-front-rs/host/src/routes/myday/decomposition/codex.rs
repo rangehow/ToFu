@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tofu_oauth::accounts::{
     accounts_reject_generation, accounts_revalidate_row, issued_for_account_row, ACCOUNT_FIELD,
 };
-use tofu_oauth::cloaking::{build_codex_headers, CODEX_CLIENT_VERSION, CODEX_USER_AGENT};
+use tofu_oauth::cloaking::{build_codex_headers, resolve_codex_client_identity_from_env};
 use tofu_oauth::codex_native::validate_codex_account_snapshot;
 use tofu_oauth::flow_manager::{
     validate_codex_destination, validate_desktop_snapshot, validate_scoped_native_headers,
@@ -213,11 +213,12 @@ impl Route {
             }
             Credential::RefreshLegacy { .. } => return None,
         };
+        let (client_version, user_agent) = resolve_codex_client_identity_from_env();
         let mut codex_headers = build_codex_headers(
             &Map::new(),
             &self.model,
-            CODEX_CLIENT_VERSION,
-            CODEX_USER_AGENT,
+            &client_version,
+            &user_agent,
             None,
             token["account_id"].as_str()?,
             "",

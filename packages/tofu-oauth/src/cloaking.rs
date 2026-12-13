@@ -37,9 +37,77 @@ pub const CLAUDE_OAUTH_BETAS: &[&str] = &[
 pub const CLAUDE_TOOLS_BETA: &str = "advanced-tool-use-2025-11-20";
 
 pub const CODEX_ORIGINATOR: &str = "codex-tui";
-pub const CODEX_CLIENT_VERSION: &str = "0.146.0";
+pub const CODEX_CLIENT_VERSION: &str = "0.177.4";
 pub const CODEX_USER_AGENT: &str =
-    "codex-tui/0.146.0 (Mac OS 26.5.0; arm64) iTerm.app/3.6.10 (codex-tui; 0.146.0)";
+    "codex-tui/0.177.4 (Mac OS 26.5.0; arm64) iTerm.app/3.6.10 (codex-tui; 0.177.4)";
+
+fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw.trim().split('-').next()?.trim();
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Resolve the Codex client version and matching `User-Agent`.
+/// Uses `CODEX_CLIENT_VERSION` as the floor and automatically upgrades when a
+/// newer local Codex CLI `models_cache.json` or `version.json` is present on
+/// the host so newer models gated by server-side version checks stay accessible.
+pub fn resolve_codex_client_identity(
+    codex_home: Option<&str>,
+    home_dir: Option<&str>,
+) -> (String, String) {
+    let base_triple = parse_semver_triple(CODEX_CLIENT_VERSION).unwrap_or((0, 177, 4));
+    let mut best_ver = CODEX_CLIENT_VERSION.to_owned();
+    let mut best_triple = base_triple;
+
+    let base_dir = codex_home
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            home_dir
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".codex"))
+        });
+
+    if let Some(dir) = base_dir {
+        for (file, field) in [
+            ("models_cache.json", "client_version"),
+            ("version.json", "latest_version"),
+        ] {
+            if let Ok(raw) = std::fs::read_to_string(dir.join(file)) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(candidate) = parsed.get(field).and_then(Value::as_str) {
+                        if let Some(triple) = parse_semver_triple(candidate) {
+                            if triple > best_triple {
+                                best_triple = triple;
+                                best_ver = candidate.trim().to_owned();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ua = format!(
+        "codex-tui/{best_ver} (Mac OS 26.5.0; arm64) iTerm.app/3.6.10 (codex-tui; {best_ver})"
+    );
+    (best_ver, ua)
+}
+
+/// Convenience wrapper reading `CODEX_HOME` and `HOME` from the current process environment.
+pub fn resolve_codex_client_identity_from_env() -> (String, String) {
+    let codex_home = std::env::var("CODEX_HOME").ok();
+    let home_dir = std::env::var("HOME").ok();
+    resolve_codex_client_identity(codex_home.as_deref(), home_dir.as_deref())
+}
 
 pub const OAUTH_PROVIDERS: &[&str] = &["claude", "codex", "kimi"];
 pub const BILLING_FP_SALT: &str = "59cf53e54c78";
@@ -649,19 +717,26 @@ pub fn codex_tier_models(plan_type: &str) -> Vec<&'static str> {
             "codex-auto-review",
         ],
         "team" => vec![
-            "gpt-5.5",
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-terra",
+            "gpt-6.1-sol",
             "gpt-6-astra",
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
+            "gpt-6-sol",
+            "gpt-6-luna",
             "gpt-5.6-luna",
             "codex-auto-review",
         ],
         _ => vec![
-            "gpt-5.3-codex-spark",
-            "gpt-5.5",
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-terra",
+            "gpt-6.1-sol",
             "gpt-6-astra",
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
+            "gpt-6-sol",
+            "gpt-6-luna",
             "gpt-5.6-luna",
             "codex-auto-review",
         ],
@@ -807,5 +882,39 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn resolve_codex_client_identity_upgrades_from_newer_local_cache_and_never_downgrades() {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-codex-ver-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Older local cache must never downgrade below CODEX_CLIENT_VERSION.
+        std::fs::write(
+            dir.join("models_cache.json"),
+            r#"{"client_version":"0.146.0"}"#,
+        )
+        .unwrap();
+        let (ver_old, ua_old) = resolve_codex_client_identity(dir.to_str(), None);
+        assert_eq!(ver_old, CODEX_CLIENT_VERSION);
+        assert!(ua_old.contains(CODEX_CLIENT_VERSION));
+
+        // Newer local cache automatically upgrades the outbound version and UA.
+        std::fs::write(
+            dir.join("models_cache.json"),
+            r#"{"client_version":"0.199.2"}"#,
+        )
+        .unwrap();
+        let (ver_new, ua_new) = resolve_codex_client_identity(dir.to_str(), None);
+        assert_eq!(ver_new, "0.199.2");
+        assert!(ua_new.contains("codex-tui/0.199.2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

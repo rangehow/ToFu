@@ -85,6 +85,40 @@ export const MODEL_KINDS_FALLBACK: readonly ModelKindDescriptor[] = Object.freez
 
 export interface CapabilityBearingModel {
   capabilities?: readonly unknown[] | null;
+  model_id?: string;
+  pending_identity?: boolean;
+}
+
+const NON_CHAT_PENDING_PATTERNS: readonly RegExp[] = [
+  /(?:^|\/)(?:omni|text)-moderation(?:-|$)/,
+  /(?:^|\/)gpt-realtime(?:-|$)/,
+  /(?:^|\/)gpt-audio(?:-|$)/,
+  /(?:^|\/)gpt-live(?:-|$)/,
+  /(?:^|\/)aqa$/,
+  /(?:^|\/)(?:babbage|davinci)-002$/,
+  /(?:^|\/)computer-use(?:-|$)/,
+  /(?:^|\/)deep-research(?:-|$)/,
+  /(?:^|\/)nano-banana(?:-|$)/,
+  /(?:^|\/)genie-(?:\d|$)/,
+  /(?:^|\/)lyria(?:-|$)/,
+  /(?:^|\/)(?:sora|veo|imagen|dall-e|gpt-image|whisper)(?:-|$)/,
+  /(?:^|\/)tts(?:-|$)/,
+  /-native-audio(?:-|$)/,
+  /-realtime(?:-|$)/,
+  /-live(?:-|$)/,
+  /-robotics(?:-|$)/,
+  /-tts(?:-|$)/,
+  /-asr(?:-|$)/,
+  /-transcribe(?:-|$)/,
+  /-video(?:-|$)/,
+  /embedding|rerank/,
+];
+
+function isNonChatPendingModel(model: CapabilityBearingModel): boolean {
+  if (!model.pending_identity || typeof model.model_id !== 'string') return false;
+  const lower = model.model_id.trim().toLowerCase();
+  if (!lower) return false;
+  return NON_CHAT_PENDING_PATTERNS.some((pattern) => pattern.test(lower));
 }
 
 export interface ModelCapabilityTaxonomy {
@@ -141,6 +175,7 @@ export function createModelCapabilityTaxonomy(): ModelCapabilityTaxonomy {
   const isChatModel = (value: unknown): boolean => {
     if (!value || typeof value !== 'object') return true;
     const model = value as CapabilityBearingModel;
+    if (isNonChatPendingModel(model)) return false;
     const capabilities = Array.isArray(model.capabilities)
       ? model.capabilities : [];
     return !capabilities.some((capability) => (

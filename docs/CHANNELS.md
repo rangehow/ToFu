@@ -310,11 +310,14 @@ command chat with idempotency key = the Turn ID so autonomous Worker-settlement
 and project-report updates reach the owner instead of being silently dropped.
 A failed review or system-fault interruption
 (`AbortInitiator::StorageFence`, `DispatchAuthority`, `StuckTaskReaper`,
-`TofuGuard`) sends a command-chat warning naming the concrete reason and clean
-notice subject (stripping internal prompt-authority boilerplate and never
-duplicating `(status): status`) even when that notice had no reply origin, and
-records a non-waking reference note in the Global Router's Layer 4 project
-mailbox so the Global Router sees the exact alert on its next Turn. Expected non-error pauses and owner stops on a background notice
+`TofuGuard`) sends a command-chat warning naming the concrete reason (unwrapping
+raw JSON provider error payloads into their human message and avoiding internal
+tool-call IDs in user copy) and clean notice subject (stripping internal
+prompt-authority boilerplate and never duplicating `(status): status`),
+localized to the owner/conversation `uiLang` (`zh` vs `en`, falling back to CJK
+input detection when `uiLang` is unset), even when that notice had no reply
+origin, and records a non-waking reference note in the Global Router's Layer 4
+project mailbox so the Global Router sees the exact alert on its next Turn. Expected non-error pauses and owner stops on a background notice
 (`AbortInitiator::ServerRestart`, `LeadHold`, `Person` in
 `packages/tofu-core-rs/src/engine/abort.rs`) are suppressed from command-chat
 alerts while keeping the interrupted Turn in Tofu and stderr logs. Problem:

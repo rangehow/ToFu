@@ -136,15 +136,18 @@ export function renderTextBlock(
     body.replaceChildren(status);
     return;
   }
-  const setBodyHtml = block.terminal ? setCompletedMarkdownHtml : setStreamingMarkdownHtml;
+  const turnLive = turn?.status === 'pending' || turn?.status === 'running';
+  const completedText = Boolean(block.terminal) && !turnLive;
+  const setBodyHtml = completedText ? setCompletedMarkdownHtml : setStreamingMarkdownHtml;
   if (turn?.actor === 'human') disposeRichMarkdown(body);
-  if (turn?.actor === 'human' || !renderRichMarkdown(body, block.markdown, block.terminal, ports, turn?.source.conversationId, turn?.turnId)) setBodyHtml(body, ports.renderSafeMarkdownHtml(
+  if (turn?.actor === 'human' || !renderRichMarkdown(body, block.markdown, completedText, ports, turn?.source.conversationId, turn?.turnId)) setBodyHtml(body, ports.renderSafeMarkdownHtml(
     block.displayMarkdown ?? block.markdown,
     {
       ...(turn?.actor === 'human' ? { escapeRawHtml: true } : {}),
-      /* A non-terminal text block is the streaming hot path: skip hljs/KaTeX
-       * per frame; the terminal re-render restores both. */
-      ...(!block.terminal ? { streaming: true } : {}),
+      /* Live streaming text (including text:terminal while the Turn is still
+       * running) uses the streaming hot path: skip hljs/KaTeX per frame; the
+       * terminal settlement re-render restores both. */
+      ...(!completedText ? { streaming: true } : {}),
     },
   ));
   renderTranslationAlternative(node, block, ports);

@@ -5314,3 +5314,186 @@ async fn wave5_update_shutdown_forwards_to_attached_supervisor_stop() {
     srv.abort();
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[tokio::test]
+async fn oauth_codex_browser_pkce_flow_and_browser_store_token_provision_model_routing() {
+    use tofu_front_host::routes::execution::{
+        CodexRefreshFuture, OAuthTokenExchangeRequest, TaskExecutionFailure, TaskExecutionPort,
+    };
+
+    // Valid unsigned JWT payload carrying `chatgpt_account_id: "acct-pkce"` and `email`.
+    const FIXTURE_TOKEN: &str = "e30.eyJlbWFpbCI6InBrY2VAZXhhbXBsZS5pbnZhbGlkIiwiaHR0cHM6Ly9hcGkub3BlbmFpLmNvbS9hdXRoIjp7ImNoYXRncHRfYWNjb3VudF9pZCI6ImFjY3QtcGtjZSIsImNoYXRncHRfcGxhbl90eXBlIjoicHJvIn19.sig";
+
+    struct ExchangeExec;
+    impl TaskExecutionPort for ExchangeExec {
+        fn start_task(&self, _: i64, _: &Value) -> Result<Value, TaskExecutionFailure> {
+            unreachable!()
+        }
+        fn abort_task(&self, _: i64, _: &str) -> Result<Value, TaskExecutionFailure> {
+            unreachable!()
+        }
+        fn oauth_token_exchange(
+            &self,
+            owner: i64,
+            request: OAuthTokenExchangeRequest,
+        ) -> CodexRefreshFuture<'_> {
+            Box::pin(async move {
+                assert_eq!(owner, 1);
+                match request {
+                    OAuthTokenExchangeRequest::CodexForm { form } => {
+                        let fields = url::form_urlencoded::parse(&form).collect::<HashMap<_, _>>();
+                        assert_eq!(fields["grant_type"], "authorization_code");
+                        assert_eq!(fields["code"], "code-from-openai");
+                        assert!(!fields["code_verifier"].is_empty());
+                        Ok((
+                            http::StatusCode::OK,
+                            json!({
+                                "access_token": FIXTURE_TOKEN,
+                                "id_token": FIXTURE_TOKEN,
+                                "refresh_token": "rt-fixture",
+                                "expires_in": 3600,
+                            }),
+                        ))
+                    }
+                    OAuthTokenExchangeRequest::ClaudeJson { .. } => {
+                        unreachable!()
+                    }
+                }
+            })
+        }
+    }
+
+    let store = Wave5MockStore::new();
+    let (server, data_dir, _) = start_wave5_server_with_execution(
+        Arc::clone(&store),
+        AuthMode::Open,
+        Some(Arc::new(ExchangeExec)),
+    )
+    .await;
+    let headers = [
+        ("Content-Type", "application/json"),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+
+    // 1. Start Codex browser OAuth login with real PKCE + exchange metadata.
+    let started = send_body(
+        server.addr,
+        "POST",
+        "/api/oauth/login",
+        &headers,
+        br#"{"provider":"codex","redirect_mode":"manual"}"#,
+    )
+    .await;
+    assert_eq!(started.status, 200, "{}", started.text());
+    let started_json = started.json();
+    assert_eq!(started_json["status"], "started");
+    assert!(started_json["auth_url"]
+        .as_str()
+        .unwrap()
+        .contains("client_id=app_EMoamEEZ73f0CkXaXp7hrann"));
+    assert_eq!(started_json["exchange"]["style"], "form");
+    let state = started_json["state"].as_str().unwrap().to_owned();
+
+    // 2. Complete callback by pasting full localhost callback URL.
+    let cb_body = json!({
+        "provider": "codex",
+        "code": format!("http://localhost:1455/auth/callback?code=code-from-openai&state={state}"),
+        "manual": true,
+    })
+    .to_string();
+    let cb = send_body(
+        server.addr,
+        "POST",
+        "/api/oauth/callback",
+        &headers,
+        cb_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(cb.status, 200, "{}", cb.text());
+    assert_eq!(cb.json()["status"], "success");
+    assert_eq!(cb.json()["authenticated"], true);
+    assert_eq!(cb.json()["provider_ready"], true);
+    assert!(cb.json()["model_count"].as_u64().unwrap() > 0);
+    assert!(data_dir.join("config/oauth/codex.json").is_file());
+
+    // 3. Status reflects authenticated + provider_ready + shared_login_reuse_supported.
+    let status = send_body(
+        server.addr,
+        "GET",
+        "/api/v4/oauth/status?provider=codex",
+        &[("Sec-Fetch-Site", "same-origin")],
+        &[],
+    )
+    .await;
+    assert_eq!(status.status, 200, "{}", status.text());
+    let st = &status.json()["data"];
+    assert_eq!(st["authenticated"], true);
+    assert_eq!(st["provider_ready"], true);
+    assert_eq!(st["shared_login_reuse_supported"], true);
+    assert!(st["model_count"].as_u64().unwrap() > 0);
+
+    // 4. Browser-exchange object payload to /api/oauth/store-token also succeeds cleanly.
+    let store_body = json!({
+        "provider": "codex",
+        "token": {
+            "access_token": FIXTURE_TOKEN,
+            "id_token": FIXTURE_TOKEN,
+            "refresh_token": "rt-browser",
+            "expires_in": 3600,
+        }
+    })
+    .to_string();
+    let stored = send_body(
+        server.addr,
+        "POST",
+        "/api/oauth/store-token",
+        &headers,
+        store_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(stored.status, 200, "{}", stored.text());
+    assert_eq!(stored.json()["stored"], true);
+    assert_eq!(stored.json()["provider_ready"], true);
+
+    // 5. Verify committed model_routing satisfies tofu-db subscription_accounts
+    //    invariants (`method == "browser"`, `secret_reference` starts with `oauth_`,
+    //    and `responses_profile == "codex"` on the Codex connection).
+    let committed_row = store
+        .model_routing
+        .lock()
+        .unwrap()
+        .get(&1)
+        .cloned()
+        .expect("model_routing document must have been committed");
+    let committed_doc = &committed_row["document"];
+    let codex_conn = committed_doc["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["base_url"] == "https://chatgpt.com/backend-api/codex")
+        .expect("oauth_codex connection");
+    assert_eq!(codex_conn["responses_profile"], "codex");
+    let accounts = committed_doc["subscription_accounts"]
+        .as_array()
+        .expect("subscription_accounts array");
+    let codex_acct = accounts
+        .iter()
+        .find(|a| a["provider"] == "codex")
+        .expect("codex subscription account row");
+    assert_eq!(codex_acct["method"], "browser");
+    let acct_secret_ref = codex_acct["secret_reference"]
+        .as_str()
+        .expect("secret_reference");
+    assert!(
+        acct_secret_ref.starts_with("oauth_"),
+        "tofu-db requires browser OAuth account secret_reference to start with oauth_, got: {acct_secret_ref}"
+    );
+    assert!(
+        store.model_routing_secrets.lock().unwrap().contains_key(&(
+            1,
+            String::new(),
+            acct_secret_ref.to_owned()
+        )),
+        "sealed secret {acct_secret_ref} must exist before model_routing.commit"
+    );
+}

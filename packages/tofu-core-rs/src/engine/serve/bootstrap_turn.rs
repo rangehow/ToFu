@@ -725,9 +725,11 @@ pub(super) fn build_lookup_from_config(
     model: &str,
 ) -> RouteLookup {
     let mut lookup = RouteLookup::for_model(owner_user_id, model);
+    let model_ref = attempt_config.get("modelRef").and_then(Value::as_object);
     if let Some(creator) = attempt_config
         .get("creatorId")
         .or_else(|| attempt_config.get("creator_id"))
+        .or_else(|| model_ref.and_then(|r| r.get("creator_id").or_else(|| r.get("creatorId"))))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
@@ -741,6 +743,7 @@ pub(super) fn build_lookup_from_config(
                 .get("routing")
                 .and_then(|r| r.get("preferred_provider_id"))
         })
+        .or_else(|| model_ref.and_then(|r| r.get("provider_id").or_else(|| r.get("providerId"))))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
@@ -749,6 +752,7 @@ pub(super) fn build_lookup_from_config(
     if let Some(offering) = attempt_config
         .get("offeringId")
         .or_else(|| attempt_config.get("offering_id"))
+        .or_else(|| model_ref.and_then(|r| r.get("offering_id").or_else(|| r.get("offeringId"))))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
@@ -1009,15 +1013,62 @@ pub(super) fn finish_worker_job(
         claim,
         status,
         task_id,
-        error,
+        error.clone(),
         now_unix_ms(),
         &cmd_id,
     ) {
         Ok(mut receipt) if receipt["ok"] == true && receipt["job"].is_object() => {
             Some(receipt["job"].take())
         }
-        Ok(_) => {
-            eprintln!("tofu-engine serve: worker_job.complete({task_id}) was not acknowledged");
+        Ok(receipt) => {
+            // Storage refuses non-"cancelled" completion when `cancel_requested_at_ms > 0`
+            // (`stale_fence_or_cancelled`). If a Stop/cancel raced with a terminal Turn
+            // settlement (or was already recorded before reclaim), verify we still hold
+            // the live fence with cancellation requested and close the job as `"cancelled"`
+            // under a distinct idempotency key instead of stranding it in an infinite
+            // lease-expiry reclaim loop.
+            if status != "cancelled"
+                && !task_id.starts_with("orchestration-role:")
+                && receipt["error"].as_str() == Some("stale_fence_or_cancelled")
+                && verify_worker_claim_state(client, task_id, claim, now_unix_ms())
+                    .is_ok_and(|state| state["ok"] == true && worker_cancellation_requested(&state))
+            {
+                let cancel_cmd_id = format!("complete:{task_id}:{}:cancelled", claim.fencing_token);
+                match complete_worker_job(
+                    client,
+                    task_id,
+                    claim,
+                    "cancelled",
+                    task_id,
+                    error,
+                    now_unix_ms(),
+                    &cancel_cmd_id,
+                ) {
+                    Ok(mut cancel_receipt)
+                        if cancel_receipt["ok"] == true && cancel_receipt["job"].is_object() =>
+                    {
+                        return Some(cancel_receipt["job"].take());
+                    }
+                    Ok(cancel_receipt) => {
+                        eprintln!(
+                            "tofu-engine serve: worker_job.complete({task_id}, cancelled) was not acknowledged ({})",
+                            cancel_receipt["error"].as_str().unwrap_or("unknown")
+                        );
+                        return None;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "tofu-engine serve: worker_job.complete({task_id}, cancelled) failed: {}: {}",
+                            err.code, err.message
+                        );
+                        return None;
+                    }
+                }
+            }
+            eprintln!(
+                "tofu-engine serve: worker_job.complete({task_id}, {status}) was not acknowledged ({})",
+                receipt["error"].as_str().unwrap_or("unknown")
+            );
             None
         }
         Err(err) => {

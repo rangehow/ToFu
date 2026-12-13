@@ -125,6 +125,9 @@ export function projectModelPickerCatalog(value: ModelRoutingDocument | null | u
     const opts = row.provider_options || [];
     row.free_tier = opts.length > 0 && opts.every(option => option.free_tier);
     row.is_local_cli = opts.length > 0 && opts.every(option => option.is_local_cli);
+    if (!row.availability && opts.length > 0 && opts.every(option => option.availability === 'no_route')) {
+      row.availability = 'no_route';
+    }
   }
   return [...automatic.values()].map(entry => entry.row).concat(pending);
 }

@@ -127,12 +127,17 @@ export class RoundOutline {
       let controls = this.rounds.get(section.id);
       if (!controls) { controls = this.createControls(section); this.rounds.set(section.id, controls); }
       controls.section = section; controls.blocks = tools;
-      controls.label.textContent = `${this.translate('roundOutline.activity')} · ${
+      const nextLabel = `${this.translate('roundOutline.activity')} · ${
         this.translate('roundOutline.round', section.identity.llmRound + 1)} · ${
         this.translate('roundOutline.tools', section.toolCount)}`;
-      controls.header.title = [section.identity.attemptId, section.identity.taskId].filter(Boolean).join(' · ');
-      controls.search.setAttribute('aria-label', `${this.translate('roundOutline.search')} · ${
-        this.translate('roundOutline.round', section.identity.llmRound + 1)}`);
+      if (controls.label.textContent !== nextLabel) controls.label.textContent = nextLabel;
+      const nextTitle = [section.identity.attemptId, section.identity.taskId].filter(Boolean).join(' · ');
+      if (controls.header.title !== nextTitle) controls.header.title = nextTitle;
+      const nextAria = `${this.translate('roundOutline.search')} · ${
+        this.translate('roundOutline.round', section.identity.llmRound + 1)}`;
+      if (controls.search.getAttribute('aria-label') !== nextAria) {
+        controls.search.setAttribute('aria-label', nextAria);
+      }
       const first = tools.find(block => mountedIds.has(block.blockId));
       if (first) this.placeBefore(first.blockId, controls.header);
       else controls.header.remove();
@@ -337,11 +342,15 @@ export class RoundOutline {
       prior?.remove(); return;
     }
     const state = prior ?? node.ownerDocument.createElement('span');
-    state.className = 'conversation-action-state';
-    state.dataset.state = item.state;
-    state.textContent = this.translate(`roundOutline.${item.state}`, 1);
-    if (item.state === 'active') state.setAttribute('role', 'status');
-    else state.removeAttribute('role');
+    if (!prior) state.className = 'conversation-action-state';
+    if (state.dataset.state !== item.state) state.dataset.state = item.state;
+    const nextStateText = this.translate(`roundOutline.${item.state}`, 1);
+    if (state.textContent !== nextStateText) state.textContent = nextStateText;
+    if (item.state === 'active') {
+      if (state.getAttribute('role') !== 'status') state.setAttribute('role', 'status');
+    } else if (state.hasAttribute('role')) {
+      state.removeAttribute('role');
+    }
     if (!prior) summary.append(state);
   }
 }

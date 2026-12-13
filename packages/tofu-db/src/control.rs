@@ -384,14 +384,19 @@ impl ControlFile {
                 && next.history_manifest_block_id.is_some()
         });
         let sealing_current = next.sealed_log.as_ref().is_some_and(|sealed| {
+            // A WAL handover may atomically fold dirty durable-tip advancement
+            // from the active WAL together with sealing that WAL, eliminating a
+            // separate CONTROL fsync inside the handover mutex hold.
+            let tip_valid = next.durable_sequence > current.durable_sequence
+                || (next.durable_sequence == current.durable_sequence
+                    && next.root_hash == current.root_hash
+                    && next.authority_state_root == current.authority_state_root);
             current.sealed_log.is_none()
                 && current.active_log_generation.checked_add(1) == Some(next.active_log_generation)
                 && sealed.generation == current.active_log_generation
-                && sealed.terminal_sequence == current.durable_sequence
-                && sealed.terminal_hash == current.root_hash
-                && next.durable_sequence == current.durable_sequence
-                && next.root_hash == current.root_hash
-                && next.authority_state_root == current.authority_state_root
+                && tip_valid
+                && sealed.terminal_sequence == next.durable_sequence
+                && sealed.terminal_hash == next.root_hash
                 && next.checkpoint_sequence == current.checkpoint_sequence
                 && next.checkpoint_hash == current.checkpoint_hash
                 && next.history_manifest_block_id == current.history_manifest_block_id

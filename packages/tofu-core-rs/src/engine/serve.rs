@@ -30,14 +30,17 @@ use super::ledger_runtime::{
     ClientCompactionStorage, CompactionSummarizer, LedgerStorageConfig,
     ProviderCompactionSummarizer, ResidentCompactionWorker, StorageLedgerPort,
 };
-use super::oauth::{OAuthTokenManager, RustlsOAuthRefreshTransport};
+use super::oauth::{
+    OAuthRefreshTransport, OAuthTokenManager, RoutedOAuthRefreshTransport,
+    RustlsOAuthRefreshTransport,
+};
 use super::ports::{ApprovalDecision, ApprovalGatePort, DurableStore, EventSink, StoreError};
 use super::ports::{ProviderPort, ToolPort};
 use super::provider_adapters::ProviderVendor;
 use super::provider_routing::{RouteLookup, SecretKeySource, StorageProviderResolver};
 use super::provider_wire::{
-    HttpStreamingTransport, ProviderCircuitBreaker, ResilientStreamingProvider, RetryBackoffConfig,
-    WireEndpointTarget,
+    build_engine_route_service, HttpStreamingTransport, ProviderCircuitBreaker,
+    ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
 };
 use super::recovery::{
     parse_checkpoint_messages, retire_dead_source_attempt, verify_and_adopt_checkpoint,
@@ -757,20 +760,28 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     }
 
     let authority = load_storage_config(&config.storage_config)?;
-    let mut transport = HttpStreamingTransport::new()
-        .map_err(|err| format!("failed initializing TLS transport: {err:?}"))?;
-    if let Some(ref proxy_url) = config.proxy_url {
-        transport = transport
-            .with_http_proxy(proxy_url)
-            .map_err(|err| format!("invalid --proxy-url {proxy_url:?}: {err:?}"))?;
-    }
-    let transport = Arc::new(transport);
-    let circuit_breaker = ProviderCircuitBreaker::new(3, Duration::from_secs(30));
     let config_dir = if config.data_root.join("config").is_dir() {
         config.data_root.join("config")
     } else {
         config.data_root.clone()
     };
+    let mut transport = HttpStreamingTransport::new()
+        .map_err(|err| format!("failed initializing TLS transport: {err:?}"))?;
+    let engine_route_service = if let Some(ref proxy_url) = config.proxy_url {
+        transport = transport
+            .with_http_proxy(proxy_url)
+            .map_err(|err| format!("invalid --proxy-url {proxy_url:?}: {err:?}"))?;
+        None
+    } else if authority.owner_user_id > 0 {
+        let svc = build_engine_route_service(authority.owner_user_id, config_dir.clone())
+            .map_err(|err| format!("failed initializing outbound route authority: {err:?}"))?;
+        transport = transport.with_route_service(authority.owner_user_id, Arc::clone(&svc));
+        Some(svc)
+    } else {
+        None
+    };
+    let transport = Arc::new(transport);
+    let circuit_breaker = ProviderCircuitBreaker::new(3, Duration::from_secs(30));
     let redactor = install_redactor(&authority.client, &config.data_root);
     let mcp_client =
         McpHostClient::discover_binary(config.mcp_host_bin.as_deref(), config.data_root.parent())
@@ -788,9 +799,16 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         fetch_quality_settings: Some(config_dir.join("server_config.json")),
         ..WebToolConfig::default()
     };
-    let oauth_transport = Arc::new(RustlsOAuthRefreshTransport {
-        web_config: web_config.clone(),
-    });
+    let oauth_transport: Arc<dyn OAuthRefreshTransport> = match &engine_route_service {
+        Some(svc) => Arc::new(RoutedOAuthRefreshTransport {
+            web_config: web_config.clone(),
+            owner_id: authority.owner_user_id,
+            route_service: Arc::clone(svc),
+        }),
+        None => Arc::new(RustlsOAuthRefreshTransport {
+            web_config: web_config.clone(),
+        }),
+    };
     let oauth_manager = OAuthTokenManager::new(
         Arc::new(Arc::clone(&authority.client)),
         oauth_transport,
@@ -1449,6 +1467,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     registry.shutdown_background_commands();
     #[cfg(target_os = "linux")]
     let _ = background_recovery.join();
+    if let Some(ref svc) = engine_route_service {
+        svc.close();
+    }
     if let Some(ref mcp) = mcp_client {
         mcp.close();
     }
@@ -1615,6 +1636,38 @@ pub fn emit_watchdog_fault_signal(
         conversation_id,
         code,
         detail,
+    );
+}
+
+/// Auto-resolve open turn/attempt fault signals for `conversation_id` once a
+/// subsequent Turn succeeds on that conversation (shared by embedded host).
+pub fn auto_resolve_conversation_fault_signals(
+    client: &StorageV2Client,
+    owner: u64,
+    conversation_id: &str,
+    resolution: &str,
+) -> usize {
+    super::tools::router_channel_watchdog::auto_resolve_conversation_fault_signals(
+        client,
+        owner,
+        conversation_id,
+        resolution,
+    )
+}
+
+/// Record the latest completed Watchdog review watermark in `watchdog.meta.v1`
+/// (shared by embedded host).
+pub fn record_watchdog_review_watermark(
+    client: &StorageV2Client,
+    owner: u64,
+    conversation_id: &str,
+    turn_id: &str,
+) {
+    super::tools::router_channel_watchdog::record_watchdog_review_watermark(
+        client,
+        owner,
+        conversation_id,
+        turn_id,
     );
 }
 

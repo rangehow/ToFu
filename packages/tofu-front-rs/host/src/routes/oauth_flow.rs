@@ -1,0 +1,1737 @@
+//! Native Rust OAuth browser/shared-CLI flow manager, loopback callback relay,
+//! and owner-scoped `model_routing` provisioning for Codex and Claude subscriptions.
+
+use super::execution::OAuthTokenExchangeRequest;
+use super::model_routing::{
+    empty_model_routing_document, model_routing_boundary, validate_stored_document,
+};
+use super::storage_port::RouteStore;
+use super::{now_millis, now_seconds, oauth_codex_store, random_hex, NativeRoutes};
+use crate::auth::AuthContext;
+use crate::push::hub::PushHub;
+use http::StatusCode;
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tofu_oauth::accounts::{accounts_bind_local_cli, accounts_complete_oauth, ACCOUNT_FIELD};
+use tofu_oauth::cloaking::{codex_tier_models, managed_specs_json};
+use tofu_oauth::codex_native::{
+    codex_read_file_login, codex_shared_validate_reference, validate_native_codex_source,
+};
+use tofu_oauth::flow_manager::{
+    project_oauth_status, render_relay_html, validate_callback_exchange,
+};
+use tofu_oauth::jwt::account_fingerprint;
+use tofu_oauth::providers::{
+    build_claude_token_data, build_codex_token_data, claude_build_auth_url, codex_build_auth_url,
+    explain_exchange_failure, parse_callback_input, CLAUDE_CALLBACK_PORT, CLAUDE_CLIENT_ID,
+    CODEX_CALLBACK_PORT, CODEX_CLIENT_ID, CODEX_DEVICE_FLOW_TIMEOUT,
+};
+use tofu_oauth::token_store::{
+    codex_snapshot_expiry, read_codex_login_witness, read_owned_codex_record,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+/// Instance-scoped active OAuth PKCE flows (no process globals).
+#[derive(Clone, Default)]
+pub(crate) struct OAuthFlows {
+    inner: Arc<Mutex<FlowStore>>,
+}
+
+#[derive(Default)]
+struct FlowStore {
+    by_id: HashMap<String, ActiveFlow>,
+    by_owner_provider: HashMap<(i64, String), String>,
+}
+
+struct ActiveFlow {
+    flow_id: String,
+    owner_user_id: i64,
+    provider: String,
+    state: String,
+    code_verifier: String,
+    redirect_uri: String,
+    callback_port: u16,
+    redirect_mode: String,
+    auth_url: String,
+    exchange: Value,
+    created_at: f64,
+    status: String,
+    error: Option<String>,
+    account_id: Option<String>,
+    reauth: bool,
+    relay_cancel: Option<oneshot::Sender<()>>,
+}
+
+impl ActiveFlow {
+    fn as_validation_map(&self) -> Map<String, Value> {
+        let mut map = Map::new();
+        map.insert("flow_id".to_owned(), json!(self.flow_id));
+        map.insert("owner_user_id".to_owned(), json!(self.owner_user_id));
+        map.insert("state".to_owned(), json!(self.state));
+        map.insert("redirect_uri".to_owned(), json!(self.redirect_uri));
+        map.insert(
+            "pkce".to_owned(),
+            json!({"code_verifier": self.code_verifier}),
+        );
+        map
+    }
+
+    fn public_projection(&self) -> Value {
+        json!({
+            "flow_id": self.flow_id,
+            "provider": self.provider,
+            "status": self.status,
+            "active": matches!(self.status.as_str(), "started" | "waiting_callback" | "exchanging"),
+            "auth_url": self.auth_url,
+            "redirect_mode": self.redirect_mode,
+            "callback_port": self.callback_port,
+            "exchange": self.exchange,
+            "error": self.error,
+            "account_id": self.account_id,
+        })
+    }
+}
+
+impl OAuthFlows {
+    pub(crate) fn status_projection(&self, owner: i64, provider: &str) -> Option<Value> {
+        let mut store = self.inner.lock().ok()?;
+        let flow_id = store
+            .by_owner_provider
+            .get(&(owner, provider.to_owned()))?
+            .clone();
+        let now = now_seconds();
+        let expired = store
+            .by_id
+            .get(&flow_id)
+            .is_some_and(|flow| now - flow.created_at > CODEX_DEVICE_FLOW_TIMEOUT as f64);
+        if expired {
+            store.by_id.remove(&flow_id);
+            store
+                .by_owner_provider
+                .remove(&(owner, provider.to_owned()));
+            return None;
+        }
+        let flow = store.by_id.get(&flow_id)?;
+        matches!(
+            flow.status.as_str(),
+            "started" | "waiting_callback" | "exchanging"
+        )
+        .then(|| flow.public_projection())
+    }
+
+    pub(crate) fn get_flow_for_owner(&self, owner: i64, flow_id: &str) -> Option<Value> {
+        let store = self.inner.lock().ok()?;
+        let flow = store.by_id.get(flow_id)?;
+        (flow.owner_user_id == owner).then(|| flow.public_projection())
+    }
+
+    pub(crate) fn cancel(&self, owner: i64, provider: &str) {
+        if let Ok(mut store) = self.inner.lock() {
+            if let Some(id) = store
+                .by_owner_provider
+                .remove(&(owner, provider.to_owned()))
+            {
+                if let Some(mut flow) = store.by_id.remove(&id) {
+                    if let Some(cancel) = flow.relay_cancel.take() {
+                        let _ = cancel.send(());
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert(&self, flow: ActiveFlow) {
+        if let Ok(mut store) = self.inner.lock() {
+            let key = (flow.owner_user_id, flow.provider.clone());
+            if let Some(prev_id) = store.by_owner_provider.insert(key, flow.flow_id.clone()) {
+                if let Some(mut prev) = store.by_id.remove(&prev_id) {
+                    if let Some(cancel) = prev.relay_cancel.take() {
+                        let _ = cancel.send(());
+                    }
+                }
+            }
+            store.by_id.insert(flow.flow_id.clone(), flow);
+        }
+    }
+}
+
+pub(crate) fn shared_codex_reuse_supported(routes: &NativeRoutes, ctx: &AuthContext) -> bool {
+    super::oauth::can_use_host_oauth_files(routes, ctx)
+        && std::env::var("TOFU_CODEX_SHARED_LOGIN").as_deref() != Ok("0")
+}
+
+fn local_codex_env() -> Option<(Option<String>, String, Option<u32>)> {
+    let home = std::env::var("HOME")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+    let codex_home = std::env::var("CODEX_HOME")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    #[cfg(unix)]
+    let uid = Some(rustix::process::getuid().as_raw());
+    #[cfg(not(unix))]
+    let uid = None;
+    Some((codex_home, home, uid))
+}
+
+fn shared_codex_enabled(config: &Path) -> bool {
+    std::fs::symlink_metadata(config.join("oauth/codex.json.shared-disabled"))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Check if a saved `codex.json` is a shared local reference owned by `owner`.
+pub(crate) fn is_owned_shared_codex_record(record: &Value, owner: i64) -> bool {
+    let reference = &record["codex_shared_reference"];
+    if reference.is_null() {
+        return false;
+    }
+    let checked = codex_shared_validate_reference(reference, Some(owner));
+    checked["ok"] == true
+        && validate_native_codex_source(Some(record), owner, "", None, true).is_ok()
+}
+
+/// Read the active host Codex status (both service-owned `tofu` records and
+/// verified `local_codex` shared references).
+pub(crate) fn read_host_codex_status_sync(config: &Path, owner: i64) -> Option<Value> {
+    let now = now_seconds();
+    // 1. Check for a verified local shared reference first.
+    if shared_codex_enabled(config) {
+        if let Ok(Some(bytes)) = read_codex_login_witness(config) {
+            if let Ok(stored) = serde_json::from_slice::<Value>(&bytes) {
+                let reference = &stored["codex_shared_reference"];
+                if !reference.is_null() {
+                    let checked = codex_shared_validate_reference(reference, Some(owner));
+                    if checked["ok"] == true
+                        && checked["kind"] == "local"
+                        && validate_native_codex_source(Some(&stored), owner, "", None, true)
+                            .is_ok()
+                    {
+                        let account = checked["account"].as_str().unwrap_or("");
+                        let (codex_home, home_dir, uid) = local_codex_env()?;
+                        let snapshot = codex_read_file_login(
+                            account,
+                            codex_home.as_deref(),
+                            &home_dir,
+                            None,
+                            false,
+                            uid,
+                            cfg!(windows),
+                            now,
+                        );
+                        let issue = snapshot["shared_login_issue"].as_str().unwrap_or("");
+                        let mut status = super::oauth_ext::unauthenticated_provider_status("codex");
+                        if issue.is_empty() {
+                            let expire = snapshot["expire"].as_f64().unwrap_or(0.0);
+                            let mut tok = snapshot.as_object().cloned().unwrap_or_default();
+                            tok.insert("credential_source".to_owned(), json!("local_codex"));
+                            let provider_fields = Map::from_iter([
+                                ("logged_in".to_owned(), Value::Bool(true)),
+                                ("expires_at".to_owned(), json!(expire)),
+                            ]);
+                            if let Value::Object(projection) = project_oauth_status(
+                                "codex",
+                                None,
+                                Some(&tok),
+                                &provider_fields,
+                                now,
+                            ) {
+                                if let Some(obj) = status.as_object_mut() {
+                                    obj.extend(projection);
+                                    obj.insert(
+                                        "credential_source".to_owned(),
+                                        json!("local_codex"),
+                                    );
+                                    obj.insert("account_id".to_owned(), json!(account));
+                                }
+                            }
+                            return Some(status);
+                        } else if issue == "codex_access_expired" {
+                            if let Some(obj) = status.as_object_mut() {
+                                obj.insert("authenticated".to_owned(), Value::Bool(false));
+                                obj.insert("logged_in".to_owned(), Value::Bool(false));
+                                obj.insert("access_token_expired".to_owned(), Value::Bool(true));
+                                obj.insert("auth_issue".to_owned(), json!(issue));
+                                obj.insert("credential_source".to_owned(), json!("local_codex"));
+                                obj.insert(
+                                    "email".to_owned(),
+                                    stored.get("email").cloned().unwrap_or(Value::Null),
+                                );
+                                obj.insert(
+                                    "error".to_owned(),
+                                    json!("Local Codex session expired — run `codex login` or sign in here"),
+                                );
+                            }
+                            return Some(status);
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+
+    // 2. Service-owned Codex record (`credential_source: "tofu"`).
+    let (mut stored, proof) = read_owned_codex_record(config, owner, "", Some(owner))?;
+    let expiry = codex_snapshot_expiry(&stored, &proof)?;
+    if expiry <= 0.0 {
+        return None;
+    }
+    let stored_obj = stored.as_object_mut()?;
+    stored_obj.insert("expire".to_owned(), json!(expiry));
+    let provider_fields = Map::from_iter([
+        ("logged_in".to_owned(), Value::Bool(true)),
+        ("expires_at".to_owned(), json!(expiry)),
+    ]);
+    let mut status = super::oauth_ext::unauthenticated_provider_status("codex");
+    let Value::Object(projection) =
+        project_oauth_status("codex", None, Some(stored_obj), &provider_fields, now)
+    else {
+        return None;
+    };
+    status.as_object_mut()?.extend(projection);
+    Some(status)
+}
+
+/// Returns true if the owner currently has a usable (valid or refreshable) Codex login.
+pub(crate) fn host_codex_is_usable_sync(config: &Path, owner: i64) -> bool {
+    let Some(status) = read_host_codex_status_sync(config, owner) else {
+        return false;
+    };
+    if status["refresh_invalidated"] == true {
+        return false;
+    }
+    if status["authenticated"] == true {
+        return true;
+    }
+    false
+}
+
+/// Inspect the owner's `model_routing` document and return `(provider_ready, model_ids)`
+/// for an OAuth subscription provider (`codex` -> `oauth_codex`, `claude` -> `oauth_claude`).
+pub(crate) fn routing_provider_readiness(
+    document: &Map<String, Value>,
+    provider: &str,
+) -> (bool, Vec<String>) {
+    let provider_id = match provider {
+        "codex" => "oauth_codex",
+        "claude" => "oauth_claude",
+        "kimi" => "oauth_kimi",
+        _ => return (false, Vec::new()),
+    };
+    let access_ids: HashSet<&str> = document
+        .get("provider_accesses")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter(|a| {
+            a.get("provider_id").and_then(Value::as_str) == Some(provider_id)
+                && a.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+        })
+        .filter_map(|a| a.get("provider_access_id").and_then(Value::as_str))
+        .collect();
+    if access_ids.is_empty() {
+        return (false, Vec::new());
+    }
+    let supplied_offerings: HashSet<&str> = document
+        .get("deployments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.get("offering_id").and_then(Value::as_str))
+        .collect();
+    let mut model_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for offering in document
+        .get("offerings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+    {
+        let Some(aid) = offering.get("provider_access_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !access_ids.contains(aid) {
+            continue;
+        }
+        if offering.get("enabled").and_then(Value::as_bool) == Some(false)
+            || offering.get("stale").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let Some(oid) = offering.get("offering_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !supplied_offerings.contains(oid) {
+            continue;
+        }
+        let mid = offering
+            .get("model")
+            .and_then(|m| m.get("model_id"))
+            .and_then(Value::as_str)
+            .or_else(|| offering.get("pending_model_id").and_then(Value::as_str))
+            .unwrap_or("")
+            .trim();
+        if !mid.is_empty() && seen.insert(mid.to_owned()) {
+            model_ids.push(mid.to_owned());
+        }
+    }
+    (!model_ids.is_empty(), model_ids)
+}
+
+/// Start a browser OAuth PKCE flow and bind its loopback callback relay when available.
+pub(crate) async fn start_browser_login(
+    routes: &NativeRoutes,
+    owner: i64,
+    provider: &str,
+    requested_mode: Option<&str>,
+    account_id: Option<String>,
+    reauth: bool,
+) -> Result<Value, (StatusCode, Value)> {
+    let want_manual = requested_mode == Some("manual");
+    let built = match provider {
+        "codex" => codex_build_auth_url(),
+        "claude" => claude_build_auth_url(!want_manual),
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({"ok": false, "error": "provider must be codex or claude"}),
+            ))
+        }
+    }
+    .map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"ok": false, "error": err.message()}),
+        )
+    })?;
+
+    let flow_id = random_hex(16).unwrap_or_else(|_| format!("{:032x}", now_seconds() as u128));
+    let state = built["state"].as_str().unwrap_or("").to_owned();
+    let code_verifier = built["pkce"]["code_verifier"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let auth_url = built["auth_url"].as_str().unwrap_or("").to_owned();
+    let callback_port =
+        built["callback_port"]
+            .as_u64()
+            .map(|p| p as u16)
+            .unwrap_or(if provider == "claude" {
+                CLAUDE_CALLBACK_PORT
+            } else {
+                CODEX_CALLBACK_PORT
+            });
+    let redirect_uri = built["redirect_uri"]
+        .as_str()
+        .or_else(|| built["exchange"]["redirect_uri"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let exchange = built["exchange"].clone();
+
+    let (redirect_mode, relay_cancel) = if want_manual {
+        ("manual".to_owned(), None)
+    } else {
+        match spawn_loopback_relay(callback_port, provider.to_owned(), state.clone()).await {
+            Some(cancel) => ("relay".to_owned(), Some(cancel)),
+            None => ("manual".to_owned(), None),
+        }
+    };
+
+    // If Claude requested loopback relay but binding port 54545 failed, rebuild
+    // with the console callback URL so manual copy/paste always works.
+    let (auth_url, state, code_verifier, redirect_uri, exchange) =
+        if provider == "claude" && redirect_mode == "manual" && !want_manual {
+            if let Ok(manual_built) = claude_build_auth_url(false) {
+                (
+                    manual_built["auth_url"].as_str().unwrap_or("").to_owned(),
+                    manual_built["state"].as_str().unwrap_or("").to_owned(),
+                    manual_built["pkce"]["code_verifier"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned(),
+                    manual_built["redirect_uri"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned(),
+                    manual_built["exchange"].clone(),
+                )
+            } else {
+                (auth_url, state, code_verifier, redirect_uri, exchange)
+            }
+        } else {
+            (auth_url, state, code_verifier, redirect_uri, exchange)
+        };
+
+    let flow = ActiveFlow {
+        flow_id: flow_id.clone(),
+        owner_user_id: owner,
+        provider: provider.to_owned(),
+        state: state.clone(),
+        code_verifier,
+        redirect_uri: redirect_uri.clone(),
+        callback_port,
+        redirect_mode: redirect_mode.clone(),
+        auth_url: auth_url.clone(),
+        exchange: exchange.clone(),
+        created_at: now_seconds(),
+        status: "waiting_callback".to_owned(),
+        error: None,
+        account_id,
+        reauth,
+        relay_cancel,
+    };
+    routes.oauth_flows.insert(flow);
+
+    Ok(json!({
+        "ok": true,
+        "status": "started",
+        "flow_id": flow_id,
+        "provider": provider,
+        "state": state,
+        "auth_url": auth_url,
+        "authorize_url": auth_url,
+        "callback_port": callback_port,
+        "redirect_mode": redirect_mode,
+        "redirect_uri": redirect_uri,
+        "exchange": exchange,
+    }))
+}
+
+async fn spawn_loopback_relay(
+    port: u16,
+    provider: String,
+    expected_state: String,
+) -> Option<oneshot::Sender<()>> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.ok()?;
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let lifetime = Duration::from_secs(CODEX_DEVICE_FLOW_TIMEOUT as u64);
+        let _ = tokio::time::timeout(lifetime, async {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else { break };
+                        let mut buf = [0u8; 8192];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 { continue; }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let req_path = req
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if req_path.starts_with("/favicon") {
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                            continue;
+                        }
+                        let rendered = render_relay_html(&provider, req_path, &expected_state);
+                        let html = rendered["html"].as_str().unwrap_or("");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                        if rendered["outcome"] == "ok" {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+    });
+    Some(cancel_tx)
+}
+
+/// Reuse the host's local `~/.codex/auth.json` login without copying borrowed tokens.
+pub(crate) async fn reuse_local_codex_login(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant_id: &str,
+    ctx: &AuthContext,
+) -> Result<Value, (StatusCode, Value)> {
+    if !shared_codex_reuse_supported(routes, ctx) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({
+                "ok": false,
+                "status": "error",
+                "auth_issue": "codex_shared_unavailable",
+                "error": "Shared local Codex login is not enabled on this host.",
+            }),
+        ));
+    }
+    let config = routes.config_dir();
+    if !shared_codex_enabled(&config) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({
+                "ok": false,
+                "status": "error",
+                "auth_issue": "codex_shared_unavailable",
+                "error": "Shared local Codex login is disabled.",
+            }),
+        ));
+    }
+    let Some((codex_home, home_dir, uid)) = local_codex_env() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({
+                "ok": false,
+                "status": "error",
+                "auth_issue": "codex_not_signed_in",
+                "error": "Local Codex home directory is unavailable.",
+            }),
+        ));
+    };
+    let now = now_seconds();
+    let snapshot = tokio::task::spawn_blocking(move || {
+        codex_read_file_login(
+            "",
+            codex_home.as_deref(),
+            &home_dir,
+            None,
+            false,
+            uid,
+            cfg!(windows),
+            now,
+        )
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"ok": false, "status": "error", "auth_issue": "codex_credentials_unreadable"}),
+        )
+    })?;
+
+    let issue = snapshot["shared_login_issue"].as_str().unwrap_or("");
+    if !issue.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({
+                "ok": false,
+                "status": "error",
+                "auth_issue": issue,
+                "error": format!("Local Codex login unavailable: {issue}"),
+            }),
+        ));
+    }
+
+    let account_id = snapshot["account_id"].as_str().unwrap_or("").to_owned();
+    let email = snapshot["email"].as_str().unwrap_or("").to_owned();
+    let plan_type = snapshot["plan_type"].as_str().unwrap_or("").to_owned();
+    let expire = snapshot["expire"].as_f64().unwrap_or(0.0);
+
+    let reference_record = json!({
+        "type": "codex",
+        "owner_user_id": owner,
+        "tenant_id": "",
+        "account_id": account_id,
+        "email": email,
+        "plan_type": plan_type,
+        "credential_source": "local_codex",
+        "codex_shared_reference": {
+            "kind": "local",
+            "owner_user_id": owner,
+            "tenant_id": "",
+            "account_id": account_id,
+        },
+    });
+    let write_config = config.clone();
+    let write_record = reference_record.clone();
+    tokio::task::spawn_blocking(move || {
+        let directory = write_config.join("oauth");
+        std::fs::create_dir_all(&directory).ok()?;
+        let _refresh = oauth_codex_store::lock_file(&directory.join("codex.json.refresh.lock"))?;
+        let _record = oauth_codex_store::lock_file(&directory.join("codex.json.lock"))?;
+        oauth_codex_store::write_shared_reference(&directory, &write_record, now)
+    })
+    .await
+    .ok()
+    .flatten()
+    .ok_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({
+                "ok": false,
+                "status": "error",
+                "auth_issue": "codex_credentials_unreadable",
+                "error": "Could not persist local Codex login reference.",
+            }),
+        )
+    })?;
+
+    // Cancel any in-flight device or browser login now that shared login is bound.
+    routes.oauth_device.cancel();
+    routes.oauth_flows.cancel(owner, "codex");
+
+    // Delete any stale owned `oauth_token:codex` secret so host status reads the shared reference.
+    delete_legacy_oauth_secret(routes, owner, tenant_id, "codex").await;
+
+    let (provider_ready, model_ids) = sync_oauth_provider_in_routing(
+        routes,
+        owner,
+        tenant_id,
+        "codex",
+        &snapshot,
+        "local_codex",
+        "local_cli",
+        None,
+        false,
+    )
+    .await;
+
+    Ok(json!({
+        "ok": true,
+        "status": "success",
+        "authenticated": true,
+        "logged_in": true,
+        "provider": "codex",
+        "credential_source": "local_codex",
+        "email": email,
+        "account_id": account_id,
+        "expire": expire,
+        "expires_at": expire,
+        "provider_ready": provider_ready,
+        "model_count": model_ids.len(),
+        "model_ids": model_ids,
+        "shared_login_reuse_supported": true,
+    }))
+}
+
+/// Complete an OAuth authorization callback by exchanging the code for tokens
+/// and persisting both the host token record and owner `model_routing` supply.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn complete_callback(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant_id: &str,
+    ctx: &AuthContext,
+    provider_hint: &str,
+    raw_code: &str,
+    raw_state: &str,
+    manual: bool,
+    flow_id_hint: Option<&str>,
+) -> Result<Value, (StatusCode, Value)> {
+    let parsed_input = parse_callback_input(raw_code);
+    if let Some(err) = parsed_input["error"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let desc = parsed_input["error_description"].as_str().unwrap_or(err);
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({"ok": false, "status": "error", "error": format!("{err}: {desc}")}),
+        ));
+    }
+    let code = parsed_input["code"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let state = if !raw_state.trim().is_empty() {
+        raw_state.trim().to_owned()
+    } else {
+        parsed_input["state"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    };
+
+    // Locate the matching active flow by flow_id, state, or (owner, provider).
+    let (flow_id, provider, flow_map, account_id, reauth) = {
+        let mut store = routes.oauth_flows.inner.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"ok": false, "error": "OAuth flow lock poisoned"}),
+            )
+        })?;
+        let located_id = flow_id_hint
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                if !state.is_empty() {
+                    store
+                        .by_id
+                        .values()
+                        .find(|f| f.owner_user_id == owner && f.state == state)
+                        .map(|f| f.flow_id.clone())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if !provider_hint.is_empty() {
+                    store
+                        .by_owner_provider
+                        .get(&(owner, provider_hint.to_owned()))
+                        .cloned()
+                } else {
+                    None
+                }
+            });
+        let Some(fid) = located_id else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "ok": false,
+                    "status": "error",
+                    "error": "No active OAuth flow found. Please start a new login first.",
+                }),
+            ));
+        };
+        let Some(flow) = store.by_id.get_mut(&fid) else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "ok": false,
+                    "status": "error",
+                    "error": "No active OAuth flow found. Please start a new login first.",
+                }),
+            ));
+        };
+        if flow.owner_user_id != owner {
+            return Err((
+                StatusCode::FORBIDDEN,
+                json!({"ok": false, "status": "error", "error": "OAuth state owner mismatch"}),
+            ));
+        }
+        let map = flow.as_validation_map();
+        let validation = validate_callback_exchange(Some(&map), &code, &state, owner, manual);
+        if validation["ok"] != true {
+            let err_msg = validation["error"]
+                .as_str()
+                .unwrap_or("Invalid OAuth callback")
+                .to_owned();
+            if validation["mark_error"] == true {
+                flow.status = "error".to_owned();
+                flow.error = Some(err_msg.clone());
+            }
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({"ok": false, "status": "error", "error": err_msg}),
+            ));
+        }
+        flow.status = "exchanging".to_owned();
+        if let Some(cancel) = flow.relay_cancel.take() {
+            let _ = cancel.send(());
+        }
+        (
+            fid,
+            flow.provider.clone(),
+            map,
+            flow.account_id.clone(),
+            flow.reauth,
+        )
+    };
+
+    let code_verifier = flow_map["pkce"]["code_verifier"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let redirect_uri = flow_map["redirect_uri"].as_str().unwrap_or("").to_owned();
+    let resolved_state = if state.is_empty() {
+        flow_map["state"].as_str().unwrap_or("").to_owned()
+    } else {
+        state
+    };
+
+    let Some(execution) = routes.task_execution().cloned() else {
+        routes.oauth_flows.cancel(owner, &provider);
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "ok": false,
+                "status": "error",
+                "status_code": 0,
+                "error": "Outbound subscription exchange transport is unavailable.",
+            }),
+        ));
+    };
+
+    let request = match provider.as_str() {
+        "codex" => {
+            let form = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("grant_type", "authorization_code")
+                .append_pair("code", &code)
+                .append_pair("redirect_uri", &redirect_uri)
+                .append_pair("client_id", CODEX_CLIENT_ID)
+                .append_pair("code_verifier", &code_verifier)
+                .finish()
+                .into_bytes();
+            OAuthTokenExchangeRequest::CodexForm { form }
+        }
+        "claude" => {
+            let body = serde_json::to_vec(&json!({
+                "grant_type": "authorization_code",
+                "code": code,
+                "state": resolved_state,
+                "client_id": CLAUDE_CLIENT_ID,
+                "redirect_uri": redirect_uri,
+                "code_verifier": code_verifier,
+            }))
+            .unwrap_or_default();
+            OAuthTokenExchangeRequest::ClaudeJson { body }
+        }
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({"ok": false, "error": "Unsupported OAuth provider"}),
+            ))
+        }
+    };
+
+    let exchange_result = execution.oauth_token_exchange(owner, request).await;
+    let (http_status, data) = match exchange_result {
+        Ok(pair) => pair,
+        Err(status) => {
+            if let Ok(mut store) = routes.oauth_flows.inner.lock() {
+                if let Some(f) = store.by_id.get_mut(&flow_id) {
+                    f.status = "error".to_owned();
+                    f.error = Some(format!("Token exchange network error ({status})"));
+                }
+            }
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                json!({
+                    "ok": false,
+                    "status": "error",
+                    "status_code": 0,
+                    "error": explain_exchange_failure(0, "", &provider),
+                }),
+            ));
+        }
+    };
+
+    if !http_status.is_success() {
+        let code_i64 = i64::from(http_status.as_u16());
+        let msg = explain_exchange_failure(code_i64, &data.to_string(), &provider);
+        if let Ok(mut store) = routes.oauth_flows.inner.lock() {
+            if let Some(f) = store.by_id.get_mut(&flow_id) {
+                f.status = "error".to_owned();
+                f.error = Some(msg.clone());
+            }
+        }
+        let resp_status = if http_status == StatusCode::FORBIDDEN {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        return Err((
+            resp_status,
+            json!({
+                "ok": false,
+                "status": "error",
+                "status_code": http_status.as_u16(),
+                "error": msg,
+            }),
+        ));
+    }
+
+    let persisted = persist_exchanged_token(
+        routes,
+        owner,
+        tenant_id,
+        ctx,
+        &provider,
+        &data,
+        false,
+        i64::from(http_status.as_u16()),
+        account_id.as_deref(),
+        reauth,
+    )
+    .await?;
+
+    if let Ok(mut store) = routes.oauth_flows.inner.lock() {
+        if let Some(f) = store.by_id.get_mut(&flow_id) {
+            f.status = "success".to_owned();
+            f.error = None;
+        }
+    }
+    Ok(persisted)
+}
+
+/// Normalize, persist, and provision a token response from either server-side
+/// code exchange or browser-side token relay (`/api/oauth/store-token`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn persist_exchanged_token(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant_id: &str,
+    ctx: &AuthContext,
+    provider: &str,
+    raw_token_payload: &Value,
+    from_browser: bool,
+    status_code: i64,
+    account_id_override: Option<&str>,
+    reauth: bool,
+) -> Result<Value, (StatusCode, Value)> {
+    let now = now_seconds();
+    let mut record = match provider {
+        "codex" => build_codex_token_data(raw_token_payload, now, from_browser, status_code),
+        "claude" => build_claude_token_data(raw_token_payload, now, from_browser, status_code),
+        _ => {
+            let access = raw_token_payload
+                .get("access_token")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if access.is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    json!({"ok": false, "error": "access_token is required"}),
+                ));
+            }
+            Ok(json!({
+                "type": provider,
+                "provider": provider,
+                "access_token": access,
+                "refresh_token": raw_token_payload.get("refresh_token").and_then(Value::as_str).unwrap_or(""),
+                "expire": now + 3600.0,
+            }))
+        }
+    }
+    .map_err(|err| {
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"ok": false, "status": "error", "error": err.message()}),
+        )
+    })?;
+
+    record["owner_user_id"] = json!(owner);
+    record["credential_source"] = json!("tofu");
+
+    // 1. Persist to personal host token file when allowed (e.g. `data/config/oauth/codex.json`).
+    if super::oauth::can_use_host_oauth_files(routes, ctx) {
+        let config = routes.config_dir();
+        let prov = provider.to_owned();
+        let rec = record.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let directory = config.join("oauth");
+            std::fs::create_dir_all(&directory).ok()?;
+            let _refresh =
+                oauth_codex_store::lock_file(&directory.join(format!("{prov}.json.refresh.lock")))?;
+            let _record =
+                oauth_codex_store::lock_file(&directory.join(format!("{prov}.json.lock")))?;
+            oauth_codex_store::write_provider_record(&directory, &prov, &rec, now)
+        })
+        .await;
+    }
+
+    // 2. Persist legacy `oauth_token:<provider>` secret in `model_routing.secret.put`.
+    let legacy_ref = super::oauth_ext::oauth_token_secret_reference(provider);
+    if let Err(msg) = seal_and_put_secret(routes, owner, tenant_id, &legacy_ref, &record).await {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"ok": false, "error": msg}),
+        ));
+    }
+
+    // 3. Provision/update the `oauth_<provider>` supply & credential in `model_routing`.
+    let (provider_ready, model_ids) = sync_oauth_provider_in_routing(
+        routes,
+        owner,
+        tenant_id,
+        provider,
+        &record,
+        "tofu",
+        "browser",
+        account_id_override,
+        reauth,
+    )
+    .await;
+
+    let email = record["email"].as_str().unwrap_or("");
+    let expire = record["expire"].as_f64().unwrap_or(0.0);
+    Ok(json!({
+        "ok": true,
+        "stored": true,
+        "status": "success",
+        "authenticated": true,
+        "logged_in": true,
+        "provider": provider,
+        "credential_source": "tofu",
+        "email": if email.is_empty() { Value::Null } else { json!(email) },
+        "account_id": record.get("account_id").cloned().unwrap_or(Value::Null),
+        "expire": expire,
+        "expires_at": expire,
+        "provider_ready": provider_ready,
+        "model_count": model_ids.len(),
+        "model_ids": model_ids,
+    }))
+}
+
+async fn seal_and_put_secret_with_store(
+    store: &RouteStore,
+    config_dir: &Path,
+    owner: i64,
+    tenant_id: &str,
+    secret_ref: &str,
+    secret_doc: &Value,
+) -> Result<(), String> {
+    let payload_text = secret_doc.to_string();
+    let hint_src = secret_doc
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| secret_doc.get("account_id").and_then(Value::as_str))
+        .unwrap_or("oauth");
+    let key_hint = super::fernet::secret_hint(hint_src);
+    let config_dir_owned = config_dir.to_path_buf();
+    let seal_ref = secret_ref.to_owned();
+    let ciphertext = tokio::task::spawn_blocking(move || {
+        super::fernet::seal_bound_secret(
+            &config_dir_owned,
+            &payload_text,
+            super::providers::MODEL_ROUTING_SECRET_PURPOSE,
+            owner,
+            &seal_ref,
+        )
+    })
+    .await
+    .map_err(|_| "Could not encrypt OAuth token".to_owned())?
+    .map_err(|_| "Could not encrypt OAuth token".to_owned())?;
+
+    let mut put = model_routing_boundary(owner, tenant_id);
+    put.insert("secret_reference".to_owned(), json!(secret_ref));
+    put.insert("ciphertext".to_owned(), json!(ciphertext));
+    put.insert("key_hint".to_owned(), json!(key_hint));
+    put.insert("updated_at".to_owned(), json!(now_seconds()));
+    let suffix = random_hex(12).unwrap_or_else(|_| "0".to_owned());
+    store
+        .command(
+            "model_routing.secret.put",
+            put,
+            Some(format!("oauth.token.put:{owner}:{secret_ref}:{suffix}")),
+        )
+        .await
+        .map_err(|err| err.message)?;
+    super::fernet::mark_model_routing_secrets_changed(config_dir, owner);
+    Ok(())
+}
+
+async fn seal_and_put_secret(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant_id: &str,
+    secret_ref: &str,
+    secret_doc: &Value,
+) -> Result<(), String> {
+    seal_and_put_secret_with_store(
+        &routes.store,
+        &routes.config_dir(),
+        owner,
+        tenant_id,
+        secret_ref,
+        secret_doc,
+    )
+    .await
+}
+
+pub(crate) async fn delete_legacy_oauth_secret(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant_id: &str,
+    provider: &str,
+) {
+    let secret_ref = super::oauth_ext::oauth_token_secret_reference(provider);
+    let mut del = model_routing_boundary(owner, tenant_id);
+    del.insert("secret_reference".to_owned(), json!(secret_ref));
+    let suffix = random_hex(12).unwrap_or_else(|_| "0".to_owned());
+    let _ = routes
+        .command(
+            "model_routing.secret.delete",
+            del,
+            Some(format!("oauth.token.delete:{owner}:{provider}:{suffix}")),
+        )
+        .await;
+    super::fernet::mark_model_routing_secrets_changed(&routes.config_dir(), owner);
+}
+
+/// Ensure `oauth_<provider>` has an enabled provider, connection, credential with
+/// a sealed OAuth envelope (or `local_codex` marker), offerings/deployments, and
+/// `subscription_accounts` row in the owner's `model_routing` document.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sync_oauth_provider_in_routing(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant_id: &str,
+    provider: &str,
+    token_data: &Value,
+    credential_source: &str,
+    account_method: &str,
+    account_id_override: Option<&str>,
+    reauth: bool,
+) -> (bool, Vec<String>) {
+    sync_oauth_provider_with_store(
+        &routes.store,
+        &routes.config_dir(),
+        routes.push_hub.as_deref(),
+        owner,
+        tenant_id,
+        provider,
+        token_data,
+        credential_source,
+        account_method,
+        account_id_override,
+        reauth,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sync_oauth_provider_with_store(
+    store: &RouteStore,
+    config_dir: &Path,
+    push_hub: Option<&PushHub>,
+    owner: i64,
+    tenant_id: &str,
+    provider: &str,
+    token_data: &Value,
+    credential_source: &str,
+    account_method: &str,
+    account_id_override: Option<&str>,
+    reauth: bool,
+) -> (bool, Vec<String>) {
+    if !matches!(provider, "codex" | "claude") {
+        return (false, Vec::new());
+    }
+    let provider_id = if provider == "codex" {
+        "oauth_codex"
+    } else {
+        "oauth_claude"
+    };
+    let boundary = model_routing_boundary(owner, tenant_id);
+    let Ok(stored) = store.query("model_routing.get", boundary.clone()).await else {
+        return (false, Vec::new());
+    };
+    let (revision, mut doc) = if stored.is_null() {
+        (0, empty_model_routing_document(0))
+    } else if let Some((rev, map)) = validate_stored_document(&stored) {
+        (rev, Value::Object(map.clone()))
+    } else {
+        return (false, Vec::new());
+    };
+
+    let Some(doc_obj) = doc.as_object_mut() else {
+        return (false, Vec::new());
+    };
+    for key in [
+        "creators",
+        "models",
+        "providers",
+        "provider_accesses",
+        "connections",
+        "credentials",
+        "offerings",
+        "deployments",
+    ] {
+        if !doc_obj.get(key).is_some_and(Value::is_array) {
+            doc_obj.insert(key.to_owned(), json!([]));
+        }
+    }
+
+    let specs = managed_specs_json();
+    let spec = &specs[provider];
+    let provider_name = spec["name"].as_str().unwrap_or(provider_id);
+    let base_url = spec["base_url"].as_str().unwrap_or("");
+    let protocol = if provider == "codex" {
+        "openai_responses"
+    } else {
+        "anthropic"
+    };
+    let thinking_format = spec["thinking_format"].as_str().unwrap_or("");
+    let creator_id = if provider == "codex" {
+        "openai"
+    } else {
+        "anthropic"
+    };
+    let creator_name = if provider == "codex" {
+        "OpenAI"
+    } else {
+        "Anthropic"
+    };
+
+    // 1. Ensure creator exists.
+    if let Some(creators) = doc_obj.get_mut("creators").and_then(Value::as_array_mut) {
+        if !creators
+            .iter()
+            .any(|c| c.get("creator_id").and_then(Value::as_str) == Some(creator_id))
+        {
+            creators.push(json!({"creator_id": creator_id, "name": creator_name}));
+        }
+    }
+
+    // 2. Ensure provider exists.
+    if let Some(providers) = doc_obj.get_mut("providers").and_then(Value::as_array_mut) {
+        if !providers
+            .iter()
+            .any(|p| p.get("provider_id").and_then(Value::as_str) == Some(provider_id))
+        {
+            providers.push(json!({
+                "provider_id": provider_id,
+                "name": provider_name,
+                "scope": "owner",
+                "brand": creator_id,
+            }));
+        }
+    }
+
+    // 3. Ensure provider_access exists and is enabled.
+    let access_id = {
+        let accesses = doc_obj
+            .get_mut("provider_accesses")
+            .and_then(Value::as_array_mut)
+            .expect("provider_accesses array");
+        if let Some(existing) = accesses
+            .iter_mut()
+            .find(|a| a.get("provider_id").and_then(Value::as_str) == Some(provider_id))
+        {
+            existing["enabled"] = json!(true);
+            existing["provider_access_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned()
+        } else {
+            let aid = format!("access_{provider_id}");
+            accesses.push(json!({
+                "provider_access_id": aid,
+                "provider_id": provider_id,
+                "enabled": true,
+                "display_name": provider_name,
+                "quota_policy": {},
+            }));
+            aid
+        }
+    };
+
+    // 4. Ensure connection exists, is enabled, and Codex carries `responses_profile: "codex"`.
+    let connection_id = {
+        let conns = doc_obj
+            .get_mut("connections")
+            .and_then(Value::as_array_mut)
+            .expect("connections array");
+        if let Some(existing) = conns
+            .iter_mut()
+            .find(|c| c.get("provider_access_id").and_then(Value::as_str) == Some(&access_id))
+        {
+            existing["enabled"] = json!(true);
+            if provider == "codex" {
+                existing["responses_profile"] = json!("codex");
+                if existing.get("inference_profile").is_none()
+                    || !existing["inference_profile"].is_object()
+                {
+                    existing["inference_profile"] = json!({
+                        "reasoning": {"wire_format": "reasoning_effort"},
+                        "responses": {"feature_profile": "codex"},
+                        "source": "configured",
+                    });
+                } else if let Some(ip) = existing
+                    .get_mut("inference_profile")
+                    .and_then(Value::as_object_mut)
+                {
+                    ip.insert("responses".to_owned(), json!({"feature_profile": "codex"}));
+                }
+            }
+            existing["connection_id"].as_str().unwrap_or("").to_owned()
+        } else {
+            let cid = format!("conn_{provider_id}");
+            let mut conn = json!({
+                "connection_id": cid,
+                "provider_access_id": access_id,
+                "base_url": base_url,
+                "protocol": protocol,
+                "enabled": true,
+                "priority": 100,
+                "extra_headers": {},
+                "thinking_format": thinking_format,
+            });
+            if provider == "codex" {
+                conn["responses_profile"] = json!("codex");
+                conn["inference_profile"] = json!({
+                    "reasoning": {"wire_format": "reasoning_effort"},
+                    "responses": {"feature_profile": "codex"},
+                    "source": "configured",
+                });
+            }
+            conns.push(conn);
+            cid
+        }
+    };
+
+    // 5. Ensure offerings/deployments exist when this provider has none yet.
+    let existing_offerings_count = doc_obj["offerings"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|o| {
+                    o.get("provider_access_id").and_then(Value::as_str) == Some(&access_id)
+                        && o.get("enabled").and_then(Value::as_bool) != Some(false)
+                        && o.get("stale").and_then(Value::as_bool) != Some(true)
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    if existing_offerings_count == 0 {
+        let model_list: Vec<(String, Vec<String>)> = if provider == "codex" {
+            let plan = token_data["plan_type"].as_str().unwrap_or("pro");
+            codex_tier_models(plan)
+                .into_iter()
+                .map(|m| {
+                    (
+                        m.to_owned(),
+                        vec![
+                            "text".to_owned(),
+                            "vision".to_owned(),
+                            "thinking".to_owned(),
+                        ],
+                    )
+                })
+                .collect()
+        } else {
+            spec["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| {
+                    let id = m.get("model_id")?.as_str()?.to_owned();
+                    let caps = m
+                        .get("capabilities")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_else(|| vec!["text".to_owned()]);
+                    Some((id, caps))
+                })
+                .collect()
+        };
+        for (idx, (mid, caps)) in model_list.into_iter().enumerate() {
+            if let Some(models) = doc_obj.get_mut("models").and_then(Value::as_array_mut) {
+                if !models.iter().any(|m| {
+                    m.get("creator_id").and_then(Value::as_str) == Some(creator_id)
+                        && m.get("model_id").and_then(Value::as_str) == Some(mid.as_str())
+                }) {
+                    models.push(json!({
+                        "creator_id": creator_id,
+                        "model_id": mid,
+                        "display_name": mid,
+                        "capabilities": caps,
+                        "context_window": 200_000,
+                        "quality_rank": 1.0,
+                        "registration_state": "ready",
+                    }));
+                }
+            }
+            let offering_id = format!("off_{provider_id}_{idx}");
+            let deployment_id = format!("dep_{provider_id}_{idx}");
+            doc_obj["offerings"].as_array_mut().unwrap().push(json!({
+                "offering_id": offering_id,
+                "provider_access_id": access_id,
+                "identity_state": "confirmed",
+                "model": {"creator_id": creator_id, "model_id": mid},
+                "enabled": true,
+                "stale": false,
+                "capabilities": caps,
+                "context_window": 200_000,
+                "priority": 100,
+            }));
+            doc_obj["deployments"].as_array_mut().unwrap().push(json!({
+                "deployment_id": deployment_id,
+                "offering_id": offering_id,
+                "connection_id": connection_id,
+                "wire_model_id": mid,
+                "identity_confidence": "high",
+                "probe_status": "unprobed",
+                "priority": 100,
+            }));
+        }
+    }
+
+    // 6. Gather all model grants on this provider access so the OAuth credential authorizes them.
+    let mut model_grants: Vec<Value> = Vec::new();
+    let mut seen_grants: HashSet<(String, String)> = HashSet::new();
+    for off in doc_obj["offerings"].as_array().into_iter().flatten() {
+        if off.get("provider_access_id").and_then(Value::as_str) != Some(&access_id) {
+            continue;
+        }
+        if let (Some(cid), Some(mid)) = (
+            off.get("model")
+                .and_then(|m| m.get("creator_id"))
+                .and_then(Value::as_str),
+            off.get("model")
+                .and_then(|m| m.get("model_id"))
+                .and_then(Value::as_str),
+        ) {
+            if seen_grants.insert((cid.to_owned(), mid.to_owned())) {
+                model_grants.push(json!({"creator_id": cid, "model_id": mid}));
+            }
+        }
+    }
+
+    // 7. Ensure credential exists and seal the OAuth token envelope into its `secret_reference`.
+    let secret_ref = {
+        let creds = doc_obj
+            .get_mut("credentials")
+            .and_then(Value::as_array_mut)
+            .expect("credentials array");
+        if let Some(existing) = creds.iter_mut().find(|c| {
+            c.get("provider_access_id").and_then(Value::as_str) == Some(&access_id)
+                && c.get("kind").and_then(Value::as_str) == Some("oauth")
+        }) {
+            existing["enabled"] = json!(true);
+            let existing_ref = existing
+                .get("secret_reference")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    format!(
+                        "mrs_{}",
+                        random_hex(12).unwrap_or_else(|_| format!("{provider_id}01"))
+                    )
+                });
+            existing["secret_reference"] = json!(existing_ref);
+            if let Some(auth) = existing
+                .get_mut("authorization")
+                .and_then(Value::as_object_mut)
+            {
+                let cids = auth
+                    .entry("connection_ids")
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut();
+                if let Some(cids) = cids {
+                    if !cids.iter().any(|v| v.as_str() == Some(&connection_id)) {
+                        cids.push(json!(connection_id));
+                    }
+                }
+                let models_arr = auth
+                    .entry("models")
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut();
+                if let Some(models_arr) = models_arr {
+                    if models_arr.is_empty() && !model_grants.is_empty() {
+                        *models_arr = model_grants.clone();
+                    }
+                }
+            }
+            existing_ref
+        } else {
+            let new_ref = format!(
+                "mrs_{}",
+                random_hex(12).unwrap_or_else(|_| format!("{provider_id}01"))
+            );
+            let cred_id = format!(
+                "cred_{}",
+                random_hex(12).unwrap_or_else(|_| format!("{provider_id}01"))
+            );
+            creds.push(json!({
+                "credential_id": cred_id,
+                "provider_access_id": access_id,
+                "kind": "oauth",
+                "secret_reference": new_ref,
+                "key_hint": "oauth",
+                "enabled": true,
+                "authorization": {
+                    "connection_ids": [connection_id],
+                    "models": model_grants,
+                },
+                "quota_policy": {},
+            }));
+            new_ref
+        }
+    };
+
+    let envelope = if credential_source == "local_codex" {
+        // Never duplicate borrowed tokens into storage; engine resolves live from `~/.codex/auth.json`.
+        json!({
+            "format": "tofu.credential-secret/v1",
+            "oauth": provider,
+            "type": provider,
+            "credential_source": "local_codex",
+            "account_id": token_data.get("account_id").cloned().unwrap_or(json!("")),
+            "email": token_data.get("email").cloned().unwrap_or(json!("")),
+        })
+    } else {
+        json!({
+            "format": "tofu.credential-secret/v1",
+            "oauth": provider,
+            "type": provider,
+            "credential_source": credential_source,
+            "access_token": token_data.get("access_token").cloned().unwrap_or(json!("")),
+            "refresh_token": token_data.get("refresh_token").cloned().unwrap_or(json!("")),
+            "account_id": token_data.get("account_id").cloned().unwrap_or(json!("")),
+            "email": token_data.get("email").cloned().unwrap_or(json!("")),
+            "expire": token_data.get("expire").cloned().unwrap_or(json!(0.0)),
+        })
+    };
+    let _ =
+        seal_and_put_secret_with_store(store, config_dir, owner, tenant_id, &secret_ref, &envelope)
+            .await;
+
+    // 8. Record/update `subscription_accounts` row when a verified subject is available.
+    //    `tofu-db` enforces strict invariants on `subscription_accounts`:
+    //    - `method == "local_cli"` must have empty `secret_reference` and `credential_id`.
+    //    - `method` in `{"browser", "device"}` must carry an `oauth_*` `secret_reference`
+    //      that already exists in `model_routing.secret`.
+    let subject = token_data
+        .get("account_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            token_data
+                .get("email")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+    if !subject.is_empty() {
+        let existing_rows: Vec<Value> = doc_obj
+            .get(ACCOUNT_FIELD)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if credential_source == "local_codex" || account_method == "local_cli" {
+            let verified_at = token_data
+                .get("expire")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or_else(now_seconds);
+            if let Ok(bound) =
+                accounts_bind_local_cli(&existing_rows, provider, subject, verified_at)
+            {
+                if let Some(updated_rows) = bound.get("rows").and_then(Value::as_array).cloned() {
+                    doc_obj.insert(ACCOUNT_FIELD.to_owned(), Value::Array(updated_rows));
+                }
+            }
+        } else {
+            let normalized_method = match account_method {
+                "device" => "device",
+                _ => "browser",
+            };
+            let fp = account_fingerprint(subject);
+            let existing_for_subject = existing_rows.iter().find(|r| {
+                r.get("provider").and_then(Value::as_str) == Some(provider)
+                    && r.get("subject_fingerprint").and_then(Value::as_str) == Some(fp.as_str())
+            });
+            let (effective_reauth, aid) = if let Some(aid) = account_id_override {
+                (reauth, aid.to_owned())
+            } else if let Some(row) = existing_for_subject {
+                (true, row["account_id"].as_str().unwrap_or("").to_owned())
+            } else {
+                (
+                    false,
+                    format!(
+                        "oa_{}",
+                        random_hex(16)
+                            .unwrap_or_else(|_| "00000000000000000000000000000001".to_owned())
+                    ),
+                )
+            };
+            let account_secret_ref = format!("oauth_account_{aid}");
+            let account_secret_ok = seal_and_put_secret_with_store(
+                store,
+                config_dir,
+                owner,
+                tenant_id,
+                &account_secret_ref,
+                &envelope,
+            )
+            .await
+            .is_ok();
+            if account_secret_ok {
+                let expires_at = token_data.get("expire").cloned().unwrap_or(Value::Null);
+                if let Ok(mut updated_rows) = accounts_complete_oauth(
+                    &existing_rows,
+                    provider,
+                    &aid,
+                    effective_reauth,
+                    normalized_method,
+                    subject,
+                    &expires_at,
+                    &account_secret_ref,
+                ) {
+                    if let Some(row) = updated_rows.iter_mut().find(|r| {
+                        r.get("provider").and_then(Value::as_str) == Some(provider)
+                            && r.get("account_id").and_then(Value::as_str) == Some(aid.as_str())
+                    }) {
+                        row["method"] = json!(normalized_method);
+                    }
+                    // Ensure at least one default account exists for this provider.
+                    let has_default = updated_rows.iter().any(|r| {
+                        r.get("provider").and_then(Value::as_str) == Some(provider)
+                            && r.get("is_default") == Some(&Value::Bool(true))
+                    });
+                    if !has_default {
+                        if let Some(row) = updated_rows.iter_mut().find(|r| {
+                            r.get("provider").and_then(Value::as_str) == Some(provider)
+                                && r.get("account_id").and_then(Value::as_str) == Some(aid.as_str())
+                        }) {
+                            row["is_default"] = json!(true);
+                        }
+                    }
+                    doc_obj.insert(ACCOUNT_FIELD.to_owned(), Value::Array(updated_rows));
+                }
+            }
+        }
+    }
+
+    let (ready, model_ids) = routing_provider_readiness(doc_obj, provider);
+    let next_revision = revision + 1;
+    doc_obj.insert("revision".to_owned(), json!(next_revision));
+
+    let mut commit = boundary;
+    commit.insert("expected_revision".to_owned(), json!(revision));
+    commit.insert("updated_at".to_owned(), json!(now_seconds()));
+    commit.insert("document".to_owned(), doc);
+    let suffix = random_hex(12).unwrap_or_else(|_| "0".to_owned());
+    match store
+        .command(
+            "model_routing.commit",
+            commit,
+            Some(format!("oauth.provision.{provider}:{owner}:{suffix}")),
+        )
+        .await
+    {
+        Ok(_) => {
+            if let Some(hub) = push_hub {
+                let rev = now_millis();
+                let text = format!(
+                    "{{\"type\":\"model_routing.changed\",\"userId\":{owner},\"rev\":{rev},\"channel\":\"notify\",\"taskId\":\"__model_routing__\"}}"
+                );
+                hub.deliver(
+                    "notify",
+                    "__model_routing__",
+                    &owner.to_string(),
+                    None,
+                    Arc::from(text),
+                );
+            }
+        }
+        Err(err) => {
+            eprintln!(
+                "tofu-front-host oauth_flow: model_routing.commit failed for {provider} (owner={owner}): {}: {}",
+                err.code, err.message
+            );
+        }
+    }
+
+    (ready, model_ids)
+}

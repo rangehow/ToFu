@@ -604,6 +604,15 @@ mod tests {
         ));
         assert!(matches!(
             admit_owned_request(
+                request("tofusql.query", None),
+                negotiated(),
+                authenticated_scope(),
+                100_000
+            ),
+            Err(AdmissionError::UnknownOperation)
+        ));
+        assert!(matches!(
+            admit_owned_request(
                 request("artifact.get", None),
                 negotiated(),
                 authenticated_scope(),

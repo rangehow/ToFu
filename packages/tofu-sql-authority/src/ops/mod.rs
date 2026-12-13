@@ -206,19 +206,10 @@ pub fn catalog() -> Vec<CatalogEntry> {
 /// The declaration is a gate, not an escape hatch: a new unported operation
 /// still fails `catalog_tests`, and implementing one of these on SQL requires
 /// deleting its row here in the same change.
-pub const NATIVE_ONLY_OPERATIONS: &[(&str, &str)] = &[
-    ("turn.compaction.load_slice", "unified native context ledger"),
-    ("turn.compaction.seal_episode", "unified native context ledger"),
-    ("turn.compaction.seal_era", "unified native context ledger"),
-    ("turn.frame.fold", "unified native context ledger"),
-    ("turn.ledger.append_group", "unified native context ledger"),
-    ("turn.ledger.compile_view", "unified native context ledger"),
-    ("turn.ledger.recall_span", "unified native context ledger"),
-    ("turn.rule_board.mutate", "unified native context ledger"),
-];
+pub use tofu_contracts::storage_protocol::NATIVE_ONLY_STORAGE_OPERATIONS as NATIVE_ONLY_OPERATIONS;
 
 pub fn native_only_operation(name: &str) -> Option<&'static str> {
-    NATIVE_ONLY_OPERATIONS.iter().find(|(operation, _)| *operation == name).map(|(_, owner)| *owner)
+    tofu_contracts::storage_protocol::native_only_storage_operation(name)
 }
 
 pub fn unported_operations() -> Vec<String> {

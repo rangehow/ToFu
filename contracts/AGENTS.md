@@ -10,7 +10,7 @@ by hand.
 
 `make contracts` (backed by `packages/tofu-xtask`) regenerates every retained
 Rust, TypeScript, Kotlin, Swift, C header, JSON mirror, and golden wire fixture
-artifact in one command; `make contracts-check` verifies all 149 generated
+artifact in one command; `make contracts-check` verifies all 159 generated
 files are byte-for-byte fresh against their canonical contracts.
 
 Authority by surface:
@@ -40,16 +40,17 @@ Authority by surface:
 - **Events & `/api/push` (`contracts/events_v1.json`)**: canonical for
   streaming task events, `phase` values, `PushTransportEnvelope`, and all live
   owner-scoped `/api/push` channels (`notify`, `oauth`, `office`, `swarm`,
-  `compaction`, `project`, `timer`, `translate`, `update`).
+  `compaction`, `project`, `timer`, `translate`, `update`, `command_output`,
+  `orchestration`, `motion`, `paper`).
 - **Conversation Sync (`contracts/conversation_sync_v3.yaml`)**: canonical for
   sync snapshot/page/stream DTOs, system-note vocabulary, change-page byte
   bounds, and golden sync fixtures.
 - **Storage & IR (`contracts/storage_operations_v1.json`,
   `contracts/storage_v2.json`, `contracts/tofudb_ir_v1.json`,
-  `contracts/tofusql_catalog_v1.json`, `contracts/conversation_search_v2.json`,
+  `contracts/conversation_search_v2.json`,
   `contracts/worker_job_lifecycle_v1.json`)**: canonical for Tofu-DB storage
   operations (including `operationCount` and `operationsSha256`), storage.v2
-  wire framing/limits, IR namespaces/tables, TofuSQL catalog, search bounds,
+  wire framing/limits, IR namespaces/tables, search bounds,
   and worker-clock constants. Never hand-edit `generated_storage_operations.rs`
   or any other `packages/tofu-db/src/generated_*.rs` module — edit the JSON
   authority and run `make contracts`.
@@ -68,7 +69,7 @@ Authority by surface:
 | `contracts/api_v1.paths.yaml` + `packages/tofu-contracts/src/openapi_components.rs` | `contracts/api_v1.yaml` |
 | `packages/tofu-contracts/src/route_registry.rs` + `contracts/api_v1.paths.yaml` | `packages/tofu-contracts/src/generated_api_v1.rs`, `contracts/api_endpoint_index_v1.json` |
 | `contracts/events_v1.json` | `packages/tofu-contracts/src/generated_events_v1.rs`, `frontend/src/api/event-contract.generated.ts` |
-| `contracts/events_v1.json` + `contracts/conversation_sync_v3.yaml` | `contracts/fixtures/events/*.json` (71), `contracts/fixtures/push/*.json` (26), `contracts/fixtures/sync_v3/*.json` (9) |
+| `contracts/events_v1.json` + `contracts/conversation_sync_v3.yaml` | `contracts/fixtures/events/*.json` (71), `contracts/fixtures/push/*.json` (37), `contracts/fixtures/sync_v3/*.json` (9) |
 | `contracts/storage_operations_v1.json` | `packages/tofu-contracts/src/generated_storage_operations.rs` |
 | `contracts/storage_v2.json` | `packages/tofu-contracts/src/generated_storage_v2.rs` |
 | `contracts/api_v4.yaml` | `clients/typescript/src/api-v4.generated.ts`, `android/app/src/main/java/com/tofu/client/api/ApiV4Generated.kt`, `ios/Sources/TofuClientCore/ApiV4Generated.swift` |

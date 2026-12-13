@@ -82,3 +82,217 @@ fn optional_nullable_fields_keep_absent_and_null_apart() {
         assert_eq!(serde_json::to_value(&decoded).unwrap(), original);
     }
 }
+
+#[test]
+fn newly_contracted_push_channels_and_update_done_validate_real_wire_shapes() {
+    use serde_json::json;
+    use tofu_contracts::generated_events_v1::{push_frame_metadata, PUSH_FRAMES};
+
+    // Retired phantom update.error must be absent; all 4 newly contracted channels must exist.
+    assert!(push_frame_metadata("update.error").is_none());
+    for (frame_type, expected_channel) in [
+        ("command_output", "command_output"),
+        ("flow_start", "orchestration"),
+        ("step_start", "orchestration"),
+        ("loop_iteration", "orchestration"),
+        ("fanout_complete", "orchestration"),
+        ("flow_complete", "orchestration"),
+        ("orchestration.terminal", "orchestration"),
+        ("scene_done", "motion"),
+        ("final", "motion"),
+        ("motion.settled", "motion"),
+        ("progress", "paper"),
+        ("paper.settled", "paper"),
+        ("stage", "update"),
+        ("update.done", "update"),
+    ] {
+        let meta = push_frame_metadata(frame_type)
+            .unwrap_or_else(|| panic!("missing push frame metadata for {frame_type}"));
+        assert_eq!(meta.channel, expected_channel, "{frame_type}");
+        assert!(meta.contracted, "{frame_type}");
+    }
+    for channel in [
+        "command_output",
+        "orchestration",
+        "motion",
+        "paper",
+        "update",
+    ] {
+        assert!(
+            PUSH_FRAMES.iter().any(|frame| frame.channel == channel),
+            "channel {channel} missing from PUSH_FRAMES"
+        );
+    }
+
+    // Real emitter-shaped frames round-trip cleanly into ContractedPushFrame.
+    let samples = vec![
+        json!({
+            "type": "command_output",
+            "kind": "append",
+            "text": "compiling tofu-contracts...\n",
+            "truncated": false,
+            "running": true
+        }),
+        json!({
+            "type": "command_output",
+            "kind": "replace",
+            "text": "finished in 1.2s\n",
+            "truncated": true,
+            "running": false
+        }),
+        json!({
+            "type": "flow_start",
+            "name": "Review pipeline",
+            "nodes": 4,
+            "seq": 0,
+            "requestId": "req-1"
+        }),
+        json!({
+            "type": "step_start",
+            "node_id": "n1",
+            "role": "reviewer",
+            "name": "Code review",
+            "emits": ["report"],
+            "isolation": null,
+            "seq": 1,
+            "requestId": "req-1"
+        }),
+        json!({
+            "type": "loop_iteration",
+            "node_id": "loop1",
+            "iteration": 2,
+            "max": 5,
+            "seq": 2,
+            "requestId": "req-1"
+        }),
+        json!({
+            "type": "fanout_complete",
+            "node_id": "join1",
+            "execution_id": "exec-1",
+            "output": "[a]\nok",
+            "status": "completed",
+            "seq": 3,
+            "requestId": "req-1"
+        }),
+        json!({
+            "type": "flow_complete",
+            "status": "completed",
+            "agents_run": 2,
+            "elapsed": 1.4,
+            "ok": true,
+            "stop_reason": "completed",
+            "lifecycle_status": "done",
+            "outcome_category": "success",
+            "finish_reason": "stop",
+            "outcome": {"ok": true, "lifecycle_status": "done"},
+            "seq": 4,
+            "requestId": "req-1"
+        }),
+        json!({
+            "type": "orchestration.terminal",
+            "status": "done",
+            "workerActive": false,
+            "result": {"ok": true, "final": "done"},
+            "seq": 5,
+            "requestId": "req-1"
+        }),
+        json!({
+            "type": "scene_done",
+            "scene_id": "scene_01",
+            "ok": true
+        }),
+        json!({
+            "type": "final",
+            "final_path": "final.mp4",
+            "duration": 12.5,
+            "task_id": "motion-1",
+            "scenes": 3,
+            "seq": 1,
+            "requestId": "req-2"
+        }),
+        json!({
+            "type": "motion.settled",
+            "status": "error",
+            "workerActive": false,
+            "result": null,
+            "error": {"kind": "motion_film_render_failed", "message": "render failed"},
+            "seq": 2,
+            "requestId": "req-2"
+        }),
+        json!({
+            "type": "progress",
+            "stage": "running",
+            "progress": 0.25
+        }),
+        json!({
+            "type": "paper.settled",
+            "status": "done",
+            "progress": 1.0,
+            "result": {"content": "summary", "text": "summary", "model": "m1", "paper_hash": "abcd"}
+        }),
+        json!({
+            "type": "update.done",
+            "ok": true,
+            "changed": true,
+            "needs_restart": true,
+            "hot_reloaded": false,
+            "staged_only": false,
+            "strategy": "full_release",
+            "verified_key_id": "key-1",
+            "storage_backup": null,
+            "new_version": "1.2.0",
+            "old_version": "1.1.0",
+            "old_commit": "aaa",
+            "new_commit": "bbb",
+            "running_commit": "aaa",
+            "deps_changed": false,
+            "deps_installed": false,
+            "error": null,
+            "detail": "Activated verified release"
+        }),
+        json!({
+            "type": "update.done",
+            "ok": false,
+            "changed": false,
+            "needs_restart": false,
+            "hot_reloaded": false,
+            "staged_only": false,
+            "strategy": "git",
+            "verified_key_id": null,
+            "storage_backup": null,
+            "new_version": "1.1.0",
+            "old_version": "1.1.0",
+            "old_commit": "aaa",
+            "new_commit": "aaa",
+            "running_commit": "aaa",
+            "deps_changed": false,
+            "deps_installed": false,
+            "error": "Merge conflict",
+            "detail": "dirty worktree"
+        }),
+    ];
+
+    for sample in samples {
+        let decoded: ContractedPushFrame = serde_json::from_value(sample.clone())
+            .unwrap_or_else(|error| panic!("sample failed to decode: {error}: {sample}"));
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), sample);
+    }
+}
+
+#[test]
+fn tofusql_query_is_retired_and_native_only_operations_are_in_catalog() {
+    use tofu_contracts::generated_storage_operations::{
+        storage_operation, STORAGE_OPERATIONS, STORAGE_OPERATION_COUNT,
+    };
+    use tofu_contracts::storage_protocol::NATIVE_ONLY_STORAGE_OPERATIONS;
+
+    assert_eq!(STORAGE_OPERATIONS.len(), STORAGE_OPERATION_COUNT);
+    assert!(storage_operation("tofusql.query").is_none());
+    assert_eq!(NATIVE_ONLY_STORAGE_OPERATIONS.len(), 8);
+    for (op, _) in NATIVE_ONLY_STORAGE_OPERATIONS {
+        assert!(
+            storage_operation(op).is_some(),
+            "native-only operation {op} missing from catalog"
+        );
+    }
+}

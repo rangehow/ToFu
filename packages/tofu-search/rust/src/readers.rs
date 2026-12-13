@@ -1020,7 +1020,10 @@ mod tests {
             Some("1800000000000000001".to_string())
         );
         let tok = syndication_token("1800000000000000001");
-        assert!(!tok.is_empty() && !tok.contains('0') && !tok.contains('.'));
+        assert_eq!(tok, syndication_token("1800000000000000001"));
+        assert_ne!(tok, syndication_token("1234567890123456789"));
+        assert!(!tok.contains('0') && !tok.contains('.'));
+        assert!(tok.chars().all(|c| c.is_ascii_alphanumeric()));
         assert_eq!(
             parse_wikipedia_url("https://en.m.wikipedia.org/wiki/Rust_(programming_language)"),
             Some(("en".to_string(), "Rust_(programming_language)".to_string()))
@@ -1058,7 +1061,24 @@ mod tests {
         let opt = browser_proxy_options("http://u:p@proxy.example:8080").unwrap();
         assert_eq!(opt.get_str("server"), Some("http://proxy.example:8080"));
         assert_eq!(opt.get_str("username"), Some("u"));
-        assert!(browser_proxy_options("socks5://u:p@proxy.example:1080").is_err());
+        assert_eq!(opt.get_str("password"), Some("p"));
+        assert_eq!(
+            browser_proxy_options("socks5://u:p@proxy.example:1080").unwrap_err(),
+            "Unsupported browser proxy configuration"
+        );
+        assert_eq!(
+            browser_proxy_options("ftp://proxy.example:21").unwrap_err(),
+            "Unsupported browser proxy configuration"
+        );
+        assert_eq!(
+            browser_proxy_options("http://proxy.example:8080/path").unwrap_err(),
+            "Unsupported browser proxy configuration"
+        );
+        let socks_no_auth = browser_proxy_options("socks5h://proxy.example:1080").unwrap();
+        assert_eq!(
+            socks_no_auth.get_str("server"),
+            Some("socks5://proxy.example:1080")
+        );
 
         assert!(valid_head_range(
             "bytes=0-1023",

@@ -36,7 +36,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::OnceLock;
 
+mod office_payroll;
 mod office_reports;
+pub(super) use office_payroll::OfficePayrollCache;
 pub(super) use office_reports::OfficeReports;
 
 const COORDINATION_BINDING_NAMESPACE: &str = "project.coordination.binding.v1";
@@ -93,6 +95,7 @@ enum RouterRoute {
     Watchdog,
     WatchdogReview,
     Office,
+    OfficePayroll,
     Portfolio,
     PortfolioReview,
     Projects,
@@ -113,6 +116,7 @@ fn match_route(path: &str) -> Option<RouterRoute> {
         "/api/v4/router/watchdog" => Some(RouterRoute::Watchdog),
         "/api/v4/router/watchdog/review" => Some(RouterRoute::WatchdogReview),
         "/api/v4/router/office" => Some(RouterRoute::Office),
+        "/api/v4/router/office/payroll" => Some(RouterRoute::OfficePayroll),
         "/api/v4/router/portfolio" => Some(RouterRoute::Portfolio),
         "/api/v4/router/portfolio/review" => Some(RouterRoute::PortfolioReview),
         "/api/v4/router/projects" => Some(RouterRoute::Projects),
@@ -171,6 +175,17 @@ pub(crate) async fn handle(
                 return None;
             }
             handle_router_office(routes, method, path, headers, principal, request_id).await
+        }
+        RouterRoute::OfficePayroll => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            Some(
+                office_payroll::handle_router_office_payroll(
+                    routes, method, path, query, headers, principal, request_id,
+                )
+                .await,
+            )
         }
         RouterRoute::WorkerModel => match *method {
             Method::GET | Method::HEAD => Some(

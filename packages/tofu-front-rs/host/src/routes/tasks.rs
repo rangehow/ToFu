@@ -128,6 +128,31 @@ pub(crate) fn wake_task_stream(task_id: &str) {
     }
 }
 
+/// Wake every currently attached live task SSE stream after a durable storage
+/// commit notification from [`crate::conversation_sse::ConversationWakeBroker`].
+pub(crate) fn wake_all_task_streams() {
+    let live: Vec<Arc<Notify>> = {
+        let mut guard = task_stream_notifiers()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if guard.is_empty() {
+            return;
+        }
+        let mut out = Vec::with_capacity(guard.len());
+        guard.retain(|_, weak| match weak.upgrade() {
+            Some(notify) => {
+                out.push(notify);
+                true
+            }
+            None => false,
+        });
+        out
+    };
+    for notify in live {
+        notify.notify_waiters();
+    }
+}
+
 pub(crate) fn mark_task_abort_requested(owner: i64, task_id: &str) {
     task_abort_flags()
         .lock()

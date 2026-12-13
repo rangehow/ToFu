@@ -212,9 +212,217 @@ mod tests {
     }
 
     #[test]
-    fn budgets_compose_like_restart_budget() {
-        assert_eq!(STORAGE_ENGINE_PREFLIGHT_SECONDS, 1290.0);
-        assert_eq!(FRONTEND_PREFLIGHT_SECONDS, 720.0);
-        assert_eq!(ARTIFACT_PREPARATION_SECONDS, 2010.0);
+    fn parts_timeouts_compose_additively_and_names_match_cli_contract() {
+        assert_eq!(Parts::All.name(), "all");
+        assert_eq!(Parts::Frontend.name(), "frontend");
+        assert_eq!(Parts::StorageEngine.name(), "storage-engine");
+        assert_eq!(
+            Parts::All.timeout(),
+            Parts::Frontend.timeout() + Parts::StorageEngine.timeout()
+        );
+        assert!(Parts::StorageEngine.timeout() > Parts::Frontend.timeout());
+        assert!(Parts::Frontend.timeout() > PREFLIGHT_TERMINATION_GRACE);
+    }
+
+    #[test]
+    fn preflight_refuses_cleanly_when_tofu_cli_is_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-prep-missing-cli-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("clean prior dir");
+        }
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let mut env = Env::new();
+        env.insert(
+            "TOFU_CLI_BINARY".into(),
+            dir.join("nonexistent-tofu").to_string_lossy().into_owned(),
+        );
+        env.insert("PATH".into(), String::new());
+        let outcome =
+            run_frontend_preflight(&dir, &dir, &mut env, "restart", Parts::Frontend, None);
+        assert!(!outcome.ready);
+        assert!(
+            outcome.error.contains("tofu CLI is missing"),
+            "unexpected error: {}",
+            outcome.error
+        );
+        assert!(outcome.engine_decision.is_empty());
+
+        std::fs::remove_dir_all(&dir).expect("remove dir");
+    }
+
+    #[test]
+    fn preflight_passes_parts_operation_override_and_adopts_dotenv_pins() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-prep-adopt-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("clean prior dir");
+        }
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let canonical = std::fs::canonicalize(&dir).expect("canonicalize");
+
+        // Pre-existing .env pin for TOFUDB_BIN; operator overrides TOFUDB_EXPECTED_SHA256.
+        std::fs::write(
+            dir.join(".env"),
+            "TOFUDB_BIN=/old/tofu-db\nTOFUDB_EXPECTED_SHA256=old-pin\n",
+        )
+        .expect("write initial .env");
+
+        let record_file = dir.join("recorded-call.txt");
+        let fake_tofu = dir.join("fake-tofu");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf 'PROJECT=%s\\n' \"$TOFU_PROJECT_PATH\" > '{rec}'\n\
+             for arg in \"$@\"; do printf 'ARG=%s\\n' \"$arg\" >> '{rec}'; done\n\
+             printf 'TOFUDB_BIN=/new/tofu-db\\nTOFUDB_EXPECTED_SHA256=new-pin\\n' > '{dotenv}'\n\
+             printf 'TOFU_ENGINE_PROGRESS {{\"phase\":\"checking\"}}\\n' >&2\n\
+             printf 'TOFU_ENGINE_DECISION {{\"decision\":\"built\",\"message\":\"certified\"}}\\n' >&2\n\
+             exit 0\n",
+            rec = record_file.display(),
+            dotenv = dir.join(".env").display(),
+        );
+        std::fs::write(&fake_tofu, script).expect("write fake tofu");
+        std::fs::set_permissions(&fake_tofu, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake tofu");
+
+        let mut env = Env::new();
+        env.insert(
+            "TOFU_CLI_BINARY".into(),
+            fake_tofu.to_string_lossy().into_owned(),
+        );
+        // Matches prior .env -> should be updated to /new/tofu-db.
+        env.insert("TOFUDB_BIN".into(), "/old/tofu-db".into());
+        // Differs from prior .env -> explicit operator pin must be preserved.
+        env.insert("TOFUDB_EXPECTED_SHA256".into(), "operator-override".into());
+
+        let long_op = "x".repeat(150);
+        let override_val = serde_json::json!({"reason": "bench", "sha256": "abc"});
+        let outcome = run_frontend_preflight(
+            &dir,
+            &dir,
+            &mut env,
+            &long_op,
+            Parts::StorageEngine,
+            Some(&override_val),
+        );
+        assert!(outcome.ready, "preflight failed: {}", outcome.error);
+        assert_eq!(outcome.error, "");
+        assert_eq!(outcome.engine_decision["decision"], "built");
+        assert_eq!(outcome.engine_decision["message"], "certified");
+        assert_eq!(
+            env.get("TOFUDB_BIN").map(String::as_str),
+            Some("/new/tofu-db"),
+            "env matching prior .env must adopt the newly prepared pin"
+        );
+        assert_eq!(
+            env.get("TOFUDB_EXPECTED_SHA256").map(String::as_str),
+            Some("operator-override"),
+            "explicit env differing from prior .env must not be clobbered"
+        );
+
+        let recorded = std::fs::read_to_string(&record_file).expect("read recorded call");
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines[0], format!("PROJECT={}", canonical.display()));
+        assert_eq!(lines[1], "ARG=ctl");
+        assert_eq!(lines[2], "ARG=prepare-frontend");
+        assert_eq!(lines[3], "ARG=--operation");
+        assert_eq!(lines[4], format!("ARG={}", "x".repeat(120)));
+        assert_eq!(lines[5], "ARG=--parts");
+        assert_eq!(lines[6], "ARG=storage-engine");
+        assert_eq!(lines[7], "ARG=--uncertified-engine-override");
+        assert_eq!(lines[8], "ARG={\"reason\": \"bench\", \"sha256\": \"abc\"}");
+
+        // Empty operation defaults to "manager worker spawn" and adopts missing env key.
+        env.remove("TOFUDB_BIN");
+        let second = run_frontend_preflight(&dir, &dir, &mut env, "", Parts::All, None);
+        assert!(second.ready, "second preflight failed: {}", second.error);
+        assert_eq!(
+            env.get("TOFUDB_BIN").map(String::as_str),
+            Some("/new/tofu-db")
+        );
+        let recorded2 = std::fs::read_to_string(&record_file).expect("read second call");
+        assert!(
+            recorded2.contains("ARG=manager worker spawn\nARG=--parts\nARG=all"),
+            "{recorded2}"
+        );
+
+        std::fs::remove_dir_all(&dir).expect("remove dir");
+    }
+
+    #[test]
+    fn preflight_surfaces_failure_decision_and_honors_cancellation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-prep-fail-cancel-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("clean prior dir");
+        }
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let failing_tofu = dir.join("failing-tofu");
+        std::fs::write(
+            &failing_tofu,
+            "#!/bin/sh\nprintf 'engine certification failed\\nTOFU_ENGINE_DECISION {\"decision\":\"refused\",\"message\":\"digest mismatch\"}\\n' >&2\nexit 1\n",
+        )
+        .expect("write failing tofu");
+        std::fs::set_permissions(&failing_tofu, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod failing tofu");
+
+        let mut env = Env::new();
+        env.insert(
+            "TOFU_CLI_BINARY".into(),
+            failing_tofu.to_string_lossy().into_owned(),
+        );
+        let failed =
+            run_frontend_preflight(&dir, &dir, &mut env, "restart", Parts::StorageEngine, None);
+        assert!(!failed.ready);
+        assert!(
+            failed.error.contains("Worker artifact preparation"),
+            "unexpected failure message: {}",
+            failed.error
+        );
+        assert_eq!(failed.engine_decision["decision"], "refused");
+        assert_eq!(failed.engine_decision["message"], "digest mismatch");
+
+        // Pre-cancelled token aborts without waiting for a blocking child.
+        let sleeping_tofu = dir.join("sleeping-tofu");
+        std::fs::write(&sleeping_tofu, "#!/bin/sh\nexec sleep 60\n").expect("write sleeping tofu");
+        std::fs::set_permissions(&sleeping_tofu, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod sleeping tofu");
+        env.insert(
+            "TOFU_CLI_BINARY".into(),
+            sleeping_tofu.to_string_lossy().into_owned(),
+        );
+        let cancel = AtomicBool::new(true);
+        let cancelled = run_frontend_preflight_with_cancel(
+            &dir,
+            &dir,
+            &mut env,
+            "prewarm",
+            Parts::Frontend,
+            None,
+            Some(&cancel),
+        );
+        assert!(!cancelled.ready);
+        assert!(
+            cancelled.error.to_lowercase().contains("cancel"),
+            "expected cancellation message, got: {}",
+            cancelled.error
+        );
+
+        std::fs::remove_dir_all(&dir).expect("remove dir");
     }
 }

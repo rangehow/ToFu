@@ -8,6 +8,10 @@ pub enum PlanQuotaEndpoint<'a> {
     OpenCodeGo,
     CommandCodeIdentity,
     CommandCodeCredits { organization: Option<&'a str> },
+    CodexUsage { account_id: Option<&'a str> },
+    ClaudeUsage,
+    KimiUsage,
+    GlmCodingUsage,
 }
 
 #[derive(Debug)]

@@ -3,8 +3,13 @@
 
 use http::StatusCode;
 use serde_json::{Map, Value};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use tofu_storage_client::{StorageError, StorageV2Client};
+
+pub type StorageFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, RouteStorageError>> + Send + 'a>>;
 
 const SQL_FRAME_TOO_LARGE_MESSAGE: &str = "response frame exceeds maximum size";
 
@@ -118,6 +123,84 @@ pub trait ApiStoragePort: Send + Sync {
         payload: &Map<String, Value>,
         command_id: Option<&str>,
     ) -> Result<Value, RouteStorageError>;
+
+    /// Optional native async read path (implemented by [`StorageV2ApiPort`] over
+    /// the multiplexed `storage.v2` transport so callers skip `spawn_blocking`).
+    fn query_async<'a>(
+        &'a self,
+        _operation: &'a str,
+        _payload: &'a Map<String, Value>,
+    ) -> Option<StorageFuture<'a, Value>> {
+        None
+    }
+
+    /// Optional native async pipelined batch read path.
+    fn query_many_async<'a>(
+        &'a self,
+        _operation: &'a str,
+        _payloads: &'a [Map<String, Value>],
+    ) -> Option<StorageFuture<'a, Vec<Value>>> {
+        None
+    }
+
+    /// Optional native async mutating command path.
+    fn command_async<'a>(
+        &'a self,
+        _operation: &'a str,
+        _payload: &'a Map<String, Value>,
+        _command_id: Option<&'a str>,
+    ) -> Option<StorageFuture<'a, Value>> {
+        None
+    }
+}
+
+/// Execute one query against an [`ApiStoragePort`] via its native async path
+/// when available, falling back to `spawn_blocking` for sync-only/mock ports.
+pub(crate) async fn port_query_async(
+    store: &Arc<dyn ApiStoragePort>,
+    operation: &'static str,
+    payload: Map<String, Value>,
+) -> Result<Value, RouteStorageError> {
+    if let Some(fut) = store.query_async(operation, &payload) {
+        return fut.await;
+    }
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || store.query(operation, &payload))
+        .await
+        .map_err(|error| {
+            RouteStorageError::new(
+                "database_unavailable",
+                format!("storage worker task failed: {error}"),
+                true,
+                Some(100),
+                None,
+            )
+        })?
+}
+
+/// Execute one command against an [`ApiStoragePort`] via its native async path
+/// when available, falling back to `spawn_blocking` for sync-only/mock ports.
+pub(crate) async fn port_command_async(
+    store: &Arc<dyn ApiStoragePort>,
+    operation: &'static str,
+    payload: Map<String, Value>,
+    command_id: Option<String>,
+) -> Result<Value, RouteStorageError> {
+    if let Some(fut) = store.command_async(operation, &payload, command_id.as_deref()) {
+        return fut.await;
+    }
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || store.command(operation, &payload, command_id.as_deref()))
+        .await
+        .map_err(|error| {
+            RouteStorageError::new(
+                "database_unavailable",
+                format!("storage worker task failed: {error}"),
+                true,
+                Some(100),
+                None,
+            )
+        })?
 }
 
 pub(super) struct StorageV2ApiPort {
@@ -178,6 +261,52 @@ impl ApiStoragePort for StorageV2ApiPort {
             .command(operation, Some(payload), command_id, None)
             .map_err(RouteStorageError::from_storage_error)
     }
+
+    fn query_async<'a>(
+        &'a self,
+        operation: &'a str,
+        payload: &'a Map<String, Value>,
+    ) -> Option<StorageFuture<'a, Value>> {
+        Some(Box::pin(async move {
+            self.client
+                .query_async(operation, Some(payload), None, None)
+                .await
+                .map_err(RouteStorageError::from_storage_error)
+        }))
+    }
+
+    fn query_many_async<'a>(
+        &'a self,
+        operation: &'a str,
+        payloads: &'a [Map<String, Value>],
+    ) -> Option<StorageFuture<'a, Vec<Value>>> {
+        Some(Box::pin(async move {
+            let requests: Vec<_> = payloads
+                .iter()
+                .map(|payload| (operation.to_owned(), Some(payload.clone())))
+                .collect();
+            self.client
+                .query_many_async(&requests, None)
+                .await
+                .into_iter()
+                .map(|result| result.map_err(RouteStorageError::from_storage_error))
+                .collect()
+        }))
+    }
+
+    fn command_async<'a>(
+        &'a self,
+        operation: &'a str,
+        payload: &'a Map<String, Value>,
+        command_id: Option<&'a str>,
+    ) -> Option<StorageFuture<'a, Value>> {
+        Some(Box::pin(async move {
+            self.client
+                .command_async(operation, Some(payload), command_id, None)
+                .await
+                .map_err(RouteStorageError::from_storage_error)
+        }))
+    }
 }
 
 #[derive(Clone)]
@@ -201,18 +330,7 @@ impl RouteStore {
         operation: &'static str,
         payload: Map<String, Value>,
     ) -> Result<Value, RouteStorageError> {
-        let store = Arc::clone(&self.0);
-        tokio::task::spawn_blocking(move || store.query(operation, &payload))
-            .await
-            .map_err(|error| {
-                RouteStorageError::new(
-                    "database_unavailable",
-                    format!("storage worker task failed: {error}"),
-                    true,
-                    Some(100),
-                    None,
-                )
-            })?
+        port_query_async(&self.0, operation, payload).await
     }
 
     pub(super) async fn query_many(
@@ -220,6 +338,9 @@ impl RouteStore {
         operation: &'static str,
         payloads: Vec<Map<String, Value>>,
     ) -> Result<Vec<Value>, RouteStorageError> {
+        if let Some(fut) = self.0.query_many_async(operation, &payloads) {
+            return fut.await;
+        }
         let store = Arc::clone(&self.0);
         tokio::task::spawn_blocking(move || store.query_many(operation, payloads))
             .await
@@ -240,20 +361,7 @@ impl RouteStore {
         payload: Map<String, Value>,
         command_id: Option<String>,
     ) -> Result<Value, RouteStorageError> {
-        let store = Arc::clone(&self.0);
-        tokio::task::spawn_blocking(move || {
-            store.command(operation, &payload, command_id.as_deref())
-        })
-        .await
-        .map_err(|error| {
-            RouteStorageError::new(
-                "database_unavailable",
-                format!("storage worker task failed: {error}"),
-                true,
-                Some(100),
-                None,
-            )
-        })?
+        port_command_async(&self.0, operation, payload, command_id).await
     }
 }
 

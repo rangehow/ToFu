@@ -2078,6 +2078,7 @@ pub fn verify_and_adopt_checkpoint(
             cache_breakpoint: false,
             is_meta: false,
             steer_blocks: Vec::new(),
+            ..Message::default()
         };
         pending_messages = Some([assistant, result]);
         guidance = Some(AdoptedGuidance {

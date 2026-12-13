@@ -785,7 +785,7 @@
 .skills-intro{margin:2px 0 10px}
 /* Local .zip install drop zone — dashed ink hairline on white, cream hover
  * lift, gold fill while a file is held over it. */
-.skills-drop-zone{display:flex;align-items:center;justify-content:center;gap:10px;padding:13px 18px;margin:2px 0 14px;border:1.5px dashed rgba(26,24,20,.35);border-radius:var(--s-radius);color:var(--s-ink-soft);font-size:12.5px;font-weight:600;cursor:pointer;transition:all .15s ease;background:var(--s-white)}
+.skills-drop-zone{display:flex;align-items:center;justify-content:center;gap:10px;padding:13px 18px;margin:2px 0 14px;border:1.5px dashed var(--s-line-strong);border-radius:var(--s-radius);color:var(--s-ink-soft);font-size:12.5px;font-weight:600;cursor:pointer;transition:border-color var(--motion-fast) var(--ease-standard),color var(--motion-fast) var(--ease-standard),background-color var(--motion-fast) var(--ease-standard),box-shadow var(--motion-fast) var(--ease-standard);background:var(--s-white)}
 .skills-drop-zone svg{color:var(--s-gold-dim);flex-shrink:0}
 .skills-drop-zone:hover{border-color:var(--s-ink);color:var(--s-ink);background:var(--s-cream);transform:translateY(-1px);box-shadow:var(--s-shadow-xs)}
 .skills-drop-zone.is-dragging{border-style:solid;border-color:var(--s-gold-dim);background:var(--s-gold-glow);color:var(--s-ink);transform:none;box-shadow:var(--s-shadow-xs)}
@@ -806,7 +806,7 @@
 .mcp-app-card.skill-card .mcp-app-icon{filter:saturate(1.1)}
 /* Featured tag — the catalog sorts featured entries first; the solid gold
  * stamp makes that ranking visible instead of silent. */
-.mcp-app-card .skill-badge-featured{display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border:1px solid var(--s-gold-dim);border-radius:var(--s-radius);background:var(--s-gold);color:var(--s-ink);font-size:9px;font-weight:800;text-transform:uppercase;letter-spacing:.05em;flex-shrink:0}
+.mcp-app-card .skill-badge-featured{display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border:1px solid var(--s-gold-dim);border-radius:var(--s-radius);background:var(--s-gold);color:var(--text-on-accent);font-size:9px;font-weight:800;text-transform:uppercase;letter-spacing:.05em;flex-shrink:0}
 .mcp-app-card .skill-badge-official{display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border:1px solid rgba(168,125,46,.55);border-radius:var(--s-radius);background:rgba(201,153,63,.1);color:var(--s-gold-dim);font-size:9px;font-weight:800;text-transform:uppercase;letter-spacing:.05em;flex-shrink:0}
 /* One line, ellipsized: requirement warnings can list several bins/env
  * names and were a row-height outlier. Content is a single text node

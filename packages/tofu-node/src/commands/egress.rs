@@ -1126,8 +1126,21 @@ mod tests {
             1.0
         );
         assert_eq!(decode_body(&params).unwrap(), b"hi");
-        assert!(decode_body(&json!({"body_b64": "aGk"})).is_err());
-        assert!(timeout_seconds(&json!({"timeout_ms": "x"}), 1, 1.0, 2.0).is_err());
+        let bad_b64 =
+            decode_body(&json!({"body_b64": "aGk"})).expect_err("unpadded base64 must be rejected");
+        assert!(
+            bad_b64.contains("Invalid padding") || bad_b64.contains("length"),
+            "unexpected base64 error: {bad_b64}"
+        );
+        assert_eq!(
+            decode_body(&json!({"body_b64": 123})).expect_err("non-string body_b64 must fail"),
+            "argument should be a bytes-like object or ASCII string"
+        );
+        assert_eq!(
+            timeout_seconds(&json!({"timeout_ms": "x"}), 1, 1.0, 2.0)
+                .expect_err("non-integer timeout_ms must fail"),
+            "invalid literal for int() with base 10: \"x\""
+        );
     }
 
     #[test]
@@ -1191,16 +1204,24 @@ mod tests {
 
     #[test]
     fn a_blocked_read_is_aborted_by_cancel() {
-        // A raw upstream that sends headers and one chunk, then hangs.
+        // A raw upstream that sends headers and one chunk, then holds the socket
+        // open until released by the test (no wall-clock sleep).
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
+        let (chunk_sent_tx, chunk_sent_rx) = std::sync::mpsc::channel();
+        let (release_server_tx, release_server_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = sock.read(&mut buf);
+            let mut req_buf = [0u8; 4096];
+            let req_len = sock.read(&mut req_buf).expect("read request from client");
+            assert!(req_len > 0, "expected HTTP request bytes");
             sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
                 .unwrap();
-            std::thread::sleep(Duration::from_secs(30));
+            sock.flush().unwrap();
+            chunk_sent_tx.send(()).unwrap();
+            release_server_rx
+                .recv()
+                .expect("test signals server shutdown");
         });
         let url = wire::parse_url(&format!("http://127.0.0.1:{port}/s")).unwrap();
         let options = wire::Options {
@@ -1217,14 +1238,41 @@ mod tests {
         let response = wire::send("GET", &url, &[], b"", &options, &mut register).unwrap();
         let mut body = response.into_body();
         let mut buf = [0u8; 16];
-        assert_eq!(body.read(&mut buf).unwrap(), 5);
+        let first_len = body.read(&mut buf).unwrap();
+        assert_eq!(&buf[..first_len], b"hello");
+        chunk_sent_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server sent first chunk and is holding connection");
+
+        let ready = Arc::new(std::sync::Barrier::new(2));
+        let canceller_ready = ready.clone();
         let started = Instant::now();
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(200));
-            assert!(cancel_inflight("blocked-read"));
+        let canceller = std::thread::spawn(move || {
+            canceller_ready.wait();
+            assert!(cancel_inflight(id));
         });
-        assert!(body.read(&mut buf).is_err() || body.read(&mut buf).unwrap_or(0) == 0);
+        ready.wait();
+        let err = body
+            .read(&mut buf)
+            .expect_err("cancelled chunked read must abort with an I/O error");
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            ),
+            "unexpected cancellation error: {err:?}"
+        );
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            assert_eq!(err.to_string(), "IncompleteRead: chunked body ended early");
+        }
         assert!(started.elapsed() < Duration::from_secs(10));
-        assert!(!cancel_inflight("blocked-read"));
+        canceller.join().expect("canceller thread completed");
+        assert!(!cancel_inflight(id));
+        assert!(settled(id));
+        release_server_tx.send(()).unwrap();
+        server.join().expect("server thread completed");
     }
 }

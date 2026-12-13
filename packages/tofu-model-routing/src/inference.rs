@@ -1033,3 +1033,365 @@ pub fn validate_media_profile(value: &Value, field: &str) -> Result<Value, Routi
     }
     Ok(value.clone())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_inference_profile_accepts_valid_and_rejects_bad_schema_bounds_and_efforts() {
+        let valid = json!({
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "reasoning_effort",
+                "supported_efforts": ["none", "low", "medium", "high"],
+                "default_effort": "medium",
+                "disabled_effort": "none",
+                "effort_map": {"fast": "low"},
+                "can_disable": true,
+                "min_budget_tokens": 1024,
+                "max_budget_tokens": 16384,
+                "default_budget_tokens": 4096,
+                "display": "summarized",
+                "preserve_history": "replay",
+                "thinking_extra": {"budget_mode": "strict", "flag": true},
+            },
+            "sampling": {
+                "min_temperature": 0.0,
+                "max_temperature": 2.0,
+                "temperature": 0.7,
+                "enabled_temperature": 1.0,
+                "disabled_temperature": 0.2,
+                "omit_params": ["top_k", "stop"],
+            },
+            "responses": {"feature_profile": "openai"},
+            "features": {"structured_outputs": "supported", "responses_custom_tool": "supported"},
+            "source": "official_catalog",
+        });
+        let validated = validate_inference_profile(&valid, "model.inference_profile").unwrap();
+        assert_eq!(validated["reasoning"]["default_effort"], "medium");
+
+        // Unknown top-level section rejected.
+        let err = validate_inference_profile(&json!({"unknown_sec": {}}), "ip").unwrap_err();
+        assert_eq!(err.field, "ip");
+        assert_eq!(err.message, "ip: invalid inference profile");
+
+        // Non-finite sentinel rejected.
+        let err = validate_inference_profile(
+            &json!({"sampling": {"temperature": {"__tofu_nonfinite__": "NaN"}}}),
+            "ip",
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "ip numbers must be finite");
+
+        // Reversed budget & temperature bounds rejected.
+        let err = validate_inference_profile(
+            &json!({"reasoning": {"min_budget_tokens": 4096, "max_budget_tokens": 1024}}),
+            "ip",
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "ip.reasoning bounds are reversed");
+
+        let err = validate_inference_profile(
+            &json!({"sampling": {"min_temperature": 1.5, "max_temperature": 0.5}}),
+            "ip",
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "ip.sampling bounds are reversed");
+
+        // Out-of-bounds default budget / temperature rejected.
+        let err = validate_inference_profile(
+            &json!({"reasoning": {"min_budget_tokens": 1024, "max_budget_tokens": 4096, "default_budget_tokens": 8192}}),
+            "ip",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.message,
+            "ip.reasoning.default_budget_tokens exceeds bounds"
+        );
+
+        let err = validate_inference_profile(
+            &json!({"sampling": {"min_temperature": 0.0, "max_temperature": 1.0, "enabled_temperature": 1.2}}),
+            "ip",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.message,
+            "ip.sampling.enabled_temperature exceeds bounds"
+        );
+
+        // Unsupported default_effort, disabled_effort, effort_map target rejected.
+        let err = validate_inference_profile(
+            &json!({"reasoning": {"supported_efforts": ["low", "high"], "default_effort": "max"}}),
+            "ip",
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "ip.reasoning.default_effort is not supported");
+
+        let err = validate_inference_profile(
+            &json!({"reasoning": {"supported_efforts": ["low", "high"], "disabled_effort": "off"}}),
+            "ip",
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "ip.reasoning.disabled_effort is not supported");
+
+        let err = validate_inference_profile(
+            &json!({"reasoning": {"supported_efforts": ["low"], "effort_map": {"x": "high"}}}),
+            "ip",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.message,
+            "ip.reasoning.effort_map target is not supported"
+        );
+
+        // Empty supported_efforts with support=supported & wire_format=reasoning_effort rejected.
+        let err = validate_inference_profile(
+            &json!({"reasoning": {"support": "supported", "wire_format": "reasoning_effort", "supported_efforts": []}}),
+            "ip",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.message,
+            "ip.reasoning effort wire requires a nonempty ladder"
+        );
+
+        // effort_knowledge=undocumented requires default-only controls.
+        let ok_undoc = validate_inference_profile(
+            &json!({"reasoning": {
+                "support": "supported",
+                "wire_format": "reasoning_effort",
+                "can_disable": false,
+                "effort_knowledge": "undocumented",
+            }}),
+            "ip",
+        )
+        .unwrap();
+        assert_eq!(ok_undoc["reasoning"]["effort_knowledge"], "undocumented");
+
+        let bad_undoc = validate_inference_profile(
+            &json!({"reasoning": {
+                "support": "supported",
+                "wire_format": "reasoning_effort",
+                "can_disable": false,
+                "effort_knowledge": "undocumented",
+                "supported_efforts": ["low"],
+            }}),
+            "ip",
+        )
+        .unwrap_err();
+        assert_eq!(
+            bad_undoc.message,
+            "ip.reasoning undocumented effort requires default-only controls"
+        );
+    }
+
+    #[test]
+    fn resolve_inference_profile_merges_layers_isolates_custom_tool_and_rebinds_responses() {
+        let model = json!({
+            "context_window": 200_000,
+            "inference_profile": {
+                "reasoning": {
+                    "support": "supported",
+                    "wire_format": "thinking_type",
+                    "effort_field": "effort",
+                    "supported_efforts": ["none", "low", "medium", "high"],
+                    "default_effort": "high",
+                    "disabled_effort": "none",
+                    "effort_map": {"fast": "low", "deep": "high"},
+                    "can_disable": true,
+                },
+                "features": {
+                    "structured_outputs": "supported",
+                    "responses_custom_tool": "supported",
+                },
+            }
+        });
+        // Offering narrows supported_efforts to ["low", "medium"], dropping stale default/disabled/map & flipping can_disable=false.
+        let offering = json!({
+            "context_window": 128_000,
+            "inference_profile": {
+                "reasoning": {
+                    "supported_efforts": ["low", "medium"],
+                    "wire_format": "reasoning_effort",
+                },
+                "responses": {"feature_profile": "codex"},
+            }
+        });
+        let connection = json!({"protocol": "openai_responses"});
+        let deployment_without_custom_tool = json!({"inference_profile": {}});
+
+        let resolved = resolve_inference_profile(
+            Some(&model),
+            Some(&offering),
+            Some(&connection),
+            Some(&deployment_without_custom_tool),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved["reasoning"]["supported_efforts"],
+            json!(["low", "medium"])
+        );
+        assert!(resolved["reasoning"].get("default_effort").is_none());
+        assert!(resolved["reasoning"].get("disabled_effort").is_none());
+        assert_eq!(resolved["reasoning"]["effort_map"], json!({"fast": "low"}));
+        assert_eq!(resolved["reasoning"]["can_disable"], false);
+        // `responses_custom_tool` never inherits from model!
+        assert!(resolved["features"].get("responses_custom_tool").is_none());
+        assert_eq!(resolved["features"]["structured_outputs"], "supported");
+
+        // When deployment explicitly declares responses_custom_tool, it survives.
+        let deployment_with_custom_tool = json!({
+            "inference_profile": {"features": {"responses_custom_tool": "supported"}}
+        });
+        let resolved_dep = resolve_inference_profile(
+            Some(&model),
+            None,
+            Some(&connection),
+            Some(&deployment_with_custom_tool),
+        )
+        .unwrap();
+        // openai_responses rebinds `thinking_type` -> `reasoning_effort` and drops `effort_field`.
+        assert_eq!(resolved_dep["reasoning"]["wire_format"], "reasoning_effort");
+        assert!(resolved_dep["reasoning"].get("effort_field").is_none());
+        assert_eq!(
+            resolved_dep["features"]["responses_custom_tool"],
+            "supported"
+        );
+
+        // Overriding support="unsupported" wipes reasoning to {support: unsupported, wire_format: none} and strips enabled_temperature.
+        let model_with_temp = json!({
+            "inference_profile": {
+                "reasoning": {"support": "supported", "wire_format": "reasoning_effort", "supported_efforts": ["low"]},
+                "sampling": {"temperature": 0.5, "enabled_temperature": 1.0},
+            }
+        });
+        let off_unsup = json!({
+            "inference_profile": {"reasoning": {"support": "unsupported"}}
+        });
+        let cleared =
+            resolve_inference_profile(Some(&model_with_temp), Some(&off_unsup), None, None)
+                .unwrap();
+        assert_eq!(
+            cleared["reasoning"],
+            json!({"support": "unsupported", "wire_format": "none"})
+        );
+        assert!(cleared["sampling"].get("enabled_temperature").is_none());
+        assert_eq!(cleared["sampling"]["temperature"], 0.5);
+
+        // candidate_inference_metadata picks min context_window and propagates thinking_format & responses_profile.
+        let meta = candidate_inference_metadata(
+            Some(&model),
+            Some(&offering),
+            Some(&connection),
+            Some(&deployment_without_custom_tool),
+        )
+        .unwrap();
+        assert_eq!(meta["context_window"], 128_000);
+        assert_eq!(meta["thinking_format"], "reasoning_effort");
+        assert_eq!(meta["responses_profile"], "codex");
+    }
+
+    #[test]
+    fn profile_from_metadata_imports_reasoning_levels_and_resets_when_explicitly_unsupported() {
+        let row = json!({
+            "supported_reasoning_levels": [
+                {"effort": "low"},
+                "medium",
+                {"effort": "low"},
+            ],
+            "default_reasoning_level": "medium",
+            "thinking_format": "reasoning_effort",
+            "responses_profile": "openai",
+        });
+        let imported = profile_from_metadata(&row, "provider_catalog").unwrap();
+        assert_eq!(imported["source"], "provider_catalog");
+        assert_eq!(imported["reasoning"]["support"], "supported");
+        assert_eq!(
+            imported["reasoning"]["supported_efforts"],
+            json!(["low", "medium"])
+        );
+        assert_eq!(imported["reasoning"]["default_effort"], "medium");
+        assert_eq!(imported["responses"]["feature_profile"], "openai");
+
+        // Explicit inference_profile with support=unsupported overrides imported levels cleanly.
+        let mut override_row = row.as_object().unwrap().clone();
+        override_row.insert(
+            "inference_profile".into(),
+            json!({"reasoning": {"support": "unsupported"}}),
+        );
+        let cleared = profile_from_metadata(&Value::Object(override_row), "configured").unwrap();
+        assert_eq!(cleared["reasoning"], json!({"support": "unsupported"}));
+    }
+
+    #[test]
+    fn validate_media_pricing_and_profile_enforce_schemas_bounds_and_uniqueness() {
+        let valid_pricing = json!({
+            "currency": "USD",
+            "rates": [
+                {"unit": "per_image", "price": 0.04, "tier": "1024x1024", "estimated": false},
+                {"unit": "per_second", "price": 0.0},
+            ]
+        });
+        assert_eq!(
+            validate_media_pricing(&valid_pricing, "media_pricing").unwrap(),
+            valid_pricing
+        );
+
+        for bad_pricing in [
+            json!({"currency": "EUR", "rates": [{"unit": "per_image", "price": 0.01}]}),
+            json!({"currency": "USD", "rates": []}),
+            json!({"currency": "USD", "rates": [{"unit": "per_token", "price": 0.01}]}),
+            json!({"currency": "USD", "rates": [{"unit": "per_image", "price": -0.01}]}),
+            json!({"currency": "USD", "rates": [{"unit": "per_image", "price": 0.01, "estimated": "yes"}]}),
+            json!({"currency": "USD", "rates": [{"unit": "per_image", "price": 0.01, "tier": ""}]}),
+            json!({"currency": "USD", "rates": [{"unit": "per_image", "price": 0.01}], "extra": 1}),
+        ] {
+            let err = validate_media_pricing(&bad_pricing, "mp").unwrap_err();
+            assert_eq!(err.field, "mp");
+            assert_eq!(err.message, "mp: invalid mediaPricing");
+        }
+
+        let valid_profile = json!({
+            "input_modalities": ["text", "image"],
+            "output_modalities": ["video", "audio"],
+            "aspect_ratios": ["16:9", "1:1"],
+            "sizes": ["1024x1024", "auto"],
+            "durations_s": [5, 10.5, 86400],
+            "audio_formats": ["mp3", "wav"],
+            "resolutions": ["720p", "1080p"],
+            "voices": ["alloy", "nova"],
+            "max_audio_bytes": 25_000_000,
+            "max_input_chars": 4096,
+            "max_outputs": 4,
+            "native_audio": true,
+        });
+        assert_eq!(
+            validate_media_profile(&valid_profile, "media_profile").unwrap(),
+            valid_profile
+        );
+
+        for bad_profile in [
+            json!({"unknown_key": true}),
+            json!({"input_modalities": ["text", "text"]}),
+            json!({"output_modalities": ["3d"]}),
+            json!({"aspect_ratios": ["0:9"]}),
+            json!({"aspect_ratios": ["16:9", "16:9"]}),
+            json!({"sizes": ["10x10x10"]}),
+            json!({"durations_s": [0]}),
+            json!({"durations_s": [86401]}),
+            json!({"durations_s": [5, 5]}),
+            json!({"audio_formats": ["MP3"]}),
+            json!({"max_outputs": 0}),
+            json!({"max_outputs": 1001}),
+            json!({"max_input_chars": 0}),
+            json!({"native_audio": "true"}),
+            json!({"voices": [""]}),
+            json!({"resolutions": ["720p", "720p"]}),
+        ] {
+            let err = validate_media_profile(&bad_profile, "prof").unwrap_err();
+            assert_eq!(err.field, "prof");
+            assert_eq!(err.message, "prof: invalid mediaProfile");
+        }
+    }
+}

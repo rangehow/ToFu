@@ -163,63 +163,57 @@ impl TaskJournal {
     }
 
     pub async fn adopt_durable_stop(&mut self) -> Result<bool, RouteStorageError> {
-        let store = Arc::clone(&self.store);
-        let owner = self.user_id;
-        let task_id = self.task_id.clone();
-        let version = self.version;
-        let current = tokio::task::spawn_blocking(move || {
-            let stop = json!({"task_id":task_id,"user_id":owner});
-            let result = store.query(
-                "task_results.abort_requested",
-                stop.as_object().expect("task Stop query"),
-            );
-            match result {
-                Ok(reply) if reply["requested"] == false => return Ok(None),
-                Ok(reply) if reply["requested"] == true => {}
-                Ok(_) => {
-                    return Err(storage_error(
-                        "database_conflict",
-                        "Storage returned an invalid Stop projection.",
-                    ))
-                }
-                Err(error) if error.code == "database_unsupported" => return Ok(None),
-                Err(error) => return Err(error),
-            }
-            let lookup = json!({"key":task_id,"user_id":owner});
-            let record = store.query(
-                "task_results.replay_get",
-                lookup.as_object().expect("task Stop checkpoint query"),
-            )?;
-            let next = record["version"].as_u64().filter(|next| *next >= version);
-            if record["task_id"] != task_id
-                || record["user_id"] != owner
-                || record["status"] != "running"
-            {
+        let stop = json!({"task_id": self.task_id, "user_id": self.user_id});
+        let stop_map = stop.as_object().cloned().expect("task Stop query");
+        let result = crate::routes::storage_port::port_query_async(
+            &self.store,
+            "task_results.abort_requested",
+            stop_map,
+        )
+        .await;
+        match result {
+            Ok(reply) if reply["requested"] == false => return Ok(false),
+            Ok(reply) if reply["requested"] == true => {}
+            Ok(_) => {
                 return Err(storage_error(
                     "database_conflict",
-                    "The stopped task checkpoint is no longer active.",
-                ));
+                    "Storage returned an invalid Stop projection.",
+                ))
             }
-            next.map(Some).ok_or_else(|| {
-                storage_error(
-                    "database_conflict",
-                    "The Stop checkpoint version is unavailable.",
-                )
-            })
-        })
-        .await
-        .map_err(|_| {
-            storage_error(
-                "database_internal",
-                "Task Stop storage call did not finish.",
-            )
-        })??;
-        if let Some(version) = current {
-            self.version = version;
-            Ok(true)
-        } else {
-            Ok(false)
+            Err(error) if error.code == "database_unsupported" => return Ok(false),
+            Err(error) => return Err(error),
         }
+        let lookup = json!({"key": self.task_id, "user_id": self.user_id});
+        let lookup_map = lookup
+            .as_object()
+            .cloned()
+            .expect("task Stop checkpoint query");
+        let record = crate::routes::storage_port::port_query_async(
+            &self.store,
+            "task_results.replay_get",
+            lookup_map,
+        )
+        .await?;
+        let next = record["version"]
+            .as_u64()
+            .filter(|next| *next >= self.version);
+        if record["task_id"] != self.task_id
+            || record["user_id"] != self.user_id
+            || record["status"] != "running"
+        {
+            return Err(storage_error(
+                "database_conflict",
+                "The stopped task checkpoint is no longer active.",
+            ));
+        }
+        let version = next.ok_or_else(|| {
+            storage_error(
+                "database_conflict",
+                "The Stop checkpoint version is unavailable.",
+            )
+        })?;
+        self.version = version;
+        Ok(true)
     }
 
     pub async fn append_delta(&mut self, content: &str) -> Result<(), RouteStorageError> {
@@ -271,16 +265,8 @@ impl TaskJournal {
         payload: Value,
         command_id: Option<String>,
     ) -> Result<Value, RouteStorageError> {
-        let store = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || {
-            store.command(
-                name,
-                payload.as_object().expect("task storage command"),
-                command_id.as_deref(),
-            )
-        })
-        .await
-        .map_err(|_| storage_error("database_internal", "Task storage call did not finish."))?
+        let map = payload.as_object().cloned().expect("task storage command");
+        crate::routes::storage_port::port_command_async(&self.store, name, map, command_id).await
     }
 }
 

@@ -1308,18 +1308,31 @@ mod tests {
         assert_eq!(resolved["edition"]["id"], "icml-2027");
         assert!(resolved["page_limit"].is_number(), "{resolved}");
         // Unpinned/unverified future years refuse without draft_on.
-        assert!(resolve_edition(
+        let unpinned_err = resolve_edition(
             "neurips",
             Some(&json!(2027)),
             None,
             None,
             "submission",
             None,
-            &catalogue
+            &catalogue,
         )
-        .is_err());
+        .unwrap_err();
+        assert_eq!(unpinned_err.error_type, "TemplateRefused");
+        assert!(
+            unpinned_err.message.contains("2027"),
+            "unexpected unpinned error: {}",
+            unpinned_err.message
+        );
         // Missing year for a per-year venue refuses.
-        assert!(resolve_edition("icml", None, None, None, "submission", None, &catalogue).is_err());
+        let missing_year_err =
+            resolve_edition("icml", None, None, None, "submission", None, &catalogue).unwrap_err();
+        assert_eq!(missing_year_err.error_type, "TemplateRefused");
+        assert!(
+            missing_year_err.message.to_lowercase().contains("year"),
+            "unexpected missing-year error: {}",
+            missing_year_err.message
+        );
         // Draft-on an earlier pinned edition labels not submission-ready.
         let draft = resolve_edition(
             "neurips",

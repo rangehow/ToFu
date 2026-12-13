@@ -888,6 +888,13 @@ const PROMPT_TOO_LONG_PATTERNS: &[&str] = &[
     "request too large",
 ];
 
+/// Returns `true` when an HTTP 400/SSE provider error text indicates prompt
+/// context overflow (`PromptTooLongError` / `context_length_exceeded`).
+pub(crate) fn is_prompt_too_long_message(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    contains_any(&lower, PROMPT_TOO_LONG_PATTERNS)
+}
+
 const SSE_QUOTA_PATTERNS: &[&str] = &[
     "too many tokens",
     "too many requests",

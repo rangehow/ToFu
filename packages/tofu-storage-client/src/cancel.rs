@@ -50,6 +50,8 @@ pub struct Cancellation {
     cancelled: AtomicBool,
     bound: Mutex<Vec<(u64, InterruptSocket)>>,
     next: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "async")]
+    notify: tokio::sync::Notify,
 }
 
 impl Cancellation {
@@ -59,9 +61,25 @@ impl Cancellation {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        #[cfg(feature = "async")]
+        self.notify.notify_waiters();
         for (_, stream) in self.bound.lock().unwrap_or_else(|p| p.into_inner()).iter() {
             stream.shutdown();
         }
+    }
+
+    #[cfg(feature = "async")]
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
     }
 
     pub fn is_cancelled(&self) -> bool {

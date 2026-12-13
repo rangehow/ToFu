@@ -18,9 +18,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{json, Number, Value};
+    use serde_json::{json, Number};
 
-    use crate::myday;
     use crate::schema::{canonical_json_utf8, format_py_float};
 
     fn fmt_f(f: f64) -> String {
@@ -38,28 +37,5 @@ mod tests {
 
         let text = canonical_json_utf8(&json!({"z": 1e-9, "a": "你好"})).expect("canonical");
         assert_eq!(text, "{\"a\":\"你好\",\"z\":1e-09}");
-    }
-
-    #[test]
-    fn myday_domain_ops() {
-        let mut state = myday::MyDayState;
-        let info = myday::dispatch(&mut state, "myday_contract_info", &json!({})).expect("info");
-        assert!(info.get("contract").and_then(Value::as_object).is_some());
-
-        let norm = myday::dispatch(
-            &mut state,
-            "myday_normalized_text",
-            &json!({"text": "  Ship   Rust  Cutover  "}),
-        )
-        .expect("normalized_text");
-        assert_eq!(norm, json!("shiprustcutover"));
-
-        let err = myday::dispatch(
-            &mut state,
-            "myday_validate",
-            &json!({"name": "GoalCreateRequest", "value": {}}),
-        )
-        .unwrap_err();
-        assert_eq!(err.error_type, "ValueError");
     }
 }

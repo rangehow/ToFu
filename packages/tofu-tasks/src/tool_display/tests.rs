@@ -420,4 +420,834 @@ fn stringified_json_args_are_parsed_gracefully() {
         &Value::String(r#"{"path":"src/main.rs"}"#.into()),
     );
     assert_eq!(start.query, "Read src/main.rs");
+
+    // Malformed JSON strings, non-object JSON, null, arrays, and numbers never panic.
+    for bad in [
+        Value::Null,
+        json!(42),
+        json!([1, 2, 3]),
+        json!("not-json"),
+        json!("[1,2,3]"),
+    ] {
+        let d = format_tool_start("read_file", &bad);
+        assert_eq!(d.query, "Read file");
+        assert_eq!(d.attention_kind, "routine");
+    }
+}
+
+#[test]
+fn secret_and_credential_redaction_protects_urls_mcp_and_generic_fallback() {
+    // short_url strips userinfo credentials, query tokens, and fragments.
+    assert_eq!(
+        short_url(
+            "https://alice:super_secret_pw@api.example.com/v1/data?api_key=sk-live-999#tok",
+            60
+        ),
+        "api.example.com/v1/data"
+    );
+    assert_eq!(
+        short_url(
+            "//user:pass@cdn.example.com/path/to/file.bin?sig=secret",
+            60
+        ),
+        "cdn.example.com/path/to/file.bin"
+    );
+
+    // Download tools put credential-free host+path into _display_query.
+    let dl = format_tool_start(
+        "download_file",
+        &json!({"url": "https://user:hunter2@files.example.com/archive.tar.gz?token=tok123"}),
+    );
+    let dq = dl.extra_fields["_display_query"].as_str().unwrap();
+    assert_eq!(dq, "Download to server: files.example.com/archive.tar.gz");
+    assert!(!dq.contains("hunter2"));
+    assert!(!dq.contains("tok123"));
+    assert_eq!(dl.extra_fields["_serverDownload"], json!(true));
+
+    // MCP URL args strip userinfo and query secrets.
+    let mcp_url = format_tool_start(
+        "mcp__http__fetch",
+        &json!({"url": "https://svc:mysecret@internal.example.com/v2/items?api_key=sk-abc"}),
+    );
+    assert_eq!(mcp_url.query, "http/fetch — internal.example.com/v2/items");
+    assert!(!mcp_url.query.contains("mysecret"));
+    assert!(!mcp_url.query.contains("sk-abc"));
+
+    // Generic fallback NEVER echoes secret/token/password/credential/cookie/authorization keys.
+    let only_secrets = format_tool_start(
+        "custom_auth_sync",
+        &json!({
+            "api_key": "sk-secret-123",
+            "password": "my-password",
+            "access_token": "ghp_secret",
+            "authorization": "Bearer xyz",
+            "client_secret": "s3cr3t",
+            "private_key": "-----BEGIN KEY-----",
+            "cookie": "session=abc",
+            "credential": "cred-val"
+        }),
+    );
+    assert_eq!(only_secrets.query, "Custom auth sync");
+    for leaked in [
+        "sk-secret-123",
+        "my-password",
+        "ghp_secret",
+        "Bearer",
+        "s3cr3t",
+        "BEGIN KEY",
+        "session=abc",
+        "cred-val",
+    ] {
+        assert!(
+            !only_secrets.query.contains(leaked),
+            "generic fallback leaked secret {leaked:?}: {}",
+            only_secrets.query
+        );
+    }
+
+    // Generic fallback picks non-sensitive scalar over sensitive keys and redacts URL creds.
+    let mixed = format_tool_start(
+        "custom_webhook",
+        &json!({
+            "api_key": "sk-secret-999",
+            "url": "https://bot:pw123@hooks.example.com/trigger?secret=xyz"
+        }),
+    );
+    assert_eq!(mixed.query, "Custom webhook: hooks.example.com/trigger");
+    assert!(!mixed.query.contains("sk-secret-999"));
+    assert!(!mixed.query.contains("pw123"));
+    assert!(!mixed.query.contains("xyz"));
+}
+
+#[test]
+fn browser_tool_family_covers_every_action_and_tab_title_truncation() {
+    let long_title = "测".repeat(70);
+    let long_tab = format_tool_start("browser_snapshot", &json!({"_tab_title": long_title}));
+    assert!(long_tab.query.starts_with("Snapshot \""));
+    assert!(long_tab.query.ends_with("…\""));
+    assert_eq!(long_tab.attention_kind, "routine");
+
+    assert_eq!(
+        format_tool_start("browser_site", &json!({})).query,
+        "Discover site capabilities"
+    );
+    assert_eq!(
+        format_tool_start(
+            "browser_site",
+            &json!({"site": "github", "operation": "issues"})
+        )
+        .query,
+        "Site github — issues"
+    );
+    assert_eq!(
+        format_tool_start("browser_site", &json!({"site": "docs"})).query,
+        "Site docs — inspect"
+    );
+    assert_eq!(
+        format_tool_start("browser_list_tabs", &json!({})).query,
+        "List browser tabs"
+    );
+    assert_eq!(
+        format_tool_start("browser_tabs", &json!({})).query,
+        "List browser tabs"
+    );
+    assert_eq!(
+        format_tool_start("browser_read_page", &json!({"mode": "auto"})).query,
+        "Read current tab"
+    );
+    assert_eq!(
+        format_tool_start(
+            "browser_read_page",
+            &json!({"tabId": 7, "mode": "markdown"})
+        )
+        .query,
+        "Read tab [markdown]"
+    );
+    assert_eq!(
+        format_tool_start("browser_get_text", &json!({})).query,
+        "Extract text from current tab"
+    );
+    assert_eq!(
+        format_tool_start("browser_wait", &json!({"selector": "#ready"})).query,
+        "Wait on current tab: #ready"
+    );
+    assert_eq!(
+        format_tool_start("browser_wait", &json!({})).query,
+        "Wait on current tab"
+    );
+    assert_eq!(
+        format_tool_start("browser_som_overlay", &json!({})).query,
+        "Mark interactive elements in current tab"
+    );
+    assert_eq!(
+        format_tool_start("browser_research_page", &json!({"url": "https://a.test"})).query,
+        "Research website → https://a.test"
+    );
+    assert_eq!(
+        format_tool_start("browser_research_page", &json!({})).query,
+        "Research website"
+    );
+    assert_eq!(
+        format_tool_start("browser_devtools", &json!({})).query,
+        "DevTools console read (current tab)"
+    );
+    assert_eq!(
+        format_tool_start("browser_devtools", &json!({"action": "network_log"})).query,
+        "DevTools network log (current tab)"
+    );
+    assert_eq!(
+        format_tool_start("browser_execute_js", &json!({"tab_id": 2})).query,
+        "Execute JS in tab"
+    );
+    assert_eq!(
+        format_tool_start("browser_screenshot", &json!({"fullPage": false})).query,
+        "Screenshot (viewport) current tab"
+    );
+    assert_eq!(
+        format_tool_start("browser_screenshot", &json!({"full_page": true})).query,
+        "Screenshot (full page) current tab"
+    );
+    assert_eq!(
+        format_tool_start("browser_get_cookies", &json!({"domain": "example.com"})).query,
+        "Get cookies [example.com]"
+    );
+    assert_eq!(
+        format_tool_start("browser_get_cookies", &json!({})).query,
+        "Get cookies [all]"
+    );
+    assert_eq!(
+        format_tool_start("browser_get_history", &json!({"query": "rust"})).query,
+        "Search history [rust]"
+    );
+    assert_eq!(
+        format_tool_start("browser_close_tab", &json!({"tabIds": [1, 2, 3]})).query,
+        "Close 3 tabs"
+    );
+    assert_eq!(
+        format_tool_start("browser_close_tab", &json!({"tabId": 5})).query,
+        "Close tab"
+    );
+    assert_eq!(
+        format_tool_start(
+            "browser_navigate",
+            &json!({"url": "https://x.test", "newTab": true})
+        )
+        .query,
+        "Open new tab → https://x.test"
+    );
+    assert_eq!(
+        format_tool_start("browser_navigate", &json!({"url": "https://x.test"})).query,
+        "Navigate current tab → https://x.test"
+    );
+    assert_eq!(
+        format_tool_start(
+            "browser_click",
+            &json!({"rightClick": true, "selector": "#menu"})
+        )
+        .query,
+        "Right-click current tab: #menu"
+    );
+    assert_eq!(
+        format_tool_start("browser_type", &json!({"text": "hello"})).query,
+        "Type into current tab: hello"
+    );
+    assert_eq!(
+        format_tool_start("browser_press_key", &json!({"keys": "Enter"})).query,
+        "Press Enter (current tab)"
+    );
+    assert_eq!(
+        format_tool_start(
+            "browser_scroll",
+            &json!({"direction": "up", "selector": "#feed"})
+        )
+        .query,
+        "Scroll up (current tab): #feed"
+    );
+    assert_eq!(
+        format_tool_start(
+            "browser_check",
+            &json!({"checked": false, "text": "Opt-in"})
+        )
+        .query,
+        "Uncheck current tab: Opt-in"
+    );
+    assert_eq!(
+        format_tool_start("browser_select_option", &json!({"option": "US"})).query,
+        "Select option current tab: US"
+    );
+    assert_eq!(
+        format_tool_start("browser_menu_click", &json!({"item_text": "Export"})).query,
+        "Menu click (current tab): Export"
+    );
+    assert_eq!(
+        format_tool_start("browser_fill_form", &json!({"fields": [{}, {}]})).query,
+        "Fill form current tab: 2 fields"
+    );
+    assert_eq!(
+        format_tool_start("browser_preview_page", &json!({"path": "index.html"})).query,
+        "Render page preview: index.html"
+    );
+    assert_eq!(
+        format_tool_start("browser_preview_page", &json!({})).query,
+        "Render page preview"
+    );
+}
+
+#[test]
+fn mcp_tool_formatting_covers_namespacing_containers_resources_modifiers_and_batches() {
+    assert_eq!(parse_namespaced_mcp_name("mcp____tool"), None);
+    assert_eq!(parse_namespaced_mcp_name("mcp__srv__"), None);
+    assert_eq!(parse_namespaced_mcp_name("plain_tool"), None);
+    assert_eq!(
+        parse_namespaced_mcp_name("mcp__git__diff"),
+        Some(("git".to_string(), "diff".to_string()))
+    );
+
+    // mcp_call variations.
+    assert_eq!(
+        format_tool_start(
+            "mcp_call",
+            &json!({"server": "github", "tool": "get_issue", "arguments": {"owner": "acme", "repo": "core", "issue_number": 42}})
+        )
+        .query,
+        "github/get_issue — acme/core#42"
+    );
+    assert_eq!(
+        format_tool_start("mcp_call", &json!({"tool": "ping"})).query,
+        "MCP ping"
+    );
+    assert_eq!(
+        format_tool_start("mcp_call", &json!({"server": "redis"})).query,
+        "MCP redis"
+    );
+    assert_eq!(format_tool_start("mcp_call", &json!({})).query, "MCP call");
+
+    // Cluster/namespace + long job_id shortening + job_ids > 2 + doc URL cid extraction.
+    assert_eq!(
+        format_tool_start(
+            "mcp__k8s__logs",
+            &json!({"cluster": "prod", "namespace": "ml", "pod_name": "psx-worker-long-identifier-123456"})
+        )
+        .query,
+        "k8s/logs — psx-work…123456 @ prod/ml"
+    );
+    assert_eq!(
+        format_tool_start("mcp__batch__status", &json!({"job_ids": "j1, j2, j3, j4"})).query,
+        "batch/status — j1, j2 +2 more"
+    );
+    assert_eq!(
+        format_tool_start(
+            "mcp__wiki__read",
+            &json!({"doc": "https://wiki.internal/collabpage/987654/edit", "field": "body", "node_id": "n1", "dry_run": true})
+        )
+        .query,
+        "wiki/read — 987654 · field=body · node_id=n1"
+    );
+
+    // Batch paths with creates & deletes + owner/repo scope.
+    let batch = format_tool_start(
+        "mcp__github__push_files",
+        &json!({
+            "owner": "acme",
+            "repo": "web",
+            "files": [{"path": "src/a.ts"}, "src/b.ts"],
+            "delete_paths": ["old.ts"]
+        }),
+    );
+    assert_eq!(
+        batch.query,
+        "github/push_files — 3 files @ acme/web:\n• src/a.ts\n• src/b.ts\n• − old.ts"
+    );
+}
+
+#[test]
+fn fs_patch_search_git_command_and_gateway_edge_cases() {
+    // Execute gateway edge cases.
+    assert_eq!(
+        format_tool_start("execute", &json!({"program": "return 1;"})).query,
+        "Programmatic tool call"
+    );
+    assert_eq!(
+        format_tool_start("execute", &json!({"input": "{\"execution\": {}}"})).query,
+        "Tool execution batch"
+    );
+    assert_eq!(
+        format_tool_start("execute", &json!({"input": "{\"calls\": [broken"})).query,
+        "Tool execution batch"
+    );
+    assert_eq!(
+        format_tool_start("execute", &json!({"calls": [{}, {}]})).query,
+        "Tool batch (2 calls)"
+    );
+    assert_eq!(
+        format_tool_start("execute", &json!({})).query,
+        "Tool execution batch"
+    );
+
+    // read_files shorthand, stringified reads, attachments, >4 files, rootnames.
+    assert_eq!(
+        format_tool_start("read_files", &json!({"paths": ["a.rs", "b.rs"]})).query,
+        "Read 2 files: a.rs; b.rs"
+    );
+    assert_eq!(
+        format_tool_start(
+            "read_files",
+            &json!({"reads": r#"[{"path":"att_media_1"},{"path":"r1:dir/a.rs","start_line":5},{"path":"x/b.rs"},{"path":"x/c.rs"},{"path":"x/d.rs"}]"#})
+        )
+        .query,
+        "Read 5 files: uploaded attachment att_media_1; r1:a.rs L5+; b.rs; c.rs +1 more"
+    );
+    assert_eq!(
+        format_tool_start("read_files", &json!({})).query,
+        "Read files (empty)"
+    );
+
+    // Write/edit/diff/insert/patch/list/glob/grep/git/create_project.
+    assert_eq!(
+        format_tool_start(
+            "write_file",
+            &json!({"path": "a.rs", "description": "init"})
+        )
+        .query,
+        "Write a.rs — init"
+    );
+    assert_eq!(
+        format_tool_start(
+            "multi_edit",
+            &json!({"edits": [{"path": "a.rs"}, {"path": "b.rs"}]})
+        )
+        .query,
+        "Edit 2 files"
+    );
+    assert_eq!(
+        format_tool_start("apply_diff", &json!({"path": "a.rs"})).query,
+        "Patch a.rs"
+    );
+    assert_eq!(
+        format_tool_start(
+            "apply_diffs",
+            &json!({"edits": [{"path": "a.rs"}, {"path": "b.rs"}, {"path": "c.rs"}, {"path": "d.rs"}]})
+        )
+        .query,
+        "Patch 4 files"
+    );
+    assert_eq!(
+        format_tool_start(
+            "insert_content",
+            &json!({"path": "a.rs", "position": "before", "description": "header"})
+        )
+        .query,
+        "Insert into a.rs (before) — header"
+    );
+    assert_eq!(
+        format_tool_start("insert_contents", &json!({})).query,
+        "Insert (empty)"
+    );
+    assert_eq!(
+        format_tool_start(
+            "apply_patch",
+            &json!({"patch": "--- a/x.rs\n+++ b/x.rs\n*** Add File: y.rs\n"})
+        )
+        .query,
+        "Apply patch: x.rs, y.rs"
+    );
+    assert_eq!(format_tool_start("list_dir", &json!({})).query, "List .");
+    assert_eq!(
+        format_tool_start(
+            "glob",
+            &json!({"searches": [{"pattern": "*.rs", "path": "src"}, {"pattern": "*.toml"}]})
+        )
+        .query,
+        "Find 2 patterns: *.rs in src; *.toml"
+    );
+    assert_eq!(
+        format_tool_start(
+            "grep_search",
+            &json!({"pattern": "fn main", "include": "*.rs", "path": "packages"})
+        )
+        .query,
+        "Search /fn main/ in *.rs (packages)"
+    );
+    assert_eq!(
+        format_tool_start("git_status", &json!({"path": "src"})).query,
+        "Git status (src)"
+    );
+    assert_eq!(
+        format_tool_start("git_log", &json!({"branch": "main"})).query,
+        "Git log: main"
+    );
+    assert_eq!(
+        format_tool_start("create_project", &json!({"path": "/tmp/p", "name": "demo"})).query,
+        "Create project /tmp/p (name=demo)"
+    );
+
+    // Command & handle formatting with _handle_labels.
+    assert_eq!(
+        format_tool_start("code_exec", &json!({"code": "print(1)\nprint(2)"})).query,
+        "$ print(1) print(2)"
+    );
+    assert_eq!(
+        format_tool_start(
+            "poll",
+            &json!({"ids": ["bg_1", "bg_2"], "_handle_labels": {"bg_1": "cargo test"}, "wait_s": 5})
+        )
+        .query,
+        "Poll 2 handles: cargo test +1 (wait)"
+    );
+    assert_eq!(
+        format_tool_start(
+            "kill",
+            &json!({"id": "bg_1", "_handle_labels": {"bg_1": "build"}})
+        )
+        .query,
+        "Kill: build"
+    );
+}
+
+#[test]
+fn coordination_domain_paper_research_media_and_resource_families() {
+    // Coordination, swarm, project, scheduler, desktop.
+    assert_eq!(
+        format_tool_start("delegate_project_work", &json!({})).query,
+        "Delegate project work"
+    );
+    assert_eq!(
+        format_tool_start("ask_human", &json!({"question": "Approve deploy?"})).query,
+        "Approve deploy?"
+    );
+    assert_eq!(
+        format_tool_start("request_approval", &json!({"reason": "Delete branch"})).query,
+        "Request approval: Delete branch"
+    );
+    assert_eq!(
+        format_tool_start(
+            "todo_write",
+            &json!({"todos": [{"status": "completed"}, {"status": "pending"}]})
+        )
+        .query,
+        "Checklist: 2 steps (1 done)"
+    );
+    let sp = format_tool_start("spawn_agents", &json!({"agents": [{}, {}]}));
+    assert_eq!(sp.query, "Spawning 2 agents…");
+    assert_eq!(sp.extra_fields["_swarm"], json!(true));
+    assert_eq!(
+        format_tool_start("await_agents", &json!({"ids": ["a1"], "mode": "all"})).query,
+        "Awaiting 1 agent (all)"
+    );
+    assert_eq!(
+        format_tool_start("get_agent_result", &json!({"agent_ids": ["a1", "a2"]})).query,
+        "Fetching 2 agent results"
+    );
+    assert_eq!(
+        format_tool_start("worktree_create", &json!({"branch": "feat/x"})).query,
+        "Create worktree: feat/x"
+    );
+    assert_eq!(
+        format_tool_start(
+            "project_intervene",
+            &json!({"_conv_title": "Lead", "hard_abort": true})
+        )
+        .query,
+        "Hard intervene → \"Lead\""
+    );
+    assert_eq!(
+        format_tool_start("project_board_claim", &json!({"task_id": "t-9"})).query,
+        "Board claim: t-9"
+    );
+    assert_eq!(
+        format_tool_start("coordinator_checkpoint", &json!({"summary": "wave 1"})).query,
+        "Coordinator checkpoint: wave 1"
+    );
+    assert_eq!(
+        format_tool_start("integration_submit", &json!({"summary": "PR ready"})).query,
+        "Submit Git integration: PR ready"
+    );
+    assert_eq!(
+        format_tool_start(
+            "schedule_create",
+            &json!({"name": "Nightly", "schedule": "0 2 * * *"})
+        )
+        .query,
+        "Create schedule \"Nightly\" · 0 2 * * *"
+    );
+    assert_eq!(
+        format_tool_start("timer_create", &json!({"check_instruction": "check CI"})).query,
+        "Create timer watcher: check CI"
+    );
+    assert_eq!(
+        format_tool_start(
+            "desktop_gui_action",
+            &json!({"action": "type", "text": "hi"})
+        )
+        .query,
+        "Desktop GUI: type \"hi\""
+    );
+    assert_eq!(
+        format_tool_start("await_device", &json!({"device": "mac", "reason": "build"})).query,
+        "Wait for device: mac · build"
+    );
+
+    // Memory, knowledge, artifacts, skills, conversations, media, motion, deliverables, paper, research, local_serve.
+    assert_eq!(
+        format_tool_start(
+            "merge_memories",
+            &json!({"memory_ids": [1, 2], "name": "Prefs"})
+        )
+        .query,
+        "Merging 2 memories → Prefs"
+    );
+    assert_eq!(
+        format_tool_start(
+            "search_memories",
+            &json!({"mode": "owner", "query": "style"})
+        )
+        .query,
+        "Searching owner memory: style"
+    );
+    assert_eq!(
+        format_tool_start("knowledge_get", &json!({"id": "doc-7"})).query,
+        "Read knowledge: doc-7"
+    );
+    assert_eq!(
+        format_tool_start("search_tool_artifact", &json!({"searches": [{}, {}]})).query,
+        "Search 2 saved tool results"
+    );
+    assert_eq!(
+        format_tool_start(
+            "read_skill_resource",
+            &json!({"skill_id": "doc-pipe", "resource": "skill://doc-pipe/GUIDE.md"})
+        )
+        .query,
+        "Read doc-pipe: GUIDE.md"
+    );
+    let img = format_tool_start("generate_image", &json!({"prompt": "sunrise over sea"}));
+    assert_eq!(img.query, "Generating: sunrise over sea");
+    assert_eq!(img.extra_fields["imagePrompt"], "sunrise over sea");
+    assert_eq!(
+        format_tool_start(
+            "inspect_image",
+            &json!({"path": "a/b/shot.png", "zoom": 2.5, "rotate": 90, "grid": true})
+        )
+        .query,
+        "shot.png — 2.5×, 90°, grid"
+    );
+    assert_eq!(
+        format_tool_start(
+            "inspect_video",
+            &json!({"path": "clips/demo.mp4", "start": 65, "end": 3661})
+        )
+        .query,
+        "demo.mp4 — 01:05–1:01:01"
+    );
+    assert_eq!(
+        format_tool_start(
+            "motion_video_render",
+            &json!({"project_dir": "v/intro", "output": "out/intro.mp4", "quality": "high"})
+        )
+        .query,
+        "Render intro → intro.mp4 (high)"
+    );
+    assert_eq!(
+        format_tool_start(
+            "produce_report",
+            &json!({"topic": "AI Safety", "depth": "deep"})
+        )
+        .query,
+        "Research report: AI Safety (deep)"
+    );
+    assert_eq!(
+        format_tool_start(
+            "produce_research",
+            &json!({"direction": "sparse attention"})
+        )
+        .query,
+        "Research ideas: sparse attention"
+    );
+    assert_eq!(
+        format_tool_start(
+            "paper_build",
+            &json!({"action": "check", "path": "main.tex"})
+        )
+        .query,
+        "Paper build diagnostics: main.tex"
+    );
+    assert_eq!(
+        format_tool_start("paper_import_arxiv", &json!({"arxiv_id": "2401.00001"})).query,
+        "Import arXiv: 2401.00001"
+    );
+    assert_eq!(
+        format_tool_start("research_search", &json!({"query": "diffusion models"})).query,
+        "Research search: diffusion models"
+    );
+    assert_eq!(
+        format_tool_start("resource_execute", &json!({"command": "nvidia-smi"})).query,
+        "Resource execute: nvidia-smi"
+    );
+    assert_eq!(
+        format_tool_start(
+            "local_serve_deploy",
+            &json!({"model_path": "/models/qwen.gguf", "engine": "vllm"})
+        )
+        .query,
+        "Deploy local model: qwen.gguf · vllm"
+    );
+}
+
+#[test]
+fn result_cards_handle_plain_text_errors_empty_and_edge_variants() {
+    // search_tools non-JSON / non-catalog returns None; enum/oneOf schema types parsed.
+    assert_eq!(
+        format_tool_result("search_tools", &json!({}), "not json", false).results,
+        None
+    );
+    assert_eq!(
+        format_tool_result("search_tools", &json!({}), "{}", false).results,
+        None
+    );
+    let st_out = json!({
+        "results": [{
+            "toolName": "x",
+            "parameters": {
+                "properties": {
+                    "mode": {"enum": ["a", "b"]},
+                    "val": {"oneOf": [{"type": "string"}]},
+                    "empty_type": {"type": ["null"]}
+                }
+            }
+        }]
+    })
+    .to_string();
+    let st_res = format_tool_result("search_tools", &json!({}), &st_out, false);
+    let st_row = &st_res.results.unwrap()[0];
+    assert_eq!(st_row["namespace"], "general");
+    let args = st_row["arguments"].as_array().unwrap();
+    assert_eq!(args.len(), 3);
+
+    // run_command JSON receipt, interrupted marker, error without exit code, standalone bg handle.
+    let json_cmd = format_tool_result(
+        "code_exec",
+        &json!({"code": "x=1"}),
+        &json!({"exitCode": "background", "commandId": "bg_aabbccddeeff"}).to_string(),
+        false,
+    );
+    let jm = &json_cmd.results.unwrap()[0];
+    assert_eq!(jm["backgrounded"], true);
+    assert_eq!(jm["backgroundCommandId"], "bg_aabbccddeeff");
+    assert_eq!(jm["badge"], "background");
+
+    let intr = format_tool_result(
+        "run_command",
+        &json!({"command": "make"}),
+        "running...\n[Command interrupted by user]",
+        true,
+    );
+    let im = &intr.results.unwrap()[0];
+    assert_eq!(im["interrupted"], true);
+    assert_eq!(im["exitCode"], "interrupted");
+    assert_eq!(im["badge"], "interrupted");
+
+    let bare_err = format_tool_result("run_command", &json!({"command": "bad"}), "boom", true);
+    let bm = &bare_err.results.unwrap()[0];
+    assert_eq!(bm["exitCode"], "?");
+    assert_eq!(bm["badge"], "failed");
+
+    let bg_plain = format_tool_result(
+        "run_command",
+        &json!({"command": "serve"}),
+        "[Running in background as bg_0123456789af]",
+        false,
+    );
+    assert_eq!(
+        bg_plain.results.unwrap()[0]["backgroundCommandId"],
+        "bg_0123456789af"
+    );
+
+    // Write/insert_contents JSON editSummaries and plain error card.
+    let ins = format_tool_result(
+        "insert_contents",
+        &json!({"edits": [{"path": "src/a.rs"}]}),
+        &json!({"edit_summaries": [{"path": "src/a.rs", "status": "ok"}]}).to_string(),
+        false,
+    );
+    let ins_meta = &ins.results.unwrap()[0];
+    assert_eq!(ins_meta["path"], "src/a.rs");
+    assert_eq!(ins_meta["badge"], "1/1 insertions");
+    let wr_err = format_tool_result("write_file", &json!({"path": "a.rs"}), "disk full", true);
+    assert_eq!(wr_err.results.unwrap()[0]["badge"], "error");
+
+    // web_search plain markdown evidence + [S1] deduplication.
+    let plain_ws = "### Evidence [1] — Rust Docs\nURL: https://doc.rust-lang.org\nSource: web\nSummary: Official docs\n\n[S2] Duplicate\nURL: https://doc.rust-lang.org\n\n[S3] Cargo Book\nURL: https://doc.rust-lang.org/cargo\n> Package manager";
+    let ws_res = format_tool_result("web_search", &json!({}), plain_ws, false)
+        .results
+        .unwrap();
+    assert_eq!(ws_res.len(), 2);
+    assert_eq!(ws_res[0]["title"], "Rust Docs");
+    assert_eq!(ws_res[0]["fetched"], true);
+    assert_eq!(ws_res[1]["title"], "Cargo Book");
+    assert_eq!(ws_res[1]["fetched"], false);
+
+    // web_fetch plain text headers + body snippet + error flag.
+    let wf_plain = format_tool_result(
+        "fetch_url",
+        &json!({"url": "https://example.com/a"}),
+        "Title: Example Page\n\nFirst body line here.",
+        true,
+    )
+    .results
+    .unwrap();
+    assert_eq!(wf_plain[0]["title"], "Example Page");
+    assert_eq!(wf_plain[0]["snippet"], "First body line here.");
+    assert_eq!(wf_plain[0]["fetched"], false);
+    assert_eq!(
+        format_tool_result("fetch_url", &json!({}), "no url anywhere", false).results,
+        None
+    );
+
+    // todo_write cleared, no_op, rejected with reason, and missing todos.
+    let cleared = format_tool_result("todo_write", &json!({"todos": []}), "", false)
+        .results
+        .unwrap();
+    assert_eq!(cleared[0]["badge"], "cleared");
+    assert_eq!(cleared[0]["title"], "Checklist cleared");
+
+    let rej = format_tool_result(
+        "todo_write",
+        &json!({}),
+        &json!({"todos": [{"content": "a", "status": "pending"}], "rejected": true, "reason": "stale"})
+            .to_string(),
+        false,
+    )
+    .results
+    .unwrap();
+    assert_eq!(rej[0]["badge"], "rejected");
+    assert_eq!(rej[0]["todoRejectReason"], "stale");
+
+    let noop = format_tool_result(
+        "todo_write",
+        &json!({}),
+        &json!({"state": {"todos": [{"content": "a", "status": "pending"}]}, "no_op": true})
+            .to_string(),
+        false,
+    )
+    .results
+    .unwrap();
+    assert_eq!(noop[0]["badge"], "unchanged");
+    assert_eq!(
+        format_tool_result("todo_write", &json!({}), "plain", false).results,
+        None
+    );
+
+    // spawn_agents missing shape returns None; agents-only populates badge.
+    assert_eq!(
+        format_tool_result("spawn_agents", &json!({}), "{}", false).results,
+        None
+    );
+    let sp_res = format_tool_result(
+        "spawn_subagent",
+        &json!({}),
+        &json!({"agents": [{"id": "a1"}, {"id": "a2"}]}).to_string(),
+        false,
+    );
+    assert_eq!(sp_res.results.unwrap()[0]["badge"], "2 agents");
+    assert_eq!(sp_res.extra_fields["_swarm"], true);
 }

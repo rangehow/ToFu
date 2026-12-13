@@ -19,8 +19,10 @@ use crate::credential::{select_credential, Source};
 use http::HeaderMap;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tofu_contracts::generated_api_v1::Operation;
@@ -68,6 +70,15 @@ impl std::fmt::Display for AuthError {
     }
 }
 
+pub type AsyncDeferredTouch = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+pub type AsyncValidateFuture<'a> = Pin<
+    Box<
+        dyn Future<Output = Result<(Option<AuthContext>, Option<AsyncDeferredTouch>), AuthError>>
+            + Send
+            + 'a,
+    >,
+>;
+
 /// Credential validation port. The production implementation is
 /// [`StorageAuth`]; tests provide a deterministic fake.
 pub trait CredentialValidator: Send + Sync {
@@ -89,6 +100,13 @@ pub trait CredentialValidator: Send + Sync {
     ) -> Result<(Option<AuthContext>, Option<DeferredTouch>), AuthError> {
         self.validate(token).map(|context| (context, None))
     }
+
+    /// Optional native async validation path (implemented by [`StorageAuth`]
+    /// over the multiplexed `storage.v2` transport so callers avoid
+    /// `spawn_blocking` on cold auth misses and background audit touches).
+    fn validate_async<'a>(&'a self, _token: &'a str) -> Option<AsyncValidateFuture<'a>> {
+        None
+    }
 }
 
 /// The two storage operations the auth owner needs. The production
@@ -98,6 +116,21 @@ pub trait CredentialValidator: Send + Sync {
 pub trait CredentialStore: Send + Sync {
     fn validate(&self, secret_hash: &str, now: f64) -> Result<Option<Value>, AuthError>;
     fn touch(&self, payload: &Map<String, Value>) -> Result<(), AuthError>;
+
+    fn validate_async<'a>(
+        &'a self,
+        _secret_hash: String,
+        _now: f64,
+    ) -> Option<Pin<Box<dyn Future<Output = Result<Option<Value>, AuthError>> + Send + 'a>>> {
+        None
+    }
+
+    fn touch_async(
+        &self,
+        _payload: Map<String, Value>,
+    ) -> Option<Pin<Box<dyn Future<Output = Result<(), AuthError>> + Send + 'static>>> {
+        None
+    }
 }
 
 struct StorageClientStore {
@@ -129,6 +162,49 @@ impl CredentialStore for StorageClientStore {
             )
             .map(|_| ())
             .map_err(|error| AuthError::Storage(error.code.clone()))
+    }
+
+    fn validate_async<'a>(
+        &'a self,
+        secret_hash: String,
+        now: f64,
+    ) -> Option<Pin<Box<dyn Future<Output = Result<Option<Value>, AuthError>> + Send + 'a>>> {
+        if !self.client.has_async_mux() {
+            return None;
+        }
+        Some(Box::pin(async move {
+            let payload = Map::from_iter([
+                ("secret_hash".to_string(), Value::String(secret_hash)),
+                ("now".to_string(), Value::from(now)),
+            ]);
+            self.client
+                .query_async("credential.validate", Some(&payload), None, None)
+                .await
+                .map(|row| if row.is_null() { None } else { Some(row) })
+                .map_err(|error| AuthError::Storage(error.code.clone()))
+        }))
+    }
+
+    fn touch_async(
+        &self,
+        payload: Map<String, Value>,
+    ) -> Option<Pin<Box<dyn Future<Output = Result<(), AuthError>> + Send + 'static>>> {
+        if !self.client.has_async_mux() {
+            return None;
+        }
+        let client = Arc::clone(&self.client);
+        Some(Box::pin(async move {
+            client
+                .command_async(
+                    "credential.touch",
+                    Some(&payload),
+                    None,
+                    Some(client.request_timeout()),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|error| AuthError::Storage(error.code.clone()))
+        }))
     }
 }
 
@@ -470,6 +546,48 @@ impl CredentialValidator for StorageAuth {
         });
         Ok((context, touch))
     }
+
+    fn validate_async<'a>(&'a self, token: &'a str) -> Option<AsyncValidateFuture<'a>> {
+        let normalized = token.trim();
+        if !TOKEN_PREFIXES
+            .iter()
+            .any(|prefix| normalized.starts_with(prefix))
+        {
+            return Some(Box::pin(async { Ok((None, None)) }));
+        }
+        let secret_hash = sha256_hex(normalized);
+        if let Some(context) = self.cached_context(&secret_hash) {
+            return Some(Box::pin(async move { Ok((Some(context), None)) }));
+        }
+        let now = unix_seconds();
+        let fut = self.store.validate_async(secret_hash.clone(), now)?;
+        Some(Box::pin(async move {
+            let row = fut.await?;
+            let Some(row) = row else {
+                return Ok((None, None));
+            };
+            let context = context_from_row(&row)?;
+            let expires_at = row.get("expires_at").and_then(Value::as_f64);
+            self.cache_context(&secret_hash, &context, expires_at);
+            let touch_payload = self.prepare_touch_payload(&row, now);
+            let touch = touch_payload.map(|payload| {
+                if let Some(fut) = self.store.touch_async(payload.clone()) {
+                    Box::pin(async move {
+                        let _ = fut.await;
+                    }) as AsyncDeferredTouch
+                } else {
+                    let store = Arc::clone(&self.store);
+                    Box::pin(async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = store.touch(&payload);
+                        })
+                        .await;
+                    }) as AsyncDeferredTouch
+                }
+            });
+            Ok((Some(context), touch))
+        }))
+    }
 }
 
 /// The auth decision returned to the host. `Allow` continues to the proxy,
@@ -774,6 +892,16 @@ impl AuthGate {
         });
     }
 
+    fn spawn_best_effort_touch_async(&self, touch: AsyncDeferredTouch) {
+        let Ok(permit) = Arc::clone(&self.touch_permits).try_acquire_owned() else {
+            return;
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            touch.await;
+        });
+    }
+
     async fn validate_credential(
         &self,
         token: String,
@@ -816,23 +944,40 @@ impl AuthGate {
             },
             Role::Leader(guard) => guard,
         };
-        let validator = Arc::clone(&self.validator);
-        let outcome = match tokio::task::spawn_blocking(move || {
-            validator.validate_with_deferred_touch(&token)
-        })
-        .await
-        {
-            Ok(Ok((context, touch))) => {
-                if let Some(touch) = touch {
-                    self.spawn_best_effort_touch(touch);
+        let async_outcome = match self.validator.validate_async(&token) {
+            Some(fut) => Some(fut.await),
+            None => None,
+        };
+        let outcome = if let Some(result) = async_outcome {
+            match result {
+                Ok((context, touch)) => {
+                    if let Some(touch) = touch {
+                        self.spawn_best_effort_touch_async(touch);
+                    }
+                    Ok(context)
                 }
-                Ok(context)
+                Err(AuthError::Storage(code)) => Err(GateDecision::Unavailable { code }),
+                Err(_) => Ok(None),
             }
-            Ok(Err(AuthError::Storage(code))) => Err(GateDecision::Unavailable { code }),
-            Ok(Err(_)) => Ok(None),
-            Err(_) => Err(GateDecision::Unavailable {
-                code: "validator_task_failed".to_string(),
-            }),
+        } else {
+            let validator = Arc::clone(&self.validator);
+            match tokio::task::spawn_blocking(move || {
+                validator.validate_with_deferred_touch(&token)
+            })
+            .await
+            {
+                Ok(Ok((context, touch))) => {
+                    if let Some(touch) = touch {
+                        self.spawn_best_effort_touch(touch);
+                    }
+                    Ok(context)
+                }
+                Ok(Err(AuthError::Storage(code))) => Err(GateDecision::Unavailable { code }),
+                Ok(Err(_)) => Ok(None),
+                Err(_) => Err(GateDecision::Unavailable {
+                    code: "validator_task_failed".to_string(),
+                }),
+            }
         };
         leader_guard.publish(outcome.clone());
         outcome

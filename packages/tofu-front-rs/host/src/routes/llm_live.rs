@@ -258,7 +258,7 @@ pub(crate) fn build_upstream_chat_request(
     body.insert("model".to_owned(), Value::String(target.wire_model.clone()));
     body.insert("messages".to_owned(), Value::Array(final_msgs));
     body.insert("stream".to_owned(), Value::Bool(stream));
-    if stream && target.paid_chat.is_some() {
+    if stream {
         body.insert("stream_options".to_owned(), json!({"include_usage": true}));
     }
     if let Some(t) = temperature {
@@ -2017,4 +2017,34 @@ async fn handle_images_generate(
     };
     let tenant = tenant_id_str(Some(ctx));
     generate_image_for_owner(routes, owner_id, &tenant, &obj, method, path, request_id).await
+}
+
+#[cfg(test)]
+mod stream_options_tests {
+    use super::*;
+
+    #[test]
+    fn openai_streaming_request_always_includes_usage_stream_options() {
+        let target = ResolvedProviderTarget {
+            model_id: "gpt-4.1".into(),
+            wire_model: "gpt-4.1".into(),
+            provider_id: "openai".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            protocol: "openai".into(),
+            api_key: "sk-test".into(),
+            extra_headers: Vec::new(),
+            paid_chat: None,
+        };
+        let messages = vec![json!({"role": "user", "content": "hi"})];
+        let (_, _, stream_body) =
+            build_upstream_chat_request(&target, &messages, None, true, None, None, None);
+        let parsed: Value = serde_json::from_slice(&stream_body).unwrap();
+        assert_eq!(parsed["stream"], json!(true));
+        assert_eq!(parsed["stream_options"], json!({"include_usage": true}));
+
+        let (_, _, sync_body) =
+            build_upstream_chat_request(&target, &messages, None, false, None, None, None);
+        let parsed_sync: Value = serde_json::from_slice(&sync_body).unwrap();
+        assert!(parsed_sync.get("stream_options").is_none());
+    }
 }

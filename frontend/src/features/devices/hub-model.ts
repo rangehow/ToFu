@@ -9,14 +9,14 @@
 import type { DevicesSnapshot } from './live';
 import type { FabricResourceCenter } from './model';
 
-export const HUB_CATEGORIES = ['nodes', 'compute', 'network', 'storage', 'subscriptions'] as const;
+export const HUB_CATEGORIES = ['nodes', 'compute', 'storage', 'knowledge', 'network', 'subscriptions'] as const;
 export type HubCategory = typeof HUB_CATEGORIES[number];
 
 export type HubHealthStatus = 'online' | 'ready' | 'degraded' | 'offline' | 'attention' | 'unconfigured';
 
 export type HubSourceKind =
   | 'fabric' | 'colab' | 'google_drive' | 'remote_access' | 'cloud_registry' | 'local_serve' | 'network_config'
-  | 'oauth' | 'providers' | 'mcp' | 'database' | 'browser' | 'channels';
+  | 'oauth' | 'providers' | 'mcp' | 'database' | 'browser' | 'channels' | 'knowledge' | 'skills';
 
 export type HubAccessMode = 'read_only' | 'read_write';
 
@@ -102,6 +102,10 @@ export interface HubProbeSnapshot {
   latency_ms?: number;
   http_status?: number;
   detail?: string;
+  account_label?: string;
+  storage_used_bytes?: number;
+  storage_total_bytes?: number;
+  remote_drive_id?: string;
 }
 
 export interface HubActionHint {
@@ -152,6 +156,7 @@ export interface HubHighlights {
   remote_access_active?: boolean;
   remote_access_url?: string;
   cloud_drives: number;
+  domestic_drives?: number;
   workspaces: number;
   proxies: number;
   browsers: number;
@@ -162,6 +167,9 @@ export interface HubHighlights {
   companion_credits?: number;
   local_models?: number;
   cooled_supplies?: number;
+  knowledge_sources?: number;
+  channels?: number;
+  local_runtimes?: number;
 }
 
 export interface HubSummary {
@@ -185,6 +193,79 @@ export interface HubPresetBlueprint {
   endpoint_placeholder?: string;
   mount_placeholder?: string;
   default_subscription?: string;
+  default_endpoint?: string;
+  region_group?: 'cn' | 'global' | 'local' | string;
+  protocol?: string;
+  secret_label?: string;
+  secret_placeholder?: string;
+  setup_guide?: string;
+  console_url?: string;
+  native_browse?: boolean;
+  badges?: string[];
+}
+
+export interface HubDiscoveryCandidate {
+  id: string;
+  category: HubCategory;
+  subtype: string;
+  name: string;
+  provider: string;
+  detail: string;
+  endpoint?: string;
+  mount_path?: string;
+  access_mode?: HubAccessMode;
+  already_registered: boolean;
+  tags?: string[];
+}
+
+export interface CloudDriveEntry {
+  id: string;
+  name: string;
+  path: string;
+  is_folder: boolean;
+  size_bytes?: number;
+  mime_type?: string;
+  modified_time?: string;
+  web_view_link?: string;
+}
+
+export interface CloudDriveListResult {
+  item_id: string;
+  name: string;
+  driver: string;
+  path: string;
+  query: string;
+  writable: boolean;
+  files: CloudDriveEntry[];
+}
+
+export interface CloudDriveReadResult {
+  file: CloudDriveEntry;
+  binary: boolean;
+  size_bytes: number;
+  truncated?: boolean;
+  content?: string | null;
+}
+
+export interface CloudDriveWriteResult {
+  path: string;
+  id?: string;
+  bytes_written: number;
+  is_folder: boolean;
+  ok: boolean;
+}
+
+export interface ProbeAllResult {
+  probed: number;
+  online: number;
+  attention: number;
+  offline: number;
+  results: Array<{
+    id: string;
+    name: string;
+    item: HubResourceItem;
+    probe: HubProbeSnapshot;
+  }>;
 }
 
 export interface HubSnapshot {
@@ -224,8 +305,15 @@ export interface CustomResourcePatchPayload extends Partial<Omit<CustomResourceC
   expected_version?: number;
 }
 
+export const DOMESTIC_DRIVE_SUBTYPES = new Set([
+  'baidu_pan', 'quark_pan', 'aliyun_drive', 'pan123', 'nutstore', 'alist',
+  'tianyi_cloud', 'pan115', 'xunlei_pan', 'uc_drive', 'mobile_cloud',
+]);
+
 export const CLOUD_DRIVE_SUBTYPES = new Set([
-  'cloud_drive', 'google_drive', 'webdav', 's3_oss', 'onedrive', 'dropbox', 'rclone', 'nfs_smb',
+  ...DOMESTIC_DRIVE_SUBTYPES,
+  'cloud_drive', 'google_drive', 'webdav', 's3_oss', 'onedrive', 'dropbox',
+  'icloud_drive', 'rclone', 'nfs_smb', 'local_dir',
 ]);
 
 export function isAvailableStatus(status: HubHealthStatus): boolean {
@@ -240,8 +328,9 @@ export function emptyCategoryCounts(): Record<HubCategory, HubCategoryCount> {
   return {
     nodes: { total: 0, online: 0, attention: 0 },
     compute: { total: 0, online: 0, attention: 0 },
-    network: { total: 0, online: 0, attention: 0 },
     storage: { total: 0, online: 0, attention: 0 },
+    knowledge: { total: 0, online: 0, attention: 0 },
+    network: { total: 0, online: 0, attention: 0 },
     subscriptions: { total: 0, online: 0, attention: 0 },
   };
 }
@@ -255,12 +344,16 @@ export function emptyHighlights(): HubHighlights {
     gdrive_connected: false,
     remote_access_active: false,
     cloud_drives: 0,
+    domestic_drives: 0,
     workspaces: 0,
     proxies: 0,
     browsers: 0,
     mcp_servers: 0,
     subscriptions: 0,
     model_providers: 0,
+    knowledge_sources: 0,
+    channels: 0,
+    local_runtimes: 0,
   };
 }
 
@@ -271,6 +364,8 @@ export function summarizeHubItems(items: readonly HubResourceItem[], baseHighlig
   let online = 0;
   let attention = 0;
   let drives = 0;
+  let domesticDrives = 0;
+  let knowledgeSources = 0;
 
   for (const item of items) {
     total += 1;
@@ -286,9 +381,15 @@ export function summarizeHubItems(items: readonly HubResourceItem[], baseHighlig
     }
     if (item.category === 'storage' && item.status !== 'unconfigured' && CLOUD_DRIVE_SUBTYPES.has(item.subtype)) {
       drives += 1;
+      if (DOMESTIC_DRIVE_SUBTYPES.has(item.subtype)) domesticDrives += 1;
+    }
+    if (item.category === 'knowledge' && item.status !== 'unconfigured') {
+      knowledgeSources += 1;
     }
   }
   if (!baseHighlights?.cloud_drives) highlights.cloud_drives = drives;
+  if (!baseHighlights?.domestic_drives) highlights.domestic_drives = domesticDrives;
+  if (!baseHighlights?.knowledge_sources) highlights.knowledge_sources = knowledgeSources;
 
   return { total, online, attention, by_category, highlights };
 }

@@ -220,7 +220,10 @@ mod tests {
             let encoded = base36_encode(value).unwrap();
             assert_eq!(base36_decode(&encoded), Some(value));
         }
-        assert!(base36_encode(-1).is_err());
+        assert_eq!(
+            base36_encode(-1),
+            Err("cursor sequence cannot be negative".to_owned())
+        );
         assert_eq!(base36_decode(""), None);
         assert_eq!(base36_decode("A"), None);
     }
@@ -280,27 +283,37 @@ mod tests {
 
     #[test]
     fn malformed_inputs_fail_closed() {
-        assert!(decode_cursor("c", "1", Some("c2.bad")).is_err());
-        assert!(decode_cursor("c", "1", Some(&"x".repeat(129))).is_err());
-        assert!(encode_cursor(
-            "c",
-            "1",
-            &Position {
-                sequence: -1,
-                epoch: EPOCH.into(),
-                digest: String::new()
-            }
-        )
-        .is_err());
-        assert!(encode_cursor(
-            "c",
-            "1",
-            &Position {
-                sequence: 1,
-                epoch: "short".into(),
-                digest: String::new()
-            }
-        )
-        .is_err());
+        assert_eq!(
+            decode_cursor("c", "1", Some("c2.bad")),
+            Err("cursor_invalid".to_owned())
+        );
+        assert_eq!(
+            decode_cursor("c", "1", Some(&"x".repeat(129))),
+            Err("cursor_invalid".to_owned())
+        );
+        assert_eq!(
+            encode_cursor(
+                "c",
+                "1",
+                &Position {
+                    sequence: -1,
+                    epoch: EPOCH.into(),
+                    digest: String::new()
+                }
+            ),
+            Err("cursor sequence cannot be negative".to_owned())
+        );
+        assert_eq!(
+            encode_cursor(
+                "c",
+                "1",
+                &Position {
+                    sequence: 1,
+                    epoch: "short".into(),
+                    digest: String::new()
+                }
+            ),
+            Err("a replay cursor needs its authority epoch and change digest".to_owned())
+        );
     }
 }

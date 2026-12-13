@@ -304,9 +304,9 @@ pub fn summary_verdict(outcome: &ProviderOutcome) -> Result<String, SummaryFailu
         ProviderOutcome::HttpError {
             status: 401 | 403, ..
         } => Err(SummaryFailure::PermissionDenied),
-        ProviderOutcome::HttpError { .. } | ProviderOutcome::Internal { .. } => {
-            Err(SummaryFailure::DispatchFailed)
-        }
+        ProviderOutcome::ContextOverflow { .. }
+        | ProviderOutcome::HttpError { .. }
+        | ProviderOutcome::Internal { .. } => Err(SummaryFailure::DispatchFailed),
     }
 }
 

@@ -1,9 +1,8 @@
 // @vitest-environment jsdom
-/** The office brief shows progress and files, never the transcript (owner request 2026-11-18). A lead's brief
- * renders at once from the office's own reads (board, latest report) and fills its timeline and files from the
- * deliverables projection: reports and completed tasks by day, newest first, each attached file as a chip, every
- * file with a download link; a `lead_deliverable` hint re-reads it. A Worker's brief shows its assignment steps,
- * task, result gist and checks. "Full conversation" leaves for the classic view. Real fixture source and world;
+/** The office brief shows progress, files and real daily payroll by default on single-click; when the shell
+ * enables docked live sessions (`openDockedConversation`), the user can switch into live `.chat-wrapper`
+ * mode right inside the office without losing the floor (2026-12-13). Legacy shells without docked chat
+ * keep Brief-only docking and route "Full conversation" to the classic view. Real fixture source and world;
  * only the painted scene is simulated. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { t } from '../../i18n';

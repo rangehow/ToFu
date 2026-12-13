@@ -467,10 +467,12 @@ pub(crate) async fn handle(
                     .total_cmp(&right["lastPoll"].as_f64().unwrap_or(0.0))
             })
             .unwrap_or(&Value::Null);
-        let repo_root = site_packs::repo_root_dir(routes);
+        let data_dir = routes.data_dir();
+        let project_root = routes.project_root();
         let is_loopback = peer_ip.is_none_or(|ip| ip.is_loopback());
         let Ok((local_browser, served_ext_version, extension_path)) =
             tokio::task::spawn_blocking(move || {
+                let repo_root = site_packs::repo_root_from(&data_dir, &project_root);
                 let lb = detect_local_browser_cached();
                 let ver = served_ext_version_cached(&repo_root);
                 let ext_dir = repo_root.join("browser_extension");
@@ -540,7 +542,14 @@ pub(crate) async fn handle(
                 ));
             }
         }
-        let rows = site_packs::load_offline_adapter_rows(routes);
+        let data_dir = routes.data_dir();
+        let project_root = routes.project_root();
+        let config_dir = routes.config_dir();
+        let rows = tokio::task::spawn_blocking(move || {
+            site_packs::load_offline_adapter_rows_from(&data_dir, &project_root, &config_dir)
+        })
+        .await
+        .unwrap_or_default();
         let count = rows.len();
         return Some(v4_conditional_read_response(
             method,

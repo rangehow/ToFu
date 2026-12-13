@@ -31,27 +31,38 @@ fn deposit_and_debit_modes_sign_amounts_and_gate_kinds() {
     let deb = wallet_prepare_apply_op(&apply_payload("debit", "reserve", 500)).unwrap();
     assert_eq!(deb["payload"]["amount_micro"], json!(-500));
     // Kind allowlists are mode-specific: a debit kind cannot deposit.
-    for (mode, kind) in [
-        ("deposit", "debit"),
-        ("deposit", "reserve"),
-        ("debit", "topup"),
-        ("debit", "bonus"),
+    for (mode, kind, expected_msg) in [
+        ("deposit", "debit", "Invalid deposit kind: 'debit'"),
+        ("deposit", "reserve", "Invalid deposit kind: 'reserve'"),
+        ("debit", "topup", "Invalid debit kind: 'topup'"),
+        ("debit", "bonus", "Invalid debit kind: 'bonus'"),
     ] {
         let err = wallet_prepare_apply_op(&apply_payload(mode, kind, 10)).unwrap_err();
         assert_eq!(err.error_type, "ValueError", "{mode}/{kind}");
+        assert_eq!(err.message, expected_msg, "{mode}/{kind}");
     }
     // Non-positive amounts are meaningless in both directed modes.
     for amount in [0, -1] {
-        assert!(wallet_prepare_apply_op(&apply_payload("deposit", "topup", amount)).is_err());
-        assert!(wallet_prepare_apply_op(&apply_payload("debit", "reserve", amount)).is_err());
+        let dep_err =
+            wallet_prepare_apply_op(&apply_payload("deposit", "topup", amount)).unwrap_err();
+        assert_eq!(dep_err.error_type, "ValueError");
+        assert_eq!(dep_err.message, "amount_micro must be positive for deposit");
+        let deb_err =
+            wallet_prepare_apply_op(&apply_payload("debit", "reserve", amount)).unwrap_err();
+        assert_eq!(deb_err.error_type, "ValueError");
+        assert_eq!(deb_err.message, "amount_micro must be positive for debit");
     }
     // Identity is required and amount must be an integer micro count.
     let mut no_user = apply_payload("deposit", "topup", 10);
     no_user["user_id"] = json!("");
-    assert!(wallet_prepare_apply_op(&no_user).is_err());
+    let no_user_err = wallet_prepare_apply_op(&no_user).unwrap_err();
+    assert_eq!(no_user_err.error_type, "ValueError");
+    assert_eq!(no_user_err.message, "user_id required");
     let mut fractional = apply_payload("deposit", "topup", 10);
     fractional["amount_micro"] = json!(10.5);
-    assert!(wallet_prepare_apply_op(&fractional).is_err());
+    let frac_err = wallet_prepare_apply_op(&fractional).unwrap_err();
+    assert_eq!(frac_err.error_type, "ValueError");
+    assert_eq!(frac_err.message, "amount_micro must be an integer");
 }
 
 #[test]
@@ -81,21 +92,41 @@ fn settle_preparation_requires_refs_and_nonnegative_amounts() {
     .unwrap();
     assert_ne!(ok["payload"]["release_id"], ok["payload"]["debit_id"]);
     // Zero actual (free/failed settlement release) is legitimate.
-    assert!(wallet_prepare_settle_op(&json!({
+    let zero_actual = wallet_prepare_settle_op(&json!({
         "user_id": "w", "ref_id": "r1", "reserved_micro": 1000, "actual_micro": 0
     }))
-    .is_ok());
-    for bad in [
-        json!({"user_id": "", "ref_id": "r", "reserved_micro": 1, "actual_micro": 1}),
-        json!({"user_id": "w", "ref_id": "", "reserved_micro": 1, "actual_micro": 1}),
-        json!({"user_id": "w", "ref_id": "r", "reserved_micro": -1, "actual_micro": 1}),
-        json!({"user_id": "w", "ref_id": "r", "reserved_micro": 1, "actual_micro": -1}),
-        json!({"user_id": "w", "ref_id": "r"}),
+    .expect("zero actual settle should succeed");
+    assert_eq!(zero_actual["payload"]["reserved_micro"], json!(1000));
+    assert_eq!(zero_actual["payload"]["actual_micro"], json!(0));
+    assert_eq!(
+        zero_actual["payload"]["release_id"],
+        ok["payload"]["release_id"]
+    );
+    for (bad, expected_msg) in [
+        (
+            json!({"user_id": "", "ref_id": "r", "reserved_micro": 1, "actual_micro": 1}),
+            "user_id and ref_id are required",
+        ),
+        (
+            json!({"user_id": "w", "ref_id": "", "reserved_micro": 1, "actual_micro": 1}),
+            "user_id and ref_id are required",
+        ),
+        (
+            json!({"user_id": "w", "ref_id": "r", "reserved_micro": -1, "actual_micro": 1}),
+            "amounts must be non-negative",
+        ),
+        (
+            json!({"user_id": "w", "ref_id": "r", "reserved_micro": 1, "actual_micro": -1}),
+            "amounts must be non-negative",
+        ),
+        (
+            json!({"user_id": "w", "ref_id": "r"}),
+            "amounts must be non-negative",
+        ),
     ] {
-        assert!(
-            wallet_prepare_settle_op(&bad).is_err(),
-            "must reject: {bad}"
-        );
+        let err = wallet_prepare_settle_op(&bad).unwrap_err();
+        assert_eq!(err.error_type, "ValueError", "must reject: {bad}");
+        assert_eq!(err.message, expected_msg, "unexpected message for {bad}");
     }
     // Deterministic: retries of the same settlement prepare identically.
     let again = wallet_prepare_settle_op(&json!({
@@ -117,7 +148,10 @@ fn admission_evidence_must_match_the_original_hold_exactly() {
             "kind": "request_admission"
         }))
     };
-    assert!(probe(&entry).is_ok());
+    assert_eq!(
+        probe(&entry).expect("exact entry matches"),
+        json!({"ok": true})
+    );
     // Any single-field drift voids the evidence (zero-amount admission
     // rows are replay anchors; a drifted anchor must never settle money).
     for (field, value) in [
@@ -130,7 +164,12 @@ fn admission_evidence_must_match_the_original_hold_exactly() {
     ] {
         let mut drifted = entry.clone();
         drifted[field] = value;
-        assert!(probe(&drifted).is_err(), "drift in {field} must fail");
+        let err = probe(&drifted).unwrap_err();
+        assert_eq!(err.error_type, "ValueError", "drift in {field}");
+        assert_eq!(
+            err.message, "Reservation admission evidence differs",
+            "drift in {field}"
+        );
     }
     // Reservation validation: hold must be positive and the durable
     // reservation row must carry exactly -held for this wallet/request.
@@ -142,23 +181,36 @@ fn admission_evidence_must_match_the_original_hold_exactly() {
     .unwrap();
     assert!(ok["ledger_id"].as_str().unwrap().starts_with("led_"));
     for bad_held in [0, -700] {
-        assert!(admission_validate_reservation_op(&json!({
+        let err = admission_validate_reservation_op(&json!({
             "kind": "request_admission", "held": bad_held, "wallet": "w1",
             "request_id": "req-9", "reservation": reservation
         }))
-        .is_err());
+        .unwrap_err();
+        assert_eq!(err.error_type, "ValueError");
+        assert_eq!(
+            err.message,
+            "Reservation requires an exact positive original hold"
+        );
     }
     let mut wrong_amount = reservation.clone();
     wrong_amount["amount_micro"] = json!(-699);
-    assert!(admission_validate_reservation_op(&json!({
+    let err = admission_validate_reservation_op(&json!({
         "kind": "request_admission", "held": 700, "wallet": "w1",
         "request_id": "req-9", "reservation": wrong_amount
     }))
-    .is_err());
-    assert!(admission_validate_reservation_op(&json!({
+    .unwrap_err();
+    assert_eq!(err.error_type, "ValueError");
+    assert_eq!(
+        err.message,
+        "Reservation differs from its original durable hold"
+    );
+
+    let err = admission_validate_reservation_op(&json!({
         "kind": "bogus-kind", "held": 700, "wallet": "w1", "request_id": "req-9"
     }))
-    .is_err());
+    .unwrap_err();
+    assert_eq!(err.error_type, "ValueError");
+    assert_eq!(err.message, "Unknown reservation admission kind");
 }
 
 #[test]
@@ -181,10 +233,19 @@ fn cost_breakdown_components_sum_and_margin_applies_to_base() {
     assert_eq!(out["micro"].as_i64().unwrap(), sum + sum / 2);
     assert_eq!(out["snapshot"]["totalMicro"], out["micro"]);
     // Negative or non-object cost evidence is rejected, never zero-priced.
-    assert!(cost_breakdown_op(&json!({"cc": {"inputCostUsd": -1.0}})).is_err());
-    assert!(cost_breakdown_op(&json!({"cc": [1, 2]})).is_err());
-    assert!(cost_breakdown_op(&json!({"margin": -0.5, "cc": {}})).is_err());
-    // Headroom estimate: identity at 1.0, scaling above, overflow rejected.
+    let neg_comp = cost_breakdown_op(&json!({"cc": {"inputCostUsd": -1.0}})).unwrap_err();
+    assert_eq!(neg_comp.error_type, "ValueError");
+    assert_eq!(neg_comp.message, "Invalid wallet cost or multiplier");
+
+    let non_obj = cost_breakdown_op(&json!({"cc": [1, 2]})).unwrap_err();
+    assert_eq!(non_obj.error_type, "ValueError");
+    assert_eq!(non_obj.message, "Wallet cost components must be an object");
+
+    let neg_margin = cost_breakdown_op(&json!({"margin": -0.5, "cc": {}})).unwrap_err();
+    assert_eq!(neg_margin.error_type, "ValueError");
+    assert_eq!(neg_margin.message, "Invalid wallet cost or multiplier");
+
+    // Headroom estimate: identity at 1.0, scaling above, negative & overflow rejected.
     assert_eq!(
         cost_estimate_op(&json!({"micro": 100, "headroom": 1.0})).unwrap(),
         json!(100)
@@ -193,8 +254,16 @@ fn cost_breakdown_components_sum_and_margin_applies_to_base() {
         cost_estimate_op(&json!({"micro": 100})).unwrap(),
         json!(150)
     );
-    assert!(cost_estimate_op(&json!({"micro": -5})).is_err());
-    assert!(cost_estimate_op(&json!({"micro": i64::MAX, "headroom": 2.0})).is_err());
+    let neg_est = cost_estimate_op(&json!({"micro": -5})).unwrap_err();
+    assert_eq!(neg_est.error_type, "ValueError");
+    assert_eq!(neg_est.message, "Invalid wallet cost estimate");
+
+    let ovf_est = cost_estimate_op(&json!({"micro": i64::MAX, "headroom": 2.0})).unwrap_err();
+    assert_eq!(ovf_est.error_type, "ValueError");
+    assert_eq!(
+        ovf_est.message,
+        "Wallet cost exceeds the signed microcredit range"
+    );
 }
 
 #[test]
@@ -215,7 +284,9 @@ fn interpret_apply_surfaces_insufficient_funds_with_amounts() {
     }))
     .unwrap();
     assert_eq!(ok["applied"], json!(true));
-    assert!(wallet_interpret_apply_op(&json!({"user_id": "w1"})).is_err());
+    let missing_res = wallet_interpret_apply_op(&json!({"user_id": "w1"})).unwrap_err();
+    assert_eq!(missing_res.error_type, "ValueError");
+    assert_eq!(missing_res.message, "wallet apply result missing");
 }
 
 fn invoice(cost: i64) -> Value {
@@ -253,12 +324,34 @@ fn invoice_roundtrip_freezes_and_recovers_exact_evidence() {
     assert_eq!(decoded["encoded"], encoded);
     // Any ownership drift between freeze and recovery is rejected: the
     // note must never settle money for a different wallet/owner/hold.
-    assert!(decode(note, "wallet-2", 7, 100).is_err());
-    assert!(decode(note, "wallet-1", 8, 100).is_err());
-    assert!(decode(note, "wallet-1", 7, 99).is_err());
-    // Garbage notes are rejected before schema work.
-    assert!(decode("not json at all", "wallet-1", 7, 100).is_err());
-    assert!(decode("{}", "wallet-1", 7, 100).is_err());
+    for (wallet, owner, held, label) in [
+        ("wallet-2", 7, 100, "wallet mismatch"),
+        ("wallet-1", 8, 100, "owner mismatch"),
+        ("wallet-1", 7, 99, "held mismatch"),
+    ] {
+        let err = decode(note, wallet, owner, held).unwrap_err();
+        assert_eq!(err.error_type, "ValueError", "{label}");
+        assert_eq!(
+            err.message, "Request invoice ownership or shape differs",
+            "{label}"
+        );
+    }
+    // Garbage notes are rejected with the exact parse / schema error.
+    let bad_json = decode("not json at all", "wallet-1", 7, 100).unwrap_err();
+    assert_eq!(bad_json.error_type, "ValueError");
+    assert!(
+        bad_json
+            .message
+            .starts_with("Invalid request invoice JSON:"),
+        "{}",
+        bad_json.message
+    );
+    let empty_obj = decode("{}", "wallet-1", 7, 100).unwrap_err();
+    assert_eq!(empty_obj.error_type, "IncompleteRequestUsage");
+    assert_eq!(
+        empty_obj.message,
+        "Request invoice lacks complete bounded evidence"
+    );
 }
 
 #[test]
@@ -267,21 +360,44 @@ fn invoice_tampering_with_totals_usage_or_shape_is_rejected() {
     // Declared total disagrees with the quotes' sum.
     let mut lying = invoice(34);
     lying["cost_micro"] = json!(35);
-    assert!(decode(encode(&lying).as_str().unwrap(), "wallet-1", 7, 100).is_err());
+    let err = decode(encode(&lying).as_str().unwrap(), "wallet-1", 7, 100).unwrap_err();
+    assert_eq!(err.error_type, "ValueError");
+    assert_eq!(err.message, "Request invoice total differs");
+
     // Quote cost edited without updating the declared total.
     let mut edited = invoice(34);
     edited["quotes"][0]["cost_micro"] = json!(1);
-    assert!(decode(encode(&edited).as_str().unwrap(), "wallet-1", 7, 100).is_err());
+    let err = decode(encode(&edited).as_str().unwrap(), "wallet-1", 7, 100).unwrap_err();
+    assert_eq!(err.error_type, "ValueError");
+    assert_eq!(err.message, "Request invoice total differs");
+
     // Incomplete physical usage (no output side) is not settleable evidence.
     let mut thin_usage = invoice(34);
     thin_usage["quotes"][0]["usage"] = json!({"prompt_tokens": 12});
-    assert!(decode(encode(&thin_usage).as_str().unwrap(), "wallet-1", 7, 100).is_err());
+    let err = decode(encode(&thin_usage).as_str().unwrap(), "wallet-1", 7, 100).unwrap_err();
+    assert_eq!(err.error_type, "ValueError");
+    assert_eq!(
+        err.message,
+        "Request invoice lacks complete physical-attempt evidence"
+    );
+
     // Schema-strict: unexpected fields void the whole invoice.
     let mut extra = invoice(34);
     extra["surprise"] = json!(true);
-    assert!(decode(encode(&extra).as_str().unwrap(), "wallet-1", 7, 100).is_err());
+    let err = decode(encode(&extra).as_str().unwrap(), "wallet-1", 7, 100).unwrap_err();
+    assert_eq!(err.error_type, "IncompleteRequestUsage");
+    assert_eq!(
+        err.message,
+        "Request invoice lacks complete bounded evidence"
+    );
+
     // Oversize evidence cannot be frozen into a ledger note.
     let mut huge = invoice(34);
     huge["quotes"][0]["snapshot"] = json!({"blob": "x".repeat(5000)});
-    assert!(request_invoice_encode_op(&json!({"value": huge})).is_err());
+    let err = request_invoice_encode_op(&json!({"value": huge})).unwrap_err();
+    assert_eq!(err.error_type, "IncompleteRequestUsage");
+    assert_eq!(
+        err.message,
+        "Request invoice exceeds its durable evidence bound"
+    );
 }

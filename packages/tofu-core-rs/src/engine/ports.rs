@@ -224,6 +224,14 @@ pub trait ToolPort: Send + Sync {
         super::tool_effect::RecoveryPolicy::from(self.effect_class(name))
     }
 
+    /// Return the normalized set of target paths when a mutating tool call
+    /// exclusively mutates a finite set of local file paths (enabling disjoint-path
+    /// parallel wave scheduling in `session::run_tools`). Returning `None` treats
+    /// the call as an opaque mutation barrier.
+    fn mutating_target_paths(&self, call: &ToolCall) -> Option<Vec<std::path::PathBuf>> {
+        default_mutating_target_paths(call)
+    }
+
     /// A read that needs a committed interaction event starts only after the
     /// provider round ends and the live event publisher is available.
     fn requires_live_events(&self, _name: &str) -> bool {
@@ -438,6 +446,97 @@ pub trait ContextLedgerPort: Send + Sync {
     ) -> Result<(), StoreError> {
         Ok(())
     }
+    /// Emergency synchronous compaction when the provider rejects a compiled
+    /// ledger prompt with `ContextOverflow`. Returns `Ok(Some(messages))` with
+    /// a newly compiled reduced view, or `Ok(None)` when the port delegates
+    /// shrinking to the session's in-memory compactor.
+    fn emergency_compact_context(
+        &self,
+        _frame: &LedgerFrame,
+        _system_prompt: &str,
+        _compact_token: &str,
+    ) -> Result<Option<Vec<Value>>, StoreError> {
+        Ok(None)
+    }
+}
+
+/// Lexical path extraction for standard single/multi-file mutating tools so
+/// causal wave scheduling can run disjoint-path writes/edits concurrently even
+/// under custom or mock `ToolPort` implementations.
+pub(crate) fn default_mutating_target_paths(call: &ToolCall) -> Option<Vec<std::path::PathBuf>> {
+    fn normalize_lexical(raw: &str) -> Option<std::path::PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with(tofu_resource_fabric::workspace::WORKSPACE_URI_PREFIX) {
+            return Some(std::path::PathBuf::from(trimmed));
+        }
+        let mut out = std::path::PathBuf::new();
+        for comp in std::path::Path::new(trimmed).components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(part) => out.push(part),
+                std::path::Component::ParentDir => {
+                    if !out.pop() {
+                        out.push("..");
+                    }
+                }
+                std::path::Component::RootDir => out.push(comp.as_os_str()),
+                std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            }
+        }
+        (!out.as_os_str().is_empty()).then_some(out)
+    }
+
+    let args: Value = serde_json::from_str(&call.arguments).ok()?;
+    let mut paths = Vec::new();
+    match call.name.as_str() {
+        "write_file" | "delete_file" => {
+            let raw = args
+                .get("path")
+                .or_else(|| args.get("Path"))
+                .and_then(Value::as_str)?;
+            paths.push(normalize_lexical(raw)?);
+        }
+        "edit_file" | "multi_edit" => {
+            let default_path = args
+                .get("path")
+                .or_else(|| args.get("Path"))
+                .and_then(Value::as_str);
+            if let Some(batch) = args.get("edits").and_then(Value::as_array) {
+                if batch.is_empty() {
+                    return None;
+                }
+                for item in batch {
+                    let raw = item
+                        .get("path")
+                        .or_else(|| item.get("Path"))
+                        .and_then(Value::as_str)
+                        .or(default_path)?;
+                    paths.push(normalize_lexical(raw)?);
+                }
+            } else {
+                paths.push(normalize_lexical(default_path?)?);
+            }
+        }
+        "move_file" => {
+            let src = args
+                .get("source")
+                .or_else(|| args.get("from"))
+                .or_else(|| args.get("src"))
+                .and_then(Value::as_str)?;
+            let dst = args
+                .get("destination")
+                .or_else(|| args.get("to"))
+                .or_else(|| args.get("dst"))
+                .and_then(Value::as_str)?;
+            paths.push(normalize_lexical(src)?);
+            paths.push(normalize_lexical(dst)?);
+        }
+        _ => return None,
+    }
+    (!paths.is_empty()).then_some(paths)
 }
 
 /// Background compaction work, dispatched after a committed append. Both

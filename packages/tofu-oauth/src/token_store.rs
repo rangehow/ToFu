@@ -282,19 +282,123 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_providers_and_rejects_borrowed_save() {
-        assert!(token_store_validate_provider(Some("codex")).is_ok());
-        assert!(token_store_validate_provider(Some("../codex")).is_err());
-        let res =
-            token_store_prepare_save(Some(&json!({"credential_source": "local_codex"})), 100.0);
-        assert_eq!(res["ok"], json!(false));
-        assert_eq!(res["reason"], json!("borrowed"));
+    fn validates_providers_and_rejects_borrowed_or_non_object_saves() {
+        for allowed in ["claude", "codex", "kimi"] {
+            assert_eq!(
+                token_store_validate_provider(Some(allowed)),
+                Ok(allowed.to_owned())
+            );
+        }
+
+        let traversal = token_store_validate_provider(Some("../codex")).unwrap_err();
+        assert_eq!(traversal.error_type(), "ValueError");
+        assert_eq!(
+            traversal.message(),
+            "unsupported OAuth provider: \"../codex\""
+        );
+
+        let none_err = token_store_validate_provider(None).unwrap_err();
+        assert_eq!(none_err.error_type(), "ValueError");
+        assert_eq!(none_err.message(), "unsupported OAuth provider: None");
+
+        for borrowed in ["local_codex", "desktop_codex"] {
+            let res =
+                token_store_prepare_save(Some(&json!({"credential_source": borrowed})), 100.0);
+            assert_eq!(res["ok"], json!(false));
+            assert_eq!(res["reason"], json!("borrowed"));
+        }
+
+        let non_obj = token_store_prepare_save(Some(&json!("not-an-object")), 100.0);
+        assert_eq!(non_obj["ok"], json!(false));
+        assert_eq!(non_obj["reason"], json!("non_object"));
+
+        let saved = token_store_prepare_save(
+            Some(&json!({"access_token": "tok", "credential_source": "tofu"})),
+            1_700_000_000.0,
+        );
+        assert_eq!(saved["ok"], json!(true));
+        assert_eq!(saved["payload"]["_saved_at"], json!("2023-11-14T22:13:20Z"));
     }
 
     #[test]
-    fn singleflight_reuses_fresh_replacement() {
-        let cur = json!({"refresh_token": "rt2", "expire": 2000.0});
-        let res = token_store_eval_singleflight(cur.as_object(), "rt1", 1000.0, true);
-        assert_eq!(res["action"], json!("reuse"));
+    fn singleflight_distinguishes_fresh_stale_unchanged_and_cancelled_refreshes() {
+        // 1. Another caller replaced the refresh token with a fresh token (> now + 60s) -> reuse.
+        let fresh = json!({"refresh_token": "rt2", "expire": 1061.0});
+        assert_eq!(
+            token_store_eval_singleflight(fresh.as_object(), "rt1", 1000.0, true),
+            json!({"action": "reuse"})
+        );
+
+        // 2. Replacement token is at or within the 60s expiry window -> advance to newer refresh_tok.
+        let stale_boundary = json!({"refresh_token": "rt2", "expire": 1060.0});
+        assert_eq!(
+            token_store_eval_singleflight(stale_boundary.as_object(), "rt1", 1000.0, true),
+            json!({"action": "advance", "refresh_tok": "rt2"})
+        );
+
+        // 3. Same refresh token still persisted -> proceed with refresh.
+        let same = json!({"refresh_token": "rt1", "expire": 900.0});
+        assert_eq!(
+            token_store_eval_singleflight(same.as_object(), "rt1", 1000.0, true),
+            json!({"action": "refresh", "refresh_tok": "rt1"})
+        );
+
+        // 4. Persisted refresh token disappeared while waiting: cancel when require_current=true,
+        //    or refresh with original token when require_current=false.
+        let cleared = json!({"refresh_token": ""});
+        assert_eq!(
+            token_store_eval_singleflight(cleared.as_object(), "rt1", 1000.0, true),
+            json!({"action": "cancel"})
+        );
+        assert_eq!(
+            token_store_eval_singleflight(None, "rt1", 1000.0, false),
+            json!({"action": "refresh", "refresh_tok": "rt1"})
+        );
+
+        // Deterministic 16-hex singleflight key separates providers and tokens.
+        let k1 = token_store_sf_key("codex", "rt1");
+        let k2 = token_store_sf_key("claude", "rt1");
+        assert_eq!(k1.len(), 16);
+        assert!(k1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(k1, k2);
+        assert_eq!(k1, token_store_sf_key("codex", "rt1"));
+    }
+
+    #[test]
+    fn shared_snapshot_merge_and_expiry_respect_invalidation_and_minimum_bound() {
+        let merged_desktop = token_store_merge_shared_snapshot(
+            &json!({"access_token": "at", "account_id": ""}),
+            &json!({"kind": "desktop", "account_id": "acct-ref"}),
+        );
+        assert_eq!(merged_desktop["credential_source"], "desktop_codex");
+        assert_eq!(merged_desktop["account_id"], "acct-ref");
+
+        let merged_local = token_store_merge_shared_snapshot(
+            &json!({"access_token": "at", "account_id": "acct-snap"}),
+            &json!({"kind": "local", "account_id": "acct-ref"}),
+        );
+        assert_eq!(merged_local["credential_source"], "local_codex");
+        assert_eq!(merged_local["account_id"], "acct-snap");
+
+        // Invalidated access forces expiry to 0.0 immediately.
+        assert_eq!(
+            codex_snapshot_expiry(
+                &json!({"access_invalidated_at": 100, "expire": 9999.0}),
+                &json!({"access_token": "not-a-jwt"})
+            ),
+            Some(0.0)
+        );
+        // Stored expiry alone when token is opaque; returns None if neither exists.
+        assert_eq!(
+            codex_snapshot_expiry(
+                &json!({"expire": 5000.0}),
+                &json!({"access_token": "opaque"})
+            ),
+            Some(5000.0)
+        );
+        assert_eq!(
+            codex_snapshot_expiry(&json!({}), &json!({"access_token": "opaque"})),
+            None
+        );
     }
 }

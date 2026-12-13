@@ -201,6 +201,7 @@ pub struct ProductionToolPort {
     pub ptc_enabled: bool,
     pub enforce_read_before_edit: bool,
     read_files_seen: Mutex<std::collections::HashSet<PathBuf>>,
+    seen_agents_md: Mutex<std::collections::HashSet<PathBuf>>,
     pub extra_workspace_roots: Vec<PathBuf>,
     pub read_only_roots: Vec<PathBuf>,
     scratch: Option<ScratchBinding>,
@@ -282,6 +283,7 @@ impl ProductionToolPort {
             ptc_enabled: true,
             enforce_read_before_edit: false,
             read_files_seen: Mutex::new(std::collections::HashSet::new()),
+            seen_agents_md: Mutex::new(std::collections::HashSet::new()),
             extra_workspace_roots: Vec::new(),
             read_only_roots: Vec::new(),
             scratch: None,
@@ -475,6 +477,54 @@ impl ProductionToolPort {
             }
         }
         self.workspace.clone()
+    }
+
+    /// Collect candidate canonical project roots that may hold Lead-approved
+    /// `.tofu_cinema/approvals.json` for delegated Workers running inside isolated
+    /// git worktrees.
+    fn approval_fallback_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for root in self
+            .extra_workspace_roots
+            .iter()
+            .chain(self.read_only_roots.iter())
+        {
+            if !roots.contains(root) {
+                roots.push(root.clone());
+            }
+        }
+        // If `self.workspace` is a linked git worktree (`.git` is a file containing
+        // `gitdir: /path/to/main/.git/worktrees/<name>`), include `/path/to/main`.
+        let dot_git = self.workspace.join(".git");
+        if dot_git.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&dot_git) {
+                if let Some(gitdir_str) = raw
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("gitdir:"))
+                    .map(str::trim)
+                {
+                    let gitdir = {
+                        let p = PathBuf::from(gitdir_str);
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            self.workspace.join(p)
+                        }
+                    };
+                    if let Some(parent_repo) = gitdir
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .and_then(|p| p.parent())
+                    {
+                        let parent_buf = parent_repo.to_path_buf();
+                        if parent_buf.is_dir() && !roots.contains(&parent_buf) {
+                            roots.push(parent_buf);
+                        }
+                    }
+                }
+            }
+        }
+        roots
     }
 
     /// Resolve which approved root owns a read path (primary workspace, extra
@@ -1145,6 +1195,67 @@ impl ToolPort for ProductionToolPort {
         effect_class_for_tool(name)
     }
 
+    fn mutating_target_paths(&self, call: &ToolCall) -> Option<Vec<PathBuf>> {
+        let args: Value = serde_json::from_str(&call.arguments).ok()?;
+        let resolve = |raw: &str| -> Option<PathBuf> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if trimmed.starts_with(tofu_resource_fabric::workspace::WORKSPACE_URI_PREFIX) {
+                return Some(PathBuf::from(trimmed));
+            }
+            fs_ops::resolve_confined_path(&self.workspace, trimmed).ok()
+        };
+        let mut out = Vec::new();
+        match call.name.as_str() {
+            "write_file" | "delete_file" => {
+                let raw = args
+                    .get("path")
+                    .or_else(|| args.get("Path"))
+                    .and_then(Value::as_str)?;
+                out.push(resolve(raw)?);
+            }
+            "edit_file" | "multi_edit" => {
+                let default_path = args
+                    .get("path")
+                    .or_else(|| args.get("Path"))
+                    .and_then(Value::as_str);
+                if let Some(batch) = args.get("edits").and_then(Value::as_array) {
+                    if batch.is_empty() {
+                        return None;
+                    }
+                    for item in batch {
+                        let raw = item
+                            .get("path")
+                            .or_else(|| item.get("Path"))
+                            .and_then(Value::as_str)
+                            .or(default_path)?;
+                        out.push(resolve(raw)?);
+                    }
+                } else {
+                    out.push(resolve(default_path?)?);
+                }
+            }
+            "move_file" => {
+                let src = args
+                    .get("source")
+                    .or_else(|| args.get("from"))
+                    .or_else(|| args.get("src"))
+                    .and_then(Value::as_str)?;
+                let dst = args
+                    .get("destination")
+                    .or_else(|| args.get("to"))
+                    .or_else(|| args.get("dst"))
+                    .and_then(Value::as_str)?;
+                out.push(resolve(src)?);
+                out.push(resolve(dst)?);
+            }
+            _ => return None,
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun {
         let run = self.run_inner(call, cancel);
         self.pulse_tool_completion(call, &run);
@@ -1235,6 +1346,103 @@ impl ProductionToolPort {
             args,
             cancel,
         )
+    }
+
+    /// Lazily discover unseen nested `AGENTS.md` files along ancestors of
+    /// `touched_paths` strictly below `self.workspace` (root `AGENTS.md` is
+    /// already injected in Layer 1 static session prefix). Each nested guide is
+    /// emitted at most once per Turn via `seen_agents_md` so Layer 1 KV prefix
+    /// caching stays completely unbroken.
+    pub(super) fn discover_nested_agents_md(&self, touched_paths: &[PathBuf]) -> Option<String> {
+        if touched_paths.is_empty() {
+            return None;
+        }
+        let canon_root =
+            std::fs::canonicalize(&self.workspace).unwrap_or_else(|_| self.workspace.clone());
+        let mut blocks = Vec::new();
+        for touched in touched_paths {
+            let mut dirs = Vec::new();
+            let mut cursor = touched.parent();
+            while let Some(dir) = cursor {
+                if dir == canon_root || !dir.starts_with(&canon_root) {
+                    break;
+                }
+                dirs.push(dir.to_path_buf());
+                cursor = dir.parent();
+            }
+            // Emit parent-most nested AGENTS.md before deeper child guides.
+            for dir in dirs.into_iter().rev() {
+                let candidate = dir.join("AGENTS.md");
+                if !candidate.is_file() {
+                    continue;
+                }
+                let canonical_agents = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                if !canonical_agents.starts_with(&canon_root) {
+                    continue;
+                }
+                let unseen = self
+                    .seen_agents_md
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(canonical_agents.clone());
+                if !unseen {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read_to_string(&canonical_agents) else {
+                    continue;
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let rel = fs_ops::workspace_relative_display(&canon_root, &canonical_agents);
+                blocks.push(format!(
+                    "<nested_agents_md path=\"{rel}\">\n{trimmed}\n</nested_agents_md>"
+                ));
+            }
+        }
+        (!blocks.is_empty()).then(|| blocks.join("\n\n"))
+    }
+
+    /// Unified post-edit hook invoked across `managed_file_write`, `write_file`,
+    /// `edit_file`, `multi_edit`, and `apply_patch`: records seen files,
+    /// collects live LSP diagnostics (or kicks off non-blocking LSP warm-up),
+    /// records `IntegrationRadar` touches, and surfaces any unseen nested
+    /// `AGENTS.md` guides.
+    pub(super) fn after_file_mutation(&self, output: &mut String, touched: &[(String, PathBuf)]) {
+        if touched.is_empty() {
+            return;
+        }
+        let repo_key =
+            tofu_project::green_spine::IntegrationRadar::canonical_repo_key(&self.workspace);
+        let actor = if self.conversation_id.is_empty() {
+            self.task_id.as_str()
+        } else {
+            self.conversation_id.as_str()
+        };
+        let mut resolved_paths = Vec::with_capacity(touched.len());
+        for (rel, resolved) in touched {
+            if let Ok(mut seen) = self.read_files_seen.lock() {
+                seen.insert(resolved.clone());
+            }
+            if let Some(diag) = lsp::post_edit_lsp_diagnostics(&self.workspace, resolved) {
+                output.push('\n');
+                output.push_str(&diag);
+            } else {
+                lsp::warm_session_async(&self.workspace, resolved);
+            }
+            if let Some(alert) = tofu_project::green_spine::IntegrationRadar::global()
+                .record_touch(&repo_key, actor, rel)
+            {
+                output.push('\n');
+                output.push_str(&alert.format_advisory());
+            }
+            resolved_paths.push(resolved.clone());
+        }
+        if let Some(nested_guides) = self.discover_nested_agents_md(&resolved_paths) {
+            output.push('\n');
+            output.push_str(&nested_guides);
+        }
     }
 
     /// Emit one non-blocking DAG step pulse for an `L2` worker. The sink owns
@@ -1499,6 +1707,7 @@ impl ProductionToolPort {
                 | "cinema_check_clip"
                 | "cinema_retime_clip"
                 | "cinema_render_cutlist"
+                | "cinema_mux_av"
                 | "cinema_compare_versions"
                 | "cinema_audio_analyze"
                 | "cinema_score_render"
@@ -1506,7 +1715,12 @@ impl ProductionToolPort {
                 | "cinema_taste_summary"
                 | "cinema_blender_render" => {
                     let deliverable_ws = self.deliverable_workspace();
-                    match media_studio_tools::run_cinema_tool(&deliverable_ws, &call.name, &args) {
+                    match media_studio_tools::run_cinema_tool_for_role(
+                        &deliverable_ws,
+                        self.session_role,
+                        &call.name,
+                        &args,
+                    ) {
                         Ok((output, staged)) => {
                             if let Some((caption, img)) = staged {
                                 self.stage_tool_image(caption, img);
@@ -1541,11 +1755,17 @@ impl ProductionToolPort {
                         },
                     }
                 }
-                "generate_image" | "generate_video" | "generate_audio_stem" => {
+                "generate_image"
+                | "generate_video"
+                | "generate_audio_stem"
+                | "generate_speech" => {
                     let deliverable_ws = self.deliverable_workspace();
-                    match media_studio_tools::run_paid_media_generation(
+                    let fallback_roots = self.approval_fallback_roots();
+                    match media_studio_tools::run_paid_media_generation_with_context(
                         &deliverable_ws,
                         self.owner_user_id,
+                        self.session_role,
+                        &fallback_roots,
                         &call.name,
                         &args,
                         self.media_provider.as_deref(),
@@ -1638,16 +1858,20 @@ impl ProductionToolPort {
                         };
                     }
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
-                    let (output, is_error) =
+                    let (mut output, is_error) =
                         fs_ops::tool_read_file_with(root, &args, |uri, max_bytes| {
                             self.read_workspace_file(uri, max_bytes, cancel)
                         });
                     if !is_error {
                         let paths = fs_ops::collect_read_paths(root, &args);
                         if let Ok(mut seen) = self.read_files_seen.lock() {
-                            for p in paths {
-                                seen.insert(p);
+                            for p in &paths {
+                                seen.insert(p.clone());
                             }
+                        }
+                        if let Some(nested_guides) = self.discover_nested_agents_md(&paths) {
+                            output.push('\n');
+                            output.push_str(&nested_guides);
                         }
                     }
                     ToolRun::Finished { output, is_error }
@@ -1667,23 +1891,10 @@ impl ProductionToolPort {
                             .filter(|s| !s.starts_with(tofu_resource_fabric::workspace::WORKSPACE_URI_PREFIX))
                         {
                             if let Ok(resolved) = fs_ops::resolve_confined_path(&self.workspace, rel) {
-                                if let Ok(mut seen) = self.read_files_seen.lock() {
-                                    seen.insert(resolved.clone());
-                                }
-                                if let Some(diag) = lsp::post_edit_lsp_diagnostics(&self.workspace, &resolved) {
-                                    output.push('\n');
-                                    output.push_str(&diag);
-                                }
-                                let repo_key = tofu_project::green_spine::IntegrationRadar::canonical_repo_key(&self.workspace);
-                                let actor = if self.conversation_id.is_empty() {
-                                    self.task_id.as_str()
-                                } else {
-                                    self.conversation_id.as_str()
-                                };
-                                if let Some(alert) = tofu_project::green_spine::IntegrationRadar::global().record_touch(&repo_key, actor, rel) {
-                                    output.push('\n');
-                                    output.push_str(&alert.format_advisory());
-                                }
+                                self.after_file_mutation(
+                                    &mut output,
+                                    &[(rel.to_owned(), resolved)],
+                                );
                             }
                         }
                         ToolRun::Finished { output, is_error: false }
@@ -1723,22 +1934,7 @@ impl ProductionToolPort {
                         self.mutate_workspace_file(request, cancel)
                     });
                     if let ToolRun::Finished { mut output, is_error: false } = run {
-                        let repo_key = tofu_project::green_spine::IntegrationRadar::canonical_repo_key(&self.workspace);
-                        let actor = if self.conversation_id.is_empty() {
-                            self.task_id.as_str()
-                        } else {
-                            self.conversation_id.as_str()
-                        };
-                        for (rel, resolved) in &edit_paths {
-                            if let Some(diag) = lsp::post_edit_lsp_diagnostics(&self.workspace, resolved) {
-                                output.push('\n');
-                                output.push_str(&diag);
-                            }
-                            if let Some(alert) = tofu_project::green_spine::IntegrationRadar::global().record_touch(&repo_key, actor, rel) {
-                                output.push('\n');
-                                output.push_str(&alert.format_advisory());
-                            }
-                        }
+                        self.after_file_mutation(&mut output, &edit_paths);
                         ToolRun::Finished { output, is_error: false }
                     } else {
                         run
@@ -1776,8 +1972,11 @@ impl ProductionToolPort {
                             }
                         }
                     }
-                    let (output, is_error) =
-                        fs_ops::tool_apply_patch(&self.workspace, &self.file_mutex, &args);
+                    let (mut output, is_error, modified_paths) =
+                        fs_ops::tool_apply_patch_with_paths(&self.workspace, &self.file_mutex, &args);
+                    if !is_error {
+                        self.after_file_mutation(&mut output, &modified_paths);
+                    }
                     ToolRun::Finished { output, is_error }
                 }
                 "integration_checkpoint" => {
@@ -2503,18 +2702,27 @@ impl ProductionToolPort {
                 },
             },
             ToolRoute::Mcp => {
-                let run = mcp::tool_mcp_call(
+                let (run, staged_images) = mcp::tool_mcp_call_with_images(
                     self.mcp_client.as_ref(),
                     self.owner_user_id,
                     &call.name,
                     &args,
                     cancel,
                 );
+                for (caption, img) in staged_images {
+                    self.stage_tool_image(caption, img);
+                }
                 sanitize_external_tool_run(&call.name, run)
             }
             ToolRoute::Browser => match &self.browser {
                 Some(browser) => {
-                    let run = browser.run(self.owner_user_id, &call.name, &args, cancel);
+                    let run = browser.run_with_image_sink(
+                        self.owner_user_id,
+                        &call.name,
+                        &args,
+                        cancel,
+                        |caption, img| self.stage_tool_image(caption, img),
+                    );
                     sanitize_external_tool_run(&call.name, run)
                 }
                 None => ToolRun::RefusedBeforeEntry {
@@ -2546,7 +2754,18 @@ impl ProductionToolPort {
                     _ => self.workspace.clone(),
                 };
                 if matches!(domain, DomainKind::MediaStudio | DomainKind::Research) {
-                    for path_key in ["out_path", "path", "output_path", "cutlist_path", "out_mp4"] {
+                    for path_key in [
+                        "out_path",
+                        "path",
+                        "pptx_path",
+                        "source_path",
+                        "output_path",
+                        "cutlist_path",
+                        "out_mp4",
+                        "narration_path",
+                        "bgm_path",
+                        "subtitle_path",
+                    ] {
                         if let Some(raw) = payload
                             .get(path_key)
                             .and_then(Value::as_str)

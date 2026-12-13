@@ -204,11 +204,16 @@ mod tests {
             "project_id": "a".repeat(24),
             "request_id": "b".repeat(32)
         });
-        assert!(validate_paper_value(&base_req, "PaperMcpBuildRequestV1").is_ok());
+        assert_eq!(
+            validate_paper_value(&base_req, "PaperMcpBuildRequestV1").unwrap(),
+            base_req
+        );
 
         let mut float_ver = base_req.clone();
         float_ver["schema_version"] = json!(1.0);
-        assert!(validate_paper_value(&float_ver, "PaperMcpBuildRequestV1").is_err());
+        let float_err = validate_paper_value(&float_ver, "PaperMcpBuildRequestV1").unwrap_err();
+        assert_eq!(float_err.error_type, "ExportError");
+        assert_eq!(float_err.message, "export_contract");
 
         let mut manifest = json!({
             "schema_version": 1,
@@ -228,11 +233,25 @@ mod tests {
                 "size_bytes": 100
             }]
         });
-        assert!(validate_paper_value(&manifest, "PaperMcpManifestV1").is_ok());
+        assert_eq!(
+            validate_paper_value(&manifest, "PaperMcpManifestV1").unwrap(),
+            manifest
+        );
 
-        // Sibling constraint on $ref: sources.json is not allowed in MCP manifest
+        // Sibling constraint on $ref: sources.json is not allowed in MCP manifest.
         manifest["artifacts"][0]["name"] = json!("sources.json");
-        assert!(validate_paper_value(&manifest, "PaperMcpManifestV1").is_err());
+        let sibling_err = validate_paper_value(&manifest, "PaperMcpManifestV1").unwrap_err();
+        assert_eq!(sibling_err.error_type, "ExportError");
+        assert_eq!(sibling_err.message, "export_contract");
+
+        // Non-object and unknown schema definition both yield export_contract.
+        let non_obj_err =
+            validate_paper_value(&json!("not-an-object"), "PaperMcpManifestV1").unwrap_err();
+        assert_eq!(non_obj_err.error_type, "ExportError");
+        assert_eq!(non_obj_err.message, "export_contract");
+        let unknown_schema_err = validate_paper_value(&base_req, "UnknownSchemaV99").unwrap_err();
+        assert_eq!(unknown_schema_err.error_type, "ExportError");
+        assert_eq!(unknown_schema_err.message, "export_contract");
     }
 
     #[test]
@@ -246,8 +265,23 @@ mod tests {
             compiled_main_file(&json!({"line": "**\"chapters/paper.tex\"\r\n"})).unwrap(),
             "chapters/paper.tex"
         );
-        assert!(compiled_main_file(&json!({"line": "**/etc/passwd.tex"})).is_err());
-        assert!(compiled_main_file(&json!({"line": "**../escape.tex"})).is_err());
-        assert!(compiled_main_file(&json!({"line": "**main.pdf"})).is_err());
+        assert_eq!(
+            compiled_main_file(&json!({"line": "**./sub/paper.LTX"})).unwrap(),
+            "sub/paper.LTX"
+        );
+        for bad in [
+            json!({"line": "**/etc/passwd.tex"}),
+            json!({"line": "**../escape.tex"}),
+            json!({"line": "**main.pdf"}),
+            json!({"line": "**sub\\main.tex"}),
+            json!({"line": "**C:main.tex"}),
+            json!({"line": "**main\x07.tex"}),
+            json!({"log": "no star line present"}),
+            json!({}),
+        ] {
+            let err = compiled_main_file(&bad).unwrap_err();
+            assert_eq!(err.error_type, "ExportError", "case {bad}");
+            assert_eq!(err.message, "overleaf_main_file_unavailable", "case {bad}");
+        }
     }
 }

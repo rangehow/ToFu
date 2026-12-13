@@ -88,6 +88,29 @@
 .sidebar-resource-dock {
   border-top: var(--control-edge-inset) solid var(--border-light);
 }
+/* Active conversation left accent spine — single theme-agnostic owner via var(--accent). */
+.conv-item {
+  border-radius: var(--radius-sm);
+}
+.conv-item::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 0;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
+  transition: height var(--motion-base) var(--ease-spring);
+  pointer-events: none;
+}
+.conv-item.active::before {
+  height: 58%;
+}
+.conv-item.active {
+  background: linear-gradient(90deg, var(--accent-subtle) 0%, var(--bg-active) 60%);
+}
 
 /* The transcript keeps its own scroll area and bottom-docked composer.
  * In a new chat the brand, composer and shortcuts form one centered stack. */
@@ -235,47 +258,189 @@
 .md-content :not(pre) > code {
   border-radius: var(--radius-xs);
 }
-/* Code block editorial polish across all themes */
-.code-block-wrapper,
+/* ── 5a. Unified Code Blocks & Three-Theme WCAG AA Syntax Highlighting ── */
 .md-content pre {
   border: var(--control-edge-inset) solid var(--border);
   border-radius: var(--radius-sm);
-  background: var(--surface-panel);
+  background: var(--bg-code);
+  box-shadow: none;
   overflow: hidden;
 }
-.code-block-wrapper pre {
+.md-content pre > code,
+.md-content pre > code.hljs {
+  display: block;
+  margin: var(--space-0);
+  padding: var(--space-3) var(--space-4);
   border: none;
   border-radius: 0;
-  margin: var(--space-0);
   overflow-x: auto;
-  padding: var(--space-3) var(--space-4);
+  background: var(--bg-code);
+  color: var(--syntax-ink);
+  font-family: var(--font-mono);
+  font-size: var(--conversation-font-size-content);
+  line-height: var(--conversation-leading-compact);
 }
-.code-block-wrapper .code-header {
+pre.code-long[data-collapsed="true"]::after {
+  background: linear-gradient(to bottom, transparent, var(--bg-code));
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+}
+.code-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: var(--control-h-md);
   padding: var(--space-1) var(--space-3);
   background: var(--bg-secondary);
   border-bottom: var(--control-edge-inset) solid var(--border-light);
+  color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: var(--font-size-xs);
-  color: var(--text-secondary);
+  font-weight: var(--weight-medium);
 }
-.code-block-wrapper .code-copy-btn {
-  padding: var(--space-0) var(--space-2);
+.code-header > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.code-header .copy-btn,
+.code-header .code-collapse-btn,
+.code-header .apply-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   min-height: var(--space-6);
+  padding: var(--space-0) var(--space-2);
   border: var(--control-edge-inset) solid transparent;
   border-radius: var(--radius-xs);
   background: transparent;
   color: var(--text-secondary);
   font-family: var(--font-ui);
   font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard);
 }
-.code-block-wrapper .code-copy-btn:hover {
+.code-header .code-collapse-btn {
+  color: var(--accent);
+}
+.code-header .apply-btn {
+  color: var(--accent);
+  border-color: var(--accent-border);
+  background: var(--accent-subtle);
+}
+.code-header .copy-btn:hover,
+.code-header .code-collapse-btn:hover,
+.code-header .apply-btn:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
   border-color: var(--border);
+}
+.code-header .code-collapse-btn:hover,
+.code-header .apply-btn:hover {
+  background: var(--accent-subtle);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.code-header .copy-btn.copied {
+  color: var(--success-text);
+  border-color: var(--success-border);
+  background: var(--success-bg);
+}
+
+/* Single token-pure highlight.js owner across Dark, Light, and Tofu.
+   Every ink token in 00-design-tokens.css is mathematically verified ≥4.5:1 AA
+   against its theme's --bg-code background. */
+pre code.hljs {
+  display: block;
+  overflow-x: auto;
+  padding: var(--space-3) var(--space-4);
+}
+.hljs {
+  color: var(--syntax-ink);
+  background: var(--bg-code);
+}
+.hljs-doctag,
+.hljs-keyword,
+.hljs-meta .hljs-keyword,
+.hljs-template-tag,
+.hljs-template-variable,
+.hljs-type,
+.hljs-variable.language_ {
+  color: var(--syntax-keyword);
+}
+.hljs-title,
+.hljs-title.class_,
+.hljs-title.class_.inherited__,
+.hljs-title.function_ {
+  color: var(--syntax-entity);
+}
+.hljs-attr,
+.hljs-attribute,
+.hljs-literal,
+.hljs-number,
+.hljs-operator,
+.hljs-selector-attr,
+.hljs-selector-class,
+.hljs-selector-id,
+.hljs-variable {
+  color: var(--syntax-constant);
+}
+.hljs-meta {
+  color: var(--syntax-meta);
+}
+.hljs-regexp,
+.hljs-string,
+.hljs-meta .hljs-string {
+  color: var(--syntax-string);
+}
+.hljs-built_in,
+.hljs-symbol {
+  color: var(--syntax-builtin);
+}
+.hljs-comment,
+.hljs-code,
+.hljs-formula {
+  color: var(--syntax-comment);
+}
+.hljs-name,
+.hljs-quote,
+.hljs-selector-pseudo,
+.hljs-selector-tag {
+  color: var(--syntax-tag);
+}
+.hljs-subst {
+  color: var(--syntax-ink);
+}
+.hljs-section {
+  color: var(--syntax-constant);
+  font-weight: var(--weight-bold);
+}
+.hljs-bullet {
+  color: var(--syntax-builtin);
+}
+.hljs-emphasis {
+  color: var(--syntax-ink);
+  font-style: italic;
+}
+.hljs-strong {
+  color: var(--syntax-ink);
+  font-weight: var(--weight-bold);
+}
+.hljs-addition {
+  color: var(--syntax-add-ink);
+  background-color: var(--syntax-add-bg);
+}
+.hljs-deletion {
+  color: var(--syntax-del-ink);
+  background-color: var(--syntax-del-bg);
 }
 .message .message-actions {
   margin-top: var(--space-1);
@@ -501,4 +666,89 @@
 .tofu-connectivity-banner__btn--primary:hover {
   background: var(--accent-hover);
   color: var(--text-on-accent);
+}
+
+/* ── 9. Unified Keyboard :focus-visible Parity & Reduced Motion ────────── */
+:is(
+  .topbar-tool-btn,
+  .toggle-sidebar-btn,
+  .action-btn,
+  .folder-tab,
+  .folder-quickadd,
+  .folder-tab-add,
+  .project-rail-collapse,
+  .conv-item,
+  .conv-date-group,
+  .conv-action-btn,
+  .conv-load-more,
+  .sidebar-search-clear,
+  .attach-btn,
+  .submenu-trigger,
+  .conv-tools-trigger,
+  .mobile-more-btn,
+  .send-btn,
+  .code-header .copy-btn,
+  .code-header .code-collapse-btn,
+  .code-header .apply-btn,
+  .table-header .copy-btn,
+  .msg-action-btn,
+  .bilingual-copy-btn,
+  .thinking-header,
+  .sw-agent-head,
+  .sw-card-head,
+  .sw-disclosure > summary,
+  .diff-toggle-btn,
+  .ptool-diff-toggle,
+  .ptool-approve-btn,
+  .ptool-reject-btn,
+  .ptool-cmd-toggle,
+  .log-clean-btn,
+  .tofu-connectivity-banner__btn
+):focus-visible {
+  outline: calc(2 * var(--control-edge-inset)) solid var(--accent);
+  outline-offset: calc(-2 * var(--control-edge-inset));
+}
+.send-btn:focus-visible,
+.new-chat-btn:focus-visible,
+.log-clean-btn:focus-visible,
+.tofu-connectivity-banner__btn:focus-visible {
+  outline-offset: calc(2 * var(--control-edge-inset));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .conv-item::before {
+    transition: none;
+  }
+  .conv-streaming-dot,
+  .conv-translating-dot,
+  .conv-memprefetch-dot,
+  .conv-awaiting-human-dot,
+  .conv-waiting-dot,
+  .collab-peer-dot,
+  .folder-tab-dot.streaming,
+  .stream-status .pulse,
+  .stream-phase-icon,
+  .stream-phase-dots span,
+  .stream-stuck-warn,
+  .stream-stuck-severe,
+  .stream-stuck-activity,
+  .stream-liveness-warn,
+  .search-orbit-center,
+  .search-orbit-dot,
+  .translate-loading::before,
+  .translate-loading-label,
+  .translate-caret,
+  .stream-translated-body .md-content > :last-child::after,
+  .stdin-pulse,
+  .plan-card-status-dot,
+  .plan-card-body[data-translation-state="streaming"] > :last-child::after,
+  .sw-typing-cursor,
+  .branch-node-pulse,
+  .branch-panel-stop,
+  .branch-streaming .pulse,
+  .ptool-cmd-running .ptool-cmd-icon::before,
+  .ptool-cmd-running::after,
+  .ptool-cmd-running .ptool-cmd-code code::after {
+    animation: none;
+  }
 }

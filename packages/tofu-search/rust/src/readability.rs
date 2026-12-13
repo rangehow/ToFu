@@ -2565,7 +2565,10 @@ mod tests {
         assert_eq!(rows[0].title, "気象庁震度階級関連解説表");
         assert_eq!(rows[0].snippet, "地震動について");
         assert!(rows[0].url.ends_with("/shindo/kaisetsu.html"));
-        assert!(parse_yahoo_japan_html("<h1>Verify you are human</h1>", 5).is_err());
+        assert_eq!(
+            parse_yahoo_japan_html("<h1>Verify you are human</h1>", 5).unwrap_err(),
+            "Yahoo Japan response lacks the web results section"
+        );
     }
 
     #[test]

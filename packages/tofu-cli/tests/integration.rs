@@ -1642,6 +1642,137 @@ fn ctl_ensure_skips_reload_without_matching_candidate_and_reloads_once_built() {
     );
 }
 
+/// The measured 2026-12-13 22:16:03 reload: pid 3683 re-exec'd from `77887130`
+/// onto a release build written 25.8s earlier, `/health` said `lastRefusal:
+/// null`, and nothing anywhere named who asked. A build cannot ask by itself —
+/// the only producer of a live reload is a `tofu` command — so the command must
+/// name itself in the manager's closed requester set, with a requestId, and say
+/// it on the operator's terminal too.
+#[test]
+fn ctl_ensure_names_itself_as_the_reload_requester() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project_dir = TempDir::new("ctl-ensure-requester");
+    init_fake_project(project_dir.path());
+    fs::create_dir_all(project_dir.path().join("packages/tofu-manager/src")).unwrap();
+    fs::create_dir_all(project_dir.path().join("contracts")).unwrap();
+    fs::write(project_dir.path().join("Cargo.lock"), "# lock\n").unwrap();
+    fs::write(
+        project_dir.path().join("packages/tofu-manager/Cargo.toml"),
+        "[package]\nname = \"tofu-manager\"\n",
+    )
+    .unwrap();
+    fs::write(
+        project_dir.path().join("packages/tofu-manager/build.rs"),
+        "fn main() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        project_dir.path().join("packages/tofu-manager/src/lib.rs"),
+        "// unbuilt edit\n",
+    )
+    .unwrap();
+    fs::write(
+        project_dir.path().join("contracts/resource_policy_v1.json"),
+        "{}\n",
+    )
+    .unwrap();
+    fs::write(project_dir.path().join("contracts/storage_v2.json"), "{}\n").unwrap();
+
+    let canonical = fs::canonicalize(project_dir.path()).unwrap();
+    let project_str = canonical.to_string_lossy().into_owned();
+    let expected_fp = tofu_manager::fingerprint::supervisor_source_fingerprint(&canonical);
+    let old_fp = "3".repeat(64);
+    assert_ne!(expected_fp, old_fp);
+
+    // The serving manager is one generation behind the checkout, and a matching
+    // release build already exists on disk: `ctl ensure` will promote it.
+    let target_release = canonical.join("target/release");
+    fs::create_dir_all(&target_release).unwrap();
+    let built_bin = target_release.join("tofu-manager");
+    fs::write(
+        &built_bin,
+        format!("#!/bin/sh\nprintf '%s\\n' '{expected_fp}'\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&built_bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let reloaded = Arc::new(AtomicBool::new(false));
+    let reloaded_srv = reloaded.clone();
+    let proj_srv = project_str.clone();
+    let fp_srv = expected_fp.clone();
+    let old_fp_srv = old_fp.clone();
+    let mgr = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/health") => {
+            let fp = if reloaded_srv.load(Ordering::SeqCst) {
+                fp_srv.as_str()
+            } else {
+                old_fp_srv.as_str()
+            };
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "projects": [proj_srv],
+                    "managerPid": 654,
+                    "implementation": "rust",
+                    "protocolVersion": 2,
+                    "sourceFingerprint": fp,
+                }),
+            )
+        }
+        ("POST", "/reload") => {
+            reloaded_srv.store(true, Ordering::SeqCst);
+            (
+                202,
+                json!({"ok": true, "reloading": true, "sourceFingerprint": fp_srv}),
+            )
+        }
+        _ => (404, json!({"ok": false})),
+    });
+
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "ensure",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &mgr.port.to_string(),
+            "--json",
+        ])
+        .env_remove("TOFU_MANAGER_BINARY")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reload = mgr
+        .requests()
+        .into_iter()
+        .find(|request| request.path == "/reload")
+        .expect("ensure must ask the manager before promoting built bytes");
+    assert_eq!(
+        reload.body["requestedBy"],
+        json!("ctl_ensure"),
+        "the implicit promotion must name itself in the closed set: {}",
+        reload.body
+    );
+    let request_id = reload.body["requestId"].as_str().unwrap_or("");
+    assert!(
+        request_id.starts_with("ctl_ensure-"),
+        "a reload must carry an id that names one request, got {request_id:?} in {}",
+        reload.body
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("requestedBy=ctl_ensure"),
+        "the terminal must say who promoted the bytes, not only the log: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn ctl_install_recovery_dry_run_and_conflict_refusal() {
     let project_dir = TempDir::new("ctl-install-rec");

@@ -11,7 +11,7 @@
 @keyframes paperProgressIndet{0%{transform:translateX(-100%)}100%{transform:translateX(250%)}}
 .paper-error{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--space-2);padding:var(--space-10);color:var(--text-tertiary);font-size:var(--font-size-md);text-align:center}
 .paper-error-detail{font-size:var(--font-size-sm);color:var(--text-secondary);max-width:560px;word-break:break-word;font-family:var(--font-mono,monospace)}
-.paper-retry-btn{margin-top:var(--space-2);padding:var(--space-2) var(--space-5);border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-hover);color:var(--text-primary);font-size:var(--font-size-sm);font-weight:600;cursor:pointer;transition:all .15s;font-family:inherit}
+.paper-retry-btn{margin-top:var(--space-2);padding:var(--space-2) var(--space-5);border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-hover);color:var(--text-primary);font-size:var(--font-size-sm);font-weight:600;cursor:pointer;transition:background-color var(--motion-fast) var(--ease-standard),border-color var(--motion-fast) var(--ease-standard);font-family:inherit}
 .paper-retry-btn:hover{background:var(--bg-tertiary);border-color:var(--border-light)}
 
 /* On phones and coarse-pointer portrait tablets, a side-by-side PDF/reader

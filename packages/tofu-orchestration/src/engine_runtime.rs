@@ -2026,7 +2026,10 @@ mod tests {
         assert_eq!(st2["action"], "role");
         let st3 = walk_step(&nodes, &fwd, Some("e"), None, 2, 10).unwrap();
         assert_eq!(st3["action"], "halt");
-        assert!(walk_step(&nodes, &fwd, Some("w"), None, 10, 10).is_err());
+        assert_eq!(
+            walk_step(&nodes, &fwd, Some("w"), None, 10, 10),
+            Err("walk exceeded node budget \u{2014} likely an unhandled cycle".to_string())
+        );
     }
 
     #[test]

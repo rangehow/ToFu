@@ -8383,6 +8383,64 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/v4/motion/cinema/slides/manifest",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Inspect an editable workspace PPTX deck manifest, elements, notes, and theme presets",
+      "tags": [
+        "motion"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
+      "handler": "cinema_slides_manifest",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/motion/cinema/slides/page-html",
+      "transport": "http",
+      "responseContract": null,
+      "rawSuccess": true,
+      "summary": "Render a single workspace PPTX slide page to sandboxed HTML+SVG preview",
+      "tags": [
+        "motion"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
+      "handler": "cinema_slides_page_html",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/motion/cinema/slides/patch",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Apply live edits or zero-LLM theme restyling to a workspace PPTX deck and re-export",
+      "tags": [
+        "motion"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
+      "handler": "cinema_slides_patch",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"
+      ]
+    },
+    {
       "method": "POST",
       "path": "/api/v4/motion/cinema/taste",
       "transport": "http",
@@ -14643,6 +14701,27 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/resources/hub/discover",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Discover locally available runtimes, inference servers, AList/rclone remotes, and cloud-drive sync folders",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "public": false,
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/resources/hub/items",
       "transport": "http",
       "responseContract": "tofu.api/v4",
@@ -14747,11 +14826,95 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/v4/resources/hub/items/<item_id>/files",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List or search files inside a connected native cloud drive (Baidu, Quark, Aliyun, 123Pan, AList, WebDAV, S3/OSS, OneDrive, Dropbox) or mounted directory",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/hub/items/<item_id>/files/read",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read or preview a file inside a connected cloud drive or mounted storage resource",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/hub/items/<item_id>/files/write",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Write a file or create a folder inside a writable cloud drive or mounted storage resource",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+      ]
+    },
+    {
       "method": "POST",
       "path": "/api/v4/resources/hub/items/<item_id>/probe",
       "transport": "http",
       "responseContract": "tofu.api/v4",
       "summary": "Probe connectivity or local mount reachability for a custom resource item",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/hub/probe-all",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Concurrently probe connectivity, account health, and storage quotas across all enabled custom resources",
       "tags": [
         "capabilities"
       ],
@@ -15150,6 +15313,28 @@
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/router.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/router/office/payroll",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the owner's real daily project & staff payroll breakdown for the office",
+      "tags": [
+        "router"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "handler": "router_office_payroll_read",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/office_payroll.rs"
       ]
     },
     {

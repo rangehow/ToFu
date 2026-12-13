@@ -487,8 +487,20 @@ mod tests {
             .unwrap(),
             Some(utc("2028-02-29T00:00:00Z"))
         );
-        assert!(validate_calendar_schedule("0 0 31 2 *", "UTC").is_err());
-        assert!(validate_calendar_schedule("0 0 31 4,6,9,11 *", "UTC").is_err());
-        assert!(validate_calendar_schedule("0 0 29 2 *", "UTC").is_ok());
+        assert_eq!(
+            validate_calendar_schedule("0 0 31 2 *", "UTC").unwrap_err(),
+            "Cron expression selects no possible calendar date"
+        );
+        assert_eq!(
+            validate_calendar_schedule("0 0 31 4,6,9,11 *", "UTC").unwrap_err(),
+            "Cron expression selects no possible calendar date"
+        );
+        assert_eq!(
+            validate_calendar_schedule("0 0 29 2 *", "Mars/Phobos").unwrap_err(),
+            "unknown timezone: Mars/Phobos"
+        );
+        let leap = validate_calendar_schedule("0 0 29 2 *", "UTC").unwrap();
+        assert_eq!(leap.days, BTreeSet::from([29]));
+        assert_eq!(leap.months, BTreeSet::from([2]));
     }
 }

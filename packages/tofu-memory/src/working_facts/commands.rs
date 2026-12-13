@@ -266,3 +266,440 @@ fn bounded_text(value: &Value, maximum: usize) -> Option<&str> {
         .as_str()
         .filter(|text| !text.is_empty() && text.chars().count() <= maximum)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_digest() -> String {
+        "a".repeat(64)
+    }
+
+    fn file_source(quote: &str) -> Value {
+        json!({
+            "kind": "file",
+            "id": "src-1",
+            "path": "src/lib.rs",
+            "version": valid_digest(),
+            "quote": quote,
+        })
+    }
+
+    fn criterion_source(quote: &str) -> Value {
+        json!({
+            "kind": "criterion",
+            "id": "art-1",
+            "criterionId": "crit-1",
+            "version": valid_digest(),
+            "quote": quote,
+        })
+    }
+
+    #[test]
+    fn parse_validates_schema_fields_bounds_and_source_shapes() {
+        let valid_cmd = json!({
+            "action": "record",
+            "revision": 0,
+            "kind": "observation",
+            "text": "exact line",
+            "sources": [file_source("exact line")],
+        });
+        let parsed = RecordProposal::parse(valid_cmd.as_object().unwrap()).unwrap();
+        assert_eq!(parsed.revision, 0);
+        assert_eq!(parsed.next_revision, 1);
+        assert_eq!(parsed.sources.len(), 1);
+
+        // Fact source accepts both positive integer revision and non-empty string legacy version.
+        let legacy_fact_src = json!({
+            "revision": 3,
+            "kind": "derived",
+            "text": "derived claim",
+            "sources": [{"kind": "fact", "id": "f1", "version": "legacy-v1"}],
+        });
+        let parsed_legacy = RecordProposal::parse(legacy_fact_src.as_object().unwrap()).unwrap();
+        assert_eq!(parsed_legacy.next_revision, 4);
+
+        // Unexpected property refused.
+        assert_eq!(
+            RecordProposal::parse(
+                json!({
+                    "revision": 0,
+                    "kind": "observation",
+                    "text": "x",
+                    "sources": [file_source("x")],
+                    "extra": 1
+                })
+                .as_object()
+                .unwrap()
+            )
+            .err(),
+            Some("Invalid WorkingFactRecord: unexpected property")
+        );
+
+        // Wrong action refused.
+        assert_eq!(
+            RecordProposal::parse(
+                json!({
+                    "action": "delete",
+                    "revision": 0,
+                    "kind": "observation",
+                    "text": "x",
+                    "sources": [file_source("x")]
+                })
+                .as_object()
+                .unwrap()
+            )
+            .err(),
+            Some("Invalid WorkingFactRecord: action must be record")
+        );
+
+        // Negative revision and i64::MAX overflow refused.
+        assert_eq!(
+            RecordProposal::parse(
+                json!({
+                    "revision": -1,
+                    "kind": "observation",
+                    "text": "x",
+                    "sources": [file_source("x")]
+                })
+                .as_object()
+                .unwrap()
+            )
+            .err(),
+            Some("Invalid WorkingFactCommand: revision must be a non-negative integer")
+        );
+        assert_eq!(
+            RecordProposal::parse(
+                json!({
+                    "revision": i64::MAX,
+                    "kind": "observation",
+                    "text": "x",
+                    "sources": [file_source("x")]
+                })
+                .as_object()
+                .unwrap()
+            )
+            .err(),
+            Some("Working facts revision is exhausted")
+        );
+
+        // Invalid kind, blank text, empty sources, and malformed fact/quoted sources refused.
+        assert_eq!(
+            RecordProposal::parse(
+                json!({
+                    "revision": 0,
+                    "kind": "owner_assertion",
+                    "text": "x",
+                    "sources": [file_source("x")]
+                })
+                .as_object()
+                .unwrap()
+            )
+            .err(),
+            Some("Invalid WorkingFactRecord: kind must be observation or derived")
+        );
+        assert_eq!(
+            RecordProposal::parse(
+                json!({
+                    "revision": 0,
+                    "kind": "observation",
+                    "text": "   \t ",
+                    "sources": [file_source("x")]
+                })
+                .as_object()
+                .unwrap()
+            )
+            .err(),
+            Some("Working fact text must not be blank")
+        );
+        assert_eq!(
+            RecordProposal::parse(
+                json!({
+                    "revision": 0,
+                    "kind": "observation",
+                    "text": "x",
+                    "sources": []
+                })
+                .as_object()
+                .unwrap()
+            )
+            .err(),
+            Some("Invalid WorkingFactRecord: sources must have 1..=8 items")
+        );
+        assert_eq!(
+            RecordProposal::parse(
+                json!({
+                    "revision": 0,
+                    "kind": "derived",
+                    "text": "x",
+                    "sources": [{"kind": "fact", "id": "f1", "version": 0}]
+                })
+                .as_object()
+                .unwrap()
+            )
+            .err(),
+            Some("Invalid WorkingFactSource")
+        );
+        assert_eq!(
+            RecordProposal::parse(
+                json!({
+                    "revision": 0,
+                    "kind": "observation",
+                    "text": "x",
+                    "sources": [{"kind": "file", "id": "s1", "path": "a.rs", "version": "short", "quote": "x"}]
+                })
+                .as_object()
+                .unwrap()
+            )
+            .err(),
+            Some("Invalid quoted working fact source")
+        );
+    }
+
+    #[test]
+    fn apply_enforces_observation_quote_rules_ownership_conflicts_and_cycle_rollback() {
+        let mut facts = Map::new();
+        let author = ProposalAuthor {
+            subject: "agent-1",
+            task: "task-1",
+            now_ms: 1000,
+        };
+
+        // 1. Exact observation creation succeeds.
+        let obs_cmd = json!({
+            "revision": 0,
+            "kind": "observation",
+            "text": "exact line",
+            "sources": [file_source("exact line")],
+        });
+        let obs = RecordProposal::parse(obs_cmd.as_object().unwrap()).unwrap();
+        let f1_id = obs
+            .apply(
+                &mut facts,
+                author,
+                || Ok("fact-1".into()),
+                |_| ("observed", ""),
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(f1_id, "fact-1");
+        assert_eq!(facts["fact-1"]["revision"], 1);
+        assert_eq!(facts["fact-1"]["createdAt"], 1000);
+        assert_eq!(facts["fact-1"]["actor"], "agent");
+
+        // 2. Paraphrased observation (text != quote) is rejected; derived succeeds.
+        let para_obs_cmd = json!({
+            "revision": 1,
+            "kind": "observation",
+            "text": "paraphrased summary",
+            "sources": [file_source("exact line")],
+        });
+        let para_obs = RecordProposal::parse(para_obs_cmd.as_object().unwrap()).unwrap();
+        let para_err = para_obs
+            .apply(
+                &mut facts,
+                ProposalAuthor {
+                    subject: "agent-1",
+                    task: "task-1",
+                    now_ms: 1100,
+                },
+                || Ok("fact-bad".into()),
+                |_| ("observed", ""),
+                |_| true,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            para_err,
+            ProposalError::Invalid(ref msg) if msg.contains("must quote exactly one current source")
+        ));
+
+        // 3. Missing quote produces kind-specific error message.
+        let crit_cmd = json!({
+            "revision": 1,
+            "kind": "observation",
+            "text": "crit text",
+            "sources": [criterion_source("crit text")],
+        });
+        let crit = RecordProposal::parse(crit_cmd.as_object().unwrap()).unwrap();
+        assert_eq!(
+            crit.apply(
+                &mut facts,
+                ProposalAuthor {
+                    subject: "agent-1",
+                    task: "task-1",
+                    now_ms: 1100
+                },
+                || Ok("fact-crit".into()),
+                |_| ("observed", ""),
+                |_| false,
+            ),
+            Err(ProposalError::Invalid(
+                "A criterion source must quote its exact current text".into()
+            ))
+        );
+
+        // 4. Non-observed external source or mismatched fact dependency version returns Conflict.
+        assert_eq!(
+            crit.apply(
+                &mut facts,
+                ProposalAuthor {
+                    subject: "agent-1",
+                    task: "task-1",
+                    now_ms: 1100
+                },
+                || Ok("fact-crit".into()),
+                |_| ("stale", "source_changed"),
+                |_| true,
+            ),
+            Err(ProposalError::Conflict)
+        );
+        let stale_dep_cmd = json!({
+            "revision": 1,
+            "kind": "derived",
+            "text": "depends on wrong rev",
+            "sources": [{"kind": "fact", "id": "fact-1", "version": 99}],
+        });
+        let stale_dep = RecordProposal::parse(stale_dep_cmd.as_object().unwrap()).unwrap();
+        assert_eq!(
+            stale_dep.apply(
+                &mut facts,
+                ProposalAuthor {
+                    subject: "agent-1",
+                    task: "task-1",
+                    now_ms: 1100
+                },
+                || Ok("fact-2".into()),
+                |_| ("observed", ""),
+                |_| true,
+            ),
+            Err(ProposalError::Conflict)
+        );
+
+        // 5. Derived fact depending on fact-1 rev 1 succeeds, then updating fact-1 to depend on
+        //    fact-2 introduces a cycle and rolls back fact-1 cleanly to revision 1!
+        let dep_cmd = json!({
+            "revision": 1,
+            "kind": "derived",
+            "text": "derived from fact-1",
+            "sources": [{"kind": "fact", "id": "fact-1", "version": 1}],
+        });
+        let dep = RecordProposal::parse(dep_cmd.as_object().unwrap()).unwrap();
+        let f2_id = dep
+            .apply(
+                &mut facts,
+                ProposalAuthor {
+                    subject: "agent-1",
+                    task: "task-1",
+                    now_ms: 1200,
+                },
+                || Ok("fact-2".into()),
+                |_| ("observed", ""),
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(f2_id, "fact-2");
+
+        let cycle_update_cmd = json!({
+            "revision": 2,
+            "id": "fact-1",
+            "kind": "derived",
+            "text": "cyclic back-reference",
+            "sources": [{"kind": "fact", "id": "fact-2", "version": 1}],
+        });
+        let cycle_update = RecordProposal::parse(cycle_update_cmd.as_object().unwrap()).unwrap();
+        assert_eq!(
+            cycle_update.apply(
+                &mut facts,
+                ProposalAuthor {
+                    subject: "agent-1",
+                    task: "task-1",
+                    now_ms: 1300
+                },
+                || unreachable!("update reuses id"),
+                |_| ("observed", ""),
+                |_| true,
+            ),
+            Err(ProposalError::Invalid(
+                "Working fact dependencies must be acyclic".into()
+            ))
+        );
+        // Rollback invariant: fact-1 kept revision 1 and original text!
+        assert_eq!(facts["fact-1"]["revision"], 1);
+        assert_eq!(facts["fact-1"]["text"], "exact line");
+
+        // 6. Updating a missing id returns Missing; updating an owner fact returns Forbidden.
+        let missing_cmd = json!({
+            "revision": 2,
+            "id": "no-such-fact",
+            "kind": "derived",
+            "text": "update",
+            "sources": [file_source("exact line")],
+        });
+        let missing = RecordProposal::parse(missing_cmd.as_object().unwrap()).unwrap();
+        assert_eq!(
+            missing.apply(
+                &mut facts,
+                ProposalAuthor {
+                    subject: "agent-1",
+                    task: "task-1",
+                    now_ms: 1400
+                },
+                || unreachable!(),
+                |_| ("observed", ""),
+                |_| true,
+            ),
+            Err(ProposalError::Missing)
+        );
+
+        facts.insert(
+            "owner-1".into(),
+            json!({
+                "id": "owner-1",
+                "revision": 1,
+                "text": "Owner rule",
+                "kind": "owner_assertion",
+                "sources": [],
+                "active": true,
+                "actor": "owner",
+            }),
+        );
+        let forbidden_cmd = json!({
+            "revision": 2,
+            "id": "owner-1",
+            "kind": "derived",
+            "text": "agent overwrite",
+            "sources": [file_source("exact line")],
+        });
+        let forbidden = RecordProposal::parse(forbidden_cmd.as_object().unwrap()).unwrap();
+        assert_eq!(
+            forbidden.apply(
+                &mut facts,
+                ProposalAuthor {
+                    subject: "agent-1",
+                    task: "task-1",
+                    now_ms: 1400
+                },
+                || unreachable!(),
+                |_| ("observed", ""),
+                |_| true,
+            ),
+            Err(ProposalError::Forbidden)
+        );
+
+        // 7. Allocation failure propagates as AllocationFailed.
+        assert_eq!(
+            obs.apply(
+                &mut facts,
+                ProposalAuthor {
+                    subject: "agent-1",
+                    task: "task-1",
+                    now_ms: 1500
+                },
+                || Err("id pool exhausted".into()),
+                |_| ("observed", ""),
+                |_| true,
+            ),
+            Err(ProposalError::AllocationFailed("id pool exhausted".into()))
+        );
+    }
+}

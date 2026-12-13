@@ -31,8 +31,10 @@ pub const SENSITIVE_HOME_ENTRIES: &[&str] = &[
     ".aws",
     ".gnupg",
     ".kube",
+    ".docker",
     ".netrc",
     ".git-credentials",
+    ".npmrc",
     ".github_token",
     ".pypirc",
 ];
@@ -573,6 +575,64 @@ mod tests {
         assert!(sb.contains("(deny file-write*)"));
         assert!(sb.contains("(allow file-write* (subpath \"/tmp/ws-demo\"))"));
         assert!(sb.contains("(deny file-read* (subpath \"/Users/dev/.ssh\"))"));
+        assert!(sb.contains("(deny file-read* (subpath \"/Users/dev/.docker\"))"));
+        assert!(sb.contains("(deny file-read* (subpath \"/Users/dev/.npmrc\"))"));
+    }
+
+    #[test]
+    fn docker_and_npmrc_are_withheld_from_sandbox() {
+        assert!(SENSITIVE_HOME_ENTRIES.contains(&".docker"));
+        assert!(SENSITIVE_HOME_ENTRIES.contains(&".npmrc"));
+
+        #[cfg(target_os = "linux")]
+        {
+            if linux::detected_abi_version().is_none() {
+                return;
+            }
+            use std::os::unix::process::CommandExt;
+
+            let base = std::env::temp_dir().join(format!(
+                "tofu-landlock-docker-npmrc-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let ws = base.join("workspace");
+            let fake_home = base.join("fake_home");
+            let docker_dir = fake_home.join(".docker");
+            let docker_cfg = docker_dir.join("config.json");
+            let npmrc_file = fake_home.join(".npmrc");
+            std::fs::create_dir_all(&ws).unwrap();
+            std::fs::create_dir_all(&docker_dir).unwrap();
+            std::fs::write(&docker_cfg, r#"{"auths":{"registry":{"auth":"SECRET"}}}"#).unwrap();
+            std::fs::write(&npmrc_file, "//registry.npmjs.org/:_authToken=NPM_SECRET\n").unwrap();
+
+            let mut policy = SandboxPolicy::for_workspace(ws.clone(), vec![]);
+            policy.home_dir = Some(fake_home);
+            let prepared = PreparedSandbox::prepare(&policy);
+            let fd = prepared.landlock_fd().expect("landlock ruleset fd");
+
+            for secret_path in [&docker_cfg, &npmrc_file] {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.arg("-c")
+                    .arg(format!("cat '{}'", secret_path.display()))
+                    .current_dir(&ws);
+                unsafe {
+                    cmd.pre_exec(move || PreparedSandbox::enforce_in_pre_exec(fd));
+                }
+                let out = cmd.output().unwrap();
+                assert!(
+                    !out.status.success(),
+                    "sensitive path {} was unexpectedly readable: {}",
+                    secret_path.display(),
+                    String::from_utf8_lossy(&out.stdout)
+                );
+            }
+
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 
     #[cfg(target_os = "linux")]

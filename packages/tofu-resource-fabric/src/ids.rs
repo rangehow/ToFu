@@ -103,29 +103,28 @@ mod tests {
             NodeId::parse("gpu-server-01").unwrap().as_str(),
             "gpu-server-01"
         );
-        assert!(ResourceId::parse("workspace.backend").is_ok());
-        assert!(WorkspaceId::parse("01HX7Z").is_ok());
+        assert_eq!(
+            ResourceId::parse("workspace.backend").unwrap().as_str(),
+            "workspace.backend"
+        );
+        assert_eq!(WorkspaceId::parse("01HX7Z").unwrap().as_str(), "01HX7Z");
     }
 
     #[test]
     fn identities_reject_separators_and_control_bytes() {
-        for bad in [
-            "",
-            "a/b",
-            "a:b",
-            "a b",
-            "a\nb",
-            "../x",
-            "x".repeat(129).as_str(),
-        ] {
-            assert!(NodeId::parse(bad).is_err(), "{bad:?} must be refused");
+        let too_long = "x".repeat(129);
+        for bad in ["", "a/b", "a:b", "a b", "a\nb", "../x", too_long.as_str()] {
+            let err = NodeId::parse(bad).expect_err(&format!("{bad:?} must be refused"));
+            assert_eq!(err.code, codes::INVALID, "{bad:?}");
         }
     }
 
     #[test]
     fn aliases_reject_dot_components() {
-        assert!(validate_alias(".").is_err());
-        assert!(validate_alias("..").is_err());
-        assert!(validate_alias("backend").is_ok());
+        let dot = validate_alias(".").unwrap_err();
+        assert_eq!(dot.code, codes::INVALID);
+        let dotdot = validate_alias("..").unwrap_err();
+        assert_eq!(dotdot.code, codes::INVALID);
+        assert_eq!(validate_alias("backend"), Ok(()));
     }
 }

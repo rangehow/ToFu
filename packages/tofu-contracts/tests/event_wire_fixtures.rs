@@ -296,3 +296,122 @@ fn tofusql_query_is_retired_and_native_only_operations_are_in_catalog() {
         );
     }
 }
+
+#[test]
+fn event_and_push_decoders_reject_bad_discriminators_missing_fields_nulls_and_wrong_types() {
+    use serde_json::json;
+
+    // 1. Unknown and missing `type` discriminator for ContractedEvent and ContractedPushFrame.
+    let unknown_event = serde_json::from_value::<ContractedEvent>(json!({
+        "type": "not_a_real_event",
+        "text": "hi"
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        unknown_event.contains("unknown variant `not_a_real_event`"),
+        "unexpected error: {unknown_event}"
+    );
+
+    let missing_event_tag = serde_json::from_value::<ContractedEvent>(json!({
+        "toolCallId": "c1"
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        missing_event_tag.contains("missing field `type`"),
+        "unexpected error: {missing_event_tag}"
+    );
+
+    let unknown_push = serde_json::from_value::<ContractedPushFrame>(json!({
+        "type": "update.error",
+        "message": "retired"
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        unknown_push.contains("unknown variant `update.error`"),
+        "unexpected error: {unknown_push}"
+    );
+
+    // 2. Missing required field in ContractedEvent (`tool_compacted` missing `toolCallId`).
+    let missing_req = serde_json::from_value::<ContractedEvent>(json!({
+        "type": "tool_compacted",
+        "toolName": "t",
+        "compactionLayer": "l",
+        "compactedFromChars": 2,
+        "compactedToChars": 1,
+        "toolTokens": 1,
+        "compactedContent": "x"
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        missing_req.contains("missing field `toolCallId`"),
+        "unexpected error: {missing_req}"
+    );
+
+    // 3. Explicit `null` for non-nullable required field (`toolCallId: null`).
+    let null_req = serde_json::from_value::<ContractedEvent>(json!({
+        "type": "tool_compacted",
+        "toolCallId": null,
+        "toolName": "t",
+        "compactionLayer": "l",
+        "compactedFromChars": 2,
+        "compactedToChars": 1,
+        "toolTokens": 1,
+        "compactedContent": "x"
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        null_req.contains("invalid type: null"),
+        "unexpected error: {null_req}"
+    );
+
+    // 4. Wrong primitive type (`compactedFromChars` string instead of integer).
+    let wrong_prim = serde_json::from_value::<ContractedEvent>(json!({
+        "type": "tool_compacted",
+        "toolCallId": "c",
+        "toolName": "t",
+        "compactionLayer": "l",
+        "compactedFromChars": "two",
+        "compactedToChars": 1,
+        "toolTokens": 1,
+        "compactedContent": "x"
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        wrong_prim.contains("invalid type"),
+        "unexpected error: {wrong_prim}"
+    );
+
+    // 5. Wrong primitive type and missing required field on ContractedPushFrame (`command_output`).
+    let push_missing = serde_json::from_value::<ContractedPushFrame>(json!({
+        "type": "command_output",
+        "kind": "append",
+        "truncated": false,
+        "running": true
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        push_missing.contains("missing field `text`"),
+        "unexpected error: {push_missing}"
+    );
+
+    let push_wrong_type = serde_json::from_value::<ContractedPushFrame>(json!({
+        "type": "command_output",
+        "kind": "append",
+        "text": "ok",
+        "truncated": "false",
+        "running": true
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        push_wrong_type.contains("invalid type"),
+        "unexpected error: {push_wrong_type}"
+    );
+}

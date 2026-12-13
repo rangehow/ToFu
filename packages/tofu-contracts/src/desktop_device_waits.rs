@@ -829,3 +829,339 @@ pub fn observed_sqlite(owner: u64, payload: &Map<String, Value>) -> Option<Obser
     let observation: Observation = serde_json::from_value(payload.get(OBSERVE)?.clone()).ok()?;
     (observation.tenant_label.is_empty() && observation.valid(u64::MAX)).then_some(observation)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::hash::{Hash, Hasher};
+
+    use super::*;
+
+    fn test_digest(bytes: &[u8]) -> String {
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut h1);
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        b"salt".hash(&mut h2);
+        bytes.hash(&mut h2);
+        format!("{:016x}{:016x}", h1.finish(), h2.finish())
+    }
+
+    #[test]
+    fn fold_selector_lookup_keys_and_sqlite_scope_guards() {
+        assert_eq!(fold_selector("Straße-MAC"), "strasse-mac");
+        let keys = connection_lookup_keys("agent-1", "Work Mac", test_digest);
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0], lookup_key("id", "agent-1", test_digest));
+        let dedup = connection_lookup_keys("agent-1", "AGENT-1", test_digest);
+        assert_eq!(dedup.len(), 2);
+
+        let dkey = lookup_key("id", "agent-1", test_digest);
+        let pkey = pending_key(7, &json!(dkey), &json!("conv-1")).expect("valid pending key");
+        assert_eq!(pkey, format!("7:{dkey}:conv-1"));
+
+        let get_payload = json!({"namespace": WAITS, "user_id": 7, "key": "7:wait-1"})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(sqlite_kind(7, "record.get", &get_payload), Some("query"));
+        assert_eq!(sqlite_kind(8, "record.get", &get_payload), None);
+        assert_eq!(sqlite_kind(0, "record.get", &get_payload), None);
+
+        let cancel_payload = json!({
+            "namespace": WAITS,
+            "user_id": 7,
+            "key": "7:wait-1",
+            "expected_version": 1,
+            "value": {
+                "version": 1,
+                "owner": 7,
+                "waitId": "wait-1",
+                "state": "cancelled",
+                "closeReason": "owner_cancelled",
+                "closedAt": 12345,
+                "delivery": null,
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert_eq!(
+            sqlite_kind(7, "record.put", &cancel_payload),
+            Some("command")
+        );
+
+        let plain_settings = json!({"desktopEnabled": true}).as_object().unwrap().clone();
+        assert!(permits_ordinary_desktop_conversation(
+            "conv-1",
+            &plain_settings
+        ));
+        assert!(!permits_ordinary_desktop_conversation(
+            "worker-1",
+            &plain_settings
+        ));
+        assert!(!permits_ordinary_desktop_conversation(
+            "conv-1",
+            &json!({"desktopEnabled": false})
+                .as_object()
+                .unwrap()
+                .clone()
+        ));
+    }
+
+    #[test]
+    fn registration_apply_creates_deduplicates_handles_online_and_rejects_mismatch() {
+        let agent_key = lookup_key("id", "agent-1", test_digest);
+        let reg_val = json!({
+            "conversationId": "conv-1",
+            "turnId": "turn-1",
+            "attemptId": "att-1",
+            "workerClaim": {"worker_id": "w-1", "fencing_token": 2},
+            "device": {
+                "key": agent_key,
+                "selector": "agent-1",
+                "agentId": "agent-1",
+                "name": "Mac"
+            },
+            "reason": "Need local file access"
+        });
+        let reg = Registration::parse(&reg_val).expect("valid registration");
+        assert!(reg.permits_conversation(
+            json!({"desktopEnabled": true}).as_object().unwrap(),
+            &json!({})
+        ));
+
+        let mut bad_reg = reg.clone();
+        bad_reg.device["key"] = json!("0".repeat(32));
+        let bad_err = bad_reg
+            .apply(
+                7,
+                &json!({"model": "gpt-5"}),
+                test_digest,
+                1000,
+                || "w-new".into(),
+                |_| Ok(Value::Null),
+                |r| r,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            bad_err,
+            RegistrationRejection::Invalid("Desktop wait key does not match its device selector")
+        ));
+
+        let active_node = json!({
+            "version": 1,
+            "value": {"owner": 7, "nodeId": "agent-1", "state": "active", "credentialId": "k_1", "name": "Mac"}
+        });
+        let online = reg
+            .apply(
+                7,
+                &json!({"model": "gpt-5"}),
+                test_digest,
+                1000,
+                || "w-new".into(),
+                |op| match op {
+                    RegistrationRecord::Get(ns, _) if ns == crate::desktop_pairing::NODES => {
+                        Ok(active_node.clone())
+                    }
+                    RegistrationRecord::Online(_) => Ok(json!(true)),
+                    _ => panic!("unexpected op when online"),
+                },
+                |_| "err",
+            )
+            .expect("online result");
+        assert_eq!(online["outcome"], "online");
+        assert_eq!(online["created"], false);
+
+        let mut store: BTreeMap<(String, String), Value> = BTreeMap::new();
+        store.insert(
+            (crate::desktop_pairing::NODES.into(), "7:agent-1".into()),
+            active_node,
+        );
+        let created = reg
+            .apply(
+                7,
+                &json!({"model": "gpt-5", "schedulerEnabled": true}),
+                test_digest,
+                1000,
+                || "w-1".into(),
+                |op| match op {
+                    RegistrationRecord::Get(ns, key) => Ok(store
+                        .get(&(ns.to_owned(), key.to_owned()))
+                        .cloned()
+                        .unwrap_or(Value::Null)),
+                    RegistrationRecord::Online(_) => Ok(json!(false)),
+                    RegistrationRecord::Put(ns, key, val, ver) => {
+                        store.insert(
+                            (ns.to_owned(), key.to_owned()),
+                            json!({"version": ver + 1, "value": val}),
+                        );
+                        Ok(json!({"ok": true}))
+                    }
+                },
+                |_| "err",
+            )
+            .expect("creates wait");
+        assert_eq!(created["created"], true);
+        assert_eq!(created["wait"]["waitId"], "w-1");
+
+        let dedup = reg
+            .apply(
+                7,
+                &json!({"model": "gpt-5"}),
+                test_digest,
+                1001,
+                || "w-2".into(),
+                |op| match op {
+                    RegistrationRecord::Get(ns, key) => Ok(store
+                        .get(&(ns.to_owned(), key.to_owned()))
+                        .cloned()
+                        .unwrap_or(Value::Null)),
+                    RegistrationRecord::Online(_) => Ok(json!(false)),
+                    RegistrationRecord::Put(_, _, _, _) => panic!("should not overwrite pending"),
+                },
+                |_| "err",
+            )
+            .expect("deduplicates existing pending wait");
+        assert_eq!(dedup["created"], false);
+        assert_eq!(dedup["wait"]["waitId"], "w-1");
+    }
+
+    #[test]
+    fn observation_publish_and_delivery_read_pending_continuation_and_close() {
+        let window = connected_window_ms();
+        assert!(window > 0);
+
+        let obs1 = Observation {
+            agent_id: "agent-1".into(),
+            credential_id: "k_1".into(),
+            tenant_label: String::new(),
+            connection_epoch: 1,
+            connected_at: 10_000,
+            observed_at: 10_500,
+        };
+        assert!(obs1.valid(11_000));
+        assert!(!obs1.valid(10_000));
+        assert!(obs1.fresh_at(10_500 + window - 1));
+        assert!(!obs1.fresh_at(10_500 + window));
+
+        let (doc1, is_new1, prev1) = obs1.clone().publish(7, None, 10_600).expect("publishes");
+        assert!(is_new1);
+        assert_eq!(prev1, 0);
+        let loaded = match Observation::load(7, "agent-1", &json!({"version": 1, "value": doc1})) {
+            Ok(Some(stamp)) => stamp,
+            Ok(None) => panic!("expected Some observation"),
+            Err(_) => panic!("expected Ok observation"),
+        };
+        assert_eq!(loaded.observed_at, 10_500);
+
+        assert!(obs1
+            .clone()
+            .publish(7, Some(loaded.clone()), 10_600)
+            .is_none());
+
+        let obs2 = Observation {
+            observed_at: 10_900,
+            ..obs1.clone()
+        };
+        let (_, is_new2, prev2) = obs2
+            .publish(7, Some(loaded.clone()), 11_000)
+            .expect("refresh");
+        assert!(!is_new2);
+        assert_eq!(prev2, 10_500);
+
+        let sel_key = lookup_key("sel", "work mac", test_digest);
+        let pkey = pending_key(7, &json!(sel_key), &json!("conv-1")).unwrap();
+        let wait_row = json!({
+            "version": 1,
+            "value": {
+                "version": 1,
+                "owner": 7,
+                "waitId": "wait-sel",
+                "state": "pending",
+                "conversationId": "conv-1",
+                "device": {"key": sel_key, "selector": "Work Mac", "agentId": null, "name": null},
+                "reason": "Run desktop check",
+                "createdAt": 10_000,
+                "wake": {"toolsConfig": {"model": "gpt-5"}, "overrides": {"schedulerEnabled": true}},
+            }
+        });
+        let ptr_row = json!({
+            "version": 1,
+            "value": {
+                "version": 1,
+                "owner": 7,
+                "waitId": "wait-sel",
+                "conversationId": "conv-1",
+                "deviceKey": sel_key,
+            }
+        });
+        let obs_row = json!({
+            "version": 1,
+            "value": {"owner": 7, "version": 1, "observation": obs1}
+        });
+        let active_node = json!({"owner": 7, "nodeId": "agent-1", "state": "active", "credentialId": "k_1", "name": "Work Mac"});
+
+        let delivery = Delivery {
+            wait_id: "wait-sel".into(),
+            agent_id: "agent-1".into(),
+            credential_id: "k_1".into(),
+            tenant_label: String::new(),
+            connection_epoch: 1,
+            connected_at: 10_000,
+            observed_at: 10_500,
+        };
+        assert!(delivery.valid(10_600));
+        assert!(delivery.matches_active_node(7, &active_node));
+        assert!(delivery.permits_credential(
+            &json!({"disabled": false, "expires_at": null, "scopes": ["agents:bridge"]}),
+            10_600
+        ));
+
+        let WakeCandidate::Pending(mut pending) = (match delivery.read_pending(
+            7,
+            &active_node,
+            10_600,
+            test_digest,
+            |ns, key| match (ns, key) {
+                (WAITS, "7:wait-sel") => Ok(wait_row.clone()),
+                (PENDING, k) if k == pkey => Ok(ptr_row.clone()),
+                (OBSERVATIONS, "7:agent-1") => Ok(obs_row.clone()),
+                _ => Ok(Value::Null),
+            },
+            |r| r,
+        ) {
+            Ok(candidate) => candidate,
+            Err(_) => panic!("expected Ok pending wake candidate"),
+        }) else {
+            panic!("expected WakeCandidate::Pending");
+        };
+
+        let settings = json!({"desktopEnabled": true}).as_object().unwrap().clone();
+        let cont = delivery
+            .continuation_config(&pending, &settings)
+            .expect("continuation config");
+        assert_eq!(cont["model"], "gpt-5");
+        assert_eq!(cont["desktopEnabled"], true);
+        assert_eq!(cont["schedulerEnabled"], true);
+
+        let proj = delivery.input_projection(&pending, &active_node, 10_600);
+        assert!(proj["content"].as_str().unwrap().contains("Work Mac"));
+        assert_eq!(proj["_deviceWaitId"], "wait-sel");
+
+        delivery.close(&mut pending, Some("cmd-wake-1"), 10_700);
+        assert_eq!(pending.wait["state"], "delivered");
+        assert_eq!(pending.wait["device"]["agentId"], "agent-1");
+        assert_eq!(pending.wait["delivery"]["commandId"], "cmd-wake-1");
+
+        delivery.close(&mut pending, None, 10_800);
+        assert_eq!(pending.wait["state"], "cancelled");
+        assert_eq!(pending.wait["closeReason"], "conversation_missing");
+
+        let obs_payload = json!({"owner_user_id": 7, OBSERVE: obs1})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(observed_sqlite(7, &obs_payload).is_some());
+        assert!(observed_sqlite(0, &obs_payload).is_none());
+    }
+}

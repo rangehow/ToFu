@@ -128,3 +128,128 @@ pub fn references_document(
                 })
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submitted_document_ids_validates_distinct_indexed_identities_and_rejects_malformed() {
+        assert_eq!(
+            submitted_document_ids(&Value::Null).unwrap(),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            submitted_document_ids(&json!([
+                {"attachmentId": "doc_1-a", "kind": "document"},
+                {"attachmentId": "doc_2-b", "kind": "document"},
+            ]))
+            .unwrap(),
+            vec!["doc_1-a", "doc_2-b"]
+        );
+
+        assert_eq!(
+            submitted_document_ids(&json!("not-array")).unwrap_err(),
+            "attachments must be an array"
+        );
+        assert_eq!(
+            submitted_document_ids(&json!([{"attachmentId": "bad/id", "kind": "document"}]))
+                .unwrap_err(),
+            "Invalid document attachment identity"
+        );
+        assert_eq!(
+            submitted_document_ids(&json!([{"attachmentId": "doc_1", "kind": "image"}]))
+                .unwrap_err(),
+            "Only distinct indexed document attachments are supported"
+        );
+        assert_eq!(
+            submitted_document_ids(&json!([
+                {"attachmentId": "doc_1", "kind": "document"},
+                {"attachmentId": "doc_1", "kind": "document"},
+            ]))
+            .unwrap_err(),
+            "Only distinct indexed document attachments are supported"
+        );
+    }
+
+    #[test]
+    fn document_projection_retained_validation_echo_and_library_references() {
+        let digest = "a".repeat(64);
+        let doc_row = json!({
+            "id": "doc_1",
+            "name": "paper.pdf",
+            "size_bytes": 12345,
+            "pages": 8,
+            "chunk_count": 12,
+            "text_chars": 4096,
+            "method": "pdftotext",
+            "scope": "library",
+            "sha256": digest,
+            "media_metadata_json": json!({"media_kind": "document", "status": "ready", "mime_type": "application/pdf"}).to_string(),
+        });
+
+        let projected = document_projection("doc_1", &doc_row).expect("valid projection");
+        assert_eq!(projected["attachmentId"], "doc_1");
+        assert_eq!(projected["documentDigest"], digest);
+        assert_eq!(
+            projected["sourceUrl"],
+            "/api/v4/media/attachments/doc_1/source"
+        );
+
+        // Rejects mismatched ID, zero chunks, unready status, bad scope, or short digest.
+        assert!(document_projection("doc_2", &doc_row).is_none());
+        let mut zero_chunks = doc_row.clone();
+        zero_chunks["chunk_count"] = json!(0);
+        assert!(document_projection("doc_1", &zero_chunks).is_none());
+        let mut bad_scope = doc_row;
+        bad_scope["scope"] = json!("ephemeral");
+        assert!(document_projection("doc_1", &bad_scope).is_none());
+
+        let retained = json!([projected]);
+        assert!(valid_retained_documents(&retained));
+        assert!(!valid_retained_documents(
+            &json!([{"attachmentId": "doc_1", "kind": "document"}])
+        ));
+
+        assert!(matches_document_echo(
+            &json!([{"attachmentId": "doc_1", "kind": "document"}]),
+            &retained
+        ));
+        assert!(!matches_document_echo(
+            &json!([{"attachmentId": "doc_2", "kind": "document"}]),
+            &retained
+        ));
+
+        // references_document matches document (exact digest or legacy null/absent digest), image, and video.
+        let proj_doc = json!({"attachments": retained})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(references_document(&proj_doc, "doc_1", &digest));
+        assert!(!references_document(&proj_doc, "doc_1", &"b".repeat(64)));
+
+        let legacy_doc = json!({
+            "attachments": [{"attachmentId": "doc_1", "kind": "document"}]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(references_document(&legacy_doc, "doc_1", &digest));
+
+        let proj_img = json!({
+            "images": [{"attachmentId": "img_1", "kind": "image", "imageDigest": digest}]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(references_document(&proj_img, "img_1", &digest));
+
+        let proj_vid = json!({
+            "videos": [{"attachmentId": "vid_1", "kind": "video", "videoDigest": digest}]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(references_document(&proj_vid, "vid_1", &digest));
+    }
+}

@@ -293,3 +293,182 @@ pub fn plan(definition: &Map<String, Value>) -> Option<PassiveLoop<'_>> {
         node_count: nodes.len(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: &str, kind: &str) -> Value {
+        json!({"id": id, "type": "control", "kind": kind})
+    }
+
+    fn loop_node(id: &str, max_iterations: Option<i64>) -> Value {
+        let mut params = json!({"verifier": "none", "stop_condition": "verdict:STOP"});
+        if let Some(max) = max_iterations {
+            params["max_iterations"] = json!(max);
+        }
+        json!({"id": id, "type": "control", "kind": "loop", "params": params})
+    }
+
+    fn edge(from: &str, to: &str) -> Value {
+        json!({"from": from, "to": to})
+    }
+
+    fn finish_event() -> Value {
+        json!({
+            "status": "completed",
+            "agents_run": 0,
+            "lifecycle_status": "error",
+            "ok": false,
+            "stop_reason": MAX_ITERATIONS_REASON,
+            "outcome_category": "incomplete",
+            "finish_reason": "incomplete",
+            "outcome": {
+                "format": "tofu.orchestration.outcome/v1",
+                "category": "incomplete",
+                "engine_status": "completed",
+                "lifecycle_status": "error",
+                "chat_status": "done",
+                "ok": false,
+                "stop_reason": MAX_ITERATIONS_REASON,
+                "finish_reason": "incomplete",
+                "error": ""
+            }
+        })
+    }
+
+    #[test]
+    fn plans_passive_loop_with_branch_and_verifies_completion_journal() {
+        let def = json!({
+            "nodes": [
+                {"id": "s", "type": "control", "kind": "start", "params": {"seed": "seed"}},
+                loop_node("l", Some(3)),
+                {"id": "br", "type": "control", "kind": "branch", "params": {"classifier": ""}},
+                node("b1", "barrier"),
+                node("b2", "barrier"),
+                node("exit", "barrier"),
+                node("e", "stop"),
+            ],
+            "edges": [
+                edge("s", "l"),
+                edge("l", "br"),
+                edge("l", "exit"),
+                edge("br", "b1"),
+                edge("br", "b2"),
+                edge("b1", "l"),
+                edge("b2", "l"),
+                edge("exit", "e"),
+            ]
+        });
+        let planned = plan(def.as_object().unwrap()).expect("passive loop with branch valid");
+        assert_eq!(planned.iterations, 3);
+        assert_eq!(planned.body_id, "br");
+        assert_eq!(planned.exit_id, "exit");
+        let branch = planned.branch.as_ref().expect("branch captured");
+        assert_eq!(branch.chosen, "b1");
+        assert_eq!(branch.options, 2);
+
+        let mut middle = vec![json!({
+            "type": "loop_start", "node_id": "l", "max_iterations": 3, "planner": null
+        })];
+        for i in 1..=3 {
+            middle
+                .push(json!({"type": "loop_iteration", "node_id": "l", "iteration": i, "max": 3}));
+            middle.push(branch.event());
+        }
+        let flow_start = json!({"nodes": 7});
+        let finish = finish_event();
+        assert!(planned.verify_completion("", "seed", &flow_start, &middle, &finish));
+        assert!(!planned.verify_completion("", "wrong", &flow_start, &middle, &finish));
+        assert!(!planned.verify_completion("", "seed", &json!({"nodes": 6}), &middle, &finish));
+    }
+
+    #[test]
+    fn plans_passive_loop_with_body_fork_and_clamps_iterations() {
+        // max_iterations=99 clamps to DEFAULT_EXECUTOR_MAX_ITERATIONS; test small=2 for exact copies.
+        let def = json!({
+            "nodes": [
+                node("s", "start"),
+                loop_node("l", Some(2)),
+                node("f", "parallel"),
+                node("a", "barrier"),
+                node("b", "barrier"),
+                node("j", "barrier"),
+                node("e", "stop"),
+            ],
+            "edges": [
+                edge("s", "l"),
+                edge("l", "f"),
+                edge("l", "e"),
+                edge("f", "a"), edge("f", "b"),
+                edge("a", "j"), edge("b", "j"),
+                edge("j", "l"),
+            ]
+        });
+        let planned = plan(def.as_object().unwrap()).expect("body fork loop valid");
+        assert!(planned.body_fork.is_some());
+        assert!(planned.body_context_fits("ctx"));
+
+        // 2 branches -> factor 3 per iteration -> 3^2 = 9 copies after 2 iterations.
+        let expected_final = std::iter::repeat_n("ctx", 9)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let mut middle = vec![json!({
+            "type": "loop_start", "node_id": "l", "max_iterations": 2, "planner": null
+        })];
+        for i in 1..=2 {
+            middle
+                .push(json!({"type": "loop_iteration", "node_id": "l", "iteration": i, "max": 2}));
+            middle.push(json!({"type": "parallel_start", "node_id": "f", "branches": 2}));
+        }
+        assert!(planned.verify_completion(
+            "ctx",
+            &expected_final,
+            &json!({"nodes": 7}),
+            &middle,
+            &finish_event()
+        ));
+
+        // Clamp check: omitted max_iterations uses DEFAULT_MAX_ITERATIONS; 99 clamps to 12.
+        let mut clamped_def = def.clone();
+        clamped_def["nodes"][1]["params"]["max_iterations"] = json!(99);
+        assert_eq!(
+            plan(clamped_def.as_object().unwrap()).unwrap().iterations,
+            DEFAULT_EXECUTOR_MAX_ITERATIONS
+        );
+        clamped_def["nodes"][1]["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("max_iterations");
+        assert_eq!(
+            plan(clamped_def.as_object().unwrap()).unwrap().iterations,
+            DEFAULT_MAX_ITERATIONS
+        );
+    }
+
+    #[test]
+    fn rejects_loops_with_verifier_self_loop_or_missing_return_path() {
+        // Non-"none" verifier rejected.
+        let mut bad_verifier = json!({
+            "nodes": [node("s", "start"), loop_node("l", Some(2)), node("b", "barrier"), node("e", "stop")],
+            "edges": [edge("s", "l"), edge("l", "b"), edge("b", "l"), edge("l", "e")],
+        });
+        assert!(plan(bad_verifier.as_object().unwrap()).is_some());
+        bad_verifier["nodes"][1]["params"]["verifier"] = json!("llm");
+        assert!(plan(bad_verifier.as_object().unwrap()).is_none());
+
+        // Self-loop edge rejected.
+        let self_loop = json!({
+            "nodes": [node("s", "start"), loop_node("l", Some(2)), node("e", "stop")],
+            "edges": [edge("s", "l"), edge("l", "l"), edge("l", "e")],
+        });
+        assert!(plan(self_loop.as_object().unwrap()).is_none());
+
+        // Both loop successors exit to stop (no body) rejected.
+        let no_body = json!({
+            "nodes": [node("s", "start"), loop_node("l", Some(2)), node("x", "barrier"), node("y", "barrier"), node("e", "stop")],
+            "edges": [edge("s", "l"), edge("l", "x"), edge("l", "y"), edge("x", "e"), edge("y", "e")],
+        });
+        assert!(plan(no_body.as_object().unwrap()).is_none());
+    }
+}

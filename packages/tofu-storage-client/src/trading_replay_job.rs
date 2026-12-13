@@ -127,3 +127,159 @@ pub fn authority_witness(client: &crate::StorageV2Client) -> String {
     ]);
     format!("{:x}", Sha256::digest(material.to_string()))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{ClientConfig, StorageBackend, StorageV2Client};
+
+    use super::*;
+
+    const RUN_ID: &str = "123e4567-e89b-12d3-a456-426614174000";
+    const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn contract_constants_and_task_id_roundtrip_enforce_canonical_identity() {
+        assert!(!kind().is_empty());
+        assert!(!protocol_version().is_empty());
+        assert!(!probe_command().is_empty());
+        assert!(!worker_command().is_empty());
+
+        let tid = task_id(7, RUN_ID).expect("canonical run id builds task id");
+        assert_eq!(run_for_task(7, &tid), Some(RUN_ID));
+
+        // Rejects zero owner, uppercase/non-canonical UUID, wrong owner prefix, and trailing junk.
+        assert_eq!(task_id(0, RUN_ID), None);
+        assert_eq!(task_id(7, &RUN_ID.to_uppercase()), None);
+        assert_eq!(task_id(7, "not-a-uuid"), None);
+        assert_eq!(run_for_task(8, &tid), None);
+        assert_eq!(run_for_task(0, &tid), None);
+        assert_eq!(run_for_task(7, &format!("{tid}-extra")), None);
+    }
+
+    #[test]
+    fn worker_outcome_exit_codes_biject_all_four_variants() {
+        let variants = [
+            WorkerOutcome::Completed,
+            WorkerOutcome::Retry,
+            WorkerOutcome::Invalid,
+            WorkerOutcome::Cancelled,
+        ];
+        let mut codes = std::collections::BTreeSet::new();
+        for variant in variants {
+            let code = variant.exit_code();
+            assert!(codes.insert(code), "duplicate exit code {code}");
+            assert_eq!(
+                WorkerOutcome::from_exit_code(i32::from(code)),
+                Some(variant)
+            );
+        }
+        assert_eq!(WorkerOutcome::from_exit_code(255), None);
+        assert_eq!(WorkerOutcome::from_exit_code(-1), None);
+    }
+
+    #[test]
+    fn payload_canonicalizes_run_id_and_owned_payload_enforces_every_binding_field() {
+        let mut scenario = Map::new();
+        scenario.insert("run_id".into(), json!(RUN_ID.to_uppercase()));
+        scenario.insert("symbol".into(), json!("510300"));
+        let (canonical, wrapped) = payload(scenario).expect("uppercase uuid canonicalizes");
+        assert_eq!(canonical, RUN_ID);
+        assert_eq!(wrapped["contract"], protocol_version());
+        assert_eq!(wrapped["scenario"]["run_id"], RUN_ID);
+        assert_eq!(wrapped["scenario"]["symbol"], "510300");
+
+        assert!(payload(Map::new()).is_none());
+        let mut bad = Map::new();
+        bad.insert("run_id".into(), json!("bad-id"));
+        assert!(payload(bad).is_none());
+
+        let expected_task = task_id(7, RUN_ID).unwrap();
+        let valid_job = json!({
+            "taskId": expected_task,
+            "userId": 7,
+            "tenantId": "tenant-a",
+            "taskKind": kind(),
+            "idempotencyKey": expected_task,
+            "payload": wrapped,
+        });
+        let (run, extracted) =
+            owned_payload(&valid_job, 7, "tenant-a", &expected_task).expect("exact match passes");
+        assert_eq!(run, RUN_ID);
+        assert_eq!(extracted["symbol"], "510300");
+
+        // Mutating any single binding field must reject the job.
+        for mutate in [
+            Box::new(|j: &mut Value| j["taskId"] = json!("other")) as Box<dyn Fn(&mut Value)>,
+            Box::new(|j| j["userId"] = json!(8)),
+            Box::new(|j| j["tenantId"] = json!("tenant-b")),
+            Box::new(|j| j["taskKind"] = json!("other-kind")),
+            Box::new(|j| j["idempotencyKey"] = json!("other-key")),
+            Box::new(|j| j["payload"]["contract"] = json!("wrong-contract")),
+            Box::new(|j| {
+                j["payload"]["scenario"]["run_id"] = json!("99999999-e89b-12d3-a456-426614174000")
+            }),
+        ] {
+            let mut mutated = valid_job.clone();
+            mutate(&mut mutated);
+            assert!(
+                owned_payload(&mutated, 7, "tenant-a", &expected_task).is_none(),
+                "mutated job must be rejected: {mutated}"
+            );
+        }
+    }
+
+    #[test]
+    fn authority_witness_is_deterministic_and_sensitive_to_every_scope_component() {
+        let make =
+            |host: &str, port: u16, owner: u64, tenant: Option<u64>, backend: StorageBackend| {
+                let mut cfg = ClientConfig::new(host, port, SECRET, owner, tenant);
+                cfg.backend = backend;
+                StorageV2Client::new(cfg).unwrap()
+            };
+
+        let c1 = make("127.0.0.1", 15010, 7, Some(1), StorageBackend::TofuDb);
+        let c1_dup = make("127.0.0.1", 15010, 7, Some(1), StorageBackend::TofuDb);
+        let w1 = authority_witness(&c1);
+        assert_eq!(w1.len(), 64);
+        assert!(w1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(w1, authority_witness(&c1_dup));
+
+        assert_ne!(
+            w1,
+            authority_witness(&make(
+                "localhost",
+                15010,
+                7,
+                Some(1),
+                StorageBackend::TofuDb
+            ))
+        );
+        assert_ne!(
+            w1,
+            authority_witness(&make(
+                "127.0.0.1",
+                15011,
+                7,
+                Some(1),
+                StorageBackend::TofuDb
+            ))
+        );
+        assert_ne!(
+            w1,
+            authority_witness(&make(
+                "127.0.0.1",
+                15010,
+                8,
+                Some(1),
+                StorageBackend::TofuDb
+            ))
+        );
+        let no_tenant_tofudb =
+            authority_witness(&make("127.0.0.1", 15010, 7, None, StorageBackend::TofuDb));
+        assert_ne!(w1, no_tenant_tofudb);
+        assert_ne!(
+            no_tenant_tofudb,
+            authority_witness(&make("127.0.0.1", 15010, 7, None, StorageBackend::Sqlite))
+        );
+    }
+}

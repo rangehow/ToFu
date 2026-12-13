@@ -921,6 +921,10 @@ impl NativeRoutes {
         self.push_hub.as_ref()
     }
 
+    pub(crate) fn browser_bridge(&self) -> Option<&Arc<dyn tofu_browser::bridge::BridgePort>> {
+        self.browser_bridge.as_ref()
+    }
+
     fn route_store(&self) -> &RouteStore {
         &self.store
     }

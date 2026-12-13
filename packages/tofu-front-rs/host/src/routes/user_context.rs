@@ -792,16 +792,15 @@ fn inherit_context_doc(root: &Map<String, Value>) -> Map<String, Value> {
     doc
 }
 
-/// Load a user's My Context document from disk.
-/// Returns `None` if a one-time legacy markdown migration or legacy open-mode
-/// inheritance needs to run in Python.
-fn load_context_doc(data_dir: &Path, owner_id: i64) -> Option<Map<String, Value>> {
+/// Load a user's My Context document from disk, performing one-time legacy
+/// markdown migration or open-mode owner inheritance natively in Rust.
+fn load_context_doc(data_dir: &Path, owner_id: i64) -> Map<String, Value> {
     let scope = owner_id.to_string();
     let cpath = context_path(data_dir, &scope);
     if let Ok(raw) = std::fs::read_to_string(&cpath) {
         if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
             if let Some(doc) = valid_doc(&parsed) {
-                return Some(doc);
+                return doc;
             }
         }
     }
@@ -810,7 +809,7 @@ fn load_context_doc(data_dir: &Path, owner_id: i64) -> Option<Map<String, Value>
     if let Ok(legacy) = std::fs::read_to_string(&ppath) {
         if !legacy.trim().is_empty() {
             if let Some(doc) = migrate_legacy_context(data_dir, &scope, &legacy, &cpath) {
-                return Some(doc);
+                return doc;
             }
         }
     }
@@ -823,7 +822,7 @@ fn load_context_doc(data_dir: &Path, owner_id: i64) -> Option<Map<String, Value>
                     let inherited = inherit_context_doc(&root_doc);
                     if let Some(doc) = valid_doc(&Value::Object(inherited.clone())) {
                         let _ = write_json_pretty_atomic(&cpath, &Value::Object(inherited));
-                        return Some(doc);
+                        return doc;
                     }
                 }
             }
@@ -833,7 +832,7 @@ fn load_context_doc(data_dir: &Path, owner_id: i64) -> Option<Map<String, Value>
     empty.insert("version".to_owned(), json!(CONTEXT_VERSION));
     empty.insert("items".to_owned(), Value::Array(Vec::new()));
     empty.insert("inactive_items".to_owned(), Value::Array(Vec::new()));
-    Some(empty)
+    empty
 }
 
 fn write_json_pretty_atomic(path: &Path, val: &Value) -> std::io::Result<()> {
@@ -906,7 +905,6 @@ fn item_text_for_scan(item: Option<&Map<String, Value>>) -> String {
 
 enum SaveContextErr {
     Validation(String),
-    Fallback,
     Io(String),
 }
 
@@ -921,9 +919,7 @@ fn save_context_items_locked(
             "items must be a list".to_owned(),
         ));
     };
-    let Some(current_doc) = load_context_doc(data_dir, owner_id) else {
-        return Err(SaveContextErr::Fallback);
-    };
+    let current_doc = load_context_doc(data_dir, owner_id);
     let previous: Vec<Map<String, Value>> = current_doc
         .get("items")
         .and_then(Value::as_array)
@@ -1052,30 +1048,29 @@ async fn handle_get_context(
         return Some(v4_unauthorized(method, path, request_id));
     };
     let data_dir = routes.data_dir();
-    let Some(status) = tokio::task::spawn_blocking(move || {
+    let Ok(status) = tokio::task::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let doc = load_context_doc(&data_dir, owner_id)?;
+        let doc = load_context_doc(&data_dir, owner_id);
         let items_vec: Vec<Map<String, Value>> = doc
             .get("items")
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_object).cloned().collect())
             .unwrap_or_default();
         let chars = context_char_count(&items_vec);
-        Some(json!({
+        json!({
             "version": CONTEXT_VERSION,
             "items": doc.get("items").cloned().unwrap_or_else(|| json!([])),
             "inactive_items": doc.get("inactive_items").cloned().unwrap_or_else(|| json!([])),
             "chars": chars,
-        }))
+        })
     })
     .await
-    .ok()
-    .flatten() else {
-        return Some(v4_native_runtime_unavailable(
+    else {
+        return Some(v4_internal_error(
             method,
-            "User context storage is unavailable for this operation.",
+            "Failed to read user context",
             path,
             request_id,
         ));
@@ -1130,12 +1125,6 @@ async fn handle_put_context(
         Err(SaveContextErr::Validation(msg)) => {
             Some(v4_bad_request(method, &msg, path, request_id))
         }
-        Err(SaveContextErr::Fallback) => Some(v4_native_runtime_unavailable(
-            method,
-            "User context storage is unavailable for this operation.",
-            path,
-            request_id,
-        )),
         Err(SaveContextErr::Io(msg)) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }
@@ -1176,9 +1165,7 @@ async fn handle_create_context_item(
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let Some(doc) = load_context_doc(&data_dir, owner_id) else {
-            return Err(SaveContextErr::Fallback);
-        };
+        let doc = load_context_doc(&data_dir, owner_id);
         let mut raw_obj = parsed;
         raw_obj.insert("source".to_owned(), Value::String("manual".to_owned()));
         let maybe_item = normalize_context_item(&Value::Object(raw_obj), "manual", None, false)
@@ -1220,12 +1207,6 @@ async fn handle_create_context_item(
         Err(SaveContextErr::Validation(msg)) => {
             Some(v4_bad_request(method, &msg, path, request_id))
         }
-        Err(SaveContextErr::Fallback) => Some(v4_native_runtime_unavailable(
-            method,
-            "User context storage is unavailable for this operation.",
-            path,
-            request_id,
-        )),
         Err(SaveContextErr::Io(msg)) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }
@@ -1270,7 +1251,6 @@ async fn handle_update_context_item(
         Ok(Value),
         NotFound,
         Validation(String),
-        Fallback,
         Io(String),
     }
 
@@ -1278,9 +1258,7 @@ async fn handle_update_context_item(
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let Some(doc) = load_context_doc(&data_dir, owner_id) else {
-            return UpdateCtxOutcome::Fallback;
-        };
+        let doc = load_context_doc(&data_dir, owner_id);
         let mut items = doc
             .get("items")
             .and_then(Value::as_array)
@@ -1324,7 +1302,6 @@ async fn handle_update_context_item(
                 UpdateCtxOutcome::Ok(Value::Object(saved))
             }
             Err(SaveContextErr::Validation(msg)) => UpdateCtxOutcome::Validation(msg),
-            Err(SaveContextErr::Fallback) => UpdateCtxOutcome::Fallback,
             Err(SaveContextErr::Io(msg)) => UpdateCtxOutcome::Io(msg),
         }
     })
@@ -1349,12 +1326,6 @@ async fn handle_update_context_item(
             request_id,
         )),
         UpdateCtxOutcome::Validation(msg) => Some(v4_bad_request(method, &msg, path, request_id)),
-        UpdateCtxOutcome::Fallback => Some(v4_native_runtime_unavailable(
-            method,
-            "User context storage is unavailable for this operation.",
-            path,
-            request_id,
-        )),
         UpdateCtxOutcome::Io(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }
@@ -1376,7 +1347,6 @@ async fn handle_delete_context_item(
     enum DelCtxOutcome {
         Deleted,
         NotFound,
-        Fallback,
         Io(String),
     }
 
@@ -1384,9 +1354,7 @@ async fn handle_delete_context_item(
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let Some(mut doc) = load_context_doc(&data_dir, owner_id) else {
-            return DelCtxOutcome::Fallback;
-        };
+        let mut doc = load_context_doc(&data_dir, owner_id);
         let items = doc
             .get("items")
             .and_then(Value::as_array)
@@ -1405,7 +1373,6 @@ async fn handle_delete_context_item(
                 "manual",
             ) {
                 Ok(_) => DelCtxOutcome::Deleted,
-                Err(SaveContextErr::Fallback) => DelCtxOutcome::Fallback,
                 Err(SaveContextErr::Validation(msg) | SaveContextErr::Io(msg)) => {
                     DelCtxOutcome::Io(msg)
                 }
@@ -1458,12 +1425,6 @@ async fn handle_delete_context_item(
             path,
             request_id,
         )),
-        DelCtxOutcome::Fallback => Some(v4_native_runtime_unavailable(
-            method,
-            "User context storage is unavailable for this operation.",
-            path,
-            request_id,
-        )),
         DelCtxOutcome::Io(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }
@@ -1486,7 +1447,6 @@ async fn handle_undo_context_change(
         Ok(Value),
         NotFound,
         Conflict(String),
-        Fallback,
         Io(String),
     }
 
@@ -1494,9 +1454,7 @@ async fn handle_undo_context_change(
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let Some(doc) = load_context_doc(&data_dir, owner_id) else {
-            return UndoOutcome::Fallback;
-        };
+        let doc = load_context_doc(&data_dir, owner_id);
         let scope = owner_id.to_string();
         let chg_path = context_changes_path(&data_dir, &scope);
         let mut changes: Vec<Value> = std::fs::read_to_string(&chg_path)
@@ -1575,7 +1533,6 @@ async fn handle_undo_context_change(
             "manual",
         ) {
             Ok(s) => s,
-            Err(SaveContextErr::Fallback) => return UndoOutcome::Fallback,
             Err(SaveContextErr::Validation(msg) | SaveContextErr::Io(msg)) => {
                 return UndoOutcome::Io(msg);
             }
@@ -1608,12 +1565,6 @@ async fn handle_undo_context_change(
             request_id,
         )),
         UndoOutcome::Conflict(msg) => Some(v4_conflict(method, &msg, path, request_id)),
-        UndoOutcome::Fallback => Some(v4_native_runtime_unavailable(
-            method,
-            "User context storage is unavailable for this operation.",
-            path,
-            request_id,
-        )),
         UndoOutcome::Io(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }
@@ -1654,11 +1605,11 @@ async fn handle_get_profile(
         return Some(v4_unauthorized(method, path, request_id));
     };
     let data_dir = routes.data_dir();
-    let Some(payload) = tokio::task::spawn_blocking(move || {
+    let Ok(payload) = tokio::task::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let doc = load_context_doc(&data_dir, owner_id)?;
+        let doc = load_context_doc(&data_dir, owner_id);
         let items_vec: Vec<Map<String, Value>> = doc
             .get("items")
             .and_then(Value::as_array)
@@ -1668,19 +1619,18 @@ async fn handle_get_profile(
         let parsed_items = parse_legacy_items(&body);
         let chars = body.chars().count();
         let pending = load_pending_public(&data_dir, &owner_id.to_string());
-        Some(json!({
+        json!({
             "body": body,
             "items": parsed_items,
             "chars": chars,
             "pending": pending,
-        }))
+        })
     })
     .await
-    .ok()
-    .flatten() else {
-        return Some(v4_native_runtime_unavailable(
+    else {
+        return Some(v4_internal_error(
             method,
-            "User profile storage is unavailable for this operation.",
+            "Failed to read user profile",
             path,
             request_id,
         ));
@@ -1691,11 +1641,7 @@ async fn handle_get_profile(
     ))
 }
 
-fn save_profile_body_locked(
-    data_dir: &Path,
-    owner_id: i64,
-    raw_body: &str,
-) -> Option<Map<String, Value>> {
+fn save_profile_body_locked(data_dir: &Path, owner_id: i64, raw_body: &str) -> Map<String, Value> {
     let scope = owner_id.to_string();
     let ppath = profile_path(data_dir, &scope);
     let trimmed = raw_body.trim();
@@ -1710,9 +1656,8 @@ fn save_profile_body_locked(
                 "path".to_owned(),
                 Value::String(ppath.to_string_lossy().into_owned()),
             );
-            Some(res)
+            res
         }
-        Err(SaveContextErr::Fallback) => None,
         Err(SaveContextErr::Validation(_) | SaveContextErr::Io(_)) => {
             let mut failed = Map::new();
             failed.insert(
@@ -1721,7 +1666,7 @@ fn save_profile_body_locked(
             );
             failed.insert("chars".to_owned(), json!(trimmed.chars().count()));
             failed.insert("saved".to_owned(), Value::Bool(false));
-            Some(failed)
+            failed
         }
     }
 }
@@ -1751,12 +1696,12 @@ async fn handle_put_profile(
         }
     };
     let data_dir = routes.data_dir();
-    let Some(res) = tokio::task::spawn_blocking(move || {
+    let Ok(res) = tokio::task::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let mut save_res = save_profile_body_locked(&data_dir, owner_id, &raw_body)?;
-        let doc = load_context_doc(&data_dir, owner_id)?;
+        let mut save_res = save_profile_body_locked(&data_dir, owner_id, &raw_body);
+        let doc = load_context_doc(&data_dir, owner_id);
         let items_vec: Vec<Map<String, Value>> = doc
             .get("items")
             .and_then(Value::as_array)
@@ -1764,14 +1709,13 @@ async fn handle_put_profile(
             .unwrap_or_default();
         let reparsed = parse_legacy_items(&legacy_markdown(&items_vec));
         save_res.insert("items".to_owned(), Value::Array(reparsed));
-        Some(Value::Object(save_res))
+        Value::Object(save_res)
     })
     .await
-    .ok()
-    .flatten() else {
-        return Some(v4_native_runtime_unavailable(
+    else {
+        return Some(v4_internal_error(
             method,
-            "User profile storage is unavailable for this operation.",
+            "Failed to save user profile",
             path,
             request_id,
         ));
@@ -1854,7 +1798,6 @@ async fn handle_resolve_profile_pending(
         NotFound,
         Busy,
         Error,
-        Fallback,
     }
 
     let Ok(res) = tokio::task::spawn_blocking(move || {
@@ -1945,11 +1888,7 @@ async fn handle_resolve_profile_pending(
             let _guard = context_scope_mutex()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let Some(doc) = load_context_doc(&data_dir, owner_id) else {
-                // Release claim before falling through.
-                let _ = release_pending_claim(&ppath, &target_id, &claim);
-                return PendingOutcome::Fallback;
-            };
+            let doc = load_context_doc(&data_dir, owner_id);
             let items_vec: Vec<Map<String, Value>> = doc
                 .get("items")
                 .and_then(Value::as_array)
@@ -1964,11 +1903,7 @@ async fn handle_resolve_profile_pending(
                     "already_present": true,
                 }),
                 Ok(Some(new_body)) => {
-                    let Some(saved) = save_profile_body_locked(&data_dir, owner_id, &new_body)
-                    else {
-                        let _ = release_pending_claim(&ppath, &target_id, &claim);
-                        return PendingOutcome::Fallback;
-                    };
+                    let saved = save_profile_body_locked(&data_dir, owner_id, &new_body);
                     Value::Object(saved)
                 }
             };
@@ -2046,12 +1981,6 @@ async fn handle_resolve_profile_pending(
         PendingOutcome::NotFound => Some(v4_not_found(
             method,
             "Pending proposal not found",
-            path,
-            request_id,
-        )),
-        PendingOutcome::Fallback => Some(v4_native_runtime_unavailable(
-            method,
-            "Pending profile proposal storage is unavailable for this operation.",
             path,
             request_id,
         )),
@@ -2446,7 +2375,7 @@ async fn handle_owner_memory_search(
             let _guard = context_scope_mutex()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            load_context_doc(&data_dir, owner_id)?
+            load_context_doc(&data_dir, owner_id)
         };
         let lessons_corpus =
             load_all_lesson_records(&data_dir, &project_path, MEMORY_SEARCH_BODY_MAX_CHARS)?;
@@ -2575,13 +2504,11 @@ async fn handle_owner_memory_explain(
     }
 
     let Ok(res) = tokio::task::spawn_blocking(move || {
-        let Some(doc) = ({
+        let doc = {
             let _guard = context_scope_mutex()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             load_context_doc(&data_dir, owner_id)
-        }) else {
-            return ExplainOutcome::Fallback;
         };
 
         let find_ctx = |id: &str| -> Option<Map<String, Value>> {

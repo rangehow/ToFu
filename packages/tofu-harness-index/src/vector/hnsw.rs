@@ -1,0 +1,726 @@
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+
+use crate::kv::KvRead;
+use crate::IndexError;
+
+use super::distance::{
+    distance_from_raw_vvec, stored_distance, stored_pair_distance, to_vector_hit,
+};
+use super::index::VectorIndex;
+use super::quantization::{decode_neighbors_into, decode_stored_vector, QueryVector, StoredVector};
+use super::schema::{DistanceMetric, KeyScratch, VectorHit, HNSW_M, HNSW_M_MAX0};
+
+impl VectorIndex {
+    pub(super) fn exact_scan_unfiltered<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        dim: usize,
+        metric: DistanceMetric,
+        qv: &QueryVector<'_>,
+        limit: usize,
+    ) -> Result<Vec<VectorHit>, IndexError> {
+        let prefix = self.vvec_prefix();
+        let rows = kv.scan_prefix(&prefix)?;
+        let mut scored: Vec<(f32, u64)> = Vec::with_capacity(rows.len());
+
+        for (key, val) in rows {
+            if key.len() != prefix.len() + 8 {
+                return Err(IndexError::Codec(
+                    "malformed vvec key length during exact scan".to_string(),
+                ));
+            }
+            let mut id_bytes = [0u8; 8];
+            id_bytes.copy_from_slice(&key[prefix.len()..]);
+            let internal_id = u64::from_be_bytes(id_bytes);
+
+            let dist = distance_from_raw_vvec(&val, dim, metric, qv)?;
+            scored.push((dist, internal_id));
+        }
+
+        if scored.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        // Resolve `vdoc` only for top-`limit` (plus any exact distance ties at the cutoff so
+        // canonical `doc_id` tie-breaking stays 100% exact).
+        let resolve_count = if scored.len() > limit {
+            let cutoff_dist = scored[limit - 1].0;
+            let mut n = limit;
+            while n < scored.len() && scored[n].0.total_cmp(&cutoff_dist) == Ordering::Equal {
+                n += 1;
+            }
+            n
+        } else {
+            scored.len()
+        };
+
+        let mut resolved: Vec<(f32, String)> = Vec::with_capacity(resolve_count);
+        for &(dist, internal_id) in &scored[..resolve_count] {
+            let doc_id = self.get_doc_id_scratch(kv, scratch, internal_id)?;
+            resolved.push((dist, doc_id));
+        }
+
+        resolved.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        resolved.truncate(limit);
+
+        Ok(resolved
+            .into_iter()
+            .map(|(internal_dist, doc_id)| to_vector_hit(doc_id, metric, internal_dist))
+            .collect())
+    }
+
+    pub(super) fn exact_scan_filtered<K, F>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        dim: usize,
+        metric: DistanceMetric,
+        qv: &QueryVector<'_>,
+        limit: usize,
+        predicate: &mut F,
+    ) -> Result<Vec<VectorHit>, IndexError>
+    where
+        K: KvRead + ?Sized,
+        F: FnMut(&str) -> Result<bool, IndexError>,
+    {
+        let prefix = self.vvec_prefix();
+        let rows = kv.scan_prefix(&prefix)?;
+        let mut scored: Vec<(f32, String)> = Vec::new();
+
+        for (key, val) in rows {
+            if key.len() != prefix.len() + 8 {
+                return Err(IndexError::Codec(
+                    "malformed vvec key length during exact scan".to_string(),
+                ));
+            }
+            let mut id_bytes = [0u8; 8];
+            id_bytes.copy_from_slice(&key[prefix.len()..]);
+            let internal_id = u64::from_be_bytes(id_bytes);
+
+            let doc_id = self.get_doc_id_scratch(kv, scratch, internal_id)?;
+            if !predicate(&doc_id)? {
+                continue;
+            }
+
+            let dist = distance_from_raw_vvec(&val, dim, metric, qv)?;
+            scored.push((dist, doc_id));
+        }
+
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        scored.truncate(limit);
+
+        Ok(scored
+            .into_iter()
+            .map(|(internal_dist, doc_id)| to_vector_hit(doc_id, metric, internal_dist))
+            .collect())
+    }
+
+    pub(super) fn greedy_descend_zerocopy<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        neighbors_buf: &mut Vec<u64>,
+        dim: usize,
+        metric: DistanceMetric,
+        qv: &QueryVector<'_>,
+        start_ep: u64,
+        from_level: u8,
+        to_level: u8,
+    ) -> Result<(u64, Option<f32>), IndexError> {
+        let mut curr_id = start_ep;
+        let mut curr_dist_opt =
+            self.distance_to_node_zerocopy(kv, scratch, dim, metric, qv, curr_id)?;
+        let mut curr_dist = curr_dist_opt.unwrap_or(f32::INFINITY);
+
+        for lc in (to_level..=from_level).rev() {
+            loop {
+                self.read_neighbors_into(kv, scratch, curr_id, lc, neighbors_buf)?;
+                let mut best_id = curr_id;
+                let mut best_dist = curr_dist;
+                let mut best_found = curr_dist_opt.is_some();
+
+                for &nb_id in neighbors_buf.iter() {
+                    let Some(d) =
+                        self.distance_to_node_zerocopy(kv, scratch, dim, metric, qv, nb_id)?
+                    else {
+                        continue;
+                    };
+                    if d.total_cmp(&best_dist) == Ordering::Less
+                        || (d.total_cmp(&best_dist) == Ordering::Equal && nb_id < best_id)
+                    {
+                        best_dist = d;
+                        best_id = nb_id;
+                        best_found = true;
+                    }
+                }
+                if best_id == curr_id {
+                    break;
+                }
+                curr_id = best_id;
+                curr_dist = best_dist;
+                curr_dist_opt = if best_found { Some(best_dist) } else { None };
+            }
+        }
+
+        Ok((curr_id, curr_dist_opt))
+    }
+
+    pub(super) fn greedy_descend_cached<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        neighbors_buf: &mut Vec<u64>,
+        cache: &mut HashMap<u64, Option<StoredVector>>,
+        dim: usize,
+        metric: DistanceMetric,
+        qv: &QueryVector<'_>,
+        start_ep: u64,
+        from_level: u8,
+        to_level: u8,
+    ) -> Result<u64, IndexError> {
+        let mut curr_id = start_ep;
+        let mut curr_dist = self
+            .distance_to_node_cached(kv, scratch, cache, dim, metric, qv, curr_id)?
+            .unwrap_or(f32::INFINITY);
+
+        for lc in (to_level..=from_level).rev() {
+            loop {
+                self.read_neighbors_into(kv, scratch, curr_id, lc, neighbors_buf)?;
+                let mut best_id = curr_id;
+                let mut best_dist = curr_dist;
+                for &nb_id in neighbors_buf.iter() {
+                    let Some(d) =
+                        self.distance_to_node_cached(kv, scratch, cache, dim, metric, qv, nb_id)?
+                    else {
+                        continue;
+                    };
+                    if d.total_cmp(&best_dist) == Ordering::Less
+                        || (d.total_cmp(&best_dist) == Ordering::Equal && nb_id < best_id)
+                    {
+                        best_dist = d;
+                        best_id = nb_id;
+                    }
+                }
+                if best_id == curr_id {
+                    break;
+                }
+                curr_id = best_id;
+                curr_dist = best_dist;
+            }
+        }
+
+        Ok(curr_id)
+    }
+
+    pub(super) fn search_layer_zerocopy<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        neighbors_buf: &mut Vec<u64>,
+        dim: usize,
+        metric: DistanceMetric,
+        qv: &QueryVector<'_>,
+        entry_point: u64,
+        entry_dist: Option<f32>,
+        ef: usize,
+        level: u8,
+    ) -> Result<Vec<(f32, u64)>, IndexError> {
+        let mut visited: HashSet<u64> = HashSet::with_capacity(ef.saturating_mul(4));
+        let mut candidates: BinaryHeap<MinCand> = BinaryHeap::with_capacity(ef.saturating_mul(2));
+        let mut results: BinaryHeap<MaxCand> = BinaryHeap::with_capacity(ef + 1);
+
+        if let Some(ep_dist) = entry_dist {
+            visited.insert(entry_point);
+            candidates.push(MinCand {
+                dist: ep_dist,
+                id: entry_point,
+            });
+            results.push(MaxCand {
+                dist: ep_dist,
+                id: entry_point,
+            });
+        }
+
+        while let Some(curr) = candidates.pop() {
+            let farthest = results.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
+            if curr.dist > farthest && results.len() >= ef {
+                break;
+            }
+
+            self.read_neighbors_into(kv, scratch, curr.id, level, neighbors_buf)?;
+            for &nb_id in neighbors_buf.iter() {
+                if !visited.insert(nb_id) {
+                    continue;
+                }
+                let Some(d) =
+                    self.distance_to_node_zerocopy(kv, scratch, dim, metric, qv, nb_id)?
+                else {
+                    continue;
+                };
+                let farthest = results.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
+                if d < farthest || results.len() < ef {
+                    candidates.push(MinCand { dist: d, id: nb_id });
+                    results.push(MaxCand { dist: d, id: nb_id });
+                    if results.len() > ef {
+                        results.pop();
+                    }
+                }
+            }
+        }
+
+        let mut sorted: Vec<(f32, u64)> = results.into_iter().map(|c| (c.dist, c.id)).collect();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(sorted)
+    }
+
+    pub(super) fn search_layer_cached<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        neighbors_buf: &mut Vec<u64>,
+        cache: &mut HashMap<u64, Option<StoredVector>>,
+        dim: usize,
+        metric: DistanceMetric,
+        qv: &QueryVector<'_>,
+        entry_point: u64,
+        ef: usize,
+        level: u8,
+    ) -> Result<Vec<(f32, u64)>, IndexError> {
+        let mut visited: HashSet<u64> = HashSet::with_capacity(ef.saturating_mul(4));
+        let mut candidates: BinaryHeap<MinCand> = BinaryHeap::with_capacity(ef.saturating_mul(2));
+        let mut results: BinaryHeap<MaxCand> = BinaryHeap::with_capacity(ef + 1);
+
+        if let Some(ep_dist) =
+            self.distance_to_node_cached(kv, scratch, cache, dim, metric, qv, entry_point)?
+        {
+            visited.insert(entry_point);
+            candidates.push(MinCand {
+                dist: ep_dist,
+                id: entry_point,
+            });
+            results.push(MaxCand {
+                dist: ep_dist,
+                id: entry_point,
+            });
+        }
+
+        while let Some(curr) = candidates.pop() {
+            let farthest = results.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
+            if curr.dist > farthest && results.len() >= ef {
+                break;
+            }
+
+            self.read_neighbors_into(kv, scratch, curr.id, level, neighbors_buf)?;
+            for &nb_id in neighbors_buf.iter() {
+                if !visited.insert(nb_id) {
+                    continue;
+                }
+                let Some(d) =
+                    self.distance_to_node_cached(kv, scratch, cache, dim, metric, qv, nb_id)?
+                else {
+                    continue;
+                };
+                let farthest = results.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
+                if d < farthest || results.len() < ef {
+                    candidates.push(MinCand { dist: d, id: nb_id });
+                    results.push(MaxCand { dist: d, id: nb_id });
+                    if results.len() > ef {
+                        results.pop();
+                    }
+                }
+            }
+        }
+
+        let mut sorted: Vec<(f32, u64)> = results.into_iter().map(|c| (c.dist, c.id)).collect();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(sorted)
+    }
+
+    pub(super) fn search_layer_filtered_zerocopy<K, F>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        neighbors_buf: &mut Vec<u64>,
+        dim: usize,
+        metric: DistanceMetric,
+        qv: &QueryVector<'_>,
+        entry_point: u64,
+        entry_dist: Option<f32>,
+        ef: usize,
+        level: u8,
+        predicate: &mut F,
+    ) -> Result<Vec<(f32, String)>, IndexError>
+    where
+        K: KvRead + ?Sized,
+        F: FnMut(&str) -> Result<bool, IndexError>,
+    {
+        let mut visited: HashSet<u64> = HashSet::with_capacity(ef.saturating_mul(4));
+        let mut candidates: BinaryHeap<MinCand> = BinaryHeap::with_capacity(ef.saturating_mul(2));
+        let mut matched: BinaryHeap<MaxCand> = BinaryHeap::with_capacity(ef + 1);
+        let mut doc_ids: HashMap<u64, String> = HashMap::with_capacity(ef + 1);
+
+        if let Some(ep_dist) = entry_dist {
+            visited.insert(entry_point);
+            candidates.push(MinCand {
+                dist: ep_dist,
+                id: entry_point,
+            });
+            let ep_doc = self.get_doc_id_scratch(kv, scratch, entry_point)?;
+            if predicate(&ep_doc)? {
+                doc_ids.insert(entry_point, ep_doc);
+                matched.push(MaxCand {
+                    dist: ep_dist,
+                    id: entry_point,
+                });
+            }
+        }
+
+        while let Some(curr) = candidates.pop() {
+            let farthest = matched.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
+            if curr.dist > farthest && matched.len() >= ef {
+                break;
+            }
+
+            self.read_neighbors_into(kv, scratch, curr.id, level, neighbors_buf)?;
+            for &nb_id in neighbors_buf.iter() {
+                if !visited.insert(nb_id) {
+                    continue;
+                }
+                let Some(d) =
+                    self.distance_to_node_zerocopy(kv, scratch, dim, metric, qv, nb_id)?
+                else {
+                    continue;
+                };
+                let farthest = matched.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
+                if d < farthest || matched.len() < ef {
+                    candidates.push(MinCand { dist: d, id: nb_id });
+                    let nb_doc = self.get_doc_id_scratch(kv, scratch, nb_id)?;
+                    if predicate(&nb_doc)? {
+                        doc_ids.insert(nb_id, nb_doc);
+                        matched.push(MaxCand { dist: d, id: nb_id });
+                        if matched.len() > ef {
+                            if let Some(evicted) = matched.pop() {
+                                doc_ids.remove(&evicted.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(matched.len());
+        for cand in matched {
+            if let Some(doc_id) = doc_ids.remove(&cand.id) {
+                out.push((cand.dist, doc_id));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Malkov & Yashunin Algorithm 4 (`SELECT-NEIGHBORS-HEURISTIC`, `keepPrunedConnections = true`).
+    pub(super) fn select_neighbors_heuristic<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        cache: &mut HashMap<u64, Option<StoredVector>>,
+        dim: usize,
+        metric: DistanceMetric,
+        sorted_candidates: &[(f32, u64)],
+        max_m: usize,
+    ) -> Result<Vec<u64>, IndexError> {
+        if sorted_candidates.is_empty() || max_m == 0 {
+            return Ok(Vec::new());
+        }
+
+        for &(_, cand_id) in sorted_candidates {
+            self.ensure_vector_loaded(kv, scratch, cache, dim, cand_id)?;
+        }
+
+        let mut selected: Vec<(f32, u64)> = Vec::with_capacity(max_m);
+        let mut discarded: Vec<(f32, u64)> = Vec::new();
+
+        for &(cand_dist, cand_id) in sorted_candidates {
+            if selected.len() >= max_m {
+                break;
+            }
+            let Some(Some(cand_vec)) = cache.get(&cand_id) else {
+                continue;
+            };
+
+            let mut diverse = true;
+            for &(_, sel_id) in &selected {
+                if let Some(Some(sel_vec)) = cache.get(&sel_id) {
+                    let inter_dist = stored_pair_distance(metric, cand_vec, sel_vec);
+                    if inter_dist < cand_dist {
+                        diverse = false;
+                        break;
+                    }
+                }
+            }
+
+            if diverse {
+                selected.push((cand_dist, cand_id));
+            } else {
+                discarded.push((cand_dist, cand_id));
+            }
+        }
+
+        // `keepPrunedConnections = true`: fill remaining slots with closest discarded candidates.
+        for &(cand_dist, cand_id) in &discarded {
+            if selected.len() >= max_m {
+                break;
+            }
+            selected.push((cand_dist, cand_id));
+        }
+
+        Ok(selected.into_iter().map(|(_, id)| id).collect())
+    }
+
+    pub(super) fn prune_neighbors_for_node<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        cache: &mut HashMap<u64, Option<StoredVector>>,
+        dim: usize,
+        metric: DistanceMetric,
+        owner_id: u64,
+        candidate_ids: &[u64],
+        max_m: usize,
+    ) -> Result<Vec<u64>, IndexError> {
+        if !self.ensure_vector_loaded(kv, scratch, cache, dim, owner_id)? {
+            return Ok(Vec::new());
+        }
+        for &cid in candidate_ids {
+            if cid != owner_id {
+                self.ensure_vector_loaded(kv, scratch, cache, dim, cid)?;
+            }
+        }
+
+        let Some(Some(owner_vec)) = cache.get(&owner_id) else {
+            return Ok(Vec::new());
+        };
+
+        let mut scored: Vec<(f32, u64)> = Vec::with_capacity(candidate_ids.len());
+        let mut seen: HashSet<u64> = HashSet::with_capacity(candidate_ids.len());
+        for &cid in candidate_ids {
+            if cid == owner_id || !seen.insert(cid) {
+                continue;
+            }
+            if let Some(Some(cvec)) = cache.get(&cid) {
+                let d = stored_pair_distance(metric, owner_vec, cvec);
+                scored.push((d, cid));
+            }
+        }
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        self.select_neighbors_heuristic(kv, scratch, cache, dim, metric, &scored, max_m)
+    }
+
+    pub(super) fn find_highest_level_node<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+    ) -> Result<(Option<u64>, u8), IndexError> {
+        let prefix = self.vdoc_prefix();
+        let rows = kv.scan_prefix(&prefix)?;
+        let mut best: Option<(u8, u64)> = None;
+
+        for (key, val) in rows {
+            if key.len() != prefix.len() + 8 {
+                return Err(IndexError::Codec(
+                    "malformed vdoc key length during entry point scan".to_string(),
+                ));
+            }
+            let mut id_bytes = [0u8; 8];
+            id_bytes.copy_from_slice(&key[prefix.len()..]);
+            let id = u64::from_be_bytes(id_bytes);
+            let doc_id = std::str::from_utf8(&val)
+                .map_err(|e| IndexError::Codec(format!("non-UTF8 vdoc value: {e}")))?;
+            let level = Self::level_for_doc_id(doc_id);
+            match best {
+                None => best = Some((level, id)),
+                Some((best_level, best_id))
+                    if level > best_level || (level == best_level && id < best_id) =>
+                {
+                    best = Some((level, id));
+                }
+                _ => {}
+            }
+        }
+
+        Ok(match best {
+            Some((level, id)) => (Some(id), level),
+            None => (None, 0),
+        })
+    }
+
+    pub(super) fn get_doc_id_scratch<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        internal_id: u64,
+    ) -> Result<String, IndexError> {
+        let Some(bytes) = kv.get(scratch.vdoc_key(internal_id))? else {
+            return Err(IndexError::Codec(format!(
+                "missing vdoc entry for internal vector id {internal_id}"
+            )));
+        };
+        String::from_utf8(bytes)
+            .map_err(|e| IndexError::Codec(format!("non-UTF8 vdoc for id {internal_id}: {e}")))
+    }
+
+    #[cfg(test)]
+    pub(super) fn get_doc_id<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        internal_id: u64,
+    ) -> Result<String, IndexError> {
+        let mut scratch = KeyScratch::new(&self.scope);
+        self.get_doc_id_scratch(kv, &mut scratch, internal_id)
+    }
+
+    pub(super) fn read_neighbors_into<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        internal_id: u64,
+        level: u8,
+        out: &mut Vec<u64>,
+    ) -> Result<(), IndexError> {
+        out.clear();
+        match kv.get(scratch.vnode_key(internal_id, level))? {
+            None => Ok(()),
+            Some(bytes) => decode_neighbors_into(&bytes, out),
+        }
+    }
+
+    pub(super) fn ensure_vector_loaded<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        cache: &mut HashMap<u64, Option<StoredVector>>,
+        dim: usize,
+        internal_id: u64,
+    ) -> Result<bool, IndexError> {
+        if let Some(entry) = cache.get(&internal_id) {
+            return Ok(entry.is_some());
+        }
+        match kv.get(scratch.vvec_key(internal_id))? {
+            None => {
+                cache.insert(internal_id, None);
+                Ok(false)
+            }
+            Some(bytes) => {
+                let stored = decode_stored_vector(&bytes, dim)?;
+                cache.insert(internal_id, Some(stored));
+                Ok(true)
+            }
+        }
+    }
+
+    pub(super) fn distance_to_node_zerocopy<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        dim: usize,
+        metric: DistanceMetric,
+        qv: &QueryVector<'_>,
+        internal_id: u64,
+    ) -> Result<Option<f32>, IndexError> {
+        match kv.get(scratch.vvec_key(internal_id))? {
+            None => Ok(None),
+            Some(bytes) => Ok(Some(distance_from_raw_vvec(&bytes, dim, metric, qv)?)),
+        }
+    }
+
+    pub(super) fn distance_to_node_cached<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        cache: &mut HashMap<u64, Option<StoredVector>>,
+        dim: usize,
+        metric: DistanceMetric,
+        qv: &QueryVector<'_>,
+        internal_id: u64,
+    ) -> Result<Option<f32>, IndexError> {
+        if !self.ensure_vector_loaded(kv, scratch, cache, dim, internal_id)? {
+            return Ok(None);
+        }
+        let Some(Some(stored)) = cache.get(&internal_id) else {
+            return Ok(None);
+        };
+        Ok(Some(stored_distance(metric, qv, stored)))
+    }
+}
+
+#[inline]
+pub(super) fn max_links_for_level(level: u8) -> usize {
+    if level == 0 {
+        HNSW_M_MAX0
+    } else {
+        HNSW_M
+    }
+}
+
+/// Min-heap candidate (pops smallest `(dist, id)` first).
+#[derive(Debug, Clone, Copy)]
+struct MinCand {
+    dist: f32,
+    id: u64,
+}
+
+impl PartialEq for MinCand {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.dist.total_cmp(&other.dist) == Ordering::Equal
+    }
+}
+
+impl Eq for MinCand {}
+
+impl PartialOrd for MinCand {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MinCand {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reversed ordering so BinaryHeap behaves as a min-heap.
+        other
+            .dist
+            .total_cmp(&self.dist)
+            .then_with(|| other.id.cmp(&self.id))
+    }
+}
+
+/// Max-heap candidate (pops largest `(dist, id)` first).
+#[derive(Debug, Clone, Copy)]
+struct MaxCand {
+    dist: f32,
+    id: u64,
+}
+
+impl PartialEq for MaxCand {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.dist.total_cmp(&other.dist) == Ordering::Equal
+    }
+}
+
+impl Eq for MaxCand {}
+
+impl PartialOrd for MaxCand {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MaxCand {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.dist
+            .total_cmp(&other.dist)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}

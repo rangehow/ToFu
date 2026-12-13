@@ -57,12 +57,12 @@
   - **Action**: Split into cohesive semantic submodules (`mod.rs`, `types.rs`, `encoding.rs`, provider-specific modules, and `tests.rs`) preserving all public re-exports and keeping every production module well under 800 LOC.
   - **Verify**: `cargo test --locked --offline -p tofu-resource-fabric && make architecture-check`
 
-- [ ] **[IN_PROGRESS] P1-04: Decompose `packages/tofu-conversation-sync/src/command_policy.rs` (3,240 LOC, L0)**
+- [x] **[DONE] `62adfda61` P1-04: Decompose `packages/tofu-conversation-sync/src/command_policy.rs` (3,234 LOC -> 9 modules <=633 LOC, L0)**
   - **Target**: `packages/tofu-conversation-sync/src/command_policy/`
   - **Action**: Split into cohesive semantic submodules (`mod.rs`, `turn_creation.rs`, `execute_plan.rs`, `file_changes.rs`, `guidance_resume.rs`, `attempt_dispatch.rs`, `tests.rs`) with all public functions re-exported from `command_policy`.
   - **Verify**: `cargo test --locked --offline -p tofu-conversation-sync && make architecture-check`
 
-- [ ] **[TODO] P1-05: Decompose `packages/tofu-harness-index/src/vector.rs` (3,138 LOC, L0)**
+- [ ] **[IN_PROGRESS] P1-05: Decompose `packages/tofu-harness-index/src/vector.rs` (3,138 LOC, L0)**
   - **Target**: `packages/tofu-harness-index/src/vector/`
   - **Action**: Split into cohesive semantic submodules (`mod.rs`, `metrics.rs`, `quantization.rs`, `codec.rs`, `hnsw.rs`, `tests.rs`) preserving zero-unsafe, deterministic replay, SQ8 parity, and SIMD performance.
   - **Verify**: `make test-harness-index && make architecture-check`

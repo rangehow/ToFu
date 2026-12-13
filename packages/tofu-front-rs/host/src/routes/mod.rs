@@ -440,8 +440,12 @@ impl NativeRoutes {
     }
 
     /// Attach the native conversation SSE wake broker so native conversation
-    /// mutations immediately wake active `/api/v4/conversation-events` streams.
+    /// mutations immediately wake active `/api/v4/conversation-events` streams
+    /// and durable commits wake active `/api/v4/tasks/{id}/stream` listeners.
     pub fn with_wake_broker(mut self: Arc<Self>, broker: Arc<ConversationWakeBroker>) -> Arc<Self> {
+        broker.add_scope_listener(Arc::new(|_scopes| {
+            tasks::wake_all_task_streams();
+        }));
         Arc::get_mut(&mut self)
             .expect("wake broker attaches before NativeRoutes is shared")
             .wake_broker = Some(broker);

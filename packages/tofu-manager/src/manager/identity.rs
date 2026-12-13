@@ -93,7 +93,14 @@ impl LifecycleManager {
 
     pub(super) fn port_conflict(&self, s: &Inner, status: &Object) -> (bool, Vec<i64>) {
         let port = self.port(s);
-        let pids = lockstatus::listener_pids(port);
+        let expected_pid = if status.truthy("running") {
+            status.i64_of("pid")
+        } else {
+            Self::worker(s).i64_of("pid")
+        }
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|&pid| pid > 0);
+        let pids = lockstatus::listener_pids_hinted(port, expected_pid);
         let mut worker_pid = if status.truthy("running") {
             status.i64_of("pid")
         } else {

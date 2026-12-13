@@ -89,7 +89,7 @@ kernel when it reads idle, so both could act on an idle answer while the engine
 ran live attempts. A route that reports what it cannot see is a lie the whole
 system inherits.
 
-`routes/quiescence.rs` carries the manager's own rule (`FrontDoorProof` in
+`packages/tofu-front-rs/host/src/routes/quiescence.rs` carries the manager's own rule (`FrontDoorProof` in
 `packages/tofu-manager/src/http.rs`): a reader may only release on a count it
 measured. The route asks the engine's live-attempt source attached to the
 front door (`NativeRoutes::with_live_attempts`, composed by
@@ -541,12 +541,12 @@ Consumers, each with the check that refuses it (audited 2026-12-13):
 
 | consumer | what it refuses | where |
 | --- | --- | --- |
-| `deploy_local.sh --reuse-build` | a receipt with no `sourceMovedDuringBuild` (cannot show the tree held still) — exit `22`, naming the rebuild command; `sourceMovedDuringBuild !== false` — exit `32` `build-source-moved`, quoting both revisions; `headAtStart != sourceRevision` — exit `22` as a self-contradiction | `scripts/deploy_local.sh:1006-1018` (completeness), `:1114-1120` (movement) |
+| `deploy_local.sh --reuse-build` | a receipt with no `sourceMovedDuringBuild` (cannot show the tree held still) — exit `22`, naming the rebuild command; `sourceMovedDuringBuild !== false` — exit `32` `build-source-moved`, quoting both revisions; `headAtStart != sourceRevision` — exit `22` as a self-contradiction | `scripts/deploy_local.sh` lines 1006–1018 (completeness), `:1114-1120` (movement) |
 | `deploy_local.sh --reuse-build` | any revision that is not **exactly** this checkout's, including a non-ancestor and any ordinary stale checkout — exit `23` `build-stale-source` | `scripts/deploy_local.sh:1084` (`if (liveRevision !== recordedRevision)`); equality subsumes the ancestor test, so no receipt can name a tree this checkout does not literally hold |
-| `deploy_local.sh` (dirty tree) | a tracked modification outside the plan's generated paths, re-measured **now** — exit `23` | `scripts/deploy_local.sh:1090-1109` |
-| `deploy_local.sh` (publish) | states `--source-revision` from the receipt/an inline build instead of letting the publisher re-read HEAD at publish time | `scripts/deploy_local.sh:1630-1642`; publisher default at `scripts/release_server.sh:124` |
+| `deploy_local.sh` (dirty tree) | a tracked modification outside the plan's generated paths, re-measured **now** — exit `23` | `scripts/deploy_local.sh` lines 1090–1109 |
+| `deploy_local.sh` (publish) | states `--source-revision` from the receipt/an inline build instead of letting the publisher re-read HEAD at publish time | `scripts/deploy_local.sh` lines 1630–1642; publisher default at `scripts/release_server.sh:124` |
 | `release_server.sh` | writes the slot manifest from that stated revision, never from HEAD when it is given | `scripts/release_server.sh:82` (`--source-revision`), `:124` (default), `:212` (`sourceRevision: revision \|\| null`) |
-| `deploy_receipt.sh provenance` | `sourceMovedDuringBuild === true` — exit `7` `build-source-moved`, naming both revisions; records `headAtStart`/`headAtFinish`/`sourceMovedDuringBuild` in the block | `scripts/deploy_receipt.sh:1478-1486` (refusal), `:1524-1526` (recording) |
+| `deploy_receipt.sh provenance` | `sourceMovedDuringBuild === true` — exit `7` `build-source-moved`, naming both revisions; records `headAtStart`/`headAtFinish`/`sourceMovedDuringBuild` in the block | `scripts/deploy_receipt.sh` lines 1478–1486 (refusal), `:1524-1526` (recording) |
 | `deploy_receipt.sh confirm` | a slot manifest whose `sourceRevision` is not the receipt's — exit `7`, so smoke evidence can never attach to another build | `scripts/deploy_receipt.sh:1929` (`publishedRevision !== receiptRevision`) |
 | `tofu-manager` startup | reuses a release only when `manifest.sourceRevision` **equals** the checkout's `git rev-parse HEAD` and `manifest.sourceDirty` is not true; otherwise it compiles from the checkout | `packages/tofu-manager/src/runtime_binaries.rs:137` (`release_source_revision`, `:143` refuses `sourceDirty`), `:150-159` (`release_matches`: `str_of("sourceRevision") != revision`), `:426` (same equality for the canonical release root) |
 
@@ -695,10 +695,11 @@ node scripts/frontend_bundle_digest.mjs --project . --path static/vite   # what 
 
 **Problem.** Everything above measures a bundle at DEPLOY time, by asking the
 server right after it restarted. Nothing measured it afterwards, and
-`routes/pages.rs` falls back to `static/vite/previous-manifest.json` whenever the
-published manifest cannot be used — deliberately, so a checkout is never left
-with no UI. The two together reproduce the deploy defect inside a running
-process: with `static/vite/manifest.json` deleted the live host answered
+`packages/tofu-front-rs/host/src/routes/pages.rs` falls back to
+`/static/vite/previous-manifest.json` whenever the published manifest cannot be
+used — deliberately, so a checkout is never left with no UI. The two together
+reproduce the deploy defect inside a running process: with
+`/static/vite/manifest.json` deleted the live host answered
 `HTTP 200`, `/api/ready` answered `ready:true`, `/` rendered a December bundle,
 and the manager's own probe called that application readiness. The surface said
 fine while the real thing was missing (measured 2026-12-13 against the live
@@ -747,7 +748,7 @@ documents it already publishes.
   one vocabulary.
 - The fallback keeps working: this measures the renderer rather than forbidding
   it, so a checkout is never left with no UI — only with one that says what it
-  is. `tests/frontend_served_manifest.rs` (`tofu-front-host`) pins the four
+  is. `packages/tofu-front-rs/host/tests/frontend_served_manifest.rs` (`tofu-front-host`) pins the four
   states over the native route surface: fallback (digest in use plus the expected
   digest, `/api/ready` `503`), healthy (the real on-disk digest, `200`), mismatch
   (named in health, readiness untouched) and no bundle at all.
@@ -1159,16 +1160,61 @@ but no Python application process runs from this repository.
 
 ## Transport and hot-path invariants
 
-- **HTTP gzip compression (`packages/tofu-front-rs/host/src/static_http.rs`)**:
+- **HTTP gzip compression & constant-RAM streaming (`packages/tofu-front-rs/host/src/static_http.rs`)**:
   `accepts_gzip` (`q > 0`, RFC 9110 §12.5.3) and `gzip_if_smaller` form the
-  single compression authority across static assets (cached in-memory per
-  `(dev, ino)` with exact `(size, mtime)` invalidation and distinct `-gz`
-  strong ETags), rendered HTML shells (`packages/tofu-front-rs/host/src/routes/pages.rs`),
-  conditional v4 read responses (`packages/tofu-front-rs/host/src/routes/envelopes.rs`),
-  and conversation list responses (`packages/tofu-front-rs/host/src/routes/conversations/read_list.rs`).
-  SSE (`text/event-stream`), `Range`/`206`, `204`/`304`, and already-compressed
-  binary/font assets are never compressed; `Vary: Accept-Encoding` is emitted
-  and `HEAD` reports exact compressed `Content-Length`.
+  single compression authority across static assets, rendered HTML shells
+  (`packages/tofu-front-rs/host/src/routes/pages.rs`), conditional v4 read
+  responses (`packages/tofu-front-rs/host/src/routes/envelopes.rs`), and
+  conversation list responses (`packages/tofu-front-rs/host/src/routes/conversations/read_list.rs`).
+  `StaticOptions::cache_representation` defaults to `false` and is enabled only
+  for the finite UI asset bundle (`packages/tofu-front-rs/host/src/lib.rs`,
+  cached per `(dev, ino)` with exact `(size, mtime)` invalidation and distinct
+  `-gz` strong ETags). Dynamic attachment/file downloads
+  (`packages/tofu-front-rs/host/src/routes/media.rs`,
+  `packages/tofu-front-rs/host/src/routes/wire_helpers.rs`) never populate the
+  global validator/gzip caches and stream gzip on-the-fly in constant 64 KiB
+  chunks (`GzipFileStreamBody`) with chunked transfer encoding. Per-path file
+  locks in `packages/tofu-front-rs/host/src/routes/wire_helpers.rs` store `Weak`
+  references and prune dead entries on drop. SSE (`text/event-stream`),
+  `Range`/`206`, `204`/`304`, and already-compressed binary/font assets are
+  never compressed; `Vary: Accept-Encoding` is emitted and cached `HEAD`
+  responses report exact compressed `Content-Length`.
+- **Execution host scaling & zero-copy transport (`packages/tofu-server/src/execution_host/`)**:
+  `SessionLauncher::prepare` (`packages/tofu-server/src/execution_host/engine.rs`,
+  `packages/tofu-server/src/execution_host/host.rs`) validates and builds
+  provider/store ports unlocked before acquiring the admission lock, eliminating
+  cross-user admission serialization and duplicate setup; `TaskTable` maintains
+  a secondary `(owner_user_id, conversation_id)` index for owner-scoped
+  snapshots and aborts. `packages/tofu-server/src/execution_host/storage.rs`
+  shares one process-wide `OnceLock<Arc<HttpStreamingTransport>>`, isolates
+  compaction lineage under `<conversation_id>:compaction`, and wires deferred
+  tool reconciliation (`wire_extras`) onto the resilient streaming provider.
+  `packages/tofu-server/src/execution_host/task.rs` counts published events via
+  `AtomicUsize` instead of retaining cloned delta arrays; settled reports compact
+  heavy payloads once durably committed when backed by storage
+  (`packages/tofu-server/src/composition.rs`); and
+  `packages/tofu-server/src/server.rs` cancels active tokens up front and joins
+  worker threads inside `spawn_blocking`.
+- **Owner-partitioned push, wake broker & event-driven streams (`packages/tofu-front-rs/host/`)**:
+  `PushHub` (`packages/tofu-front-rs/host/src/push/hub.rs`) partitions sockets
+  and subscriptions by `owner_user_id` with zero-allocation 0–1 target fast
+  paths; `coalesce_stream_snapshots`
+  (`packages/tofu-front-rs/host/src/push/commit_batch.rs`) runs in linear O(N)
+  time; `ConversationWakeBroker`
+  (`packages/tofu-front-rs/host/src/conversation_sse.rs`) partitions state by
+  owner, evicts inactive owners in O(1), and supports multiple scope listeners
+  so `packages/tofu-front-rs/host/src/routes/tasks/stream_and_replay.rs` wakes
+  directly on durable commits without polling full terminal payloads while
+  running. WebSocket build-ID checks (`packages/tofu-front-rs/host/src/lib.rs`)
+  refresh asynchronously off Tokio workers, blocking filesystem routes offload
+  via `spawn_blocking`, channel supervision
+  (`packages/tofu-front-rs/host/src/routes/channels/supervisor.rs`) lists keys
+  without values and refreshes accounts only on reconcile triggers, live
+  translation tasks (`packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs`)
+  are never evicted by an artificial cap and route via `"cheap"` with usage
+  accounting, and OpenAI streaming calls
+  (`packages/tofu-front-rs/host/src/routes/llm_live.rs`) always request
+  `stream_options.include_usage`.
 - **Exact-invalidation caches & zero-clone wire encoding**: shell HTML/manifest
   parsing (`packages/tofu-front-rs/host/src/routes/pages.rs`, still verifying live
   asset existence on disk), static ETag validators (`packages/tofu-front-rs/host/src/static_http.rs`,
@@ -1179,12 +1225,18 @@ but no Python application process runs from this repository.
   trees, authorization uses a pre-parsed segment radix trie
   (`packages/tofu-front-rs/host/src/authz.rs`), and cached credentials short-circuit
   inline before `spawn_blocking` (`packages/tofu-front-rs/host/src/storage_auth.rs`).
-- **Rust execution-plan recovery & procfs port probes (`packages/tofu-manager/`)**:
+- **Rust execution-plan recovery, hinted procfs probes & dirty-tracked state (`packages/tofu-manager/`)**:
   `packages/tofu-manager/src/execution_plan.rs` (`source_only_change`) recognizes
   both the 7-field Rust plan (`binarySha256`) and legacy 6-field schema for
   `SOURCE_CHANGED_BEFORE_BOOT` recovery. On Linux,
-  `packages/tofu-manager/src/lockstatus.rs` inspects `/proc/net/tcp{,6}` and
-  `/proc/<pid>/fd` natively before falling back to `ss`.
+  `packages/tofu-manager/src/lockstatus.rs` checks `/proc/<expected_pid>/fd`
+  first when given a worker PID hint and walks `/proc` only if an unmatched
+  listening inode exists before falling back to `ss`.
+  `packages/tofu-manager/src/manager/state.rs` tracks the last-persisted
+  structural state fingerprint (excluding `updatedAt`) so idle `save_logged`
+  ticks skip redundant atomic rewrites and `fsync(2)`, while
+  `packages/tofu-manager/src/envpolicy.rs` caches parsed `.env` files by exact
+  `(dev, ino, size, mtime)` witness.
 
 ## Change rules
 

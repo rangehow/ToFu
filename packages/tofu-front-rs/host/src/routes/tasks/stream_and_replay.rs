@@ -754,9 +754,10 @@ pub(in crate::routes) async fn handle_task_stream(
         }
     }
 
-    // Live streaming SSE path: tail `event.list` + wake broker until terminal or disconnect.
+    // Live streaming SSE path: tail `event.list` + commit-driven wake broker until terminal or disconnect.
     let (tx, rx) = mpsc::channel::<Bytes>(32);
     let store = routes.store_arc();
+    let has_wake_broker = routes.wake_broker.is_some();
     let task_id_owned = task_id.to_owned();
     tokio::spawn(async move {
         struct TaskNotifierGuard {
@@ -795,7 +796,15 @@ pub(in crate::routes) async fn handle_task_stream(
             });
         let mut settled = false;
         let mut last_heartbeat = tokio::time::Instant::now();
-        let poll_interval = Duration::from_millis(200);
+        // When a durable commit wake broker is wired, commits wake this stream
+        // immediately via `ConversationWakeBroker` -> `wake_all_task_streams()`,
+        // so the cross-process safety fallback runs at 1s instead of hot 200ms
+        // double-RPC polling. Mock/unattached test stores keep 200ms.
+        let poll_interval = if has_wake_broker {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(200)
+        };
         let heartbeat_interval = Duration::from_secs(15);
 
         loop {
@@ -810,6 +819,13 @@ pub(in crate::routes) async fn handle_task_stream(
                     break;
                 }
             }
+
+            // Register the wake future BEFORE reading storage so any commit
+            // arriving while `event.list` is in flight wakes us immediately.
+            let wake_fut = notifier_guard.notify().notified();
+            tokio::pin!(wake_fut);
+            wake_fut.as_mut().enable();
+
             let tid_q = task_id_owned.clone();
             let store_q = Arc::clone(&store);
             let after_seq = cursor - 1;
@@ -899,15 +915,21 @@ pub(in crate::routes) async fn handle_task_stream(
                 break;
             }
 
-            // Check whether durable task record has settled to a terminal status.
+            // Lightweight status-only probe while running (`include_terminal_payload: false`,
+            // `include_metadata: false`); fetch the terminal payload only once after
+            // observing a terminal status and completing the final tail event read.
             let tid_s = task_id_owned.clone();
             let store_s = Arc::clone(&store);
+            let want_payload = settled;
             let rec_res = tokio::task::spawn_blocking(move || {
                 let mut p = Map::new();
                 p.insert("key".to_owned(), Value::String(tid_s));
                 p.insert("user_id".to_owned(), Value::from(owner));
-                p.insert("include_terminal_payload".to_owned(), Value::Bool(true));
-                p.insert("include_metadata".to_owned(), Value::Bool(true));
+                p.insert(
+                    "include_terminal_payload".to_owned(),
+                    Value::Bool(want_payload),
+                );
+                p.insert("include_metadata".to_owned(), Value::Bool(false));
                 store_s.query("task_results.replay_get", &p)
             })
             .await;
@@ -959,7 +981,7 @@ pub(in crate::routes) async fn handle_task_stream(
             tokio::select! {
                 biased;
                 _ = tx.closed() => break,
-                _ = notifier_guard.notify().notified() => {}
+                _ = &mut wake_fut => {}
                 _ = tokio::time::sleep(poll_interval) => {}
             }
         }

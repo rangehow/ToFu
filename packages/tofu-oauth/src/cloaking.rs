@@ -612,13 +612,22 @@ pub fn build_codex_headers(
             Value::String(format!("model={trimmed_model}")),
         );
     }
-    let aff = affinity_id
-        .filter(|s| !s.is_empty())
+    let explicit_affinity = affinity_id.filter(|s| !s.is_empty());
+    let aff = explicit_affinity
         .map(str::to_owned)
         .unwrap_or_else(generate_uuid_v4);
+    let client_req_id = if explicit_affinity.is_some() {
+        generate_uuid_v4()
+    } else {
+        aff.clone()
+    };
     hdrs.insert("session-id".to_owned(), Value::String(aff.clone()));
-    hdrs.insert("thread-id".to_owned(), Value::String(aff.clone()));
-    hdrs.insert("x-client-request-id".to_owned(), Value::String(aff));
+    hdrs.insert("session_id".to_owned(), Value::String(aff.clone()));
+    hdrs.insert("thread-id".to_owned(), Value::String(aff));
+    hdrs.insert(
+        "x-client-request-id".to_owned(),
+        Value::String(client_req_id),
+    );
     if !account_id.is_empty() {
         hdrs.insert(
             "chatgpt-account-id".to_owned(),
@@ -916,5 +925,39 @@ mod tests {
         assert!(ua_new.contains("codex-tui/0.199.2"));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn build_codex_headers_keeps_affinity_stable_and_generates_distinct_request_ids() {
+        let h1 = build_codex_headers(
+            &Map::new(),
+            "gpt-6.2-sol",
+            "0.172.0",
+            "codex-tui/0.172.0",
+            Some("11111111-2222-5333-8444-555555555555"),
+            "acct-abc",
+            "turn-state-1",
+        );
+        let h2 = build_codex_headers(
+            &Map::new(),
+            "gpt-6.2-sol",
+            "0.172.0",
+            "codex-tui/0.172.0",
+            Some("11111111-2222-5333-8444-555555555555"),
+            "acct-abc",
+            "turn-state-2",
+        );
+        assert_eq!(h1["session-id"], "11111111-2222-5333-8444-555555555555");
+        assert_eq!(h1["session_id"], "11111111-2222-5333-8444-555555555555");
+        assert_eq!(h1["thread-id"], "11111111-2222-5333-8444-555555555555");
+        assert_eq!(h1["session-id"], h2["session-id"]);
+        assert_eq!(h1["session_id"], h2["session_id"]);
+        assert_eq!(h1["thread-id"], h2["thread-id"]);
+        assert_ne!(h1["x-client-request-id"], h2["x-client-request-id"]);
+        assert_ne!(h1["x-client-request-id"], h1["session-id"]);
+        assert_eq!(h1["x-codex-routing-hint"], "model=gpt-6.2-sol");
+        assert_eq!(h1["chatgpt-account-id"], "acct-abc");
+        assert_eq!(h1["x-codex-turn-state"], "turn-state-1");
+        assert_eq!(h2["x-codex-turn-state"], "turn-state-2");
     }
 }

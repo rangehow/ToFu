@@ -45,7 +45,12 @@ impl ProviderVendor {
         {
             return Self::Gemini;
         }
-        if pid.contains("anthropic") || pid == "claude" || url.contains("api.anthropic.com") {
+        if pid.contains("anthropic")
+            || pid == "claude"
+            || pid == "oauth_claude"
+            || pid.contains("claude")
+            || url.contains("api.anthropic.com")
+        {
             return Self::Anthropic;
         }
         if pid.contains("deepseek") || url.contains("api.deepseek.com") || m.starts_with("deepseek")
@@ -111,7 +116,13 @@ impl ProviderVendor {
         {
             return Self::LocalServe;
         }
-        if pid == "openai" || pid == "codex" || url.contains("api.openai.com") {
+        if pid == "openai"
+            || pid == "codex"
+            || pid == "oauth_codex"
+            || pid.contains("codex")
+            || url.contains("api.openai.com")
+            || url.contains("chatgpt.com/backend-api/codex")
+        {
             return Self::OpenAi;
         }
         Self::GenericOpenAiCompat
@@ -278,6 +289,26 @@ mod tests {
         assert_eq!(
             ProviderVendor::detect("ollama", "http://127.0.0.1:11434/v1", "llama3.3"),
             ProviderVendor::LocalServe
+        );
+        assert_eq!(
+            ProviderVendor::detect(
+                "oauth_codex",
+                "https://chatgpt.com/backend-api/codex",
+                "gpt-6.2-sol"
+            ),
+            ProviderVendor::OpenAi
+        );
+        assert_eq!(
+            ProviderVendor::detect("", "https://chatgpt.com/backend-api/codex", "gpt-6.2-sol"),
+            ProviderVendor::OpenAi
+        );
+        assert_eq!(
+            ProviderVendor::detect("oauth_claude", "https://api.anthropic.com/v1", "claude-opus-5"),
+            ProviderVendor::Anthropic
+        );
+        assert_eq!(
+            ProviderVendor::detect("oauth_kimi", "https://api.kimi.com/coding/v1", "kimi-k2"),
+            ProviderVendor::Kimi
         );
         assert_eq!(
             ProviderVendor::Qwen.normalize_base_url("https://dashscope.aliyuncs.com"),

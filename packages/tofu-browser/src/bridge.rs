@@ -9,6 +9,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use crate::access::{extract_access_policy, has_write_grant_against, is_read_allowed_against};
+use crate::cdp_backend::HeadlessCdpBackend;
+pub use crate::cdp_backend::{HEADLESS_DEVICE_ID, HEADLESS_PROFILE};
+use crate::cdp_pipe::CancelSignal;
 use crate::generated_command_timeouts::BRIDGE_POLL_WAIT_MS;
 use crate::network_evidence::{redact_json, redact_text};
 use crate::protocol::{normalize_capabilities, normalize_protocol_version, PROTOCOL_VERSION};
@@ -122,6 +125,24 @@ pub struct Device {
     owner: u64,
     pub id: String,
     pub profile: String,
+}
+
+impl Device {
+    pub fn headless(owner: u64) -> Self {
+        Self {
+            owner,
+            id: HEADLESS_DEVICE_ID.to_owned(),
+            profile: HEADLESS_PROFILE.to_owned(),
+        }
+    }
+
+    pub fn is_headless(&self) -> bool {
+        self.id == HEADLESS_DEVICE_ID && self.profile == HEADLESS_PROFILE
+    }
+
+    pub fn owner(&self) -> u64 {
+        self.owner
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,6 +319,7 @@ struct Pending {
     deadline: Instant,
     stopped: Arc<dyn Fn() -> bool + Send + Sync>,
     result: mpsc::SyncSender<Result<Value, CommandError>>,
+    headless_cancel: Option<Arc<CancelSignal>>,
 }
 
 #[derive(Default)]
@@ -312,6 +334,7 @@ struct State {
 pub struct BrowserBridge {
     config_dir: PathBuf,
     state: Mutex<State>,
+    headless: Arc<HeadlessCdpBackend>,
 }
 
 fn now_ms() -> u64 {
@@ -342,10 +365,42 @@ fn load_object(path: &Path) -> Result<Value, CommandError> {
 
 impl BrowserBridge {
     pub fn new(config_dir: PathBuf) -> Arc<Self> {
+        let project_root = PathBuf::from(".");
         Arc::new(Self {
             config_dir,
             state: Mutex::new(State::default()),
+            headless: Arc::new(HeadlessCdpBackend::new(project_root)),
         })
+    }
+
+    /// Construct a bridge with an explicit Headless Chromium binary override
+    /// (`None` disables headless fallback cleanly in unit tests).
+    pub fn with_headless_executable(config_dir: PathBuf, executable: Option<PathBuf>) -> Arc<Self> {
+        Arc::new(Self {
+            config_dir,
+            state: Mutex::new(State::default()),
+            headless: Arc::new(HeadlessCdpBackend::with_executable(executable)),
+        })
+    }
+
+    pub fn headless_available(&self) -> bool {
+        self.headless.is_available()
+    }
+
+    pub fn headless_active(&self, owner: u64) -> bool {
+        self.headless.has_active_session(owner)
+    }
+
+    pub fn headless_pid(&self, owner: u64) -> Option<u32> {
+        self.headless.active_pid(owner)
+    }
+
+    pub fn headless_profile_path(&self, owner: u64) -> Option<PathBuf> {
+        self.headless.profile_path(owner)
+    }
+
+    pub fn close_headless(&self, owner: u64) {
+        self.headless.close_owner(owner);
     }
 
     pub fn read_allowed(&self, owner: u64, url: &str) -> bool {
@@ -412,6 +467,9 @@ impl BrowserBridge {
     }
 
     pub fn device_ext_version(&self, device: &Device) -> Option<String> {
+        if device.is_headless() {
+            return Some("headless-cdp".to_owned());
+        }
         let state = self.state.lock().expect("browser bridge state");
         state
             .clients
@@ -423,6 +481,9 @@ impl BrowserBridge {
     }
 
     pub fn device_has_capability(&self, device: &Device, capability: &str) -> bool {
+        if device.is_headless() {
+            return HeadlessCdpBackend::has_capability(capability);
+        }
         let state = self.state.lock().expect("browser bridge state");
         state
             .clients
@@ -436,6 +497,20 @@ impl BrowserBridge {
         requested: Option<&str>,
     ) -> Result<Device, CommandError> {
         let state = self.state.lock().expect("browser bridge state");
+        if state.closed {
+            return Err(CommandError::Refused(
+                "The selected browser extension is disconnected.".into(),
+            ));
+        }
+        if requested == Some(HEADLESS_DEVICE_ID) {
+            return if self.headless.is_available() {
+                Ok(Device::headless(owner))
+            } else {
+                Err(CommandError::Refused(
+                    "Headless Chromium is not available on this host.".into(),
+                ))
+            };
+        }
         let mut candidates = state
             .clients
             .iter()
@@ -446,10 +521,15 @@ impl BrowserBridge {
             })
             .map(|(device, _)| device);
         match (candidates.next(), candidates.next()) {
-            (Some(device), None) if !state.closed => Ok(device.clone()),
+            // Paired Chrome Extension always retains priority when connected.
+            (Some(device), None) => Ok(device.clone()),
             (Some(_), Some(_)) => Err(CommandError::Refused(
                 "Multiple browsers are connected. Select a browser device explicitly.".into(),
             )),
+            // Extensionless fallback to owner-isolated Headless Chromium CDP when available.
+            (None, _) if requested.is_none() && self.headless.is_available() => {
+                Ok(Device::headless(owner))
+            }
             _ => Err(CommandError::Refused(
                 "The selected browser extension is disconnected.".into(),
             )),
@@ -471,10 +551,86 @@ impl BrowserBridge {
         if stopped() {
             return Err(CommandError::Cancelled { entered: false });
         }
+        if state.closed {
+            return Err(CommandError::Refused(
+                "The selected browser extension is disconnected.".into(),
+            ));
+        }
+        if device.is_headless() {
+            if !self.headless.is_available() {
+                return Err(CommandError::Refused(
+                    "Headless Chromium is not available on this host.".into(),
+                ));
+            }
+            if !HeadlessCdpBackend::has_capability(capability) {
+                return Err(CommandError::Refused(
+                    "The built-in headless browser backend does not support this operation.".into(),
+                ));
+            }
+            self.authorize(device, kind, &access)?;
+            let id = uuid::Uuid::new_v4().to_string();
+            let (result_tx, receive) = mpsc::sync_channel(1);
+            let deadline = Instant::now() + timeout;
+            let cancel_signal = Arc::new(CancelSignal::new());
+            state.commands.insert(
+                id.clone(),
+                Pending {
+                    device: device.clone(),
+                    wire: None,
+                    kind,
+                    capability,
+                    access,
+                    deadline,
+                    stopped: Arc::clone(&stopped),
+                    result: result_tx,
+                    headless_cancel: Some(Arc::clone(&cancel_signal)),
+                },
+            );
+            drop(state);
+
+            let bridge_ref = Arc::clone(self);
+            let headless = Arc::clone(&self.headless);
+            let owner = device.owner;
+            let cmd_id = id.clone();
+            let spawn_res = std::thread::Builder::new()
+                .name("tofu-cdp-exec".into())
+                .spawn(move || {
+                    if stopped() {
+                        cancel_signal.cancel();
+                    }
+                    let outcome = if cancel_signal.is_cancelled() {
+                        Err(CommandError::Cancelled { entered: false })
+                    } else {
+                        headless.execute(owner, kind, &params, deadline, &cancel_signal)
+                    };
+                    let mut st = bridge_ref.state.lock().expect("browser bridge state");
+                    if let Some(pending) = Self::remove(&mut st, &cmd_id) {
+                        let final_outcome = if (pending.stopped)() {
+                            Err(CommandError::Cancelled { entered: true })
+                        } else {
+                            outcome
+                        };
+                        let _ = pending.result.send(final_outcome);
+                    }
+                });
+            if let Err(err) = spawn_res {
+                self.finish(&id, |_| {
+                    CommandError::Refused(format!(
+                        "Failed to start headless browser command: {err}"
+                    ))
+                });
+            }
+            return Ok(Ticket {
+                id,
+                receive,
+                deadline,
+                owner: Arc::clone(self),
+            });
+        }
         let Some(client) = state
             .clients
             .get(device)
-            .filter(|client| !state.closed && client.last_poll.elapsed() <= CLIENT_LIVENESS)
+            .filter(|client| client.last_poll.elapsed() <= CLIENT_LIVENESS)
         else {
             return Err(CommandError::Refused(
                 "The selected browser extension is disconnected.".into(),
@@ -500,6 +656,7 @@ impl BrowserBridge {
                 deadline,
                 stopped,
                 result,
+                headless_cancel: None,
             },
         );
         state
@@ -530,24 +687,44 @@ impl BrowserBridge {
     }
 
     fn finish(&self, id: &str, error: impl FnOnce(bool) -> CommandError) {
-        let mut state = self.state.lock().expect("browser bridge state");
-        if let Some(pending) = Self::remove(&mut state, id) {
-            let _ = pending.result.send(Err(error(pending.wire.is_none())));
+        let cancel_signal = {
+            let mut state = self.state.lock().expect("browser bridge state");
+            if let Some(pending) = Self::remove(&mut state, id) {
+                let sig = pending.headless_cancel;
+                let _ = pending.result.send(Err(error(pending.wire.is_none())));
+                sig
+            } else {
+                None
+            }
+        };
+        if let Some(sig) = cancel_signal {
+            sig.cancel();
         }
     }
 
     pub fn close(&self) {
-        let mut state = self.state.lock().expect("browser bridge state");
-        state.closed = true;
-        state.ready.clear();
-        for (_, command) in state.commands.drain() {
-            let _ = command.result.send(Err(CommandError::Cancelled {
-                entered: command.wire.is_none(),
-            }));
+        let cancel_signals: Vec<Arc<CancelSignal>> = {
+            let mut state = self.state.lock().expect("browser bridge state");
+            state.closed = true;
+            state.ready.clear();
+            let mut signals = Vec::new();
+            for (_, command) in state.commands.drain() {
+                if let Some(sig) = command.headless_cancel {
+                    signals.push(sig);
+                }
+                let _ = command.result.send(Err(CommandError::Cancelled {
+                    entered: command.wire.is_none(),
+                }));
+            }
+            for client in state.clients.values() {
+                client.changed.notify_all();
+            }
+            signals
+        };
+        for sig in cancel_signals {
+            sig.cancel();
         }
-        for client in state.clients.values() {
-            client.changed.notify_all();
-        }
+        self.headless.close_all();
     }
 
     fn claim(&self, state: &mut State, device: &Device) -> Vec<Value> {
@@ -646,6 +823,11 @@ impl BridgePort for BrowserBridge {
         let Ok(device) = self.select_device(owner, request.client_id.as_deref()) else {
             return Ok(presence);
         };
+        // Lazy loading (Principle 3): never cold-spawn Headless Chromium solely
+        // to probe cookie presence when no headless session is active for this owner.
+        if device.is_headless() && !self.headless.has_active_session(owner) {
+            return Ok(presence);
+        }
         let access = CommandAccess {
             read_urls: vec![format!("https://{domain}/")],
             ..CommandAccess::default()
@@ -803,10 +985,20 @@ impl BridgePort for BrowserBridge {
             .map(|(_, client)| &client.metadata)
             .collect();
         clients.sort_by_key(|client| client["client_id"].as_str().unwrap_or_default());
+        let headless_device = self.headless.status_device(owner);
         Ok(json!({
-            "clients": clients, "protocolVersion": PROTOCOL_VERSION,
+            "clients": clients,
+            "headlessAvailable": headless_device.is_some(),
+            "headlessDevice": headless_device,
+            "protocolVersion": PROTOCOL_VERSION,
             "pendingCommands": state.commands.values().filter(|command| command.device.owner == owner).count(),
         }))
+    }
+}
+
+impl Drop for BrowserBridge {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

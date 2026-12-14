@@ -7,6 +7,9 @@
 
 pub mod access;
 pub mod bridge;
+pub mod cdp_backend;
+pub mod cdp_commands;
+pub mod cdp_pipe;
 pub mod content;
 pub mod content_contract;
 pub mod dispatch;

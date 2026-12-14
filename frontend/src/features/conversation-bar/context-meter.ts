@@ -103,13 +103,21 @@ export function createContextMeter(options: ContextMeterOptions) {
     { key: 'tokensPerSec', fallback: 'Throughput' },
     { key: 'sessionCostUsd', fallback: 'Session cost' },
   ] as const;
+  const extraList = doc.createElement('div');
+  extraList.className = 'ctx-telemetry-rows';
+  extraList.hidden = true;
+  panel.append(extraList);
   const extraRows = extraTelemetryDefs.map((def) => {
-    const term = doc.createElement('dt');
-    const value = doc.createElement('dd');
-    term.hidden = true;
-    value.hidden = true;
-    details.append(term, value);
-    return { ...def, term, value };
+    const rowEl = doc.createElement('div');
+    rowEl.className = 'ctx-telemetry-row';
+    rowEl.hidden = true;
+    const term = doc.createElement('span');
+    term.className = 'ctx-telemetry-term';
+    const value = doc.createElement('span');
+    value.className = 'ctx-telemetry-value';
+    rowEl.append(term, value);
+    extraList.append(rowEl);
+    return { ...def, rowEl, term, value };
   });
   const segLegend = doc.createElement('div');
   segLegend.className = 'ctx-seg-legend';
@@ -241,16 +249,18 @@ export function createContextMeter(options: ContextMeterOptions) {
       tokensPerSec: tps !== null ? formatRate(tps) : null,
       sessionCostUsd: costUsd !== null ? formatUsd(costUsd) : null,
     };
+    let anyExtra = false;
     for (const row of extraRows) {
       const val = extraValues[row.key];
       const hide = val === null;
-      setStableHidden(row.term, hide);
-      setStableHidden(row.value, hide);
+      setStableHidden(row.rowEl, hide);
       if (val !== null) {
+        anyExtra = true;
         text(row.term, tt('conversationBar.' + row.key, row.fallback));
         text(row.value, val);
       }
     }
+    setStableHidden(extraList, !anyExtra);
 
     setStableHidden(segLegend, !hasSegments);
     if (hasSegments) {

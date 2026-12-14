@@ -160,10 +160,8 @@ fn validate_elicitation_property(key: &str, prop: &Value, val: &Value) -> Result
                 }
             }
         }
-        Some("boolean") => {
-            if !val.is_boolean() {
-                return Err(format!("field {key:?} must be a boolean"));
-            }
+        Some("boolean") if !val.is_boolean() => {
+            return Err(format!("field {key:?} must be a boolean"));
         }
         Some("array") => {
             let Some(items) = val.as_array() else {

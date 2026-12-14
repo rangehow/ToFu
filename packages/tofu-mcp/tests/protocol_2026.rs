@@ -501,7 +501,7 @@ async fn stdio_full_2025_2026_protocol_surface_resources_prompts_roots_progress_
         .await
         .unwrap();
     let state_json: Value =
-        serde_json::from_str(&state_out.relay_encode()["text"].as_str().unwrap()).unwrap();
+        serde_json::from_str(state_out.relay_encode()["text"].as_str().unwrap()).unwrap();
     assert_eq!(state_json["initCaps"]["roots"]["listChanged"], json!(true));
     assert_eq!(
         state_json["initCaps"]["elicitation"]["form"]["schemaValidation"],

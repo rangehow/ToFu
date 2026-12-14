@@ -351,15 +351,11 @@ pub fn validate_mcp_elicitation_content(schema: &Value, content: &Value) -> Resu
                     }
                 }
             }
-            Some("boolean") => {
-                if !val.is_boolean() {
-                    return Err(format!("field {key:?} must be a boolean"));
-                }
+            Some("boolean") if !val.is_boolean() => {
+                return Err(format!("field {key:?} must be a boolean"));
             }
-            Some("array") => {
-                if !val.is_array() {
-                    return Err(format!("field {key:?} must be an array"));
-                }
+            Some("array") if !val.is_array() => {
+                return Err(format!("field {key:?} must be an array"));
             }
             _ => {}
         }

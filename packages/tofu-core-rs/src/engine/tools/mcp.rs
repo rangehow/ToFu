@@ -1490,7 +1490,8 @@ fn handle_host_notification(
                 .and_then(Value::as_object)
                 .map(|map| {
                     map.iter()
-                        .filter_map(|(k, v)| (v.as_bool() == Some(true)).then(|| k.clone()))
+                        .filter(|(_, v)| v.as_bool() == Some(true))
+                        .map(|(k, _)| k.clone())
                         .collect::<HashSet<_>>()
                 });
             apply_live_catalog_update(

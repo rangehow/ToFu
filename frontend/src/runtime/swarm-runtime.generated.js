@@ -1191,7 +1191,11 @@ function _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) {
         ? `<span class="sw-a-edited" title="${escapeHtml(t('swarm.editedFiles', { count: editCount }))}">${_SW_SVG.pencil}${editCount}</span>`
         : "";
 
-      return `<div class="sw-agent ${sClass}${autoOpen}" data-agent-id="${escapeHtml(a.id || '')}" data-sw-agent-status="${escapeHtml(a.status || '')}">` +
+      const nodeKey = canonicalId || `agent-${i + 1}`;
+      const depAttr = (a.dependsOn && a.dependsOn.length > 0)
+        ? ` data-depends-on="${escapeHtml(a.dependsOn.join(','))}"`
+        : "";
+      return `<div class="sw-agent ${sClass}${autoOpen}" data-node-id="${escapeHtml(nodeKey)}" data-agent-id="${escapeHtml(a.id || '')}" data-sw-agent-status="${escapeHtml(a.status || '')}"${depAttr}>` +
         `<div class="sw-a-header" data-tofu-action="_swarmToggleClass(this,'.sw-agent','sw-a-open')">` +
           `<span class="sw-a-status-icon">${sIcon}</span>` +
           `<span class="sw-a-num">${taskNum}</span>` +
@@ -1740,6 +1744,126 @@ function _swEnsureTicker() {
       && typeof setInterval === 'function') {
     runtimeScope._swTimerTicker = setInterval(_tickSwarmTimers, 1000);
   }
+}
+
+/* Keyed in-place DOM reconciler for live Swarm panels: preserves existing
+   `.sw-agent[data-node-id]` card nodes, user-toggled `sw-a-open` classes, and
+   open `<details>` disclosures across status/timer ticks instead of rebuilding
+   the panel subtree. */
+function _patchSwarmPanelDOM(existingPanel, nextHtml) {
+  if (!existingPanel || !nextHtml || typeof document === 'undefined') return false;
+  const tpl = document.createElement('template');
+  tpl.innerHTML = nextHtml;
+  const nextPanel = tpl.content.firstElementChild;
+  if (!nextPanel || !nextPanel.classList.contains('sw-panel')) return false;
+
+  const wasCollapsed = existingPanel.classList.contains('sw-collapsed');
+  existingPanel.className = nextPanel.className;
+  if (wasCollapsed) existingPanel.classList.add('sw-collapsed');
+  const nextTone = nextPanel.getAttribute('data-sw-tone');
+  if (nextTone != null) existingPanel.setAttribute('data-sw-tone', nextTone);
+
+  const patchSlot = (selector) => {
+    const cur = existingPanel.querySelector(selector);
+    const nxt = nextPanel.querySelector(selector);
+    if (cur && nxt && cur.innerHTML !== nxt.innerHTML) {
+      cur.innerHTML = nxt.innerHTML;
+    }
+  };
+  patchSlot('.sw-header-info');
+  patchSlot('.sw-header-right');
+
+  const curProg = existingPanel.querySelector(':scope > .sw-progress');
+  const nxtProg = nextPanel.querySelector(':scope > .sw-progress');
+  if (curProg && nxtProg) {
+    if (curProg.innerHTML !== nxtProg.innerHTML) curProg.innerHTML = nxtProg.innerHTML;
+  } else if (!curProg && nxtProg) {
+    existingPanel.querySelector(':scope > .sw-header')?.after(nxtProg);
+  } else if (curProg && !nxtProg) {
+    curProg.remove();
+  }
+
+  const curGrid = existingPanel.querySelector(':scope > .sw-agent-grid');
+  const nxtGrid = nextPanel.querySelector(':scope > .sw-agent-grid');
+  if (curGrid && nxtGrid) {
+    const existingById = new Map();
+    for (const card of curGrid.querySelectorAll(':scope > .sw-agent[data-node-id]')) {
+      existingById.set(card.getAttribute('data-node-id'), card);
+    }
+    const nextCards = Array.from(nxtGrid.querySelectorAll(':scope > .sw-agent[data-node-id]'));
+    if (nextCards.length > 0) {
+      const seen = new Set();
+      nextCards.forEach((nxtCard, index) => {
+        const key = nxtCard.getAttribute('data-node-id');
+        seen.add(key);
+        const curCard = existingById.get(key);
+        if (!curCard) {
+          const ref = curGrid.children[index] || null;
+          curGrid.insertBefore(nxtCard, ref);
+          return;
+        }
+        const wasOpen = curCard.classList.contains('sw-a-open');
+        const prevStatus = curCard.getAttribute('data-sw-agent-status');
+        const nextStatus = nxtCard.getAttribute('data-sw-agent-status');
+        curCard.className = nxtCard.className;
+        if (wasOpen && prevStatus === nextStatus) curCard.classList.add('sw-a-open');
+        if (nextStatus != null) curCard.setAttribute('data-sw-agent-status', nextStatus);
+        const nextDeps = nxtCard.getAttribute('data-depends-on');
+        if (nextDeps != null) curCard.setAttribute('data-depends-on', nextDeps);
+        else curCard.removeAttribute('data-depends-on');
+
+        const curHdr = curCard.querySelector(':scope > .sw-a-header');
+        const nxtHdr = nxtCard.querySelector(':scope > .sw-a-header');
+        if (curHdr && nxtHdr && curHdr.innerHTML !== nxtHdr.innerHTML) {
+          curHdr.innerHTML = nxtHdr.innerHTML;
+        }
+        const curBody = curCard.querySelector(':scope > .sw-a-body');
+        const nxtBody = nxtCard.querySelector(':scope > .sw-a-body');
+        if (curBody && nxtBody) {
+          if (curBody.innerHTML !== nxtBody.innerHTML) {
+            const openDetails = new Set(
+              Array.from(curBody.querySelectorAll('details[open]'))
+                .map((d) => d.className + ':' + (d.querySelector('summary')?.textContent || '')),
+            );
+            curBody.innerHTML = nxtBody.innerHTML;
+            for (const d of curBody.querySelectorAll('details')) {
+              const sig = d.className + ':' + (d.querySelector('summary')?.textContent || '');
+              if (openDetails.has(sig)) d.open = true;
+            }
+          }
+        } else if (!curBody && nxtBody) {
+          curCard.appendChild(nxtBody);
+        } else if (curBody && !nxtBody) {
+          curBody.remove();
+        }
+        const expectedAt = curGrid.children[index];
+        if (expectedAt !== curCard) curGrid.insertBefore(curCard, expectedAt || null);
+      });
+      for (const [key, card] of existingById.entries()) {
+        if (!seen.has(key)) card.remove();
+      }
+    } else if (curGrid.innerHTML !== nxtGrid.innerHTML) {
+      curGrid.innerHTML = nxtGrid.innerHTML;
+    }
+  } else if (!curGrid && nxtGrid) {
+    existingPanel.appendChild(nxtGrid);
+  } else if (curGrid && !nxtGrid) {
+    curGrid.remove();
+  }
+
+  const curFooter = existingPanel.querySelector(':scope > .sw-footer');
+  const nxtFooter = nextPanel.querySelector(':scope > .sw-footer');
+  if (curFooter && nxtFooter) {
+    if (curFooter.innerHTML !== nxtFooter.innerHTML) curFooter.innerHTML = nxtFooter.innerHTML;
+  } else if (!curFooter && nxtFooter) {
+    existingPanel.appendChild(nxtFooter);
+  } else if (curFooter && !nxtFooter) {
+    curFooter.remove();
+  }
+  return true;
+}
+if (typeof runtimeScope !== 'undefined' && runtimeScope) {
+  runtimeScope._patchSwarmPanelDOM = _patchSwarmPanelDOM;
 }
 
 // BEGIN GENERATED LAZY RUNTIME PORTS — swarm

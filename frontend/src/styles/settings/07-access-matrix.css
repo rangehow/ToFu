@@ -6,18 +6,18 @@
    identify each credential by its masked key hint (kind string as fallback
    for hint-less rows). */
 
-.stg-matrix { margin-top: 10px; }
+.stg-matrix { margin-top: var(--space-2-5); }
 
 /* ── Manage row: substring search + exclusive status buckets + 添加模型 ── */
 .stg-mx-manage {
   display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap;
-  margin-bottom: 10px;
+  margin-bottom: var(--space-2-5);
 }
 /* Scoped to beat the global `.modal input` stretch (width:100%) so the
    field flexes inside the manage row instead of overflowing it. */
 .stg-matrix .stg-mx-search {
   flex: 1 1 200px; width: auto; min-width: 140px; max-width: 320px;
-  min-height: 32px; margin: 0; padding: 6px 10px;
+  min-height: 32px; margin: 0; padding: var(--space-1-5) var(--space-2-5);
   border: var(--s-border); border-radius: var(--radius-sm);
   background: var(--surface-control); color: var(--s-ink);
   font: 12px/1.3 'JetBrains Mono', ui-monospace, Menlo, monospace;
@@ -25,9 +25,9 @@
 }
 .stg-matrix .stg-mx-search:focus {
   outline: none; border-color: var(--s-gold);
-  box-shadow: 0 0 0 3px var(--s-gold-glow, rgba(201,153,63,0.18));
+  box-shadow: 0 0 0 3px var(--s-gold-glow);
 }
-.stg-mx-filters { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.stg-mx-filters { display: inline-flex; align-items: center; gap: var(--space-1-5); flex-wrap: wrap; }
 .stg-mx-addmodel { flex: none; margin-left: auto; white-space: nowrap; }
 
 /* Empty states: no offerings at all, or offerings but zero credentials. */
@@ -40,20 +40,20 @@
   border-radius: var(--s-radius);
 }
 .stg-mx-nokeys {
-  padding: 10px var(--space-3);
+  padding: var(--space-2-5) var(--space-3);
   font-size: var(--font-size-xs);
   border-style: solid;
   border-color: var(--s-line);
   background: var(--s-cream);
 }
 .stg-matrix-table td.stg-mx-nomatch {
-  padding: var(--space-4) 6px;
+  padding: var(--space-4) var(--space-1-5);
   text-align: center;
   color: var(--s-ink-soft); font-size: var(--font-size-xs);
 }
 .stg-matrix-toolbar {
   display: flex; justify-content: space-between; align-items: center;
-  gap: 10px; flex-wrap: wrap;
+  gap: var(--space-2-5); flex-wrap: wrap;
   margin-bottom: var(--space-2);
 }
 .stg-matrix-tools {
@@ -62,7 +62,7 @@
 /* Probe status / error line: its own full-width row under the toolbar so a
    long message (contract errors, counts) never squeezes the tool buttons. */
 .stg-mx-status {
-  margin: -2px 0 var(--space-2);
+  margin: calc(var(--space-0-5) * -1) 0 var(--space-2);
   font-size: var(--font-size-xs); font-weight: 700; color: var(--s-ink-soft);
   font-family: 'JetBrains Mono', monospace;
   line-height: 1.5;
@@ -79,7 +79,7 @@
   color: var(--success-text) !important;
 }
 .stg-matrix-legend {
-  display: flex; align-items: center; gap: 10px;
+  display: flex; align-items: center; gap: var(--space-2-5);
   font-size: 10.5px; color: var(--s-ink-soft); font-weight: var(--weight-semibold);
 }
 .stg-mx-leg { display: inline-flex; align-items: center; gap: var(--space-1); }
@@ -118,9 +118,9 @@
 .stg-matrix-scroll::after {
   content: '';
   position: absolute;
-  top: 0; right: 2px; bottom: 2px;
+  top: 0; right: var(--space-0-5); bottom: var(--space-0-5);
   width: 56px;
-  background: linear-gradient(to right, transparent, rgba(28,25,23,0.13));
+  background: linear-gradient(to right, transparent, color-mix(in srgb, var(--surface-sunken) 13%, transparent));
   pointer-events: none;
   z-index: 3;
   opacity: 0;
@@ -159,7 +159,7 @@
 .stg-matrix-table th, .stg-matrix-table td {
   border-bottom: 1px solid var(--s-line);
   border-right: 1px solid var(--s-line);
-  padding: var(--space-1) 6px;
+  padding: var(--space-1) var(--space-1-5);
 }
 .stg-matrix-table thead th {
   background: var(--s-cream);
@@ -187,7 +187,7 @@
 .stg-mx-keyhead {
   position: relative;
   min-width: 92px;
-  padding-right: 28px !important;
+  padding-right: var(--control-h-sm) !important;
   text-align: center;
 }
 .stg-mx-credname {
@@ -202,7 +202,7 @@
   color: var(--s-ink-soft);
   font-family: 'JetBrains Mono', monospace;
   text-transform: none; letter-spacing: normal;
-  margin: 1px auto 0;
+  margin: var(--control-edge-inset) auto 0;
   /* A masked key hint (up to 64 chars) must not stretch the credential
      column: a max-width-capped block contributes the cap as its intrinsic
      width, and the overflow ellipsizes. The full hint stays in the title. */
@@ -220,14 +220,14 @@
   box-sizing: border-box;
   z-index: 1;
   /* Reserve a right lane for the row probe button so it never overlaps id text. */
-  padding-right: 28px !important;
+  padding-right: var(--control-h-sm) !important;
 }
 /* A model whose offering is disabled keeps its column clickable but is
    clearly dimmed. */
 .stg-mx-model.model-off .stg-mx-mid,
 .stg-mx-model.model-off .stg-mx-brand { opacity: 0.45; }
 .stg-mx-gtoggle {
-  margin-right: 5px;
+  margin-right: var(--space-1-5);
   vertical-align: -4px;
   transform: scale(0.8);
   transform-origin: left center;
@@ -235,7 +235,7 @@
 .stg-mx-brand {
   display: inline-flex; align-items: center; justify-content: center;
   width: 16px; height: 16px;
-  margin-right: 5px;
+  margin-right: var(--space-1-5);
   vertical-align: -3px;
   flex-shrink: 0;
 }
@@ -292,7 +292,7 @@
 /* ── Root-row state chips: 待确认 / 已下线 ── */
 .stg-mx-chip {
   display: inline-flex; align-items: center;
-  margin-left: 6px; padding: 1px 7px; border-radius: 999px;
+  margin-left: var(--space-1-5); padding: var(--control-edge-inset) var(--space-2); border-radius: 999px;
   font-size: 8.5px; font-weight: 800; letter-spacing: 0.05em; line-height: 1.5;
   white-space: nowrap; vertical-align: 1px;
 }
@@ -314,43 +314,43 @@
   display: flex; flex-direction: column; gap: var(--space-3);
   width: min(560px, 92vw); max-height: calc(100dvh - 2 * var(--space-5));
   overflow: auto;
-  padding: 22px var(--space-6) 18px;
+  padding: var(--space-5-5) var(--space-6) var(--space-4-5);
   background: var(--bg-secondary); color: var(--text-primary);
   border: 1px solid var(--border-light); border-radius: var(--radius);
-  box-shadow: 0 16px 48px rgba(0,0,0,0.55);
+  box-shadow: 0 16px 48px color-mix(in srgb, var(--text-primary) 55%, transparent);
   animation: stg-rnp-in 0.16s cubic-bezier(0.2,1,0.3,1);
 }
 @keyframes stg-rnp-in { from { opacity: 0; transform: translateY(8px) scale(0.98); } }
 @media (prefers-reduced-motion: reduce) { .stg-rnp-card { animation: none; } }
 .stg-rnp-title { font-size: 15px; font-weight: 700; letter-spacing: 0.01em; }
 .stg-rnp-body { display: flex; flex-direction: column; gap: var(--space-2); }
-.stg-rnp-label { display: flex; flex-direction: column; gap: 4px; font-size: var(--font-size-sm); font-weight: 700; }
-.stg-rnp-hint { color: var(--text-tertiary, #777); font-size: var(--font-size-xs); line-height: 1.5; }
+.stg-rnp-label { display: flex; flex-direction: column; gap: var(--space-1); font-size: var(--font-size-sm); font-weight: 700; }
+.stg-rnp-hint { color: var(--text-tertiary); font-size: var(--font-size-xs); line-height: 1.5; }
 .stg-rnp-input {
-  width: 100%; min-width: 0; padding: 9px var(--space-3);
+  width: 100%; min-width: 0; padding: var(--space-2-5) var(--space-3);
   background: var(--bg-primary); color: var(--text-primary);
   border: 1px solid var(--border); border-radius: var(--radius-xs);
   font: inherit; font-size: var(--font-size-lg); outline: none;
   transition: border-color var(--transition);
 }
 .stg-rnp-input:focus { border-color: var(--accent); }
-.stg-rnp-headers { display: flex; flex-direction: column; gap: 6px; }
-.stg-rnp-header-row { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr) auto; gap: 6px; align-items: center; }
+.stg-rnp-headers { display: flex; flex-direction: column; gap: var(--space-1-5); }
+.stg-rnp-header-row { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr) auto; gap: var(--space-1-5); align-items: center; }
 /* An inherited row carries a provenance chip beside its inputs, so it needs a
    track of its own; otherwise the chip pushes the remove button out of the
    grid and the row wraps. */
 .stg-rnp-header-row.is-inherited { grid-template-columns: minmax(0,1fr) minmax(0,1fr) auto auto; }
 .stg-rnp-inherited {
-  padding: 2px 6px; border-radius: var(--radius-xs); white-space: nowrap;
-  background: var(--bg-secondary, #efe9dd); color: var(--text-secondary, #555);
+  padding: var(--space-0-5) var(--space-1-5); border-radius: var(--radius-xs); white-space: nowrap;
+  background: var(--bg-secondary); color: var(--text-secondary);
   font-size: var(--font-size-xs);
 }
 .stg-rnp-header-name, .stg-rnp-header-value { min-width: 0; }
-.stg-rnp-error { min-height: 1.2em; color: var(--error-text, #b42318); font-size: var(--font-size-xs); }
+.stg-rnp-error { min-height: 1.2em; color: var(--error-text); font-size: var(--font-size-xs); }
 .stg-rnp-actions { display: flex; gap: var(--space-2); justify-content: flex-end; }
 [data-theme="tofu"] .stg-rnp-card { background: var(--s-white); border: 1px solid var(--s-line-strong); }
 @media (max-width: 600px) {
-  .stg-rnp-overlay { padding: 10px; }
+  .stg-rnp-overlay { padding: var(--space-2-5); }
   .stg-rnp-card { max-height: calc(100dvh - 20px); padding: var(--space-4); }
   .stg-rnp-header-row { grid-template-columns: minmax(0,1fr) auto; }
   .stg-rnp-header-row.is-inherited { grid-template-columns: minmax(0,1fr) auto auto; }
@@ -366,7 +366,7 @@
   min-width: 0; width: 100%; margin: 0;
   font-size: 10px; color: var(--s-ink-soft);
 }
-.stg-mx-meta .stg-cap { flex: none; padding: 1px 7px; font-size: 9px; }
+.stg-mx-meta .stg-cap { flex: none; padding: var(--control-edge-inset) var(--space-2); font-size: 9px; }
 .stg-mx-meta-bit {
   min-width: 0;
   font-family: 'JetBrains Mono', monospace;
@@ -377,9 +377,9 @@
   display: inline-flex; flex-wrap: wrap; align-items: baseline;
 }
 .stg-mx-aliascount {
-  margin-left: 5px;
+  margin-left: var(--space-1-5);
   font-size: 8.5px; font-weight: 700; line-height: 1;
-  padding: 2px 5px; border-radius: var(--radius-xs);
+  padding: var(--space-0-5) var(--space-1-5); border-radius: var(--radius-xs);
   border: 1px solid var(--s-line-strong); color: var(--s-ink-soft);
   background: var(--s-cream);
   vertical-align: 1px;
@@ -397,36 +397,36 @@
    per-credential cells). ── */
 .stg-mx-model.logical { background: var(--s-cream); }
 .stg-mx-cell.logical {
-  background: repeating-linear-gradient(45deg, transparent, transparent 6px, rgba(0,0,0,0.05) 6px, rgba(0,0,0,0.05) 12px);
+  background: repeating-linear-gradient(45deg, transparent, transparent 6px, color-mix(in srgb, var(--text-primary) 5%, transparent) 6px, color-mix(in srgb, var(--text-primary) 5%, transparent) 12px);
 }
 .stg-mx-preset {
-  margin-left: 6px;
+  margin-left: var(--space-1-5);
   font-size: 8px; font-weight: 800; line-height: 1;
   text-transform: uppercase; letter-spacing: 0.04em;
-  padding: 1px 5px; border-radius: 3px;
+  padding: var(--control-edge-inset) var(--space-1-5); border-radius: 3px;
   border: 1.5px solid var(--s-line-strong); color: var(--s-ink-soft);
   background: none;
   vertical-align: 1px;
 }
 /* ── Wire-id rows: a concrete id mapping under an offering ── */
 .stg-mx-row.is-alias .stg-mx-model.alias {
-  padding-left: 14px !important;
+  padding-left: var(--space-3-5) !important;
   background: linear-gradient(90deg,
-    hsla(var(--alias-hue, 265), 70%, 55%, 0.10), transparent 55%);
+    color-mix(in srgb, hsl(var(--alias-hue 265) 70%) 100%, transparent), transparent 55%);
 }
 .stg-mx-tree {
   display: inline-block; width: 14px;
   color: var(--s-ink-soft); font-weight: 700;
-  font-family: 'JetBrains Mono', monospace; margin-right: 2px;
+  font-family: 'JetBrains Mono', monospace; margin-right: var(--space-0-5);
 }
 .stg-mx-aliasidx {
   display: inline-flex; align-items: center; justify-content: center;
-  min-width: 20px; height: 16px; padding: 0 var(--space-1); margin-right: 6px;
+  min-width: 20px; height: 16px; padding: 0 var(--space-1); margin-right: var(--space-1-5);
   font-size: 9px; font-weight: 900; line-height: 1;
   font-family: 'JetBrains Mono', monospace;
   border-radius: 4px;
   color: hsl(var(--alias-hue, 265), 65%, 40%);
-  background: hsla(var(--alias-hue, 265), 70%, 55%, 0.16);
+  background: color-mix(in srgb, hsl(var(--alias-hue 265) 70%) 100%, transparent);
   border: 1.5px solid hsl(var(--alias-hue, 265), 60%, 55%);
 }
 .stg-mx-mid.alias-id { font-weight: 600; font-size: 10.5px; }
@@ -439,14 +439,14 @@
 .stg-matrix-toolbar .stg-mx-attempts {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-1-5);
   font-size: var(--font-size-xs); font-weight: var(--weight-semibold); color: var(--s-ink-soft);
   line-height: 1;
   text-transform: none;
   letter-spacing: normal;
   height: 30px;
   margin: 0;
-  padding: 0 4px 0 var(--space-2);
+  padding: 0 var(--space-1) 0 var(--space-2);
   border: 1px solid var(--s-line-strong);
   border-radius: var(--radius-sm);
   background: var(--s-cream);
@@ -478,7 +478,7 @@
 .stg-matrix-toolbar .stg-mx-attempts .tofu-dd .tofu-dd-trigger {
   height: 22px;
   gap: var(--space-1);
-  padding: 0 var(--space-5) 0 6px;
+  padding: 0 var(--space-5) 0 var(--space-1-5);
   border: 1px solid var(--s-line-strong);
   border-radius: var(--radius-xs);
   background: var(--surface-control);
@@ -493,8 +493,8 @@
   box-shadow: none;
 }
 .stg-matrix-toolbar .stg-mx-attempts .tofu-dd .tofu-dd-arrow {
-  right: 5px;
-  margin-top: -5px;
+  right: var(--space-1-5);
+  margin-top: calc(var(--space-1-5) * -1);
   background-size: 10px;
 }
 /* ── Cells ── */
@@ -522,9 +522,9 @@
 .stg-mx-toggle:hover .stg-mx-dot { transform: scale(1.15); }
 /* Probe-status health pip (top-right of a cell) */
 .stg-mx-probe-pip {
-  position: absolute; top: 2px; right: 3px;
+  position: absolute; top: var(--space-0-5); right: var(--space-1);
   display: inline-flex; align-items: center; justify-content: center;
-  min-width: 15px; height: 15px; padding: 0 3px;
+  min-width: 15px; height: 15px; padding: 0 var(--space-1);
   font-size: 9px; font-weight: 800; line-height: 1;
   border-radius: var(--radius-xs);
   border: 1px solid currentColor;
@@ -560,16 +560,16 @@
 .stg-mx-zap.probing { pointer-events: none; opacity: 1; background: var(--accent); color: var(--text-on-accent); border-color: transparent; }
 .stg-mx-zap.probing svg { animation: stg-mx-spin 0.7s linear infinite; }
 /* Column scope: vertically centered in the header's reserved right lane. */
-.stg-mx-zap.col { position: absolute; top: 50%; right: var(--space-1); margin-top: -10px; opacity: 0.55; }
+.stg-mx-zap.col { position: absolute; top: 50%; right: var(--space-1); margin-top: calc(var(--space-2-5) * -1); opacity: 0.55; }
 .stg-mx-keyhead:hover .stg-mx-zap.col { opacity: 1; }
 /* Row scope: the row-action lane at the right edge of the (sticky) model
    label cell — row probe + add request name + remove offering on root rows,
    row probe + remove request name on alias rows. Hover-revealed, opaque so
    the buttons never sit on top of ellipsized id text. */
 .stg-mx-rowacts {
-  position: absolute; top: 50%; right: var(--space-1); margin-top: -10px;
-  display: inline-flex; align-items: center; gap: 3px;
-  padding-left: 6px;
+  position: absolute; top: 50%; right: var(--space-1); margin-top: calc(var(--space-2-5) * -1);
+  display: inline-flex; align-items: center; gap: var(--space-1);
+  padding-left: var(--space-1-5);
   border-radius: var(--radius-xs);
   background: var(--s-white);
   opacity: 0; pointer-events: none; transition: opacity var(--motion-fast);
@@ -595,16 +595,16 @@
 .stg-mx-act.danger:hover { background: var(--error-text); color: var(--text-on-accent); border-color: transparent; }
 /* Reserved right lanes so id text never slides under the action lane:
    root = probe+add+del (3×18 + gaps), alias = probe+del (2×18 + gap). */
-.stg-mx-model.root { padding-right: 74px !important; }
-.stg-mx-model.alias { padding-right: 52px !important; }
+.stg-mx-model.root { padding-right: calc(var(--space-16) + var(--space-2-5)) !important; }
+.stg-mx-model.alias { padding-right: var(--composer-avatar-track) !important; }
 /* Pending supplies tint the root label amber to match the 待确认 chip. */
 .stg-mx-model.root.pending,
 .stg-mx-model.root.pending .stg-mx-rowacts {
-  background: color-mix(in srgb, #f59f00 7%, var(--s-white));
+  background: color-mix(in srgb, var(--s-gold) 7%, var(--s-white));
 }
 /* Cell scope: bottom-left corner, hover-revealed (only when no pip yet —
    once a verdict exists the pip itself is the re-probe trigger). */
-.stg-mx-zap.cell { position: absolute; bottom: 2px; left: 3px; opacity: 0; }
+.stg-mx-zap.cell { position: absolute; bottom: var(--space-0-5); left: var(--space-1); opacity: 0; }
 .stg-mx-cell:hover .stg-mx-zap.cell { opacity: 0.9; }
 .stg-mx-zap.cell.probing { opacity: 1; }
 /* Unmatched identity has a probe result, but no official model grant toggle. */

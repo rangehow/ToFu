@@ -7,7 +7,12 @@
  */
 import './surface.css';
 import { defineSurface, type SurfaceHandle } from '../runtime';
-import { renderCommandPaletteView, type CommandEntry, type CommandPaletteViewProps } from './view';
+import {
+  renderCommandPaletteView,
+  type CommandEntry,
+  type CommandGroup,
+  type CommandPaletteViewProps,
+} from './view';
 
 export type { CommandEntry } from './view';
 
@@ -27,6 +32,12 @@ export function scoreCommand(entry: CommandEntry, rawQuery: string): number {
   if (titleLower === q) return 100;
   if (titleLower.startsWith(q)) return 80;
   if (titleLower.includes(q)) return 60;
+  // Acronym / word-initial match on title (e.g. "drd" -> "Diff Review Drawer", "nc" -> "New Chat")
+  const words = titleLower.split(/[\s\-_/:→()]+/).filter(Boolean);
+  if (q.length >= 2 && words.length >= q.length) {
+    const initials = words.map((w) => w[0]).join('');
+    if (initials.startsWith(q)) return 50;
+  }
   if (hay.includes(q)) return 40;
   // Ordered token subsequence match across space-separated terms
   const tokens = q.split(/\s+/).filter(Boolean);
@@ -39,15 +50,19 @@ export function scoreCommand(entry: CommandEntry, rawQuery: string): number {
   return qi === q.length ? 15 : 0;
 }
 
-export function filterCommands(entries: readonly CommandEntry[], query: string, limit = 40): CommandEntry[] {
+export function filterCommands(
+  entries: readonly CommandEntry[],
+  query: string,
+  limit?: number,
+): CommandEntry[] {
   const q = query.trim();
-  if (!q) return entries.slice(0, limit);
-  return entries
+  if (!q) return typeof limit === 'number' ? entries.slice(0, limit) : entries.slice();
+  const matched = entries
     .map((entry, idx) => ({ entry, score: scoreCommand(entry, q), idx }))
     .filter((row) => row.score > 0)
     .sort((a, b) => b.score - a.score || a.idx - b.idx)
-    .slice(0, limit)
     .map((row) => row.entry);
+  return typeof limit === 'number' ? matched.slice(0, limit) : matched;
 }
 
 function fallbackInvoke(name: string, ...args: unknown[]): void {
@@ -61,6 +76,10 @@ export function collectDefaultCommands(
   invokeRuntimeAction: (name: string, ...args: unknown[]) => void = fallbackInvoke,
 ): CommandEntry[] {
   const isZh = lang === 'zh';
+  const activeTheme = doc.documentElement?.dataset?.theme || 'dark';
+  const themeSubtitle = (id: string) => (
+    activeTheme === id ? (isZh ? '当前激活' : 'Active') : undefined
+  );
   const entries: CommandEntry[] = [
     {
       id: 'act-new-chat',
@@ -105,6 +124,23 @@ export function collectDefaultCommands(
       keywords: 'context dock right sidebar telemetry deliverables inspector 右侧 侧边栏 驾驶舱 上下文 交付物 遥测',
       shortcut: '⌘\\',
       run: () => invokeRuntimeAction('toggleConversationDock'),
+    },
+    {
+      id: 'act-diff-review-drawer',
+      group: 'actions',
+      title: isZh ? '打开变更文件审查抽屉' : 'Open Files Changed Review Drawer',
+      subtitle: isZh ? '按文件树浏览词级高亮 Diff、展开上下文与一键复制路径' : 'Review word-level diffs, filter changed files & copy paths',
+      keywords: 'diff review drawer files changed patch git 差异 变更 文件 审查 抽屉',
+      shortcut: '⌘⇧D',
+      run: () => invokeRuntimeAction('openDiffReviewDrawer'),
+    },
+    {
+      id: 'act-compact-context',
+      group: 'actions',
+      title: isZh ? '立即压缩上下文' : 'Compact Conversation Context',
+      subtitle: isZh ? '整理较早对话历史以释放上下文余量' : 'Summarize older history to reclaim context headroom',
+      keywords: 'compact context summarize memory headroom 压缩 上下文 摘要',
+      run: () => invokeRuntimeAction('runManualCompaction'),
     },
     {
       id: 'act-project',
@@ -174,13 +210,15 @@ export function collectDefaultCommands(
       id: 'act-theme-tofu',
       group: 'actions',
       title: isZh ? '切换主题：豆腐 (Tofu)' : 'Theme: Tofu Paper',
-      keywords: 'theme tofu warm 主题 豆腐',
+      subtitle: themeSubtitle('tofu'),
+      keywords: 'theme tofu warm sepia 主题 豆腐',
       run: () => invokeRuntimeAction('selectTheme', 'tofu'),
     },
     {
       id: 'act-theme-dark',
       group: 'actions',
       title: isZh ? '切换主题：暗色 (Dark)' : 'Theme: Warm Charcoal Dark',
+      subtitle: themeSubtitle('dark'),
       keywords: 'theme dark night 主题 暗色 深色',
       run: () => invokeRuntimeAction('selectTheme', 'dark'),
     },
@@ -188,6 +226,7 @@ export function collectDefaultCommands(
       id: 'act-theme-light',
       group: 'actions',
       title: isZh ? '切换主题：亮色 (Light)' : 'Theme: Editorial Light',
+      subtitle: themeSubtitle('light'),
       keywords: 'theme light day 主题 亮色 浅色',
       run: () => invokeRuntimeAction('selectTheme', 'light'),
     },
@@ -242,7 +281,7 @@ export function collectDefaultCommands(
   }
 
   // Recent conversations currently mounted in the sidebar
-  const convNodes = Array.from(doc.querySelectorAll<HTMLElement>('#convList .conv-item[data-conv-id]')).slice(0, 12);
+  const convNodes = Array.from(doc.querySelectorAll<HTMLElement>('#convList .conv-item[data-conv-id]'));
   for (const node of convNodes) {
     const convId = node.dataset.convId;
     const title = (node.querySelector('.conv-title, .conv-item-title')?.textContent || node.textContent || '').trim();
@@ -258,7 +297,7 @@ export function collectDefaultCommands(
   }
 
   // Project folder tabs currently mounted in the sidebar rail
-  const folderNodes = Array.from(doc.querySelectorAll<HTMLElement>('#folderTabs .folder-tab[data-folder-id]')).slice(0, 16);
+  const folderNodes = Array.from(doc.querySelectorAll<HTMLElement>('#folderTabs .folder-tab[data-folder-id]'));
   for (const node of folderNodes) {
     const name = (node.querySelector('.folder-tab-name')?.textContent || node.getAttribute('title') || '').trim();
     if (!name) continue;
@@ -347,7 +386,25 @@ export function openCommandPalette(ports: CommandPaletteHostPorts = {}): () => v
   activeDialog = dialog;
 
   let query = '';
-  let items = filterCommands(allEntries, query);
+  let activeGroup: 'all' | CommandGroup = 'all';
+  const groupCounts = new Map<CommandGroup, number>();
+  for (const entry of allEntries) {
+    groupCounts.set(entry.group, (groupCounts.get(entry.group) ?? 0) + 1);
+  }
+  const availableGroups: Array<'all' | CommandGroup> = [
+    'all',
+    ...(['actions', 'modes', 'conversations', 'projects', 'settings'] as const)
+      .filter((g) => (groupCounts.get(g) ?? 0) > 0),
+  ];
+
+  const computeItems = (): CommandEntry[] => {
+    const scoped = activeGroup === 'all'
+      ? allEntries
+      : allEntries.filter((entry) => entry.group === activeGroup);
+    return filterCommands(scoped, query);
+  };
+
+  let items = computeItems();
   let activeIndex = 0;
 
   const paint = () => {
@@ -356,15 +413,43 @@ export function openCommandPalette(ports: CommandPaletteHostPorts = {}): () => v
       query,
       items,
       activeIndex,
+      activeGroup,
+      availableGroups,
+      totalCount: allEntries.length,
       lang,
+      onSelectGroup: (group) => {
+        activeGroup = group;
+        items = computeItems();
+        activeIndex = 0;
+        paint();
+        dialog.querySelector<HTMLInputElement>('#commandPaletteInput')?.focus();
+      },
       onQueryInput: (val) => {
         query = val;
-        items = filterCommands(allEntries, query);
+        items = computeItems();
         activeIndex = 0;
         paint();
       },
       onKeyDown: (event) => {
-        if (event.key === 'ArrowDown') {
+        if (event.key === 'Tab' && availableGroups.length > 1) {
+          event.preventDefault();
+          const curIdx = availableGroups.indexOf(activeGroup);
+          const step = event.shiftKey ? -1 : 1;
+          activeGroup = availableGroups[(curIdx + step + availableGroups.length) % availableGroups.length];
+          items = computeItems();
+          activeIndex = 0;
+          paint();
+        } else if (event.key === 'Home' && items.length > 0) {
+          event.preventDefault();
+          activeIndex = 0;
+          paint();
+          dialog.querySelector<HTMLElement>('#cp-opt-0')?.scrollIntoView?.({ block: 'nearest' });
+        } else if (event.key === 'End' && items.length > 0) {
+          event.preventDefault();
+          activeIndex = items.length - 1;
+          paint();
+          dialog.querySelector<HTMLElement>(`#cp-opt-${activeIndex}`)?.scrollIntoView?.({ block: 'nearest' });
+        } else if (event.key === 'ArrowDown') {
           event.preventDefault();
           if (items.length > 0) {
             activeIndex = (activeIndex + 1) % items.length;
@@ -407,7 +492,11 @@ export function openCommandPalette(ports: CommandPaletteHostPorts = {}): () => v
     query,
     items,
     activeIndex,
+    activeGroup,
+    availableGroups,
+    totalCount: allEntries.length,
     lang,
+    onSelectGroup: () => {},
     onQueryInput: () => {},
     onKeyDown: () => {},
     onSelectIndex: () => {},

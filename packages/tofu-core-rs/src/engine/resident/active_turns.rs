@@ -1,10 +1,22 @@
 //! Active turn registry, command round guards, steering, and client-tool waiters.
 
 use super::*;
+use std::sync::Condvar;
 
 /// A planned restart's drain closed attempt admission in this dying process.
 pub const REFUSED_BY_PLANNED_RESTART: &str =
     "this host is quiescing for a planned restart; no new attempt is admitted";
+
+/// One live attempt as a stop observes it ([`ActiveTurnRegistry::live_attempts`]):
+/// which attempt it is, and whether its committed work already sits at a
+/// resumable boundary a successor can continue from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveAttempt {
+    pub task_id: String,
+    pub attempt_id: String,
+    pub status: String,
+    pub at_resumable_boundary: bool,
+}
 
 /// Registration descriptor for a live Turn executing in this resident process.
 #[derive(Clone)]
@@ -46,6 +58,10 @@ struct ActiveTurnEntry {
     guidance_answers: VecDeque<String>,
     client_tool_calls: HashMap<String, Arc<PendingClientTool>>,
     compaction_retry: Option<CompactionRetry>,
+    /// The attempt reported that its committed work is at a resumable boundary:
+    /// a successor resumes it from that checkpoint, so a stop may end while this
+    /// entry is still registered without losing anything (`engine::restart_drain`).
+    at_resumable_boundary: bool,
 }
 
 #[derive(Clone)]
@@ -113,6 +129,10 @@ struct SettledTaskEntry {
 pub struct ActiveTurnRegistry {
     pub(crate) command_stdin: Arc<super::super::tools::command_stdin::CommandStdinRegistry>,
     turns: Mutex<HashMap<String, ActiveTurnEntry>>,
+    /// Signals every change to the live set (admission, settlement, an attempt
+    /// reaching a resumable boundary), so a stop observes quiescence instead of
+    /// polling a wall clock (`engine::restart_drain`).
+    turns_cv: Condvar,
     settled_turns: Mutex<HashMap<String, SettledTaskEntry>>,
     /// A planned restart is draining: new attempt admissions are refused so the
     /// successor process owns them (`engine::restart_drain`).
@@ -232,9 +252,11 @@ impl ActiveTurnRegistry {
                 guidance_answers: VecDeque::new(),
                 client_tool_calls: HashMap::new(),
                 compaction_retry: None,
+                at_resumable_boundary: false,
             },
         );
         drop(guard);
+        self.turns_cv.notify_all();
         self.settled_turns
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -365,6 +387,7 @@ impl ActiveTurnRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(task_id);
+        self.turns_cv.notify_all();
         let Some(entry) = removed else {
             return false;
         };
@@ -914,6 +937,81 @@ impl ActiveTurnRegistry {
 
     pub fn active_count(&self) -> usize {
         self.turns.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// The live set as a stop observes it: every registered attempt, whether its
+    /// committed work is already at a resumable boundary, and which attempt it is.
+    ///
+    /// This is the only state a drain may end on (`engine::restart_drain`): the
+    /// set emptying, or every remaining attempt saying it can be resumed.
+    pub fn live_attempts(&self) -> Vec<LiveAttempt> {
+        self.turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|entry| LiveAttempt {
+                task_id: entry.task_id.clone(),
+                attempt_id: entry.attempt_id.clone(),
+                status: entry.status.clone(),
+                at_resumable_boundary: entry.at_resumable_boundary,
+            })
+            .collect()
+    }
+
+    /// The attempt reports that its committed work sits at a resumable boundary
+    /// (a checkpoint a successor can resume from). Returns whether the report
+    /// reached a live attempt; a late report for an attempt that already settled
+    /// is `false`, never an error, because the settlement is the better news.
+    pub fn mark_resumable_boundary(&self, task_id: &str, attempt_id: &str) -> bool {
+        let marked = {
+            let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            match turns
+                .get_mut(task_id)
+                .filter(|entry| entry.attempt_id == attempt_id)
+            {
+                Some(entry) => {
+                    entry.at_resumable_boundary = true;
+                    true
+                }
+                None => false,
+            }
+        };
+        self.turns_cv.notify_all();
+        marked
+    }
+
+    /// Block until the live set is drained: empty, or every remaining attempt at a
+    /// resumable boundary. Returns what is left, which is what the stop's record
+    /// must name.
+    ///
+    /// No wall clock: the wait ends on the observable state itself, so an attempt
+    /// that runs for minutes is drained instead of killed at a budget's expiry.
+    pub fn wait_until_drained(&self) -> Vec<LiveAttempt> {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let live = Self::project_live_attempts(&turns);
+            if live.is_empty() || live.iter().all(|attempt| attempt.at_resumable_boundary) {
+                return live;
+            }
+            turns = self
+                .turns_cv
+                .wait(turns)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn project_live_attempts(
+        turns: &HashMap<String, ActiveTurnEntry>,
+    ) -> Vec<LiveAttempt> {
+        turns
+            .values()
+            .map(|entry| LiveAttempt {
+                task_id: entry.task_id.clone(),
+                attempt_id: entry.attempt_id.clone(),
+                status: entry.status.clone(),
+                at_resumable_boundary: entry.at_resumable_boundary,
+            })
+            .collect()
     }
 
     pub(in crate::engine) fn begin_compaction_retry(

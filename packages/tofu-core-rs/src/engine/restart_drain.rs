@@ -239,6 +239,10 @@ pub struct RestartDrainReport {
     pub running_at_start: usize,
     /// Attempts that settled on their own inside the budget.
     pub settled_quietly: usize,
+    /// Attempts still registered at the end of the drain whose committed work sits
+    /// at a resumable boundary: the successor resumes them from that checkpoint, so
+    /// they are neither lost nor silently settled. Named by attempt id.
+    pub resumable: Vec<String>,
     /// Attempts still running at the deadline, force-settled with `reason`.
     pub force_settled: usize,
     /// Attempts still registered after the bounded observation window; must be
@@ -264,7 +268,9 @@ impl RestartDrainReport {
     /// observation window: the process is about to exit with work whose fate it
     /// could not observe, and the record must not call that a completed plan.
     pub fn verdict(&self) -> &'static str {
-        if self.still_running > 0 {
+        if !self.resumable.is_empty() && self.force_settled == 0 {
+            "resumable"
+        } else if self.still_running > 0 {
             "incomplete"
         } else {
             match self.stop {
@@ -289,6 +295,7 @@ impl RestartDrainReport {
             "quiesced": self.quiesced,
             "runningAtStart": self.running_at_start,
             "settledQuietly": self.settled_quietly,
+            "resumableAtBoundary": self.resumable,
             "forceSettled": self.force_settled,
             "stillRunning": self.still_running,
             "timedOut": self.timed_out,
@@ -393,6 +400,7 @@ pub fn drain_for_stop_with(
         reason: stop.reason().to_owned(),
         quiesced,
         running_at_start,
+        resumable: Vec::new(),
         settled_quietly: running_at_start.saturating_sub(force_settled + remaining),
         force_settled,
         still_running: remaining,
@@ -686,6 +694,45 @@ mod tests {
     }
 
     /// An attempt that settles inside the budget is drained, not killed.
+    #[test]
+    fn a_live_attempt_at_a_resumable_boundary_is_drained_not_force_settled() {
+        let registry = ActiveTurnRegistry::new();
+        let (cancel, attempt) = spawn_running_attempt(&registry, "task-long-turn");
+        // The Worker attempt reported that its committed work is checkpointed: a
+        // successor resumes it from there, so nothing about this attempt is lost
+        // by letting the restart proceed.
+        assert!(registry.mark_resumable_boundary("task-long-turn", "attempt-task-long-turn"));
+        let budget = DrainBudget::with_max_wait_s(DEFAULT_MAX_WAIT_S)
+            .with_poll_s(0.01)
+            .with_settle_grace_s(1.0);
+        let started = Instant::now();
+        let report = drain_for_planned_restart(&registry, budget);
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            report.force_settled, 0,
+            "an attempt reached a resumable boundary, so the drain has nothing to \
+             force-settle: {report:?}"
+        );
+        assert!(
+            !cancel.is_cancelled(),
+            "the drain killed a Worker attempt whose work was already resumable"
+        );
+        assert!(
+            elapsed < Duration::from_secs_f64(DEFAULT_MAX_WAIT_S),
+            "the drain ended on the wall-clock budget ({elapsed:?}), not on the \
+             observable quiescent state"
+        );
+        assert_eq!(
+            report.resumable,
+            vec!["attempt-task-long-turn".to_owned()],
+            "the record names the attempt the successor must resume: {report:?}"
+        );
+        assert_eq!(report.verdict(), "resumable", "{report:?}");
+        drop(attempt);
+    }
+
+    /// An attempt that settles inside the budget is not force-settled.
     #[test]
     fn an_attempt_that_settles_inside_the_budget_is_not_force_settled() {
         let registry = ActiveTurnRegistry::new();

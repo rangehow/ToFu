@@ -460,9 +460,69 @@ mod tests {
                 "",
             )
             .unwrap();
-        assert!(archive.get("https://example.test/old").is_some());
+        archive
+            .record(
+                "https://example.test/new",
+                "https://example.test/new",
+                "new",
+                "",
+                "newer evidence body",
+                "",
+                "",
+                "search",
+                "",
+            )
+            .unwrap();
+        // Deterministically stamp `old` as older than `new` without sleeping.
+        let old_key = EvidenceArchive::key("https://example.test/old");
+        let new_key = EvidenceArchive::key("https://example.test/new");
+        let old_meta_path = archive.meta_dir().join(format!("{old_key}.json"));
+        let new_meta_path = archive.meta_dir().join(format!("{new_key}.json"));
+        let mut old_meta: ArchivedMeta =
+            serde_json::from_slice(&fs::read(&old_meta_path).unwrap()).unwrap();
+        let mut new_meta: ArchivedMeta =
+            serde_json::from_slice(&fs::read(&new_meta_path).unwrap()).unwrap();
+        old_meta.fetched_at = 1_000;
+        new_meta.fetched_at = 2_000;
+        fs::write(&old_meta_path, serde_json::to_vec(&old_meta).unwrap()).unwrap();
+        fs::write(&new_meta_path, serde_json::to_vec(&new_meta).unwrap()).unwrap();
+
+        let new_entry_bytes = fs::metadata(&new_meta_path).unwrap().len()
+            + fs::metadata(archive.body_dir().join(format!("{new_key}.txt")))
+                .unwrap()
+                .len();
+        archive.prune_to(new_entry_bytes);
+        assert!(
+            archive.get("https://example.test/old").is_none(),
+            "oldest entry must be evicted when total exceeds budget"
+        );
+        assert!(
+            !old_meta_path.exists() && !archive.body_dir().join(format!("{old_key}.txt")).exists(),
+            "evicted entry files must be removed from disk"
+        );
+        let surviving = archive
+            .get("https://example.test/new")
+            .expect("newest entry must survive budget sized for it");
+        assert_eq!(surviving.text, "newer evidence body");
+        assert_eq!(surviving.meta.title, "new");
+
+        // Tampering with body bytes breaks SHA-256 integrity and refuses reads.
+        fs::write(
+            archive.body_dir().join(format!("{new_key}.txt")),
+            "tampered body",
+        )
+        .unwrap();
+        assert!(
+            archive.get("https://example.test/new").is_none(),
+            "corrupted body hash must refuse archive read"
+        );
+        assert!(
+            archive.search("newer evidence", 4).is_empty(),
+            "corrupted body hash must refuse archive search"
+        );
+
         archive.prune_to(1);
-        assert!(archive.get("https://example.test/old").is_none());
+        assert!(!new_meta_path.exists());
         fs::remove_dir_all(root).unwrap();
     }
 

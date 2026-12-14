@@ -185,7 +185,11 @@ mod owned_image_wire_tests {
                 ]}],
                 "base_url":"http://127.0.0.1:1/v1","api_key":"local-key",
             });
-            assert!(wire::prepare_request_json(&raw).is_err(), "{protocol:?}");
+            let raw_err = wire::prepare_request_json(&raw).unwrap_err();
+            assert!(
+                raw_err.to_string().contains("image") || raw_err.to_string().contains("media"),
+                "{protocol:?}: unexpected wire image refusal: {raw_err}"
+            );
         }
     }
 }
@@ -241,10 +245,25 @@ mod owned_video_wire_tests {
             ])
         );
         options.protocol = Protocol::OpenAi;
-        assert!(prepare(&request, &options).is_err());
+        let wrong_proto_err = prepare(&request, &options)
+            .err()
+            .expect("non-Gemini protocol must refuse video attachment");
+        assert!(
+            wrong_proto_err.to_string().contains("video")
+                || wrong_proto_err.to_string().contains("Gemini"),
+            "unexpected non-Gemini video refusal: {wrong_proto_err}"
+        );
         request.messages = restored.into_iter().map(std::sync::Arc::new).collect();
         options.protocol = Protocol::Gemini;
-        assert!(prepare(&request, &options).is_err());
+        let unresolved_err = prepare(&request, &options)
+            .err()
+            .expect("unresolved video reference must be refused");
+        assert!(
+            unresolved_err.to_string().contains("video")
+                || unresolved_err.to_string().contains("resolved")
+                || unresolved_err.to_string().contains("owner"),
+            "unexpected unresolved video ref refusal: {unresolved_err}"
+        );
     }
 }
 

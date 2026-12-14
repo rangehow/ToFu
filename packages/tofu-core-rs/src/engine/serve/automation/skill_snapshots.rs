@@ -60,7 +60,7 @@ pub(super) fn open_artifacts(data_root: &std::path::Path) -> Result<SkillArtifac
     .map_err(|_| "The owned automation skill artifact store is unavailable".into())
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Revision {
     pub(super) skill_id: String,
@@ -201,11 +201,26 @@ mod tests {
             "snapshot":{"steps":[{"id":"check","action":CHECK}]},
             "steps":{"check":{"status":"succeeded","output":{"snapshotId":snapshot,"revisions":revisions}}},
         });
-        assert!(find_revisions(7, "writing", &run, &snapshot, CHECK).is_ok());
-        assert!(find_revisions(8, "writing", &run, &snapshot, CHECK).is_err());
-        assert!(find_revisions(7, "other", &run, &snapshot, CHECK).is_err());
-        assert!(find_revisions(7, "writing", &run, &snapshot, ACTIVATE).is_err());
+        let found = find_revisions(7, "writing", &run, &snapshot, CHECK)
+            .expect("exact owner, tenant, action, and digest must succeed");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].skill_id, "guide");
+        assert_eq!(
+            find_revisions(8, "writing", &run, &snapshot, CHECK).unwrap_err(),
+            "The stored skill snapshot content no longer matches its identity"
+        );
+        assert_eq!(
+            find_revisions(7, "other", &run, &snapshot, CHECK).unwrap_err(),
+            "The stored skill snapshot content no longer matches its identity"
+        );
+        assert_eq!(
+            find_revisions(7, "writing", &run, &snapshot, ACTIVATE).unwrap_err(),
+            "The requested skill snapshot is unavailable in this run"
+        );
         run["steps"]["check"]["output"]["revisions"][0]["version"] = json!("2");
-        assert!(find_revisions(7, "writing", &run, &snapshot, CHECK).is_err());
+        assert_eq!(
+            find_revisions(7, "writing", &run, &snapshot, CHECK).unwrap_err(),
+            "The stored skill snapshot content no longer matches its identity"
+        );
     }
 }

@@ -1865,10 +1865,12 @@ mod tests {
 
     #[test]
     fn unified_execute_rejects_duplicate_keys_and_classifies_program() {
-        assert!(normalize_unified_execute_payload(
-            &json!({"input": "{\"calls\":[],\"calls\":[]}"})
-        )
-        .is_err());
+        let dup_err = normalize_unified_execute_payload(&json!({
+            "input": "{\"calls\":[],\"calls\":[]}"
+        }))
+        .unwrap_err();
+        assert_eq!(dup_err.error_type, "ValueError");
+        assert_eq!(dup_err.message, "invalid JSON batch");
         let prog = normalize_unified_execute_payload(&json!({"input": "return 1 + 2;"})).unwrap();
         assert_eq!(prog["program"], "return 1 + 2;");
         let batch = normalize_unified_execute_payload(&json!({

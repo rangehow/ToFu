@@ -2226,6 +2226,18 @@ pub(super) fn tool_run_command_with_background(
     );
     let package_registry = classify_package_registry_command(&rewritten_command, &extra_env, &cwd);
 
+    let background = match background
+        .map(|delivery| delivery.prepare(&rewritten_command))
+        .transpose()
+    {
+        Ok(start) => start,
+        Err(error) => {
+            return ToolRun::RefusedBeforeEntry {
+                reason: format!("Cannot prepare durable background command: {error}"),
+            }
+        }
+    };
+
     // 4. Lightweight OS-level kernel sandbox (Linux Landlock / macOS Seatbelt).
     let mut sandbox_writable: Vec<PathBuf> = extra_writable_roots.to_vec();
     if let Some(tmpdir) = extra_env.get("TMPDIR").filter(|s| !s.is_empty()) {
@@ -2236,6 +2248,13 @@ pub(super) fn tool_run_command_with_background(
     }
     if cwd != workspace_root {
         sandbox_writable.push(cwd.clone());
+    }
+    // Grant write access strictly to this command's private `0o700` background record
+    // directory so the supervisor shell can write `stdout.log`, `stderr.log`, `exit_code`,
+    // `stop_ready`, and `stop_requested` even when `data_root` is outside `workspace_root`.
+    #[cfg(target_os = "linux")]
+    if let Some(ref prepared) = background {
+        sandbox_writable.push(prepared.record_dir().to_path_buf());
     }
     let sandbox_policy = SandboxPolicy::for_workspace(workspace_root, sandbox_writable);
     let prepared_sandbox = PreparedSandbox::prepare(&sandbox_policy);
@@ -2251,17 +2270,6 @@ pub(super) fn tool_run_command_with_background(
         registry,
     };
 
-    let background = match background
-        .map(|delivery| delivery.prepare(&spec.command))
-        .transpose()
-    {
-        Ok(start) => start,
-        Err(error) => {
-            return ToolRun::RefusedBeforeEntry {
-                reason: format!("Cannot prepare durable background command: {error}"),
-            }
-        }
-    };
     let directly_backgrounded = background.is_some();
     let outcome = execute_shell(
         &spec,

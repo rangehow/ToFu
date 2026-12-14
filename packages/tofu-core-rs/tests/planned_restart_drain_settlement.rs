@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use tofu_core_rs::engine::abort::{post_loop_stop, stop_verdict, PLANNED_RESTART};
 use tofu_core_rs::engine::cancel::CancelToken;
 use tofu_core_rs::engine::resident::{ActiveTurnRegistration, ActiveTurnRegistry};
-use tofu_core_rs::engine::restart_drain::{drain_for_planned_restart, DrainBudget};
+use tofu_core_rs::engine::restart_drain::{drain_for_planned_restart, force_settle_for_stop};
 use tofu_core_rs::engine::stop_attribution::{RestartLookup, StopAttribution};
 
 fn registration(task: &str, cancel: &CancelToken) -> ActiveTurnRegistration {
@@ -76,28 +76,38 @@ fn spawn_running_attempt(
     (cancel, handle)
 }
 
-/// (a) the restart completes inside its timeout budget, (b) the in-flight
-/// attempt's settlement reason names the planned restart, (c) no attempt is
-/// left running or unknown afterwards.
+/// (a) the drain ends on the observable state — an attempt that reported a
+/// resumable boundary — instead of waiting out a clock, (b) the in-flight
+/// attempt's settlement reason names the planned restart, (c) no attempt is left
+/// running or unknown afterwards, and the record names the attempt it settled.
 #[test]
 fn a_planned_restart_names_itself_in_the_settlement_of_an_in_flight_attempt() {
     let registry = ActiveTurnRegistry::new();
     let (cancel, attempt) = spawn_running_attempt(&registry, "task-in-flight");
     assert_eq!(registry.active_count(), 1);
+    // The Worker attempt committed its latest step: a successor resumes it from
+    // there, which is the state the drain may end on.
+    assert!(registry.mark_resumable_boundary("task-in-flight", "attempt-task-in-flight"));
 
-    let budget = DrainBudget::with_max_wait_s(0.2)
-        .with_poll_s(0.01)
-        .with_settle_grace_s(1.0);
     let started = Instant::now();
-    let report = drain_for_planned_restart(&registry, budget);
+    let report = drain_for_planned_restart(&registry);
     let elapsed = started.elapsed();
 
-    // (a) bounded: a restart never hangs on the drain.
+    // (a) the drain ended on the reported boundary, not on a wall clock.
     assert!(
-        elapsed <= budget.total() + Duration::from_millis(500),
-        "drain took {elapsed:?} against budget {:?}",
-        budget.total()
+        elapsed < Duration::from_millis(500),
+        "the drain waited {elapsed:?}: it must end on the state, not on a budget"
     );
+    assert_eq!(
+        report.resumable,
+        vec!["attempt-task-in-flight".to_owned()],
+        "{report:?}"
+    );
+    assert_eq!(report.force_settled, 0, "{report:?}");
+    assert_eq!(report.verdict(), "resumable", "{report:?}");
+
+    // The process is about to exit, so the stop settles what is left — by name.
+    let report = force_settle_for_stop(&registry, report);
 
     // (b) the settlement names the planned restart.
     let settled_reason = attempt.join().unwrap();
@@ -110,19 +120,33 @@ fn a_planned_restart_names_itself_in_the_settlement_of_an_in_flight_attempt() {
     assert_eq!(settlement["status"], json!("interrupted"));
     assert_eq!(settlement["finishReason"], json!("aborted"));
 
-    // (c) nothing is left running or unknown, and the forced loss is counted.
+    // (c) nothing is left running or unknown, and the settled work is named.
     assert_eq!(registry.active_count(), 0);
     assert_eq!(report.still_running, 0, "{report:?}");
     assert_eq!(report.running_at_start, 1, "{report:?}");
+    assert_eq!(
+        report.force_settled_attempts,
+        vec!["attempt-task-in-flight".to_owned()],
+        "{report:?}"
+    );
     assert_eq!(report.force_settled, 1, "{report:?}");
+    assert!(
+        report.checkpoint_preserved,
+        "the attempt's committed work is the checkpoint the successor resumes: {report:?}"
+    );
     assert!(report.quiesced, "{report:?}");
-    assert!(report.timed_out, "{report:?}");
 
-    // The restart record a successor reads names the plan, not `crash`.
+    // The restart record a successor reads names the plan, not `crash`, and names
+    // the attempt it settled.
     let durable = registry.last_drain_report().expect("drain recorded");
-    assert_eq!(durable["verdict"], json!("planned"));
+    assert_eq!(durable["verdict"], json!("forced"));
     assert_eq!(durable["cause"], json!("planned_restart"));
+    assert_eq!(
+        durable["forceSettledAttempts"],
+        json!(["attempt-task-in-flight"])
+    );
     assert_eq!(durable["forceSettled"], json!(1));
+    assert_eq!(durable["checkpointPreserved"], json!(true));
     assert_eq!(durable["stillRunning"], json!(0));
 }
 

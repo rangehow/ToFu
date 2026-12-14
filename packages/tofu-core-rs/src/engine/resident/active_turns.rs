@@ -993,16 +993,29 @@ impl ActiveTurnRegistry {
             if live.is_empty() || live.iter().all(|attempt| attempt.at_resumable_boundary) {
                 return live;
             }
-            turns = self
-                .turns_cv
-                .wait(turns)
-                .unwrap_or_else(|e| e.into_inner());
+            turns = self.turns_cv.wait(turns).unwrap_or_else(|e| e.into_inner());
         }
     }
 
-    fn project_live_attempts(
-        turns: &HashMap<String, ActiveTurnEntry>,
-    ) -> Vec<LiveAttempt> {
+    /// Wait until every attempt has unregistered: the state a stop reaches after
+    /// it settled the attempts it could not drain ([`wait_until_drained`] ends on a
+    /// weaker condition, because a resumable attempt may stay registered while the
+    /// process exits).
+    ///
+    /// This is the unwinding wait, not a budget: the cancelled loops drop their
+    /// registration guards at their next yield point, and the supervisor's own
+    /// escalation (the manager's grace, then SIGKILL —
+    /// `packages/tofu-manager/src/child.rs`) owns the pathological case where a
+    /// loop never yields at all.
+    pub fn wait_until_empty(&self) -> usize {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        while !turns.is_empty() {
+            turns = self.turns_cv.wait(turns).unwrap_or_else(|e| e.into_inner());
+        }
+        0
+    }
+
+    fn project_live_attempts(turns: &HashMap<String, ActiveTurnEntry>) -> Vec<LiveAttempt> {
         turns
             .values()
             .map(|entry| LiveAttempt {

@@ -218,8 +218,21 @@ pub const DEFAULT_WAL_FLUSH_INTERVAL: std::time::Duration = std::time::Duration:
 /// the packer never blocks on adoption and rotation-time backlog stays
 /// near zero. The engine's three-phase lane semantics are pinned by
 /// `engine::tests::prepared_adoption_*`; this loop is plumbing only.
+#[cfg(test)]
 pub(crate) fn run_pack_adoption_driver(
     database: Arc<Mutex<AuthorityDatabase>>,
+    stopping: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let blocks = match crate::authority_admission::lock_authority_notifying(&database) {
+        Ok(guard) => guard.block_store_shared(),
+        Err(_) => return,
+    };
+    run_pack_adoption_driver_with_blocks(database, blocks, stopping);
+}
+
+fn run_pack_adoption_driver_with_blocks(
+    database: Arc<Mutex<AuthorityDatabase>>,
+    blocks: Arc<crate::block::BlockStore>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
 ) {
     use std::sync::atomic::Ordering;
@@ -227,16 +240,8 @@ pub(crate) fn run_pack_adoption_driver(
     let mut hot_sample = crate::fsync_stats::foreground_hotness_sampler();
     while !stopping.load(Ordering::Acquire) {
         if crate::fsync_stats::defer_background_work(&mut hot_sample) {
-            let backlog = crate::authority_admission::lock_authority_notifying(&database)
-                .ok()
-                .and_then(|guard| {
-                    guard.writer_engine().ok().and_then(|engine| {
-                        engine
-                            .block_store()
-                            .unpublished_background_segment_ids()
-                            .ok()
-                    })
-                })
+            let backlog = blocks
+                .unpublished_background_segment_ids()
                 .map_or(0, |ids| ids.len());
             if backlog < 2 {
                 if !stopping.load(Ordering::Acquire) {
@@ -245,6 +250,10 @@ pub(crate) fn run_pack_adoption_driver(
                 continue;
             }
         }
+        // Capture the pack revision BEFORE probing under the authority lock so
+        // any completion or publication-lane release occurring after the probe
+        // advances the revision and prevents a lost wakeup.
+        let observed = blocks.background_pack_revision();
         let mut prepared = {
             let mut guard = match crate::authority_admission::lock_authority_notifying(&database) {
                 Ok(guard) => guard,
@@ -258,7 +267,8 @@ pub(crate) fn run_pack_adoption_driver(
                     drop(_hold);
                     drop(guard);
                     if !stopping.load(Ordering::Acquire) {
-                        std::thread::park_timeout(std::time::Duration::from_millis(25));
+                        let _ =
+                            blocks.wait_for_background_pack_change_until_stop(observed, &stopping);
                     }
                     continue;
                 }
@@ -319,7 +329,11 @@ pub(crate) fn run_rotation_driver(
     use std::sync::atomic::Ordering;
     crate::fsync_stats::set_current_component(crate::fsync_stats::COMPONENT_ROTATION_DRIVER);
     while !stopping.load(Ordering::Acquire) {
-        let prepared = {
+        // Capture generation BEFORE acquiring the authority lock so any signal
+        // emitted during or after `take_prepared_rotation()` cannot be missed
+        // before parking.
+        let since = rotation_barrier.generation();
+        let (prepared, pending_busy) = {
             // Blocking acquisition: a try_lock poll starves under writer
             // convoys (freshly arriving writers always beat the sleeping
             // driver), allowing the durable backlog to grow without catchup.
@@ -360,19 +374,37 @@ pub(crate) fn run_rotation_driver(
                     };
                 drop(waiting_after_prestage);
                 let _hold = crate::authority_watch::AuthorityHoldTimer::start("rotation.prepare");
-                guard.take_prepared_rotation_with_prestaged(prestaged)
+                let taken = guard.take_prepared_rotation_with_prestaged(prestaged);
+                let busy = guard.rotation_work_pending();
+                (taken, busy)
             } else {
                 let _hold = crate::authority_watch::AuthorityHoldTimer::start("rotation.prepare");
-                guard.take_prepared_rotation()
+                let taken = guard.take_prepared_rotation();
+                let busy = guard.rotation_work_pending();
+                (taken, busy)
             }
         };
-        let Ok(Some(work)) = prepared else {
-            // Event-driven start: prepare sites signal this barrier, so the
-            // bounded park is only the liveness fallback (a missed signal
-            // costs one slice, never correctness — the probe is re-taken).
-            let since = rotation_barrier.generation();
-            rotation_barrier.park(since, std::time::Duration::from_millis(10));
-            continue;
+        let work = match prepared {
+            Ok(Some(work)) => work,
+            Ok(None) => {
+                if !stopping.load(Ordering::Acquire) {
+                    if pending_busy {
+                        // Active rotation waiting on a busy publication lane or
+                        // retired-WAL drain: wake on barrier signal or bounded retry.
+                        rotation_barrier.park(since, std::time::Duration::from_millis(10));
+                    } else {
+                        // Completely idle: pure event-driven wait with zero polling wakeups.
+                        rotation_barrier.wait(since);
+                    }
+                }
+                continue;
+            }
+            Err(_) => {
+                if !stopping.load(Ordering::Acquire) {
+                    rotation_barrier.park(since, std::time::Duration::from_millis(250));
+                }
+                continue;
+            }
         };
         let (prepared, outcome) = match work {
             crate::engine::RotationWork::Fresh(prepared) => {
@@ -533,19 +565,30 @@ impl RotationDriver {
 /// Thread owner for [`run_pack_adoption_driver`].
 pub(crate) struct PackAdoptionDriver {
     stopping: Arc<std::sync::atomic::AtomicBool>,
+    blocks: Arc<crate::block::BlockStore>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl PackAdoptionDriver {
     pub(crate) fn start(database: Arc<Mutex<AuthorityDatabase>>) -> io::Result<Self> {
+        let blocks = {
+            let guard = database
+                .lock()
+                .map_err(|_| io::Error::other("authority mutex poisoned"))?;
+            guard.block_store_shared()
+        };
         let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_stopping = Arc::clone(&stopping);
+        let worker_blocks = Arc::clone(&blocks);
         let worker = std::thread::Builder::new()
             .name("tofu-db-pack-adopt".to_owned())
             .stack_size(512 * 1024)
-            .spawn(move || run_pack_adoption_driver(database, worker_stopping))?;
+            .spawn(move || {
+                run_pack_adoption_driver_with_blocks(database, worker_blocks, worker_stopping)
+            })?;
         Ok(Self {
             stopping,
+            blocks,
             worker: Mutex::new(Some(worker)),
         })
     }
@@ -553,6 +596,7 @@ impl PackAdoptionDriver {
     pub(crate) fn signal_stop(&self) {
         self.stopping
             .store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.blocks.wake_background_packer();
         if let Ok(guard) = self.worker.lock() {
             if let Some(worker) = guard.as_ref() {
                 worker.thread().unpark();

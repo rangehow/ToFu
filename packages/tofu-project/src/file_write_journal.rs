@@ -120,9 +120,27 @@ impl<'a> Replacement<'a> {
     }
 }
 
+pub(super) struct HistoryLock(File);
+
+impl HistoryLock {
+    fn as_file_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+impl Drop for HistoryLock {
+    fn drop(&mut self) {
+        // A concurrently forked child process can retain a duplicate reference
+        // to the same open file description until execve closes CLOEXEC fds.
+        // Explicitly unlock the flock before closing so subsequent observers
+        // and undo opens never observe a phantom `writer_active` / EAGAIN.
+        let _ = flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
 pub struct LockedReplacement<'a> {
     replacement: Replacement<'a>,
-    lock: File,
+    lock: HistoryLock,
     intents: File,
     records: File,
     intent_name: String,
@@ -161,7 +179,8 @@ impl LockedReplacement<'_> {
     pub fn commit(mut self) -> io::Result<()> {
         let write = &self.replacement;
         let mut lock_state = Vec::new();
-        (&mut self.lock)
+        self.lock
+            .as_file_mut()
             .take(1 << 16)
             .read_to_end(&mut lock_state)?;
         let lock_state = serde_json::from_slice(&lock_state).unwrap_or(Value::Null);
@@ -172,9 +191,9 @@ impl LockedReplacement<'_> {
             &lock_state,
             i64::try_from(now.as_nanos()).map_err(io::Error::other)?,
         );
-        self.lock.seek(SeekFrom::Start(0))?;
-        self.lock.set_len(0)?;
-        serde_json::to_writer(&mut self.lock, &next["state"])?;
+        self.lock.as_file_mut().seek(SeekFrom::Start(0))?;
+        self.lock.as_file_mut().set_len(0)?;
+        serde_json::to_writer(self.lock.as_file_mut(), &next["state"])?;
         let key = next["key"]
             .as_str()
             .ok_or_else(|| invalid("Invalid project journal key"))?;
@@ -337,7 +356,7 @@ pub(super) fn lock_history_path(
     workspace: &str,
     path: &str,
     create: bool,
-) -> io::Result<(File, File)> {
+) -> io::Result<(File, HistoryLock)> {
     let session = history_session(data_root, workspace, create)?;
     let locks = history_directory(&session, "file-locks", create)?;
     let name = format!("{:x}.lock", Sha256::digest(path.as_bytes()));
@@ -366,7 +385,7 @@ pub(super) fn lock_history_path(
             FlockOperation::NonBlockingLockExclusive
         },
     )?;
-    Ok((session, lock))
+    Ok((session, HistoryLock(lock)))
 }
 
 pub(super) fn history_session(data_root: &Path, workspace: &str, create: bool) -> io::Result<File> {
@@ -430,4 +449,179 @@ pub(super) fn publish_json(
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tempdir_guard::TempDirGuard;
+
+    fn sample_replacement<'a>(
+        change_id: &'a str,
+        root: &'a str,
+        path: &'a str,
+        previous: Option<&'a [u8]>,
+        content: &'a [u8],
+    ) -> Replacement<'a> {
+        Replacement {
+            change_id,
+            root,
+            root_identity: [42, 99],
+            path,
+            conversation: "conv-1",
+            task: "task-1",
+            previous,
+            content,
+        }
+    }
+
+    #[test]
+    fn replacement_lock_prepare_commit_and_observe_retained_publication_roundtrip() {
+        let dir = TempDirGuard::new("write-journal-").unwrap();
+        let data_root = dir.path();
+        let cid = "0123456789abcdef0123456789abcdef";
+        let rep = sample_replacement(cid, "/repo/ws", "src/lib.rs", Some(b"old"), b"new");
+        let reference = rep.reference();
+
+        // Before locking/committing, publication evidence is missing
+        assert_eq!(
+            observe_retained_publication(data_root, "conv-1", &reference),
+            ("unknown", "missing_evidence")
+        );
+
+        let locked = rep.lock(data_root).unwrap();
+        locked
+            .prepare(&format!(".tofu_atomic_{cid}"), [1, 2])
+            .unwrap();
+
+        // While writer holds the exclusive path lock, observer reports writer_active
+        assert_eq!(
+            observe_retained_publication(data_root, "conv-1", &reference),
+            ("unknown", "writer_active")
+        );
+
+        // Committing writes immutable record and removes intent
+        locked.commit().unwrap();
+        assert_eq!(
+            observe_retained_publication(data_root, "conv-1", &reference),
+            ("file_published", "undo_committed")
+        );
+
+        // Re-locking same change_id is refused as already committed
+        let dup_err = match rep.lock(data_root) {
+            Ok(_) => panic!("duplicate change_id must be refused"),
+            Err(err) => err,
+        };
+        assert_eq!(dup_err.kind(), io::ErrorKind::InvalidData);
+        assert!(dup_err
+            .to_string()
+            .contains("already has a committed record"));
+
+        // Tampered digest in reference produces evidence_conflict
+        let mut tampered = reference.clone();
+        tampered["postDigest"] = json!("0".repeat(64));
+        assert_eq!(
+            observe_retained_publication(data_root, "conv-1", &tampered),
+            ("unknown", "evidence_conflict")
+        );
+    }
+
+    #[test]
+    fn unpublished_creation_archiving_and_validation_boundaries_enforced() {
+        let dir = TempDirGuard::new("write-journal-unpub-").unwrap();
+        let data_root = dir.path();
+        let cid = "abcdef0123456789abcdef0123456789";
+
+        // Creation (previous = None) archived as unpublished
+        let create = sample_replacement(cid, "/repo/ws", "src/new.rs", None, b"hello");
+        let reference = create.reference();
+        let locked = create.lock(data_root).unwrap();
+        locked
+            .prepare(&format!(".tofu_atomic_{cid}"), [7, 8])
+            .unwrap();
+        locked.archive_unpublished_creation().unwrap();
+        drop(locked);
+
+        assert_eq!(
+            observe_retained_publication(data_root, "conv-1", &reference),
+            ("file_not_published", "prepared_file_unpublished")
+        );
+
+        // Re-locking an already-refused creation fails closed
+        let retry_err = match create.lock(data_root) {
+            Ok(_) => panic!("archived creation must refuse re-lock"),
+            Err(err) => err,
+        };
+        assert_eq!(retry_err.kind(), io::ErrorKind::InvalidData);
+        assert!(retry_err.to_string().contains("already refused"));
+
+        // Invalid change_id, oversized image, and unresolved path intent are rejected
+        let bad_id = sample_replacement("not-hex", "/repo/ws", "src/x.rs", None, b"a");
+        assert_eq!(
+            bad_id.lock(data_root).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let huge = vec![b'x'; MAX_IMAGE_BYTES + 1];
+        let oversized = sample_replacement(
+            "11111111111111111111111111111111",
+            "/repo/ws",
+            "src/big.rs",
+            None,
+            &huge,
+        );
+        assert_eq!(
+            oversized.lock(data_root).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Archiving a replacement (previous = Some) fails closed
+        let cid2 = "22222222222222222222222222222222";
+        let modify = sample_replacement(cid2, "/repo/ws", "src/mod.rs", Some(b"a"), b"b");
+        let locked_mod = modify.lock(data_root).unwrap();
+        locked_mod
+            .prepare(&format!(".tofu_atomic_{cid2}"), [9, 10])
+            .unwrap();
+        let arch_err = locked_mod
+            .archive_unpublished_creation()
+            .expect_err("modify replacement cannot archive as unpublished creation");
+        assert_eq!(arch_err.kind(), io::ErrorKind::InvalidData);
+        drop(locked_mod);
+
+        // A second change on the same path while the first intent is unresolved is refused
+        let cid3 = "33333333333333333333333333333333";
+        let competing = sample_replacement(cid3, "/repo/ws", "src/mod.rs", Some(b"a"), b"c");
+        let conflict = competing
+            .lock(data_root)
+            .err()
+            .expect("unresolved intent must block");
+        assert_eq!(conflict.kind(), io::ErrorKind::InvalidData);
+        assert!(conflict.to_string().contains("unresolved write intent"));
+    }
+
+    #[test]
+    fn history_lock_explicitly_unlocks_on_drop_even_when_inherited_fd_remains_open() {
+        let dir = TempDirGuard::new("write-journal-unlock-").unwrap();
+        let data_root = dir.path();
+        let cid = "44444444444444444444444444444444";
+        let rep = sample_replacement(cid, "/repo/ws", "src/fork.rs", Some(b"v1"), b"v2");
+        let reference = rep.reference();
+
+        let locked = rep.lock(data_root).unwrap();
+        // Simulate a concurrently forked child process inheriting a duplicate
+        // descriptor to the same open file description prior to execve.
+        let inherited = locked.lock.0.try_clone().unwrap();
+        locked
+            .prepare(&format!(".tofu_atomic_{cid}"), [11, 12])
+            .unwrap();
+        locked.commit().unwrap();
+
+        // Even while the inherited duplicate fd is still open, explicit flock
+        // unlock on Drop guarantees observers immediately see the committed write.
+        assert_eq!(
+            observe_retained_publication(data_root, "conv-1", &reference),
+            ("file_published", "undo_committed")
+        );
+        drop(inherited);
+    }
 }

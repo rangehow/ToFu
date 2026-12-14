@@ -127,9 +127,15 @@ impl ServeContext {
             },
             temperature: None,
             tools: None,
-            // Background L2/L3 JSON sealing never enables reasoning/thinking.
+            // Background L2/L3 JSON sealing never enables reasoning/thinking and
+            // uses an isolated compaction lineage so it never thrashes the main
+            // conversation's KV prompt-cache affinity.
             reasoning: None,
-            lineage: provider.lineage.clone(),
+            lineage: if provider.lineage.is_empty() {
+                String::new()
+            } else {
+                format!("{}:compaction", provider.lineage)
+            },
             working_dir: provider.working_dir.clone(),
             trace_id: format!("{trace_id}-ledger-compaction"),
             sleep_fn: None,
@@ -142,17 +148,11 @@ impl ServeContext {
         let usage_task = trace_id.to_owned();
         let summarizer = ProviderCompactionSummarizer::new(summary_provider, summary_model)
             .with_usage_hook(Arc::new(move |used_model, usage| {
-                let prompt = usage
-                    .get("prompt_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let completion = usage
-                    .get("completion_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
+                let counts = super::super::cost::extract_usage_counts(usage);
+                let cost_usd = super::super::cost::estimate_raw_usage_cost_usd(used_model, usage);
                 let ts_ms = now_unix_ms();
-                // Persist background compaction spend durably so cost telemetry
-                // accounts for L2/L3 archival calls instead of only logging stderr.
+                // Persist background compaction spend durably with full cache-token
+                // and USD cost accounting via the unified pricing authority.
                 let record_key = format!("u{owner}:{usage_conv}:{ts_ms}");
                 let put_payload = json!({
                     "namespace": "compaction_usage_v1",
@@ -162,8 +162,12 @@ impl ServeContext {
                         "conversationId": usage_conv,
                         "taskId": usage_task,
                         "model": used_model,
-                        "promptTokens": prompt,
-                        "completionTokens": completion,
+                        "promptTokens": counts.input_tokens,
+                        "completionTokens": counts.output_tokens,
+                        "cacheReadTokens": counts.cache_read_tokens,
+                        "cacheWriteTokens": counts.cache_write_tokens,
+                        "thinkingTokens": counts.thinking_tokens,
+                        "costUsd": cost_usd,
                         "recordedAtMs": ts_ms,
                     },
                 });
@@ -977,6 +981,14 @@ pub(super) fn build_provider_with_context_window(
                 wire_extras.insert(key.to_owned(), val.clone());
             }
         }
+    }
+    if attempt_config
+        .get("cacheExtendedTtl")
+        .or_else(|| attempt_config.get("extended_cache_ttl"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        wire_extras.insert("_extended_cache_ttl".to_owned(), Value::Bool(true));
     }
     let wire_extras = (!wire_extras.is_empty()).then_some(wire_extras);
 

@@ -1288,7 +1288,16 @@ mod tests {
                 }
             }
         });
-        assert!(pub_require_publishable(&ws, "t-1").is_ok());
-        assert!(pub_require_publishable(&ws, "t-2").is_err());
+        pub_require_publishable(&ws, "t-1").expect("matching completed delivery is publishable");
+        let err = pub_require_publishable(&ws, "t-2")
+            .expect_err("mismatched executor task id must be refused");
+        assert!(
+            matches!(
+                err,
+                ProjectError::PublicationRefused { ref reason, .. }
+                    if reason.contains("t-1") && reason.contains("t-2")
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }

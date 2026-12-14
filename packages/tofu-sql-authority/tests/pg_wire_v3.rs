@@ -803,7 +803,7 @@ fn pg_wire_tls_upgrade_and_sslmode_verification() {
 fn pg_wire_parameterized_types_sqlstate_mapping_and_tx_recovery() {
     let handler: QueryHandler = Arc::new(|sql, params, tx| {
         let upper = sql.trim().to_ascii_uppercase();
-        if upper == "BEGIN" {
+        if upper == "BEGIN" || upper.starts_with("BEGIN ") || upper.starts_with("BEGIN;") {
             *tx = b'T';
             return MockReply::ok_tag("BEGIN");
         }
@@ -1001,6 +1001,29 @@ fn sql_dialect_translator_and_schema_postgres_rendering() {
         translate_sql_for_postgres("SELECT datetime('now'), strftime('%s', 'now')"),
         "SELECT CURRENT_TIMESTAMP, EXTRACT(EPOCH FROM NOW())::BIGINT"
     );
+    assert_eq!(
+        translate_sql_for_postgres("SELECT CAST(raw AS BLOB), json_extract(arr, '$[2]'), json_valid(doc), json_type(doc) FROM t WHERE path GLOB ?"),
+        "SELECT convert_to(CAST(raw AS TEXT), 'UTF8'), ((arr)::jsonb -> 2), ((doc) IS NOT NULL), jsonb_typeof((doc)::jsonb) FROM t WHERE path ~ ('^' || replace(replace(regexp_replace($1, '([.^$+(){}|\\[\\]\\\\])', '\\\\\\1', 'g'), '*', '.*'), '?', '.') || '$')"
+    );
+    assert_eq!(
+        translate_sql_for_postgres("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"),
+        "SELECT name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1"
+    );
+    assert_eq!(
+        translate_sql_for_postgres("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?"),
+        "SELECT name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1"
+    );
+    // Clean Postgres SQL with no rewrites and no `?` borrows without allocating.
+    assert!(matches!(
+        translate_sql_for_postgres("SELECT id, name FROM storage_conversations WHERE id = $1"),
+        std::borrow::Cow::Borrowed(_)
+    ));
+    // String literals, double-quoted identifiers, dollar-quoted strings, and comments
+    // containing `?` or SQLite keywords must NEVER be rewritten.
+    let protected = "SELECT 'COLLATE BINARY ? datetime(''now'') CAST(x AS BLOB)' AS \"json_extract(a,'$.b')?\", $tag$GLOB ? INSERT OR IGNORE INTO$tag$ /* ? sqlite_master */ -- ? datetime('now')\nFROM t";
+    let translated = translate_sql_for_postgres(protected);
+    assert!(matches!(translated, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(translated, protected);
 
     // Schema rendering converts JSONDOC -> JSONB, BLOB -> BYTEA, and strips WITHOUT ROWID.
     let ddl = "CREATE TABLE t(k TEXT PRIMARY KEY, doc JSONDOC NOT NULL, raw BLOB) WITHOUT ROWID";
@@ -1116,7 +1139,7 @@ fn start_stateful_mock_pg_with_health(
             }
             return MockReply::single_row(vec![("ready", OID_INT8, 0)], vec![Some(b"1".to_vec())]);
         }
-        if upper == "BEGIN" {
+        if upper == "BEGIN" || upper.starts_with("BEGIN ") || upper.starts_with("BEGIN;") {
             *tx = b'T';
             return MockReply::ok_tag("BEGIN");
         }

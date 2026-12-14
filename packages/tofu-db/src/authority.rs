@@ -999,6 +999,12 @@ impl AuthorityDatabase {
             .take_prepared_rotation_with_prestaged(prestaged)
     }
 
+    pub(crate) fn rotation_work_pending(&self) -> bool {
+        self.entities
+            .writer_engine()
+            .is_ok_and(|engine| engine.rotation_work_pending())
+    }
+
     /// Installs the checkpoint tail after the unlocked segment encoding.
     #[cfg(test)]
     pub(crate) fn finish_rotation_checkpoint(

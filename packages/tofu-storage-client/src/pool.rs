@@ -7,6 +7,7 @@
 //! after its liveness probe; a broken session is never reused. Nothing here
 //! is sized from the host (no CPU- or memory-derived width).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,7 @@ pub struct PoolSnapshot {
 
 pub struct SessionPool {
     state: Mutex<PoolState>,
+    closed: AtomicBool,
     idle_cap: Duration,
 }
 
@@ -54,6 +56,7 @@ impl SessionPool {
                 size,
                 ..PoolState::default()
             }),
+            closed: AtomicBool::new(false),
             idle_cap,
         }
     }
@@ -65,7 +68,7 @@ impl SessionPool {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.lock().closed
+        self.closed.load(Ordering::Acquire)
     }
 
     fn closed_error() -> StorageError {
@@ -98,65 +101,93 @@ impl SessionPool {
         }
     }
 
-    /// Claim immediately, then validate the exclusive socket unlocked.
-    pub fn acquire(
+    #[cfg(test)]
+    pub(crate) fn acquire(
         &self,
         timeout: Duration,
         cancellation: Option<&Cancellation>,
         factory: impl Fn(Duration, Option<&Cancellation>) -> TransportResult<Box<dyn SessionTransport>>,
     ) -> StorageResult<Acquire> {
-        let deadline = Instant::now() + timeout.max(Duration::from_millis(1));
+        self.acquire_at(Instant::now(), timeout, cancellation, factory)
+            .map(|(acquire, _)| acquire)
+    }
+
+    /// Claim immediately, then validate the exclusive socket unlocked.
+    /// Shares the caller's `now` clock sample and returns the post-checkout
+    /// clock sample so [`crate::StorageV2Client::exchange`] avoids redundant
+    /// `Instant::now()` calls and consolidates pool locking to one lock on
+    /// checkout and one lock on release.
+    pub(crate) fn acquire_at(
+        &self,
+        now: Instant,
+        timeout: Duration,
+        cancellation: Option<&Cancellation>,
+        factory: impl Fn(Duration, Option<&Cancellation>) -> TransportResult<Box<dyn SessionTransport>>,
+    ) -> StorageResult<(Acquire, Instant)> {
+        let deadline = now + timeout.max(Duration::from_millis(1));
+        let mut attempt_now = now;
+        let mut first = true;
         loop {
+            if !first {
+                attempt_now = Instant::now();
+            }
+            first = false;
+            let mut stale: Vec<Box<dyn SessionTransport>> = Vec::new();
             let claimed = {
                 let mut state = self.lock();
                 if state.closed {
                     return Err(Self::closed_error());
                 }
-                match state.idle.pop() {
-                    Some(idle) => Some(idle),
-                    None => {
-                        state.live += 1;
-                        None
+                let mut fresh = None;
+                while let Some((session, released_at)) = state.idle.pop() {
+                    if attempt_now.saturating_duration_since(released_at) <= self.idle_cap {
+                        fresh = Some(session);
+                        break;
                     }
+                    state.retiring += 1;
+                    stale.push(session);
                 }
+                if fresh.is_none() {
+                    state.live += 1;
+                }
+                fresh
             };
-            let (session, reusable) = match claimed {
+            for session in stale {
+                self.retire(session);
+            }
+            let (session, reusable, checked_at) = match claimed {
                 None => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let remaining = deadline.saturating_duration_since(attempt_now);
                     if remaining.is_zero() {
                         self.discard_reserved(None);
                         return Err(Self::budget_error());
                     }
                     match factory(remaining, cancellation) {
-                        Ok(session) => (session, true),
+                        Ok(session) => (session, true, Instant::now()),
                         Err(error) => {
                             self.discard_reserved(None);
-                            return Ok(Acquire::Transport(error));
+                            return Ok((Acquire::Transport(error), Instant::now()));
                         }
                     }
                 }
-                Some((mut session, released_at)) => {
-                    let fresh = released_at.elapsed() <= self.idle_cap;
-                    let reusable = fresh && session.probe_liveness();
-                    (session, reusable)
+                Some(mut session) => {
+                    let reusable = session.probe_liveness();
+                    (session, reusable, Instant::now())
                 }
             };
-            let fence = {
-                let state = self.lock();
-                if state.closed {
-                    Some(Self::closed_error())
-                } else if Instant::now() >= deadline {
-                    Some(Self::budget_error())
-                } else {
-                    None
-                }
+            let fence = if self.closed.load(Ordering::Acquire) {
+                Some(Self::closed_error())
+            } else if checked_at >= deadline {
+                Some(Self::budget_error())
+            } else {
+                None
             };
             if let Some(error) = fence {
                 self.discard_reserved(Some(session));
                 return Err(error);
             }
             if reusable {
-                return Ok(Acquire::Session(session));
+                return Ok((Acquire::Session(session), checked_at));
             }
             self.discard_reserved(Some(session));
         }
@@ -200,6 +231,7 @@ impl SessionPool {
         let idle = {
             let mut state = self.lock();
             state.closed = true;
+            self.closed.store(true, Ordering::Release);
             let idle = std::mem::take(&mut state.idle);
             state.retiring += idle.len();
             idle

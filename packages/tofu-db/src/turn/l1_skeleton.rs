@@ -59,14 +59,20 @@ pub fn calibrated_token_count(text: &str) -> u32 {
 }
 
 /// Strict same-resource coverage key for a tool result. An errored call or a
-/// partial read (line range, offset, page, …) is never lineage: tombstoning
-/// it would hide unrelated evidence behind a "superseded" receipt.
+/// partial read (line range, offset, page, max_bytes, …) is never lineage:
+/// tombstoning it would hide unrelated evidence behind a "superseded" receipt.
 pub fn derive_lineage_key(tool_name: &str, call_args_json: &str, is_error: bool) -> LineageKey {
     if is_error {
         return LineageKey::None;
     }
-    let Ok(Value::Object(args)) = serde_json::from_str::<Value>(call_args_json) else {
-        return LineageKey::None;
+    let trimmed_args = call_args_json.trim();
+    let args = if trimmed_args.is_empty() {
+        Map::new()
+    } else {
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed_args) else {
+            return LineageKey::None;
+        };
+        map
     };
     const SLICE_KEYS: &[&str] = &[
         "offset",
@@ -77,19 +83,60 @@ pub fn derive_lineage_key(tool_name: &str, call_args_json: &str, is_error: bool)
         "line_end",
         "line_range",
         "byte_offset",
+        "max_bytes",
+        "maxBytes",
         "page",
     ];
     let is_partial = SLICE_KEYS
         .iter()
         .any(|key| args.get(*key).is_some_and(|value| !value.is_null()));
+    let normalize_path = |raw: &str| -> Option<String> {
+        let norm = raw.trim().trim_start_matches("./");
+        (!norm.is_empty()).then(|| norm.to_owned())
+    };
     let normalized_path = ["path", "file_path", "filepath", "target_file"]
         .iter()
         .find_map(|key| args.get(*key).and_then(Value::as_str))
-        .map(|path| path.trim().trim_start_matches("./").to_owned())
-        .filter(|path| !path.is_empty());
+        .and_then(normalize_path);
+    let single_edit_path = || -> Option<String> {
+        if let Some(edits) = args.get("edits").and_then(Value::as_array) {
+            if edits.is_empty() {
+                return normalized_path.clone();
+            }
+            let mut single: Option<String> = None;
+            for item in edits {
+                let item_path = ["path", "file_path", "filepath", "target_file"]
+                    .iter()
+                    .find_map(|key| item.get(*key).and_then(Value::as_str))
+                    .and_then(normalize_path)
+                    .or_else(|| normalized_path.clone())?;
+                match &single {
+                    Some(existing) if existing != &item_path => return None,
+                    None => single = Some(item_path),
+                    _ => {}
+                }
+            }
+            single
+        } else {
+            normalized_path.clone()
+        }
+    };
+    let first_non_empty_str = |keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .find_map(|key| args.get(*key).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
 
     match tool_name {
         "read_file" | "write_file" if !is_partial => match normalized_path {
+            Some(path) => LineageKey::FileFullRead {
+                normalized_path: path,
+            },
+            None => LineageKey::None,
+        },
+        "edit_file" => match single_edit_path() {
             Some(path) => LineageKey::FileFullRead {
                 normalized_path: path,
             },
@@ -101,6 +148,108 @@ pub fn derive_lineage_key(tool_name: &str, call_args_json: &str, is_error: bool)
             },
             None => LineageKey::None,
         },
+        "git_status" => {
+            let scope = first_non_empty_str(&["cwd", "path", "repo_path", "workspace"])
+                .and_then(|s| normalize_path(&s))
+                .unwrap_or_default();
+            LineageKey::StatusPoll {
+                target_id: if scope.is_empty() {
+                    "git_status".to_owned()
+                } else {
+                    format!("git_status:{scope}")
+                },
+            }
+        }
+        "git_diff" if !is_partial => {
+            let staged = args
+                .get("staged")
+                .or_else(|| args.get("cached"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let target = first_non_empty_str(&["target", "ref", "base", "commit", "range"])
+                .unwrap_or_default();
+            let path = first_non_empty_str(&["path", "file_path", "cwd"])
+                .and_then(|s| normalize_path(&s))
+                .unwrap_or_default();
+            LineageKey::StatusPoll {
+                target_id: format!("git_diff:{staged}:{target}:{path}"),
+            }
+        }
+        "todo_list" => LineageKey::StatusPoll {
+            target_id: "todo_list".to_owned(),
+        },
+        "topology_board" => {
+            let scope = first_non_empty_str(&["project_id", "project", "conversation_id", "scope"])
+                .unwrap_or_default();
+            LineageKey::StatusPoll {
+                target_id: if scope.is_empty() {
+                    "topology_board".to_owned()
+                } else {
+                    format!("topology_board:{scope}")
+                },
+            }
+        }
+        "get_project_workers" => {
+            let scope =
+                first_non_empty_str(&["project_id", "project_path", "project"]).unwrap_or_default();
+            LineageKey::StatusPoll {
+                target_id: if scope.is_empty() {
+                    "get_project_workers".to_owned()
+                } else {
+                    format!("get_project_workers:{scope}")
+                },
+            }
+        }
+        "get_conversation_status" => first_non_empty_str(&["conversation_id", "conv_id", "id"])
+            .map(|id| LineageKey::StatusPoll {
+                target_id: format!("get_conversation_status:{id}"),
+            })
+            .unwrap_or(LineageKey::None),
+        "get_agent_result" => {
+            let scope = if let Some(id) = first_non_empty_str(&["agent_id", "id", "task_id"]) {
+                let run = first_non_empty_str(&["swarm_run_id"]).unwrap_or_default();
+                if run.is_empty() {
+                    id
+                } else {
+                    format!("{run}:{id}")
+                }
+            } else if let Some(ids) = args.get("agent_ids").and_then(Value::as_array) {
+                let mut list: Vec<String> = ids
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                list.sort();
+                list.dedup();
+                list.join(",")
+            } else {
+                first_non_empty_str(&["swarm_run_id", "swarm_key"]).unwrap_or_default()
+            };
+            if scope.is_empty() {
+                LineageKey::None
+            } else {
+                LineageKey::StatusPoll {
+                    target_id: format!("get_agent_result:{scope}"),
+                }
+            }
+        }
+        "poll" => {
+            let target = first_non_empty_str(&[
+                "command_id",
+                "target_id",
+                "id",
+                "agent_id",
+                "task_id",
+                "conversation_id",
+                "swarm_run_id",
+            ])
+            .unwrap_or_else(|| "snapshot".to_owned());
+            LineageKey::StatusPoll {
+                target_id: format!("poll:{target}"),
+            }
+        }
         "subagent_status" | "research_status" => args
             .get("agent_id")
             .or_else(|| args.get("target_id"))
@@ -499,4 +648,137 @@ pub fn compute_dual_span_token_costs(
         .saturating_add(raw_tools);
     let l1_total = overhead.saturating_add(l1_body).saturating_add(l1_tools);
     (raw_total, l1_total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_bytes_is_treated_as_partial_slice_and_never_tombstones_full_read() {
+        assert_eq!(
+            derive_lineage_key(
+                "read_file",
+                r#"{"path":"src/lib.rs","max_bytes":4096}"#,
+                false
+            ),
+            LineageKey::None
+        );
+        assert_eq!(
+            derive_lineage_key("read_file", r#"{"path":"./src/lib.rs"}"#, false),
+            LineageKey::FileFullRead {
+                normalized_path: "src/lib.rs".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn edit_file_and_write_file_align_with_read_file_lineage_for_tombstoning() {
+        let read_key = derive_lineage_key("read_file", r#"{"path":"./src/app.rs"}"#, false);
+        let edit_key = derive_lineage_key(
+            "edit_file",
+            r#"{"path":"src/app.rs","edits":[{"target":"a","replacement":"b"}]}"#,
+            false,
+        );
+        let batch_same_file = derive_lineage_key(
+            "edit_file",
+            r#"{"edits":[{"path":"./src/app.rs","target":"a","replacement":"b"}]}"#,
+            false,
+        );
+        let write_key = derive_lineage_key("write_file", r#"{"file_path":"src/app.rs"}"#, false);
+        assert_eq!(read_key, edit_key);
+        assert_eq!(read_key, batch_same_file);
+        assert_eq!(read_key, write_key);
+
+        // Multi-file edit does not collapse onto one file lineage key.
+        assert_eq!(
+            derive_lineage_key(
+                "edit_file",
+                r#"{"edits":[{"path":"a.rs"},{"path":"b.rs"}]}"#,
+                false
+            ),
+            LineageKey::None
+        );
+        // Errored edit never tombstones the prior clean read.
+        assert_eq!(
+            derive_lineage_key("edit_file", r#"{"path":"src/app.rs"}"#, true),
+            LineageKey::None
+        );
+    }
+
+    #[test]
+    fn status_and_vcs_tools_emit_canonical_lineage_keys() {
+        assert_eq!(
+            derive_lineage_key("git_status", "{}", false),
+            LineageKey::StatusPoll {
+                target_id: "git_status".to_owned()
+            }
+        );
+        assert_eq!(
+            derive_lineage_key("git_status", "", false),
+            LineageKey::StatusPoll {
+                target_id: "git_status".to_owned()
+            }
+        );
+        assert_eq!(
+            derive_lineage_key(
+                "git_diff",
+                r#"{"staged":true,"path":"./src/lib.rs"}"#,
+                false
+            ),
+            LineageKey::StatusPoll {
+                target_id: "git_diff:true::src/lib.rs".to_owned()
+            }
+        );
+        assert_eq!(
+            derive_lineage_key("git_diff", r#"{"max_bytes":512}"#, false),
+            LineageKey::None
+        );
+        assert_eq!(
+            derive_lineage_key("todo_list", "{}", false),
+            LineageKey::StatusPoll {
+                target_id: "todo_list".to_owned()
+            }
+        );
+        assert_eq!(
+            derive_lineage_key("topology_board", "{}", false),
+            LineageKey::StatusPoll {
+                target_id: "topology_board".to_owned()
+            }
+        );
+        assert_eq!(
+            derive_lineage_key("get_project_workers", r#"{"project_id":"p1"}"#, false),
+            LineageKey::StatusPoll {
+                target_id: "get_project_workers:p1".to_owned()
+            }
+        );
+        assert_eq!(
+            derive_lineage_key(
+                "get_conversation_status",
+                r#"{"conversation_id":"conv-42"}"#,
+                false
+            ),
+            LineageKey::StatusPoll {
+                target_id: "get_conversation_status:conv-42".to_owned()
+            }
+        );
+        assert_eq!(
+            derive_lineage_key("get_agent_result", r#"{"agent_id":"a1"}"#, false),
+            LineageKey::StatusPoll {
+                target_id: "get_agent_result:a1".to_owned()
+            }
+        );
+        assert_eq!(
+            derive_lineage_key("poll", r#"{"command_id":"bg_1","wait_s":30}"#, false),
+            LineageKey::StatusPoll {
+                target_id: "poll:bg_1".to_owned()
+            }
+        );
+        assert_eq!(
+            derive_lineage_key("poll", "{}", false),
+            LineageKey::StatusPoll {
+                target_id: "poll:snapshot".to_owned()
+            }
+        );
+    }
 }

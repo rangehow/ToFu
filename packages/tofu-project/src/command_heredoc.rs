@@ -596,3 +596,80 @@ pub fn command_rewrite_text(command: &str) -> Option<RewriteText> {
     let f = |items: &[ShellItem], index: usize| shell_script_heredoc_indices(items, index);
     command_structure::shell_rewrite_text(command, Some(&f)).ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command_structure::parse_shell_structure;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn shell_input_source_and_command_operand_classify_shell_modes() {
+        assert_eq!(
+            shell_input_source(&vec_s(&["bash", "-c", "echo hi"])),
+            Some(("command", Some("echo hi".into())))
+        );
+        assert_eq!(
+            shell_command_operand(&vec_s(&["sudo", "sh", "-eu", "-c", "ls"])),
+            Some(4)
+        );
+        assert_eq!(
+            shell_command_operand(&vec_s(&["env", "A=1", "sh", "-eu", "-c", "ls"])),
+            None
+        );
+        assert_eq!(
+            shell_input_source(&vec_s(&["sh", "-s", "--", "arg1"])),
+            Some(("stdin", None))
+        );
+        assert_eq!(shell_input_source(&vec_s(&["bash"])), Some(("stdin", None)));
+        assert_eq!(
+            shell_input_source(&vec_s(&["bash", "script.sh"])),
+            Some(("script", None))
+        );
+        assert_eq!(shell_input_source(&vec_s(&["python3", "-c", "1"])), None);
+        assert_eq!(shell_command_operand(&vec_s(&["bash", "script.sh"])), None);
+    }
+
+    #[test]
+    fn heredoc_views_distinguish_data_heredocs_from_executable_shell_heredocs() {
+        // Non-shell quoted heredoc (python/cat) is masked in admission & literal_heredoc_body_view
+        let py_heredoc = "python3 - <<'EOF'\nprint('rm -rf /')\nEOF\n";
+        let admission = command_admission_view(py_heredoc);
+        assert_eq!(admission.chars().count(), py_heredoc.chars().count());
+        assert!(
+            !admission.contains("rm -rf /"),
+            "data body leaked: {admission:?}"
+        );
+        let body_view = literal_heredoc_body_view(py_heredoc);
+        assert!(!body_view.contains("rm -rf /"), "{body_view:?}");
+
+        // Shell executing heredoc via bash or cat | sh preserves body as executable child
+        let bash_heredoc = "bash <<'EOF'\ngit status\nEOF\n";
+        let (_intent_view, children) = command_stdin_intent_view(bash_heredoc);
+        assert_eq!(children, vec![("git status\n".to_owned(), false)]);
+        let items = parse_shell_structure(bash_heredoc).unwrap();
+        assert_eq!(shell_script_heredoc_indices(&items, 0), vec![0]);
+
+        let cat_pipe_sh = "cat <<'EOF' | sh\ngit status\nEOF\n";
+        let pipe_items = parse_shell_structure(cat_pipe_sh).unwrap();
+        assert_eq!(shell_script_heredoc_indices(&pipe_items, 0), vec![0]);
+
+        // Plain cat data heredoc is NOT selected as shell script
+        let cat_data = "cat <<'EOF' > out.txt\nrm -rf /\nEOF\n";
+        let cat_items = parse_shell_structure(cat_data).unwrap();
+        assert!(shell_script_heredoc_indices(&cat_items, 0).is_empty());
+
+        // command_rewrite_text hides data heredoc body but exposes bash script heredoc
+        let rw_data = command_rewrite_text(cat_data).unwrap();
+        assert!(!rw_data.view.contains("rm -rf /"));
+        let rw_bash = command_rewrite_text(bash_heredoc).unwrap();
+        assert!(rw_bash.view.contains("git status"));
+
+        // Unclosed heredoc returns unchanged source without panicking
+        let unclosed = "python3 - <<'EOF'\nprint(1)\n";
+        assert_eq!(command_admission_view(unclosed), unclosed);
+    }
+}

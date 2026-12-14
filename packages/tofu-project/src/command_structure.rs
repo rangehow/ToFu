@@ -1863,4 +1863,63 @@ mod tests {
         assert!(!rt.view.contains("rm -rf"));
         assert!(rt.view.contains("echo ok"));
     }
+
+    #[test]
+    fn parses_pipelines_subshells_loops_cases_redirects_and_nested_substitutions() {
+        let items = parse_shell_structure("a | b && (c > out.txt || d)").unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].separator(), "");
+        assert_eq!(items[1].separator(), "|");
+        assert_eq!(items[2].separator(), "&&");
+        assert!(matches!(items[2], ShellItem::Subshell { .. }));
+
+        // Control structure parses if/elif/else, for, while, case
+        for script in [
+            "if a; then b; elif c; then d; else e; fi",
+            "for x in 1 2 3; do echo $x; done",
+            "while read line; do echo \"$line\"; done",
+            "case \"$x\" in a|b) echo 1;; *) echo 2;; esac",
+            "{ echo one; echo two; }",
+        ] {
+            let parsed = parse_shell_structure(script)
+                .unwrap_or_else(|e| panic!("failed to parse {script:?}: {e:?}"));
+            let ctrl = control_structure(&parsed)
+                .unwrap_or_else(|| panic!("failed control_structure for {script:?}"));
+            assert_eq!(
+                ctrl.len(),
+                1,
+                "expected single top-level AndOr for {script:?}"
+            );
+        }
+
+        // Command substitutions populate nested items
+        let nested = parse_shell_structure("echo $(git rev-parse HEAD) `uname -s`").unwrap();
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0].nested().len(), 2);
+
+        // Quoted script heredoc stays visible when script selector chooses it
+        let selector = |_items: &[ShellItem], _idx: usize| vec![0usize];
+        let rt_script =
+            shell_rewrite_text("bash <<'EOF'\ngit status\nEOF", Some(&selector)).unwrap();
+        assert!(
+            rt_script.view.contains("git status"),
+            "{:?}",
+            rt_script.view
+        );
+        assert!(!rt_script.ranges.is_empty());
+
+        // Malformed constructs return ShellStructureUnknown with valid offset
+        for bad in [
+            "echo 'unterminated",
+            "if true; then (echo",
+            "$(echo $(nested",
+        ] {
+            let err = parse_shell_structure(bad).unwrap_err();
+            assert!(
+                matches!(err, ProjectError::ShellStructureUnknown { ref reason, offset }
+                    if !reason.is_empty() && offset <= bad.chars().count()),
+                "unexpected error for {bad:?}: {err:?}"
+            );
+        }
+    }
 }

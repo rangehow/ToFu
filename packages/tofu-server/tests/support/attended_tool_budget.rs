@@ -27,13 +27,11 @@ fn verify_sqlite(deadline: Option<u64>) {
 }
 
 #[test]
-#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_attended_tool_budget_counts_flat_reads_and_blocks_nested_agents() {
     verify_tofudb(None);
 }
 
 #[test]
-#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_attended_combined_tool_budget_counts_reads_and_preserves_recovery() {
     verify_tofudb(Some(now_ms() / 1000 + 3600));
 }
@@ -69,8 +67,8 @@ fn verify(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let mut catalog = super::paper_podcast_reads::routing(address, false, 1);
-    catalog["document"]["models"][0]["context_window"] = json!(32768);
-    catalog["document"]["offerings"][0]["context_window"] = json!(32768);
+    catalog["document"]["models"][0]["context_window"] = json!(128000);
+    catalog["document"]["offerings"][0]["context_window"] = json!(128000);
     catalog["document"]["offerings"][0]["actual_pricing"] = json!({
         "input":0,"output":0,"cache_read":0,"cache_write":0,"currency":"USD","unit":"per_million_tokens",
     });

@@ -33,6 +33,7 @@ pub(in crate::engine) mod managed_file_write;
 pub mod project_checkers;
 pub use super::client_tool_handoff::ClientOnlyToolPort;
 pub(crate) mod command_stdin;
+pub mod conversation_supervision;
 pub mod coordination_runtime;
 pub(in crate::engine) mod coordinator_board;
 pub(super) mod coordinator_report;
@@ -2753,6 +2754,11 @@ impl ProductionToolPort {
                 | "get_conversation_status"
                 | "create_conversation"
                 | "control_conversation"
+                | "conversations_snapshot"
+                | "conversation_tail"
+                | "conversation_create"
+                | "conversation_intervene"
+                | "conversation_watch"
                 | "send_project_message"
                 | "get_project_messages"
                 | "consider_project_message"
@@ -2859,6 +2865,7 @@ impl ProductionToolPort {
                         data_root: self.data_root.as_deref(),
                         role: self.session_role,
                         registry: self.registry.as_deref(),
+                        human_gates: self.human_gates.as_deref(),
                         bound_project_path: self
                             .coordinator_report
                             .as_ref()
@@ -2882,6 +2889,11 @@ impl ProductionToolPort {
                         "get_conversation_status" => coordination_runtime::tool_get_conversation_status(&cc, args),
                         "create_conversation" => coordination_runtime::tool_create_conversation(&cc, args),
                         "control_conversation" => coordination_runtime::tool_control_conversation(&cc, args),
+                        "conversations_snapshot" => conversation_supervision::tool_conversations_snapshot(&cc, args),
+                        "conversation_tail" => conversation_supervision::tool_conversation_tail(&cc, args),
+                        "conversation_create" => conversation_supervision::tool_conversation_create(&cc, args),
+                        "conversation_intervene" => conversation_supervision::tool_conversation_intervene(&cc, args),
+                        "conversation_watch" => conversation_supervision::tool_conversation_watch(&cc, args),
                         "send_project_message" => coordination_runtime::tool_send_project_message(&cc, args),
                         "get_project_messages" => coordination_runtime::tool_get_project_messages(&cc, args),
                         "consider_project_message" => coordination_runtime::tool_consider_project_message(&cc, args),

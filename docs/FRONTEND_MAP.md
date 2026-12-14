@@ -120,7 +120,7 @@ All 25 panel fragments are authored here and published verbatim to `static/setti
 | Sheet | Source Manifest | Critical Sections | Deferred Feature Sections | Frozen Legacy SHA Copies |
 | --- | --- | --- | --- | --- |
 | `static/styles.css` | `frontend/src/styles/application/manifest.json` | 127 | 66 | 9 |
-| `static/settings.css` | `frontend/src/styles/settings/manifest.json` | 17 | 0 | 0 |
+| `frontend/src/styles/settings/settings.generated.css` (Vite lazy chunk) | `frontend/src/styles/settings/manifest.json` | 17 | 0 | 0 |
 
 See `frontend/src/styles/application/AGENTS.md` for the domain-to-file cascade map and `docs/DESIGN_SYSTEM.md` for tokens and `30-ui-kit.css` (`frontend/src/ui/index.ts` imperative / `frontend/src/ui/lit.ts` declarative).
 

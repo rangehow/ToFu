@@ -1305,7 +1305,21 @@ mod conversation_abort_tests {
     use crate::execution_host::CancelToken;
     use std::sync::Arc;
 
-    struct BlockingLauncher;
+    struct BlockingLauncher {
+        entered: Option<Arc<std::sync::Barrier>>,
+    }
+
+    impl BlockingLauncher {
+        fn new() -> Self {
+            Self { entered: None }
+        }
+
+        fn with_barrier(entered: Arc<std::sync::Barrier>) -> Self {
+            Self {
+                entered: Some(entered),
+            }
+        }
+    }
 
     impl SessionLauncher for BlockingLauncher {
         fn launch(
@@ -1315,9 +1329,14 @@ mod conversation_abort_tests {
             cancel: CancelToken,
             _sink: Arc<dyn EventSink>,
         ) -> Result<SessionReport, HostError> {
-            while !cancel.is_cancelled() {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _guard = cancel.on_cancel(move || {
+                let _ = tx.send(());
+            });
+            if let Some(entered) = &self.entered {
+                entered.wait();
             }
+            let _ = rx.recv();
             Ok(SessionReport {
                 task_id: task.identity.task_id.clone(),
                 attempt_id: task.identity.attempt_id.clone(),
@@ -1358,12 +1377,18 @@ mod conversation_abort_tests {
 
     #[test]
     fn abort_conversation_finds_the_task_by_worker_conversation() {
+        let entered = Arc::new(std::sync::Barrier::new(2));
         let host = NativeExecutionHost::with_event_sink(
-            Arc::new(BlockingLauncher),
+            Arc::new(BlockingLauncher::with_barrier(Arc::clone(&entered))),
             Arc::new(NullEventSink),
         );
+        let (settled_tx, settled_rx) = std::sync::mpsc::channel();
+        host.observe_settlements(Arc::new(move |task, report| {
+            let _ = settled_tx.send((task.identity.task_id.clone(), report.status()));
+        }));
         let receipt = host.start(request("conv-worker")).expect("start");
         assert!(!receipt.duplicate);
+        entered.wait();
 
         let aborted = host
             .abort_conversation(7, "conv-worker", "parked for redline")
@@ -1382,14 +1407,41 @@ mod conversation_abort_tests {
             Err(HostError::TaskNotFound { .. })
         ));
 
-        // Let the cancelled launcher settle, then a second abort is a no-op
-        // that still resolves the same conversation.
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        // Wait deterministically for the cancelled launcher to settle and move
+        // from `active` to `settled`, then verify a second abort is an
+        // idempotent no-op that still resolves the same conversation.
+        let report = wait_for_terminal(&host, 7, "dag-conv-worker", Duration::from_secs(5))
+            .expect("status lookup succeeds")
+            .expect("cancelled task reports terminal settlement");
+        assert_eq!(report.terminal, "aborted");
+        assert_eq!(report.status(), TaskStatus::Aborted);
+        assert_eq!(
+            settled_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("settlement observer fires"),
+            ("dag-conv-worker".to_owned(), TaskStatus::Aborted)
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while host
+            .inner
+            .settled
+            .lock()
+            .unwrap()
+            .get("dag-conv-worker")
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "settled row was not published after observer returned"
+            );
+            std::thread::yield_now();
+        }
         let settled = host
             .abort_conversation(7, "conv-worker", "again")
             .expect("settled task stays addressable");
-        assert!(settled.already_cancelled || !settled.accepted);
-        let _ = TaskStatus::Aborted;
+        assert!(!settled.accepted);
+        assert!(settled.already_cancelled);
+        assert_eq!(settled.task_id, "dag-conv-worker");
     }
 
     #[test]
@@ -1447,8 +1499,24 @@ mod conversation_abort_tests {
             retry_host.start(next)
         });
 
-        // Give the retry thread time to take the stale join handle and wait on it.
-        std::thread::sleep(Duration::from_millis(30));
+        // Wait deterministically until the retry thread has taken the stale
+        // join handle out of `active` and released the admission lock to block
+        // on `join()`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while host
+            .inner
+            .active
+            .lock()
+            .unwrap()
+            .get("dag-conv-slow")
+            .is_none_or(|entry| entry.join.is_some())
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retry thread did not take the stale join handle"
+            );
+            std::thread::yield_now();
+        }
 
         // An unrelated conversation must be admitted immediately without waiting
         // for `conv-slow`'s exiting thread.
@@ -1626,17 +1694,22 @@ mod conversation_abort_tests {
             }
         }
 
-        let observed_content = Arc::new(Mutex::new(String::new()));
-        let observed_clone = Arc::clone(&observed_content);
+        let (observed_tx, observed_rx) = std::sync::mpsc::channel();
         let committed_host = NativeExecutionHost::with_event_sink(
             Arc::new(HeavyLauncher { committed: true }),
             Arc::new(NullEventSink),
         )
         .with_compact_settled_reports(true);
         committed_host.observe_settlements(Arc::new(move |_, report| {
-            *observed_clone.lock().unwrap() = report.content.clone();
+            let _ = observed_tx.send(report.content.clone());
         }));
         committed_host.start(request("conv-compact")).unwrap();
+        assert_eq!(
+            observed_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("settlement observer receives uncompacted content"),
+            "large assistant body"
+        );
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while committed_host
             .inner
@@ -1645,11 +1718,13 @@ mod conversation_abort_tests {
             .unwrap()
             .get("dag-conv-compact")
             .is_none()
-            && std::time::Instant::now() < deadline
         {
-            std::thread::sleep(Duration::from_millis(5));
+            assert!(
+                std::time::Instant::now() < deadline,
+                "compacted settled report was not published"
+            );
+            std::thread::yield_now();
         }
-        assert_eq!(*observed_content.lock().unwrap(), "large assistant body");
         let snap = committed_host.status(7, "dag-conv-compact").unwrap();
         let report = snap.terminal.expect("settled report");
         assert!(report.terminal_committed);
@@ -1681,7 +1756,7 @@ mod conversation_abort_tests {
     #[test]
     fn owner_snapshot_and_secondary_index_stay_isolated_across_owners() {
         let host = NativeExecutionHost::with_event_sink(
-            Arc::new(BlockingLauncher),
+            Arc::new(BlockingLauncher::new()),
             Arc::new(NullEventSink),
         );
         let mut r1 = request("conv-a");

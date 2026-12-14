@@ -88,7 +88,6 @@ fn sqlite_digest_falls_back_without_replacing_the_last_aggregate_baseline() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_digest_keeps_the_healthy_native_aggregate_path() {
     let root = scratch("tofudb-log-digest");
     write_incidents(&root);

@@ -85,7 +85,7 @@ while IFS= read -r request; do
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"foreign-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"unexpected"}}}}'
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Native reply."}}}}'
       if [ -e "${0%/*}/.fail-prompt" ]; then
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"max_tokens"}}\n' "$id"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"refusal"}}\n' "$id"
       else
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
       fi
@@ -97,9 +97,14 @@ done
     ).unwrap();
     std::fs::set_permissions(cli, std::fs::Permissions::from_mode(0o700)).unwrap();
     let system_path = std::env::var_os("PATH").unwrap_or_default();
-    let executable_path =
-        std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&system_path)))
-            .unwrap();
+    let executable_path = std::env::join_paths(std::iter::once(tools).chain(
+        std::env::split_paths(&system_path).filter(|dir| {
+            !dir.join("opencode").exists()
+                && !dir.join("agy").exists()
+                && !dir.join("antigravity").exists()
+        }),
+    ))
+    .unwrap();
     let server = start_server_at_connection(root, connection, |_, command| {
         command
             .env("PATH", executable_path)

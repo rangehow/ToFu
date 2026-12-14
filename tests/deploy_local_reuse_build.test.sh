@@ -717,7 +717,11 @@ assert_contains "$DEPLOY_OUT" "labeled.txt" "case 3: it names the modified path"
 # ════════════════════════════════════════════════════════════════════════════
 printf '\n== case 4: an artifact was swapped ==\n'
 CASE4="$(clone_fixture "$CASE1" case4)"
-printf 'not the audited engine\n' >> "$CASE4/project/target/release/tofu-engine"
+# Replace the engine path (unlinking any multicall hardlink to tofu-server first)
+# so only the engine artifact changes.
+rm -f "$CASE4/project/target/release/tofu-engine"
+printf '#!/bin/sh\nnot the audited engine\n' > "$CASE4/project/target/release/tofu-engine"
+chmod +x "$CASE4/project/target/release/tofu-engine"
 run_deploy "$CASE4" --reuse-build "$RECEIPT1" --skip-frontend
 assert_refused "$CASE4" "24" "build-artifact-mismatch" "case 4"
 assert_contains "$DEPLOY_OUT" "'engine' artifact" "case 4: it names the artifact that changed"

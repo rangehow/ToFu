@@ -17,7 +17,6 @@ fn sqlite_serves_owned_simulation_archive() {
 }
 
 #[test]
-#[ignore = "requires a source-matched standalone TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_serves_owned_simulation_archive() {
     execute(true);
 }

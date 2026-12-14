@@ -23,7 +23,6 @@ fn sqlite_renames_linked_folder_with_unchanged_links() {
 
 #[test]
 #[cfg(target_os = "linux")]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_renames_linked_folder_with_unchanged_links() {
     let root = scratch("folder-metadata-tofudb");
     let authority = start_native_authority(&root, false);
@@ -52,7 +51,6 @@ fn sqlite_creates_folder_for_registered_project() {
 
 #[test]
 #[cfg(target_os = "linux")]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_creates_folder_for_registered_project() {
     let root = scratch("folder-create-project-tofudb");
     let authority = start_native_authority(&root, false);

@@ -447,6 +447,22 @@ const openShortcutsHelpAction = (): void => {
 setRuntimeService('openShortcutsHelp', openShortcutsHelpAction);
 registerAction('openShortcutsHelp', openShortcutsHelpAction);
 
+const loadDiffReviewDrawer = lazySingleton(() => import('./surfaces/diff-review-drawer'));
+const openDiffReviewDrawerAction = (...args: unknown[]): void => {
+  const first = args[0];
+  const turnId = first && typeof first === 'object' && typeof (first as { turnId?: unknown }).turnId === 'string'
+    ? (first as { turnId: string }).turnId
+    : undefined;
+  void loadDiffReviewDrawer()
+    .then((m) => m.openDiffReviewDrawer({
+      lang: () => _i18nLang,
+      turnId,
+    }))
+    .catch((error: unknown) => console.warn('[diff-review-drawer] load failed', error));
+};
+setRuntimeService('openDiffReviewDrawer', openDiffReviewDrawerAction);
+registerAction('openDiffReviewDrawer', openDiffReviewDrawerAction);
+
 /* Conversation Context & Execution Dock: lazy lit-html right-hand cockpit (zero startup bytes). */
 const DOCK_OPEN_KEY = 'tofu_conv_dock_open';
 const DOCK_WIDTH_KEY = 'tofu_conv_dock_width';

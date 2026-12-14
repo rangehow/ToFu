@@ -31,6 +31,7 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 | `command-palette` | `frontend/src/surfaces/command-palette/` | yes | yes | yes | yes |
 | `conv-refs` | `frontend/src/surfaces/conv-refs/` | yes | yes | no | yes |
 | `conversation-dock` | `frontend/src/surfaces/conversation-dock/` | yes | yes | yes | yes |
+| `diff-review-drawer` | `frontend/src/surfaces/diff-review-drawer/` | yes | yes | yes | yes |
 | `log-clean` | `frontend/src/surfaces/log-clean/` | yes | yes | no | yes |
 | `onboarding` | `frontend/src/surfaces/onboarding/` | yes | yes | no | yes |
 | `resource-hub` | `frontend/src/surfaces/resource-hub/` | yes | yes | yes | yes |
@@ -119,7 +120,7 @@ All 25 panel fragments are authored here and published verbatim to `static/setti
 
 | Sheet | Source Manifest | Critical Sections | Deferred Feature Sections | Frozen Legacy SHA Copies |
 | --- | --- | --- | --- | --- |
-| `static/styles.css` | `frontend/src/styles/application/manifest.json` | 95 | 99 | 8 |
+| `static/styles.css` | `frontend/src/styles/application/manifest.json` | 95 | 99 | 0 |
 | `frontend/src/styles/settings/settings.generated.css` (Vite lazy chunk) | `frontend/src/styles/settings/manifest.json` | 17 | 0 | 0 |
 
 See `frontend/src/styles/application/AGENTS.md` for the domain-to-file cascade map and `docs/DESIGN_SYSTEM.md` for tokens and `30-ui-kit.css` (`frontend/src/ui/index.ts` imperative / `frontend/src/ui/lit.ts` declarative).

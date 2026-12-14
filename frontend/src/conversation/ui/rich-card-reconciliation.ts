@@ -22,7 +22,7 @@ const READER_CLASSES = new Set([
   'hg-selected', 'hg-submitting',
 ]);
 const IDENTITY_ATTRIBUTES = [
-  'data-rich-key', 'data-agent-id', 'data-call-id', 'id',
+  'data-rich-key', 'data-node-id', 'data-agent-id', 'data-call-id', 'id',
   'data-cmd-key', 'data-output-key', 'data-rn', 'data-prn',
 ];
 const CMD_LIFECYCLE_IDENTITY_ATTRS = new Set(['data-cmd-key', 'data-output-key', 'data-rn']);

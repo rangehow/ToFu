@@ -415,9 +415,25 @@ function patchStreamingPre(tail: Element, nextTail: Element): boolean {
   }
   const prevText = tailCode.textContent ?? '';
   const nextText = nextCode.textContent ?? '';
-  if (!nextText.startsWith(prevText)) return false;
-
-  appendPlainTextDelta(tailCode, nextText);
+  if (nextText.startsWith(prevText)) {
+    appendPlainTextDelta(tailCode, nextText);
+  } else if (
+    prevText.endsWith('\n')
+    && nextText.endsWith('\n')
+    && nextText.startsWith(prevText.slice(0, -1))
+  ) {
+    const inserted = nextText.slice(prevText.length - 1, nextText.length - 1);
+    if (inserted) {
+      if (tailCode.firstChild && tailCode.firstChild.nodeType === 3) {
+        const textNode = tailCode.firstChild as Text;
+        textNode.insertData(Math.max(0, textNode.data.length - 1), inserted);
+      } else {
+        setStableText(tailCode, nextText);
+      }
+    }
+  } else {
+    return false;
+  }
   syncElementAttributes(tail, nextTail);
   if (tailHeader && nextHeader && tailHeader.innerHTML !== nextHeader.innerHTML) {
     const tailSpan = tailHeader.querySelector('span');
@@ -668,20 +684,37 @@ function patchStreamingPreFromOffsets(
   if (tail.tagName !== 'PRE' || html.length <= previous.length) return false;
   const closeTag = previous.slice(prevClose);
   if ((closeTag !== '</code></pre>' && closeTag !== '</code></pre>\n')
-      || !samePrefixSlice(previous, html, prevClose)
       || !html.endsWith(closeTag)) {
     return false;
   }
-  const rawDelta = html.slice(prevClose, html.length - closeTag.length);
+  const directAppend = samePrefixSlice(previous, html, prevClose);
+  const beforeTrailingNewline = !directAppend
+    && prevClose > 0
+    && previous.charCodeAt(prevClose - 1) === 10
+    && html.endsWith(`\n${closeTag}`)
+    && samePrefixSlice(previous, html, prevClose - 1);
+  if (!directAppend && !beforeTrailingNewline) {
+    return false;
+  }
+  const rawDelta = beforeTrailingNewline
+    ? html.slice(prevClose - 1, html.length - closeTag.length - 1)
+    : html.slice(prevClose, html.length - closeTag.length);
   if (!rawDelta || rawDelta.includes('<')) return false;
   const decoded = decodeSimpleHtmlEntities(rawDelta);
   if (decoded === null) return false;
   const tailCode = directTagChild(tail, 'CODE');
   if (!tailCode || !isPlainTextElement(tailCode)) return false;
   if (tailCode.firstChild && tailCode.firstChild.nodeType === 3) {
-    (tailCode.firstChild as Text).appendData(decoded);
+    const textNode = tailCode.firstChild as Text;
+    if (beforeTrailingNewline && textNode.data.endsWith('\n')) {
+      textNode.insertData(textNode.data.length - 1, decoded);
+    } else {
+      textNode.appendData(decoded);
+    }
   } else {
-    tailCode.appendChild(tailCode.ownerDocument.createTextNode(decoded));
+    tailCode.appendChild(tailCode.ownerDocument.createTextNode(
+      beforeTrailingNewline ? `${decoded}\n` : decoded,
+    ));
   }
   managedNode._tofuRenderedHtml = html;
   managedNode._tofuPreCodeCloseOffset = html.length - closeTag.length;

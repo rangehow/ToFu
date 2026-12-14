@@ -13,7 +13,7 @@
 @media(min-width:769px) and (max-width:1024px) and (pointer:coarse){
   /* Roomier reading gutters — closer to the desktop 20px than the phone 14px,
    * so long-form prose isn't jammed against the pane edges on a tablet. */
-  .paper-report-content,.paper-report-body{padding:var(--space-6) 28px}
+  .paper-report-content,.paper-report-body{padding:var(--space-6) var(--control-h-sm)}
   [data-theme="tofu"] .paper-pdf-container{padding:var(--space-5)}
 
   /* Bottom switcher is a touch bar — give the two targets a comfortable height
@@ -22,7 +22,7 @@
 
   /* Reader tabs (Q&A / Report / Review / Full-text) — restore roomy, tappable pills instead
    * of the phone's cramped 10px/6px. */
-  .paper-tab-btn{padding:var(--space-3) var(--space-4);font-size:var(--font-size-md);gap:6px}
+  .paper-tab-btn{padding:var(--space-3) var(--space-4);font-size:var(--font-size-md);gap:var(--space-1-5)}
   .paper-tab-btn svg{width:15px;height:15px}
   [data-theme="tofu"] .paper-tab-btn{padding:var(--space-3) var(--space-4);font-size:var(--font-size-md)}
 
@@ -36,11 +36,11 @@
   .paper-arxiv-input{flex-direction:row}
   .paper-arxiv-input .paper-arxiv-search-icon{display:inline-flex}
   .paper-arxiv-btn{width:auto}
-  .paper-landing{padding:36px var(--space-8)}
+  .paper-landing{padding:calc(var(--space-8) + var(--space-1)) var(--space-8)}
 
   /* Library rows in the drawer get a touch-comfortable size (mirrors the phone
    * treatment — a tablet drawer is still finger-driven). */
-  .paper-lib-item{padding:14px;min-height:48px}
+  .paper-lib-item{padding:var(--space-3-5);min-height:48px}
 }
 
 /* ═══════════════════════════════════════════════════
@@ -177,7 +177,7 @@ html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-library-list::-we
 [data-theme="dark"] .paper-report-body::-webkit-scrollbar-thumb,
 [data-theme="dark"] .paper-pdf-container::-webkit-scrollbar-thumb,
 [data-theme="dark"] .paper-library-list::-webkit-scrollbar-thumb{
-  background:rgba(139,92,246,0.28);background-clip:content-box
+  background:color-mix(in srgb, var(--accent) 28%, transparent);background-clip:content-box
 }
 html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-qa-messages::-webkit-scrollbar-thumb:hover,
 html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-report-content::-webkit-scrollbar-thumb:hover,
@@ -189,14 +189,14 @@ html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-library-list::-we
 [data-theme="dark"] .paper-report-body::-webkit-scrollbar-thumb:hover,
 [data-theme="dark"] .paper-pdf-container::-webkit-scrollbar-thumb:hover,
 [data-theme="dark"] .paper-library-list::-webkit-scrollbar-thumb:hover{
-  background:rgba(139,92,246,0.55);background-clip:content-box
+  background:color-mix(in srgb, var(--accent) 55%, transparent);background-clip:content-box
 }
 html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-toolbar-btn:active,
-[data-theme="dark"] .paper-toolbar-btn:active{transform:translateY(1px);box-shadow:0 0 0 1px rgba(139,92,246,0.25) inset}
+[data-theme="dark"] .paper-toolbar-btn:active{transform:translateY(1px);box-shadow:0 0 0 1px color-mix(in srgb, var(--search-purple) 25%, transparent) inset}
 html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-report-btn:active,
 [data-theme="dark"] .paper-report-btn:active{transform:translateY(1px)}
 html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-qa-send-btn:active,
-[data-theme="dark"] .paper-qa-send-btn:active{transform:translateY(0) scale(.96);box-shadow:0 2px 8px -4px rgba(139,92,246,0.6)}
+[data-theme="dark"] .paper-qa-send-btn:active{transform:translateY(0) scale(.96);box-shadow:0 2px 8px -4px color-mix(in srgb, var(--search-purple) 60%, transparent)}
 
 /* ─────────────────────────────────────────
    LIGHT — Modern Reading Room
@@ -205,52 +205,52 @@ html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-qa-send-btn:activ
    ───────────────────────────────────────── */
 [data-theme="light"] .paper-mode-container{
   background:
-    linear-gradient(180deg,#faf8f2 0%,var(--bg-primary) 100%);
+    linear-gradient(180deg,var(--surface-elevated) 0%,var(--bg-primary) 100%);
   position:relative
 }
 [data-theme="light"] .paper-mode-container::before{
   content:'';position:absolute;inset:0;pointer-events:none;z-index:0;
   background:
-    radial-gradient(1000px 600px at 10% -10%,rgba(99,102,241,0.05),transparent 55%),
-    radial-gradient(800px 500px at 100% 100%,rgba(236,72,153,0.035),transparent 50%);
+    radial-gradient(1000px 600px at 10% -10%,color-mix(in srgb, var(--info-text) 5%, transparent),transparent 55%),
+    radial-gradient(800px 500px at 100% 100%,color-mix(in srgb, var(--ig-accent-pink) 4%, transparent),transparent 50%);
 }
 [data-theme="light"] .paper-body{position:relative;z-index:1}
 
-[data-theme="light"] .paper-left{border-right:1px solid rgba(0,0,0,0.06)}
+[data-theme="light"] .paper-left{border-right:1px solid color-mix(in srgb, var(--text-primary) 6%, transparent)}
 [data-theme="light"] .paper-right{
-  background:rgba(255,255,255,0.55);
+  background:color-mix(in srgb, var(--surface-elevated) 55%, transparent);
   backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)
 }
 [data-theme="light"] .paper-pdf-toolbar{
-  background:rgba(255,255,255,0.7);
+  background:color-mix(in srgb, var(--surface-elevated) 70%, transparent);
   backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
-  border-bottom:1px solid rgba(0,0,0,0.06)
+  border-bottom:1px solid color-mix(in srgb, var(--text-primary) 6%, transparent)
 }
 [data-theme="light"] .paper-pdf-container{background:transparent;padding:var(--space-5)}
 
 [data-theme="light"] .paper-tabs{
-  background:rgba(255,255,255,0.7);
+  background:color-mix(in srgb, var(--surface-elevated) 70%, transparent);
   backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
-  border-bottom:1px solid rgba(0,0,0,0.06);
-  padding:6px var(--space-2) 0;gap:2px
+  border-bottom:1px solid color-mix(in srgb, var(--text-primary) 6%, transparent);
+  padding:var(--space-1-5) var(--space-2) 0;gap:var(--space-0-5)
 }
 [data-theme="light"] .paper-tab-btn{
   border-radius:10px 10px 0 0;
-  padding:10px 14px;
+  padding:var(--space-2-5) var(--space-3-5);
   border-bottom:none;
   position:relative
 }
-[data-theme="light"] .paper-tab-btn:hover{background:rgba(99,102,241,0.05)}
+[data-theme="light"] .paper-tab-btn:hover{background:color-mix(in srgb, var(--info-text) 5%, transparent)}
 [data-theme="light"] .paper-tab-btn.active{
   color:var(--accent-hover);
   background:var(--bg-primary);
   border-bottom:none;
   box-shadow:
-    0 -1px 0 rgba(0,0,0,0.05) inset
+    0 -1px 0 color-mix(in srgb, var(--text-primary) 5%, transparent) inset
 }
 [data-theme="light"] .paper-tab-btn.active::after{
-  content:'';position:absolute;top:6px;left:10px;right:10px;height:3px;border-radius:3px;
-  background:linear-gradient(90deg,var(--accent),#8b5cf6);
+  content:'';position:absolute;top:var(--space-1-5);left:var(--space-2-5);right:var(--space-2-5);height:3px;border-radius:3px;
+  background:linear-gradient(90deg,var(--accent),var(--accent));
   animation:paperTabSlideIn .28s cubic-bezier(.2,.9,.3,1.1)
 }
 @keyframes paperTabSlideIn{
@@ -260,62 +260,62 @@ html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-qa-send-btn:activ
 
 [data-theme="light"] .paper-qa-messages{padding:var(--space-5)}
 [data-theme="light"] .paper-qa-user{
-  background:linear-gradient(135deg,var(--accent),#7c7ff5);
-  color:#ffffff;
+  background:linear-gradient(135deg,var(--accent),var(--info-text));
+  color:var(--scrim-ink);
   border:none;
-  box-shadow:0 6px 16px -6px rgba(99,102,241,0.45)
+  box-shadow:0 6px 16px -6px color-mix(in srgb, var(--info-text) 45%, transparent)
 }
-[data-theme="light"] .paper-qa-user .paper-qa-msg-content{color:#ffffff}
-[data-theme="light"] .paper-qa-user .paper-qa-msg-content code{background:rgba(255,255,255,0.18);color:#fff}
+[data-theme="light"] .paper-qa-user .paper-qa-msg-content{color:var(--text-on-accent)}
+[data-theme="light"] .paper-qa-user .paper-qa-msg-content code{background:color-mix(in srgb, var(--surface-elevated) 18%, transparent);color:var(--text-on-accent)}
 [data-theme="light"] .paper-qa-assistant{
-  background:#ffffff;
-  border:1px solid rgba(0,0,0,0.06);
-  box-shadow:0 2px 8px rgba(40,30,20,0.06)
+  background:var(--surface-elevated);
+  border:1px solid color-mix(in srgb, var(--text-primary) 6%, transparent);
+  box-shadow:0 2px 8px color-mix(in srgb, var(--text-primary) 6%, transparent)
 }
 [data-theme="light"] .paper-qa-input-area{
-  background:rgba(255,255,255,0.8);
+  background:color-mix(in srgb, var(--surface-elevated) 80%, transparent);
   backdrop-filter:blur(8px);
-  border-top:1px solid rgba(0,0,0,0.06);
-  padding:14px
+  border-top:1px solid color-mix(in srgb, var(--text-primary) 6%, transparent);
+  padding:var(--space-3-5)
 }
 [data-theme="light"] #paperQAInput{
-  background:#ffffff;
-  border:1px solid rgba(0,0,0,0.1);
-  box-shadow:0 1px 3px rgba(40,30,20,0.04)
+  background:var(--surface-elevated);
+  border:1px solid color-mix(in srgb, var(--text-primary) 10%, transparent);
+  box-shadow:0 1px 3px color-mix(in srgb, var(--text-primary) 4%, transparent)
 }
 [data-theme="light"] #paperQAInput:focus{
   border-color:var(--accent);
-  box-shadow:0 0 0 3px rgba(99,102,241,0.12)
+  box-shadow:0 0 0 3px color-mix(in srgb, var(--info-text) 12%, transparent)
 }
 [data-theme="light"] .paper-qa-send-btn{
   background:linear-gradient(135deg,var(--accent),var(--accent-hover));
-  box-shadow:0 4px 12px -4px rgba(99,102,241,0.5)
+  box-shadow:0 4px 12px -4px color-mix(in srgb, var(--info-text) 50%, transparent)
 }
 [data-theme="light"] .paper-qa-send-btn:hover{
-  box-shadow:0 6px 16px -4px rgba(99,102,241,0.65);
+  box-shadow:0 6px 16px -4px color-mix(in srgb, var(--info-text) 65%, transparent);
   transform:translateY(-1px) scale(1.04)
 }
 
 [data-theme="light"] .paper-report-content,
 [data-theme="light"] .paper-report-body{
   font-family:'Inter','Plus Jakarta Sans','PingFang SC','Microsoft YaHei',system-ui,sans-serif;
-  font-size:calc(15px * var(--reader-font-scale,1));line-height:1.75;color:#202327;
-  padding:28px var(--space-8)
+  font-size:calc(15px * var(--reader-font-scale,1));line-height:1.75;color:var(--text-primary);
+  padding:var(--control-h-sm) var(--space-8)
 }
 [data-theme="light"] .paper-report-content h2,
 [data-theme="light"] .paper-report-body h2{
   font-family:'Plus Jakarta Sans','Inter',sans-serif;
-  font-weight:700;letter-spacing:-0.01em;color:#1f1c14;
-  border-bottom:1px solid rgba(0,0,0,0.08);padding-bottom:var(--space-2)
+  font-weight:700;letter-spacing:-0.01em;color:var(--text-primary);
+  border-bottom:1px solid color-mix(in srgb, var(--text-primary) 8%, transparent);padding-bottom:var(--space-2)
 }
 /* Light landing inherits base semantic tokens from 03-paper-reader.css. */
 
 [data-theme="light"] .paper-sidebar-current{
-  background:linear-gradient(135deg,rgba(99,102,241,0.06),transparent);
-  border-bottom:1px solid rgba(0,0,0,0.06)
+  background:linear-gradient(135deg,color-mix(in srgb, var(--info-text) 6%, transparent),transparent);
+  border-bottom:1px solid color-mix(in srgb, var(--text-primary) 6%, transparent)
 }
 [data-theme="light"] .paper-lib-item.active{
-  background:linear-gradient(90deg,rgba(99,102,241,0.1),transparent);
+  background:linear-gradient(90deg,color-mix(in srgb, var(--info-text) 10%, transparent),transparent);
   box-shadow:inset 3px 0 0 var(--accent)
 }
 
@@ -325,18 +325,18 @@ html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-qa-send-btn:activ
 [data-theme="light"] .paper-report-body::-webkit-scrollbar-thumb,
 [data-theme="light"] .paper-pdf-container::-webkit-scrollbar-thumb,
 [data-theme="light"] .paper-library-list::-webkit-scrollbar-thumb{
-  background:rgba(99,102,241,0.22);background-clip:content-box
+  background:color-mix(in srgb, var(--info-text) 22%, transparent);background-clip:content-box
 }
 [data-theme="light"] .paper-qa-messages::-webkit-scrollbar-thumb:hover,
 [data-theme="light"] .paper-report-content::-webkit-scrollbar-thumb:hover,
 [data-theme="light"] .paper-report-body::-webkit-scrollbar-thumb:hover,
 [data-theme="light"] .paper-pdf-container::-webkit-scrollbar-thumb:hover,
 [data-theme="light"] .paper-library-list::-webkit-scrollbar-thumb:hover{
-  background:rgba(99,102,241,0.42);background-clip:content-box
+  background:color-mix(in srgb, var(--info-text) 42%, transparent);background-clip:content-box
 }
-[data-theme="light"] .paper-toolbar-btn:active{transform:translateY(1px);box-shadow:0 0 0 1px rgba(99,102,241,0.2) inset}
+[data-theme="light"] .paper-toolbar-btn:active{transform:translateY(1px);box-shadow:0 0 0 1px color-mix(in srgb, var(--info-text) 20%, transparent) inset}
 [data-theme="light"] .paper-report-btn:active{transform:translateY(1px)}
-[data-theme="light"] .paper-qa-send-btn:active{transform:translateY(0) scale(.96);box-shadow:0 2px 8px -4px rgba(99,102,241,0.5)}
+[data-theme="light"] .paper-qa-send-btn:active{transform:translateY(0) scale(.96);box-shadow:0 2px 8px -4px color-mix(in srgb, var(--info-text) 50%, transparent)}
 
 /* ─────────────────────────────────────────
    TOFU — Cozy Study Nook
@@ -347,8 +347,8 @@ html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-qa-send-btn:activ
    ───────────────────────────────────────── */
 [data-theme="tofu"] .paper-mode-container{
   background:
-    radial-gradient(1200px 800px at 12% -10%,rgba(187,149,114,0.09),transparent 60%),
-    radial-gradient(900px 600px at 95% 110%,rgba(108,168,152,0.08),transparent 55%),
+    radial-gradient(1200px 800px at 12% -10%,color-mix(in srgb, var(--warning-text) 9%, transparent),transparent 60%),
+    radial-gradient(900px 600px at 95% 110%,color-mix(in srgb, var(--success-text) 8%, transparent),transparent 55%),
     var(--bg-primary);
   position:relative;
   font-family:var(--sans-body)
@@ -356,8 +356,8 @@ html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-qa-send-btn:activ
 [data-theme="tofu"] .paper-mode-container::before{
   content:'';position:absolute;inset:0;pointer-events:none;z-index:0;
   background-image:
-    radial-gradient(circle at 30% 20%,rgba(138,122,86,0.05) 0.6px,transparent 1.4px),
-    radial-gradient(circle at 70% 65%,rgba(138,122,86,0.04) 0.5px,transparent 1px);
+    radial-gradient(circle at 30% 20%,color-mix(in srgb, var(--bg-hover) 5%, transparent) 0.6px,transparent 1.4px),
+    radial-gradient(circle at 70% 65%,color-mix(in srgb, var(--bg-hover) 4%, transparent) 0.5px,transparent 1px);
   background-size:200px 200px,280px 280px;
   opacity:0.6
 }
@@ -365,81 +365,81 @@ html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-qa-send-btn:activ
 
 [data-theme="tofu"] .paper-left{border-right:var(--stitch)}
 [data-theme="tofu"] .paper-right{
-  background:linear-gradient(180deg,#F9F7F0,#F3F1E8);
+  background:linear-gradient(180deg,var(--surface-elevated),var(--bg-primary));
   border-left:var(--stitch)
 }
 [data-theme="tofu"] .paper-divider{background:transparent}
 [data-theme="tofu"] .paper-divider::after{
-  background:#C4B89E;
-  box-shadow:0 0 0 1px rgba(138,122,86,0.15)
+  background:var(--bg-hover);
+  box-shadow:0 0 0 1px color-mix(in srgb, var(--accent) 15%, transparent)
 }
 
 [data-theme="tofu"] .paper-pdf-toolbar{
-  background:linear-gradient(180deg,#F8F6F0,#EEEBDF);
+  background:linear-gradient(180deg,var(--surface-elevated),var(--bg-secondary));
   border-bottom:var(--stitch);
-  padding:6px 14px;gap:var(--space-2)
+  padding:var(--space-1-5) var(--space-3-5);gap:var(--space-2)
 }
 [data-theme="tofu"] .paper-toolbar-btn{
-  border:2px solid #C4B89E;
-  border-top-color:#DDD6C4;border-left-color:#DDD6C4;
-  border-right-color:#A89878;border-bottom-color:#A89878;
+  border:2px solid var(--border);
+  border-top-color:var(--border);border-left-color:var(--border);
+  border-right-color:var(--border);border-bottom-color:var(--border);
   border-radius:8px;
-  background:#FDFBF5;
-  color:#5C4A33;
+  background:var(--surface-elevated);
+  color:var(--text-primary);
   font-family:var(--sans-body);
-  box-shadow:0 2px 0 #C8BDA6,0 3px 0 #B8AD96;
+  box-shadow:0 2px 0 var(--text-primary),0 3px 0 var(--text-primary);
   transition:transform .12s cubic-bezier(.34,1.56,.64,1),box-shadow .12s
 }
 [data-theme="tofu"] .paper-toolbar-btn:hover{
-  background:#F5F1E4;color:#4A3820;
+  background:var(--bg-primary);color:var(--text-primary);
   transform:translateY(-1px);
-  box-shadow:0 3px 0 #C8BDA6,0 4px 0 #B8AD96
+  box-shadow:0 3px 0 var(--text-primary),0 4px 0 var(--text-primary)
 }
 [data-theme="tofu"] .paper-toolbar-btn:active{
   transform:translateY(2px);box-shadow:none
 }
 [data-theme="tofu"] .paper-toolbar-zoom-input{
-  background:#FDFBF5;border:2px solid #C4B89E;border-radius:6px;
-  font-family:var(--sans-body);color:#5C4A33
+  background:var(--surface-elevated);border:2px solid var(--border);border-radius:6px;
+  font-family:var(--sans-body);color:var(--text-primary)
 }
-[data-theme="tofu"] .paper-pdf-container{background:transparent;padding:var(--space-6);gap:18px}
+[data-theme="tofu"] .paper-pdf-container{background:transparent;padding:var(--space-6);gap:var(--space-4-5)}
 [data-theme="tofu"] .paper-page-label{
   font-family:var(--sans-body);font-weight:700;
-  background:#F0E9D4;color:#7A6B52;
-  border:1.5px solid #C4B89E;border-radius:6px;
+  background:var(--bg-secondary);color:var(--text-secondary);
+  border:1.5px solid var(--border);border-radius:6px;
   box-shadow:var(--clay-sm)}
 
 /* ── Tabs — JetBrains Mono pixel buttons ── */
 [data-theme="tofu"] .paper-tabs{
-  background:linear-gradient(180deg,#F0EDE0,#E8E4D4);
+  background:linear-gradient(180deg,var(--bg-secondary),var(--bg-secondary));
   border-bottom:var(--stitch);
-  padding:6px var(--space-2) 0;gap:var(--space-1)
+  padding:var(--space-1-5) var(--space-2) 0;gap:var(--space-1)
 }
 [data-theme="tofu"] .paper-tab-btn{
   font-family:var(--sans-body);
   font-size:var(--font-size-sm);font-weight:700;letter-spacing:0.04em;
-  color:#7A6B52;
+  color:var(--text-secondary);
   border:2px solid transparent;
   border-radius:10px 10px 0 0;
   border-bottom:none;
-  padding:10px 14px;
+  padding:var(--space-2-5) var(--space-3-5);
   transition:color var(--motion-fast) var(--ease-standard),background-color var(--motion-fast) var(--ease-standard),border-color var(--motion-fast) var(--ease-standard),transform var(--motion-fast) var(--ease-spring);
   position:relative
 }
 [data-theme="tofu"] .paper-tab-btn:hover{
-  color:#4A3820;background:rgba(187,149,114,0.08);
+  color:var(--text-primary);background:color-mix(in srgb, var(--warning-text) 8%, transparent);
   transform:translateY(-1px)
 }
 [data-theme="tofu"] .paper-tab-btn.active{
-  color:#4A3820;
-  background:#F9F7F0;
-  border:2px solid #C4B89E;border-bottom:none;
-  border-top-color:#DDD6C4;border-left-color:#DDD6C4;border-right-color:#A89878;
-  box-shadow:0 -2px 0 rgba(138,122,86,0.06)
+  color:var(--text-primary);
+  background:var(--surface-elevated);
+  border:2px solid var(--border);border-bottom:none;
+  border-top-color:var(--border);border-left-color:var(--border);border-right-color:var(--border);
+  box-shadow:0 -2px 0 color-mix(in srgb, var(--accent) 6%, transparent)
 }
 [data-theme="tofu"] .paper-tab-btn.active::after{
-  content:'';position:absolute;bottom:-2px;left:0;right:0;height:3px;
-  background:linear-gradient(90deg,#BB9572,#D4A875,#BB9572);
+  content:'';position:absolute;bottom:calc(var(--space-0-5) * -1);left:0;right:0;height:3px;
+  background:linear-gradient(90deg,var(--warning-text),var(--warning-text),var(--warning-text));
   border-radius:0
 }
 
@@ -451,50 +451,50 @@ html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-qa-send-btn:activ
   transition:transform .12s
 }
 [data-theme="tofu"] .paper-qa-user{
-  background:linear-gradient(135deg,#E5D4B8,#D4BE96);
-  color:#4A3820;
-  border:2px solid #BB9572;
-  border-top-color:#D4B98F;border-left-color:#D4B98F;
-  border-right-color:#9E7F5E;border-bottom-color:#9E7F5E;
+  background:linear-gradient(135deg,var(--bg-hover),var(--warning-text));
+  color:var(--text-primary);
+  border:2px solid var(--warning-text);
+  border-top-color:var(--warning-border);border-left-color:var(--warning-border);
+  border-right-color:var(--warning-text);border-bottom-color:var(--warning-text);
   box-shadow:
-    0 3px 0 #B0896A,
-    0 4px 0 #9A7658,
-    0 6px 10px rgba(120,100,70,0.1);
+    0 3px 0 var(--warning-text),
+    0 4px 0 var(--accent),
+    0 6px 10px color-mix(in srgb, var(--accent) 10%, transparent);
   border-bottom-right-radius:6px
 }
 [data-theme="tofu"] .paper-qa-assistant{
-  background:#F8F6F0;
-  color:#4A4233;
-  border:2px solid #C4B89E;
-  border-top-color:#DDD6C4;border-left-color:#DDD6C4;
-  border-right-color:#A89878;border-bottom-color:#A89878;
+  background:var(--surface-elevated);
+  color:var(--text-primary);
+  border:2px solid var(--border);
+  border-top-color:var(--border);border-left-color:var(--border);
+  border-right-color:var(--border);border-bottom-color:var(--border);
   box-shadow:
-    0 3px 0 #C8BDA6,
-    0 4px 0 #B8AD96,
-    0 6px 12px rgba(120,100,70,0.08);
+    0 3px 0 var(--text-primary),
+    0 4px 0 var(--text-primary),
+    0 6px 12px color-mix(in srgb, var(--accent) 8%, transparent);
   border-bottom-left-radius:6px;
   position:relative
 }
 [data-theme="tofu"] .paper-qa-assistant::before{
-  content:'';position:absolute;inset:3px;border:var(--stitch);border-radius:10px;pointer-events:none;opacity:0.4
+  content:'';position:absolute;inset:var(--space-1);border:var(--stitch);border-radius:10px;pointer-events:none;opacity:0.4
 }
 [data-theme="tofu"] .paper-qa-msg-content{
   font-size:13.5px;line-height:1.7;font-weight:450
 }
 [data-theme="tofu"] .paper-qa-msg-content code{
-  background:rgba(138,122,86,0.1);
-  border:1px solid rgba(138,122,86,0.18);
-  font-family:'JetBrains Mono',monospace;color:#5C4A33
+  background:color-mix(in srgb, var(--bg-hover) 10%, transparent);
+  border:1px solid color-mix(in srgb, var(--border) 18%, transparent);
+  font-family:'JetBrains Mono',monospace;color:var(--text-primary)
 }
 [data-theme="tofu"] .paper-qa-msg-content blockquote{
-  border-left:3px solid #BB9572;
-  background:rgba(187,149,114,0.06)
+  border-left:3px solid var(--warning-text);
+  background:color-mix(in srgb, var(--warning-text) 6%, transparent)
 }
 
 [data-theme="tofu"] .paper-qa-input-area{
-  background:linear-gradient(180deg,#F0EDE0,#E8E4D4);
+  background:linear-gradient(180deg,var(--bg-secondary),var(--bg-secondary));
   border-top:var(--stitch);
-  padding:14px
+  padding:var(--space-3-5)
 }
 [data-theme="tofu"] #paperQAInput{
   background:var(--surface-control);
@@ -533,7 +533,7 @@ html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-qa-send-btn:activ
 [data-theme="tofu"] .paper-report-btn,
 [data-theme="tofu"] .paper-report-model-btn{
   border:1px solid var(--border);
-  background:#FFFFFF;
+  background:var(--surface-elevated);
   color:var(--text-secondary);
   font-family:var(--sans-body);
   font-size:10.5px;font-weight:700;letter-spacing:0.03em;
@@ -544,27 +544,27 @@ html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-qa-send-btn:activ
 [data-theme="tofu"] .paper-report-btn:hover,
 [data-theme="tofu"] .paper-report-model-btn:hover{
   background:var(--bg-tertiary);color:var(--text-primary);
-  border-color:#C6CDD5;
+  border-color:var(--border);
   transform:none;
   box-shadow:none
 }
 [data-theme="tofu"] .paper-report-content,
 [data-theme="tofu"] .paper-report-body{
-  background:#FFFFFF;
+  background:var(--surface-elevated);
   color:var(--text-primary);
   font-family:var(--sans-body);
   font-size:calc(14.5px * var(--reader-font-scale,1));line-height:1.75;
-  padding:28px 34px
+  padding:var(--control-h-sm) var(--control-h-md)
 }
 [data-theme="tofu"] .paper-report-content h2,
 [data-theme="tofu"] .paper-report-body h2{
   font-weight:700;color:var(--text-primary);letter-spacing:-0.01em;
-  border-bottom:1px solid var(--border);padding-bottom:6px
+  border-bottom:1px solid var(--border);padding-bottom:var(--space-1-5)
 }
 [data-theme="tofu"] .paper-report-content blockquote,
 [data-theme="tofu"] .paper-report-body blockquote{
   border-left:3px solid var(--accent);
-  background:rgba(201,122,29,0.06);
+  background:color-mix(in srgb, var(--accent) 6%, transparent);
   padding:var(--space-2) var(--space-3);border-radius:0 6px 6px 0
 }
 
@@ -572,47 +572,47 @@ html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-qa-send-btn:activ
 
 /* ── Sidebar library — book spines feel ── */
 [data-theme="tofu"] .paper-sidebar-current{
-  background:linear-gradient(135deg,#F0E9D4,#E8DEC5);
+  background:linear-gradient(135deg,var(--bg-secondary),var(--bg-tertiary));
   border-bottom:var(--stitch)
 }
-[data-theme="tofu"] .paper-sidebar-title{color:#3A2F20;font-weight:700}
+[data-theme="tofu"] .paper-sidebar-title{color:var(--text-primary);font-weight:700}
 [data-theme="tofu"] .paper-sidebar-pages{
-  font-family:var(--sans-body);color:#9B8C6E
+  font-family:var(--sans-body);color:var(--text-tertiary)
 }
 [data-theme="tofu"] .paper-sidebar-lib-header{
-  font-family:var(--sans-body);color:#9B8C6E
+  font-family:var(--sans-body);color:var(--text-tertiary)
 }
 [data-theme="tofu"] .paper-lib-item{
   border:1.5px solid transparent;
   transition:background-color var(--motion-fast) var(--ease-standard),border-color var(--motion-fast) var(--ease-standard)
 }
 [data-theme="tofu"] .paper-lib-item:hover{
-  background:rgba(187,149,114,0.08);
-  border-color:rgba(187,149,114,0.2)
+  background:color-mix(in srgb, var(--warning-text) 8%, transparent);
+  border-color:color-mix(in srgb, var(--warning-text) 20%, transparent)
 }
 [data-theme="tofu"] .paper-lib-item.active{
-  background:linear-gradient(90deg,rgba(187,149,114,0.18),transparent);
-  border-color:rgba(187,149,114,0.3);
-  box-shadow:inset 4px 0 0 #BB9572
+  background:linear-gradient(90deg,color-mix(in srgb, var(--warning-text) 18%, transparent),transparent);
+  border-color:color-mix(in srgb, var(--warning-text) 30%, transparent);
+  box-shadow:inset 4px 0 0 var(--warning-text)
 }
-[data-theme="tofu"] .paper-lib-item-title{color:#4A4233}
-[data-theme="tofu"] .paper-lib-item.active .paper-lib-item-title{color:#3A2F20}
+[data-theme="tofu"] .paper-lib-item-title{color:var(--text-primary)}
+[data-theme="tofu"] .paper-lib-item.active .paper-lib-item-title{color:var(--text-primary)}
 [data-theme="tofu"] .paper-lib-item-meta{
-  font-family:var(--sans-body);font-size:10px;color:#9B8C6E
+  font-family:var(--sans-body);font-size:10px;color:var(--text-tertiary)
 }
 
 /* ── Selection toolbar — rounded pixel pill ── */
 [data-theme="tofu"] .paper-selection-bar{
-  background:#3A2F20;
-  border:2px solid #1A1410;
+  background:var(--bg-active);
+  border:2px solid var(--border);
   border-radius:12px;
-  box-shadow:0 4px 0 #1A1410,0 6px 14px rgba(60,45,20,0.4)
+  box-shadow:0 4px 0 var(--text-primary),0 6px 14px color-mix(in srgb, var(--text-primary) 40%, transparent)
 }
 [data-theme="tofu"] .paper-sel-btn{
   font-family:var(--sans-body);font-weight:700;
-  color:#F0E9D4;font-size:var(--font-size-xs)
+  color:var(--scrim-ink);font-size:var(--font-size-xs)
 }
-[data-theme="tofu"] .paper-sel-btn:hover{background:#BB9572}
+[data-theme="tofu"] .paper-sel-btn:hover{background:var(--accent);color:var(--text-on-accent)}
 
 /* Tofu — warm kinako scrollbar tint */
 [data-theme="tofu"] .paper-qa-messages::-webkit-scrollbar-thumb,
@@ -620,20 +620,20 @@ html:not([data-theme="light"]):not([data-theme="tofu"]) .paper-qa-send-btn:activ
 [data-theme="tofu"] .paper-report-body::-webkit-scrollbar-thumb,
 [data-theme="tofu"] .paper-pdf-container::-webkit-scrollbar-thumb,
 [data-theme="tofu"] .paper-library-list::-webkit-scrollbar-thumb{
-  background:rgba(187,149,114,0.45);background-clip:content-box
+  background:color-mix(in srgb, var(--warning-text) 45%, transparent);background-clip:content-box
 }
 [data-theme="tofu"] .paper-qa-messages::-webkit-scrollbar-thumb:hover,
 [data-theme="tofu"] .paper-report-content::-webkit-scrollbar-thumb:hover,
 [data-theme="tofu"] .paper-report-body::-webkit-scrollbar-thumb:hover,
 [data-theme="tofu"] .paper-pdf-container::-webkit-scrollbar-thumb:hover,
 [data-theme="tofu"] .paper-library-list::-webkit-scrollbar-thumb:hover{
-  background:rgba(187,149,114,0.7);background-clip:content-box
+  background:color-mix(in srgb, var(--warning-text) 70%, transparent);background-clip:content-box
 }
 
 /* ── Mobile tweaks for tofu paper mode ── */
 @media(max-width:768px){
-  [data-theme="tofu"] .paper-pdf-container{padding:14px}
-  [data-theme="tofu"] .paper-tab-btn{font-size:var(--font-size-xs);padding:var(--space-2) 10px}
+  [data-theme="tofu"] .paper-pdf-container{padding:var(--space-3-5)}
+  [data-theme="tofu"] .paper-tab-btn{font-size:var(--font-size-xs);padding:var(--space-2) var(--space-2-5)}
 }
 
 .ig-slot-retry-btn:hover{background:var(--bg-tertiary);border-color:var(--border-light);color:var(--text-primary)}

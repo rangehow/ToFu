@@ -27,6 +27,13 @@ export interface ContextMeterSnapshot {
   /** A cancellation of that request is in flight. */
   compactionCancelPending?: boolean;
   hasHistory: boolean;
+  /** Optional real prompt breakdown & live telemetry fields (null/omitted when unavailable). */
+  systemTokens?: number | null;
+  cachedTokens?: number | null;
+  historyTokens?: number | null;
+  headroomTokens?: number | null;
+  tokensPerSec?: number | null;
+  sessionCostUsd?: number | null;
 }
 export interface ContextMeterOptions {
   host: HTMLElement;
@@ -57,7 +64,13 @@ export function createContextMeter(options: ContextMeterOptions) {
   const track = span('ctx-meter-track', el);
   track.setAttribute('aria-hidden', 'true');
   span('ctx-meter-fill', track);
+  const segWrap = span('ctx-meter-segments', track);
+  span('ctx-seg ctx-seg-system', segWrap);
+  span('ctx-seg ctx-seg-cached', segWrap);
+  span('ctx-seg ctx-seg-history', segWrap);
   const pct = span('ctx-bar-pct', el);
+  const burn = span('ctx-burn-readout', el);
+  burn.hidden = true;
   const cap = span('ctx-bar-cap', el);
   const project = host.querySelector('#projectBar');
   if (project) project.after(el);
@@ -82,6 +95,26 @@ export function createContextMeter(options: ContextMeterOptions) {
     details.append(term, value);
     return { key, term, value };
   });
+  const extraTelemetryDefs = [
+    { key: 'systemTokens', fallback: 'System + tools' },
+    { key: 'cachedTokens', fallback: 'Cached prefix' },
+    { key: 'historyTokens', fallback: 'Conversation history' },
+    { key: 'headroomTokens', fallback: 'Remaining headroom' },
+    { key: 'tokensPerSec', fallback: 'Throughput' },
+    { key: 'sessionCostUsd', fallback: 'Session cost' },
+  ] as const;
+  const extraRows = extraTelemetryDefs.map((def) => {
+    const term = doc.createElement('dt');
+    const value = doc.createElement('dd');
+    term.hidden = true;
+    value.hidden = true;
+    details.append(term, value);
+    return { ...def, term, value };
+  });
+  const segLegend = doc.createElement('div');
+  segLegend.className = 'ctx-seg-legend';
+  segLegend.hidden = true;
+  panel.append(segLegend);
   const button = (className: string) => {
     const node = doc.createElement('button');
     node.type = 'button';
@@ -124,6 +157,11 @@ export function createContextMeter(options: ContextMeterOptions) {
   const text = (node: HTMLElement, value: string) => { if (node.textContent !== value) node.textContent = value; };
   const format = (n: number) => n >= 1_000_000 ? (n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1) + 'M'
     : n >= 1_000 ? (n / 1_000).toFixed(n >= 10_000 ? 0 : 1) + 'k' : String(n);
+  const formatUsd = (usd: number) => (usd >= 0.01 ? `$${usd.toFixed(2)}` : `$${usd.toFixed(4)}`);
+  const formatRate = (tps: number) => `${tps >= 100 ? Math.round(tps) : tps.toFixed(1)} tok/s`;
+  const posNum = (v: number | null | undefined): number | null => (
+    typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null
+  );
   function update(snapshot: ContextMeterSnapshot) {
 
     if (disposed) return;
@@ -145,8 +183,44 @@ export function createContextMeter(options: ContextMeterOptions) {
     text(cap, snapshot.limit == null ? '—' : format(snapshot.limit) + (snapshot.exact ? '' : ' ≈'));
     const fill = (Math.max(0, Math.min(1, Number.isFinite(snapshot.pctRaw) ? snapshot.pctRaw : 0)) * 100).toFixed(2) + '%';
     if (el.style.getPropertyValue('--ctx-fill') !== fill) el.style.setProperty('--ctx-fill', fill);
+
+    // Segmented context bar: only activate when real prompt breakdown exists.
+    const sysTok = posNum(snapshot.systemTokens);
+    const cacheTok = posNum(snapshot.cachedTokens);
+    const histTok = posNum(snapshot.historyTokens);
+    const headroomTok = typeof snapshot.headroomTokens === 'number' && Number.isFinite(snapshot.headroomTokens) && snapshot.headroomTokens >= 0
+      ? snapshot.headroomTokens
+      : (snapshot.known && snapshot.limit != null && snapshot.used > 0
+        ? Math.max(0, snapshot.limit - snapshot.used)
+        : null);
+    const denom = snapshot.known && snapshot.limit && snapshot.limit > 0 ? snapshot.limit : snapshot.used;
+    const hasSegments = denom > 0 && (sysTok !== null || cacheTok !== null);
+    if (hasSegments) {
+      const sysPct = Math.min(100, ((sysTok ?? 0) / denom) * 100);
+      const cachePct = Math.min(100 - sysPct, ((cacheTok ?? 0) / denom) * 100);
+      const residualHistory = histTok ?? Math.max(0, snapshot.used - (sysTok ?? 0) - (cacheTok ?? 0));
+      const histPct = Math.min(100 - sysPct - cachePct, (residualHistory / denom) * 100);
+      el.style.setProperty('--ctx-seg-sys-w', `${sysPct.toFixed(2)}%`);
+      el.style.setProperty('--ctx-seg-cache-w', `${cachePct.toFixed(2)}%`);
+      el.style.setProperty('--ctx-seg-hist-w', `${histPct.toFixed(2)}%`);
+      track.dataset.segmented = 'true';
+    } else {
+      delete track.dataset.segmented;
+    }
+
+    // Quiet live burn-rate & session cost readout (strictly from real telemetry).
+    const tps = posNum(snapshot.tokensPerSec);
+    const costUsd = posNum(snapshot.sessionCostUsd);
+    const burnParts: string[] = [];
+    if (tps !== null) burnParts.push(formatRate(tps));
+    if (costUsd !== null) burnParts.push(formatUsd(costUsd));
+    const burnText = burnParts.join(' · ');
+    setStableHidden(burn, !burnText);
+    text(burn, burnText);
+
     if (el.dataset.zone !== snapshot.zone) el.dataset.zone = snapshot.zone;
     setStableAttribute(el, 'aria-label', context + ': ' + (snapshot.known && snapshot.used > 0 ? percent : unknown)
+      + (burnText ? ' · ' + burnText : '')
       + (compacting ? ' · ' + tt('conversationBar.compacting', 'Compacting…') : '')
       + (scheduled ? ' · ' + scheduledLabel : ''));
     text(heading, tt('conversationBar.contextDetails', 'Context details'));
@@ -155,6 +229,48 @@ export function createContextMeter(options: ContextMeterOptions) {
       snapshot.limit == null ? unknown : String(snapshot.limit) + (snapshot.exact ? '' : ' · ' + estimated),
       snapshot.compactions == null ? unknown : String(snapshot.compactions)];
     rows.forEach((row, i) => { text(row.term, tt('conversationBar.' + row.key, defaults[i])); text(row.value, values[i]); });
+
+    const resolvedHistoryTok = histTok ?? (hasSegments ? Math.max(0, snapshot.used - (sysTok ?? 0) - (cacheTok ?? 0)) : null);
+    const extraValues: Record<(typeof extraTelemetryDefs)[number]['key'], string | null> = {
+      systemTokens: sysTok !== null ? format(sysTok) : null,
+      cachedTokens: cacheTok !== null
+        ? (snapshot.used > 0 ? `${format(cacheTok)} (${Math.min(100, Math.round((cacheTok / snapshot.used) * 100))}%)` : format(cacheTok))
+        : null,
+      historyTokens: resolvedHistoryTok !== null && resolvedHistoryTok > 0 ? format(resolvedHistoryTok) : null,
+      headroomTokens: headroomTok !== null ? format(headroomTok) : null,
+      tokensPerSec: tps !== null ? formatRate(tps) : null,
+      sessionCostUsd: costUsd !== null ? formatUsd(costUsd) : null,
+    };
+    for (const row of extraRows) {
+      const val = extraValues[row.key];
+      const hide = val === null;
+      setStableHidden(row.term, hide);
+      setStableHidden(row.value, hide);
+      if (val !== null) {
+        text(row.term, tt('conversationBar.' + row.key, row.fallback));
+        text(row.value, val);
+      }
+    }
+
+    setStableHidden(segLegend, !hasSegments);
+    if (hasSegments) {
+      const legendItems: Array<[string, string]> = [];
+      if (sysTok !== null) legendItems.push(['system', `${tt('conversationBar.systemTokens', 'System + tools')} ${format(sysTok)}`]);
+      if (cacheTok !== null) legendItems.push(['cached', `${tt('conversationBar.cachedTokens', 'Cached')} ${format(cacheTok)}`]);
+      if (resolvedHistoryTok !== null && resolvedHistoryTok > 0) {
+        legendItems.push(['history', `${tt('conversationBar.historyTokens', 'History')} ${format(resolvedHistoryTok)}`]);
+      }
+      if (headroomTok !== null) legendItems.push(['headroom', `${tt('conversationBar.headroomTokens', 'Headroom')} ${format(headroomTok)}`]);
+      segLegend.replaceChildren(...legendItems.map(([cls, caption]) => {
+        const chip = doc.createElement('span');
+        chip.className = 'ctx-seg-legend-item';
+        const dot = doc.createElement('span');
+        dot.className = `ctx-seg-dot ctx-seg-${cls}`;
+        dot.setAttribute('aria-hidden', 'true');
+        chip.append(dot, doc.createTextNode(caption));
+        return chip;
+      }));
+    }
     text(scheduledStatus, scheduled ? scheduledLabel : '');
     setStableHidden(scheduledStatus, !scheduled);
     const cancelling = scheduled && Boolean(snapshot.compactionCancelPending);

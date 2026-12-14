@@ -26,13 +26,40 @@ function receiptModule() {
     { exports, require: () => ({ escapeHtmlText: value => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') }) });
   return exports;
 }
+let cachedToolRoundDisplay = null;
+function toolRoundPresentationModule() {
+  if (cachedToolRoundDisplay) return cachedToolRoundDisplay;
+  const loaded = new Map();
+  const baseDir = `${root}/frontend/src/conversation/presentation`;
+  function loadTs(file) {
+    if (loaded.has(file)) return loaded.get(file);
+    const exports = {};
+    loaded.set(file, exports);
+    const source = fs.readFileSync(file, 'utf8');
+    vm.runInNewContext(
+      ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText,
+      {
+        exports, Object, String, RegExp, Set, Map, Date, Array, Number, Boolean, JSON, Math,
+        require: spec => {
+          const resolved = `${require('node:path').resolve(require('node:path').dirname(file), spec)}.ts`;
+          return loadTs(resolved);
+        },
+      },
+    );
+    return exports;
+  }
+  cachedToolRoundDisplay = loadTs(`${baseDir}/tool-round-presentation.ts`);
+  return cachedToolRoundDisplay;
+}
 function runtime() {
   const locale = JSON.parse(fs.readFileSync(`${root}/frontend/src/i18n/locales/en.json`, 'utf8'));
+  const toolRoundDisplay = toolRoundPresentationModule();
   const context = vm.createContext({ console, Date, Set, Map,
     escapeHtml: String, t: (key, params = {}) => (/^(bgActivity\.summary|swarm\.summary|swarm\.failure|swarm\.phase\.failed)/.test(key)
       ? locale[key] || key : key).replace(/\{(\w+)\}/g, (match, name) => params[name] ?? match), renderMarkdown: String,
     _toolIcon: () => '', _toolDisplayName: String,
-    _TOOL_DISPLAY: {}, toolRoundSvg: () => '<svg></svg>',
+    _TOOL_DISPLAY: {}, explicitToolRoundDisplay: toolRoundDisplay.explicitToolRoundDisplay,
+    toolRoundSvg: () => '<svg></svg>',
     _swEnsureTicker: () => {}, _swDemandReconciliation: () => {},
     SWARM_RECONCILIATION_POLICY: { intervalMs: 20000, fastMs: 1000 },
 

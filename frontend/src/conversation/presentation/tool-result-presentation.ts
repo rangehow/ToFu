@@ -24,6 +24,7 @@ import {
   detectCodeLanguage,
   highlightCodeToHtml,
 } from './code-highlight';
+import { renderEnhancedLineDiffHtml } from './diff-highlight';
 import type {
   WriteGateRefusalPresentation,
 } from './write-gate-refusal';
@@ -454,97 +455,7 @@ function stripDuplicatePathPrefix(description: string, path: string): string {
  * Exported for the paper proposal review card, which renders the same
  * search/replace hunks through this exact diff presentation. */
 export function renderLineDiffHtml(oldText: string, newText: string): string {
-  const oldLines = oldText ? oldText.split('\n') : [];
-  const newLines = newText ? newText.split('\n') : [];
-  if (!oldLines.length && !newLines.length) return '';
-
-  if (!newLines.length || (newLines.length === 1 && newLines[0] === '')) {
-    const linesHtml = oldLines.map((line) => (
-      '<div class="bdiff-line bdiff-del"><span class="bdiff-sign">-</span>'
-      + `<code>${escapeHtmlText(line)}</code></div>`
-    )).join('');
-    return `<div class="bdiff-block">${linesHtml}</div>`;
-  }
-  if (!oldLines.length || (oldLines.length === 1 && oldLines[0] === '')) {
-    const linesHtml = newLines.map((line) => (
-      '<div class="bdiff-line bdiff-add"><span class="bdiff-sign">+</span>'
-      + `<code>${escapeHtmlText(line)}</code></div>`
-    )).join('');
-    return `<div class="bdiff-block">${linesHtml}</div>`;
-  }
-
-  const oldCount = oldLines.length;
-  const newCount = newLines.length;
-  if (oldCount + newCount > 300) {
-    const deletedHtml = oldLines.map((line) => (
-      '<div class="bdiff-line bdiff-del"><span class="bdiff-sign">-</span>'
-      + `<code>${escapeHtmlText(line)}</code></div>`
-    )).join('');
-    const addedHtml = newLines.map((line) => (
-      '<div class="bdiff-line bdiff-add"><span class="bdiff-sign">+</span>'
-      + `<code>${escapeHtmlText(line)}</code></div>`
-    )).join('');
-    return `<div class="bdiff-block">${deletedHtml}`
-      + `<div class="bdiff-sep"></div>${addedHtml}</div>`;
-  }
-
-  const longestCommonSubsequence = Array.from(
-    { length: oldCount + 1 },
-    () => new Uint16Array(newCount + 1),
-  );
-  for (let oldIndex = 1; oldIndex <= oldCount; oldIndex += 1) {
-    for (let newIndex = 1; newIndex <= newCount; newIndex += 1) {
-      longestCommonSubsequence[oldIndex][newIndex] = (
-        oldLines[oldIndex - 1] === newLines[newIndex - 1]
-          ? longestCommonSubsequence[oldIndex - 1][newIndex - 1] + 1
-          : Math.max(
-            longestCommonSubsequence[oldIndex - 1][newIndex],
-            longestCommonSubsequence[oldIndex][newIndex - 1],
-          )
-      );
-    }
-  }
-
-  const operations: Array<Readonly<{
-    type: 'ctx' | 'add' | 'del';
-    text: string;
-  }>> = [];
-  let oldIndex = oldCount;
-  let newIndex = newCount;
-  while (oldIndex > 0 || newIndex > 0) {
-    if (
-      oldIndex > 0
-      && newIndex > 0
-      && oldLines[oldIndex - 1] === newLines[newIndex - 1]
-    ) {
-      operations.push({ type: 'ctx', text: oldLines[oldIndex - 1] });
-      oldIndex -= 1;
-      newIndex -= 1;
-    } else if (
-      newIndex > 0
-      && (
-        oldIndex === 0
-        || longestCommonSubsequence[oldIndex][newIndex - 1]
-          >= longestCommonSubsequence[oldIndex - 1][newIndex]
-      )
-    ) {
-      operations.push({ type: 'add', text: newLines[newIndex - 1] });
-      newIndex -= 1;
-    } else {
-      operations.push({ type: 'del', text: oldLines[oldIndex - 1] });
-      oldIndex -= 1;
-    }
-  }
-  operations.reverse();
-  const linesHtml = operations.map((operation) => {
-    const sign = operation.type === 'del'
-      ? '-'
-      : operation.type === 'add' ? '+' : ' ';
-    return `<div class="bdiff-line bdiff-${operation.type}">`
-      + `<span class="bdiff-sign">${sign}</span>`
-      + `<code>${escapeHtmlText(operation.text)}</code></div>`;
-  }).join('');
-  return `<div class="bdiff-block">${linesHtml}</div>`;
+  return renderEnhancedLineDiffHtml(oldText, newText);
 }
 
 function renderOperationPillHtml(operationName: string): string {

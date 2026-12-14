@@ -21,11 +21,15 @@ use tofu_media_studio::motion::{
             load_approval_record, record_spend_and_check_budget, verify_approval_token,
             ApprovalToken, LedgerEntry, MediaSpendKind,
         },
-        dispatch_cinema_op, resolve_binary,
+        dispatch_cinema_op,
+        narrated_deck::{render_narrated_deck, NarratedDeckRequest, SynthesizedClip},
+        resolve_binary,
+        typography::rasterize_html_batch_default,
     },
     gates::check_storyboard,
     shot_recipes::shot_contract_errors,
 };
+use tofu_media_studio::slides::deck_composer;
 
 use super::fs_ops::resolve_confined_path;
 use super::media_inspect::load_sheet_as_verified_image;
@@ -147,24 +151,33 @@ pub fn run_cinema_tool_for_role(
         match tool_name {
             "cinema_cost_quote" => {
                 let hint = if session_role == SessionRole::TaskWorkerL2 {
-                    "Return this quote_hash, itemised cost, and estimated_cost_usd to your Coordinator (never ask the human directly) so the Coordinator can obtain owner approval under the canonical project's .tofu_cinema/approvals.json before resuming paid generation."
+                    "Return this quote_hash, itemised cost, and estimated_cost_usd to your Coordinator (never ask the human directly) so the Coordinator can obtain owner approval under the canonical project's .tofu_cinema/approvals.json before resuming paid generation. Note: zero-cost local PPT/editing/compositing/local-TTS operations do NOT require budget approval."
                 } else {
-                    "Present this quote for owner budget approval and STOP until approval is recorded; then pass this quote_hash and estimated_cost_usd to generate_image / generate_video / generate_audio_stem / generate_speech (or hand them to a delegated Worker)."
+                    "Present this quote for owner budget approval and STOP until approval is recorded; then pass this quote_hash and estimated_cost_usd to paid tools (generate_image / generate_video / generate_audio_stem / generate_speech / slides_to_video with tts_backend='provider') or pass them to parallel Workers. Zero-cost local PPTX and local-TTS paths skip approval."
                 };
                 obj.entry("next_step_hint".to_string())
                     .or_insert_with(|| json!(hint));
+                obj.entry("budget_mode".to_string())
+                    .or_insert_with(|| json!("paid_api_quote"));
             }
             "cinema_lock_anchor" => {
+                obj.entry("budget_mode".to_string())
+                    .or_insert_with(|| json!("zero_cost_local"));
                 obj.entry("next_step_hint".to_string()).or_insert_with(|| {
                     json!("Visually inspect the attached lock_sheet.jpg; gather candidate taste ratings if selecting hero plates, then call cinema_prepare_first_frame before any generate_video I2V call.")
                 });
             }
             "cinema_render_cutlist" | "cinema_mux_av" => {
+                obj.entry("budget_mode".to_string())
+                    .or_insert_with(|| json!("zero_cost_local"));
                 obj.entry("next_step_hint".to_string()).or_insert_with(|| {
-                    json!("Check av_qa (has_audio, sync_delta_s, subtitle_vtt_path) and call inspect_video on the rendered MP4 to visually verify framing, transitions, and title legibility before delivering.")
+                    json!("Check av_qa (has_audio, av_drift_s, subtitle_vtt_path) and call inspect_video on the rendered MP4 to visually verify framing, transitions, and CJK/Latin typography before delivering.")
                 });
             }
-            _ => {}
+            _ => {
+                obj.entry("budget_mode".to_string())
+                    .or_insert_with(|| json!("zero_cost_local"));
+            }
         }
     }
 
@@ -192,7 +205,334 @@ pub fn run_cinema_tool_for_role(
         }
     }
 
-    Ok((result.to_string(), staged))
+    Ok((slim_tool_receipt(result).to_string(), staged))
+}
+
+/// Keep LLM-facing deliverable tool receipts lean while full details remain persisted on disk
+/// (`.pptd.json`, `.narrated.json`, `ledger.jsonl`), avoiding token bloat for Leads & Workers.
+pub fn slim_tool_receipt(mut val: Value) -> Value {
+    if let Some(obj) = val.as_object_mut() {
+        for big_array in ["timeline_cues", "pages_outline", "slides_summary"] {
+            if let Some(arr) = obj.get(big_array).and_then(Value::as_array) {
+                if arr.len() > 20 {
+                    let total = arr.len();
+                    let head: Vec<Value> = arr.iter().take(20).cloned().collect();
+                    obj.insert(big_array.to_owned(), Value::Array(head));
+                    obj.insert(format!("{big_array}_total"), json!(total));
+                }
+            }
+        }
+        if let Some(arr) = obj.get("validation_findings").and_then(Value::as_array) {
+            if arr.len() > 10 {
+                let total = arr.len();
+                let head: Vec<Value> = arr.iter().take(10).cloned().collect();
+                obj.insert("validation_findings".into(), Value::Array(head));
+                obj.insert("validation_findings_total".into(), json!(total));
+            }
+        }
+    }
+    val
+}
+
+/// Render and attach a multi-slide visual contact sheet (`<stem>_contact_sheet.jpg`) for an
+/// editable `.pptx` deck when headless Chromium is installed on the host, enabling mandatory
+/// visual QA for Workers (self-check) and Coordinators (final acceptance).
+pub fn attach_deck_contact_sheet_if_possible(
+    pptx_path: &Path,
+    enabled: bool,
+) -> Option<(String, String, MessageImage)> {
+    if !enabled {
+        return None;
+    }
+    let sidecar = deck_composer::sidecar_path_for_pptx(pptx_path);
+    if !sidecar.is_file() {
+        return None;
+    }
+    let sheet_path = pptx_path.with_extension("contact_sheet.jpg");
+    let rendered = deck_composer::render_deck_contact_sheet_with(
+        pptx_path,
+        &sheet_path,
+        None,
+        480,
+        rasterize_html_batch_default,
+    )
+    .ok()?;
+    let sp = rendered
+        .get("contact_sheet")
+        .and_then(Value::as_str)
+        .map(str::to_owned)?;
+    let img = load_sheet_as_verified_image(Path::new(&sp))?;
+    Some((
+        sp.clone(),
+        format!("Slide deck visual contact sheet ({sp})"),
+        img,
+    ))
+}
+
+/// One-shot deterministic `slides_to_video` tool with strict zero-cost vs paid-API separation:
+/// - `tts_backend="local" | "paced"` (or `auto` with no paid TTS approval/provider): runs
+///   immediately with ZERO budget approval (`budget_mode: "zero_cost_local"`).
+/// - `tts_backend="provider"` (or `auto` with `quote_hash` + `media_provider`): verifies
+///   pre-spend budget approval (inheriting Lead-approved `.tofu_cinema/approvals.json` across
+///   worktrees) before synthesizing paid TTS segments, and automatically attaches the rendered
+///   frame contact sheet for vision acceptance QA.
+pub fn run_slides_to_video_with_context(
+    workspace: &Path,
+    owner_user_id: u64,
+    session_role: SessionRole,
+    fallback_approval_roots: &[PathBuf],
+    args: &Value,
+    media_provider: Option<&MediaGenTool>,
+) -> Result<(String, Option<(String, MessageImage)>), String> {
+    let resolved_args = resolve_payload_paths(
+        workspace,
+        args,
+        &[
+            "deck_path",
+            "pptx_path",
+            "path",
+            "out_mp4",
+            "output_path",
+            "out_path",
+            "bgm_path",
+            "project_dir",
+            "base_dir",
+        ],
+    )?;
+    let req = NarratedDeckRequest::from_payload(&resolved_args, workspace)?;
+    let ffmpeg = resolve_binary(
+        resolved_args.get("ffmpeg_path").and_then(Value::as_str),
+        "TOFU_FFMPEG_PATH",
+        "ffmpeg",
+    )
+    .or_else(|| resolve_binary(None, "TOFU_FFMPEG", "ffmpeg"))
+    .ok_or_else(|| {
+        "ffmpeg binary not found on PATH, TOFU_FFMPEG_PATH, or TOFU_FFMPEG (pass ffmpeg_path explicitly if installed elsewhere)".to_string()
+    })?;
+
+    let wants_paid_provider = req.tts_backend == "provider"
+        || (req.tts_backend == "auto"
+            && media_provider.is_some()
+            && args
+                .get("quote_hash")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty()));
+
+    let mut paid_ledger: Option<(PathBuf, String, f64, Option<f64>)> = None;
+    if wants_paid_provider {
+        let primary_project_dir: PathBuf = match args.get("project_dir").and_then(Value::as_str) {
+            Some(dir) if !dir.trim().is_empty() => resolve_confined_path(workspace, dir)?,
+            _ => workspace.join(".tofu_cinema"),
+        };
+        let is_worker = session_role == SessionRole::TaskWorkerL2;
+        let quote_hash = args
+            .get("quote_hash")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                if is_worker {
+                    "budget_approval_required: slides_to_video with tts_backend='provider' requires an approved 'quote_hash'. Call cinema_cost_quote and escalate to your Coordinator (or pass tts_backend='local' for zero-cost local/cached synthesis).".to_string()
+                } else {
+                    "budget gate refused slides_to_video (tts_backend='provider'): missing 'quote_hash'. Call cinema_cost_quote for owner approval first, or pass tts_backend='local' for zero-cost local synthesis.".to_string()
+                }
+            })?;
+        let estimated_cost_usd = args
+            .get("estimated_cost_usd")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.05);
+        let mut ledger_dir = primary_project_dir.clone();
+        let token: ApprovalToken = if let Some(val) =
+            args.get("approval_token").filter(|v| !v.is_null())
+        {
+            serde_json::from_value(val.clone()).map_err(|e| {
+                format!("budget gate refused slides_to_video: invalid approval_token: {e}")
+            })?
+        } else {
+            let mut dirs = vec![primary_project_dir];
+            for root in fallback_approval_roots {
+                let dot = root.join(".tofu_cinema");
+                if !dirs.contains(&dot) {
+                    dirs.push(dot);
+                }
+                if !dirs.contains(root) {
+                    dirs.push(root.clone());
+                }
+            }
+            let mut found = None;
+            for d in &dirs {
+                if d.is_dir() {
+                    if let Ok(Some(rec)) = load_approval_record(d, quote_hash) {
+                        found = Some((d.clone(), rec));
+                        break;
+                    }
+                }
+            }
+            let (matched_dir, persisted) = found.ok_or_else(|| {
+                if is_worker {
+                    format!(
+                        "budget_approval_required: slides_to_video quote_hash '{quote_hash}' is not approved yet. Escalate to your Coordinator (or use tts_backend='local' for zero-cost local synthesis)."
+                    )
+                } else {
+                    format!(
+                        "budget gate refused slides_to_video: quote_hash '{quote_hash}' has not been approved yet. Approve the quote card first, or use tts_backend='local'."
+                    )
+                }
+            })?;
+            let expected_owner = format!("user:{owner_user_id}");
+            if persisted.approved_by != expected_owner {
+                return Err(
+                    "budget gate refused slides_to_video: approval belongs to another owner"
+                        .to_string(),
+                );
+            }
+            ledger_dir = matched_dir;
+            persisted
+        };
+        verify_approval_token(&token, quote_hash, estimated_cost_usd)
+            .map_err(|e| format!("budget gate refused slides_to_video: {e}"))?;
+        let cap = args
+            .get("budget_cap_usd")
+            .and_then(Value::as_f64)
+            .map(|c| c.min(token.max_usd))
+            .or(Some(token.max_usd));
+        paid_ledger = Some((ledger_dir, quote_hash.to_owned(), estimated_cost_usd, cap));
+    }
+
+    let tmp_seg_dir = req
+        .out_mp4
+        .parent()
+        .unwrap_or(workspace)
+        .join(".narrated_cache")
+        .join("provider_tmp");
+    let paid_calls = std::cell::Cell::new(0usize);
+    let synth_cb = |seg_id: &str,
+                    _speaker: Option<&str>,
+                    voice: &str,
+                    speed: Option<f64>,
+                    instructions: Option<&str>,
+                    text: &str|
+     -> Result<SynthesizedClip, String> {
+        let provider = media_provider.ok_or_else(|| "no TTS provider configured".to_string())?;
+        let _ = std::fs::create_dir_all(&tmp_seg_dir);
+        let seg_out = tmp_seg_dir.join(format!("{seg_id}.wav"));
+        let mut tts_args = json!({
+            "text": text,
+            "voice": voice,
+            "output_path": seg_out.to_string_lossy(),
+        });
+        if let Some(sp) = speed {
+            tts_args["speed"] = json!(sp);
+        }
+        if let Some(ins) = instructions {
+            tts_args["instructions"] = json!(ins);
+        }
+        if let Some(mid) = args.get("model_id").and_then(Value::as_str) {
+            tts_args["model_id"] = json!(mid);
+        }
+        if let Some(cid) = args.get("creator_id").and_then(Value::as_str) {
+            tts_args["creator_id"] = json!(cid);
+        }
+        let resp = provider("generate_speech", owner_user_id, &tts_args)?;
+        paid_calls.set(paid_calls.get() + 1);
+        let produced = resp
+            .get("output_path")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .unwrap_or(seg_out);
+        let bytes =
+            std::fs::read(&produced).map_err(|e| format!("failed reading TTS output: {e}"))?;
+        let ext = produced
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("wav")
+            .to_owned();
+        Ok(SynthesizedClip {
+            bytes,
+            ext,
+            tier: "provider".to_owned(),
+            provider: resp
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("configured")
+                .to_owned(),
+            model: resp
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("tts")
+                .to_owned(),
+        })
+    };
+
+    let mut receipt = render_narrated_deck(
+        &req,
+        &ffmpeg,
+        None,
+        if wants_paid_provider && media_provider.is_some() {
+            Some(&synth_cb)
+        } else {
+            None
+        },
+    )?;
+
+    if let (Some((ledger_dir, qhash, est_usd, cap)), true) = (paid_ledger, paid_calls.get() > 0) {
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let entry = LedgerEntry {
+            timestamp_ms: ts_ms,
+            owner_id: owner_user_id.to_string(),
+            quote_hash: qhash,
+            kind: MediaSpendKind::Speech,
+            creator_id: args
+                .get("creator_id")
+                .and_then(Value::as_str)
+                .unwrap_or("configured")
+                .to_owned(),
+            model_id: args
+                .get("model_id")
+                .and_then(Value::as_str)
+                .unwrap_or("tts")
+                .to_owned(),
+            units: paid_calls.get() as f64,
+            cost_usd: est_usd,
+            provider_request_id: None,
+        };
+        if let Ok(lr) = record_spend_and_check_budget(&ledger_dir, &entry, cap) {
+            if let Some(obj) = receipt.as_object_mut() {
+                obj.insert("ledger".into(), lr);
+            }
+        }
+    }
+
+    let mut staged = None;
+    let attach_sheet = args
+        .get("attach_sheet")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if attach_sheet {
+        if let Some(sp) = receipt
+            .get("contact_sheet")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        {
+            if let Some(img) = load_sheet_as_verified_image(Path::new(&sp)) {
+                if let Some(obj) = receipt.as_object_mut() {
+                    obj.insert("attached_sheet_for_vision".into(), json!(true));
+                }
+                staged = Some((format!("slides_to_video contact sheet ({sp})"), img));
+            }
+        }
+    }
+
+    if let Some(obj) = receipt.as_object_mut() {
+        obj.insert(
+            "next_step_hint".into(),
+            json!("Review the attached contact sheet, av_qa (has_audio, av_drift_s), and audio_qa (integrated_lufs, ducked_buses) before delivering; users can edit any slide or re-dub any segment directly in Slide Studio / Video Theater."),
+        );
+    }
+
+    Ok((slim_tool_receipt(receipt).to_string(), staged))
 }
 
 /// Native pure-Rust `motion_video_env_check`, `motion_video_storyboard_check`,
@@ -1064,7 +1404,7 @@ mod tests {
             other => panic!("unexpected restyle run: {other:?}"),
         }
 
-        // 3. Lead inspects the Worker's exported PPTX via slides_qa (read-only)
+        // 3. Lead inspects the Worker's exported PPTX via slides_qa (read-only + visual contact sheet)
         let qa_call = ToolCall {
             id: "lead_qa".into(),
             name: "slides_qa".into(),
@@ -1081,8 +1421,63 @@ mod tests {
                 assert_eq!(v["ok"], true);
                 assert_eq!(v["editable"], true);
                 assert_eq!(v["theme_preset"], "executive_navy");
+                if tofu_media_studio::motion::cinema::typography::find_headless_chromium().is_some()
+                {
+                    assert_eq!(v["attached_sheet_for_vision"], true);
+                    assert_eq!(lead_port.drain_pending_tool_images().len(), 1);
+                }
             }
             other => panic!("unexpected lead qa run: {other:?}"),
+        }
+
+        // 4. Worker can undo via revert_slides; Coordinator is refused on slides_to_video & revert_slides
+        let revert_call = ToolCall {
+            id: "revert_1".into(),
+            name: "revert_slides".into(),
+            arguments: json!({
+                "path": "slides/q4.pptx",
+                "history_action": "undo"
+            })
+            .to_string(),
+        };
+        assert!(matches!(
+            lead_port.run(&revert_call, &CancelToken::new()),
+            ToolRun::RefusedBeforeEntry { .. }
+        ));
+        match worker_port.run(&revert_call, &CancelToken::new()) {
+            ToolRun::Finished { output, is_error } => {
+                assert!(!is_error, "Worker revert_slides failed: {output}");
+                let v: serde_json::Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(v["ok"], true);
+                assert_eq!(v["history"]["can_redo"], true);
+            }
+            other => panic!("unexpected worker revert run: {other:?}"),
+        }
+
+        let s2v_call = ToolCall {
+            id: "s2v_1".into(),
+            name: "slides_to_video".into(),
+            arguments: json!({
+                "deck_path": "slides/q4.pptx",
+                "tts_backend": "provider"
+            })
+            .to_string(),
+        };
+        assert!(matches!(
+            lead_port.run(&s2v_call, &CancelToken::new()),
+            ToolRun::RefusedBeforeEntry { .. }
+        ));
+        // Even if ffmpeg is absent or present, paid provider slides_to_video enforces approval gate or reports ffmpeg cleanly
+        if tofu_media_studio::motion::cinema::resolve_binary(None, "TOFU_FFMPEG_PATH", "ffmpeg")
+            .is_some()
+        {
+            match worker_port.run(&s2v_call, &CancelToken::new()) {
+                ToolRun::Finished { output, is_error } => {
+                    assert!(is_error);
+                    assert!(output.contains("budget_approval_required"), "got: {output}");
+                }
+                other => panic!("unexpected worker s2v run: {other:?}"),
+            }
         }
 
         let _ = std::fs::remove_dir_all(&ws);

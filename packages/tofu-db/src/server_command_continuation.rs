@@ -143,7 +143,7 @@ impl CompiledOwnedCommand {
                     prepared,
                 }))
             }
-            ParallelPreparationOutcome::Fallback => {
+            ParallelPreparationOutcome::Fallback | ParallelPreparationOutcome::FallbackWarmed => {
                 Ok(OwnedCommandOutcome::Fallback(self.admitted))
             }
             ParallelPreparationOutcome::Finished(response) => {

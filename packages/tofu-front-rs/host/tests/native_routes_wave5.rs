@@ -56,6 +56,7 @@ struct Wave5MockStore {
     system_health_ready: Mutex<Option<bool>>,
     egress_agents: Mutex<HashMap<i64, String>>,
     round_directory_stale_seq: Mutex<Option<i64>>,
+    scheduler_tasks: Mutex<HashMap<(i64, String), Value>>,
 }
 
 impl Wave5MockStore {
@@ -409,13 +410,29 @@ impl ApiStoragePort for Wave5MockStore {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
+                let guard = self.artifacts.lock().unwrap();
+                let found = if owner > 0 {
+                    guard.get(&(owner, aid)).cloned()
+                } else {
+                    guard
+                        .iter()
+                        .find(|((_, id), _)| id == &aid)
+                        .map(|(_, v)| v.clone())
+                };
+                Ok(found.unwrap_or(Value::Null))
+            }
+            "scheduler.task.get" => {
+                let tid = payload
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
                 Ok(self
-                    .artifacts
+                    .scheduler_tasks
                     .lock()
                     .unwrap()
-                    .iter()
-                    .find(|((_, id), _)| id == &aid)
-                    .map(|(_, v)| v.clone())
+                    .get(&(owner, tid))
+                    .cloned()
                     .unwrap_or(Value::Null))
             }
             "artifact.list" => {
@@ -1116,6 +1133,57 @@ impl ApiStoragePort for Wave5MockStore {
                     .insert(owner, agent_id.clone());
                 Ok(json!({"agent_id": agent_id}))
             }
+            "artifact.create" => {
+                let aid = payload
+                    .get("artifact_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut row = payload.clone();
+                row.insert("id".to_owned(), Value::String(aid.clone()));
+                if let Some(cid) = payload.get("conv_id").cloned() {
+                    row.entry("conversationId".to_owned()).or_insert(cid);
+                }
+                row.entry("version".to_owned()).or_insert(json!(1));
+                let val = Value::Object(row);
+                self.artifacts
+                    .lock()
+                    .unwrap()
+                    .insert((owner, aid), val.clone());
+                Ok(json!({ "artifact": val }))
+            }
+            "scheduler.task.ensure" => {
+                let tid = payload
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut row = payload.clone();
+                row.insert("id".to_owned(), Value::String(tid.clone()));
+                let val = Value::Object(row);
+                self.scheduler_tasks
+                    .lock()
+                    .unwrap()
+                    .insert((owner, tid), val.clone());
+                Ok(val)
+            }
+            "scheduler.task.update" => {
+                let tid = payload
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut guard = self.scheduler_tasks.lock().unwrap();
+                let entry = guard
+                    .entry((owner, tid.clone()))
+                    .or_insert_with(|| json!({ "id": tid }));
+                if let Some(obj) = entry.as_object_mut() {
+                    for (k, v) in payload {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+                Ok(entry.clone())
+            }
             "automation.run.approve" => Ok(json!({
                 "run": {
                     "key": "run_key_1",
@@ -1415,6 +1483,29 @@ async fn send(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str
 const AUTH1: (&str, &str) = ("Authorization", "Bearer tofu_live_owner1");
 const AUTH2: (&str, &str) = ("Authorization", "Bearer tofu_live_owner2");
 const ADMIN: (&str, &str) = ("Authorization", "Bearer tofu_admin_root");
+const NOSCOPE: (&str, &str) = ("Authorization", "Bearer tofu_live_noscope");
+
+fn assert_rfc7807_problem(resp: &RawResponse, expected_status: u16, expected_code: &str) -> Value {
+    assert_eq!(resp.status, expected_status, "body={}", resp.text());
+    assert_eq!(
+        resp.headers.get("content-type").map(String::as_str),
+        Some("application/problem+json"),
+        "expected RFC 7807 content-type, body={}",
+        resp.text()
+    );
+    let body = resp.json();
+    assert_eq!(body["status"], expected_status, "body={body}");
+    assert_eq!(body["code"], expected_code, "body={body}");
+    assert!(
+        body["detail"].as_str().is_some_and(|s| !s.is_empty()),
+        "expected non-empty problem detail, body={body}"
+    );
+    assert!(
+        body["requestId"].as_str().is_some_and(|s| !s.is_empty()),
+        "expected non-empty problem requestId, body={body}"
+    );
+    body
+}
 
 #[tokio::test]
 async fn codex_device_login_publishes_only_the_owned_private_credential() {
@@ -1425,7 +1516,7 @@ async fn codex_device_login_publishes_only_the_owned_private_credential() {
     const TOKEN: &str =
         "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC10ZXN0In19.fixture";
     #[derive(Default)]
-    struct Provider(AtomicUsize, tokio::sync::Notify);
+    struct Provider(AtomicUsize, tokio::sync::Notify, tokio::sync::Notify);
     impl TaskExecutionPort for Provider {
         fn start_task(
             &self,
@@ -1473,6 +1564,7 @@ async fn codex_device_login_publishes_only_the_owned_private_credential() {
                         assert_eq!(fields["grant_type"], "authorization_code");
                         assert_eq!(fields["code"], "fixture-code");
                         assert_eq!(fields["code_verifier"], "fixture-verifier");
+                        self.2.notify_waiters();
                         json!({"access_token":TOKEN,"id_token":TOKEN,"refresh_token":"fixture-refresh","expires_in":3600})
                     }
                 };
@@ -1559,14 +1651,16 @@ async fn codex_device_login_publishes_only_the_owned_private_credential() {
     assert_eq!(waiting.json()["data"]["status"], "waiting_callback");
     assert!(!waiting.text().contains("private-device-id"));
     assert_eq!(waiting.headers["cache-control"], "no-store");
+    let exchanged = provider.2.notified();
     provider.1.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        exchanged.await;
         loop {
             let status = send_body(server.addr, "GET", read_path, &browser, &[]).await;
             if status.json()["data"]["status"] == "success" {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -2009,8 +2103,7 @@ const LIMITED: (&str, &str) = ("Authorization", "Bearer tofu_live_noscope");
 const JSON_CT: (&str, &str) = ("Content-Type", "application/json");
 
 #[tokio::test]
-async fn wave5_new_domains_capabilities_uploads_translate_adapter_providers_site_packs_and_auth_sources(
-) {
+async fn wave5_capabilities_uploads_translate_adapter_and_provider_probe_status() {
     let store = Wave5MockStore::new();
     let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
 
@@ -2051,11 +2144,26 @@ async fn wave5_new_domains_capabilities_uploads_translate_adapter_providers_site
     assert_eq!(r.status, 200);
     assert_eq!(r.json()["data"]["models"], json!([]));
 
-    // 3. translate: /api/v4/translate/previews/{conv_id} (idle fast-path)
+    // 3. translate: /api/v4/translate/previews/{conv_id} (idle & active worker)
     let r = send(
         server.addr,
         "GET",
         "/api/v4/translate/previews/conv_idle",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["data"]["previews"], json!([]));
+
+    store.active_workers.lock().unwrap().push(json!({
+        "user_id": 1,
+        "conversation_id": "conv_busy",
+        "kind": "chat",
+    }));
+    let r = send(
+        server.addr,
+        "GET",
+        "/api/v4/translate/previews/conv_busy",
         &[AUTH1],
     )
     .await;
@@ -2077,36 +2185,152 @@ async fn wave5_new_domains_capabilities_uploads_translate_adapter_providers_site
     .await;
     assert_eq!(r.status, 200);
     assert_eq!(r.json()["data"]["status"], "none");
+}
 
-    // 6. site-packs: GET + DELETE missing -> 404
-    let r = send(server.addr, "GET", "/api/v4/site-packs", &[AUTH1]).await;
-    assert_eq!(r.status, 200);
-    assert!(r.json()["data"]["packs"].is_array());
-    let r = send(
+#[tokio::test]
+async fn wave5_site_packs_crud_readback_and_rfc7807() {
+    let store = Wave5MockStore::new();
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    let initial = send(server.addr, "GET", "/api/v4/site-packs", &[AUTH1]).await;
+    assert_eq!(initial.status, 200);
+    assert!(initial.json()["data"]["packs"].is_array());
+
+    // Invalid manifest -> RFC 7807 400
+    let bad = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/site-packs",
+        &[AUTH1, JSON_CT],
+        br#"{"id":"INVALID_UPPER"}"#,
+    )
+    .await;
+    assert_rfc7807_problem(&bad, 400, "bad_request");
+
+    // Missing delete -> RFC 7807 404
+    let miss_del = send(
         server.addr,
         "DELETE",
         "/api/v4/site-packs/nonexistent_pack",
         &[AUTH1],
     )
     .await;
-    assert_eq!(r.status, 404);
+    assert_rfc7807_problem(&miss_del, 404, "not_found");
 
-    // 7. auth-sources full CRUD + live-session idle fast-path
-    let r = send(server.addr, "GET", "/api/v4/auth-sources", &[AUTH1]).await;
-    assert_eq!(r.status, 200);
-    assert!(r.json()["data"]["sources"].is_array());
+    // Valid user-tier site pack -> 200 + GET read-back + DELETE + GET confirms removal
+    let valid_pack = json!({
+        "pack": "tofu.site-pack/v1",
+        "id": "demo_site_pack",
+        "name": "Demo Site Pack",
+        "version": 1,
+        "domains": ["example.org"],
+        "operations": [{
+            "name": "open-home",
+            "description": "Navigate to example.org home page",
+            "access": "read",
+            "steps": [{"do": "navigate", "url": "https://example.org/"}]
+        }]
+    });
+    let created = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/site-packs",
+        &[AUTH1, JSON_CT],
+        serde_json::to_vec(&valid_pack).unwrap().as_slice(),
+    )
+    .await;
+    assert_eq!(created.status, 200, "site-pack create: {}", created.text());
+    assert_eq!(created.json()["data"]["pack"]["id"], "demo_site_pack");
+    assert_eq!(created.json()["data"]["pack"]["layer"], "user");
+    assert_eq!(created.json()["data"]["pack"]["writable"], true);
 
-    let r = send_body(
+    let listed = send(server.addr, "GET", "/api/v4/site-packs", &[AUTH1]).await;
+    assert_eq!(listed.status, 200);
+    let persisted = listed.json()["data"]["packs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "demo_site_pack")
+        .cloned()
+        .expect("demo_site_pack must persist on GET /api/v4/site-packs");
+    assert_eq!(persisted["name"], "Demo Site Pack");
+    assert_eq!(persisted["domains"], json!(["example.org"]));
+
+    let deleted = send(
+        server.addr,
+        "DELETE",
+        "/api/v4/site-packs/demo_site_pack",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(deleted.status, 200, "site-pack delete: {}", deleted.text());
+    assert_eq!(deleted.json()["data"]["deleted"], "demo_site_pack");
+
+    let after_del = send(server.addr, "GET", "/api/v4/site-packs", &[AUTH1]).await;
+    assert_eq!(after_del.status, 200);
+    assert!(
+        !after_del.json()["data"]["packs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "demo_site_pack"),
+        "demo_site_pack must be removed after DELETE"
+    );
+}
+
+#[tokio::test]
+async fn wave5_auth_sources_crud_toggle_readback_and_rfc7807() {
+    let store = Wave5MockStore::new();
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    let initial = send(server.addr, "GET", "/api/v4/auth-sources", &[AUTH1]).await;
+    assert_eq!(initial.status, 200);
+    assert!(initial.json()["data"]["sources"].is_array());
+
+    // Missing required domain -> RFC 7807 400
+    let bad = send_body(
         server.addr,
         "POST",
         "/api/v4/auth-sources",
         &[AUTH1, JSON_CT],
-        br#"{"domain":"example.org","label":"Example","access_strategy":"browser_first"}"#,
+        br#"{"label":"Missing Domain"}"#,
     )
     .await;
-    assert!(r.status == 200 || r.status == 201, "status={}", r.status);
+    assert_rfc7807_problem(&bad, 400, "bad_request");
 
-    let r = send_body(
+    // Create auth source -> exact 200 + payload verification
+    let created = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/auth-sources",
+        &[AUTH1, JSON_CT],
+        br#"{"domain":"example.org","label":"Example","access_strategy":"browser_first","enabled":true}"#,
+    )
+    .await;
+    assert_eq!(created.status, 200, "POST auth-sources: {}", created.text());
+    assert_eq!(created.json()["data"]["source"]["domain"], "example.org");
+    assert_eq!(created.json()["data"]["source"]["label"], "Example");
+    assert_eq!(
+        created.json()["data"]["source"]["access_strategy"],
+        "browser_first"
+    );
+    assert_eq!(created.json()["data"]["source"]["enabled"], true);
+
+    // Read-back confirms persistence
+    let listed = send(server.addr, "GET", "/api/v4/auth-sources", &[AUTH1]).await;
+    assert_eq!(listed.status, 200);
+    let persisted = listed.json()["data"]["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["domain"] == "example.org")
+        .cloned()
+        .expect("example.org must persist on GET /api/v4/auth-sources");
+    assert_eq!(persisted["label"], "Example");
+    assert_eq!(persisted["enabled"], true);
+
+    // Toggle disabled -> exact 200 + read-back confirms enabled=false
+    let toggled = send_body(
         server.addr,
         "POST",
         "/api/v4/auth-sources/example.org/toggle",
@@ -2114,47 +2338,206 @@ async fn wave5_new_domains_capabilities_uploads_translate_adapter_providers_site
         br#"{"enabled":false}"#,
     )
     .await;
-    assert_eq!(r.status, 200);
+    assert_eq!(toggled.status, 200, "toggle: {}", toggled.text());
 
-    let r = send(
+    let after_toggle = send(server.addr, "GET", "/api/v4/auth-sources", &[AUTH1]).await;
+    assert_eq!(after_toggle.status, 200);
+    let toggled_row = after_toggle.json()["data"]["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["domain"] == "example.org")
+        .cloned()
+        .expect("example.org must still exist after toggle");
+    assert_eq!(toggled_row["enabled"], false);
+
+    // Live-session idle fast-path
+    let live = send(
         server.addr,
         "GET",
         "/api/v4/auth-sources/example.org/live-session",
         &[AUTH1],
     )
     .await;
-    assert_eq!(r.status, 200);
+    assert_eq!(live.status, 200);
+    assert_eq!(live.json()["data"]["extension"], false);
+    assert_eq!(live.json()["data"]["live_session"], false);
+    assert_eq!(live.json()["data"]["matched"], json!([]));
 
-    let r = send(
+    // Delete -> exact 200 + read-back confirms removal + second DELETE returns RFC 7807 404
+    let deleted = send(
         server.addr,
         "DELETE",
         "/api/v4/auth-sources/example.org",
         &[AUTH1],
     )
     .await;
-    assert_eq!(r.status, 200);
+    assert_eq!(deleted.status, 200, "delete: {}", deleted.text());
 
-    // Zero upstream hits for all native calls above!
+    let after_del = send(server.addr, "GET", "/api/v4/auth-sources", &[AUTH1]).await;
+    assert_eq!(after_del.status, 200);
+    assert!(
+        !after_del.json()["data"]["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["domain"] == "example.org"),
+        "example.org must be gone after DELETE"
+    );
 
-    // An active worker conversation still answers the preview read natively.
-    store.active_workers.lock().unwrap().push(json!({
-        "user_id": 1,
-        "conversation_id": "conv_busy",
-        "kind": "chat",
-    }));
-    let r = send(
+    let del_again = send(
         server.addr,
-        "GET",
-        "/api/v4/translate/previews/conv_busy",
+        "DELETE",
+        "/api/v4/auth-sources/example.org",
         &[AUTH1],
     )
     .await;
-    assert_eq!(r.status, 200);
-    assert_eq!(r.json()["data"]["previews"], json!([]));
+    assert_rfc7807_problem(&del_again, 404, "not_found");
 }
 
 #[tokio::test]
-async fn wave5_new_domains_mcp_client_support_turn_review_proof_agents_and_oauth_accounts() {
+async fn wave5_mcp_servers_crud_readback_rfc7807_and_owner_isolation() {
+    let store = Wave5MockStore::new();
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    let r = send(server.addr, "GET", "/api/v4/mcp/servers", &[AUTH1]).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["data"]["servers"], json!([]));
+    let r = send(server.addr, "GET", "/api/v4/mcp/tools", &[AUTH1]).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["data"]["tools"], json!([]));
+    let r = send(server.addr, "GET", "/api/v4/mcp/catalog", &[AUTH1]).await;
+    assert_eq!(r.status, 200);
+    assert!(r.json()["data"]["catalog"].is_array());
+
+    // Invalid SSE server without url -> RFC 7807 400
+    let bad = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/mcp/servers",
+        &[AUTH1, JSON_CT],
+        br#"{"name":"bad_sse","transport":"sse","enabled":false}"#,
+    )
+    .await;
+    assert_rfc7807_problem(&bad, 400, "bad_request");
+
+    // Create disabled server -> exact 200 + message + GET read-back confirms persistence
+    let created = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/mcp/servers",
+        &[AUTH1, JSON_CT],
+        br#"{"name":"demo_srv","transport":"stdio","command":"echo","args":["hi"],"enabled":false}"#,
+    )
+    .await;
+    assert_eq!(created.status, 200, "mcp add: {}", created.text());
+    assert_eq!(
+        created.json()["data"]["message"],
+        "Server \"demo_srv\" configured"
+    );
+
+    let list1 = send(server.addr, "GET", "/api/v4/mcp/servers", &[AUTH1]).await;
+    assert_eq!(list1.status, 200);
+    let srv_row = list1.json()["data"]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "demo_srv")
+        .cloned()
+        .expect("demo_srv must persist on GET /api/v4/mcp/servers");
+    assert_eq!(srv_row["config"]["transport"], "stdio");
+    assert_eq!(srv_row["enabled"], false);
+
+    // Owner 2 isolation: cannot see, update, or delete Owner 1's MCP server
+    let list2 = send(server.addr, "GET", "/api/v4/mcp/servers", &[AUTH2]).await;
+    assert_eq!(list2.status, 200);
+    assert_eq!(list2.json()["data"]["servers"], json!([]));
+
+    let foreign_put = send_body(
+        server.addr,
+        "PUT",
+        "/api/v4/mcp/servers/demo_srv/tools",
+        &[AUTH2, JSON_CT],
+        br#"{"disabled_tools":["hijack"]}"#,
+    )
+    .await;
+    assert_rfc7807_problem(&foreign_put, 404, "not_found");
+
+    let foreign_del = send(
+        server.addr,
+        "DELETE",
+        "/api/v4/mcp/servers/demo_srv",
+        &[AUTH2],
+    )
+    .await;
+    assert_eq!(
+        foreign_del.status,
+        200,
+        "owner2 delete is isolated: {}",
+        foreign_del.text()
+    );
+    let still_owned_by_1 = send(server.addr, "GET", "/api/v4/mcp/servers", &[AUTH1]).await;
+    assert_eq!(still_owned_by_1.status, 200);
+    assert!(
+        still_owned_by_1.json()["data"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "demo_srv"),
+        "owner2 DELETE must never delete owner1's MCP server"
+    );
+
+    // Owner 1 updates disabled_tools -> 200 + GET read-back confirms persistence
+    let upd = send_body(
+        server.addr,
+        "PUT",
+        "/api/v4/mcp/servers/demo_srv/tools",
+        &[AUTH1, JSON_CT],
+        br#"{"disabled_tools":["foo"]}"#,
+    )
+    .await;
+    assert_eq!(upd.status, 200, "mcp tools put: {}", upd.text());
+
+    let after_upd = send(server.addr, "GET", "/api/v4/mcp/servers", &[AUTH1]).await;
+    assert_eq!(after_upd.status, 200);
+    let updated_row = after_upd.json()["data"]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "demo_srv")
+        .cloned()
+        .expect("demo_srv must persist after tools update");
+    assert_eq!(updated_row["disabled_tools"], json!(["foo"]));
+
+    // Owner 1 deletes server -> 200 + GET read-back confirms removal
+    let del = send(
+        server.addr,
+        "DELETE",
+        "/api/v4/mcp/servers/demo_srv",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(del.status, 200, "mcp delete: {}", del.text());
+
+    let after_del = send(server.addr, "GET", "/api/v4/mcp/servers", &[AUTH1]).await;
+    assert_eq!(after_del.status, 200);
+    assert_eq!(after_del.json()["data"]["servers"], json!([]));
+
+    // With no resident settings owner, Overleaf saves return RFC 7807 409 without proxying.
+    let overleaf = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/mcp/servers",
+        &[AUTH1, JSON_CT],
+        br#"{"name":"overleaf","transport":"stdio","command":"npx","args":[],"enabled":false}"#,
+    )
+    .await;
+    assert_rfc7807_problem(&overleaf, 409, "mcp_live_state_unavailable");
+    assert_eq!(overleaf.headers.get("x-proxied-by"), None);
+}
+
+#[tokio::test]
+async fn wave5_turn_review_lifecycle_rfc7807_and_cross_owner_isolation() {
     let store = Wave5MockStore::new();
     store.seed_conversation(
         1,
@@ -2175,49 +2558,70 @@ async fn wave5_new_domains_mcp_client_support_turn_review_proof_agents_and_oauth
             "projection": {"content": "hello"},
         }),
     );
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
 
-    let (server, data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
-
-    // 1. MCP CRUD (disabled server stays 100% native)
-    let r = send(server.addr, "GET", "/api/v4/mcp/servers", &[AUTH1]).await;
-    assert_eq!(r.status, 200);
-    let r = send(server.addr, "GET", "/api/v4/mcp/tools", &[AUTH1]).await;
-    assert_eq!(r.status, 200);
-    assert_eq!(r.json()["data"]["tools"], json!([]));
-    let r = send(server.addr, "GET", "/api/v4/mcp/catalog", &[AUTH1]).await;
-    assert_eq!(r.status, 200);
-    assert!(r.json()["data"]["catalog"].is_array());
-
-    let r = send_body(
+    let initial = send(
         server.addr,
-        "POST",
-        "/api/v4/mcp/servers",
-        &[AUTH1, JSON_CT],
-        br#"{"name":"demo_srv","transport":"stdio","command":"echo","args":["hi"],"enabled":false}"#,
-    )
-    .await;
-    assert!(r.status == 200 || r.status == 201, "mcp add: {}", r.text());
-
-    let r = send_body(
-        server.addr,
-        "PUT",
-        "/api/v4/mcp/servers/demo_srv/tools",
-        &[AUTH1, JSON_CT],
-        br#"{"disabled_tools":["foo"]}"#,
-    )
-    .await;
-    assert_eq!(r.status, 200);
-
-    let r = send(
-        server.addr,
-        "DELETE",
-        "/api/v4/mcp/servers/demo_srv",
+        "GET",
+        "/api/v4/conversations/conv_rev/turns/turn_1/review",
         &[AUTH1],
     )
     .await;
-    assert_eq!(r.status, 200);
+    assert_eq!(initial.status, 200, "turn review get: {}", initial.text());
+    assert_eq!(initial.json()["data"]["requirementsRevision"], 0);
 
-    // 2. Client support crash-report & browser-reports
+    // Owner 2 gets exact 404 RFC 7807 on GET and POST (never leaks existence).
+    let r_foreign_get = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv_rev/turns/turn_1/review",
+        &[AUTH2],
+    )
+    .await;
+    assert_rfc7807_problem(&r_foreign_get, 404, "not_found");
+
+    let r_foreign_post = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/conversations/conv_rev/turns/turn_1/review",
+        &[AUTH2, JSON_CT, ("Idempotency-Key", "rev-key-foreign")],
+        br#"{"action":"requirements","requirementsRevision":0,"objective":"Hijack","criteria":[],"outputs":[]}"#,
+    )
+    .await;
+    assert_rfc7807_problem(&r_foreign_post, 404, "not_found");
+
+    // Owner 1 saves requirements -> 200 + GET read-back confirms persistence
+    let r_post = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/conversations/conv_rev/turns/turn_1/review",
+        &[AUTH1, JSON_CT, ("Idempotency-Key", "rev-key-1")],
+        br#"{"action":"requirements","requirementsRevision":0,"objective":"Verify parity","criteria":[{"id":"c1","text":"No regressions","kind":"requirement"}],"outputs":[]}"#,
+    )
+    .await;
+    assert_eq!(r_post.status, 200, "turn review post: {}", r_post.text());
+    assert_eq!(r_post.json()["data"]["requirementsRevision"], 1);
+    assert_eq!(r_post.json()["data"]["objective"], "Verify parity");
+
+    let readback = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv_rev/turns/turn_1/review",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(readback.status, 200);
+    assert_eq!(readback.json()["data"]["requirementsRevision"], 1);
+    assert_eq!(readback.json()["data"]["objective"], "Verify parity");
+    assert_eq!(readback.json()["data"]["criteria"][0]["id"], "c1");
+}
+
+#[tokio::test]
+async fn wave5_client_support_proof_and_agents_memory_search() {
+    let store = Wave5MockStore::new();
+    let (server, data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    // 1. Client support crash-report & browser-reports
     let r = send_body(
         server.addr,
         "POST",
@@ -2257,38 +2661,7 @@ async fn wave5_new_domains_mcp_client_support_turn_review_proof_agents_and_oauth
     .await;
     assert_eq!(r.status, 200, "browser-reports: {}", r.text());
 
-    // 3. Turn review read + write + owner2 isolation
-    let r = send(
-        server.addr,
-        "GET",
-        "/api/v4/conversations/conv_rev/turns/turn_1/review",
-        &[AUTH1],
-    )
-    .await;
-    assert_eq!(r.status, 200, "turn review get: {}", r.text());
-    let r_foreign = send(
-        server.addr,
-        "GET",
-        "/api/v4/conversations/conv_rev/turns/turn_1/review",
-        &[AUTH2],
-    )
-    .await;
-    assert!(
-        r_foreign.status == 403 || r_foreign.status == 404,
-        "foreign status={}",
-        r_foreign.status
-    );
-    let r_post = send_body(
-        server.addr,
-        "POST",
-        "/api/v4/conversations/conv_rev/turns/turn_1/review",
-        &[AUTH1, JSON_CT, ("Idempotency-Key", "rev-key-1")],
-        br#"{"action":"requirements","requirementsRevision":0,"objective":"Verify parity","criteria":[{"id":"c1","text":"No regressions","kind":"requirement"}],"outputs":[]}"#,
-    )
-    .await;
-    assert_eq!(r_post.status, 200, "turn review post: {}", r_post.text());
-
-    // 4. Proof: GET missing task -> 404, POST /api/v4/proof/verify invalid -> 400
+    // 2. Proof: GET missing task -> RFC 7807 404; POST /api/v4/proof/verify -> 200 verdict
     let r = send(
         server.addr,
         "GET",
@@ -2296,7 +2669,7 @@ async fn wave5_new_domains_mcp_client_support_turn_review_proof_agents_and_oauth
         &[AUTH1],
     )
     .await;
-    assert_eq!(r.status, 404);
+    assert_rfc7807_problem(&r, 404, "not_found");
     let r = send_body(
         server.addr,
         "POST",
@@ -2308,7 +2681,7 @@ async fn wave5_new_domains_mcp_client_support_turn_review_proof_agents_and_oauth
     assert_eq!(r.status, 200, "proof verify: {}", r.text());
     assert!(r.json()["data"]["verification"]["verdict"].is_string());
 
-    // 5. Agents memory search
+    // 3. Agents memory search
     let mem_dir = data_dir.join("memories").join("global");
     std::fs::create_dir_all(&mem_dir).unwrap();
     std::fs::write(
@@ -2329,23 +2702,25 @@ async fn wave5_new_domains_mcp_client_support_turn_review_proof_agents_and_oauth
         .as_str()
         .unwrap()
         .contains("Rust Build Tip"));
+}
 
-    // 6. OAuth accounts/subscriptions/usage (admin only! Clear conversations so empty-usage fast-path runs natively)
-    store.conversations.lock().unwrap().clear();
+#[tokio::test]
+async fn wave5_oauth_accounts_subscriptions_and_local_codex_projection() {
+    let store = Wave5MockStore::new();
+    let (server, data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
     for ep in [
         "/api/v4/oauth/subscriptions",
         "/api/v4/oauth/accounts?provider=claude",
         "/api/v4/oauth/usage",
     ] {
         let denied = send(server.addr, "GET", ep, &[AUTH1]).await;
-        assert_eq!(denied.status, 403, "{ep} must deny non-admin");
+        assert_rfc7807_problem(&denied, 403, "permission_denied");
         let ok = send(server.addr, "GET", ep, &[ADMIN]).await;
         assert_eq!(ok.status, 200, "{ep}: {}", ok.text());
     }
 
-    // A configured routing aggregate plus a local CLI token must still be
-    // projected natively; these reads used to fall through to the retired
-    // Python service and answer 404 in Settings.
+    // A configured routing aggregate plus a local CLI token must still be projected natively.
     store.model_routing.lock().unwrap().insert(
         1,
         json!({
@@ -2413,26 +2788,12 @@ async fn wave5_new_domains_mcp_client_support_turn_review_proof_agents_and_oauth
         let ok = send(server.addr, "GET", ep, &[ADMIN]).await;
         assert_eq!(ok.status, 200, "{ep}: {}", ok.text());
     }
-
-    // With no resident settings owner, Overleaf saves must stay in Rust.
-    let r = send_body(
-        server.addr,
-        "POST",
-        "/api/v4/mcp/servers",
-        &[AUTH1, JSON_CT],
-        br#"{"name":"overleaf","transport":"stdio","command":"npx","args":[],"enabled":false}"#,
-    )
-    .await;
-    assert_eq!(r.status, 409, "{}", r.text());
-    assert_eq!(r.json()["code"], "mcp_live_state_unavailable");
-    assert_eq!(r.headers.get("x-proxied-by"), None);
 }
 
 #[tokio::test]
-async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_research_channels_myday_artifacts(
-) {
+async fn wave5_meta_openapi_users_logout_credentials_and_browser_reads() {
     let store = Wave5MockStore::new();
-    let (server, data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
 
     // 1. meta: public GET /api/v4/openapi.json
     let r = send(server.addr, "GET", "/api/v4/openapi.json", &[]).await;
@@ -2452,7 +2813,9 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
     .await;
     assert_eq!(r.status, 200);
 
-    // 3. credentials: GET /api/v4/credentials (empty vault)
+    // 3. credentials: GET /api/v4/credentials (unauthenticated 401, admin 200)
+    let unauth = send(server.addr, "GET", "/api/v4/credentials", &[]).await;
+    assert_rfc7807_problem(&unauth, 401, "permission");
     let r = send(server.addr, "GET", "/api/v4/credentials", &[ADMIN]).await;
     assert_eq!(r.status, 200);
     assert!(r.json()["data"]["credentials"].is_array());
@@ -2469,8 +2832,24 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
     )
     .await;
     assert_eq!(r.status, 200);
+    assert_eq!(r.json()["data"]["quota"], Value::Null);
+}
 
-    // 5. daily-report status + task/todo mutations
+#[tokio::test]
+async fn wave5_daily_report_mutations_readback_rfc7807_and_owner_isolation() {
+    let store = Wave5MockStore::new();
+    let (server, data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    // Invalid date -> RFC 7807 400
+    let bad_date = send(
+        server.addr,
+        "GET",
+        "/api/v4/daily-report/status/not-a-date",
+        &[AUTH1],
+    )
+    .await;
+    assert_rfc7807_problem(&bad_date, 400, "bad_request");
+
     let r = send(
         server.addr,
         "GET",
@@ -2479,6 +2858,7 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
     )
     .await;
     assert_eq!(r.status, 200);
+
     let dr_dir = data_dir.join("config").join("daily_reports").join("1");
     std::fs::create_dir_all(&dr_dir).unwrap();
     std::fs::write(
@@ -2505,6 +2885,19 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
         .unwrap(),
     )
     .unwrap();
+
+    // Owner 2 isolation: cannot mutate Owner 1's daily report
+    let foreign_patch = send_body(
+        server.addr,
+        "PATCH",
+        "/api/v4/daily-report/task-status",
+        &[AUTH2, JSON_CT],
+        br#"{"date":"2026-12-01","stream_id":"s1","status":"done"}"#,
+    )
+    .await;
+    assert_rfc7807_problem(&foreign_patch, 404, "not_found");
+
+    // Owner 1 mutations + read-back verification
     let r = send_body(
         server.addr,
         "PATCH",
@@ -2514,6 +2907,7 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
     )
     .await;
     assert_eq!(r.status, 200, "task-status: {}", r.text());
+
     let r = send_body(
         server.addr,
         "PATCH",
@@ -2523,6 +2917,7 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
     )
     .await;
     assert_eq!(r.status, 200, "todo-toggle: {}", r.text());
+
     let r = send_body(
         server.addr,
         "PATCH",
@@ -2532,6 +2927,7 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
     )
     .await;
     assert_eq!(r.status, 200, "inherited-todo-toggle: {}", r.text());
+
     let r = send_body(
         server.addr,
         "POST",
@@ -2542,6 +2938,28 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
     .await;
     assert_eq!(r.status, 200, "add task: {}", r.text());
     let added_task_id = r.json()["data"]["task_id"].as_str().unwrap().to_owned();
+
+    // Read back persisted daily report to confirm stream status, todo toggle, and added task
+    let read_before_del = send(
+        server.addr,
+        "GET",
+        "/api/v4/daily-report/2026-12-01",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(read_before_del.status, 200);
+    let report_json = read_before_del.json()["data"].clone();
+    assert_eq!(report_json["streams"][0]["status"], "done");
+    assert_eq!(report_json["tomorrow"][0]["done"], true);
+    assert!(
+        report_json["tomorrow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == added_task_id && t["text"] == "Added task"),
+        "added task must persist in daily report: {report_json}"
+    );
+
     let r = send_body(
         server.addr,
         "DELETE",
@@ -2553,6 +2971,24 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
     )
     .await;
     assert_eq!(r.status, 200, "del task: {}", r.text());
+
+    let read_after_del = send(
+        server.addr,
+        "GET",
+        "/api/v4/daily-report/2026-12-01",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(read_after_del.status, 200);
+    assert!(
+        !read_after_del.json()["data"]["tomorrow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == added_task_id),
+        "deleted task must be removed from daily report"
+    );
+
     let r = send_body(
         server.addr,
         "DELETE",
@@ -2562,6 +2998,7 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
     )
     .await;
     assert_eq!(r.status, 200, "del inherited: {}", r.text());
+
     let r = send_body(
         server.addr,
         "POST",
@@ -2572,8 +3009,24 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
     .await;
     assert_eq!(r.status, 200, "post del inherited: {}", r.text());
 
-    // 6. config_surface: POST /api/v4/update/lifecycle-approvals/{id}/decide (non-admin 403, missing 404)
-    let r = send_body(
+    // Owner 2 read of 2026-12-01 sees no Owner 1 data (404)
+    let read_owner2 = send(
+        server.addr,
+        "GET",
+        "/api/v4/daily-report/2026-12-01",
+        &[AUTH2],
+    )
+    .await;
+    assert_rfc7807_problem(&read_owner2, 404, "not_found");
+}
+
+#[tokio::test]
+async fn wave5_lifecycle_approval_decide_non_admin_403_human_ui_403_and_admin_missing_404() {
+    let store = Wave5MockStore::new();
+    let (server, data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    // 1. Non-admin -> exact 403 permission_denied
+    let non_admin = send_body(
         server.addr,
         "POST",
         "/api/v4/update/lifecycle-approvals/apr_1/decide",
@@ -2581,8 +3034,10 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
         br#"{"approved":true}"#,
     )
     .await;
-    assert_eq!(r.status, 403);
-    let r = send_body(
+    assert_rfc7807_problem(&non_admin, 403, "permission_denied");
+
+    // 2. Admin Bearer API key (not a browser session cookie) -> exact 403 permission (human_approval_required)
+    let bearer_admin = send_body(
         server.addr,
         "POST",
         "/api/v4/update/lifecycle-approvals/apr_1/decide",
@@ -2590,9 +3045,74 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
         br#"{"approved":true}"#,
     )
     .await;
-    assert!(r.status == 403 || r.status == 404, "decide: {}", r.text());
+    let bearer_body = assert_rfc7807_problem(&bearer_admin, 403, "permission");
+    assert!(
+        bearer_body["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("human_approval_required"),
+        "expected human_approval_required detail, got {bearer_body}"
+    );
 
-    // 8. research: /api/v4/research/manuscript/source.zip (empty tree -> 400)
+    // 3. Admin session cookie + same-origin fetch metadata on unknown approval -> exact 404 not_found
+    let admin_cookie = ("Cookie", "tofu_session=tofu_admin_root");
+    let missing_approval = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/update/lifecycle-approvals/apr_missing/decide",
+        &[admin_cookie, JSON_CT, ("Sec-Fetch-Site", "same-origin")],
+        br#"{"approved":true}"#,
+    )
+    .await;
+    assert_rfc7807_problem(&missing_approval, 404, "not_found");
+
+    // 4. Seed a pending approval record, approve it with admin human-UI headers -> 200 + GET read-back
+    std::fs::write(
+        data_dir.join("lifecycle_approvals.json"),
+        serde_json::to_string(&json!({
+            "records": [{
+                "id": "apr_live",
+                "action": "restart",
+                "status": "pending",
+                "created_at": 1_700_000_000.0,
+                "expires_at": 9_999_999_999.0,
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let approved = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/update/lifecycle-approvals/apr_live/decide",
+        &[admin_cookie, JSON_CT, ("Sec-Fetch-Site", "same-origin")],
+        br#"{"approved":true}"#,
+    )
+    .await;
+    assert_eq!(approved.status, 200, "decide live: {}", approved.text());
+    assert_eq!(approved.json()["data"]["record"]["status"], "approved");
+    assert_eq!(
+        approved.json()["data"]["record"]["decided_assurance"],
+        "authenticated"
+    );
+
+    let readback = send(
+        server.addr,
+        "GET",
+        "/api/v4/update/lifecycle-approvals/apr_live",
+        &[ADMIN],
+    )
+    .await;
+    assert_eq!(readback.status, 200);
+    assert_eq!(readback.json()["data"]["record"]["status"], "approved");
+}
+
+#[tokio::test]
+async fn wave5_research_channels_outbox_and_myday_link_rfc7807_errors() {
+    let store = Wave5MockStore::new();
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    // research: /api/v4/research/manuscript/source.zip (empty tree -> RFC 7807 400)
     let r = send(
         server.addr,
         "GET",
@@ -2600,9 +3120,9 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
         &[AUTH1],
     )
     .await;
-    assert_eq!(r.status, 400, "manuscript zip: {}", r.text());
+    assert_rfc7807_problem(&r, 400, "bad_request");
 
-    // 9. channels: /api/v4/channels/outbox/{id}/attachments/{idx} (missing -> 404)
+    // channels: /api/v4/channels/outbox/{id}/attachments/{idx} (missing -> RFC 7807 404)
     let r = send(
         server.addr,
         "GET",
@@ -2610,9 +3130,9 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
         &[AUTH1],
     )
     .await;
-    assert_eq!(r.status, 404);
+    assert_rfc7807_problem(&r, 404, "not_found");
 
-    // 10. myday: POST /api/v4/myday/goals/{id}/link (no matching worker -> 400)
+    // myday: POST /api/v4/myday/goals/{id}/link (no matching worker -> RFC 7807 400)
     let r = send_body(
         server.addr,
         "POST",
@@ -2621,10 +3141,30 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
         br#"{"projectPath":"/tmp/proj","sourceAttemptId":"att_1"}"#,
     )
     .await;
-    assert_eq!(r.status, 400, "myday link: {}", r.text());
+    assert_rfc7807_problem(&r, 400, "bad_request");
+}
 
-    // 11. artifacts: GET/POST /api/v4/artifacts/{id}/review & POST /api/v4/artifacts/scan
-    store.seed_conversation(1, "conv_1", json!({"id": "conv_1", "title": "Art Conv"}));
+#[tokio::test]
+async fn wave5_artifacts_review_scan_readback_rfc7807_and_owner_isolation() {
+    let store = Wave5MockStore::new();
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    let html_filler = "<p>Artifact verification paragraph.</p>\n".repeat(70);
+    store.seed_conversation(
+        1,
+        "conv_1",
+        json!({
+            "id": "conv_1",
+            "title": "Art Conv",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "_msgId": "msg_1",
+                    "content": format!("Here is the report:\n```html\n<!DOCTYPE html><html><head><title>Wave 5 Report</title></head><body><h1>Hello Wave 5</h1>\n{html_filler}</body></html>\n```")
+                }
+            ]
+        }),
+    );
     store.artifacts.lock().unwrap().insert(
         (1, "art_1".to_owned()),
         json!({
@@ -2637,6 +3177,8 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
             "version": 1,
         }),
     );
+
+    // 1. Artifact review GET/POST + read-back + cross-owner 404 isolation
     let r = send(
         server.addr,
         "GET",
@@ -2645,6 +3187,16 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
     )
     .await;
     assert_eq!(r.status, 200, "artifact review get: {}", r.text());
+
+    let foreign_rev = send(
+        server.addr,
+        "GET",
+        "/api/v4/artifacts/art_1/review",
+        &[AUTH2],
+    )
+    .await;
+    assert_rfc7807_problem(&foreign_rev, 404, "not_found");
+
     let r = send_body(
         server.addr,
         "POST",
@@ -2654,7 +3206,20 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
     )
     .await;
     assert_eq!(r.status, 200, "artifact review post: {}", r.text());
-    let r = send_body(
+    assert_eq!(r.json()["data"]["requirementsRevision"], 1);
+
+    let rev_readback = send(
+        server.addr,
+        "GET",
+        "/api/v4/artifacts/art_1/review",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(rev_readback.status, 200);
+    assert_eq!(rev_readback.json()["data"]["objective"], "Verify spec");
+
+    // 2. POST /api/v4/artifacts/scan: invalid unknown field -> exact 400 RFC 7807
+    let scan_bad = send_body(
         server.addr,
         "POST",
         "/api/v4/artifacts/scan",
@@ -2662,7 +3227,56 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_resea
         br#"{"path":"/nonexistent_scan_dir_wave5"}"#,
     )
     .await;
-    assert!(r.status == 200 || r.status == 400);
+    assert_rfc7807_problem(&scan_bad, 400, "bad_request");
+
+    // 3. POST /api/v4/artifacts/scan: missing conv -> exact 404 RFC 7807
+    let scan_miss = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/artifacts/scan",
+        &[AUTH1, JSON_CT],
+        br#"{"conv_id":"conv_does_not_exist"}"#,
+    )
+    .await;
+    assert_rfc7807_problem(&scan_miss, 404, "not_found");
+
+    // 4. POST /api/v4/artifacts/scan: Owner 2 cannot scan Owner 1's conversation -> exact 404 RFC 7807
+    let scan_foreign = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/artifacts/scan",
+        &[AUTH2, JSON_CT],
+        br#"{"conv_id":"conv_1"}"#,
+    )
+    .await;
+    assert_rfc7807_problem(&scan_foreign, 404, "not_found");
+
+    // 5. POST /api/v4/artifacts/scan: Owner 1 scans conv_1 -> exact 200 + persisted artifact
+    let scan_ok = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/artifacts/scan",
+        &[AUTH1, JSON_CT],
+        br#"{"conv_id":"conv_1"}"#,
+    )
+    .await;
+    assert_eq!(scan_ok.status, 200, "scan ok: {}", scan_ok.text());
+    let scan_data = scan_ok.json()["data"].clone();
+    assert_eq!(scan_data["conv_id"], "conv_1");
+    assert_eq!(scan_data["scanned"], 1);
+    assert_eq!(scan_data["created"], 1);
+    let created_id = scan_data["artifacts"][0]["id"]
+        .as_str()
+        .expect("created artifact id")
+        .to_owned();
+    assert!(
+        store
+            .artifacts
+            .lock()
+            .unwrap()
+            .contains_key(&(1, created_id)),
+        "scanned artifact must be persisted in storage"
+    );
 }
 
 #[tokio::test]
@@ -2917,7 +3531,7 @@ async fn wave5_provider_create_patch_delete_commit_natively() {
 }
 
 #[tokio::test]
-async fn wave5_expanded_orchestrations_devices_automations_router_tasks_mobile_and_logs() {
+async fn wave5_orchestrations_layout_devices_pair_code_and_automations_rfc7807() {
     let store = Wave5MockStore::new();
     store.credentials.lock().unwrap().insert(
         "key_desk_1".to_owned(),
@@ -2940,6 +3554,7 @@ async fn wave5_expanded_orchestrations_devices_automations_router_tasks_mobile_a
     )
     .await;
     assert_eq!(r.status, 200, "orch layout: {}", r.text());
+    assert!(r.json()["data"]["definition"]["nodes"].is_array());
 
     // 2. devices: POST /api/v4/desktop/pair-code & DELETE /api/v4/desktop/token/{key_id}
     let r = send_body(
@@ -2961,7 +3576,7 @@ async fn wave5_expanded_orchestrations_devices_automations_router_tasks_mobile_a
     .await;
     assert_eq!(r.status, 200);
 
-    // 3. automations: POST trigger & approve
+    // 3. automations: POST trigger & approve missing -> exact RFC 7807 404
     let r = send_body(
         server.addr,
         "POST",
@@ -2970,7 +3585,8 @@ async fn wave5_expanded_orchestrations_devices_automations_router_tasks_mobile_a
         br#"{"expectedRevision":1,"requestId":"req-trigger-1"}"#,
     )
     .await;
-    assert_eq!(r.status, 404, "auto trigger: {}", r.text());
+    assert_rfc7807_problem(&r, 404, "automation_not_found");
+
     let r = send_body(
         server.addr,
         "POST",
@@ -2979,12 +3595,18 @@ async fn wave5_expanded_orchestrations_devices_automations_router_tasks_mobile_a
         br#"{"stepId":"step_1","expectedRevision":1,"requestId":"req-approve-1"}"#,
     )
     .await;
-    assert_eq!(r.status, 404, "auto approve: {}", r.text());
+    assert_rfc7807_problem(&r, 404, "automation_not_found");
+}
 
-    // 4. router: GET projects, POST session-model (null clear), watchdog/review, portfolio/review, questions/confirm-default
+#[tokio::test]
+async fn wave5_router_session_model_watchdog_portfolio_and_questions_rfc7807_and_isolation() {
+    let store = Wave5MockStore::new();
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
     let r = send(server.addr, "GET", "/api/v4/router/projects", &[AUTH1]).await;
     assert_eq!(r.status, 200);
     assert_eq!(r.json()["data"]["projects"], json!([]));
+
     store.seed_conversation(
         1,
         "conv_router_1",
@@ -2995,6 +3617,18 @@ async fn wave5_expanded_orchestrations_devices_automations_router_tasks_mobile_a
             "settings": {"model": "claude-sonnet-4-6"},
         }),
     );
+
+    // Cross-owner isolation on session-model -> exact 403 permission_denied
+    let foreign_sm = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/router/session-model",
+        &[AUTH2, JSON_CT, ("Idempotency-Key", "sm-foreign")],
+        br#"{"conversationId":"conv_router_1","model":null,"reason":"hijack"}"#,
+    )
+    .await;
+    assert_rfc7807_problem(&foreign_sm, 403, "permission_denied");
+
     let r = send_body(
         server.addr,
         "POST",
@@ -3004,25 +3638,77 @@ async fn wave5_expanded_orchestrations_devices_automations_router_tasks_mobile_a
     )
     .await;
     assert_eq!(r.status, 200, "session-model: {}", r.text());
-    let r = send_body(
+
+    // Watchdog review: missing Idempotency-Key -> 400, missing scope -> 403, valid -> 200 persisted
+    let wd_no_key = send_body(
         server.addr,
         "POST",
         "/api/v4/router/watchdog/review",
         &[AUTH1, JSON_CT],
-        br#"{"itemId":"w_missing","action":"dismiss"}"#,
+        br#"{"enabled":true}"#,
     )
     .await;
-    assert!(r.status == 400 || r.status == 404);
-    let r = send_body(
+    assert_rfc7807_problem(&wd_no_key, 400, "bad_request");
+
+    let wd_noscope = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/router/watchdog/review",
+        &[NOSCOPE, JSON_CT, ("Idempotency-Key", "wd-noscope")],
+        br#"{"enabled":true}"#,
+    )
+    .await;
+    assert_rfc7807_problem(&wd_noscope, 403, "permission_denied");
+
+    let wd_unopened = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/router/watchdog/review",
+        &[AUTH1, JSON_CT, ("Idempotency-Key", "wd-1")],
+        br#"{"enabled":true}"#,
+    )
+    .await;
+    let wd_body = assert_rfc7807_problem(&wd_unopened, 403, "permission_denied");
+    assert!(
+        wd_body["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Open the Watchdog"),
+        "expected unopened watchdog refusal, got {wd_body}"
+    );
+
+    // Portfolio review: invalid body -> 400, valid -> 200 persisted
+    let pf_bad = send_body(
         server.addr,
         "POST",
         "/api/v4/router/portfolio/review",
-        &[AUTH1, JSON_CT],
+        &[AUTH1, JSON_CT, ("Idempotency-Key", "pf-bad")],
         br#"{"itemId":"p_missing","action":"dismiss"}"#,
     )
     .await;
-    assert!(r.status == 400 || r.status == 404);
-    let r = send_body(
+    assert_rfc7807_problem(&pf_bad, 400, "bad_request");
+
+    let pf_ok = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/router/portfolio/review",
+        &[AUTH1, JSON_CT, ("Idempotency-Key", "pf-1")],
+        br#"{"enabled":true}"#,
+    )
+    .await;
+    assert_eq!(pf_ok.status, 200, "portfolio review: {}", pf_ok.text());
+    assert!(
+        store
+            .scheduler_tasks
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(u, tid)| *u == 1 && tid.contains("portfolio")),
+        "portfolio review task must persist in scheduler store"
+    );
+
+    // Owner questions confirm-default: invalid body -> 400; missing question -> 409 owner_question_not_confirmable
+    let q_bad = send_body(
         server.addr,
         "POST",
         "/api/v4/router/questions/confirm-default",
@@ -3030,9 +3716,35 @@ async fn wave5_expanded_orchestrations_devices_automations_router_tasks_mobile_a
         br#"{"questionId":"q_missing"}"#,
     )
     .await;
-    assert!(r.status == 400 || r.status == 404);
+    assert_rfc7807_problem(&q_bad, 400, "bad_request");
 
-    // 5. tasks: GET /api/v4/tasks/conv-wire/{conv_id} (owned -> 200, missing -> 404)
+    let q_miss = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/router/questions/confirm-default",
+        &[AUTH1, JSON_CT, ("Idempotency-Key", "q-confirm-1")],
+        br#"{"coordinatorId":"coord_1","guidanceId":"g_missing"}"#,
+    )
+    .await;
+    assert_rfc7807_problem(&q_miss, 409, "owner_question_not_confirmable");
+}
+
+#[tokio::test]
+async fn wave5_tasks_conv_wire_mobile_qr_and_logs_clean_diagnostics() {
+    let store = Wave5MockStore::new();
+    store.seed_conversation(
+        1,
+        "conv_router_1",
+        json!({
+            "id": "conv_router_1",
+            "title": "Router Conv",
+            "metadata": {"settings": {"model": "claude-sonnet-4-6"}},
+            "settings": {"model": "claude-sonnet-4-6"},
+        }),
+    );
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    // tasks: GET /api/v4/tasks/conv-wire/{conv_id} (owned -> 200, missing -> 404, foreign -> 404)
     let r = send(
         server.addr,
         "GET",
@@ -3048,9 +3760,17 @@ async fn wave5_expanded_orchestrations_devices_automations_router_tasks_mobile_a
         &[AUTH1],
     )
     .await;
-    assert_eq!(r_miss.status, 404);
+    assert_rfc7807_problem(&r_miss, 404, "not_found");
+    let r_foreign = send(
+        server.addr,
+        "GET",
+        "/api/v4/tasks/conv-wire/conv_router_1",
+        &[AUTH2],
+    )
+    .await;
+    assert_rfc7807_problem(&r_foreign, 404, "not_found");
 
-    // 6. mobile: GET /api/v4/mobile/{android,connect}/link (valid PNG QR)
+    // mobile: GET /api/v4/mobile/{android,connect}/link (valid PNG QR)
     for ep in ["/api/v4/mobile/android/link", "/api/v4/mobile/connect/link"] {
         let r = send(server.addr, "GET", ep, &[AUTH1]).await;
         assert_eq!(r.status, 200, "{ep}: {}", r.text());
@@ -3061,7 +3781,7 @@ async fn wave5_expanded_orchestrations_devices_automations_router_tasks_mobile_a
         );
     }
 
-    // 7. logs: POST /api/v4/logs/clean & GET /api/v4/logs/diagnostics (admin-only!)
+    // logs: POST /api/v4/logs/clean & GET /api/v4/logs/diagnostics (admin-only!)
     let dirty_log = (0..12)
         .map(|i| format!("\u{001b}[31m2026-12-01T12:00:{i:02}Z [INFO] worker:\u{001b}[0m line {i}"))
         .collect::<Vec<_>>()
@@ -3079,7 +3799,7 @@ async fn wave5_expanded_orchestrations_devices_automations_router_tasks_mobile_a
     assert_eq!(r.status, 200, "logs clean: {}", r.text());
     assert!(r.json()["data"].is_object());
     let denied = send(server.addr, "GET", "/api/v4/logs/diagnostics", &[AUTH1]).await;
-    assert_eq!(denied.status, 403);
+    assert_rfc7807_problem(&denied, 403, "permission_denied");
     let ok = send(server.addr, "GET", "/api/v4/logs/diagnostics", &[ADMIN]).await;
     assert_eq!(ok.status, 200);
 }
@@ -3594,11 +4314,10 @@ async fn memory_merge_lists_all_missing_sources_before_writing() {
 }
 
 #[tokio::test]
-async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
+async fn wave5_flat_memory_crud_toggle_merge_clear_and_readback() {
     let store = Wave5MockStore::new();
     let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
 
-    // 1. Flat memory CRUD: POST (201), PUT (200), POST toggle (200), POST merge (201), DELETE (200)
     let c1 = send_body(
         server.addr,
         "POST",
@@ -3631,6 +4350,18 @@ async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
     .await;
     assert_eq!(upd.status, 200, "update mem: {}", upd.text());
     assert_eq!(upd.json()["data"]["name"], "First Lesson Updated");
+
+    // Read-back verifies updated content persisted
+    let get1 = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/memory/{id1}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(get1.status, 200);
+    assert_eq!(get1.json()["data"]["name"], "First Lesson Updated");
+    assert_eq!(get1.json()["data"]["body"], "Check RFC 7807 codes.");
 
     let tog = send_body(
         server.addr,
@@ -3669,7 +4400,16 @@ async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
     .await;
     assert_eq!(del.status, 200);
 
-    // Clear in single-user private mode: requires confirm=true (400 without, 200 with).
+    let after_del = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/memory/{merged_id}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_rfc7807_problem(&after_del, 404, "not_found");
+
+    // Clear requires confirm=true (RFC 7807 400 without, 200 with).
     let clr_bad = send_body(
         server.addr,
         "POST",
@@ -3678,7 +4418,8 @@ async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
         br#"{"confirm":false}"#,
     )
     .await;
-    assert_eq!(clr_bad.status, 400);
+    assert_rfc7807_problem(&clr_bad, 400, "bad_request");
+
     let clr = send_body(
         server.addr,
         "POST",
@@ -3688,10 +4429,17 @@ async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
     )
     .await;
     assert_eq!(clr.status, 200, "clear mem: {}", clr.text());
+}
 
-    // 2. User Context (/api/v4/context*) + owner2 isolation
+#[tokio::test]
+async fn wave5_user_context_crud_isolation_delete_and_undo_rfc7807() {
+    let store = Wave5MockStore::new();
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
     let ctx_get = send(server.addr, "GET", "/api/v4/context", &[AUTH1]).await;
     assert_eq!(ctx_get.status, 200);
+    assert_eq!(ctx_get.json()["data"]["items"], json!([]));
+
     let ctx_add = send_body(
         server.addr,
         "POST",
@@ -3706,11 +4454,21 @@ async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
         .unwrap()
         .to_owned();
 
-    // Owner 2 must NOT see owner 1's context item!
+    // Owner 2 isolation: cannot see or delete Owner 1's context item!
     let ctx2 = send(server.addr, "GET", "/api/v4/context", &[AUTH2]).await;
     assert_eq!(ctx2.status, 200);
     assert_eq!(ctx2.json()["data"]["items"], json!([]));
 
+    let ctx2_del = send(
+        server.addr,
+        "DELETE",
+        &format!("/api/v4/context/{item_id}"),
+        &[AUTH2],
+    )
+    .await;
+    assert_rfc7807_problem(&ctx2_del, 404, "not_found");
+
+    // Owner 1 updates item -> 200 + GET read-back confirms updated text
     let ctx_upd = send_body(
         server.addr,
         "PUT",
@@ -3721,6 +4479,44 @@ async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
     .await;
     assert_eq!(ctx_upd.status, 200);
 
+    let ctx_readback = send(server.addr, "GET", "/api/v4/context", &[AUTH1]).await;
+    assert_eq!(ctx_readback.status, 200);
+    assert_eq!(
+        ctx_readback.json()["data"]["items"][0]["text"],
+        "Prefer concise safe Rust code."
+    );
+
+    // Owner 1 deletes existing item -> exact 200 + read-back confirms empty
+    let ctx_del_ok = send(
+        server.addr,
+        "DELETE",
+        &format!("/api/v4/context/{item_id}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(
+        ctx_del_ok.status,
+        200,
+        "delete existing: {}",
+        ctx_del_ok.text()
+    );
+    assert_eq!(ctx_del_ok.json()["data"]["deleted"], true);
+
+    let after_del = send(server.addr, "GET", "/api/v4/context", &[AUTH1]).await;
+    assert_eq!(after_del.status, 200);
+    assert_eq!(after_del.json()["data"]["items"], json!([]));
+
+    // Deleting the already-removed item -> exact RFC 7807 404
+    let ctx_del_miss = send(
+        server.addr,
+        "DELETE",
+        &format!("/api/v4/context/{item_id}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_rfc7807_problem(&ctx_del_miss, 404, "not_found");
+
+    // Bulk replace PUT /api/v4/context -> 200 + read-back verifies replacement
     let ctx_put = send_body(
         server.addr,
         "PUT",
@@ -3731,15 +4527,18 @@ async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
     .await;
     assert_eq!(ctx_put.status, 200, "context put: {}", ctx_put.text());
 
-    let ctx_del = send(
-        server.addr,
-        "DELETE",
-        &format!("/api/v4/context/{item_id}"),
-        &[AUTH1],
-    )
-    .await;
-    assert!(ctx_del.status == 200 || ctx_del.status == 404);
+    let after_put = send(server.addr, "GET", "/api/v4/context", &[AUTH1]).await;
+    assert_eq!(after_put.status, 200);
+    assert_eq!(
+        after_put.json()["data"]["items"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        after_put.json()["data"]["items"][0]["text"],
+        "Safe Rust only"
+    );
 
+    // Missing change undo -> exact RFC 7807 404
     let undo_miss = send_body(
         server.addr,
         "POST",
@@ -3748,9 +4547,15 @@ async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
         b"{}",
     )
     .await;
-    assert_eq!(undo_miss.status, 404);
+    assert_rfc7807_problem(&undo_miss, 404, "not_found");
+}
 
-    // 3. Profile compat + pending action
+#[tokio::test]
+async fn wave5_profile_and_owner_memory_explain_found_and_missing() {
+    let store = Wave5MockStore::new();
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    // 1. Profile GET/PUT + GET read-back + pending missing -> RFC 7807 404
     let prof_get = send(server.addr, "GET", "/api/v4/profile", &[AUTH1]).await;
     assert_eq!(prof_get.status, 200);
     let prof_put = send_body(
@@ -3762,6 +4567,14 @@ async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
     )
     .await;
     assert_eq!(prof_put.status, 200);
+
+    let prof_after = send(server.addr, "GET", "/api/v4/profile", &[AUTH1]).await;
+    assert_eq!(prof_after.status, 200);
+    assert!(prof_after.json()["data"]["body"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Systems engineer."));
+
     let pend = send_body(
         server.addr,
         "POST",
@@ -3770,11 +4583,26 @@ async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
         br#"{"accept":false}"#,
     )
     .await;
-    assert_eq!(pend.status, 404);
+    assert_rfc7807_problem(&pend, 404, "not_found");
 
-    // 4. Owner-memory search & explain
+    // 2. Owner-memory search & explain: missing -> RFC 7807 404; present -> 200 + cross-owner 404
+    let ctx_add = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/context",
+        &[AUTH1, JSON_CT],
+        br#"{"type":"response_preference","text":"Prefer explicit types."}"#,
+    )
+    .await;
+    assert_eq!(ctx_add.status, 201);
+    let ctx_id = ctx_add.json()["data"]["item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
     let om = send(server.addr, "GET", "/api/v4/owner-memory", &[AUTH1]).await;
     assert_eq!(om.status, 200);
+
     let om_miss = send(
         server.addr,
         "GET",
@@ -3782,18 +4610,45 @@ async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
         &[AUTH1],
     )
     .await;
-    assert_eq!(om_miss.status, 404);
+    assert_rfc7807_problem(&om_miss, 404, "not_found");
 
-    // ?conversation_id= is served from the stored item (or a clean 404).
-    let om_ft = send(
+    // ?conversation_id= with missing item -> exact RFC 7807 404
+    let om_conv_miss = send(
         server.addr,
         "GET",
         "/api/v4/owner-memory/any_item?conversation_id=conv_1",
         &[AUTH1],
     )
     .await;
-    assert!(matches!(om_ft.status, 200 | 404));
-    assert_eq!(om_ft.headers.get("x-proxied-by"), None);
+    assert_rfc7807_problem(&om_conv_miss, 404, "not_found");
+    assert_eq!(om_conv_miss.headers.get("x-proxied-by"), None);
+
+    // ?conversation_id= with present owned item -> exact 200 + item body
+    let om_conv_found = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/owner-memory/{ctx_id}?conversation_id=conv_1"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(
+        om_conv_found.status,
+        200,
+        "explain found: {}",
+        om_conv_found.text()
+    );
+    assert_eq!(om_conv_found.headers.get("x-proxied-by"), None);
+    assert_eq!(om_conv_found.json()["data"]["item"]["id"], ctx_id);
+
+    // Owner 2 cannot explain Owner 1's context item -> exact 404
+    let om_foreign = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/owner-memory/{ctx_id}?conversation_id=conv_1"),
+        &[AUTH2],
+    )
+    .await;
+    assert_rfc7807_problem(&om_foreign, 404, "not_found");
 }
 
 #[tokio::test]

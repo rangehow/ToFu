@@ -78,3 +78,38 @@ Consistent with `docs/PAPER_STYLE_EVIDENCE.md`:
 - Do **not** ban calibrated scientific hedging (`suggests`, `likely`, `may`) — top human papers use calibrated hedging while avoiding defensive fence sentences (`"we do not claim"`, `"merely a first step"`).
 - Do **not** force rigid bulleted contribution lists or mechanical `"RQ1/RQ2"` numbering (only 2/127 papers used explicit `RQ1`; top papers overwhelmingly use crisp thematic `\paragraph{...}` micro-headings).
 - Keep the blind A/B judge strictly **style-blind** (task, venue, and candidate documents only — never leak lint/checklist rules into the pairwise judge).
+
+## 3. Deep 2023–2026 CCF-A Best / Outstanding / Oral Paper Audit (30 Papers, 2026-12-13)
+
+To calibrate ToFu's figure repertoire, section depth budgets, and anti-AI-slop rules directly against the highest-scoring recent main-conference manuscripts, we analyzed **30 real 2023–2026 CCF-A Best Paper, Best Paper Runner-Up, Outstanding Paper, and Oral/Landmark papers** (ACL 2025 Best NSA, NeurIPS 2025 Best Gated Attention & Runner-Up RL Reasoning, ICLR 2026 Outstanding Lost in Multi-Turn, ICML 2025 Outstanding Masked Diffusions & CollabLLM, CVPR 2025 Best VGGT, ICLR 2025 Outstanding AlphaEdit / ShallowSafety / LearningDynamics, NeurIPS 2024 Best VAR & TestTimeActiveFT, FlashAttention-3, Mamba-2, SimPO, DoRA, GaLore, SGLang, SnapKV, HippoRAG, SWE-bench, vLLM, DPO, Speculative Decoding, GQA, Tree of Thoughts, Self-RAG, RingAttention, DeepSeek-V3/R1).
+
+### Structural & Visual Density (Main Body Only, Excluding Appendix)
+
+| Dimension (30 Best/Outstanding/Oral Papers) | Median | IQR (25th–75th) | ToFu Enforcement |
+|---|---|---|---|
+| Total main-body words | **5,502** | 4,841–6,160 | `writing_craft::audit_manuscript_depth` calibrated to venue `page_limit` |
+| Introduction words | **632** | 547–786 | Blueprint target 550–800w |
+| Related Work / Background words | **555** | 389–827 | Blueprint target 450–750w (thematic `\paragraph` clusters) |
+| Method words (~33% of paper) | **1,803** | 1,108–2,517 | Blueprint target 1,100–2,000w; drafted FIRST in scientist order |
+| Experiments & Analysis words (~31%) | **1,718** | 1,206–2,020 | Blueprint target 1,200–1,900w with BAD vs. GOOD analytical exemplars |
+| Limitations + Conclusion words | **293** | 195–447 | Blueprint target 180–320w + 160–260w |
+| Body figures (60% multi-panel) | **8** | 5–9 | 12 pure-vector archetypes incl. `composite`, `architecture_flow`, `qualitative_case`, `stacked_bar`, `radar`, `multipanel` |
+| Body tables | **3** | 2–5 | `render_booktabs_table_tex` with shrink-only `adjustbox`, zero-overhang `\rowcolor[0pt][0pt]`, `is_oracle` exclusion, `group_header` |
+| Display equations | **12** | 4–20 | Math-aware escaping in all figures/tables + Method equation audit |
+| Figure caption words | **34** | 25–48 | Self-contained 25–45w analytical captions |
+| Inline citations / `\ref`+`\eqref` | **64** (`9.6/1k`) / **297** (`50.8/1k`) | — | Zero orphan floats (`unreferenced_labels` check) + live Symbol & Label Registry |
+
+### Dominant Body Figure Archetypes (223 Main-Body Figures)
+
+- **Scaling / training / dynamics curves (`15.7%`)**: `line` (with shaded CI bands, `vertical_marker`, inward-clamped `annotations`, `clip=false`) and `multipanel` (`groupplot`).
+- **Qualitative side-by-side case studies (`14.8%`)**: `qualitative_case` (pure TikZ prompt + baseline failure vs. proposed success card, zero `tcolorbox` dependency).
+- **Multi-branch architecture & overview diagrams (`14.3%`)**: `architecture_flow` (parallel branches, orthogonal fan-out/fan-in buses, fusion operator circle, residual arc), `staged_pipeline`, `paradigm_contrast`, and `composite` (2-panel teaser combining diagram + headline chart).
+- **Pareto / efficiency frontiers (`4.5%`)**, **Breakdown / ablation bars (`8.1%`)**, **Sensitivity heatmaps (`4.0%`)**, and **Multi-axis capability profiles**: `pareto` (polyline-segment intersection avoidance), `bar` (numeric ticks immune to parentheses/math, error-bar-aware labels, horizontal mode), `stacked_bar`, `heatmap` (WCAG 2.1 contrast + colorbar + gold best-cell outline), `radar`, plus `render_algorithm_tex` and `render_takeaway_box_tex`.
+
+### Anti-AI-Slop Transition & Voice Law (per 1,000 Body Words)
+
+Real CCF-A Best Papers avoid additive filler padding and lead with active scientific agency and causal explanation:
+
+- **Additive filler transitions (per 1k words):** `crucially` **0.01**, `importantly` **0.12**, `furthermore` **0.26**, `notably` **0.27**, `additionally` **0.33**, `moreover` **0.37** (combined median ~1.36/1k). `writing_craft::lint_academic_prose` flags additive transition stuffing only when a >=150-word section exceeds **6.0/1k** (with >=3 occurrences) while never banning calibrated scientific hedging (`suggests`, `likely`, `may`, `indicates`).
+- **Active agency (`we show/find/observe/propose/prove/analyze`):** **2.57 / 1k**.
+- **Causal reasoning (`because/since/therefore/thus/due to/arises from/driven by`):** **2.66 / 1k** (tracked by `audit_manuscript_depth`).

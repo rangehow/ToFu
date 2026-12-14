@@ -53,7 +53,6 @@ async fn start_host(static_root: PathBuf, index_file: PathBuf) -> std::net::Sock
         let _ = serve(listener, host, receiver).await;
         drop(shutdown);
     });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     address
 }
 

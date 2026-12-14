@@ -274,6 +274,31 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
             tofu_media_studio::slides::deck_composer::restyle_deck_from_payload(payload)
                 .map_err(|e| media_err(e.to_string()))
         }
+        "revert_slides" => {
+            let raw_path = payload
+                .get("path")
+                .or_else(|| payload.get("pptx_path"))
+                .or_else(|| payload.get("source_path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| media_err("revert_slides requires 'path'".into()))?;
+            let action = payload
+                .get("history_action")
+                .or_else(|| payload.get("action"))
+                .and_then(Value::as_str)
+                .or(Some("undo"));
+            let version = payload
+                .get("restore_version")
+                .or_else(|| payload.get("version"))
+                .and_then(Value::as_u64);
+            tofu_media_studio::slides::deck_composer::navigate_deck_history(
+                Path::new(raw_path),
+                if version.is_some() { None } else { action },
+                version,
+            )
+            .map_err(|e| media_err(e.to_string()))
+        }
         "slides_qa" | "slides_inspect" => {
             if let Some(pptx_path) = payload
                 .get("pptx_path")
@@ -292,6 +317,8 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
                     ))
                 {
                     if let Some(obj) = qa.as_object_mut() {
+                        obj.insert("path".into(), json!(pptx_path));
+                        obj.insert("pptx_path".into(), json!(pptx_path));
                         obj.insert("editable".into(), manifest["editable"].clone());
                         obj.insert("theme_preset".into(), manifest["theme_preset"].clone());
                         obj.insert("theme_colors".into(), manifest["theme_colors"].clone());

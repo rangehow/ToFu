@@ -55,13 +55,21 @@ struct StoreState {
 
 struct MockChannelStore {
     state: Mutex<StoreState>,
+    changed: Arc<tokio::sync::Notify>,
+    account_reads: AtomicUsize,
 }
 
 impl MockChannelStore {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(StoreState::default()),
+            changed: Arc::new(tokio::sync::Notify::new()),
+            account_reads: AtomicUsize::new(0),
         })
+    }
+
+    fn account_reads(&self) -> usize {
+        self.account_reads.load(Ordering::Acquire)
     }
 
     fn seed_record(&self, ns: &str, key: &str, value: Value) {
@@ -157,6 +165,10 @@ impl ApiStoragePort for MockChannelStore {
             "record.get" => {
                 let ns = payload["namespace"].as_str().unwrap_or("");
                 let key = payload["key"].as_str().unwrap_or("");
+                if ns == CHANNELS_NAMESPACE && key.contains("/account/") {
+                    self.account_reads.fetch_add(1, Ordering::AcqRel);
+                    self.changed.notify_waiters();
+                }
                 if let Some(rec) = st.records.get(&(ns.to_owned(), key.to_owned())) {
                     Ok(json!({
                         "key": key,
@@ -241,108 +253,114 @@ impl ApiStoragePort for MockChannelStore {
         payload: &Map<String, Value>,
         _command_id: Option<&str>,
     ) -> Result<Value, RouteStorageError> {
-        let mut st = self.state.lock().unwrap();
-        match operation {
-            "record.put" => {
-                let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
-                let key = payload["key"].as_str().unwrap_or("").to_owned();
-                let expected = payload.get("expected_version").and_then(Value::as_i64);
-                let current_ver = st
-                    .records
-                    .get(&(ns.clone(), key.clone()))
-                    .map(|r| r.version)
-                    .unwrap_or(0);
-                if let Some(exp) = expected {
-                    if exp != current_ver {
+        let result = {
+            let mut st = self.state.lock().unwrap();
+            match operation {
+                "record.put" => {
+                    let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
+                    let key = payload["key"].as_str().unwrap_or("").to_owned();
+                    let expected = payload.get("expected_version").and_then(Value::as_i64);
+                    let current_ver = st
+                        .records
+                        .get(&(ns.clone(), key.clone()))
+                        .map(|r| r.version)
+                        .unwrap_or(0);
+                    if let Some(exp) = expected {
+                        if exp != current_ver {
+                            return Err(RouteStorageError::new(
+                                "database_conflict",
+                                format!("expected version {exp} != {current_ver} for {ns}/{key}"),
+                                false,
+                                None,
+                                None,
+                            ));
+                        }
+                    }
+                    let next_ver = current_ver + 1;
+                    st.records.insert(
+                        (ns, key),
+                        StoredRecord {
+                            value: payload["value"].clone(),
+                            version: next_ver,
+                        },
+                    );
+                    Ok(json!({ "version": next_ver }))
+                }
+                "record.delete" => {
+                    let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
+                    let key = payload["key"].as_str().unwrap_or("").to_owned();
+                    st.records.remove(&(ns, key));
+                    Ok(json!({ "deleted": true }))
+                }
+                "turn.create_pair" => {
+                    let conv_id = payload["conversation_id"].as_str().unwrap_or("");
+                    if !st.conversations.contains_key(conv_id) {
                         return Err(RouteStorageError::new(
-                            "database_conflict",
-                            format!("expected version {exp} != {current_ver} for {ns}/{key}"),
+                            "database_not_found",
+                            "conversation missing",
                             false,
                             None,
                             None,
                         ));
                     }
+                    if st.busy_attempt_id.is_some() {
+                        return Err(RouteStorageError::new(
+                            "turn_in_progress",
+                            "lane busy",
+                            false,
+                            None,
+                            None,
+                        ));
+                    }
+                    st.next_turn_seq += 1;
+                    let seq = st.next_turn_seq;
+                    let turn_id = format!("turn-{seq}");
+                    let attempt_id = format!("att-{seq}");
+                    st.turn_create_pairs.push(payload.clone());
+                    st.turns.insert(
+                        turn_id.clone(),
+                        json!({ "turn": { "turnId": turn_id, "status": "running" } }),
+                    );
+                    Ok(json!({
+                        "turn": { "turnId": turn_id },
+                        "attempt": { "attemptId": attempt_id, "taskId": format!("conversation-attempt:{attempt_id}") },
+                    }))
                 }
-                let next_ver = current_ver + 1;
-                st.records.insert(
-                    (ns, key),
-                    StoredRecord {
-                        value: payload["value"].clone(),
-                        version: next_ver,
-                    },
-                );
-                Ok(json!({ "version": next_ver }))
-            }
-            "record.delete" => {
-                let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
-                let key = payload["key"].as_str().unwrap_or("").to_owned();
-                st.records.remove(&(ns, key));
-                Ok(json!({ "deleted": true }))
-            }
-            "turn.create_pair" => {
-                let conv_id = payload["conversation_id"].as_str().unwrap_or("");
-                if !st.conversations.contains_key(conv_id) {
-                    return Err(RouteStorageError::new(
-                        "database_not_found",
-                        "conversation missing",
-                        false,
-                        None,
-                        None,
-                    ));
+                "turn.steer.commit" => {
+                    if st.reject_steer {
+                        return Err(RouteStorageError::new(
+                            "database_conflict",
+                            "steer window closed",
+                            false,
+                            None,
+                            None,
+                        ));
+                    }
+                    st.turn_steers.push(payload.clone());
+                    Ok(json!({ "turnId": "turn-active" }))
                 }
-                if st.busy_attempt_id.is_some() {
-                    return Err(RouteStorageError::new(
-                        "turn_in_progress",
-                        "lane busy",
-                        false,
-                        None,
-                        None,
-                    ));
+                "queue.enqueue" => {
+                    st.queue_enqueues.push(payload.clone());
+                    let qid = payload
+                        .get("queue_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("q-1")
+                        .to_owned();
+                    Ok(json!({ "queueId": qid }))
                 }
-                st.next_turn_seq += 1;
-                let seq = st.next_turn_seq;
-                let turn_id = format!("turn-{seq}");
-                let attempt_id = format!("att-{seq}");
-                st.turn_create_pairs.push(payload.clone());
-                st.turns.insert(
-                    turn_id.clone(),
-                    json!({ "turn": { "turnId": turn_id, "status": "running" } }),
-                );
-                Ok(json!({
-                    "turn": { "turnId": turn_id },
-                    "attempt": { "attemptId": attempt_id, "taskId": format!("conversation-attempt:{attempt_id}") },
-                }))
+                other => Err(RouteStorageError::new(
+                    "unsupported_command",
+                    format!("mock store does not handle command {other}"),
+                    false,
+                    None,
+                    None,
+                )),
             }
-            "turn.steer.commit" => {
-                if st.reject_steer {
-                    return Err(RouteStorageError::new(
-                        "database_conflict",
-                        "steer window closed",
-                        false,
-                        None,
-                        None,
-                    ));
-                }
-                st.turn_steers.push(payload.clone());
-                Ok(json!({ "turnId": "turn-active" }))
-            }
-            "queue.enqueue" => {
-                st.queue_enqueues.push(payload.clone());
-                let qid = payload
-                    .get("queue_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("q-1")
-                    .to_owned();
-                Ok(json!({ "queueId": qid }))
-            }
-            other => Err(RouteStorageError::new(
-                "unsupported_command",
-                format!("mock store does not handle command {other}"),
-                false,
-                None,
-                None,
-            )),
+        };
+        if result.is_ok() {
+            self.changed.notify_waiters();
         }
+        result
     }
 }
 
@@ -388,25 +406,54 @@ async fn read_http_response(resp: http::Response<crate::BoxBody>) -> (u16, Value
     (status, val)
 }
 
+struct MockHttpHandle {
+    stop_flag: Arc<AtomicBool>,
+    stop_notify: Arc<tokio::sync::Notify>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl MockHttpHandle {
+    async fn stop(mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        self.stop_notify.notify_waiters();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
 /// Minimal single-shot or multi-request HTTP/1.1 loopback mock server.
 async fn spawn_mock_http_server<F>(
+    activity_notify: Arc<tokio::sync::Notify>,
     handler: F,
-) -> (String, Arc<AtomicBool>, tokio::task::JoinHandle<()>)
+) -> (String, MockHttpHandle)
 where
     F: Fn(&str, &str, &[u8]) -> (u16, Value) + Send + Sync + 'static,
 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_flag = Arc::clone(&stop);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_notify = Arc::new(tokio::sync::Notify::new());
+    let task_stop_flag = Arc::clone(&stop_flag);
+    let task_stop_notify = Arc::clone(&stop_notify);
     let handler = Arc::new(handler);
     let task = tokio::spawn(async move {
-        while !stop_flag.load(Ordering::Acquire) {
-            let accept = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
-            let Ok(Ok((mut sock, _))) = accept else {
+        loop {
+            if task_stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            let accepted = tokio::select! {
+                biased;
+                _ = task_stop_notify.notified() => break,
+                res = listener.accept() => res,
+            };
+            let Ok((mut sock, _)) = accepted else {
                 continue;
             };
             let h = Arc::clone(&handler);
+            let conn_stop = Arc::clone(&task_stop_notify);
+            let conn_stop_flag = Arc::clone(&task_stop_flag);
+            let conn_activity = Arc::clone(&activity_notify);
             tokio::spawn(async move {
                 let mut raw = Vec::new();
                 let mut tmp = [0u8; 4096];
@@ -449,8 +496,18 @@ where
                 }
                 let body = &raw[header_end..raw.len().min(header_end + content_len)];
                 let (mut status, json_body) = h(method, path, body);
+                conn_activity.notify_waiters();
                 if status == 299 {
-                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    // Long-poll hold: stay parked deterministically until the server
+                    // stops or the client cancels the connection, with no wall-clock sleep.
+                    if !conn_stop_flag.load(Ordering::Acquire) {
+                        let mut probe = [0u8; 1];
+                        tokio::select! {
+                            biased;
+                            _ = conn_stop.notified() => {}
+                            _ = sock.read(&mut probe) => return,
+                        }
+                    }
                     status = 200;
                 }
                 let resp_bytes = serde_json::to_vec(&json_body).unwrap();
@@ -470,20 +527,31 @@ where
             });
         }
     });
-    (format!("http://127.0.0.1:{port}"), stop, task)
+    (
+        format!("http://127.0.0.1:{port}"),
+        MockHttpHandle {
+            stop_flag,
+            stop_notify,
+            task: Some(task),
+        },
+    )
 }
 
-async fn wait_until<F>(deadline: Duration, mut pred: F)
+async fn wait_until<F>(notify: &Arc<tokio::sync::Notify>, deadline: Duration, mut pred: F)
 where
     F: FnMut() -> bool,
 {
     let end = tokio::time::Instant::now() + deadline;
-    while !pred() {
-        assert!(
-            tokio::time::Instant::now() < end,
-            "condition did not become true within {deadline:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if pred() {
+            return;
+        }
+        tokio::time::timeout_at(end, notified)
+            .await
+            .unwrap_or_else(|_| panic!("condition did not become true within {deadline:?}"));
     }
 }
 
@@ -597,7 +665,8 @@ async fn wechat_inbound_media_quotes_nonblocking_admission_and_outbox_classifica
         let pc = Arc::clone(&poll_count);
         let sp = Arc::clone(&sent_payloads);
         let sm = Arc::clone(&send_mode);
-        let (base_url, http_stop, http_task) = spawn_mock_http_server(move |_method, path, body| {
+        let (base_url, http_server) =
+            spawn_mock_http_server(Arc::clone(&store.changed), move |_method, path, body| {
             let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
             if path.ends_with("/ilink/bot/getupdates") {
                 let n = pc.fetch_add(1, Ordering::SeqCst);
@@ -690,6 +759,9 @@ async fn wechat_inbound_media_quotes_nonblocking_admission_and_outbox_classifica
         // cursor advanced (non-blocking!), and context_token persisted.
         let end = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
+            let notified = store.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let events =
                 store.list_keys_with_prefix(CHANNELS_NAMESPACE, &format!("u1/event/{cmd_thread}/"));
             let acc = store.get_record(CHANNELS_NAMESPACE, "u1/account/wechat");
@@ -701,22 +773,22 @@ async fn wechat_inbound_media_quotes_nonblocking_admission_and_outbox_classifica
             if events.len() == 3 && cursor_ok && sent_len > 0 {
                 break;
             }
-            assert!(
-                tokio::time::Instant::now() < end,
-                "wechat inbound wait timed out: events={} cursor_ok={} sent_len={} pairs={} poll_count={} account={:?} outbox_vals={:?}",
-                events.len(),
-                cursor_ok,
-                sent_len,
-                store.turn_create_pairs().len(),
-                poll_count.load(Ordering::SeqCst),
-                acc,
-                store
-                    .list_keys_with_prefix(CHANNELS_NAMESPACE, "u1/outbox/")
-                    .into_iter()
-                    .map(|k| (k.clone(), store.get_record(CHANNELS_NAMESPACE, &k)))
-                    .collect::<Vec<_>>(),
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            if tokio::time::timeout_at(end, notified).await.is_err() {
+                panic!(
+                    "wechat inbound wait timed out: events={} cursor_ok={} sent_len={} pairs={} poll_count={} account={:?} outbox_vals={:?}",
+                    events.len(),
+                    cursor_ok,
+                    sent_len,
+                    store.turn_create_pairs().len(),
+                    poll_count.load(Ordering::SeqCst),
+                    acc,
+                    store
+                        .list_keys_with_prefix(CHANNELS_NAMESPACE, "u1/outbox/")
+                        .into_iter()
+                        .map(|k| (k.clone(), store.get_record(CHANNELS_NAMESPACE, &k)))
+                        .collect::<Vec<_>>(),
+                );
+            }
         }
 
         // Verify all 3 messages were admitted with origin.channel stamped (none dropped!).
@@ -796,7 +868,7 @@ async fn wechat_inbound_media_quotes_nonblocking_admission_and_outbox_classifica
         )
         .await
         .unwrap();
-        wait_until(Duration::from_secs(5), || {
+        wait_until(&store.changed, Duration::from_secs(5), || {
             store
                 .get_record(CHANNELS_NAMESPACE, &format!("u1/outbox/{bad_ctx_id}"))
                 .is_some_and(|v| v["state"] == "failed")
@@ -820,7 +892,7 @@ async fn wechat_inbound_media_quotes_nonblocking_admission_and_outbox_classifica
         )
         .await
         .unwrap();
-        wait_until(Duration::from_secs(5), || {
+        wait_until(&store.changed, Duration::from_secs(5), || {
             store
                 .get_record(CHANNELS_NAMESPACE, "u1/account/wechat")
                 .is_some_and(|v| v["status"]["state"] == "needs_login")
@@ -832,8 +904,7 @@ async fn wechat_inbound_media_quotes_nonblocking_admission_and_outbox_classifica
         assert_eq!(kept_queued["state"], "queued");
 
         supervisor.stop().await;
-        http_stop.store(true, Ordering::Release);
-        let _ = http_task.await;
+        http_server.stop().await;
     })
     .await
     .expect("wechat test timed out");
@@ -883,6 +954,7 @@ async fn wecom_put_settings_ws_subscribe_pairing_outbox_chunking_ratelimit_and_k
         let ping_srv = Arc::clone(&ping_seen);
         let kick_srv = Arc::clone(&trigger_kick);
         let rl_srv = Arc::clone(&rate_limit_next);
+        let ws_notify = Arc::clone(&store.changed);
         let code_for_srv = pairing_code.clone();
 
         let ws_server = tokio::spawn(async move {
@@ -946,11 +1018,13 @@ async fn wecom_put_settings_ws_subscribe_pairing_outbox_chunking_ratelimit_and_k
                         let rid = val.pointer("/headers/req_id").and_then(Value::as_str).unwrap_or("");
                         if cmd == "ping" {
                             ping_srv.store(true, Ordering::Release);
+                            ws_notify.notify_waiters();
                             let _ = ws.send(Message::Text(
                                 json!({"cmd": "pong", "headers": {"req_id": rid}, "errcode": 0}).to_string().into(),
                             )).await;
                         } else if cmd == "aibot_send_msg" {
                             sends_srv.lock().unwrap().push(val.clone());
+                            ws_notify.notify_waiters();
                             let errcode = if rl_srv.swap(false, Ordering::AcqRel) {
                                 45009
                             } else {
@@ -993,7 +1067,7 @@ async fn wecom_put_settings_ws_subscribe_pairing_outbox_chunking_ratelimit_and_k
         );
 
         // Wait for subscribe -> connected, heartbeat ping, pairing bind, and owner command turn!
-        wait_until(Duration::from_secs(5), || {
+        wait_until(&store.changed, Duration::from_secs(5), || {
             let acc = store.get_record(CHANNELS_NAMESPACE, "u1/account/wecom");
             let paired = acc
                 .as_ref()
@@ -1037,7 +1111,7 @@ async fn wecom_put_settings_ws_subscribe_pairing_outbox_chunking_ratelimit_and_k
         )
         .await
         .unwrap();
-        wait_until(Duration::from_secs(5), || {
+        wait_until(&store.changed, Duration::from_secs(5), || {
             store
                 .get_record(CHANNELS_NAMESPACE, &format!("u1/outbox/{chunk_item}"))
                 .is_some_and(|v| v["state"] == "sent")
@@ -1061,7 +1135,7 @@ async fn wecom_put_settings_ws_subscribe_pairing_outbox_chunking_ratelimit_and_k
         )
         .await
         .unwrap();
-        wait_until(Duration::from_secs(5), || {
+        wait_until(&store.changed, Duration::from_secs(5), || {
             store
                 .get_record(CHANNELS_NAMESPACE, &format!("u1/outbox/{rl_item}"))
                 .is_some_and(|v| v["notBeforeMs"].as_i64().is_some_and(|ts| ts > 0))
@@ -1074,7 +1148,7 @@ async fn wecom_put_settings_ws_subscribe_pairing_outbox_chunking_ratelimit_and_k
 
         // Trigger disconnected_event -> kicked
         trigger_kick.notify_one();
-        wait_until(Duration::from_secs(5), || {
+        wait_until(&store.changed, Duration::from_secs(5), || {
             store
                 .get_record(CHANNELS_NAMESPACE, "u1/account/wecom")
                 .is_some_and(|v| v["status"]["state"] == "kicked")
@@ -1108,8 +1182,8 @@ async fn qq_put_probes_oauth_and_ws_gateway_handles_pairing_passive_reply_and_fa
         let expire_ref = Arc::clone(&expire_next_passive);
         let ws_url_for_http = ws_url.clone();
 
-        let (http_base, http_stop, http_task) =
-            spawn_mock_http_server(move |_method, path, body| {
+        let (http_base, http_server) =
+            spawn_mock_http_server(Arc::clone(&store.changed), move |_method, path, body| {
                 let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
                 if path == "/app/getAppAccessToken" {
                     if parsed["clientSecret"] == "qq-good-secret" {
@@ -1252,7 +1326,7 @@ async fn qq_put_probes_oauth_and_ws_gateway_handles_pairing_passive_reply_and_fa
         );
 
         // Wait for READY -> connected, pairing bind, and passive reply confirmation!
-        wait_until(Duration::from_secs(5), || {
+        wait_until(&store.changed, Duration::from_secs(5), || {
             let paired = store
                 .get_record(CHANNELS_NAMESPACE, "u1/account/qq")
                 .is_some_and(|a| {
@@ -1295,7 +1369,7 @@ async fn qq_put_probes_oauth_and_ws_gateway_handles_pairing_passive_reply_and_fa
         )
         .await
         .unwrap();
-        wait_until(Duration::from_secs(5), || {
+        wait_until(&store.changed, Duration::from_secs(5), || {
             store
                 .get_record(CHANNELS_NAMESPACE, &format!("u1/outbox/{fallback_id}"))
                 .is_some_and(|v| v["state"] == "sent")
@@ -1313,7 +1387,7 @@ async fn qq_put_probes_oauth_and_ws_gateway_handles_pairing_passive_reply_and_fa
 
         // Trigger fatal close 4914 -> account transitions to `needs_login`
         trigger_fatal.notify_one();
-        wait_until(Duration::from_secs(5), || {
+        wait_until(&store.changed, Duration::from_secs(5), || {
             store
                 .get_record(CHANNELS_NAMESPACE, "u1/account/qq")
                 .is_some_and(|v| v["status"]["state"] == "needs_login")
@@ -1321,9 +1395,8 @@ async fn qq_put_probes_oauth_and_ws_gateway_handles_pairing_passive_reply_and_fa
         .await;
 
         supervisor.stop().await;
-        http_stop.store(true, Ordering::Release);
         let _ = ws_server.await;
-        let _ = http_task.await;
+        http_server.stop().await;
     })
     .await
     .expect("qq test timed out");
@@ -1602,13 +1675,16 @@ async fn supervisor_enables_periodic_outbox_tick_after_post_startup_account_enab
         );
 
         let sent_payloads = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let getupdates_seen = Arc::new(AtomicBool::new(false));
         let sp = Arc::clone(&sent_payloads);
-        let (base_url, http_stop, http_task) =
-            spawn_mock_http_server(move |_method, path, body| {
+        let gu = Arc::clone(&getupdates_seen);
+        let (base_url, http_server) =
+            spawn_mock_http_server(Arc::clone(&store.changed), move |_method, path, body| {
                 let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
                 if path.ends_with("/ilink/bot/getupdates") {
+                    gu.store(true, Ordering::Release);
                     return (
-                        200,
+                        299,
                         json!({ "ret": 0, "get_updates_buf": "cur-late", "msgs": [] }),
                     );
                 }
@@ -1627,8 +1703,11 @@ async fn supervisor_enables_periodic_outbox_tick_after_post_startup_account_enab
                 ..Default::default()
             },
         );
-        // Let startup pass complete with zero enabled accounts.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Wait deterministically for the startup discovery pass to inspect the disabled account.
+        wait_until(&store.changed, Duration::from_secs(5), || {
+            store.account_reads() >= 1
+        })
+        .await;
 
         // Enable WeChat AFTER supervisor startup via the HTTP route (triggers config_wake).
         let principal = admin_principal(1);
@@ -1647,8 +1726,12 @@ async fn supervisor_enables_periodic_outbox_tick_after_post_startup_account_enab
         let (status, _) = read_http_response(resp).await;
         assert_eq!(status, 200);
 
-        // Wait briefly for the reconcile pass to apply live `current_accounts`.
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Wait deterministically for the reconcile pass to apply live `current_accounts`
+        // and launch the WeChat session (observed via the first `/ilink/bot/getupdates`).
+        wait_until(&store.changed, Duration::from_secs(5), || {
+            getupdates_seen.load(Ordering::Acquire)
+        })
+        .await;
 
         // Simulate a cross-process outbox write WITHOUT calling `channel_outbox_wake()`:
         // ONLY the periodic 1s `outbox_interval.tick()` (guarded by live `has_enabled`)
@@ -1686,7 +1769,7 @@ async fn supervisor_enables_periodic_outbox_tick_after_post_startup_account_enab
             }),
         );
 
-        wait_until(Duration::from_secs(5), || {
+        wait_until(&store.changed, Duration::from_secs(5), || {
             store
                 .get_record(CHANNELS_NAMESPACE, &outbox_key)
                 .is_some_and(|v| v["state"] == "sent")
@@ -1695,8 +1778,7 @@ async fn supervisor_enables_periodic_outbox_tick_after_post_startup_account_enab
         .await;
 
         supervisor.stop().await;
-        http_stop.store(true, Ordering::Release);
-        let _ = http_task.await;
+        http_server.stop().await;
     })
     .await
     .expect("post-startup enable supervisor test timed out");

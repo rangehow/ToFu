@@ -134,7 +134,13 @@ fn expand_metric(
     let support = compact_ws(&py_str_or_empty(component.get("support")), 500);
     let source = compact_ws(&py_str_or_empty(component.get("source")), 240);
     let value_height = height * 0.42;
-    let value_font_size = (height * 0.24).clamp(32.0, 80.0);
+    let char_span = value
+        .chars()
+        .map(|c| if c.is_ascii() { 0.62 } else { 1.05 })
+        .sum::<f64>()
+        .max(1.0);
+    let max_by_width = width / char_span;
+    let value_font_size = (height * 0.24).min(max_by_width).clamp(28.0, 80.0);
     let mut out = vec![
         make_text(
             format!("{cid}--value"),
@@ -379,12 +385,21 @@ fn expand_sequence(
         }
         out.push(make_text(
             format!("{prefix}-label"),
-            (
-                item_x + slot * 0.07,
-                y + height * if process { 0.18 } else { 0.02 },
-                slot * 0.78,
-                height * 0.20,
-            ),
+            if process {
+                (
+                    item_x + slot * 0.14,
+                    y + height * 0.10,
+                    slot * 0.66,
+                    height * 0.48,
+                )
+            } else {
+                (
+                    item_x + slot * 0.07,
+                    y + height * 0.02,
+                    slot * 0.78,
+                    height * 0.20,
+                )
+            },
             label,
             "$body",
             ("center", "middle"),

@@ -151,16 +151,17 @@ pub const OWNER_METHODS: [&str; 17] = [
 ];
 
 /// Resident `tofu-engine serve` owner-scoped control methods (empty `taskId`).
-pub const RESIDENT_OWNER_METHODS: [&str; 5] = [
+pub const RESIDENT_OWNER_METHODS: [&str; 6] = [
     "health",
     "active_turns",
+    "list_active_tasks",
     "wake",
     "scheduled_compaction_hint",
     "shutdown",
 ];
 
 /// Resident `tofu-engine serve` task-scoped control methods (non-empty `taskId`).
-pub const RESIDENT_TASK_METHODS: [&str; 2] = ["steer", "abort"];
+pub const RESIDENT_TASK_METHODS: [&str; 3] = ["steer", "abort", "remove_settled_task"];
 
 const REQUEST_FIELDS: [&str; 9] = [
     "format",

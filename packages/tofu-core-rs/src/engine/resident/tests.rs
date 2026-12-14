@@ -1324,3 +1324,100 @@ fn all_contracted_command_control_v1_methods_work_end_to_end_with_owner_isolatio
 
     server.close();
 }
+
+#[test]
+fn list_active_tasks_and_remove_settled_task_enforce_owner_isolation() {
+    let registry = ActiveTurnRegistry::new();
+    let handler = ResidentControlHandler::new(Arc::clone(&registry));
+    let server = CommandControlServer::start(
+        "svc-list-tasks",
+        handler.clone(),
+        Some(Arc::clone(&registry)),
+    )
+    .unwrap();
+    handler.bind_endpoint(server.endpoint().clone());
+    let ep = server.endpoint().clone();
+
+    let (_c7_live, _g7_live) = register_turn(&registry, 7, "task-7-live", None);
+    let (_c7_done, g7_done) = register_turn(&registry, 7, "task-7-done", None);
+    let (_c9_live, _g9_live) = register_turn(&registry, 9, "task-9-live", None);
+    let (_c9_done, g9_done) = register_turn(&registry, 9, "task-9-done", None);
+
+    registry.set_status("task-7-done", "succeeded");
+    registry.set_status("task-9-done", "succeeded");
+    drop(g7_done);
+    drop(g9_done);
+
+    // Owner 7 sees both active and settled tasks belonging strictly to owner 7.
+    let snap_7 = CommandControlClient::list_active_tasks(&ep, 7, true).unwrap();
+    assert_eq!(snap_7["activeCount"], 1);
+    assert_eq!(snap_7["settledCount"], 1);
+    let tasks_7 = snap_7["tasks"].as_array().unwrap();
+    assert_eq!(tasks_7.len(), 2);
+    assert!(tasks_7
+        .iter()
+        .any(|t| t["id"] == "task-7-live" && t["active"] == true && t["settled"] == false));
+    assert!(tasks_7.iter().any(|t| t["id"] == "task-7-done"
+        && t["active"] == false
+        && t["settled"] == true
+        && t["status"] == "succeeded"
+        && t["finishedAtMs"].as_u64().unwrap_or(0) > 0));
+    assert!(!tasks_7
+        .iter()
+        .any(|t| t["id"].as_str().unwrap_or("").contains("-9-")));
+
+    // Default empty params also succeeds and includes settled tasks.
+    let default_7 =
+        CommandControlClient::call(&ep, "list_active_tasks", "", 7, json!({}), None).unwrap();
+    assert_eq!(default_7["tasks"].as_array().unwrap().len(), 2);
+
+    // includeSettled=false returns only active tasks.
+    let active_only_7 = CommandControlClient::list_active_tasks(&ep, 7, false).unwrap();
+    assert_eq!(active_only_7["activeCount"], 1);
+    assert_eq!(active_only_7["settledCount"], 0);
+    assert_eq!(active_only_7["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(active_only_7["tasks"][0]["id"], "task-7-live");
+
+    // Owner 9 sees strictly owner 9's tasks.
+    let snap_9 = CommandControlClient::list_active_tasks(&ep, 9, true).unwrap();
+    assert_eq!(snap_9["activeCount"], 1);
+    assert_eq!(snap_9["settledCount"], 1);
+    assert!(snap_9["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["id"].as_str().unwrap_or("").starts_with("task-9-")));
+
+    // Active task cannot be removed while live.
+    let refuse_live = CommandControlClient::remove_settled_task(&ep, 7, "task-7-live").unwrap();
+    assert_eq!(refuse_live["removed"], false);
+    assert_eq!(refuse_live["reason"], "task_still_active");
+
+    // Foreign owner cannot remove or probe owner 7's settled task (returns null).
+    let foreign_rm = CommandControlClient::remove_settled_task(&ep, 9, "task-7-done").unwrap();
+    assert_eq!(foreign_rm, Value::Null);
+    let foreign_live_rm = CommandControlClient::remove_settled_task(&ep, 9, "task-7-live").unwrap();
+    assert_eq!(foreign_live_rm, Value::Null);
+
+    // Owner 7 removes its own settled task cleanly.
+    let removed = CommandControlClient::remove_settled_task(&ep, 7, "task-7-done").unwrap();
+    assert_eq!(removed["removed"], true);
+    assert_eq!(removed["taskId"], "task-7-done");
+    let after_rm = CommandControlClient::list_active_tasks(&ep, 7, true).unwrap();
+    assert_eq!(after_rm["activeCount"], 1);
+    assert_eq!(after_rm["settledCount"], 0);
+
+    // Invalid params fail closed with control_refused.
+    let bad = CommandControlClient::call(
+        &ep,
+        "list_active_tasks",
+        "",
+        7,
+        json!({"includeSettled": "yes"}),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(bad.code, "control_refused");
+
+    server.close();
+}

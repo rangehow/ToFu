@@ -248,25 +248,57 @@ function mountinfoHasRwTmpfs(mountinfo, targetPath) {
   return bestOk;
 }
 
-export function canaryScratchRoot() {
+/**
+ * Scratch roots in preference order: a rw tmpfs, then the OS temp dir. A
+ * candidate can pass the mountinfo test and still refuse the write (this
+ * sandbox only admits the workspace), so the caller tries each in turn instead
+ * of failing the whole build on the first refusal.
+ */
+export function canaryScratchRoots() {
+  const roots = [];
   if (process.platform === 'linux') {
     try {
       const mountinfo = readFileSync('/proc/self/mountinfo', 'utf8');
       for (const candidate of [process.env.XDG_RUNTIME_DIR, '/dev/shm']) {
         if (candidate && existsSync(candidate) && mountinfoHasRwTmpfs(mountinfo, candidate)) {
-          return candidate;
+          roots.push(candidate);
         }
       }
     } catch {
       // Fall back to OS tmpdir when /proc/self/mountinfo is unavailable.
     }
   }
-  return tmpdir();
+  const fallback = tmpdir();
+  if (!roots.includes(fallback)) roots.push(fallback);
+  return roots;
+}
+
+/** First candidate, for callers that only ask which tmpfs wins. */
+export function canaryScratchRoot() {
+  return canaryScratchRoots()[0];
+}
+
+/** Create the Chromium profile under the first root that accepts a write. */
+export async function canaryScratchProfile({
+  roots = canaryScratchRoots(),
+  makeTemp = mkdtemp,
+} = {}) {
+  const refused = [];
+  for (const root of roots) {
+    try {
+      return await makeTemp(path.join(root, 'tofu-canary-'));
+    } catch (error) {
+      if (!['EACCES', 'EPERM', 'EROFS', 'ENOENT'].includes(error?.code)) throw error;
+      refused.push(`${root} (${error.code})`);
+    }
+  }
+  throw new ChromiumUnavailable(
+    `no writable scratch directory for the Chromium profile: ${refused.join(', ')}`);
 }
 
 function launch(executable) {
   return new Promise(async (resolve, reject) => {
-    const profile = await mkdtemp(path.join(canaryScratchRoot(), 'tofu-canary-'));
+    const profile = await canaryScratchProfile();
     const child = spawn(executable, [
       '--no-sandbox',
       '--disable-dev-shm-usage',

@@ -932,27 +932,341 @@ pub fn check_board_patch_conflict(
 mod tests {
     use super::*;
 
+    fn blocker_schema() -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("active_dispatch".to_owned(), json!(["assignmentId"]));
+        m.insert(
+            "blocked_by_dependency".to_owned(),
+            json!(["assignmentId", "grantRevision"]),
+        );
+        m.insert(
+            "needs_external_resource".to_owned(),
+            json!(["resource", "check"]),
+        );
+        m.insert("needs_owner_decision".to_owned(), json!(["question"]));
+        m.insert("next_action".to_owned(), json!(["action"]));
+        m
+    }
+
     #[test]
-    fn board_from_update_patches_and_clears_stale_blocker() {
+    fn blocker_problem_idle_detection_and_phase_reconciliation_work() {
+        let schema = blocker_schema();
+        assert!(pending_help().contains("active_dispatch"));
+        assert!(pending_help().contains("needs_external_resource"));
+
+        assert_eq!(
+            blocker_problem(&json!("not-an-object"), &schema).as_deref(),
+            Some("is not a typed blocker object")
+        );
+        assert!(blocker_problem(&json!({"kind": "bogus"}), &schema)
+            .unwrap()
+            .contains("names no known blocker kind"));
+        assert!(blocker_problem(
+            &json!({"kind": "active_dispatch", "assignmentId": "  "}),
+            &schema
+        )
+        .unwrap()
+        .contains("without assignmentId"));
+        assert_eq!(
+            blocker_problem(
+                &json!({"kind": "active_dispatch", "assignmentId": "a1"}),
+                &schema
+            ),
+            None
+        );
+
+        // needs_external_resource XOR (ownerAction vs unavailable+limit)
+        assert!(blocker_problem(
+            &json!({"kind": "needs_external_resource", "resource": "GPU", "check": "nvidia-smi", "ownerAction": "buy", "unavailable": true}),
+            &schema
+        )
+        .unwrap()
+        .contains("both ownerAction and unavailable"));
+        assert!(blocker_problem(
+            &json!({"kind": "needs_external_resource", "resource": "GPU", "check": "nvidia-smi"}),
+            &schema
+        )
+        .unwrap()
+        .contains("without ownerAction or unavailable"));
+        assert!(blocker_problem(
+            &json!({"kind": "needs_external_resource", "resource": "GPU", "check": "nvidia-smi", "unavailable": true}),
+            &schema
+        )
+        .unwrap()
+        .contains("unavailable without limit"));
+        assert_eq!(
+            blocker_problem(
+                &json!({"kind": "needs_external_resource", "resource": "GPU", "check": "nvidia-smi", "unavailable": true, "limit": "benchmark skipped"}),
+                &schema
+            ),
+            None
+        );
+
+        // generic_action, task_is_limit, task_is_idle, idle_task_keys
+        assert!(generic_action("wait and monitor more"));
+        assert!(!generic_action("run cargo test -p tofu-project"));
+        let limit_task = json!({
+            "status": "pending",
+            "blocker": {"kind": "needs_external_resource", "unavailable": true}
+        });
+        assert!(task_is_limit(&limit_task));
+        let running = HashSet::from(["a-run".to_owned()]);
+        let dep_phases = HashMap::from([
+            ("a-dead".to_owned(), "delivered".to_owned()),
+            ("a-live".to_owned(), "running".to_owned()),
+        ]);
+        let tasks = vec![
+            json!({"status": "pending"}),
+            json!({"status": "pending", "blocker": {"kind": "active_dispatch", "assignmentId": "a-run"}}),
+            json!({"status": "pending", "blocker": {"kind": "active_dispatch", "assignmentId": "a-gone"}}),
+            json!({"status": "pending", "blocker": {"kind": "blocked_by_dependency", "assignmentId": "a-dead"}}),
+            json!({"status": "pending", "blocker": {"kind": "blocked_by_dependency", "assignmentId": "a-live"}}),
+            json!({"status": "pending", "blocker": {"kind": "next_action", "action": "keep waiting"}}),
+            json!({"status": "completed"}),
+        ];
+        let keys: Vec<String> = (0..tasks.len()).map(|i| format!("k{i}")).collect();
+        assert_eq!(
+            idle_task_keys(&tasks, &keys, &running, &dep_phases),
+            vec!["k0", "k2", "k3", "k5"]
+        );
+
+        // reconcile_work_phases downgrades conflicting positive phases to "unknown".
+        let mut work = json!({
+            "rows": [{"assignmentId": "a1", "phase": "running"}],
+            "additionalRequests": [{"rows": [{"assignmentId": "a2", "phase": "delivered"}]}]
+        });
+        let mut projected = vec![
+            json!({"assignmentId": "a1", "status": "in_progress", "phase": "awaiting_review", "conversationId": "c1", "lastEvidenceAt": 100}),
+            json!({"assignmentId": "a2", "status": "completed", "phase": "running"}),
+        ];
+        assert!(reconcile_work_phases(&mut work, Some(&mut projected)));
+        assert_eq!(work["rows"][0]["phase"], "unknown");
+        assert_eq!(projected[0]["phase"], "unknown");
+        assert!(projected[0].get("conversationId").is_none());
+        assert!(projected[0].get("lastEvidenceAt").is_none());
+        // Completed task does not conflict with work phase.
+        assert_eq!(
+            work["additionalRequests"][0]["rows"][0]["phase"],
+            "delivered"
+        );
+
+        // idle_evidence_inputs separates still-running vs settled assignments.
+        let head = json!({
+            "board": {"tasks": [
+                {"blocker": {"kind": "active_dispatch", "assignmentId": "a-live"}},
+                {"blocker": {"kind": "active_dispatch", "assignmentId": "a-done"}}
+            ]}
+        });
+        let work_ev = json!({
+            "rows": [
+                {"assignmentId": "a-live", "phase": "running"},
+                {"assignmentId": "a-done", "phase": "delivered"}
+            ]
+        });
+        let (run_ids, settled) = idle_evidence_inputs(&head, &work_ev, None);
+        assert_eq!(run_ids, vec!["a-live".to_owned()]);
+        assert_eq!(settled.get("a-done").map(String::as_str), Some("delivered"));
+    }
+
+    #[test]
+    fn board_from_update_plan_conversions_and_translations_work() {
         let prev = json!({
             "summary": "S",
-            "tasks": [{"title": "T1", "status": "pending", "blocker": {"kind": "next_action", "action": "run"}}]
+            "tasks": [{"title": "T1", "status": "pending", "reason": "waiting", "blocker": {"kind": "next_action", "action": "run"}}]
         });
         let updated = board_from_update(
             &prev,
-            &json!({"changes": [{"title": "T1", "status": "completed"}]}),
+            &json!({"changes": [
+                {"title": "T1", "status": "completed"},
+                {"title": "T2", "status": "in_progress", "reason": null}
+            ]}),
         )
         .unwrap();
         assert_eq!(updated["tasks"][0]["status"], "completed");
         assert!(updated["tasks"][0].get("blocker").is_none());
+        assert!(updated["tasks"][0].get("reason").is_none());
+        assert_eq!(updated["tasks"][1]["title"], "T2");
+        assert!(updated["tasks"][1].get("reason").is_none());
+
+        // Validation errors on first board without summary, duplicate change title, new task without status, ambiguous title.
+        assert_eq!(
+            board_from_update(&Value::Null, &json!({"changes": []})),
+            Err(RpcError::value(
+                "summary is required to create the first task board"
+            ))
+        );
+        assert_eq!(
+            board_from_update(
+                &prev,
+                &json!({"changes": [{"title": "T1", "status": "in_progress"}, {"title": "T1", "status": "completed"}]})
+            ),
+            Err(RpcError::value("specify one change per title: 'T1'"))
+        );
+        assert_eq!(
+            board_from_update(&prev, &json!({"changes": [{"title": "BrandNew"}]})),
+            Err(RpcError::value(
+                "new task 'BrandNew' needs status; to edit a task, use its exact title"
+            ))
+        );
+        let dup_prev = json!({"summary": "S", "tasks": [{"title": "Dup", "status": "pending"}, {"title": "Dup", "status": "in_progress"}]});
+        assert_eq!(
+            board_from_update(
+                &dup_prev,
+                &json!({"changes": [{"title": "Dup", "status": "completed"}]})
+            ),
+            Err(RpcError::value(
+                "title 'Dup' is ambiguous; use a complete replacement to distinguish the tasks"
+            ))
+        );
+
+        // plan_from_board omits cancelled; board_from_plan preserves notes/due and validates status/newlines.
+        let board_with_cancel = json!({
+            "summary": "Goal",
+            "tasks": [
+                {"title": "A", "status": "in_progress", "progress": "half", "due": "2026-12-10T00:00:00Z"},
+                {"title": "Drop", "status": "cancelled", "reason": "obsolete"}
+            ]
+        });
+        let plan = plan_from_board(&board_with_cancel);
+        assert_eq!(
+            plan["todos"],
+            json!([{"content": "A", "status": "in_progress"}])
+        );
+        let rebuilt = board_from_plan(
+            &board_with_cancel,
+            &[json!({"content": "A", "status": "in_progress"})],
+            "",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rebuilt["tasks"][0]["progress"], "half");
+        assert_eq!(rebuilt["tasks"][0]["due"], "2026-12-10T00:00:00Z");
+
+        assert_eq!(board_from_plan(&Value::Null, &[], "").unwrap(), None);
+        assert_eq!(
+            board_from_plan(&Value::Null, &[json!({"content": "X", "status": "cancelled"})], ""),
+            Err(RpcError::value(
+                "item 1 is cancelled, which no task-board status shows: keep it pending and name what it waits for in reason with update_task_progress"
+            ))
+        );
+        assert_eq!(
+            board_from_plan(
+                &Value::Null,
+                &[json!({"content": "line1\nline2", "status": "pending"})],
+                ""
+            ),
+            Err(RpcError::value(
+                "item 1 spans several lines; a task-board task is one line"
+            ))
+        );
+
+        // check_task_reasons refuses reason on in_progress/completed.
+        assert_eq!(
+            check_task_reasons(&[json!({"title": "A", "status": "completed", "reason": "done"})]),
+            Err(RpcError::value(
+                "task 'A': reason is only for pending (a note beside its blocker) or cancelled (why it stopped)"
+            ))
+        );
+        assert_eq!(
+            check_task_reasons(&[json!({"title": "A", "status": "pending", "reason": "note"})]),
+            Ok(())
+        );
+
+        // Translations, head_key, and mark_commitments_woken_pure.
+        assert!(head_key(7, "/repo").starts_with("7:"));
+        let head = json!({
+            "scope": {"owner": 1},
+            "board": {"summary": "S", "tasks": [{"title": "T1", "status": "pending"}]},
+            "commitments": [{"title": "T1", "state": "open", "dueAt": 1000}]
+        });
+        let (changed1, woken1) = mark_commitments_woken_pure(
+            &head,
+            &[json!({"title": "T1", "dueAt": 1000})],
+            1500,
+            "schedule",
+            "cmd-1",
+            "woken",
+        );
+        assert!(changed1);
+        assert_eq!(woken1["commitments"][0]["wake"]["commandId"], "cmd-1");
+        let (changed2, _) = mark_commitments_woken_pure(
+            &woken1,
+            &[json!({"title": "T1", "dueAt": 1000})],
+            1600,
+            "schedule",
+            "cmd-2",
+            "woken",
+        );
+        assert!(!changed2);
+
+        let mut tr_map = Map::new();
+        tr_map.insert("S".to_owned(), json!("摘要"));
+        tr_map.insert("T1".to_owned(), json!("任务一"));
+        let tr_head =
+            attach_board_translation_pure(&head, &json!({"owner": 1}), "zh", &tr_map).unwrap();
+        assert_eq!(tr_head["translation"]["target"], "zh");
+        assert!(
+            attach_board_translation_pure(&tr_head, &json!({"owner": 1}), "zh", &tr_map).is_none()
+        );
     }
 
     #[test]
-    fn replacement_removal_check_catches_unlisted_title() {
-        let snap = json!({"board": {"tasks": [{"title": "A"}, {"title": "B"}]}});
-        let req = json!({"tasks": [{"title": "A"}]});
-        assert!(check_replacement_removals(&snap, &req).is_err());
-        let req_ok = json!({"tasks": [{"title": "A"}], "remove_titles": ["B"]});
-        assert!(check_replacement_removals(&snap, &req_ok).is_ok());
+    fn replacement_checklist_and_patch_conflict_checks_return_exact_errors() {
+        let snap = json!({"board": {"tasks": [{"title": "A"}, {"title": "B"}, {"title": "B"}]}});
+        let req_missing = json!({"tasks": [{"title": "A"}], "remove_titles": ["B"]});
+        assert_eq!(
+            check_replacement_removals(&snap, &req_missing),
+            Err(RpcError::value(
+                "For a complete replacement, explicitly list every omitted task title in remove_titles (repeat duplicate titles), or keep those tasks on the board."
+            ))
+        );
+        let req_ok = json!({"tasks": [{"title": "A"}], "remove_titles": ["B", "B"]});
+        assert_eq!(check_replacement_removals(&snap, &req_ok), Ok(()));
+
+        // Checklist removals refuses omitting non-cancelled tasks, ignores cancelled.
+        let snap_cl = json!({"board": {"tasks": [
+            {"title": "Keep", "status": "pending"},
+            {"title": "Old", "status": "cancelled"}
+        ]}});
+        assert_eq!(
+            check_checklist_removals(&snap_cl, &[json!({"content": "Keep"})]),
+            Ok(())
+        );
+        assert_eq!(
+            check_checklist_removals(&snap_cl, &[]),
+            Err(RpcError::value(
+                "The checklist would remove board tasks. Keep them, or explicitly remove them with update_task_progress after reading the complete board."
+            ))
+        );
+
+        // Board patch conflict detection: concurrent summary change, concurrent status conflict vs idempotent match.
+        let before = json!({"summary": "S0", "tasks": [{"title": "T1", "status": "pending", "progress": "p0"}]});
+        let current_same_intent = json!({"summary": "S1", "tasks": [{"title": "T1", "status": "completed", "progress": "p0"}]});
+        assert_eq!(
+            check_board_patch_conflict(
+                &before,
+                &current_same_intent,
+                &json!({"summary": "S1", "changes": [{"title": "T1", "status": "completed"}]})
+            ),
+            Ok(())
+        );
+        let current_conflict = json!({"summary": "S2", "tasks": [{"title": "T1", "status": "in_progress", "progress": "p0"}]});
+        assert_eq!(
+            check_board_patch_conflict(
+                &before,
+                &current_conflict,
+                &json!({"summary": "S1", "changes": [{"title": "T1", "status": "completed"}]})
+            ),
+            Err(RpcError::task_board_changed("TaskBoardChanged"))
+        );
+        let current_deleted = json!({"summary": "S0", "tasks": []});
+        assert_eq!(
+            check_board_patch_conflict(
+                &before,
+                &current_deleted,
+                &json!({"changes": [{"title": "T1", "status": "completed"}]})
+            ),
+            Err(RpcError::task_board_changed("TaskBoardChanged"))
+        );
     }
 }

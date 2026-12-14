@@ -7,16 +7,16 @@
 //! there is no test-only execution branch and no subprocess fallback.
 
 use std::any::Any;
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
 use tofu_core_rs::engine::cancel::CancelToken;
 use tofu_core_rs::engine::context::{ArtifactOffloadPort, ContextBudgetConfig};
 use tofu_core_rs::engine::ports::{
-    CompactionWorkerPort, ContextLedgerPort, DurableStore, EventSink, ProviderPort, StoreError,
-    ToolPort,
+    ApprovalDecision, ApprovalGatePort, CompactionWorkerPort, ContextLedgerPort, DurableStore,
+    EventSink, ProviderPort, StoreError, ToolPort,
 };
 use tofu_core_rs::engine::redaction::SettlementRedactor;
 use tofu_core_rs::engine::resident::ActiveTurnRegistration;
@@ -28,6 +28,8 @@ use tofu_core_rs::engine::session::{
     run_with_runtime, LedgerBinding, Ports, RuntimeOptions, SessionConfig, SessionOutcome,
 };
 use tofu_core_rs::engine::settlement::TerminalKind;
+use tofu_core_rs::engine::tools::{builtin_tool_schemas, ProductionToolPort, SessionRole};
+use tofu_core_rs::engine::types::ToolCall;
 
 use crate::execution_host::error::HostError;
 use crate::execution_host::ops::StartRequest;
@@ -48,6 +50,8 @@ pub struct EnginePorts {
     pub context_budget: Option<ContextBudgetConfig>,
     /// Durable artifact offloader for oversized tool results (`read_artifact`).
     pub artifact_offloader: Option<Arc<dyn ArtifactOffloadPort>>,
+    /// Per-tool JSON parameter schemas enforced before tool entry.
+    pub tool_schemas: Option<HashMap<String, Value>>,
 }
 
 /// Builds the engine ports for one accepted task. Composition owns provider
@@ -74,6 +78,11 @@ pub trait EnginePortsFactory: Send + Sync {
 
     /// Registry shared by command tools and the host's owner-scoped control port.
     fn command_registry(&self) -> Option<&Arc<ActiveTurnRegistry>> {
+        None
+    }
+
+    /// Pending human-gate registry shared by approval gates and human-response handlers.
+    fn human_gates(&self) -> Option<&Arc<PendingHumanGateRegistry>> {
         None
     }
 
@@ -216,15 +225,40 @@ impl CoreSessionLauncher {
                 .and_then(Value::as_str),
             Some("global_router_l0" | "project_coordinator_l1" | "attended_project_coordinator")
         );
+        let approval_tools = resolve_approval_tools(&task.context);
+        let approval_gate = (!approval_tools.is_empty())
+            .then(|| self.factory.human_gates())
+            .flatten()
+            .map(|human_gates| EmbeddedApprovalGate {
+                require_tools: approval_tools,
+                owner_user_id: task.identity.owner_user_id,
+                task_id: task.identity.task_id.clone(),
+                registry: self.factory.command_registry().cloned(),
+                human_gates: Arc::clone(human_gates),
+            });
+        let mut merged_schemas: Option<HashMap<String, Value>> = None;
+        let tool_schemas = if let Some(schemas) = ports.tool_schemas.as_ref() {
+            Some(schemas)
+        } else {
+            let context_schemas = extract_context_tool_schemas(&task.context);
+            if !context_schemas.is_empty() {
+                let mut map = builtin_tool_schemas();
+                map.extend(context_schemas);
+                Some(&*merged_schemas.insert(map))
+            } else {
+                static BUILTIN_SCHEMAS: OnceLock<HashMap<String, Value>> = OnceLock::new();
+                Some(BUILTIN_SCHEMAS.get_or_init(builtin_tool_schemas))
+            }
+        };
         let runtime = RuntimeOptions {
             context_budget: ports.context_budget.clone(),
             scheduled_summary: None,
             artifact_offloader: ports.artifact_offloader.as_deref(),
             enable_tool_input_repair: true,
-            tool_schemas: None,
+            tool_schemas,
             enable_streaming_tool_exec: true,
             emit_round_usage: true,
-            approval_gate: None,
+            approval_gate: approval_gate.as_ref().map(|g| g as &dyn ApprovalGatePort),
             ledger,
             require_action_on_open_work,
             omit_trace_history: true,
@@ -494,4 +528,215 @@ impl EventSink for ControlEventSink {
     fn publish(&self, event: &Value) {
         self.control.record_event(event);
     }
+}
+
+/// Stamp contracted `taskId`, `conversationId`, and `attemptId` envelope fields
+/// onto task events that omit them (such as terminal `done`/`error`/`aborted`
+/// frames) before forwarding to the host's composed [`EventSink`].
+pub(crate) struct TaskEnvelopeEventSink {
+    inner: Arc<dyn EventSink>,
+    task_id: String,
+    conversation_id: String,
+    attempt_id: String,
+}
+
+impl TaskEnvelopeEventSink {
+    pub(crate) fn new(
+        inner: Arc<dyn EventSink>,
+        task_id: String,
+        conversation_id: String,
+        attempt_id: String,
+    ) -> Self {
+        Self {
+            inner,
+            task_id,
+            conversation_id,
+            attempt_id,
+        }
+    }
+}
+
+impl EventSink for TaskEnvelopeEventSink {
+    fn publish(&self, event: &Value) {
+        let Some(obj) = event.as_object() else {
+            self.inner.publish(event);
+            return;
+        };
+        let needs_task = !obj.contains_key("taskId") && !obj.contains_key("task_id");
+        let needs_conv = !obj.contains_key("conversationId") && !obj.contains_key("convId");
+        let needs_attempt = !obj.contains_key("attemptId") && !obj.contains_key("attempt_id");
+        if !needs_task && !needs_conv && !needs_attempt {
+            self.inner.publish(event);
+            return;
+        }
+        let mut stamped = obj.clone();
+        if needs_task && !self.task_id.is_empty() {
+            stamped.insert("taskId".to_owned(), Value::String(self.task_id.clone()));
+        }
+        if needs_conv && !self.conversation_id.is_empty() {
+            stamped.insert(
+                "conversationId".to_owned(),
+                Value::String(self.conversation_id.clone()),
+            );
+        }
+        if needs_attempt && !self.attempt_id.is_empty() {
+            stamped.insert(
+                "attemptId".to_owned(),
+                Value::String(self.attempt_id.clone()),
+            );
+        }
+        self.inner.publish(&Value::Object(stamped));
+    }
+}
+
+/// Interactive human-approval gate backed by [`PendingHumanGateRegistry`]
+/// and optional [`ActiveTurnRegistry`], matching `ResidentApprovalGate`
+/// semantics in `tofu-engine serve`.
+pub struct EmbeddedApprovalGate {
+    pub require_tools: HashSet<String>,
+    pub owner_user_id: u64,
+    pub task_id: String,
+    pub registry: Option<Arc<ActiveTurnRegistry>>,
+    pub human_gates: Arc<PendingHumanGateRegistry>,
+}
+
+impl ApprovalGatePort for EmbeddedApprovalGate {
+    fn requires_approval(&self, call: &ToolCall) -> bool {
+        self.require_tools.contains("*") || self.require_tools.contains(&call.name)
+    }
+
+    fn await_approval(
+        &self,
+        guidance_id: &str,
+        call: &ToolCall,
+        cancel: &CancelToken,
+    ) -> ApprovalDecision {
+        let Some(waiter) = self
+            .human_gates
+            .open_gate(self.owner_user_id, guidance_id, cancel)
+        else {
+            return ApprovalDecision::Denied("human guidance ID is already pending".into());
+        };
+        if let Some(registry) = &self.registry {
+            registry.set_status(&self.task_id, "waiting_human");
+        }
+        let answer = loop {
+            if cancel.is_cancelled() {
+                break None;
+            }
+            if let Some(direct) = self.registry.as_ref().and_then(|registry| {
+                registry
+                    .drain_guidance_answers(&self.task_id)
+                    .into_iter()
+                    .next()
+            }) {
+                break Some(direct);
+            }
+            if let Some(ans) = waiter.wait_timeout(Duration::from_millis(50)) {
+                break Some(ans);
+            }
+        };
+        if let Some(registry) = &self.registry {
+            registry.set_status(&self.task_id, "running");
+        }
+        match answer {
+            None => ApprovalDecision::Cancelled,
+            Some(resp) => {
+                let norm = resp.trim().to_ascii_lowercase();
+                if matches!(
+                    norm.as_str(),
+                    "approve" | "approved" | "yes" | "y" | "allow" | "ok" | "true"
+                ) {
+                    ApprovalDecision::Approved
+                } else {
+                    ApprovalDecision::Denied(format!(
+                        "human denied approval for tool {:?}: {}",
+                        call.name,
+                        resp.trim()
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Resolve the set of tool names requiring interactive approval for an
+/// embedded session, matching `tofu-engine serve` (`execute_job.rs`).
+pub(crate) fn resolve_approval_tools(context: &Value) -> HashSet<String> {
+    let mut approval_tools: HashSet<String> = context
+        .get("requireApprovalTools")
+        .or_else(|| context.get("require_approval_tools"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let role = SessionRole::resolve(
+        context
+            .get("sessionRole")
+            .or_else(|| context.get("session_role"))
+            .and_then(Value::as_str),
+        context
+            .get("dagNodeId")
+            .or_else(|| context.get("dag_node_id"))
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty()),
+    );
+    let auto_apply_disabled = context.get("autoApply") == Some(&Value::Bool(false))
+        || context.get("auto_apply") == Some(&Value::Bool(false));
+    if role == SessionRole::Unspecified
+        && ProductionToolPort::permits_conversation_input(context.as_object())
+        && auto_apply_disabled
+    {
+        for tool in [
+            "write_file",
+            "edit_file",
+            "multi_edit",
+            "delete_file",
+            "move_file",
+            "apply_patch",
+            "run_command",
+        ] {
+            approval_tools.insert(tool.to_owned());
+        }
+    }
+    approval_tools
+}
+
+/// Extract per-tool parameter JSON schemas declared under `context.provider.tools`
+/// or `context.tools`.
+pub(crate) fn extract_context_tool_schemas(context: &Value) -> HashMap<String, Value> {
+    let mut out = HashMap::new();
+    for arr in [
+        context.get("tools").and_then(Value::as_array),
+        context
+            .get("provider")
+            .and_then(|p| p.get("tools"))
+            .and_then(Value::as_array),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for spec in arr {
+            let function = spec.get("function").unwrap_or(spec);
+            let Some(name) = function
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            let Some(params) = function.get("parameters").filter(|p| p.is_object()) else {
+                continue;
+            };
+            out.insert(name.to_owned(), params.clone());
+        }
+    }
+    out
 }

@@ -1425,11 +1425,6 @@ fn census_mutation_accepted(status: u16, template: &str, code: Option<&str>) -> 
         // They are explicit service contracts, not storage-wiring failures.
         || (status == 503 && code == Some("execution_host_unavailable"))
         || (status == 503 && code == Some("mcp_runtime_unavailable"))
-        // The native execution owner only executes `native-turn`; the retired
-        // starter kinds are refused as unsupported by design.
-        || (status == 501
-            && code == Some("execution_operation_unsupported")
-            && template == "/api/v4/tasks/start")
 }
 
 #[test]

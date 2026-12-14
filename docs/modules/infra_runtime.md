@@ -1135,20 +1135,50 @@ still comes from `manager_reload_candidates()`) applies two rules:
    candidate, the manager refuses by name rather than re-execing the first
    candidate on the ladder:
    - `reload-refused: no published candidate for generation <id>` — nothing on
-     disk was built from that generation;
-   - `reload-refused: generation <id> is built only at <path> (debug build); set
-     TOFU_ALLOW_DEV_RELOAD=1 to select it on this dev host` — the only image is
-     a dev build on a dev host;
-   - `reload-refused: generation <id> is built only at <path> (debug build); a
-     serving manager never re-execs a target/debug image` — the only image is a
-     dev build and this process is not a dev host.
+     disk was built from that generation (every rung was probed);
+   - `reload-refused: generation <id> is built at <path> (debug build); set
+     TOFU_ALLOW_DEV_RELOAD=1 to select it on this dev host` — a dev build
+     reports the generation, on a dev host;
+   - `reload-refused: generation <id> is built at <path> (debug build); a
+     serving manager never re-execs a target/debug image` — a dev build reports
+     it, and this process is not a dev host.
 
    Each refusal also carries `rejected[]` (`path`, `why`:
    `debug-build-without-opt-in` or `debug-build-never-serves-a-release-host`).
+   `is built at` (not "only at") because a rung that could not be probed may
+   hide another copy, and the sentence names that rung when it happens.
    A request for the generation this process already executes, with unchanged
    bytes at its own path, stays the `200` no-op — but only after the ladder has
    refused, so a freshly published candidate reporting the same generation is
-   still adopted.
+   still adopted, and **only when the refusal is an absence** (see below).
+
+3. **A probe that could not run is an unknown, never an absence.** Judging a
+   candidate means EXECUTING it (`<candidate> source-fingerprint`), and an
+   execution can fail: `execve` refused (`ETXTBSY` while a publisher still holds
+   the file open for writing, a shebang whose interpreter is gone, a lost
+   permission), a non-zero exit, or an answer that is not a generation. Each
+   probe therefore lands in one of three states (`CandidateProbe`): *reported
+   this generation* (select it), *reported another generation* or *no executable
+   file at that rung* (not a candidate here), or *unprobed*. Only the middle
+   state may count towards an absence; refusals carry `kind` plus the `unprobed[]`
+   evidence (`path`, `detail`):
+   - `kind: no-candidate` — every rung was probed and none reports the
+     generation. The ONLY kind that is an absence, and the only one the `200`
+     `reloading: false` no-op may rest on.
+   - `kind: dev-candidate-only` — a refused `target/debug` candidate reports it,
+     so the place is known; the sentence names that path, the opt-in, and any
+     rung that could not be probed.
+   - `kind: unprobed` — at least one rung could not be measured and no
+     selectable candidate answered, so whether the generation is published is
+     UNKNOWN: `reload-refused: could not probe <path> (<detail>) for generation
+     <id>, so whether it is published here is unknown`. Refused (`409`,
+     `reloading: false`), never `200`.
+
+   Measured, not assumed: with sibling threads spawning concurrently, a
+   write-then-exec round fails with `ETXTBSY` in 543 of 4000 attempts, which is
+   how a healthy publish was read as "no published candidate" and answered
+   `200 reloading: false` in 2 of ~8 full-suite runs (2026-12-14). A `409
+   kind=unprobed` naming the failure is the honest answer to both.
 
 Residual limit, stated so it is not mistaken for coverage: selection judges a
 candidate by its PATH, because the only verb a candidate manager answers is
@@ -1159,7 +1189,8 @@ published by path. That image is caught only after it serves, by
 Closing it would take a profile-reporting verb on the candidate.
 
 The refusal is surfaced, not just returned: `POST /reload` answers `409` with
-`message` = the full sentence and a `refusal` object, and the same refusal stays
+`message` = the full sentence and a `refusal` object (`kind`, `reason`,
+`generation`, `rejected[]`, `unprobed[]`), and the same refusal stays
 readable on `/health` (`reload.lastRefusal`, plus `reload.devHost`,
 `reload.allowDevReload`, `reload.devCandidateSelectable`, `reload.refusedAt`) and
 on `/status` (`supervisorReload`). An operator who only sees "the deploy did not
@@ -1213,7 +1244,7 @@ So the manager reports on itself, and every reader compares that:
 | `/health` | `pathImage` | what the PATH holds NOW, re-measured on every request: `path`, `present`, `dev`, `ino`, `size`, `mtimeMs`, `sha256` (hashed only when it is not the running inode), `sameInode`, `sameBytes`, and `replacedAt`/`replacedAtMs`, when this process first saw the two differ |
 | `/health` | `identity`, `imageMatchesPath` | `running` (the path still names this inode), `path-replaced` (the path names somebody else's bytes: this process does NOT execute the file its path holds) or `path-missing` (the inode has no path any more), and the boolean form of the same answer |
 | `/health` | `executable` | the same object as `image`, under its historical name, so every existing reader keeps working; `binarySha256` stays `image.sha256` |
-| `/health` | `reload` | `devHost`, `allowDevReload`, `optIn` (`TOFU_ALLOW_DEV_RELOAD`), `devCandidateSelectable`, `lastRefusal` (the `reload-refused:` sentence, its `generation` and the `rejected[]` candidates) and `refusedAt` — what this manager would select and the last image it refused — plus `lastRequest` (the journaled `requestedBy`, `requestId`, `candidate`, `prevSha`, `candidateAgeS` of the last reload, including one that created this process) and `requesters` (the closed set) |
+| `/health` | `reload` | `devHost`, `allowDevReload`, `optIn` (`TOFU_ALLOW_DEV_RELOAD`), `devCandidateSelectable`, `lastRefusal` (the `reload-refused:` sentence, its `kind` — `no-candidate`/`dev-candidate-only`/`unprobed`, only the first an absence — its `generation`, the `rejected[]` candidates and the `unprobed[]` paths with the failure that prevented measuring them) and `refusedAt` — what this manager would select and the last image it refused — plus `lastRequest` (the journaled `requestedBy`, `requestId`, `candidate`, `prevSha`, `candidateAgeS` of the last reload, including one that created this process) and `requesters` (the closed set) |
 | `/status` | `supervisorReload` | the same object |
 | `/status` | `releaseVerification.serving` | the same `executable` object; `servingRelation`, `servingPathSwap`, `publishedManagerPath` and `trust` (see below) |
 | `/status` | `image`, `pathImage`, `identity`, `imageMatchesPath` | the same four, so a reader that only polls `/status` never has to guess |

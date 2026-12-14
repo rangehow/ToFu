@@ -1820,7 +1820,15 @@ impl Server {
                 // is still adopted above) and keyed on the bytes (so a rebuilt
                 // image that only claims the generation is not mistaken for a
                 // no-op).
-                if refusal.generation == self.source_fingerprint
+                //
+                // `is_absence()` is the load-bearing part: this quiet answer may
+                // rest ONLY on a ladder that probed every candidate and found
+                // none reporting the generation. A candidate whose probe could
+                // not run leaves the generation UNKNOWN, and an unknown answered
+                // as `reloading: false` is how a failed measurement became
+                // "there is nothing to do" (2 of ~8 full-suite runs, 2026-12-14).
+                if refusal.is_absence()
+                    && refusal.generation == self.source_fingerprint
                     && crate::certification::sha256_file(&self.executable)
                         .ok()
                         .as_deref()
@@ -1870,24 +1878,62 @@ impl Server {
                        "binarySha256": candidate_sha256}),
             );
         }
-        let candidate_source = std::process::Command::new(&candidate_path)
-            .arg("source-fingerprint")
-            .output()
+        // The selected image must ANSWER with the requested generation, and its
+        // bytes must not have moved under us. A probe that could not run is a
+        // refusal that NAMES the failure — never "it is built from another
+        // source", which is a claim about bytes nobody read.
+        match probe_source_fingerprint(&candidate_path) {
+            CandidateProbe::Reported(reported) if reported == expected => {}
+            CandidateProbe::Reported(reported) => {
+                return (
+                    409,
+                    json!({
+                        "ok":false,"reloading":false,
+                        "message":"The installed manager must be built from the expected native source before reloading.",
+                        "expectedFingerprint":expected,
+                        "candidateFingerprint":reported,
+                    }),
+                )
+            }
+            CandidateProbe::NoExecutable => {
+                return (
+                    409,
+                    json!({
+                        "ok":false,"reloading":false,
+                        "message":format!(
+                            "Could not probe the selected manager image {}: there is no executable file at that path.",
+                            candidate_path.display()
+                        ),
+                        "expectedFingerprint":expected,
+                    }),
+                )
+            }
+            CandidateProbe::Unprobed(detail) => {
+                return (
+                    409,
+                    json!({
+                        "ok":false,"reloading":false,
+                        "message":format!(
+                            "Could not read the source generation of the selected manager image {}: {detail}",
+                            candidate_path.display()
+                        ),
+                        "expectedFingerprint":expected,
+                    }),
+                )
+            }
+        }
+        if crate::certification::sha256_file(&candidate_path)
             .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok());
-        if candidate_source.as_deref().map(str::trim) != Some(expected.as_str())
-            || crate::certification::sha256_file(&candidate_path)
-                .ok()
-                .as_deref()
-                != Some(candidate_sha256.as_str())
+            .as_deref()
+            != Some(candidate_sha256.as_str())
             || crate::certification::sha256_file(&pinned).ok().as_deref()
                 != Some(candidate_sha256.as_str())
         {
             return (
                 409,
                 json!({
-                    "ok":false,"message":"The installed manager must be built from the expected native source before reloading.",
+                    "ok":false,"reloading":false,
+                    "message":"The installed manager executable changed before it could be re-exec'd.",
                     "expectedFingerprint":expected,
                 }),
             );
@@ -2307,9 +2353,75 @@ impl RejectedCandidate {
     }
 }
 
+/// A candidate whose `source-fingerprint` probe could not be completed.
+///
+/// Its generation is UNKNOWN: not absent, and not a different generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnprobedCandidate {
+    pub path: String,
+    /// What the attempt did instead of answering: the `exec` error, the exit
+    /// status, or an answer that is not a generation.
+    pub detail: String,
+}
+
+impl UnprobedCandidate {
+    pub fn to_json(&self) -> Value {
+        json!({"path": self.path, "detail": self.detail})
+    }
+}
+
+/// The clause a refusal appends when some rung could not be measured, so the
+/// sentence never claims more than the ladder established.
+fn unprobed_clause(unprobed: &[UnprobedCandidate]) -> String {
+    if unprobed.is_empty() {
+        return String::new();
+    }
+    format!("; could not probe {}", unprobed_names(unprobed))
+}
+
+/// Each unprobed candidate with what went wrong instead of an answer.
+fn unprobed_names(unprobed: &[UnprobedCandidate]) -> String {
+    unprobed
+        .iter()
+        .map(|candidate| format!("{} ({})", candidate.path, candidate.detail))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Which fact a [`ReloadRefusal`] states.
+///
+/// Only [`ReloadRefusalKind::NoCandidate`] is an ABSENCE, and it is claimed only
+/// when every candidate on the ladder was actually probed and none reported the
+/// requested generation. The other two say something else, and neither may be
+/// collapsed into "there is nothing to do": [`ReloadRefusal::is_absence`] is the
+/// one predicate a caller may rest a quiet answer on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadRefusalKind {
+    /// Every candidate answered, and none reports the generation.
+    NoCandidate,
+    /// A `target/debug` candidate reports the generation; the gate refuses to
+    /// re-exec it. The generation's location is KNOWN.
+    DevCandidateOnly,
+    /// At least one candidate could not be probed, so the ladder cannot say
+    /// whether the generation is published here. This is an unknown.
+    Unprobed,
+}
+
+impl ReloadRefusalKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NoCandidate => "no-candidate",
+            Self::DevCandidateOnly => "dev-candidate-only",
+            Self::Unprobed => "unprobed",
+        }
+    }
+}
+
 /// The named refusal a reload answers with when no candidate may serve.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReloadRefusal {
+    /// Which fact this is. Only [`ReloadRefusalKind::NoCandidate`] is absence.
+    pub kind: ReloadRefusalKind,
     /// The whole sentence, always starting `reload-refused: `. This is the
     /// name a log line, a `/health` reply and a `tofu ctl` error carry.
     pub reason: String,
@@ -2317,14 +2429,30 @@ pub struct ReloadRefusal {
     pub generation: String,
     /// Candidates the dev-host gate refused, with the reason each was refused.
     pub rejected: Vec<RejectedCandidate>,
+    /// Candidates the ladder could not probe. Non-empty is the evidence that
+    /// this refusal is NOT an absence.
+    pub unprobed: Vec<UnprobedCandidate>,
 }
 
 impl ReloadRefusal {
+    /// Whether this refusal positively established that nothing on the ladder
+    /// holds the generation.
+    ///
+    /// Only this may license a quiet answer (the `200` `reloading: false`
+    /// no-op). A dev-only refusal names where the generation IS, and an
+    /// unprobed one says the ladder could not tell — reading either as "there
+    /// is no candidate" is the same lie one layer below the requester verdict.
+    pub fn is_absence(&self) -> bool {
+        self.kind == ReloadRefusalKind::NoCandidate
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
+            "kind": self.kind.as_str(),
             "reason": self.reason,
             "generation": self.generation,
             "rejected": self.rejected.iter().map(RejectedCandidate::to_json).collect::<Vec<_>>(),
+            "unprobed": self.unprobed.iter().map(UnprobedCandidate::to_json).collect::<Vec<_>>(),
         })
     }
 }
@@ -2368,6 +2496,14 @@ impl ReloadSelection {
 ///    the opt-in that would allow it. The old code returned the first candidate
 ///    on the ladder instead, which is how a wrong image became the serving one
 ///    with no record of the choice.
+///
+/// Every candidate is PROBED — the only verb a candidate manager answers is
+/// `source-fingerprint`, which means executing it — and each probe lands in one
+/// of THREE states ([`CandidateProbe`]): it answered with the generation, it
+/// answered with another one (or there is no executable file there), or it
+/// could not be probed at all. The last one is an unknown ([`ReloadRefusalKind::
+/// Unprobed`]): it never contributes to an absence, so an `exec` that failed
+/// under load cannot be reported as "nothing on disk was built from this".
 pub fn select_reload_candidate(
     source_root: &Path,
     expected_fingerprint: Option<&str>,
@@ -2385,6 +2521,9 @@ pub fn select_reload_candidate(
         .filter(|value| !value.is_empty());
     let generation = expected.unwrap_or_default().to_owned();
 
+    // Which rungs this host MAY exec is decided before anything is probed. A
+    // refused candidate is still probed: the generation it reports is the fact
+    // a dev-only refusal names.
     let mut rejected = Vec::new();
     let mut selectable = Vec::new();
     for candidate in candidates {
@@ -2401,11 +2540,13 @@ pub fn select_reload_candidate(
         }
         selectable.push(candidate);
     }
-    let refusal = |reason: String| {
+    let refusal = |kind: ReloadRefusalKind, reason: String, unprobed: Vec<UnprobedCandidate>| {
         ReloadSelection::Refused(ReloadRefusal {
+            kind,
             reason,
             generation: generation.clone(),
             rejected: rejected.clone(),
+            unprobed,
         })
     };
 
@@ -2413,53 +2554,150 @@ pub fn select_reload_candidate(
         return match selectable.into_iter().next() {
             Some(path) => ReloadSelection::Selected(path),
             None => refusal(
+                ReloadRefusalKind::NoCandidate,
                 "reload-refused: no selectable manager candidate is installed for this source tree"
                     .to_owned(),
+                Vec::new(),
             ),
         };
     };
-    if let Some(matched) = selectable
-        .iter()
-        .find(|candidate| executable_source_fingerprint(candidate).as_deref() == Some(expected))
-    {
-        return ReloadSelection::Selected(matched.clone());
+
+    // State (c) is accumulated, never inferred: a candidate the ladder could not
+    // measure is kept as evidence, so a refusal can name it instead of counting
+    // it as a rung that "reported nothing".
+    let mut unprobed: Vec<UnprobedCandidate> = Vec::new();
+    let record =
+        |candidate: &Path, probe: CandidateProbe, unprobed: &mut Vec<UnprobedCandidate>| {
+            if let CandidateProbe::Unprobed(detail) = probe {
+                unprobed.push(UnprobedCandidate {
+                    path: candidate.to_string_lossy().into_owned(),
+                    detail,
+                });
+            }
+        };
+
+    // State (a): a selectable candidate that ANSWERED with the generation. A
+    // positive answer wins even when another rung could not be probed — we do
+    // have an image built from the requested source.
+    for candidate in &selectable {
+        let probe = probe_source_fingerprint(candidate);
+        if probe.reported() == Some(expected) {
+            return ReloadSelection::Selected(candidate.clone());
+        }
+        record(candidate, probe, &mut unprobed);
     }
-    // A generation only a REFUSED dev candidate reports is a different fact
-    // from a generation nothing on disk was built from, and the two refusals
-    // send an operator to different places, so they are named apart.
-    let elsewhere = rejected.iter().find(|candidate| {
-        executable_source_fingerprint(Path::new(&candidate.path)).as_deref() == Some(expected)
-    });
-    match elsewhere {
-        Some(candidate) if candidate.why == REFUSED_DEV_WITHOUT_OPT_IN => refusal(format!(
-            "reload-refused: generation {expected} is built only at {} (debug build); \
-             set {DEV_RELOAD_OPT_IN_ENV}=1 to select it on this dev host",
-            candidate.path
-        )),
-        Some(candidate) => refusal(format!(
-            "reload-refused: generation {expected} is built only at {} (debug build); \
-             a serving manager never re-execs a target/debug image",
-            candidate.path
-        )),
-        None => refusal(format!(
-            "reload-refused: no published candidate for generation {expected}"
-        )),
+    // The same three states for the rungs the dev-host gate refused: a refused
+    // candidate can still PROVE where the generation lives, or leave it unknown.
+    let mut dev_reports = None;
+    for candidate in &rejected {
+        let probe = probe_source_fingerprint(Path::new(&candidate.path));
+        if probe.reported() == Some(expected) && dev_reports.is_none() {
+            dev_reports = Some(candidate.clone());
+            continue;
+        }
+        record(Path::new(&candidate.path), probe, &mut unprobed);
+    }
+    // A generation the ladder DID locate on a refused dev candidate is refused
+    // with the place named — the operator's next move is the opt-in, not a
+    // search. It is not an absence either: something does report it.
+    if let Some(candidate) = dev_reports {
+        let clause = unprobed_clause(&unprobed);
+        let reason = match candidate.why {
+            REFUSED_DEV_WITHOUT_OPT_IN => format!(
+                "reload-refused: generation {expected} is built at {} (debug build); \
+                 set {DEV_RELOAD_OPT_IN_ENV}=1 to select it on this dev host{clause}",
+                candidate.path
+            ),
+            _ => format!(
+                "reload-refused: generation {expected} is built at {} (debug build); \
+                 a serving manager never re-execs a target/debug image{clause}",
+                candidate.path
+            ),
+        };
+        return refusal(ReloadRefusalKind::DevCandidateOnly, reason, unprobed);
+    }
+    // State (c) decides the verdict: the ladder could not measure at least one
+    // rung, so it cannot claim that nothing here is built from the generation.
+    if !unprobed.is_empty() {
+        let reason = format!(
+            "reload-refused: could not probe {} for generation {expected}, \
+             so whether it is published here is unknown",
+            unprobed_names(&unprobed)
+        );
+        return refusal(ReloadRefusalKind::Unprobed, reason, unprobed);
+    }
+    // State (b) for every rung: an absence, and the only kind that is one.
+    refusal(
+        ReloadRefusalKind::NoCandidate,
+        format!("reload-refused: no published candidate for generation {expected}"),
+        unprobed,
+    )
+}
+
+/// What ONE `source-fingerprint` probe established about one candidate.
+///
+/// The three states exist because the probe EXECUTES the candidate, and an
+/// execution can fail: `execve` may be refused (a shebang whose interpreter is
+/// gone, a lost permission, a fork that the kernel refused under load), the
+/// candidate may exit non-zero, or it may print something that is not a
+/// generation. All of those are [`CandidateProbe::Unprobed`] — the generation is
+/// UNKNOWN. Only [`CandidateProbe::Reported`] of another generation and
+/// [`CandidateProbe::NoExecutable`] may count towards an absence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CandidateProbe {
+    /// The candidate ran and reported this generation.
+    Reported(String),
+    /// There is no executable file at this rung. A definite fact from `stat`:
+    /// there is nothing here to probe and nothing here built from anything.
+    NoExecutable,
+    /// The probe was attempted and could not produce an answer.
+    Unprobed(String),
+}
+
+impl CandidateProbe {
+    /// The generation, when the probe actually produced one. `None` here is
+    /// "no answer", which is why it is never an absence: callers must match
+    /// [`CandidateProbe::Unprobed`] themselves to keep the failure's detail.
+    pub fn reported(&self) -> Option<&str> {
+        match self {
+            Self::Reported(reported) => Some(reported),
+            Self::NoExecutable | Self::Unprobed(_) => None,
+        }
     }
 }
 
-/// Probe `candidate source-fingerprint` when `candidate` is an executable file.
-pub fn executable_source_fingerprint(candidate: &Path) -> Option<String> {
+/// Ask `candidate` for its compiled-in generation (`source-fingerprint`).
+///
+/// The answer is three-valued on purpose. This function used to return
+/// `Option<String>`, which has only two: everything that prevented a
+/// measurement was reported as [`CandidateProbe::NoExecutable`]-shaped `None`,
+/// which the ladder then read as "this candidate reports no generation" and
+/// [`Server::reload`] collapsed into `200` `"reloading": false`. A failed
+/// measurement is not an absence; see [`CandidateProbe`].
+pub fn probe_source_fingerprint(candidate: &Path) -> CandidateProbe {
     if !crate::server_binary::is_executable_file(candidate) {
-        return None;
+        return CandidateProbe::NoExecutable;
     }
-    std::process::Command::new(candidate)
+    let output = match std::process::Command::new(candidate)
         .arg("source-fingerprint")
         .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|text| text.trim().to_owned())
-        .filter(|text| !text.is_empty())
+    {
+        Ok(output) => output,
+        Err(error) => return CandidateProbe::Unprobed(format!("executing it failed: {error}")),
+    };
+    if !output.status.success() {
+        return CandidateProbe::Unprobed(format!(
+            "`source-fingerprint` did not succeed ({})",
+            output.status
+        ));
+    }
+    match String::from_utf8(output.stdout) {
+        Ok(text) if !text.trim().is_empty() => CandidateProbe::Reported(text.trim().to_owned()),
+        Ok(_) => CandidateProbe::Unprobed("`source-fingerprint` printed no generation".to_owned()),
+        Err(error) => CandidateProbe::Unprobed(format!(
+            "`source-fingerprint` printed bytes that are not a generation: {error}"
+        )),
+    }
 }
 
 /// Whether the reload ladder may select an image reporting
@@ -2469,6 +2707,11 @@ pub fn executable_source_fingerprint(candidate: &Path) -> Option<String> {
 /// uses this to skip a doomed reload also skips one the dev-host gate will
 /// refuse: a `target/debug` candidate alone does not answer `true` on a host
 /// that may not re-exec it.
+///
+/// A candidate whose probe could not run also answers `false`: this is a
+/// precheck that decides whether to attempt a reload, never an assertion that no
+/// candidate exists. The manager's own refusal is the authority on that (it
+/// carries `kind` and the `unprobed[]` evidence).
 pub fn has_reload_candidate_matching(source_root: &Path, expected_fingerprint: &str) -> bool {
     select_reload_candidate(
         source_root,
@@ -2515,14 +2758,10 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(unchanged["reloading"], false);
         let write_candidate = |digest: &str| {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::write(
+            write_executable(
                 &server.executable,
-                format!("#!/bin/sh\nprintf '%s\\n' '{digest}'\n"),
-            )
-            .unwrap();
-            std::fs::set_permissions(&server.executable, std::fs::Permissions::from_mode(0o700))
-                .unwrap();
+                &format!("#!/bin/sh\nprintf '%s\\n' '{digest}'\n"),
+            );
         };
         write_candidate(&"0".repeat(64));
         let (status, refused) = server.reload("test", payload.as_object().unwrap(), "test");
@@ -2550,7 +2789,7 @@ mod tests {
 
     #[test]
     fn reload_follows_rotated_manager_current_symlink() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::symlink;
         let root = std::env::temp_dir().join(format!(
             "tofu-manager-reload-symlink-{}",
             std::process::id()
@@ -2562,8 +2801,7 @@ mod tests {
         std::fs::create_dir_all(&new_dir).unwrap();
         let old_bin = old_dir.join("tofu-manager");
         let new_bin = new_dir.join("tofu-manager");
-        std::fs::write(&old_bin, b"#!/bin/sh\necho old\n").unwrap();
-        std::fs::set_permissions(&old_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable(&old_bin, "#!/bin/sh\necho old\n");
 
         let config = Config {
             source_root: root.clone(),
@@ -2579,8 +2817,7 @@ mod tests {
         instance.binary_sha256 = crate::certification::sha256_file(&old_bin).unwrap();
 
         let fp = server.source_fingerprint.clone();
-        std::fs::write(&new_bin, format!("#!/bin/sh\nprintf '%s\\n' '{fp}'\n")).unwrap();
-        std::fs::set_permissions(&new_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_candidate(&new_bin, &fp);
         symlink(&new_dir, root.join("data/releases/manager-current")).unwrap();
 
         let payload = json!({"expectedFingerprint": fp});
@@ -2596,7 +2833,6 @@ mod tests {
 
     #[test]
     fn reload_selects_matching_target_release_when_manager_current_is_stale() {
-        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!(
             "tofu-manager-reload-stale-release-{}",
             std::process::id()
@@ -2609,12 +2845,7 @@ mod tests {
 
         let stale_fp = "a".repeat(64);
         let published_bin = published_dir.join("tofu-manager");
-        std::fs::write(
-            &published_bin,
-            format!("#!/bin/sh\nprintf '%s\\n' '{stale_fp}'\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&published_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_candidate(&published_bin, &stale_fp);
 
         let config = Config {
             source_root: root.clone(),
@@ -2633,12 +2864,7 @@ mod tests {
         // With only a stale published release and a stale target/release binary,
         // POST /reload must still refuse with 409.
         let built_bin = target_release.join("tofu-manager");
-        std::fs::write(
-            &built_bin,
-            format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", "b".repeat(64)),
-        )
-        .unwrap();
-        std::fs::set_permissions(&built_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_candidate(&built_bin, &"b".repeat(64));
 
         let payload = json!({"expectedFingerprint": expected_fp});
         let (status, refused) = server.reload("test", payload.as_object().unwrap(), "test");
@@ -2647,12 +2873,7 @@ mod tests {
 
         // Once target/release/tofu-manager matches expectedFingerprint, reload
         // must pick it instead of failing 409 on the stale manager-current.
-        std::fs::write(
-            &built_bin,
-            format!("#!/bin/sh\nprintf '%s\\n' '{expected_fp}'\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&built_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_candidate(&built_bin, &expected_fp);
 
         let (status, accepted) = server.reload("test", payload.as_object().unwrap(), "test");
         assert_eq!(status, 202, "{accepted}");
@@ -2664,13 +2885,66 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Write an executable `tofu-manager` stand-in whose `source-fingerprint`
+    /// probe CANNOT RUN: `execve` fails because the interpreter its shebang
+    /// names does not exist. Deterministic — no load, no timing, no retry.
+    /// Write `content` to `path` as a `0700` executable — from a CHILD process.
+    ///
+    /// Not `std::fs::write`. This test binary is multi-threaded, and while one
+    /// thread holds a descriptor open for writing, another thread's `clone`
+    /// inherits that descriptor (its `CLOEXEC` close happens inside `execve`, and
+    /// under load the cloned child can be preempted before it gets there). A
+    /// later `execve` of the same file then fails with `ETXTBSY` ("Text file
+    /// busy") although this process closed it long ago: measured as 543 of 4000
+    /// write-then-exec rounds while other threads spawn, and as the
+    /// 2-of-8-full-suite-runs probe failure the ladder used to report as "no
+    /// published candidate". A writer that lives only in a child we `wait()` for
+    /// cannot be inherited by anyone, so the probe that follows sees either an
+    /// executable file or a definite absence: 0 of 4000 rounds with this helper.
+    fn write_executable(path: &Path, content: &str) {
+        use std::io::Write as _;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"cat > "$1" && chmod 700 "$1""#)
+            .arg("sh")
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(content.as_bytes())
+            .unwrap();
+        assert!(
+            child.wait().unwrap().success(),
+            "could not write {path:?} as an executable"
+        );
+    }
+
+    /// Write an executable `tofu-manager` stand-in whose `source-fingerprint`
+    /// probe CANNOT RUN: `execve` fails because the interpreter its shebang
+    /// names does not exist. Deterministic — no load, no timing, no retry.
+    fn write_unprobeable_candidate(path: &Path) {
+        write_executable(
+            path,
+            &format!(
+                "#!/nonexistent/tofu-cannot-run-{}-interpreter\nprintf '%s\\n' '{f}'\n",
+                std::process::id(),
+                f = "f".repeat(64)
+            ),
+        );
+    }
+
     /// Write an executable `tofu-manager` stand-in that reports `fingerprint`
     /// for `source-fingerprint` — the one verb the reload ladder asks.
     fn write_candidate(path: &Path, fingerprint: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, format!("#!/bin/sh\nprintf '%s\\n' '{fingerprint}'\n")).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable(
+            path,
+            &format!("#!/bin/sh\nprintf '%s\\n' '{fingerprint}'\n"),
+        );
     }
 
     /// A release host: it may never re-exec a `target/debug` image.
@@ -2908,6 +3182,129 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// The ladder's three states, each pinned by a probe that cannot be argued
+    /// with: an ANSWERED match, and ANSWERED non-match, and a probe that could
+    /// not run. Only the middle one may ever be read as absent.
+    #[test]
+    fn only_a_probed_non_match_is_an_absence() {
+        let root = scratch_server("reload-probe-states");
+        let generation = "a".repeat(64);
+        let other = "b".repeat(64);
+        let published = root.join("data/releases/manager-current/tofu-manager");
+
+        // (a) probed: this is the candidate.
+        write_candidate(&published, &generation);
+        let selected = select_reload_candidate(&root, Some(&generation), None, RELEASE_HOST);
+        assert_eq!(selected.selected(), Some(published.as_path()));
+        assert!(selected.refusal().is_none());
+
+        // (b) probed: there is no candidate — the rung answered with another
+        // generation, and every rung was actually measured, so this IS absence.
+        let absent = select_reload_candidate(&root, Some(&other), None, RELEASE_HOST);
+        let absent = absent.refusal().expect("no candidate reports it");
+        assert_eq!(absent.kind, ReloadRefusalKind::NoCandidate);
+        assert!(absent.is_absence());
+        assert!(absent.unprobed.is_empty(), "{}", absent.reason);
+        assert_eq!(
+            absent.reason,
+            format!("reload-refused: no published candidate for generation {other}")
+        );
+
+        // (c) I could not probe. Same directory layout, same request, only the
+        // candidate's ability to RUN differs — and the verdict is not absence.
+        write_unprobeable_candidate(&published);
+        let unknown = select_reload_candidate(&root, Some(&other), None, RELEASE_HOST);
+        let unknown = unknown
+            .refusal()
+            .expect("a failed probe is not a selection");
+        assert_eq!(unknown.kind, ReloadRefusalKind::Unprobed);
+        assert_eq!(unknown.kind.as_str(), "unprobed");
+        assert!(!unknown.is_absence(), "{}", unknown.reason);
+        assert_eq!(unknown.unprobed.len(), 1, "{}", unknown.reason);
+        assert_eq!(unknown.unprobed[0].path, published.to_string_lossy());
+        assert!(
+            unknown
+                .reason
+                .contains(&published.to_string_lossy().into_owned()),
+            "the unknown must name the path it could not measure: {}",
+            unknown.reason
+        );
+        assert!(
+            !unknown.reason.contains("no published candidate"),
+            "a failed probe may never be worded as an absence: {}",
+            unknown.reason
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A rung the ladder could not measure does not outrank a rung that
+    /// ANSWERED: a candidate reporting the generation is still the image to
+    /// re-exec, and the failed probe is not a reason to refuse it.
+    #[test]
+    fn a_probe_that_could_not_run_does_not_hide_the_candidate_that_answered() {
+        let root = scratch_server("reload-unprobed-beside-match");
+        let generation = "d".repeat(64);
+        write_unprobeable_candidate(&root.join("data/releases/manager-current/tofu-manager"));
+        let release = root.join("target/release/tofu-manager");
+        write_candidate(&release, &generation);
+        let selection = select_reload_candidate(&root, Some(&generation), None, RELEASE_HOST);
+        assert_eq!(selection.selected(), Some(release.as_path()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Nothing at a rung is a definite fact (`stat`), not a failed measurement:
+    /// a ladder of paths that hold no executable file is a real absence, which
+    /// is what keeps the `200` "already serving" no-op working.
+    #[test]
+    fn a_rung_with_no_executable_file_is_an_absence_never_an_unknown() {
+        let root = scratch_server("reload-rung-empty");
+        let not_executable = root.join("target/release/tofu-manager");
+        std::fs::create_dir_all(not_executable.parent().unwrap()).unwrap();
+        std::fs::write(&not_executable, b"a build that was never given +x").unwrap();
+        let generation = "e".repeat(64);
+        let selection = select_reload_candidate(&root, Some(&generation), None, RELEASE_HOST);
+        let refusal = selection.refusal().expect("nothing here reports it");
+        assert_eq!(refusal.kind, ReloadRefusalKind::NoCandidate);
+        assert!(refusal.is_absence());
+        assert!(refusal.unprobed.is_empty(), "{}", refusal.reason);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A dev-only refusal is not an absence either — it names where the
+    /// generation IS — and it still carries the rungs it could not measure, so
+    /// its "is built at" sentence is never read as "built only there".
+    #[test]
+    fn a_dev_only_refusal_names_both_the_place_and_what_it_could_not_probe() {
+        let root = scratch_server("reload-dev-only-unprobed");
+        let generation = "c".repeat(64);
+        write_unprobeable_candidate(&root.join("target/release/tofu-manager"));
+        let debug = root.join("target/debug/tofu-manager");
+        write_candidate(&debug, &generation);
+        let selection = select_reload_candidate(&root, Some(&generation), None, DEV_HOST_NO_OPT_IN);
+        let refusal = selection.refusal().expect("a dev image is not selectable");
+        assert_eq!(refusal.kind, ReloadRefusalKind::DevCandidateOnly);
+        assert!(!refusal.is_absence());
+        assert!(
+            refusal.reason.contains(DEV_RELOAD_OPT_IN_ENV),
+            "{}",
+            refusal.reason
+        );
+        assert!(
+            refusal
+                .reason
+                .contains(&debug.to_string_lossy().into_owned()),
+            "{}",
+            refusal.reason
+        );
+        assert!(
+            refusal.reason.contains("could not probe"),
+            "a rung that was not measured must be named in the sentence: {}",
+            refusal.reason
+        );
+        assert_eq!(refusal.unprobed.len(), 1, "{}", refusal.reason);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// The production wiring: `Server::new` reads the gate from THIS process —
     /// its own `/proc/self/exe` measurement and `TOFU_ALLOW_DEV_RELOAD` — and
     /// `/health` publishes that decision. `cargo test` always runs a debug
@@ -3100,6 +3497,82 @@ mod tests {
         assert_eq!(inherited["requestedBy"], json!("ctl_ensure"));
         assert_eq!(inherited["prevSha"], json!(serving_sha));
         assert_eq!(inherited["candidateSha256"], json!(release_sha));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A probe that COULD NOT RUN is not a candidate that does not exist.
+    ///
+    /// The ladder learns a candidate's generation by executing it
+    /// (`source-fingerprint`). When that attempt fails, the old code had one
+    /// representation for the answer — `None` — so a failed measurement became
+    /// "this candidate reports no generation", the ladder answered
+    /// `reload-refused: no published candidate for generation <id>`, and
+    /// [`Server::reload`] read that ABSENCE as the `200` no-op because the
+    /// requested generation is the one this process already executes. Measured
+    /// 2026-12-14: 2 of ~8 full-suite runs answered `200` with
+    /// `"reloading": false` under parallel load, 0 of 30 isolated.
+    ///
+    /// Deterministic here: the only selectable rung is an executable whose
+    /// shebang names an interpreter that does not exist, so `execve` fails every
+    /// time. `unknown` must survive as a refusal that NAMES the failure.
+    #[test]
+    fn a_reload_whose_candidate_probe_cannot_run_reports_unknown_never_absent() {
+        let root = scratch_server("reload-unprobed");
+        let serving = root.join("target/debug/tofu-manager");
+        write_candidate(&serving, &"b".repeat(64));
+        let server = server_with(&root, &serving, RELEASE_HOST);
+        let release = root.join("target/release/tofu-manager");
+        write_unprobeable_candidate(&release);
+        let release_path = release.to_string_lossy().into_owned();
+
+        let payload = json!({"expectedFingerprint": server.source_fingerprint});
+        let (status, reply) = server.reload("test", payload.as_object().unwrap(), "tofu-ctl");
+        assert_ne!(
+            status, 200,
+            "a probe that could not run may not read as 'there is nothing to do': {reply}"
+        );
+        assert_eq!(status, 409, "{reply}");
+        assert_eq!(reply["reloading"], json!(false));
+        assert_eq!(reply["refusal"]["kind"], json!("unprobed"), "{reply}");
+        let reason = reply["refusal"]["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.starts_with("reload-refused: ") && reason.contains(&release_path),
+            "the refusal must name the candidate it could not probe: {reason}"
+        );
+        assert!(
+            !reason.contains("no published candidate"),
+            "a failed probe may never be worded as an absence: {reason}"
+        );
+        assert_eq!(
+            reply["refusal"]["unprobed"][0]["path"],
+            json!(release_path),
+            "{reply}"
+        );
+        assert!(
+            !reply["refusal"]["unprobed"][0]["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty(),
+            "the unknown must say what went wrong: {reply}"
+        );
+        assert!(
+            server.reload_request().is_none(),
+            "nothing was reloaded, so nothing may be attributed"
+        );
+
+        // The same fact stays readable afterwards on `/health`, so a prover sees
+        // it without reading logs.
+        let health = health_of(&server);
+        assert_eq!(
+            health["reload"]["lastRefusal"]["kind"],
+            json!("unprobed"),
+            "{health}"
+        );
+        assert_eq!(
+            health["reload"]["lastRefusal"]["unprobed"][0]["path"],
+            json!(release_path),
+            "{health}"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

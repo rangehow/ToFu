@@ -142,6 +142,8 @@ pub(crate) fn specifications() -> Vec<(&'static str, Value)> {
 const DEVTOOLS_ACTIONS: &[&str] = &[
     "console_read",
     "console_clear",
+    "network_requests",
+    "network_clear",
     "context_list",
     "evaluate",
     "inspect",
@@ -958,7 +960,11 @@ pub(crate) fn run_browser_download_url_to_server(
                             "path": staged_path.to_string_lossy(),
                             "bytes": decoded.len(),
                             "sha256": digest,
-                            "transport": "browser_extension",
+                            "transport": if device.is_headless() {
+                                "headless_cdp"
+                            } else {
+                                "browser_extension"
+                            },
                             "url": redact_url_str(&resolved_url),
                         })
                         .to_string(),
@@ -1153,15 +1159,12 @@ impl BrowserTools {
         let available = if let Some(device) = self.preferred_device.as_deref() {
             self.bridge.select_device(owner, Some(device)).is_ok()
         } else {
-            self.bridge
-                .status(owner)
-                .ok()
-                .and_then(|status| {
-                    status["clients"]
-                        .as_array()
-                        .map(|clients| !clients.is_empty())
-                })
-                .unwrap_or(false)
+            self.bridge.status(owner).ok().is_some_and(|status| {
+                status["clients"]
+                    .as_array()
+                    .is_some_and(|clients| !clients.is_empty())
+                    || status["headlessAvailable"].as_bool().unwrap_or(false)
+            })
         };
         if !available {
             return;
@@ -1335,7 +1338,7 @@ impl BrowserTools {
         let parent_url = http_url(&state["url"])?;
         let frame_url = http_url(&frame_state["url"])?;
         let method = match name {
-            "browser_snapshot" => "snapshot",
+            "browser_snapshot" | "browser_get_elements" => "snapshot",
             "browser_read_page" if args["mode"] == "elements" => "snapshot",
             "browser_read_page"
                 if !args["mode"].is_null()
@@ -1347,12 +1350,12 @@ impl BrowserTools {
             }
             "browser_get_text" | "browser_read_page" => "read",
             "browser_click" => "click",
-            "browser_type" => "fill",
+            "browser_type" | "browser_fill" => "fill",
             "browser_scroll" => "scroll",
             "browser_screenshot" => "screenshot",
             "browser_press_key" => "press",
             "browser_select_option" => "select",
-            "browser_wait" => "wait",
+            "browser_wait" | "browser_wait_for_selector" => "wait",
             "browser_drag" => "drag",
             "browser_som_overlay" => "som_overlay",
             "browser_execute_js" | "browser_eval" => "execute",
@@ -1360,7 +1363,11 @@ impl BrowserTools {
         };
         let mut args = args.clone();
         if method == "snapshot" && args["format"].is_null() {
-            args["format"] = json!("compact");
+            args["format"] = if name == "browser_get_elements" {
+                json!("detailed")
+            } else {
+                json!("compact")
+            };
         }
         if method == "fill" {
             let text = args["text"]
@@ -1372,6 +1379,15 @@ impl BrowserTools {
         let plan = tofu_browser::page::build_page_command(method, &args)
             .map_err(|_| refusal("Invalid browser command arguments."))?;
         let mut params = plan["params"].clone();
+        if method == "fill" {
+            if let Some(clear_first) = args
+                .get("clear_first")
+                .or_else(|| args.get("clearFirst"))
+                .and_then(Value::as_bool)
+            {
+                params["clearFirst"] = Value::Bool(clear_first);
+            }
+        }
         params["tabId"] = json!(tab_id);
         params["frameId"] = json!(frame);
         params["expectedDocumentId"] = frame_state["documentId"].clone();
@@ -1621,8 +1637,13 @@ impl BrowserTools {
         cancel: &CancelToken,
         stage_image: &mut dyn FnMut(String, MessageImage),
     ) -> Result<Value, CommandError> {
-        let explicit_device = args["client_id"].as_str();
-        if !args["client_id"].is_null() && explicit_device.is_none_or(str::is_empty) {
+        let raw_device = if !args["client_id"].is_null() {
+            &args["client_id"]
+        } else {
+            &args["device"]
+        };
+        let explicit_device = raw_device.as_str();
+        if !raw_device.is_null() && explicit_device.is_none_or(str::is_empty) {
             return Err(refusal("client_id must be a browser device ID."));
         }
         if let (Some(pinned), Some(requested)) = (self.preferred_device.as_deref(), explicit_device)
@@ -1677,11 +1698,21 @@ impl BrowserTools {
 
         if matches!(name, "browser_navigate" | "browser_open") {
             let url = http_url(&args["url"])?;
+            let new_tab = args
+                .get("new_tab")
+                .or_else(|| args.get("newTab"))
+                .and_then(Value::as_bool)
+                .unwrap_or(tab.is_none());
+            let wait_for_load = args
+                .get("wait_for_load")
+                .or_else(|| args.get("waitForLoad"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let mut access = CommandAccess {
                 read_urls: vec![url.to_owned()],
                 write_url: None,
             };
-            let (command, capability, params) = if let Some(tab_id) = tab {
+            let (command, capability, params) = if let Some(tab_id) = tab.filter(|_| !new_tab) {
                 let state = self.command(
                     &device,
                     "page_state",
@@ -1694,13 +1725,13 @@ impl BrowserTools {
                 (
                     "navigate",
                     "navigate",
-                    json!({"tabId":tab_id,"url":url,"waitForLoad":true}),
+                    json!({"tabId":tab_id,"url":url,"waitForLoad":wait_for_load}),
                 )
             } else {
                 (
                     "create_tab",
                     "tabs",
-                    json!({"url":url,"active":false,"waitForLoad":true}),
+                    json!({"url":url,"active":false,"waitForLoad":wait_for_load}),
                 )
             };
             let result = self.command(&device, command, capability, params, access, cancel)?;
@@ -1708,6 +1739,83 @@ impl BrowserTools {
                 return Err(CommandError::RejectedResult(
                     "Browser read access denied after navigation.".into(),
                 ));
+            }
+            return Ok(redact_json(&result, 1000));
+        }
+
+        if matches!(name, "browser_switch_tab" | "browser_activate_tab") {
+            let target_tab = tab.ok_or_else(|| refusal("tab_id is required to switch tabs."))?;
+            let state = self.command(
+                &device,
+                "page_state",
+                "tabs",
+                json!({"tabId": target_tab}),
+                CommandAccess::default(),
+                cancel,
+            )?;
+            let current_url = http_url(&state["url"])?.to_owned();
+            let result = self.command(
+                &device,
+                "update_tab",
+                "tabs",
+                json!({"tabId": target_tab, "active": true}),
+                CommandAccess {
+                    read_urls: vec![current_url],
+                    write_url: None,
+                },
+                cancel,
+            )?;
+            return Ok(redact_json(&result, 1000));
+        }
+
+        if matches!(
+            name,
+            "browser_go_back" | "browser_go_forward" | "browser_reload"
+        ) {
+            let target_tab = self.resolve_target_tab(&device, &args["tab_id"], cancel)?;
+            let state = self.command(
+                &device,
+                "page_state",
+                "tabs",
+                json!({"tabId": target_tab}),
+                CommandAccess::default(),
+                cancel,
+            )?;
+            let current_url = http_url(&state["url"])?.to_owned();
+            let cmd_name = match name {
+                "browser_go_back" => "go_back",
+                "browser_go_forward" => "go_forward",
+                _ => "reload",
+            };
+            let mut params = json!({"tabId": target_tab});
+            if cmd_name == "reload" {
+                if let Some(ignore_cache) = args
+                    .get("ignore_cache")
+                    .or_else(|| args.get("ignoreCache"))
+                    .and_then(Value::as_bool)
+                {
+                    params["ignoreCache"] = Value::Bool(ignore_cache);
+                }
+            }
+            let result = self.command(
+                &device,
+                cmd_name,
+                "navigate",
+                params,
+                CommandAccess {
+                    read_urls: vec![current_url],
+                    write_url: None,
+                },
+                cancel,
+            )?;
+            if let Some(after_url) = result.get("url").and_then(Value::as_str) {
+                if !after_url.is_empty()
+                    && !self.bridge.read_allowed(owner, http_url(&result["url"])?)
+                {
+                    return Err(CommandError::RejectedResult(
+                        "Browser read access denied after navigation.".into(),
+                    ));
+                }
             }
             return Ok(redact_json(&result, 1000));
         }
@@ -2033,6 +2141,97 @@ impl BrowserTools {
                 )));
             }
             return Ok(redact_json(&result, 8_000));
+        }
+
+        if name == "browser_hover" {
+            let frame = args
+                .get("frame_id")
+                .map_or(Some(0), Value::as_i64)
+                .filter(|f| *f >= 0)
+                .ok_or_else(|| refusal("Invalid frame_id."))?;
+            let state = self.command(
+                &device,
+                "page_state",
+                "frame_authority",
+                json!({"tabId": tab_id, "frameId": frame}),
+                CommandAccess::default(),
+                cancel,
+            )?;
+            let frame_state = tofu_browser::page::validate_frame_state(&state, frame)
+                .map_err(|_| refusal("Cannot verify the target frame document."))?;
+            let parent_url = http_url(&state["url"])?;
+            let frame_url = http_url(&frame_state["url"])?;
+            let mut params = normalize_browser_args(args).map_err(|e| refusal(&e.message))?;
+            params["tabId"] = json!(tab_id);
+            params["frameId"] = json!(frame);
+            params["expectedDocumentId"] = frame_state["documentId"].clone();
+            let result = self.command(
+                &device,
+                "hover_element",
+                "click",
+                params,
+                CommandAccess {
+                    read_urls: vec![parent_url.to_owned(), frame_url.to_owned()],
+                    write_url: Some(frame_url.to_owned()),
+                },
+                cancel,
+            )?;
+            let value = if result.get("value").is_some() {
+                &result["value"]
+            } else {
+                &result
+            };
+            if value["error"].is_string() {
+                return Err(CommandError::Extension(value_error_to_extension_error(
+                    &result, value,
+                )));
+            }
+            return Ok(redact_json(value, 4_000));
+        }
+
+        if matches!(
+            name,
+            "browser_get_console_logs" | "browser_get_network_requests"
+        ) {
+            let frame = args
+                .get("frame_id")
+                .map_or(Some(0), Value::as_i64)
+                .filter(|f| *f >= 0)
+                .ok_or_else(|| refusal("Invalid frame_id."))?;
+            let state = self.command(
+                &device,
+                "page_state",
+                "frame_authority",
+                json!({"tabId": tab_id, "frameId": frame}),
+                CommandAccess::default(),
+                cancel,
+            )?;
+            let frame_state = tofu_browser::page::validate_frame_state(&state, frame)
+                .map_err(|_| refusal("Cannot verify the target frame document."))?;
+            let parent_url = http_url(&state["url"])?;
+            let frame_url = http_url(&frame_state["url"])?;
+            let (action, capability) = if name == "browser_get_console_logs" {
+                ("console_read", "devtools_console")
+            } else {
+                ("network_requests", "network_capture")
+            };
+            let mut params = normalize_browser_args(args).map_err(|e| refusal(&e.message))?;
+            params["action"] = json!(action);
+            params["tabId"] = json!(tab_id);
+            params["frameId"] = json!(frame);
+            params["expectedDocumentId"] = frame_state["documentId"].clone();
+            let result = self.command(
+                &device,
+                "devtools",
+                capability,
+                params,
+                CommandAccess {
+                    read_urls: vec![parent_url.to_owned(), frame_url.to_owned()],
+                    write_url: None,
+                },
+                cancel,
+            )?;
+            return Ok(redact_json(&result, 32_000));
         }
 
         if name == "browser_devtools" {
@@ -2767,6 +2966,552 @@ mod tests {
 
         bridge.close();
         extension.join().unwrap();
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn live_headless_chromium_full_browser_tools_e2e_policy_cancel_and_reader() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tofu_browser::bridge::{CookiePresenceRequest, HEADLESS_DEVICE_ID};
+
+        let Some(chromium) = managed_chromium(Path::new(".")) else {
+            eprintln!(
+                "SKIPPING live_headless_chromium_full_browser_tools_e2e: no managed Chromium"
+            );
+            return;
+        };
+
+        // Start a real local loopback HTTP fixture server serving:
+        // - `/` : interactive HTML form + select + checkbox + JS submit handler + console.log + /api/ping fetch + Set-Cookie
+        // - `/page2` : second page for navigation history (go_back / go_forward / reload)
+        // - `/api/ping` : JSON response captured by CDP Network.*
+        // - `/slow` : intentionally holds connection open to certify CancelToken cancellation
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            let mut slow_holders = Vec::new();
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if path == "/slow" {
+                            // Hold socket open without sending headers until test stops.
+                            slow_holders.push(stream);
+                            continue;
+                        }
+                        let (content_type, extra_hdr, body) = match path {
+                            "/api/ping" => (
+                                "application/json",
+                                "",
+                                r#"{"ok":true,"pong":42}"#.to_owned(),
+                            ),
+                            "/page2" => (
+                                "text/html; charset=utf-8",
+                                "",
+                                "<!doctype html><html><head><title>Page Two</title></head><body><h1>Second Fixture Page</h1><p>Navigation history works.</p></body></html>".to_owned(),
+                            ),
+                            _ => (
+                                "text/html; charset=utf-8",
+                                "Set-Cookie: tofu_e2e_sid=cookie_secret_999; Path=/\r\n",
+                                format!(
+                                    r#"<!doctype html>
+<html>
+<head><title>Tofu Headless E2E</title></head>
+<body style="font-family:sans-serif;padding:24px;">
+  <h1>Interactive Headless Fixture</h1>
+  <p id="intro">Welcome to the extensionless Chromium CDP test.</p>
+  <form id="demo-form">
+    <label for="name-input">Full Name</label>
+    <input id="name-input" name="fullName" type="text" placeholder="Enter name" />
+    <label for="role-select">Role</label>
+    <select id="role-select" name="role">
+      <option value="viewer">Viewer</option>
+      <option value="engineer">Engineer</option>
+    </select>
+    <label><input id="agree-cb" type="checkbox" /> Accept Terms</label>
+    <button id="submit-btn" type="submit">Submit Form</button>
+  </form>
+  <a id="page2-link" href="http://{addr}/page2">Go to Page Two</a>
+  <div id="result-banner" style="display:none;margin-top:12px;"></div>
+  <script>
+    console.log('fixture page booted');
+    document.getElementById('demo-form').addEventListener('submit', async (ev) => {{
+      ev.preventDefault();
+      const name = document.getElementById('name-input').value;
+      const role = document.getElementById('role-select').value;
+      const agreed = document.getElementById('agree-cb').checked;
+      const ping = await fetch('/api/ping').then(r => r.json());
+      const banner = document.getElementById('result-banner');
+      banner.style.display = 'block';
+      banner.textContent = 'Submitted: ' + name + ' | ' + role + ' | agreed=' + agreed + ' | pong=' + ping.pong;
+      console.log('form submitted: ' + name + ' (' + role + ')');
+    }});
+  </script>
+</body>
+</html>"#
+                                ),
+                            ),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(slow_holders);
+        });
+
+        let workspace = std::env::temp_dir().join(format!(
+            "tofu-headless-e2e-{}-{}",
+            std::process::id(),
+            now_unix_ms_i64()
+        ));
+        let _ = fs::remove_dir_all(&workspace);
+        fs::create_dir_all(&workspace).unwrap();
+
+        // Start with read denial on `localhost` and NO write grant for `127.0.0.1` yet!
+        let write_policy = |with_write_grant: bool| {
+            let grants = if with_write_grant {
+                json!([{
+                    "domain": "127.0.0.1",
+                    "client_id": "headless",
+                    "profile": "headless",
+                    "granted_by": "7",
+                    "granted_at": 1.0,
+                    "last_used_at": 1.0,
+                }])
+            } else {
+                json!([])
+            };
+            fs::write(
+                workspace.join("browser_access.json"),
+                json!({
+                    "users": {
+                        "7": {
+                            "read_denied_domains": ["localhost"],
+                            "write_grants": grants
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_policy(false);
+
+        let bridge = BrowserBridge::with_headless_executable(workspace.clone(), Some(chromium));
+        let browser = BrowserTools::for_turn(&bridge, &json!({})).unwrap();
+        let cancel = CancelToken::new();
+
+        // Verify browser tools are advertised with ZERO Chrome extension installed!
+        let mut advertised = Vec::new();
+        browser.advertise(7, &mut advertised);
+        assert!(
+            advertised
+                .iter()
+                .any(|s| s["function"]["name"] == "browser_navigate"),
+            "headless Chromium must advertise browser tools without an extension"
+        );
+        // Lazy loading: advertise NEVER spawns Chromium.
+        assert!(!bridge.headless_active(7));
+
+        // 0. Access-policy read denial enforced identically on headless CDP!
+        let denied_nav = browser.run(
+            7,
+            "browser_navigate",
+            &json!({"url": format!("http://localhost:{}/", addr.port())}),
+            &cancel,
+        );
+        match denied_nav {
+            ToolRun::RefusedBeforeEntry { reason } => {
+                assert!(reason.contains("read access denied"), "{reason}");
+            }
+            other => panic!("expected read refusal on denied domain, got {other:?}"),
+        }
+        assert!(
+            !bridge.headless_active(7),
+            "refused navigate must never spawn Chromium"
+        );
+
+        // 1. Cold launch + browser_navigate
+        let t0 = Instant::now();
+        let nav_json = browser_json(browser.run(
+            7,
+            "browser_navigate",
+            &json!({"url": format!("http://{addr}/")}),
+            &cancel,
+        ))
+        .expect("browser_navigate succeeded");
+        let cold_nav_ms = t0.elapsed().as_millis();
+        let tab_id = nav_json["id"].as_u64().expect("tab id");
+        assert_eq!(nav_json["title"], "Tofu Headless E2E");
+        assert!(bridge.headless_active(7));
+        let profile_path = bridge.headless_profile_path(7).expect("profile path");
+
+        // 2. browser_list_tabs
+        let tabs_json =
+            browser_json(browser.run(7, "browser_list_tabs", &json!({}), &cancel)).unwrap();
+        assert_eq!(tabs_json["client_id"], HEADLESS_DEVICE_ID);
+        assert_eq!(tabs_json["profile"], HEADLESS_DEVICE_ID);
+        assert_eq!(tabs_json["automation_tab_ids"], json!([tab_id]));
+
+        // 3. browser_get_text (+ include_records)
+        let text_json = browser_json(browser.run(
+            7,
+            "browser_get_text",
+            &json!({"tab_id": tab_id, "include_records": true}),
+            &cancel,
+        ))
+        .unwrap();
+        assert!(
+            text_json["text"]
+                .as_str()
+                .unwrap()
+                .contains("Interactive Headless Fixture"),
+            "{text_json}"
+        );
+        assert_eq!(text_json["record_observation"]["status"], "captured");
+        assert!(text_json["record_observation"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["url"].as_str().unwrap_or("").ends_with("/page2")));
+
+        // 4. browser_snapshot (compact SoM) & browser_get_elements (detailed)
+        let t_snap = Instant::now();
+        let snap_compact =
+            browser_json(browser.run(7, "browser_snapshot", &json!({"tab_id": tab_id}), &cancel))
+                .unwrap();
+        let snap_ms = t_snap.elapsed().as_millis();
+        assert_eq!(snap_compact["format"], "compact");
+        assert!(snap_compact["text"]
+            .as_str()
+            .unwrap()
+            .contains("Submit Form"));
+        assert!(snap_compact["documentIdentity"]["documentId"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+
+        let detailed = browser_json(browser.run(
+            7,
+            "browser_get_elements",
+            &json!({"tab_id": tab_id}),
+            &cancel,
+        ))
+        .unwrap();
+        let elems = detailed["elements"].as_array().unwrap();
+        let input_ref = elems
+            .iter()
+            .find(|e| e["name"] == "fullName")
+            .and_then(|e| e["ref"].as_str())
+            .expect("fullName input ref")
+            .to_owned();
+        let submit_ref = elems
+            .iter()
+            .find(|e| e["tag"] == "button")
+            .and_then(|e| e["ref"].as_str())
+            .expect("submit button ref")
+            .to_owned();
+
+        // 5. Write-grant enforcement: WITHOUT grant, browser_type & browser_click are REFUSED!
+        let write_refused = browser.run(
+            7,
+            "browser_type",
+            &json!({"tab_id": tab_id, "ref": input_ref, "text": "Ada Lovelace"}),
+            &cancel,
+        );
+        match write_refused {
+            ToolRun::RefusedBeforeEntry { reason } => {
+                assert!(reason.contains("write access requires a grant"), "{reason}");
+            }
+            other => panic!("expected write refusal without grant, got {other:?}"),
+        }
+
+        // Now grant write access for ("127.0.0.1", "headless", "headless")!
+        write_policy(true);
+
+        // 6. browser_type (by ref) + browser_select_option + browser_check + browser_click (by ref)
+        let typed = browser_json(browser.run(
+            7,
+            "browser_type",
+            &json!({"tab_id": tab_id, "ref": input_ref, "text": "Ada Lovelace"}),
+            &cancel,
+        ))
+        .unwrap();
+        assert_eq!(typed["success"], true);
+
+        let selected = browser_json(browser.run(
+            7,
+            "browser_select_option",
+            &json!({"tab_id": tab_id, "selector": "#role-select", "value": "engineer"}),
+            &cancel,
+        ))
+        .unwrap();
+        assert_eq!(selected["selected"], json!(["engineer"]));
+
+        let checked = browser_json(browser.run(
+            7,
+            "browser_check",
+            &json!({"tab_id": tab_id, "text": "Accept Terms", "checked": true}),
+            &cancel,
+        ))
+        .unwrap();
+        assert_eq!(checked["value"]["checked"], true);
+
+        let clicked = browser_json(browser.run(
+            7,
+            "browser_click",
+            &json!({"tab_id": tab_id, "ref": submit_ref}),
+            &cancel,
+        ))
+        .unwrap();
+        assert_eq!(clicked["clicked"], true);
+
+        // 7. browser_wait_for_selector (MutationObserver waits for async fetch + DOM banner reveal)
+        let waited = browser_json(browser.run(
+            7,
+            "browser_wait_for_selector",
+            &json!({"tab_id": tab_id, "selector": "#result-banner", "condition": "visible", "timeout": 5}),
+            &cancel,
+        ))
+        .unwrap();
+        assert_eq!(waited["found"], true);
+
+        // Verify DOM mutation from form submission!
+        let banner_text = browser_json(browser.run(
+            7,
+            "browser_get_text",
+            &json!({"tab_id": tab_id, "selector": "#result-banner"}),
+            &cancel,
+        ))
+        .unwrap();
+        assert_eq!(
+            banner_text["text"],
+            "Submitted: Ada Lovelace | engineer | agreed=true | pong=42"
+        );
+
+        // 8. browser_screenshot -> valid PNG bytes staged into vision image sink!
+        let t_shot = Instant::now();
+        let mut staged_images: Vec<(String, MessageImage)> = Vec::new();
+        let shot_run = browser.run_with_image_sink(
+            7,
+            "browser_screenshot",
+            &json!({"tab_id": tab_id, "full_page": true}),
+            &cancel,
+            |label, img| staged_images.push((label, img)),
+        );
+        let shot_ms = t_shot.elapsed().as_millis();
+        let shot_json = browser_json(shot_run).unwrap();
+        assert_eq!(shot_json["ok"], true);
+        assert_eq!(shot_json["visually_staged"], true);
+        assert!(shot_json["bytes"].as_u64().unwrap() > 100);
+        assert_eq!(staged_images.len(), 1);
+        let png_bytes = staged_images[0].1.bytes().expect("raw png bytes");
+        assert!(
+            png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "screenshot must carry valid PNG signature"
+        );
+
+        // 9. browser_execute_js (async Promise + returnByValue)
+        let js_res = browser_json(browser.run(
+            7,
+            "browser_execute_js",
+            &json!({"tab_id": tab_id, "code": "await Promise.resolve({title: document.title, count: document.querySelectorAll('input').length})"}),
+            &cancel,
+        ))
+        .unwrap();
+        assert_eq!(js_res["ok"], true);
+        assert_eq!(js_res["value"]["title"], "Tofu Headless E2E");
+        assert_eq!(js_res["value"]["count"], 2);
+
+        // 10. browser_get_console_logs & browser_get_network_requests
+        let logs = browser_json(browser.run(
+            7,
+            "browser_get_console_logs",
+            &json!({"tab_id": tab_id}),
+            &cancel,
+        ))
+        .unwrap();
+        let log_entries = logs["entries"].as_array().unwrap();
+        assert!(
+            log_entries.iter().any(|e| e["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("form submitted: Ada Lovelace")),
+            "expected live console log entry: {logs}"
+        );
+
+        let net = browser_json(browser.run(
+            7,
+            "browser_get_network_requests",
+            &json!({"tab_id": tab_id}),
+            &cancel,
+        ))
+        .unwrap();
+        assert!(
+            net["requests"].as_array().unwrap().iter().any(|r| r["url"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("/api/ping")
+                && r["status"] == 200),
+            "expected live network request for /api/ping: {net}"
+        );
+
+        // 11. browser_get_cookies (values redacted) & bridge.cookie_presence
+        let cookies = browser_json(browser.run(
+            7,
+            "browser_get_cookies",
+            &json!({"domain": "127.0.0.1"}),
+            &cancel,
+        ))
+        .unwrap();
+        assert_eq!(cookies["values_redacted"], true);
+        assert!(cookies["cookies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "tofu_e2e_sid" && c.get("value").is_none()));
+
+        let presence = Arc::clone(&bridge)
+            .cookie_presence(
+                7,
+                CookiePresenceRequest {
+                    domain: "127.0.0.1".into(),
+                    names: vec!["tofu_e2e_sid".into(), "absent_cookie".into()],
+                    client_id: None,
+                },
+            )
+            .unwrap();
+        assert!(presence.has_cookies);
+        assert_eq!(presence.matched, vec!["tofu_e2e_sid"]);
+
+        // 12. History navigation: navigate -> /page2 -> go_back -> go_forward -> reload
+        let nav2 = browser_json(browser.run(
+            7,
+            "browser_navigate",
+            &json!({"tab_id": tab_id, "url": format!("http://{addr}/page2")}),
+            &cancel,
+        ))
+        .unwrap();
+        assert_eq!(nav2["title"], "Page Two");
+
+        let back =
+            browser_json(browser.run(7, "browser_go_back", &json!({"tab_id": tab_id}), &cancel))
+                .unwrap();
+        assert_eq!(back["title"], "Tofu Headless E2E");
+
+        let fwd =
+            browser_json(browser.run(7, "browser_go_forward", &json!({"tab_id": tab_id}), &cancel))
+                .unwrap();
+        assert_eq!(fwd["title"], "Page Two");
+
+        let rel =
+            browser_json(browser.run(7, "browser_reload", &json!({"tab_id": tab_id}), &cancel))
+                .unwrap();
+        assert_eq!(rel["reloaded"], true);
+
+        // 13. CancelToken cancels an in-flight hanging navigation cleanly!
+        let slow_cancel = CancelToken::new();
+        let trigger_cancel = slow_cancel.clone();
+        let browser_for_slow = browser.clone();
+        let slow_url = format!("http://{addr}/slow");
+        let slow_handle = thread::spawn(move || {
+            browser_for_slow.run(
+                7,
+                "browser_navigate",
+                &json!({"url": slow_url, "new_tab": true}),
+                &slow_cancel,
+            )
+        });
+        thread::sleep(Duration::from_millis(120));
+        let t_cancel = Instant::now();
+        trigger_cancel.cancel("test_cancel");
+        let slow_res = slow_handle.join().unwrap();
+        let cancel_ms = t_cancel.elapsed().as_millis();
+        assert!(
+            matches!(slow_res, ToolRun::Cancelled { entered: true }),
+            "expected Cancelled for slow navigation, got {slow_res:?}"
+        );
+        assert!(
+            cancel_ms < 2_000,
+            "CancelToken wakeup took too long: {cancel_ms}ms"
+        );
+
+        // 14. Close the tab -> Chromium exits cleanly with zero leaked child processes!
+        let closed =
+            browser_json(browser.run(7, "browser_close_tab", &json!({"tab_id": tab_id}), &cancel))
+                .unwrap();
+        assert_eq!(closed["closed"], json!([tab_id]));
+        assert!(
+            !bridge.headless_active(7),
+            "closing last tab must shut down headless Chromium"
+        );
+
+        // 15. ExtensionBrowserReader works out-of-the-box with zero Chrome extension!
+        let reader = ExtensionBrowserReader::new(browser.clone());
+        let page_text = reader
+            .read_page(7, &format!("http://{addr}/page2"), &cancel)
+            .expect("ExtensionBrowserReader succeeded via headless CDP");
+        assert!(page_text.contains("Second Fixture Page"), "{page_text}");
+        assert!(
+            !bridge.headless_active(7),
+            "ExtensionBrowserReader must leave zero running Chromium processes"
+        );
+
+        bridge.close();
+        assert!(
+            !profile_path.exists(),
+            "disposable profile dir must be removed on bridge.close()"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let needle = format!("--user-data-dir={}", profile_path.display());
+            let leaked: Vec<_> = fs::read_dir("/proc")
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    fs::read(entry.path().join("cmdline"))
+                        .ok()
+                        .is_some_and(|raw| String::from_utf8_lossy(&raw).contains(&needle))
+                })
+                .collect();
+            assert!(
+                leaked.is_empty(),
+                "zero leaked Chromium processes allowed, found {leaked:?}"
+            );
+        }
+
+        eprintln!(
+            "[LIVE HEADLESS CDP E2E METRICS] cold_launch_and_navigate={}ms snapshot={}ms screenshot={}ms ({} PNG bytes) cancel_wakeup={}ms",
+            cold_nav_ms,
+            snap_ms,
+            shot_ms,
+            png_bytes.len(),
+            cancel_ms
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
         let _ = fs::remove_dir_all(&workspace);
     }
 }

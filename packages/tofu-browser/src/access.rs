@@ -46,6 +46,8 @@ const DEVTOOLS_READ_OR_LIFECYCLE_ACTIONS: &[&str] = &[
     "debug_start",
     "debug_state",
     "debug_stop",
+    "network_clear",
+    "network_requests",
     "script_source",
 ];
 

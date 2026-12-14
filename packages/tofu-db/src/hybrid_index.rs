@@ -7,13 +7,15 @@
 //! atomically in the exact same WAL transaction as user data and rolling back
 //! cleanly if a transaction aborts.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use serde_json::{json, Value};
 use tofu_harness_index::{
-    HybridDoc, HybridHit, HybridIndex, HybridQuery, IndexError, IndexScope, KvEntry, KvRead,
-    KvScanVisitor, KvWrite,
+    HybridDoc, HybridHit, HybridIndex, HybridQuery, HybridReadCache, IndexError, IndexScope,
+    KvEntry, KvRead, KvScanVisitor, KvWrite,
 };
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
@@ -27,12 +29,37 @@ pub const OWNER_MEMORY_NAMESPACE: &str = "owner_memory_v1";
 
 const SCAN_PAGE_SIZE: usize = crate::generated_tofudb_ir::MAX_ENTITY_RANGE_ROWS;
 
+/// Internal transactional generation witness key under [`HARNESS_INDEX_NAMESPACE`].
+///
+/// The leading NUL byte (`0x00`) is forbidden in every `tofu_harness_index::IndexScope`
+/// prefix, making this key structurally disjoint from all BM25/HNSW index keys while
+/// participating atomically in the exact same COW B+Tree transaction (commit, abort,
+/// MVCC read snapshots, replicas, and persistent snapshot restores).
+const HYBRID_INDEX_GEN_KEY: &[u8] = b"\0gen";
+
+fn next_generation_token() -> [u8; 24] {
+    static PROCESS_NONCE: OnceLock<[u8; 16]> = OnceLock::new();
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nonce = PROCESS_NONCE.get_or_init(|| *uuid::Uuid::new_v4().as_bytes());
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut out = [0u8; 24];
+    out[..16].copy_from_slice(nonce);
+    out[16..24].copy_from_slice(&seq.to_le_bytes());
+    out
+}
+
+fn shared_hybrid_read_cache() -> &'static HybridReadCache {
+    static CACHE: OnceLock<HybridReadCache> = OnceLock::new();
+    CACHE.get_or_init(HybridReadCache::new)
+}
+
 /// Scoped transactional KV view implementing `tofu_harness_index::{KvRead, KvWrite}`
 /// directly on top of a live TofuDB `AuthorityTransaction`.
 pub struct TofuDbIndexKv<'db, 'tx> {
     db: &'db AuthorityDatabase,
     tx: RefCell<&'tx mut AuthorityTransaction>,
     owner_user_id: u64,
+    gen_stamped: Cell<bool>,
 }
 
 impl<'db, 'tx> TofuDbIndexKv<'db, 'tx> {
@@ -45,12 +72,31 @@ impl<'db, 'tx> TofuDbIndexKv<'db, 'tx> {
             db,
             tx: RefCell::new(tx),
             owner_user_id,
+            gen_stamped: Cell::new(false),
         }
     }
 
     fn make_key(&self, tenant_id: u64, raw: &[u8]) -> Result<EntityKey, IndexError> {
         EntityKey::new(tenant_id, self.owner_user_id, HARNESS_INDEX_NAMESPACE, raw)
             .map_err(|err| IndexError::Storage(format!("invalid index entity key: {err}")))
+    }
+
+    fn stamp_generation_once(
+        &self,
+        tx: &mut AuthorityTransaction,
+        tenant_id: u64,
+    ) -> Result<(), IndexError> {
+        if self.gen_stamped.get() {
+            return Ok(());
+        }
+        let gen_key = self.make_key(tenant_id, HYBRID_INDEX_GEN_KEY)?;
+        self.db
+            .entity_put(tx, gen_key, next_generation_token().to_vec())
+            .map_err(|err| {
+                IndexError::Storage(format!("tofu-db entity_put index generation failed: {err}"))
+            })?;
+        self.gen_stamped.set(true);
+        Ok(())
     }
 }
 
@@ -142,6 +188,7 @@ impl KvWrite for TofuDbIndexKv<'_, '_> {
     fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), IndexError> {
         let mut tx = self.tx.borrow_mut();
         let tenant_id = tx.tenant_id();
+        self.stamp_generation_once(&mut tx, tenant_id)?;
         let entity_key = self.make_key(tenant_id, &key)?;
         self.db
             .entity_put(&mut tx, entity_key, value)
@@ -151,6 +198,7 @@ impl KvWrite for TofuDbIndexKv<'_, '_> {
     fn delete(&mut self, key: &[u8]) -> Result<(), IndexError> {
         let mut tx = self.tx.borrow_mut();
         let tenant_id = tx.tenant_id();
+        self.stamp_generation_once(&mut tx, tenant_id)?;
         let entity_key = self.make_key(tenant_id, key)?;
         self.db
             .entity_delete(&mut tx, entity_key)
@@ -185,6 +233,21 @@ pub fn upsert_document(
     index.upsert(&mut kv, doc)
 }
 
+/// Atomically batch-upsert multiple documents (BM25 + optional HNSW vectors) inside one
+/// TofuDB transaction, reusing one in-memory vector slab and flushing dirty `vnode`/`df`
+/// entries once at batch end.
+pub fn upsert_documents_batch(
+    db: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    owner_user_id: u64,
+    logical_namespace: &str,
+    docs: &[HybridDoc],
+) -> Result<(), IndexError> {
+    let index = owner_hybrid_index(tx.tenant_id(), owner_user_id, logical_namespace)?;
+    let mut kv = TofuDbIndexKv::new(db, tx, owner_user_id);
+    index.upsert_batch(&mut kv, docs)
+}
+
 /// Atomically delete a document from both BM25 and HNSW indices inside a TofuDB transaction.
 pub fn delete_document(
     db: &AuthorityDatabase,
@@ -198,7 +261,81 @@ pub fn delete_document(
     index.delete(&mut kv, doc_id)
 }
 
-/// Run hybrid BM25 + HNSW + RRF + TemporalBoost retrieval inside a TofuDB transaction.
+/// Computes an exact cryptographic cache witness for a clean committed read transaction
+/// (`tx.reads_committed_snapshot() == true`) from the authority UUID, tenant/owner scope,
+/// and the COW B+Tree's transactional generation key (`HYBRID_INDEX_GEN_KEY`) or root `BlockId`.
+fn committed_snapshot_fingerprint(
+    db: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    owner_user_id: u64,
+) -> Result<[u8; 32], IndexError> {
+    let tenant_id = tx.tenant_id();
+    let gen_key = EntityKey::new(
+        tenant_id,
+        owner_user_id,
+        HARNESS_INDEX_NAMESPACE,
+        HYBRID_INDEX_GEN_KEY,
+    )
+    .map_err(|err| IndexError::Storage(format!("invalid index generation key: {err}")))?;
+    let gen_bytes = db
+        .entity_get(tx, &gen_key)
+        .map_err(|err| IndexError::Storage(format!("tofu-db entity_get gen failed: {err}")))?;
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"tofu-db:hybrid-index:v1:");
+    hasher.update(db.authority_uuid().as_bytes());
+    hasher.update(&tenant_id.to_le_bytes());
+    hasher.update(&owner_user_id.to_le_bytes());
+    match gen_bytes {
+        Some(bytes) => {
+            hasher.update(&[1u8]);
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+        }
+        None => {
+            // Pre-witness or empty snapshot: bind directly to the COW B+Tree root BlockId.
+            hasher.update(&[0u8]);
+            match db.query_snapshot().root {
+                Some(root) => {
+                    hasher.update(&[1u8]);
+                    hasher.update(&root.0);
+                }
+                None => {
+                    hasher.update(&[0u8]);
+                }
+            }
+        }
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+/// Run hybrid BM25 + HNSW + RRF + TemporalBoost retrieval inside a TofuDB transaction,
+/// accelerated by an explicit [`HybridReadCache`] keyed strictly by the transaction's
+/// committed COW B+Tree generation/root witness.
+///
+/// Transactions with staged uncommitted writes (`!tx.reads_committed_snapshot()`) bypass
+/// the cache cleanly so read-your-own-writes is exact and rolled-back transactions never
+/// pollute cached snapshots.
+pub fn search_documents_with_cache(
+    db: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    owner_user_id: u64,
+    logical_namespace: &str,
+    query: &HybridQuery,
+    cache: &HybridReadCache,
+) -> Result<Vec<HybridHit>, IndexError> {
+    let index = owner_hybrid_index(tx.tenant_id(), owner_user_id, logical_namespace)?;
+    if !tx.reads_committed_snapshot() {
+        let kv = TofuDbIndexKv::new(db, tx, owner_user_id);
+        return index.search(&kv, query);
+    }
+    let root_fp = committed_snapshot_fingerprint(db, tx, owner_user_id)?;
+    let kv = TofuDbIndexKv::new(db, tx, owner_user_id);
+    index.search_cached(&kv, cache, root_fp, query)
+}
+
+/// Run hybrid BM25 + HNSW + RRF + TemporalBoost retrieval inside a TofuDB transaction,
+/// automatically accelerating clean committed reads through TofuDB's shared [`HybridReadCache`].
 pub fn search_documents(
     db: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
@@ -206,9 +343,14 @@ pub fn search_documents(
     logical_namespace: &str,
     query: &HybridQuery,
 ) -> Result<Vec<HybridHit>, IndexError> {
-    let index = owner_hybrid_index(tx.tenant_id(), owner_user_id, logical_namespace)?;
-    let kv = TofuDbIndexKv::new(db, tx, owner_user_id);
-    index.search(&kv, query)
+    search_documents_with_cache(
+        db,
+        tx,
+        owner_user_id,
+        logical_namespace,
+        query,
+        shared_hybrid_read_cache(),
+    )
 }
 
 fn extract_owner_memory_doc(
@@ -522,5 +664,227 @@ mod tests {
                 "superseded memory must be evicted atomically: {hits_after:?}"
             );
         }
+    }
+
+    #[test]
+    fn hybrid_read_cache_exact_invalidation_concurrent_snapshots_replicas_and_rollbacks() {
+        let dir = tempdir().unwrap();
+        let owner = 77u64;
+        let tenant = 3u64;
+        let cache = HybridReadCache::new();
+
+        let mut db = AuthorityDatabase::initialize(dir.path()).unwrap();
+
+        // 1. Batch-commit initial generation G1.
+        let mut tx1 = db.begin(tenant, owner).unwrap();
+        upsert_documents_batch(
+            &db,
+            &mut tx1,
+            owner,
+            OWNER_MEMORY_NAMESPACE,
+            &[
+                HybridDoc {
+                    id: "doc-a".into(),
+                    text: "TofuDB WAL checkpoint generation_one".into(),
+                    embedding: Some(vec![0.95, 0.05, 0.0, 0.0]),
+                    namespace: "global".into(),
+                    metadata: json!({"gen": 1}),
+                    created_at_ms: 1_760_000_000_000,
+                },
+                HybridDoc {
+                    id: "doc-b".into(),
+                    text: "HNSW vector slab SIMD acceleration".into(),
+                    embedding: Some(vec![0.05, 0.95, 0.0, 0.0]),
+                    namespace: "global".into(),
+                    metadata: json!({"gen": 1}),
+                    created_at_ms: 1_760_000_001_000,
+                },
+            ],
+        )
+        .unwrap();
+        db.commit(tx1).unwrap();
+
+        let q = HybridQuery::hybrid("TofuDB WAL checkpoint", vec![0.95, 0.05, 0.0, 0.0], 5);
+
+        // 2. First committed read misses cache and populates G1; second read hits cache!
+        let mut r1 = db.begin(tenant, owner).unwrap();
+        let hits1 =
+            search_documents_with_cache(&db, &mut r1, owner, OWNER_MEMORY_NAMESPACE, &q, &cache)
+                .unwrap();
+        assert_eq!(hits1[0].doc_id, "doc-a");
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 0);
+
+        let mut r2 = db.begin(tenant, owner).unwrap();
+        let hits2 =
+            search_documents_with_cache(&db, &mut r2, owner, OWNER_MEMORY_NAMESPACE, &q, &cache)
+                .unwrap();
+        assert_eq!(hits2, hits1);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 1);
+
+        // 3. Unrelated entity commit (different namespace) MUST keep the hybrid read cache hot!
+        let mut unrelated_tx = db.begin(tenant, owner).unwrap();
+        let other_key = EntityKey::new(tenant, owner, "unrelated_ns", b"k1").unwrap();
+        db.entity_put(&mut unrelated_tx, other_key, b"payload".to_vec())
+            .unwrap();
+        db.commit(unrelated_tx).unwrap();
+
+        let mut r3 = db.begin(tenant, owner).unwrap();
+        let hits3 =
+            search_documents_with_cache(&db, &mut r3, owner, OWNER_MEMORY_NAMESPACE, &q, &cache)
+                .unwrap();
+        assert_eq!(hits3, hits1);
+        assert_eq!(
+            cache.misses(),
+            1,
+            "unrelated commit must not evict index cache"
+        );
+        assert_eq!(cache.hits(), 2);
+
+        // 4. Capture a concurrent MVCC snapshot AND a read replica at G1 BEFORE mutating to G2!
+        let mut old_snapshot_tx = db.begin(tenant, owner).unwrap();
+        let replica_g1 = db.build_read_replica().unwrap();
+
+        // 5. Stage uncommitted write + verify read-your-own-writes bypasses cache and rollback
+        //    leaves zero cache residue!
+        let mut aborted_tx = db.begin(tenant, owner).unwrap();
+        upsert_document(
+            &db,
+            &mut aborted_tx,
+            owner,
+            OWNER_MEMORY_NAMESPACE,
+            HybridDoc {
+                id: "doc-uncommitted".into(),
+                text: "PhantomRollbackToken exclusively uncommitted".into(),
+                embedding: Some(vec![0.0, 0.0, 1.0, 0.0]),
+                namespace: "global".into(),
+                metadata: json!({"gen": 99}),
+                created_at_ms: 1_760_000_005_000,
+            },
+        )
+        .unwrap();
+        let q_phantom = HybridQuery::text("PhantomRollbackToken", 5);
+        let ryow_hits = search_documents_with_cache(
+            &db,
+            &mut aborted_tx,
+            owner,
+            OWNER_MEMORY_NAMESPACE,
+            &q_phantom,
+            &cache,
+        )
+        .unwrap();
+        assert_eq!(ryow_hits.len(), 1);
+        assert_eq!(ryow_hits[0].doc_id, "doc-uncommitted");
+        assert_eq!(
+            cache.misses(),
+            1,
+            "uncommitted tx search must bypass committed read cache"
+        );
+        drop(aborted_tx);
+
+        // 6. Commit generation G2 adding `doc-g2` and deleting `doc-b`.
+        let mut tx2 = db.begin(tenant, owner).unwrap();
+        upsert_document(
+            &db,
+            &mut tx2,
+            owner,
+            OWNER_MEMORY_NAMESPACE,
+            HybridDoc {
+                id: "doc-g2".into(),
+                text: "NebulaVortex committed update".into(),
+                embedding: Some(vec![0.0, 0.0, 0.0, 1.0]),
+                namespace: "global".into(),
+                metadata: json!({"gen": 2}),
+                created_at_ms: 1_760_000_010_000,
+            },
+        )
+        .unwrap();
+        assert!(delete_document(&db, &mut tx2, owner, OWNER_MEMORY_NAMESPACE, "doc-b").unwrap());
+        db.commit(tx2).unwrap();
+
+        // 7. New reader at G2 invalidates G1 witness cleanly, sees `doc-g2`, never sees `doc-b`
+        //    or `doc-uncommitted`!
+        let q_g2 = HybridQuery::text("NebulaVortex", 5);
+        let mut r_g2 = db.begin(tenant, owner).unwrap();
+        let g2_hits = search_documents_with_cache(
+            &db,
+            &mut r_g2,
+            owner,
+            OWNER_MEMORY_NAMESPACE,
+            &q_g2,
+            &cache,
+        )
+        .unwrap();
+        assert_eq!(g2_hits.len(), 1);
+        assert_eq!(g2_hits[0].doc_id, "doc-g2");
+        assert_eq!(cache.misses(), 2);
+
+        let mut r_g2_b = db.begin(tenant, owner).unwrap();
+        assert!(search_documents_with_cache(
+            &db,
+            &mut r_g2_b,
+            owner,
+            OWNER_MEMORY_NAMESPACE,
+            &HybridQuery::text("HNSW SIMD", 5),
+            &cache,
+        )
+        .unwrap()
+        .is_empty());
+        assert!(search_documents_with_cache(
+            &db,
+            &mut r_g2_b,
+            owner,
+            OWNER_MEMORY_NAMESPACE,
+            &q_phantom,
+            &cache,
+        )
+        .unwrap()
+        .is_empty());
+
+        // 8. Concurrent old MVCC snapshot AND frozen G1 read replica STILL observe exact G1
+        //    state (`doc-b` present, `doc-g2` absent) via G1 cache hits!
+        let old_hits_g2 = search_documents_with_cache(
+            &db,
+            &mut old_snapshot_tx,
+            owner,
+            OWNER_MEMORY_NAMESPACE,
+            &q_g2,
+            &cache,
+        )
+        .unwrap();
+        assert!(
+            old_hits_g2.is_empty(),
+            "older MVCC snapshot must not see G2 writes"
+        );
+        let old_hits_b = search_documents_with_cache(
+            &db,
+            &mut old_snapshot_tx,
+            owner,
+            OWNER_MEMORY_NAMESPACE,
+            &HybridQuery::text("HNSW SIMD", 5),
+            &cache,
+        )
+        .unwrap();
+        assert_eq!(old_hits_b.len(), 1);
+        assert_eq!(old_hits_b[0].doc_id, "doc-b");
+
+        let mut rep_tx = replica_g1.begin(tenant, owner).unwrap();
+        let rep_hits_b = search_documents_with_cache(
+            &replica_g1,
+            &mut rep_tx,
+            owner,
+            OWNER_MEMORY_NAMESPACE,
+            &HybridQuery::text("HNSW SIMD", 5),
+            &cache,
+        )
+        .unwrap();
+        assert_eq!(rep_hits_b.len(), 1);
+        assert_eq!(rep_hits_b[0].doc_id, "doc-b");
+        assert_eq!(
+            cache.misses(),
+            2,
+            "older snapshot and G1 replica must both hit the cached G1 entry with zero extra loads"
+        );
     }
 }

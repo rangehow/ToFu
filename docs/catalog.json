@@ -146,6 +146,10 @@
       "path": "contracts/project_coordination_v1.schema.json"
     },
     {
+      "path": "contracts/delivery_manifest_v1.schema.json",
+      "guard": "packages/tofu-project/tests/delivery_harness_e2e.rs"
+    },
+    {
       "path": "contracts/router_v1.schema.json"
     },
     {

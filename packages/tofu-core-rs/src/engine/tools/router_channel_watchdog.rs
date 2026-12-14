@@ -4975,6 +4975,7 @@ mod unit_tests {
             data_root: Some(&db.root),
             role: SessionRole::GlobalRouterL0,
             registry: None,
+            human_gates: None,
             bound_project_path: None,
             channel_outbox_wake: None,
         };
@@ -4996,6 +4997,7 @@ mod unit_tests {
             data_root: Some(&db.root),
             role: SessionRole::GlobalRouterL0,
             registry: None,
+            human_gates: None,
             bound_project_path: None,
             channel_outbox_wake: None,
         };

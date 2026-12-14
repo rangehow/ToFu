@@ -635,6 +635,52 @@ measurement (loses the ratchet signal). Tests:
 `test_frontend_repair_capture_output_surfaces_the_build_log`,
 `tests/vite_asset_publication.test.cjs`.
 
+**Wave P1 startup bundle ratchet (2026-12-14): 628 → 508 KiB.** Problem:
+`frontend/src/main.ts` had reached `627.9 KiB` gzip (within 0.1 KiB of the 628 KiB
+ceiling) because demand-only features, raw JSON contract schemas, eager vendor
+grammars, brand SVG icons, and 13 non-startup API endpoint domains were still
+bundled into `application-*.js` (`1,851.1 kB` raw), while 15 lazy-feature
+stylesheets remained in eager `static/styles.css` (`224.2 KiB` gzip). Decision:
+- Lazy-split `frontend/src/rich-response/` behind a lightweight synchronous fence
+  detector (`frontend/src/rich-response/detect.ts`) and remove the dead eager
+  import in `frontend/src/runtime/sections/_prelude.js`.
+- Lazy-split rich tool-round card presenters (`motion-card`, `work-unit`,
+  `timer-card`, `checklist-card`, `project-receipt`) via shell hydration in
+  `frontend/src/runtime/sections/ui/tool_rounds_rich.js` and
+  `frontend/src/runtime/sections/ui/workunit_tracker.js`.
+- Move `highlight.js` core + default grammars off eager
+  `frontend/src/vendor-runtime.ts` into `frontend/src/hljs-lazy-langs.ts`;
+  deduplicate `amazon`/`bedrock` and lazy-split 66 brand SVGs behind
+  `frontend/src/core/model-brand-icons-lazy.ts`; extract crash-contract constants
+  into `frontend/src/core/page-crash-contract.ts` instead of bundling the raw
+  JSON schema.
+- Split 13 non-startup endpoint domains out of eager
+  `frontend/src/api/endpoint-registry/index.ts` via
+  `frontend/src/api/endpoint-registry/attach.ts`; lazy-split
+  `frontend/src/conversation/ui/turn-inline-editor.ts`,
+  `frontend/src/conversation/ui/human-guidance-actions.ts`, and coordination tool
+  cards (`frontend/src/conversation/ui/tool-cards/lazy.ts`); move the cache-break
+  diagnostic dictionary into already-lazy
+  `frontend/src/runtime/sections/ui/finish_info_rich.js`; add `swarm`, `presence`,
+  and `mobile-panels` lazy runtime bundles (and move `upload_preview.js` into
+  `upload`) in `frontend/src/runtime/sections/manifest.json`.
+- Replace the 135 KiB `CONVERSATION_SYNC_SCHEMAS` raw JSON schema blob + runtime
+  interpreter in `packages/tofu-xtask/src/conversation_sync.rs` with compiled
+  direct TypeScript validator combinators (`frontend/src/api/conversation-sync.generated.ts`,
+  minified `84.1 → 45.0 KiB` raw) and remove duplicate `AttemptEvent` validation
+  on SSE arrival.
+- Split cinema/slide studio CSS into
+  `frontend/src/styles/application/09-cinema-studio.css` and move 15 lazy-owned
+  stylesheets to `deferredSections` in
+  `frontend/src/styles/application/manifest.json` imported by their lazy owners.
+- Measured results: `frontend/src/main.ts` drops **`627.9 → 488.4 KiB`** gzip
+  (`-139.5 KiB` / `-22.2%`; `application-*.js` `1,851.1 → 1,430.9 kB` raw),
+  `static/styles.css` drops **`224.2 → 210.4 KiB`** gzip (`-13.8 KiB` / `-92.9 KiB`
+  raw), and `BUILD_MAIN_MAX_KIB` ratchets from `628` to **`508 KiB`** (~19.6 KiB
+  headroom). Alternatives rejected: removing features or preloading lazy chunks
+  unconditionally on idle; keeping a raw JSON schema interpreter alongside
+  compiled validators (would retain startup bytes and duplicate contract logic).
+
 Self-hosted font delivery uses lossless WOFF2 generated from the retained TTF
 sources: the nine converted files total 259,548 bytes instead of 771,600 bytes.
 Glyph maps, glyph order, advance widths and vertical metrics are preserved;

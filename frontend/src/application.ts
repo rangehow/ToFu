@@ -380,6 +380,9 @@ setRuntimeService('_loadTranslationRuntime', () => import('./runtime/translation
 /* File upload, image shrink, PDF/VLM, archive & video lazy runtime: loaded on
  * demand when a user attaches/drops/pastes media or restores a pending VLM job. */
 setRuntimeService('_loadUploadRuntime', () => import('./runtime/upload-runtime.generated.js'));
+setRuntimeService('_loadMobilePanelsRuntime', () => import('./runtime/mobile-panels-runtime.generated.js'));
+setRuntimeService('_loadSwarmRuntime', () => import('./runtime/swarm-runtime.generated.js'));
+setRuntimeService('_loadPresenceRuntime', () => import('./runtime/presence-runtime.generated.js'));
 /* Deliverable Studio / Cinema Director controller: lazy-loaded on demand so
  * ordinary chat startup pays zero bytes for multimedia studio interactions. */
 setRuntimeService('_loadCinemaDirector', () => import('./conversation/ui/cinema-director/controller'));

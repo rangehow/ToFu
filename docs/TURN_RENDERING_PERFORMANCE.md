@@ -977,4 +977,104 @@ Specs: Vitest `frontend/src/features/{settings,skills,memory,voice,world}/`
 the owning crate's test suite, `test_oauth_usage_api`;
 the owning crate's test suite.
 
+## Wave P1: Compiled Sync Validators, Streaming DOM/Markdown, Layout & Canvas Hot Paths (2026-12-14)
+
+**Problem:** High-frequency streaming, rich card updates, canvas pan/zoom, and
+Slide Studio editing still paid avoidable CPU and layout overhead:
+1. Every SSE `attempt.event` ran an interpreted JSON-Schema walker over a 135 KiB
+   `CONVERSATION_SYNC_SCHEMAS` table and validated `AttemptEvent` twice per frame.
+2. `reconcileRichCardHtml` (`frontend/src/conversation/ui/rich-card-reconciliation.ts`)
+   scanned all descendants via `querySelectorAll('*')` for `scrollTop`/`scrollLeft`,
+   allocated `Array`/`Map`/`JSON.stringify` keys on every unchanged steady-state
+   update, re-read `document.getSelection()` even inside enclosing
+   `preserveReaderState`, and ran top-down `isEqualNode` across outer wrappers.
+3. Streaming Markdown (`frontend/src/markdown/index.ts`,
+   `frontend/src/markdown/streaming-prefix.ts`,
+   `frontend/src/conversation/ui/renderers/stable-dom.ts`) projected settled
+   blocks twice on boundary transitions, re-parsed entire growing tight lists
+   from item 0 on every token ($O(L^2)$), and scanned `.outerHTML` across all
+   settled `<li>` items on every list update.
+4. `commitLatest()` in `frontend/src/conversation/ui/surface-engine.ts` read
+   `options.scrollViewport?.scrollTop` immediately after DOM writes on the tail-follow
+   hot path (forcing synchronous layout) and scheduled redundant residency frames
+   when turn counts had not changed while following the tail; `info-rail.js`
+   scanned `nextElementSibling` in $O(N^2)$; `text-blocks.ts` rewrote unchanged
+   `className`/`dataset`/`aria-*`/`textContent` attributes unconditionally.
+5. `frontend/src/features/office-game/engine/stage.ts` rewrote per-button
+   `left`/`top`/`width`/`height` on every camera pan/zoom/inset frame;
+   `frontend/src/features/world/diorama.ts` recomputed `roomFurniture(zone)` on
+   every draw/light pass; `frontend/src/features/world/life.ts` called
+   `ctx.measureText` on every badge frame; `conversation_list.js` scanned
+   `conversations` three times in `_renderFolderTabsInner` with `JSON.stringify`
+   and leaked `_appendLoadMoreAffordance`'s `IntersectionObserver`; Slide Studio
+   (`slide-studio.ts`, `slide-studio-rail.ts`) wiped `railEl.innerHTML` and
+   reloaded all $N$ 1280×720 iframes after editing a single slide.
+
+**Decision:** Pure algorithmic and exact-invalidation optimizations with zero
+tuning hyperparameters (no debounce/throttle windows, magic caps, or blind TTLs):
+- Compile `CONVERSATION_SYNC_SCHEMAS` in `packages/tofu-xtask/src/conversation_sync.rs`
+  to direct TypeScript validator combinators with hoisted `RegExp` constants and
+  null-prototype property/discriminator dispatch, and validate `AttemptEvent`
+  once per SSE event.
+- Track user-scrolled elements via a passive capturing `scroll` listener per
+  `Document` (plus intrinsic `pre, textarea` checks) in
+  `frontend/src/conversation/ui/rich-card-reconciliation.ts`, skip redundant
+  `getSelection()` inside enclosing `preserveReaderState`, add a zero-allocation
+  in-order `tryReconcileChildrenInOrder` fast path, and short-circuit `isEqualNode`
+  on leaves and explicitly keyed items (`depth > 0`) instead of outer wrappers.
+- Compute `findStreamingPrefixEnd` before projecting in `frontend/src/markdown/index.ts`,
+  add exact tight-unordered-list incremental prefix reuse
+  (`findStreamingTightListSplit` in `frontend/src/markdown/streaming-prefix.ts`,
+  invalidating immediately on any blank line/nested block for exact loose-list
+  parity), and track `_tofuTailOffset` / `_tofuListLiEnds` with cached `<li>`
+  serialization in `frontend/src/conversation/ui/renderers/stable-dom.ts`.
+- Capture `preWriteViewportTop` before DOM writes and skip no-op tail-follow
+  residency frames in `frontend/src/conversation/ui/surface-engine.ts`; pre-index
+  per-lane `nextHostByHost` linearly in `frontend/src/runtime/sections/info-rail.js`;
+  guard DOM attribute/class/text writes in `frontend/src/conversation/ui/renderers/text-blocks.ts`.
+- Keep `.evo-target` buttons in world coordinates and apply a single
+  GPU-composited `transform: translate3d(ox, oy, 0) scale(s)` on
+  `.evo-stage-targets` in `frontend/src/features/office-game/engine/stage.ts`;
+  memoize `roomFurniture(zone)` by exact geometry signature (`WeakMap`) in
+  `frontend/src/features/world/diorama.ts` and cache badge text widths in
+  `frontend/src/features/world/life.ts`.
+- Fuse the 3 folder-tab conversation scans into one linear pass without
+  `JSON.stringify` and disconnect `loadMoreObserver` in `_teardownConvVirtual`
+  (`frontend/src/runtime/sections/ui/conversation_list.js`).
+- Track monotonic per-page revisions (`pageRevs`) in
+  `frontend/src/conversation/ui/cinema-director/slide-studio.ts` and update
+  buttons/selection/text and only modified slide iframes in-place via
+  `syncSlideRailInPlace` in `frontend/src/conversation/ui/cinema-director/slide-studio-rail.ts`.
+
+**Alternatives rejected:** Throttling SSE/markdown/canvas updates or adding
+debounce timers (violates zero-hyperparameter rule and adds input/stream latency);
+dropping `isEqualNode` on keyed card items (profiled as a 2× regression on
+40-card live updates where 39 cards are unchanged); skipping loose-list
+invalidation during streaming list reuse (would diverge from CommonMark `<p>`
+wrapping).
+
+Deterministic Node v22.6.0 + Vite SSR + JSDOM microbenchmarks and Vite production
+bundle measurements (2026-12-14, same host, apples-to-apples):
+
+| Metric / Benchmark | Baseline | Wave P1 | Delta / Speedup |
+|---|---:|---:|---:|
+| `frontend/src/main.ts` startup JS (gzip) | 627.9 KiB | 488.4 KiB | -139.5 KiB (-22.2%) |
+| `application-*.js` startup JS (raw) | 1,851.1 kB | 1,430.9 kB | -420.2 kB (-22.7%) |
+| `static/styles.css` critical CSS (gzip) | 224.2 KiB | 210.4 KiB | -13.8 KiB (-6.2%) |
+| SSE decode + `AttemptEvent` validate (5,000 events) | 70.58 ms | 11.63 ms | 6.1× faster (-83.5%) |
+| SSE decode single-pass production path (5,000 events) | 70.58 ms | 3.67 ms | 19.2× faster (-94.8%) |
+| `reconcileRichCardHtml` (100 updates × 40 cards, total incl. 707 ms HTML parse) | 1,221.42 ms | 983–1,044 ms | -14.5% to -19.5% (-35% to -46% JS overhead) |
+| Streaming Markdown (50 blocks × 4 tokens) | 248.34 ms | 245.97 ms | linear O(N), zero double-project |
+| Streaming Markdown list (100 items × 2 tokens, exact tight & loose parity) | 1,150.48 ms | 220.56 ms | 5.2× faster (-80.8%) |
+
+Specs: `frontend/src/core/conversation-sync.test.ts`,
+`frontend/src/conversation/ui/rich-card-reconciliation.test.ts`,
+`frontend/src/conversation/ui/renderers/stable-dom.test.ts`,
+`frontend/src/conversation/ui/conversation-surface.test.ts`,
+`frontend/src/conversation/ui/cinema-director/controller.test.ts`,
+`frontend/src/features/office-game/testing/engine.test.cjs`,
+`frontend/src/features/world/diorama.test.ts`,
+`frontend/src/features/world/life.test.ts`,
+`frontend/src/ui/disclosure.test.ts`, and `cargo test -p tofu-xtask`.
+
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

@@ -293,6 +293,80 @@ export function findStreamingPrefixEnd(
   return lastMathLineEnd >= 0 && lastMathLineEnd > boundary ? 0 : boundary;
 }
 
+/**
+ * Incremental prefix boundary for a tight single-level unordered list
+ * (`- `, `* `, or `+ ` at column 0 with no blank lines, nested blocks,
+ * raw block HTML, display math, or reference-capable brackets).
+ * Returns the exact marker and byte offset of the last sealed list item
+ * (an item immediately followed by another item with the same marker that
+ * cannot become a thematic break), or null when `text` is not a tight
+ * single-level unordered list with a sealed prefix.
+ */
+export interface StreamingTightListSplit {
+  readonly marker: string;
+  readonly settledEnd: number;
+}
+
+const UNORDERED_ITEM_MARKER_RE = /^([-*+]) /;
+const NESTED_BLOCK_START_RE = /^(?:[ \t]|#{1,6}(?:[ \t]|$)|>|[-*+](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|`{3,}|~{3,})/;
+
+export function findStreamingTightListSplit(
+  text: string,
+  options?: StreamingPrefixOptions & { readonly allowLeadingBlankLines?: boolean },
+): StreamingTightListSplit | null {
+  if (!text) return null;
+  // `findStreamingPrefixEnd` stops at the blank line's `\n`, so `rawTail`
+  // commonly begins with leading newline(s) before the list starts. Leading
+  // blank lines before item 0 never affect list tightness; inside a continuing
+  // list (`allowLeadingBlankLines: false`), any blank line makes the list loose.
+  let offset = 0;
+  if (options?.allowLeadingBlankLines !== false) {
+    while (offset < text.length) {
+      if (text[offset] === '\n') { offset += 1; continue; }
+      if (text[offset] === '\r' && text[offset + 1] === '\n') { offset += 2; continue; }
+      break;
+    }
+  }
+  const firstMatch = UNORDERED_ITEM_MARKER_RE.exec(text.slice(offset, offset + 2));
+  if (!firstMatch) return null;
+  const marker = `${firstMatch[1]} `;
+  const escapeRawHtml = Boolean(options?.escapeRawHtml);
+  let itemCount = 0;
+  let prevLineEnd = offset;
+  let settledEnd = 0;
+  while (offset < text.length) {
+    const newline = text.indexOf('\n', offset);
+    const end = newline < 0 ? text.length : newline;
+    let line = text.slice(offset, end);
+    if (line.includes('\r')) {
+      if (newline >= 0 && line.endsWith('\r') && line.indexOf('\r') === line.length - 1) {
+        line = line.slice(0, -1);
+      } else {
+        return null;
+      }
+    }
+    if (!line.trim()) return null;
+    if (!line.startsWith(marker) || THEMATIC_BREAK_RE.test(line)) return null;
+    const body = line.slice(2);
+    if (NESTED_BLOCK_START_RE.test(body)) return null;
+    const stripped = stripInlineCodeSpans(body);
+    if (updateDisplayMathState(stripped, '') !== '') return null;
+    if (line.includes('\u0002MATH')) return null;
+    if (!escapeRawHtml && RAW_BLOCK_HTML_RE.test(stripped)) return null;
+    if (hasReferenceCapableBracket(stripped)) return null;
+    // Once item `k` has a non-empty body that cannot turn into a thematic break,
+    // item `k - 1` (ending at `prevLineEnd`) is sealed as a standalone tight <li>.
+    if (itemCount > 0 && body.length > 0) {
+      settledEnd = prevLineEnd;
+    }
+    itemCount += 1;
+    if (newline < 0) break;
+    prevLineEnd = newline + 1;
+    offset = prevLineEnd;
+  }
+  return settledEnd > 0 ? { marker, settledEnd } : null;
+}
+
 export interface StreamingPrefixSnapshot {
   readonly escaped: boolean;
   readonly sourcePrefix: string;

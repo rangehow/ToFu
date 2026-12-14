@@ -409,6 +409,7 @@ let backgroundConversationActivity = new Map();
 
   runtimeScope.updateBackgroundActivity = updateBackgroundActivity;
   runtimeScope.backgroundActivitySwarms = () => _last.swarms || [];
+  runtimeScope._refreshSwarmDock = _updateDock;
 
   // Render/mount only: commits and the rail track pass never start reads.
   runtimeScope.renderBackgroundAgents = _updateDock;

@@ -5,7 +5,6 @@ import { createSelectionPopup, renderReplyQuotePreviews } from '../selection-pop
 import { createSelectionBranch } from '../selection-branch';
 
 
-import { renderRichResponse, disposeRichResponse } from '../rich-response/renderer';
 
 // Temporary toolbar seam; delete with retained model action composition.
 import { createModelPicker, projectExternalRuntimeCatalog, projectModelPickerCatalog } from '../application-shell/model-picker';
@@ -13,21 +12,26 @@ import { createModelPicker, projectExternalRuntimeCatalog, projectModelPickerCat
 // Temporary boot seam; remove when retained application initialization migrates.
 import { installApplicationInteractions, installViewportHeightGuard } from '../application-shell/interactions';
 
-// Temporary receipt ports; remove with retained tool dispatch.
-import { renderChecklistCard } from '../conversation/ui/checklist-card';
-import { renderTimerCard } from '../conversation/ui/timer-card';
+// Lazy-loaded receipt/card presenters (zero first-paint cost until such a tool round renders).
+const loadChecklistCardModule = () => loadLazyFeature(
+  'checklistCard', () => import('../conversation/ui/checklist-card'));
+const loadTimerCardModule = () => loadLazyFeature(
+  'timerCard', () => Promise.all([
+    import('../conversation/ui/timer-card'),
+    import('../conversation/ui/timer-card/interactions'),
+  ]).then(([card, interactions]) => ({ ...card, ...interactions })));
+const loadProjectReceiptModule = () => loadLazyFeature(
+  'projectReceipt', () => import('../conversation/ui/project-receipt'));
+const loadMotionCardModule = () => loadLazyFeature(
+  'motionCard', () => import('../conversation/ui/motion-card'));
+const loadWorkUnitTrackerModule = () => loadLazyFeature(
+  'workUnitTracker', () => import('../conversation/ui/work-unit/tracker'));
 // Context rail bridge (info-rail.js); remove when the Surface port takes the rail host directly.
 import {
   renderTurnContextRailHtml,
   renderTurnContextRootBranchHtml,
   renderTurnContextChecklistRowHtml,
 } from '../conversation/ui/turn-context-rail';
-import { refreshTimerCountdowns, toggleTimerWatcher, toggleTimerInstruction, toggleTimerPoll } from '../conversation/ui/timer-card/interactions';
-
-// Temporary multimedia receipt port; remove with retained tool dispatch.
-import { renderProjectReceipt } from '../conversation/ui/project-receipt';
-import { renderMotionCard } from '../conversation/ui/motion-card';
-import { createWorkUnitTracker } from '../conversation/ui/work-unit/tracker';
 import { prefillWorkUnitComposer } from '../conversation/ui/work-unit/composer';
 import { observeBackendUnavailable, observeStorageUnavailable, resolvePath as resolveWorkUnitResourceUrl } from '../api/transport';
 
@@ -54,7 +58,6 @@ import { createBackgroundActivityController } from '../background-activity-contr
 import { createAgentSidebarDock, backgroundAgentContextHost } from '../agent-sidebar-dock';
 
 import { agentDockProjection } from '../agent-sidebar-dock-projection';
-import { coordinatorWorkerStatus } from '../features/coordinator-worker-status';
 
 import { swarmMessagesProjection } from '../conversation/presentation/swarm-messages-projection';
 import { createBackgroundActivityEvidenceObserver } from '../conversation/presentation/background-command-completion';
@@ -69,7 +72,6 @@ import { initVoiceInput, toggleVoiceInput, destroyVoiceInput } from '../features
 import { audioCapabilities } from '../features/voice/audio-capabilities';
 import { createImageViewerActionsController } from '../image-viewer-actions';
 
-import { showAttachmentPreview, closeAttachmentPreview } from '../attachment-preview-lifecycle';
 import { installMarkdownPolicy } from '../markdown-policy';
 import { createMarkdownRenderer } from '../markdown';
 import { createStorageAvailabilityMonitor } from '../storage-availability-monitor';
@@ -120,7 +122,7 @@ import {
   createModelBrandResolver,
   detectModelBrand,
 } from '../core/model-brand-detection';
-import { brandIconHtml } from '../core/model-brand-icons';
+import { lazyBrandIconHtml } from '../core/model-brand-icons-lazy';
 import { createModelDisplayNames } from '../core/model-display-names';
 import { createModelGroupPolicy } from '../core/model-group';
 import { modelDisplayUnits } from '../core/model-display-fold';
@@ -157,11 +159,6 @@ import { createExplicitFallbackRecovery } from '../conversation/application/expl
 import { configuredFallbackPhaseOffer } from '../conversation/presentation/live-phase';
 
 import { createComposerTranslationStatus } from '../conversation/application/composer-translation-status';
-import { createProjectCoordinationSurface } from '../features/project-coordination-surface';
-import { createGlobalRouterEntry } from '../features/global-router';
-import { createRouterWatchdogEntry } from '../features/router-watchdog';
-import { createSameTaskReadJoin } from '../features/project-coordination-read-join';
-import { createCoordinatorConversationGroups } from '../features/coordinator-conversation-group';
 
 import { createProjectConversationNavigation } from '../features/project-conversation-navigation';
 
@@ -250,22 +247,15 @@ import {
 import { createTransientTurnOverlay } from '../conversation/application/transient-turn-overlay';
 import { createSwarmPushRuntime } from '../conversation/application/swarm-presentation-overlay';
 
-import { projectAgentTimeline } from '../conversation/presentation/agent-message-receipts';
-import { swarmOutcomeStatus, swarmFailureReason, swarmAgentFailureCard } from '../conversation/presentation/swarm-failure-presentation';
 import {
   backgroundActivityByConversation, backgroundActivityLabel, backgroundActivitySummary,
   changedBackgroundActivityConversations, renderBackgroundActivityAgent,
   sidebarBackgroundActivity, summarizeBackgroundActivity,
 } from '../background-activity-presentation';
 import {
-  mergeSwarmAgent, mergeSwarmAgentCards, normalizeSwarmAgent,
-  swarmRoundAgentIds, swarmStatusAgents, swarmFrameMatchesExecution, swarmFrameExecutionTaskId,
-  swarmLaunchSelection, swarmLaunchFailure, swarmRoundRunId, swarmRoundExplicitRunId, swarmAgentLogId,
-  swarmAgentPhaseLabel, swarmAgentBrief,
-  swarmRoundIsActive, swarmRoundNeedsRecovery, swarmRoundStatusIsActive, swarmStatusFingerprint,
+  swarmRoundNeedsRecovery,
 } from '../conversation/presentation/swarm-agent-presentation';
 import {
-  createSwarmReconciliationScheduler,
   SWARM_RECONCILIATION_POLICY,
 } from '../conversation/application/swarm-reconciliation-scheduler';
 import {
@@ -285,15 +275,18 @@ import { createTurnCommandId } from '../core/turn-command';
 import {
   createClassicConversationRenderers,
 } from '../conversation/ui/classic-conversation-renderers';
-import {
-  createHumanGuidanceActions,
-} from '../conversation/ui/human-guidance-actions';
 import { isBootSendBlocked, setBootSendBlocked, subscribeBootReadiness } from '../boot-readiness';
 import { updateComposerSendControls } from '../conversation/ui/composer-send-controls';
-import {
-  openTurnInlineEditor,
-  reconcileTurnInlineEditors,
-} from '../conversation/ui/turn-inline-editor';
+let _loadedTurnInlineEditor = null;
+async function openTurnInlineEditor(options) {
+  if (!_loadedTurnInlineEditor) {
+    _loadedTurnInlineEditor = await loadLazyFeature('turn-inline-editor', () => import('../conversation/ui/turn-inline-editor'));
+  }
+  return _loadedTurnInlineEditor.openTurnInlineEditor(options);
+}
+function reconcileTurnInlineEditors() {
+  _loadedTurnInlineEditor?.reconcileTurnInlineEditors?.();
+}
 
 import { presentConversationActivity } from '../conversation/presentation/conversation-activity';
 import { createConversationReviewTracker, isReviewedReply } from '../conversation-review';
@@ -361,7 +354,7 @@ import {
   createToolResultPresentation,
 } from '../conversation/presentation/tool-result-presentation';
 // Temporary tool-card port; remove with retained tool dispatch.
-import { createToolCardPresentation, handleToolCardClick } from '../conversation/ui/tool-cards';
+import { createLazyToolCardPresentation as createToolCardPresentation, handleToolCardClick } from '../conversation/ui/tool-cards/lazy';
 import { paperDocumentsApi } from '../api/paper-documents';
 import { installPaperProposalObserver } from '../features/paper/proposal-card';
 import { nudgePreviewRebuild } from '../features/paper/preview-rebuild';
@@ -611,86 +604,103 @@ async function replyToGuidanceInChat({ conversationId, quote, responseText }) {
   input.focus();
   return 'drafted';
 }
-const humanGuidanceActions = createHumanGuidanceActions({
-  translate: t,
-  activeConversation: () => {
-    const conversation = typeof getActiveConv === 'function'
-      ? getActiveConv()
-      : null;
-    const conversationId = typeof conversation?.id === 'string'
-      ? conversation.id
-      : '';
-    return conversationId
-      ? {
-        conversationId,
-        autoTranslate: typeof convAutoTranslate === 'function'
-          ? Boolean(convAutoTranslate(conversation))
-          : false,
-      }
-      : null;
-  },
-  translateResponse: (source) =>
-    _callTranslateAPI(source, 'English', 'Chinese'),
-  submitResponse: ({ conversationId, guidanceId, responseText }) =>
-    Api.chat.humanResponse(guidanceId, responseText, conversationId),
-  submitLateAnswer: ({ conversationId, turnId, responseText }) => {
-    const conversation = typeof getActiveConv === 'function'
-      ? getActiveConv()
-      : null;
-    if (
-      !conversation
-      || conversation.id !== conversationId
-      || typeof runtimeScope.answerHumanGuidanceLate !== 'function'
-    ) {
-      return Promise.reject(new Error('Conversation is not active.'));
-    }
-    return runtimeScope.answerHumanGuidanceLate(
-      conversation,
-      turnId,
-      responseText,
-    );
-  },
-  replyInChat: (request) => replyToGuidanceInChat(request),
-  markSubmitted: (conversationId, guidanceId, originalResponse) => {
-    humanGuidancePresentation.patch(
-      conversationId,
-      guidanceId,
-      { submittedResponse: originalResponse },
-    );
-  },
-  requestExpiredRender: (conversationId) => {
-    runtimeScope.requestAuthoritativeConversationRender?.(
-      conversationId,
-      { force: true, forceScroll: false },
-    );
-  },
-  renderConversationList: () => {
-    if (typeof renderConversationList === 'function') {
-      renderConversationList();
-    }
-  },
-  showToast: (message, kind) => {
-    if (typeof showToast === 'function') showToast(message, kind);
-  },
-  log: (level, message) => {
-    if (typeof debugLog === 'function') debugLog(message, level);
-  },
-  schedule: (callback, delayMs) => window.setTimeout(callback, delayMs),
-});
+let _humanGuidanceActions = null;
+let _humanGuidanceActionsPromise = null;
+function ensureHumanGuidanceActions() {
+  if (_humanGuidanceActions) return Promise.resolve(_humanGuidanceActions);
+  if (!_humanGuidanceActionsPromise) {
+    _humanGuidanceActionsPromise = loadLazyFeature(
+      'human-guidance-actions',
+      () => import('../conversation/ui/human-guidance-actions'),
+    ).then((mod) => {
+      _humanGuidanceActions = mod.createHumanGuidanceActions({
+        translate: t,
+        activeConversation: () => {
+          const conversation = typeof getActiveConv === 'function'
+            ? getActiveConv()
+            : null;
+          const conversationId = typeof conversation?.id === 'string'
+            ? conversation.id
+            : '';
+          return conversationId
+            ? {
+              conversationId,
+              autoTranslate: typeof convAutoTranslate === 'function'
+                ? Boolean(convAutoTranslate(conversation))
+                : false,
+            }
+            : null;
+        },
+        translateResponse: (source) =>
+          _callTranslateAPI(source, 'English', 'Chinese'),
+        submitResponse: ({ conversationId, guidanceId, responseText }) =>
+          Api.chat.humanResponse(guidanceId, responseText, conversationId),
+        submitLateAnswer: ({ conversationId, turnId, responseText }) => {
+          const conversation = typeof getActiveConv === 'function'
+            ? getActiveConv()
+            : null;
+          if (
+            !conversation
+            || conversation.id !== conversationId
+            || typeof runtimeScope.answerHumanGuidanceLate !== 'function'
+          ) {
+            return Promise.reject(new Error('Conversation is not active.'));
+          }
+          return runtimeScope.answerHumanGuidanceLate(
+            conversation,
+            turnId,
+            responseText,
+          );
+        },
+        replyInChat: (request) => replyToGuidanceInChat(request),
+        markSubmitted: (conversationId, guidanceId, originalResponse) => {
+          humanGuidancePresentation.patch(
+            conversationId,
+            guidanceId,
+            { submittedResponse: originalResponse },
+          );
+        },
+        requestExpiredRender: (conversationId) => {
+          runtimeScope.requestAuthoritativeConversationRender?.(
+            conversationId,
+            { force: true, forceScroll: false },
+          );
+        },
+        renderConversationList: () => {
+          if (typeof renderConversationList === 'function') {
+            renderConversationList();
+          }
+        },
+        showToast: (message, kind) => {
+          if (typeof showToast === 'function') showToast(message, kind);
+        },
+        log: (level, message) => {
+          if (typeof debugLog === 'function') debugLog(message, level);
+        },
+        schedule: (callback, delayMs) => window.setTimeout(callback, delayMs),
+      });
+      return _humanGuidanceActions;
+    }).catch((error) => {
+      _humanGuidanceActionsPromise = null;
+      throw error;
+    });
+  }
+  return _humanGuidanceActionsPromise;
+}
 function submitHumanGuidanceChoice(element) {
-  return humanGuidanceActions.submitChoice(element);
+  return ensureHumanGuidanceActions().then((actions) => actions.submitChoice(element));
 }
 
 function submitHumanGuidanceFreeText(element) {
-  return humanGuidanceActions.submitFreeText(element);
+  return ensureHumanGuidanceActions().then((actions) => actions.submitFreeText(element));
 }
 
 function selectBatchChoice(element) {
-  return humanGuidanceActions.selectBatchChoice(element);
+  return ensureHumanGuidanceActions().then((actions) => actions.selectBatchChoice(element));
 }
 
 function submitBatchAnswers(element) {
-  return humanGuidanceActions.submitBatch(element);
+  return ensureHumanGuidanceActions().then((actions) => actions.submitBatch(element));
 }
 
 const imageViewerActions = createImageViewerActionsController({ document });
@@ -706,7 +716,7 @@ const composerOptionsSheet = createComposerOptionsSheet({
 });
 retainedCompositionLifecycle.add(() => composerOptionsSheet.destroy());
 retainedCompositionLifecycle.add(() => imageViewerActions.destroy());
-retainedCompositionLifecycle.add(() => humanGuidanceActions.destroy());
+retainedCompositionLifecycle.add(() => _humanGuidanceActions?.destroy());
 let buildUpdateNotice = null;
 const buildWatchController = createBuildWatchController({
   subscribeBuildId: (listener) => (
@@ -1133,7 +1143,7 @@ import {
 // migrated. The policy and asset registries are typed, module-private, and
 // composed once; no compatibility name is published to `window`.
 const _detectBrand = detectModelBrand;
-const _brandSvg = brandIconHtml;
+const _brandSvg = lazyBrandIconHtml;
 // The one brand-resolution interface for every model surface: explicit
 // Creator identity wins, the registered-models catalog covers id-only
 // callers, and name-pattern detection remains as the fallback for ids the

@@ -5,7 +5,6 @@ import { createSelectionPopup, renderReplyQuotePreviews } from '../selection-pop
 import { createSelectionBranch } from '../selection-branch';
 
 
-import { renderRichResponse, disposeRichResponse } from '../rich-response/renderer';
 
 // Temporary toolbar seam; delete with retained model action composition.
 import { createModelPicker, projectExternalRuntimeCatalog, projectModelPickerCatalog } from '../application-shell/model-picker';
@@ -13,21 +12,26 @@ import { createModelPicker, projectExternalRuntimeCatalog, projectModelPickerCat
 // Temporary boot seam; remove when retained application initialization migrates.
 import { installApplicationInteractions, installViewportHeightGuard } from '../application-shell/interactions';
 
-// Temporary receipt ports; remove with retained tool dispatch.
-import { renderChecklistCard } from '../conversation/ui/checklist-card';
-import { renderTimerCard } from '../conversation/ui/timer-card';
+// Lazy-loaded receipt/card presenters (zero first-paint cost until such a tool round renders).
+const loadChecklistCardModule = () => loadLazyFeature(
+  'checklistCard', () => import('../conversation/ui/checklist-card'));
+const loadTimerCardModule = () => loadLazyFeature(
+  'timerCard', () => Promise.all([
+    import('../conversation/ui/timer-card'),
+    import('../conversation/ui/timer-card/interactions'),
+  ]).then(([card, interactions]) => ({ ...card, ...interactions })));
+const loadProjectReceiptModule = () => loadLazyFeature(
+  'projectReceipt', () => import('../conversation/ui/project-receipt'));
+const loadMotionCardModule = () => loadLazyFeature(
+  'motionCard', () => import('../conversation/ui/motion-card'));
+const loadWorkUnitTrackerModule = () => loadLazyFeature(
+  'workUnitTracker', () => import('../conversation/ui/work-unit/tracker'));
 // Context rail bridge (info-rail.js); remove when the Surface port takes the rail host directly.
 import {
   renderTurnContextRailHtml,
   renderTurnContextRootBranchHtml,
   renderTurnContextChecklistRowHtml,
 } from '../conversation/ui/turn-context-rail';
-import { refreshTimerCountdowns, toggleTimerWatcher, toggleTimerInstruction, toggleTimerPoll } from '../conversation/ui/timer-card/interactions';
-
-// Temporary multimedia receipt port; remove with retained tool dispatch.
-import { renderProjectReceipt } from '../conversation/ui/project-receipt';
-import { renderMotionCard } from '../conversation/ui/motion-card';
-import { createWorkUnitTracker } from '../conversation/ui/work-unit/tracker';
 import { prefillWorkUnitComposer } from '../conversation/ui/work-unit/composer';
 import { observeBackendUnavailable, observeStorageUnavailable, resolvePath as resolveWorkUnitResourceUrl } from '../api/transport';
 
@@ -54,7 +58,6 @@ import { createBackgroundActivityController } from '../background-activity-contr
 import { createAgentSidebarDock, backgroundAgentContextHost } from '../agent-sidebar-dock';
 
 import { agentDockProjection } from '../agent-sidebar-dock-projection';
-import { coordinatorWorkerStatus } from '../features/coordinator-worker-status';
 
 import { swarmMessagesProjection } from '../conversation/presentation/swarm-messages-projection';
 import { createBackgroundActivityEvidenceObserver } from '../conversation/presentation/background-command-completion';
@@ -69,7 +72,6 @@ import { initVoiceInput, toggleVoiceInput, destroyVoiceInput } from '../features
 import { audioCapabilities } from '../features/voice/audio-capabilities';
 import { createImageViewerActionsController } from '../image-viewer-actions';
 
-import { showAttachmentPreview, closeAttachmentPreview } from '../attachment-preview-lifecycle';
 import { installMarkdownPolicy } from '../markdown-policy';
 import { createMarkdownRenderer } from '../markdown';
 import { createStorageAvailabilityMonitor } from '../storage-availability-monitor';
@@ -120,7 +122,7 @@ import {
   createModelBrandResolver,
   detectModelBrand,
 } from '../core/model-brand-detection';
-import { brandIconHtml } from '../core/model-brand-icons';
+import { lazyBrandIconHtml } from '../core/model-brand-icons-lazy';
 import { createModelDisplayNames } from '../core/model-display-names';
 import { createModelGroupPolicy } from '../core/model-group';
 import { modelDisplayUnits } from '../core/model-display-fold';
@@ -157,11 +159,6 @@ import { createExplicitFallbackRecovery } from '../conversation/application/expl
 import { configuredFallbackPhaseOffer } from '../conversation/presentation/live-phase';
 
 import { createComposerTranslationStatus } from '../conversation/application/composer-translation-status';
-import { createProjectCoordinationSurface } from '../features/project-coordination-surface';
-import { createGlobalRouterEntry } from '../features/global-router';
-import { createRouterWatchdogEntry } from '../features/router-watchdog';
-import { createSameTaskReadJoin } from '../features/project-coordination-read-join';
-import { createCoordinatorConversationGroups } from '../features/coordinator-conversation-group';
 
 import { createProjectConversationNavigation } from '../features/project-conversation-navigation';
 
@@ -250,22 +247,15 @@ import {
 import { createTransientTurnOverlay } from '../conversation/application/transient-turn-overlay';
 import { createSwarmPushRuntime } from '../conversation/application/swarm-presentation-overlay';
 
-import { projectAgentTimeline } from '../conversation/presentation/agent-message-receipts';
-import { swarmOutcomeStatus, swarmFailureReason, swarmAgentFailureCard } from '../conversation/presentation/swarm-failure-presentation';
 import {
   backgroundActivityByConversation, backgroundActivityLabel, backgroundActivitySummary,
   changedBackgroundActivityConversations, renderBackgroundActivityAgent,
   sidebarBackgroundActivity, summarizeBackgroundActivity,
 } from '../background-activity-presentation';
 import {
-  mergeSwarmAgent, mergeSwarmAgentCards, normalizeSwarmAgent,
-  swarmRoundAgentIds, swarmStatusAgents, swarmFrameMatchesExecution, swarmFrameExecutionTaskId,
-  swarmLaunchSelection, swarmLaunchFailure, swarmRoundRunId, swarmRoundExplicitRunId, swarmAgentLogId,
-  swarmAgentPhaseLabel, swarmAgentBrief,
-  swarmRoundIsActive, swarmRoundNeedsRecovery, swarmRoundStatusIsActive, swarmStatusFingerprint,
+  swarmRoundNeedsRecovery,
 } from '../conversation/presentation/swarm-agent-presentation';
 import {
-  createSwarmReconciliationScheduler,
   SWARM_RECONCILIATION_POLICY,
 } from '../conversation/application/swarm-reconciliation-scheduler';
 import {
@@ -285,15 +275,18 @@ import { createTurnCommandId } from '../core/turn-command';
 import {
   createClassicConversationRenderers,
 } from '../conversation/ui/classic-conversation-renderers';
-import {
-  createHumanGuidanceActions,
-} from '../conversation/ui/human-guidance-actions';
 import { isBootSendBlocked, setBootSendBlocked, subscribeBootReadiness } from '../boot-readiness';
 import { updateComposerSendControls } from '../conversation/ui/composer-send-controls';
-import {
-  openTurnInlineEditor,
-  reconcileTurnInlineEditors,
-} from '../conversation/ui/turn-inline-editor';
+let _loadedTurnInlineEditor = null;
+async function openTurnInlineEditor(options) {
+  if (!_loadedTurnInlineEditor) {
+    _loadedTurnInlineEditor = await loadLazyFeature('turn-inline-editor', () => import('../conversation/ui/turn-inline-editor'));
+  }
+  return _loadedTurnInlineEditor.openTurnInlineEditor(options);
+}
+function reconcileTurnInlineEditors() {
+  _loadedTurnInlineEditor?.reconcileTurnInlineEditors?.();
+}
 
 import { presentConversationActivity } from '../conversation/presentation/conversation-activity';
 import { createConversationReviewTracker, isReviewedReply } from '../conversation-review';
@@ -361,7 +354,7 @@ import {
   createToolResultPresentation,
 } from '../conversation/presentation/tool-result-presentation';
 // Temporary tool-card port; remove with retained tool dispatch.
-import { createToolCardPresentation, handleToolCardClick } from '../conversation/ui/tool-cards';
+import { createLazyToolCardPresentation as createToolCardPresentation, handleToolCardClick } from '../conversation/ui/tool-cards/lazy';
 import { paperDocumentsApi } from '../api/paper-documents';
 import { installPaperProposalObserver } from '../features/paper/proposal-card';
 import { nudgePreviewRebuild } from '../features/paper/preview-rebuild';
@@ -611,86 +604,103 @@ async function replyToGuidanceInChat({ conversationId, quote, responseText }) {
   input.focus();
   return 'drafted';
 }
-const humanGuidanceActions = createHumanGuidanceActions({
-  translate: t,
-  activeConversation: () => {
-    const conversation = typeof getActiveConv === 'function'
-      ? getActiveConv()
-      : null;
-    const conversationId = typeof conversation?.id === 'string'
-      ? conversation.id
-      : '';
-    return conversationId
-      ? {
-        conversationId,
-        autoTranslate: typeof convAutoTranslate === 'function'
-          ? Boolean(convAutoTranslate(conversation))
-          : false,
-      }
-      : null;
-  },
-  translateResponse: (source) =>
-    _callTranslateAPI(source, 'English', 'Chinese'),
-  submitResponse: ({ conversationId, guidanceId, responseText }) =>
-    Api.chat.humanResponse(guidanceId, responseText, conversationId),
-  submitLateAnswer: ({ conversationId, turnId, responseText }) => {
-    const conversation = typeof getActiveConv === 'function'
-      ? getActiveConv()
-      : null;
-    if (
-      !conversation
-      || conversation.id !== conversationId
-      || typeof runtimeScope.answerHumanGuidanceLate !== 'function'
-    ) {
-      return Promise.reject(new Error('Conversation is not active.'));
-    }
-    return runtimeScope.answerHumanGuidanceLate(
-      conversation,
-      turnId,
-      responseText,
-    );
-  },
-  replyInChat: (request) => replyToGuidanceInChat(request),
-  markSubmitted: (conversationId, guidanceId, originalResponse) => {
-    humanGuidancePresentation.patch(
-      conversationId,
-      guidanceId,
-      { submittedResponse: originalResponse },
-    );
-  },
-  requestExpiredRender: (conversationId) => {
-    runtimeScope.requestAuthoritativeConversationRender?.(
-      conversationId,
-      { force: true, forceScroll: false },
-    );
-  },
-  renderConversationList: () => {
-    if (typeof renderConversationList === 'function') {
-      renderConversationList();
-    }
-  },
-  showToast: (message, kind) => {
-    if (typeof showToast === 'function') showToast(message, kind);
-  },
-  log: (level, message) => {
-    if (typeof debugLog === 'function') debugLog(message, level);
-  },
-  schedule: (callback, delayMs) => window.setTimeout(callback, delayMs),
-});
+let _humanGuidanceActions = null;
+let _humanGuidanceActionsPromise = null;
+function ensureHumanGuidanceActions() {
+  if (_humanGuidanceActions) return Promise.resolve(_humanGuidanceActions);
+  if (!_humanGuidanceActionsPromise) {
+    _humanGuidanceActionsPromise = loadLazyFeature(
+      'human-guidance-actions',
+      () => import('../conversation/ui/human-guidance-actions'),
+    ).then((mod) => {
+      _humanGuidanceActions = mod.createHumanGuidanceActions({
+        translate: t,
+        activeConversation: () => {
+          const conversation = typeof getActiveConv === 'function'
+            ? getActiveConv()
+            : null;
+          const conversationId = typeof conversation?.id === 'string'
+            ? conversation.id
+            : '';
+          return conversationId
+            ? {
+              conversationId,
+              autoTranslate: typeof convAutoTranslate === 'function'
+                ? Boolean(convAutoTranslate(conversation))
+                : false,
+            }
+            : null;
+        },
+        translateResponse: (source) =>
+          _callTranslateAPI(source, 'English', 'Chinese'),
+        submitResponse: ({ conversationId, guidanceId, responseText }) =>
+          Api.chat.humanResponse(guidanceId, responseText, conversationId),
+        submitLateAnswer: ({ conversationId, turnId, responseText }) => {
+          const conversation = typeof getActiveConv === 'function'
+            ? getActiveConv()
+            : null;
+          if (
+            !conversation
+            || conversation.id !== conversationId
+            || typeof runtimeScope.answerHumanGuidanceLate !== 'function'
+          ) {
+            return Promise.reject(new Error('Conversation is not active.'));
+          }
+          return runtimeScope.answerHumanGuidanceLate(
+            conversation,
+            turnId,
+            responseText,
+          );
+        },
+        replyInChat: (request) => replyToGuidanceInChat(request),
+        markSubmitted: (conversationId, guidanceId, originalResponse) => {
+          humanGuidancePresentation.patch(
+            conversationId,
+            guidanceId,
+            { submittedResponse: originalResponse },
+          );
+        },
+        requestExpiredRender: (conversationId) => {
+          runtimeScope.requestAuthoritativeConversationRender?.(
+            conversationId,
+            { force: true, forceScroll: false },
+          );
+        },
+        renderConversationList: () => {
+          if (typeof renderConversationList === 'function') {
+            renderConversationList();
+          }
+        },
+        showToast: (message, kind) => {
+          if (typeof showToast === 'function') showToast(message, kind);
+        },
+        log: (level, message) => {
+          if (typeof debugLog === 'function') debugLog(message, level);
+        },
+        schedule: (callback, delayMs) => window.setTimeout(callback, delayMs),
+      });
+      return _humanGuidanceActions;
+    }).catch((error) => {
+      _humanGuidanceActionsPromise = null;
+      throw error;
+    });
+  }
+  return _humanGuidanceActionsPromise;
+}
 function submitHumanGuidanceChoice(element) {
-  return humanGuidanceActions.submitChoice(element);
+  return ensureHumanGuidanceActions().then((actions) => actions.submitChoice(element));
 }
 
 function submitHumanGuidanceFreeText(element) {
-  return humanGuidanceActions.submitFreeText(element);
+  return ensureHumanGuidanceActions().then((actions) => actions.submitFreeText(element));
 }
 
 function selectBatchChoice(element) {
-  return humanGuidanceActions.selectBatchChoice(element);
+  return ensureHumanGuidanceActions().then((actions) => actions.selectBatchChoice(element));
 }
 
 function submitBatchAnswers(element) {
-  return humanGuidanceActions.submitBatch(element);
+  return ensureHumanGuidanceActions().then((actions) => actions.submitBatch(element));
 }
 
 const imageViewerActions = createImageViewerActionsController({ document });
@@ -706,7 +716,7 @@ const composerOptionsSheet = createComposerOptionsSheet({
 });
 retainedCompositionLifecycle.add(() => composerOptionsSheet.destroy());
 retainedCompositionLifecycle.add(() => imageViewerActions.destroy());
-retainedCompositionLifecycle.add(() => humanGuidanceActions.destroy());
+retainedCompositionLifecycle.add(() => _humanGuidanceActions?.destroy());
 let buildUpdateNotice = null;
 const buildWatchController = createBuildWatchController({
   subscribeBuildId: (listener) => (
@@ -1133,7 +1143,7 @@ import {
 // migrated. The policy and asset registries are typed, module-private, and
 // composed once; no compatibility name is published to `window`.
 const _detectBrand = detectModelBrand;
-const _brandSvg = brandIconHtml;
+const _brandSvg = lazyBrandIconHtml;
 // The one brand-resolution interface for every model surface: explicit
 // Creator identity wins, the registered-models catalog covers id-only
 // callers, and name-pattern detection remains as the fallback for ids the
@@ -4755,38 +4765,34 @@ function _renderFolderTabsInner(tabsEl, folders, activeFolderId, allConvs) {
   }
   tabsEl.style.display = '';
 
-  // Compute counts per folder + uncategorized
+  // Single linear pass: compute per-folder counts, uncategorized count,
+  // latest activity time, and active streaming flags together.
   const folderIds = new Set(safeFolders.map(f => f.id));
   const countMap = {};
+  const lastActiveMap = {};
+  const streamingFolderIds = new Set();
   let uncategorizedCount = 0;
   // Router chats open from the main coordinator's card, never as rows; a count must match the rows.
   const routerIds = new Set(runtimeScope.routerConversationIds?.() || []);
   for (const c of safeConvs) {
-    if (routerIds.has(c.id)) continue;
-    if (c.folderId && folderIds.has(c.folderId)) {
-      countMap[c.folderId] = (countMap[c.folderId] || 0) + 1;
-    } else {
-      uncategorizedCount++;
-    }
-  }
-
-  // Compute latest activity time per folder for sorting
-  const lastActiveMap = {};
-  for (const c of safeConvs) {
-    if (c.folderId && folderIds.has(c.folderId)) {
-      const ts = c.updatedAt || c.createdAt || 0;
-      if (!lastActiveMap[c.folderId] || ts > lastActiveMap[c.folderId]) {
-        lastActiveMap[c.folderId] = ts;
+    const fid = c.folderId;
+    const inKnownFolder = Boolean(fid && folderIds.has(fid));
+    if (!routerIds.has(c.id)) {
+      if (inKnownFolder) {
+        countMap[fid] = (countMap[fid] || 0) + 1;
+      } else {
+        uncategorizedCount++;
       }
     }
-  }
-
-  // Detect which folders have actively streaming/generating conversations
-  const streamingFolderIds = new Set();
-  for (const c of safeConvs) {
-    if (!c.folderId || !folderIds.has(c.folderId)) continue;
-    const isStreaming = convIsBusy(c) || c._translating || c._memoryPrefetching;
-    if (isStreaming) streamingFolderIds.add(c.folderId);
+    if (inKnownFolder) {
+      const ts = c.updatedAt || c.createdAt || 0;
+      if (!lastActiveMap[fid] || ts > lastActiveMap[fid]) {
+        lastActiveMap[fid] = ts;
+      }
+      if (!streamingFolderIds.has(fid) && (convIsBusy(c) || c._translating || c._memoryPrefetching)) {
+        streamingFolderIds.add(fid);
+      }
+    }
   }
 
   /* Reflect the persisted collapsed/expanded choice on the sidebar every
@@ -4797,8 +4803,9 @@ function _renderFolderTabsInner(tabsEl, folders, activeFolderId, allConvs) {
 
   // Split hash: content hash (folders/counts/names) vs active-tab hash
   // When only the active tab changes, skip full DOM rebuild and just swap .active class
+  const _joinPaths = (val) => (Array.isArray(val) ? val.join('\u001f') : (val ? String(val) : ''));
   const streamKey = [...streamingFolderIds].sort().join(',');
-  const structHash = `U${uncategorizedCount}|${safeFolders.map(f=>`${f.id}|${f.name}|${f.color||''}|${JSON.stringify(f.projectPaths || f.projectPath || [])}|${JSON.stringify(f.readOnlyPaths || [])}|${lastActiveMap[f.id]||0}|${countMap[f.id]||0}`).join(',')}`;
+  const structHash = `U${uncategorizedCount}|${safeFolders.map(f=>`${f.id}|${f.name}|${f.color||''}|${_joinPaths(f.projectPaths || f.projectPath)}|${_joinPaths(f.readOnlyPaths)}|${lastActiveMap[f.id]||0}|${countMap[f.id]||0}`).join(',')}`;
   const contentHash = `${structHash}|S${streamKey}`;
   const fullHash = `${activeFolderId||''}|${contentHash}`;
   if (fullHash === _lastFolderTabsHash) return;
@@ -4904,13 +4911,17 @@ function _renderFolderTabsInner(tabsEl, folders, activeFolderId, allConvs) {
  * ═══════════════════════════════════════════════════════════════════ */
 const _CONV_WINDOW_PAGE = 50;          // rows rendered per page
 const _CONV_WINDOW_PREFETCH_PX = 600;  // append the next page this far before the sentinel is reached
-let _convVirtual = { observer: null, sentinel: null };
+let _convVirtual = { observer: null, sentinel: null, loadMoreObserver: null };
 
-/** Disconnect any active windowing observer and drop the sentinel ref. */
+/** Disconnect any active windowing/load-more observers and drop the sentinel ref. */
 function _teardownConvVirtual() {
   if (_convVirtual.observer) {
     try { _convVirtual.observer.disconnect(); } catch (_e) { /* ignore */ }
     _convVirtual.observer = null;
+  }
+  if (_convVirtual.loadMoreObserver) {
+    try { _convVirtual.loadMoreObserver.disconnect(); } catch (_e) { /* ignore */ }
+    _convVirtual.loadMoreObserver = null;
   }
   _convVirtual.sentinel = null;
 }
@@ -5109,11 +5120,17 @@ function _appendLoadMoreAffordance(listEl) {
    * click). The window sentinel pages IN-MEMORY rows; this pages the SERVER
    * once the in-memory rows run out. */
   if (typeof IntersectionObserver === 'function') {
+    if (_convVirtual.loadMoreObserver) {
+      try { _convVirtual.loadMoreObserver.disconnect(); } catch (_e) { /* ignore */ }
+      _convVirtual.loadMoreObserver = null;
+    }
     const obs = new IntersectionObserver((entries) => {
       if (!entries.some(e => e.isIntersecting)) return;
       obs.disconnect();
+      if (_convVirtual.loadMoreObserver === obs) _convVirtual.loadMoreObserver = null;
       loadMoreGlobalConvs();
     }, { root: listEl, rootMargin: '0px 0px 200px 0px' });
+    _convVirtual.loadMoreObserver = obs;
     obs.observe(btn);
   }
 }
@@ -6001,394 +6018,10 @@ function _renderConvRefChips() {
 //   the API key that served each round, and the cache-invalidation reason.
 // ═══════════════════════════════════════════════════════════════════
 
-// Known cache-break reason keys stamped by the backend
-// (packages/tofu-tasks/src/cache_tracking.detect_cache_break). The human-readable label
-// for each resolves at render time via t('finishInfo.cb.<key>') so it follows
-// the current UI language (zh/en). Membership in this Set is the "is this a
-// known flag key?" predicate used by _cacheBreakReason. server_side /
-// no_cache_reuse / prefix_mutation carry a descriptive backend value that we
-// render verbatim (translated) instead of a fixed label.
-const _CACHE_BREAK_KEYS = new Set([
-  'system_prompt', 'tools', 'model', 'message_count',
-  'server_side', 'no_cache_reuse', 'prefix_mutation',
-]);
-
-// The backend's free-form `cause_str` (server_side / no_cache_reuse value) is
-// English — translate the known fragments to Chinese so the popover reads
-// naturally. Order matters: longer / more specific phrases first.
-const _CACHE_CAUSE_PHRASES = [
-
-  ['Provider reported less prefix reuse (an upstream cache miss); captured wire-prefix hashes were identical. This is evidence about observed request fields, not proof of server causality, TTL expiry, or unobserved upstream transformations.',
-   '供应商报告前缀复用减少（上游缓存未命中）；已捕获的发送前缀哈希一致。这仅是已观测请求字段的证据，不证明服务端因果、TTL 过期或未观测的上游转换。'],
-  ['Captured routing hashes were identical (key + anthropic-beta + endpoint).',
-   '已捕获的路由哈希一致（密钥 + anthropic-beta + 端点）。'],
-  ['Possible TTL expiry (>5min gap); server cause not established',
-   '可能 TTL 过期（间隔 >5 分钟）；服务端原因未确认'],
-  ['Cache read decreased with partial prefix reuse; local fingerprints cannot establish the upstream cause.',
-   '缓存读取减少，部分前缀仍被复用；本地指纹不能确认上游原因。'],
-  ['Prefix not reused; matching local fingerprints alone cannot establish a server cause or TTL expiry.',
-   '前缀未被复用；仅凭本地指纹一致不能确认服务端原因或 TTL 过期。'],
-  // ⚠ ORDER MATTERS: longer / more-specific phrases MUST precede any phrase
-  // that is a SUBSTRING of them, otherwise the short alias matches first and
-  // leaves the remainder untranslated (e.g. the bare 'stochastic server-side
-  // cache miss' alias would eat the prefix of the full sentence). Each block
-  // below is sorted full-sentence → clause → short alias.
-  // ── CURRENT verdict wording ACTUALLY emitted today by
-  //    _detect.py:_resolve_break_cause (2026-07). These MUST stay at the TOP
-  //    of the array: several contain the word "endpoint", and the namespace
-  //    block below adds a bare ['endpoint', …] clause — a full sentence has to
-  //    match BEFORE that short alias can mangle it. The legacy "most likely …
-  //    shared cache pool" rows further down are kept only for old persisted
-  //    rounds. FULL sentences precede their shorter substrings. Guarded by
-  //    frontend/src, which DERIVES these
-  //    strings from the backend fn so any future drift turns the test red. ──
-  // ── Inline-built verdicts (detect_cache_break returns these keys DIRECTLY,
-  //    not via _resolve_break_cause, so they were previously missing from the
-  //    table and rendered as raw English on the zh UI). Fully-static prose
-  //    (no dynamic numbers) — keep the longer compaction variant FIRST. ──
-  ['zero read-back on a substantial write, but no break gate could fire because this round followed a compaction, which is structurally exempt from every break predicate. The spend is real and counted here; the CAUSE is unresolved — this round is NOT evidence of a healthy cache.',
-   '一次可观的写入零读回，但没有任何断点闸门被触发，因为本轮紧随一次压缩之后——压缩在结构上被所有断点判定豁免。这笔花费是真实的并已计入；但原因未解——本轮不能作为缓存健康的证据。'],
-  ['zero read-back on a substantial write, but no break gate could fire. The spend is real and counted here; the CAUSE is unresolved — this round is NOT evidence of a healthy cache.',
-   '一次可观的写入零读回，但没有任何断点闸门被触发。这笔花费是真实的并已计入；但原因未解——本轮不能作为缓存健康的证据。'],
-  ['mid-history cache anchor drifted past Anthropic\'s ~20-block cache lookback window behind the rolling tail — the tail could not extend the prior cache entry, so the whole prefix past the mid anchor was re-billed uncached even though the body bytes were identical. A client-side breakpoint-layout miss (the stepping-stone trail/step params), NOT a server-side or gateway fault.',
-   '历史中间的缓存锚点漂移到了 Anthropic 约 20 块缓存回看窗口之后——尾部无法延续先前的缓存条目，因此即使正文字节完全相同，中间锚点之后的整段前缀仍被按未命中重新计费。这是一次客户端断点布局失误（步进锚点的 trail/step 参数），不是服务端或网关故障。'],
-  ['The routing was also identical (key + anthropic-beta + endpoint all match last round), so this is not a client cache-namespace switch either.',
-   '本轮的路由也完全相同（key、anthropic-beta 头、endpoint 均与上一轮一致），因此也不是客户端切换了缓存命名空间。'],
-  ['The cached prefix was not reused upstream: an upstream cache miss (a per-request gateway miss or a TTL boundary).',
-   '缓存前缀未在上游被复用：一次上游缓存未命中（网关偶发的单次未命中，或 TTL 边界）。'],
-  ['The whole cached prefix was not reused upstream: an upstream cache miss (a per-request gateway miss or a TTL boundary).',
-   '整段缓存前缀未在上游被复用：一次上游缓存未命中（网关偶发的单次未命中，或 TTL 边界）。'],
-  ['Only the body past the static prefix was not read back.',
-   '仅静态前缀之后的正文未被读回。'],
-  ['an upstream cache miss (a per-request gateway miss or a TTL boundary)',
-   '一次上游缓存未命中（网关偶发的单次未命中，或 TTL 边界）'],
-  // ── Breakpoint-lost / byte-divergence / backend-history-rewrite verdicts
-  //    (client-side culprits — also emitted today, previously untranslated). ──
-  ['cache breakpoint lost between turns (a cache_control marker the client placed did not survive to the wire — e.g. dropped in the tool_result translation) — the body past the last surviving marker was re-billed uncached',
-   '缓存断点在轮次间丢失（客户端放置的某个 cache_control 标记没能送到线上——例如在 tool_result 转换中被丢掉）——最后一个存活标记之后的正文按未命中重新计费'],
-  ['provider-bound system/tools structure changed between turns — the client changed cache-key bytes in the hoisted prefix, so the cached prefix was re-billed uncached',
-   '发往模型的 system/tools 结构在轮次间发生了变化——客户端改动了被上提前缀中的缓存键字节，因此缓存前缀按未命中重新计费'],
-  ['hoisted system/tools bytes changed between turns while the lossy system fingerprint matched — a canonical-invisible change in the per-turn-injected system prefix (block reorder, wrapping flip, re-serialization, or tool-param key reorder) altered the exact bytes the gateway caches on → the cached prefix was re-billed uncached',
-   '被上提的 system/tools 段字节在轮次间发生变化，而有损的 system 指纹却仍显示一致——每轮注入的 system 前缀里发生了一个规范化不可见的改动（块重排、包裹翻转、重新序列化，或工具参数键重排），改变了网关据以缓存的确切字节 → 缓存前缀按未命中重新计费'],
-  ['wire bytes changed between turns while the lossy content fingerprint matched — a canonical-invisible change (reasoning_details rebuild, consecutive same-role merge, JSON field reorder, or an OpenAI↔Anthropic envelope/endpoint switch) altered the exact bytes the gateway caches on → the affected prefix was re-billed uncached',
-   '线上字节在轮次间发生变化，而有损的内容指纹却仍显示一致——一个规范化不可见的改动（reasoning_details 重建、相邻同角色合并、JSON 字段重排，或 OpenAI↔Anthropic 信封/endpoint 切换）改变了网关据以缓存的确切字节 → 受影响的前缀按未命中重新计费'],
-  ['backend history rewrite (reconcile / committed-dict projection) edited or deleted a cached message — the prefix was re-billed uncached',
-   '后端历史重写（reconcile / committed-dict 投影）改写或删除了一条已缓存的消息——前缀按未命中重新计费'],
-  ['the body past the last surviving marker was re-billed uncached', '最后一个存活标记之后的正文按未命中重新计费'],
-  ['altered the exact bytes the gateway caches on', '改变了网关据以缓存的确切字节'],
-  ['the affected prefix was re-billed uncached', '受影响的前缀按未命中重新计费'],
-  ['the cached prefix was re-billed uncached', '缓存前缀按未命中重新计费'],
-  ['the prefix was re-billed uncached', '前缀按未命中重新计费'],
-  // ── Cache-NAMESPACE switch (2026-07: byte-identical body, routing flipped —
-  //    upstream key / anthropic-beta / endpoint. A CLIENT-side cold-namespace
-  //    miss, NOT a server fault. See _detect.py:_resolve_break_cause. FULL
-  //    sentence first, then the flipped-attribute sub-names as clauses.) ──
-  ['same prefix bytes routed to a different cache namespace — the ',
-   '相同的前缀字节被路由到了不同的缓存命名空间——'],
-  ['changed between turns (a client-side dispatch rebind on cooldown/429, or a per-task TTL-latch flip), so the byte-identical prefix landed on a COLD gateway cache and was re-billed uncached. NOT a server-side miss.',
-   '在轮次间发生了变化（客户端在冷却/429 时重新选路，或 per-task 的 TTL 锁存翻转），于是逐字节相同的前缀落到了一个冷的网关缓存上、按未命中重新计费。这不是服务端未命中。'],
-  ['anthropic-beta header (e.g. extended-cache-ttl)', 'anthropic-beta 头（如 extended-cache-ttl）'],
-  ['upstream API key', '上游 API key'],
-  ['endpoint', 'endpoint（服务端点）'],
-  // ── Byte-identical upstream-miss verdict (2026-07: byte-identical prefix NOT
-  //    read back — see packages/tofu-tasks/src). Byte-identity
-  //    proves the miss is NOT a client prefix change THIS round; it does NOT
-  //    assert a confident cause (an ordinary gateway miss, a TTL boundary, or
-  //    shared-pool contention are all possible). Most misses in this system
-  //    are instead CLIENT-side (bytes re-serialized across turns) and are
-  //    named per-field elsewhere. FULL sentences precede clauses. ──
-  ['prefix not read back though the wire bytes were byte-identical to the previous round — so this round is NOT a client-side prefix change. The cached prefix was not reused upstream: most likely an upstream cache miss (a per-request gateway miss, a TTL boundary, or contention in this key\'s shared cache pool when several large prefixes are active at once). Only the body past the static prefix was not read back. (Most misses in this system are instead client-side and are named per-field above; this is not that class.)',
-   '前缀未被读回，尽管本轮发出的字节与上一轮逐字节相同——因此本轮不是客户端的前缀改动。缓存前缀未在上游被复用：很可能是一次上游缓存未命中（网关偶发的单次未命中、TTL 边界，或该 key 的共享缓存池在多个大前缀同时活跃时的争抢）。仅静态前缀之后的正文未被读回。（本系统里大多数未命中其实是客户端引起的，并已在上方逐字段点名；本条不属于那一类。）'],
-  ['prefix not read back though the wire bytes were byte-identical to the previous round — so this round is NOT a client-side prefix change. The whole cached prefix was not reused upstream: most likely an upstream cache miss (a per-request gateway miss, a TTL boundary, or contention in this key\'s shared cache pool when several large prefixes are active at once). (Most misses in this system are instead client-side and are named per-field above; this is not that class.)',
-   '前缀未被读回，尽管本轮发出的字节与上一轮逐字节相同——因此本轮不是客户端的前缀改动。整段缓存前缀未在上游被复用：很可能是一次上游缓存未命中（网关偶发的单次未命中、TTL 边界，或该 key 的共享缓存池在多个大前缀同时活跃时的争抢）。（本系统里大多数未命中其实是客户端引起的，并已在上方逐字段点名；本条不属于那一类。）'],
-  ['prefix not read back though the wire bytes were byte-identical to the previous round', '前缀未被读回，尽管本轮发出的字节与上一轮逐字节相同'],
-  ['most likely an upstream cache miss (a per-request gateway miss, a TTL boundary, or contention in this key\'s shared cache pool when several large prefixes are active at once)', '很可能是一次上游缓存未命中（网关偶发的单次未命中、TTL 边界，或该 key 的共享缓存池在多个大前缀同时活跃时的争抢）'],
-  ['Most misses in this system are instead client-side and are named per-field above; this is not that class.', '本系统里大多数未命中其实是客户端引起的，并已在上方逐字段点名；本条不属于那一类。'],
-  ['so this round is NOT a client-side prefix change', '因此本轮不是客户端的前缀改动'],
-  // ── Legacy byte-identical eviction verdicts (older persisted rounds said
-  //    "upstream cache eviction …"; kept so historical messages still translate). ──
-  ['upstream cache eviction — bytes were byte-identical to the previous round, so this is NOT a client change and NOT a random server failure: the cached prefix was evicted from the shared cache pool on this key before read (concurrent large prefixes on the same key LRU-evict one another; a prefix below the admission-gate threshold is not held resident). Only the body past the static prefix was not read back',
-   '上游缓存被驱逐——本轮字节与上一轮逐字节相同，因此这既不是客户端改动、也不是服务端随机失败：缓存前缀在被读回前，就被同一 key 上的共享缓存池挤出了（同一 key 上多个大前缀并发时会互相 LRU 驱逐；低于准入门槛的前缀不会被驻留保护）。仅静态前缀之后的正文未被读回'],
-  ['upstream cache eviction — bytes were byte-identical to the previous round, so this is NOT a client change and NOT a random server failure: the whole cached prefix was evicted from the shared cache pool on this key before read (concurrent large prefixes on the same key LRU-evict one another; a prefix below the admission-gate threshold is not held resident)',
-   '上游缓存被驱逐——本轮字节与上一轮逐字节相同，因此这既不是客户端改动、也不是服务端随机失败：整段缓存前缀在被读回前，就被同一 key 上的共享缓存池挤出了（同一 key 上多个大前缀并发时会互相 LRU 驱逐；低于准入门槛的前缀不会被驻留保护）'],
-  ['upstream cache eviction — bytes were byte-identical to the previous round', '上游缓存被驱逐——本轮字节与上一轮逐字节相同'],
-  ['concurrent large prefixes on the same key LRU-evict one another; a prefix below the admission-gate threshold is not held resident', '同一 key 上多个大前缀并发时会互相 LRU 驱逐；低于准入门槛的前缀不会被驻留保护'],
-  ['the cached prefix was evicted from the shared cache pool on this key before read', '缓存前缀在被读回前，就被同一 key 上的共享缓存池挤出了'],
-  // ── Legacy wire-fingerprint verdicts (older persisted rounds said
-  //    "server-side — PROVEN"; kept so historical messages still translate). ──
-  ['server-side cache miss — PROVEN: the wire bytes were byte-identical to the previous round (only the body past the static prefix was not read back)',
-   '服务端缓存未命中——已实证：本轮发出的字节与上一轮逐字节相同（仅静态前缀之后的正文未被读回）'],
-  ['server-side cache miss — PROVEN: the wire bytes were byte-identical to the previous round (whole prefix not reused)',
-   '服务端缓存未命中——已实证：本轮发出的字节与上一轮逐字节相同（整段前缀未被复用）'],
-  ['likely server-side cache miss (UNPROVEN — no wire fingerprint; body re-billed, static prefix still cached)',
-   '疑似服务端缓存未命中（未证实——无线上指纹；正文重新计费，静态前缀仍命中）'],
-  // ── TTL-latch-bypass verdict (2026-07): the stable system/tools
-  //    cache_control ttl flipped ("1h" ↔ default) between rounds — a
-  //    body rebuild lost the per-task TTL latch → different cache key →
-  //    full prefix miss. CLIENT-caused, not server-side. ──
-  ['cache TTL marker flipped between turns (the stable system/tools cache_control ttl changed, e.g. "1h" ↔ default — a body rebuild lost the per-task TTL latch and read the live global) — the whole prefix was re-billed under a new cache key',
-   '缓存 TTL 标记在轮次间翻转（稳定的 system/tools 段 cache_control 的 ttl 发生变化，如 "1h" ↔ 默认——某次请求体重建丢失了 per-task 的 TTL 锁存、改读了实时全局值）——整段前缀在新的缓存键下被重新计费'],
-  ['prefix not reused — likely server-side miss or TTL expiry (UNPROVEN — no wire fingerprint)',
-   '前缀未被复用——疑似服务端未命中或 TTL 过期（未证实——无线上指纹）'],
-  ['prefix not reused — likely server-side miss, TTL expiry, or a silent prefix byte change (UNPROVEN — no wire fingerprint)',
-   '前缀未被复用——疑似服务端未命中、TTL 过期，或前缀字节被静默改动（未证实——无线上指纹）'],
-  // clauses / short aliases (after the full sentences above)
-  ['the wire bytes were byte-identical to the previous round', '本轮发出的字节与上一轮逐字节相同'],
-  ['only the body past the static prefix was not read back', '仅静态前缀之后的正文未被读回'],
-  ['whole prefix not reused', '整段前缀未被复用'],
-  ['UNPROVEN — no wire fingerprint', '未证实——无线上指纹'],
-  ['server-side cache miss — PROVEN', '服务端缓存未命中——已实证'],
-  ['likely server-side miss or TTL expiry', '疑似服务端未命中或 TTL 过期'],
-  ['likely server-side miss, TTL expiry, or a silent prefix byte change', '疑似服务端未命中、TTL 过期，或前缀字节被静默改动'],
-  ['likely server-side cache miss', '疑似服务端缓存未命中'],
-  ['UNPROVEN', '未证实'],
-  ['PROVEN', '已实证'],
-  // The named-culprit suffix appended to prefix_mutation causes:
-  //   "… [changed: user:abc.content, tool_result(c1).tool_result]"
-  ['likely cause of the miss', '很可能就是本次未命中的原因'],
-  ['changed: ', '改动: '],
-  // ── Current cause strings (2026-06-23: stochastic server miss, verified
-  //    by identical-prompt live replay — see packages/tofu-tasks/src) ──
-  ['stochastic server-side cache miss (body re-billed; static prefix still cached) — a per-request gateway miss reproduced at <5min gaps with identical input',
-   '服务端随机性缓存未命中（正文重新计费，静态前缀仍命中）——网关偶发的单次请求未命中，相同输入在 <5 分钟内复现'],
-  ['prefix not reused — stochastic server-side cache miss or TTL expiry (prefix bytes unchanged)',
-   '前缀未被复用——服务端随机性缓存未命中或 TTL 过期（前缀字节未变）'],
-  ['prefix not reused — stochastic server-side cache miss, TTL expiry, or a silent prefix byte change',
-   '前缀未被复用——服务端随机性缓存未命中、TTL 过期，或前缀字节被静默改动'],
-  ['a per-request gateway miss reproduced at <5min gaps with identical input', '网关偶发的单次请求未命中，相同输入在 <5 分钟内复现'],
-  ['body re-billed; static prefix still cached', '正文重新计费，静态前缀仍命中'],
-  ['stochastic server-side cache miss', '服务端随机性缓存未命中'],
-  // ── TTL / gap fragments (specific gap clauses before the generic ones) ──
-  ['TTL expiry (>5min gap, prompt unchanged)', 'TTL 过期（两次调用间隔 >5 分钟，上下文未变）'],
-  ['TTL expiry', 'TTL 过期'],
-  ['>5min gap, prompt unchanged', '间隔 >5 分钟，上下文未变'],
-  ['<5min gaps with identical input', '<5 分钟、相同输入'],
-  ['<5min gap', '间隔 <5 分钟'],
-  // ── Legacy cause strings (older persisted rounds) ──
-  ['breakpoint advancement (BP4 tail marker moved; the conversation body past it was not read back) — server-side eviction unlikely (static prefix still cached)',
-   '缓存断点前移（尾部 BP4 标记移动，其后的会话正文未被读回）——服务端驱逐可能性低（静态前缀仍命中缓存）'],
-  ['prefix not reused — breakpoint advancement or server-side eviction (prefix bytes unchanged)',
-   '前缀未被复用——缓存断点前移或服务端驱逐（前缀字节未变）'],
-  ['server-side eviction unlikely (static prefix still cached)', '服务端驱逐可能性低（静态前缀仍命中缓存）'],
-  ['the conversation body past it was not read back', '其后的会话正文未被读回'],
-  ['BP4 tail marker moved', '尾部 BP4 标记移动'],
-  ['breakpoint advancement or server-side eviction', '缓存断点前移或服务端驱逐'],
-  ['prefix bytes unchanged', '前缀字节未变'],
-  ['breakpoint advancement', '缓存断点前移'],
-  ['server-side eviction', '服务端缓存被驱逐'],
-  // ── Prefix-mutation verdict. Its billing clause comes from the round's
-  //    provider usage (_policy.py:_resolve_break_cause), so token counts sit
-  //    BETWEEN these fragments. The fixed "whole body" sentence first is the
-  //    wording of rounds persisted before that change. ──
-  ['cached prefix bytes changed between turns (non-idempotent history edit) — the whole body was re-billed uncached',
-   '两轮之间缓存前缀的字节被改写（历史被非幂等编辑）——整段上下文按未命中重新计费'],
-  ['cached prefix bytes changed between turns (non-idempotent history edit) — ',
-   '两轮之间缓存前缀的字节被改写（历史被非幂等编辑）——'],
-  ['the whole prompt was re-billed uncached', '整段提示按未命中重新计费'],
-  [' tokens were still read from cache; the rest of the prompt was billed as uncached input (no cache write reported)',
-   ' 个 token 仍从缓存读取；其余提示按未缓存输入计费（未报告缓存写入）'],
-  [' tokens were still read from cache and ', ' 个 token 仍从缓存读取，'],
-  [' tokens from the last cache point before the change onward were written to cache',
-   ' 个 token（自改动前最后一个缓存点起）被写入缓存'],
-  ['cached prefix bytes changed between turns', '两轮之间缓存前缀字节被改写'],
-  ['non-idempotent history edit', '历史被非幂等编辑'],
-  ['the whole body was re-billed uncached', '整段上下文按未命中重新计费'],
-  ['a silent prefix byte change', '前缀字节被静默改动'],
-  ['silent prefix byte change', '前缀字节被静默改动'],
-  ['prefix not reused', '前缀未被复用'],
-];
-
-/** Resolve a backend cause string to the CURRENT UI language.
- *
- * The backend (packages/tofu-tasks/src/cache_tracking) emits the cause as free-form
- * ENGLISH. On an English UI we therefore return it verbatim; on a Chinese UI
- * we substring-rewrite the known English fragments to their Chinese
- * equivalents (_CACHE_CAUSE_PHRASES). The phrase map is the 'zh' side of the
- * translation — it is applied ONLY on the zh path so an English string is
- * never wrongly Sinicized. */
-function _translateCacheCause(s) {
-  let out = String(s || '');
-  // typeof-guarded: in pack mode the core bundle excludes i18n.js, so a failed
-  // pack load leaves _i18nLang undefined and a BARE read throws here — the
-  // exact ReferenceError that killed boot in production. 'zh' matches i18n.js's
-  // own default, so the guarded path is behaviour-identical when the pack is
-  // present. Enforced by packages/tofu-server/tests.
-  const lang = (typeof _i18nLang !== 'undefined' && _i18nLang) ? _i18nLang : 'zh';
-  if (lang !== 'zh') return out;  // English UI: backend string is already English
-  for (const [en, zh] of _CACHE_CAUSE_PHRASES) {
-    if (out.includes(en)) out = out.split(en).join(zh);
-  }
-  return out;
-}
-
-// SVG glyphs (no emoji — see CLAUDE.md §3.4): key icon for the API-key slot,
-// warning triangle for the cache-invalidation line.
-const _CP_KEY_SVG = '<svg class="cp-ico" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3 21 2"/><path d="m16 6 3 3"/><path d="m13 9 3 3"/></svg>';
+// Warning triangle glyph for the collapsed cache-invalidation badge.
+// The full cache-break translation table and popover breakdown live in the
+// lazy `cost-popover` bundle (ui/finish_info_rich.js).
 const _CP_WARN_SVG = '<svg class="cp-ico" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
-
-/** Render the human-readable cache-break reason for one round, or ''.
- *
- * Display-only: the backend (packages/tofu-tasks/src/cache_tracking) is the single
- * source of truth for the CAUSE. For keys that carry a descriptive value
- * (server_side / no_cache_reuse / prefix_mutation) we render that backend
- * cause VERBATIM (translated word-for-word) and do NOT prepend a fixed
- * Chinese label — a hard label like '服务端缓存失效' used to CONTRADICT a
- * cause string that says eviction is unlikely. Flag-only keys
- * (system_prompt / tools / model / message_count) keep their concrete
- * label since the backend sends no free-form text for them. */
-function _cacheBreakReason(cb) {
-  if (!cb || typeof cb !== 'object') return '';
-  const bits = [];
-  const covered = new Set();
-  for (const reason of (Array.isArray(cb.reasons) ? cb.reasons : [])) {
-    if (!reason || typeof reason !== 'object') continue;
-    const detail = typeof reason.detail === 'string' ? reason.detail : '';
-    if (!detail) continue;
-    const evidence = ['wire_verified', 'source_only', 'provider_usage', 'inferred'].includes(reason.evidence)
-      ? reason.evidence : 'inferred';
-    bits.push(escapeHtml(t('finishInfo.reasonEvidence', {
-      detail: _translateCacheCause(detail), evidence: t('finishInfo.evidence.' + evidence),
-    })));
-    covered.add(reason.code);
-  }
-  // Structured sibling fields the backend attaches next to the two
-  // parameterized verdicts below. They are INPUT to the t() templates, not
-  // standalone display lines — skipping them keeps a raw "262000" from leaking
-  // into the popover as its own bullet.
-  const _meta = new Set(['prev_read', 'read', 'gap_s', 'cold_gap_s']);
-  const _num = (v) => {
-    const n = Number(v);
-    return Number.isFinite(n) ? String(n) : '';
-  };
-  for (const k of Object.keys(cb)) {
-    const val = cb[k];
-    if (_meta.has(k) || k === 'reasons' || covered.has(k)) continue;
-    if (k === 'server_side' || k === 'no_cache_reuse' || k === 'prefix_mutation') {
-      // Render the backend's own cause string verbatim (translated). No
-      // fixed label that could contradict it.
-      if (val) bits.push(escapeHtml(_translateCacheCause(val)));
-    } else if (k === 'turn_boundary_rebill') {
-      // Parameterized i18n when the backend attached structured fields; the
-      // free-form string cause is the back-compat fallback for OLD persisted
-      // rows that carry only the plain string.
-      if (cb.prev_read !== undefined && cb.read !== undefined) {
-        bits.push(t('finishInfo.cb.turnBoundaryRebill', {
-          prev: _num(cb.prev_read), read: _num(cb.read), gap: _num(cb.gap_s),
-        }));
-      } else if (val) {
-        bits.push(escapeHtml(_translateCacheCause(val)));
-      }
-    } else if (k === 'cache_write_unsettled') {
-      if (cb.cold_gap_s !== undefined) {
-        bits.push(t('finishInfo.cb.cacheWriteUnsettled', {
-          coldGap: _num(cb.cold_gap_s), gap: _num(cb.gap_s),
-        }));
-      } else if (val) {
-        bits.push(escapeHtml(_translateCacheCause(val)));
-      }
-    } else if (k === 'codex_cache' && val && typeof val === 'object') {
-      // Provider-specific Codex responses-endpoint verdict (stamped by
-      // cache_settle via _cache_round_accounting). It is a STRUCTURED dict,
-      // not a free-form cause string, so the old "unknown dict key" path
-      // silently DROPPED it. Render a label from the status + measured drop.
-      if (val.status === 'implicit_breakpoint_fallback') {
-        const _drop = Number(val.drop_tokens) || 0;
-        bits.push(t('finishInfo.cb.codexCacheFallback', { drop: String(_drop) }));
-      } else {
-        bits.push(t('finishInfo.cb.codexCacheMiss'));
-      }
-    } else if (k === 'model' || k === 'message_count') {
-      bits.push(t('finishInfo.cbWithVal', { label: t('finishInfo.cb.' + k), val: escapeHtml(String(val)) }));
-    } else if (k === 'tools' && typeof val === 'string' && val.includes('changed:')) {
-      bits.push(`${t('finishInfo.cb.tools')}: ${escapeHtml(val.replace('changed:', '').trim())}`);
-    } else if (_CACHE_BREAK_KEYS.has(k)) {
-      bits.push(t('finishInfo.cb.' + k));
-    } else if (typeof val === 'string' && val) {
-      // Unknown/future key: show the backend value verbatim rather than
-      // fabricating a label from the raw dict key.
-      bits.push(escapeHtml(_translateCacheCause(val)));
-    }
-    // Unknown key with no descriptive value → omit (don't invent a cause).
-  }
-  return bits.join(t('finishInfo.listSep'));
-}
-
-/** Classify cache-break evidence for presentation. Concrete client mutations
- * are culprits; byte-identical proven misses are upstream/legacy eviction;
- * absent wire evidence stays unproven. Keep keys aligned with
- * _cacheBreakReason. */
-function _cacheBreakState(cb) {
-  if (!cb || typeof cb !== 'object') return '';
-  const keys = Object.keys(cb);
-  if (!keys.length) return '';
-
-  // Observed client differences / usage changes are not provider causality.
-  if (Array.isArray(cb.reasons) && cb.reasons.length) return 'unproven';
-  // A named prefix mutation, or any concrete client-side change, is OUR fault.
-  if ('prefix_mutation' in cb) return 'culprit';
-  if (keys.some(k => k === 'system_prompt' || k === 'tools'
-                  || k === 'model' || k === 'message_count')) return 'culprit';
-  // Cache-namespace switch (byte-identical body, routing flipped: upstream
-  //   key / anthropic-beta / endpoint). A CLIENT-side cold-namespace miss (a
-  //   dispatch rebind on cooldown/429, or a per-task TTL-latch flip) — NOT a
-  //   server fault. Its own state so the popover shows the actionable routing
-  //   switch instead of no badge (the backend already returns the key +
-  //   verbatim cause; this just classifies it). Keyed on the dict key, which
-  //   is stable regardless of the free-form cause wording.
-  if ('cache_namespace_switch' in cb) return 'namespace';
-  // Round-1 (new-turn) boundary re-bill (backend detect_cache_break, 2026-07):
-  //   the FIRST round of a new user turn read back far less than the previous
-  //   turn's warm cached prefix — the prefix was not reused across the turn
-  //   boundary and got re-billed. That round is invisible to the detector's
-  //   other predicates (they gate on call_count>0), so it used to show NO badge
-  //   and look benign — the user-facing half of "too optimistic". Its own state
-  //   so the popover surfaces it as a real, client-visible miss (likely a
-  //   tail-TTL window boundary; see the tail-TTL ticket). Keyed on the dict key.
-  if ('turn_boundary_rebill' in cb) return 'boundary';
-  // Codex responses-endpoint verdict: wire-proven provider behaviour
-  // (wire_append_only) — NOT our client change → 'proven' (server-side).
-  if ('codex_cache' in cb) return 'proven';
-  // Cache-write-settle race (SDK #1451) and mid-anchor-out-of-window are
-  // CLIENT-side causes (fast tool loop / breakpoint-layout params) → culprit.
-  if ('cache_write_unsettled' in cb) return 'culprit';
-  if ('cache_mid_out_of_window' in cb) return 'culprit';
-  // Indeterminate: the detector reached NO conclusion (often a compaction
-  // zero-read rebuild) — honest 'unproven', not a reassuring no-badge.
-  if ('indeterminate' in cb) return 'unproven';
-  // Otherwise inspect the server_side / no_cache_reuse cause text.
-  const txt = String(cb.server_side || cb.no_cache_reuse || '');
-  // LEGACY persisted rows: the old 'upstream cache eviction' verdict + the
-  // older 'server-side … PROVEN' wording fold into 'eviction' so history
-  // renders consistently (never the reassuring teal).
-  if (txt.includes('upstream cache eviction')
-      || (txt.includes('PROVEN') && !txt.includes('UNPROVEN'))) return 'eviction';
-  // CURRENT wire-fingerprint verdict (the DOMINANT real-traffic case): the
-  //   post-translation wire bytes were byte-identical to the previous round,
-  //   so we PROVED this miss is NOT a client-side prefix change. That is a
-  //   POSITIVE proof about our own side — it must NOT be laundered into the
-  //   apologetic 'unproven' badge (that read as a cache-miss "excuse"). Give
-  //   it its own state: an upstream non-reuse we have cleared ourselves of.
-  //   Keep this AFTER the legacy 'upstream cache eviction' check, whose text
-  //   ALSO contains "byte-identical to the previous round".
-  if (txt.includes('byte-identical to the previous round')
-      && txt.includes('NOT a client-side prefix change')) return 'upstream';
-  // Only a genuine no-wire-fingerprint fallback (non-Claude / capture failure)
-  // remains a true guess.
-  if (txt.includes('UNPROVEN')) return 'unproven';
-  // A cause we can't classify (legacy string) → treat as unproven guess.
-  return txt ? 'unproven' : '';
-}
-
-/** Extract the named culprit list from a prefix_mutation cause, or ''.
- * Backend appends "[changed: key.field, …]" — pull it out so the popover can
- * show WHICH message broke cache, front-and-center, not buried in the sentence.
- */
-function _cacheBreakCulprits(cb) {
-  if (!cb || typeof cb !== 'object') return '';
-  const txt = String(cb.prefix_mutation || cb.no_cache_reuse || cb.server_side || '');
-  const m = txt.match(/\[changed:\s*([^\]]+)\]/);
-  return m ? m[1].trim() : '';
-}
 
 /**
  * Build the inner HTML of the cost popover for one assistant message.
@@ -6875,11 +6508,14 @@ function renderFinishInfo(msg, turnId) {
       let breakHtml = "";
       const _brokenRounds = rounds.filter(rd => rd.cacheBreak);
       if (_brokenRounds.length) {
-        const _reasons = _brokenRounds
-          .map(rd => _cacheBreakReason(rd.cacheBreak)).filter(Boolean);
-        // Only assert a cause when the backend actually supplied one. If
-        // every broken round came back with an empty reason, state the
-        // round count plainly instead of inventing '未复用缓存'.
+        const _fmtReason = typeof runtimeScope._cacheBreakReason === 'function'
+          ? runtimeScope._cacheBreakReason : null;
+        const _reasons = _fmtReason
+          ? _brokenRounds.map(rd => _fmtReason(rd.cacheBreak)).filter(Boolean)
+          : [];
+        // Only assert a cause when the backend actually supplied one (and the
+        // lazy cost-popover breakdown dictionary is already loaded). Otherwise
+        // state the round count plainly and show full detail on click.
         const _tip = _reasons.length
           ? t('finishInfo.cacheBreakSummary', { n: _brokenRounds.length, reasons: _reasons.join(t('finishInfo.listSepSemi')) })
           : t('finishInfo.cacheBreakSummaryPlain', { n: _brokenRounds.length });
@@ -8528,17 +8164,133 @@ function _demandToolElapsedTicker() {
   if (typeof window !== 'undefined') ToolElapsedTicker.demand();
 }
 
+// Event delegation for ptool-truncated "show all" bars (static render path)
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('click', function(e) {
+    if (!(e.target instanceof Element)) return;
+    const trunc = e.target.closest('.ptool-truncated');
+    if (!trunc) return;
+    const body = trunc.closest('.ptool-panel-body');
+    if (!body) { trunc.remove(); return; }
+    const turnEl = trunc.closest('.message[data-turn-id]');
+    if (turnEl) {
+      const conv = getActiveConv();
+      const state = conv && runtimeScope.ConversationTurnStore
+        ?.readRuntimeState?.(conv.id);
+      const turn = state?.turnsById?.[turnEl.dataset.turnId];
+      if (turn) {
+        const allRounds = turn.projection?.toolRounds || [];
+        if (allRounds.length > 0) {
+          trunc.remove();
+          if (typeof _renderToolGroupsHTML === 'function') {
+            body.innerHTML = _renderToolGroupsHTML(allRounds, allRounds);
+          } else {
+            body.innerHTML = '';
+            for (const round of allRounds) {
+              const slot = document.createElement('div');
+              slot.setAttribute('data-prn', round.roundNum);
+              slot.innerHTML = typeof _renderUnifiedToolLine === 'function'
+                ? _renderUnifiedToolLine(round, false)
+                : `<div class="ptool-line"><span class="ptool-text">${escapeHtml(round.toolName || round.query || '')}</span></div>`;
+              body.appendChild(slot);
+            }
+          }
+          return;
+        }
+      }
+    }
+    trunc.remove();
+  });
+}
+
 /* ── Lazy thinking expand ────────────────────────────────
    Don't dump 30-100k+ chars of thinking text into the DOM
    on every render — inject it only when the user expands.
    This prevents DevTools / Elements tab from choking.      */
 /* ===== migrated source: ui/tool_rounds_rich.js ===== */
-/* Retained rich-card composition only. Delete these adapters with core dispatch migration.
- * Typed owners own markup and interaction; core owns authoritative recovery and the shared clock. */
+/* Retained rich-card composition only. Heavy presenters (checklist-card,
+ * timer-card, project-receipt, motion-card) load on demand on the first round
+ * of each family, rendering a lightweight shell synchronously and hydrating in
+ * place once the chunk resolves. Subsequent renders are synchronous. */
+const _lazyCardState = {
+  checklist: { mod: null, promise: null },
+  timer: { mod: null, promise: null },
+  project: { mod: null, promise: null },
+  motion: { mod: null, promise: null },
+};
+let _lazyCardSeq = 0;
+const _lazyCardPending = new Map();
+
+function _hydrateLazyToolCards(kind, mod) {
+  if (typeof document === 'undefined') {
+    for (const [id, entry] of _lazyCardPending) {
+      if (entry.kind === kind) _lazyCardPending.delete(id);
+    }
+    return;
+  }
+  const nodes = document.querySelectorAll(`[data-lazy-tool-kind="${kind}"]`);
+  for (const el of nodes) {
+    const id = el.getAttribute('data-lazy-tool-card');
+    const entry = id ? _lazyCardPending.get(id) : null;
+    if (!entry) continue;
+    _lazyCardPending.delete(id);
+    const html = entry.render(mod);
+    if (!html) continue;
+    const blockHost = el.closest('.conversation-block');
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    el.replaceWith(tpl.content);
+    if (blockHost && '_tofuRenderedHtml' in blockHost) {
+      delete blockHost._tofuRenderedHtml;
+    }
+  }
+  for (const [id, entry] of _lazyCardPending) {
+    if (entry.kind === kind) _lazyCardPending.delete(id);
+  }
+  if (kind === 'motion' && document.querySelector('.ptool-work-card') && typeof _wuScanSoon === 'function') {
+    _wuScanSoon();
+  }
+}
+
+function _ensureLazyCard(kind, loader) {
+  const slot = _lazyCardState[kind];
+  if (slot.mod) return Promise.resolve(slot.mod);
+  if (!slot.promise) {
+    const pending = Promise.resolve(loader()).then((mod) => {
+      slot.mod = mod;
+      _hydrateLazyToolCards(kind, mod);
+      return mod;
+    }).catch((error) => {
+      if (slot.promise === pending) slot.promise = null;
+      throw error;
+    });
+    slot.promise = pending;
+  }
+  return slot.promise;
+}
+
+function _renderLazyToolCardShell(kind, shellClass, svg, label, badgeHtml, loader, render) {
+  const slot = _lazyCardState[kind];
+  if (slot.mod) return render(slot.mod);
+  const id = String(++_lazyCardSeq);
+  _lazyCardPending.set(id, { kind, render });
+  void _ensureLazyCard(kind, loader).catch(() => undefined);
+  return `<div class="${shellClass}" data-lazy-tool-card="${id}" data-lazy-tool-kind="${kind}"><div class="ptool-line">${svg || ''}<span class="ptool-text">${escapeHtml(label || '')}</span>${badgeHtml || ''}</div></div>`;
+}
+
 const _checklistCardText = (key, fallback) => typeof t === 'function' ? t(key, fallback) : fallback;
 function _renderTodoBlock(round, svg, q, badgeHtml) {
-  return renderChecklistCard(round, svg, () => _rowRightControls(round), _checklistCardText);
+  return _renderLazyToolCardShell(
+    'checklist',
+    'ptool-todo-block',
+    svg,
+    q || round?.toolName || 'Checklist',
+    badgeHtml,
+    loadChecklistCardModule,
+    (mod) => mod.renderChecklistCard(round, svg, () => _rowRightControls(round), _checklistCardText),
+  );
 }
+
 const _timerCardPorts = Object.freeze({
   text: (key, fallback) => typeof t === 'function' ? t(key, fallback) : fallback,
   now: () => Date.now(),
@@ -8549,19 +8301,34 @@ const _timerCardPorts = Object.freeze({
   demandCountdown: () => { if (typeof _demandToolElapsedTicker === 'function') _demandToolElapsedTicker(); },
 });
 function _renderTimerWatcherBlock(round, svg) {
-  return renderTimerCard(round, _timerRecoveryPresentation(round), _rowRightControls(round), _timerCardPorts);
+  return _renderLazyToolCardShell(
+    'timer',
+    'ptool-timer-block',
+    svg,
+    round?.query || round?.toolName || 'Timer',
+    '',
+    loadTimerCardModule,
+    (mod) => mod.renderTimerCard(round, _timerRecoveryPresentation(round), _rowRightControls(round), _timerCardPorts),
+  );
 }
 function _tickTimerCountdowns() {
-  return refreshTimerCountdowns(document, _timerCardPorts);
+  const mod = _lazyCardState.timer.mod;
+  return mod ? mod.refreshTimerCountdowns(document, _timerCardPorts) : false;
 }
 function _timerWatcherToggle(el, ev) {
-  toggleTimerWatcher(el, ev, _timerCardPorts.demandCountdown);
+  const mod = _lazyCardState.timer.mod;
+  if (mod) { mod.toggleTimerWatcher(el, ev, _timerCardPorts.demandCountdown); return; }
+  void _ensureLazyCard('timer', loadTimerCardModule).then(m => m.toggleTimerWatcher(el, ev, _timerCardPorts.demandCountdown)).catch(() => undefined);
 }
 function _timerInstructionToggle(el, ev) {
-  toggleTimerInstruction(el, ev);
+  const mod = _lazyCardState.timer.mod;
+  if (mod) { mod.toggleTimerInstruction(el, ev); return; }
+  void _ensureLazyCard('timer', loadTimerCardModule).then(m => m.toggleTimerInstruction(el, ev)).catch(() => undefined);
 }
 function _timerPollToggle(el, ev) {
-  toggleTimerPoll(el, ev);
+  const mod = _lazyCardState.timer.mod;
+  if (mod) { mod.toggleTimerPoll(el, ev); return; }
+  void _ensureLazyCard('timer', loadTimerCardModule).then(m => m.toggleTimerPoll(el, ev)).catch(() => undefined);
 }
 
 /* Project receipt presentation is owned by typed modules. Delete this bridge
@@ -8575,7 +8342,15 @@ const _projectReceiptPorts = Object.freeze({
   now: () => Date.now(),
 });
 function _renderConvMetaBlock(round, svg, q, badgeHtml) {
-  return renderProjectReceipt(round, svg, badgeHtml, _projectReceiptPorts);
+  return _renderLazyToolCardShell(
+    'project',
+    'ptool-conv-meta-block',
+    svg,
+    q || round?.toolName || '',
+    badgeHtml,
+    loadProjectReceiptModule,
+    (mod) => mod.renderProjectReceipt(round, svg, badgeHtml, _projectReceiptPorts),
+  );
 }
 
 /* Multimedia receipts live in typed motion-card owners; remove this bridge
@@ -8599,32 +8374,53 @@ function _renderMotionVideoBlock(round, svg, q, badgeHtml) {
       || tn === 'patch_slides' || tn === 'restyle_slides' || tn === 'edit_slides' || tn === 'revert_slides') {
     if (typeof _cinemaDirectorController !== 'undefined') _cinemaDirectorController.scheduleRefresh();
   }
-  return renderMotionCard(round, svg, badgeHtml, _motionCardPorts);
+  return _renderLazyToolCardShell(
+    'motion',
+    'ptool-motion-block',
+    svg,
+    q || tn || 'Media',
+    badgeHtml,
+    loadMotionCardModule,
+    (mod) => mod.renderMotionCard(round, svg, badgeHtml, _motionCardPorts),
+  );
 }
 /* ===== migrated source: ui/workunit_tracker.js ===== */
-/* Explicit composition ports only. Delete with retained multimedia dispatch;
- * conversation/ui/work-unit owns rendering, requests and mounted lifecycles. */
+/* Explicit composition ports only. Work-unit tracker loads on demand when a
+ * `.ptool-work-card` actually mounts in the conversation. */
 let _workUnitCards = null;
+let _workUnitTrackerPromise = null;
 function _wuScanSoon() {
-  if (!_workUnitCards) {
-    _workUnitCards = createWorkUnitTracker({
-      document,
-      text: (key, fallback) => t(key, fallback),
-      ownerId: () => runtimeScope._currentUserId,
-      getSnapshot: id => Api.tasks.workUnitSnapshot(id),
-      humanResponse: (id, response) => Api.chat.humanResponse(id, response),
-      abort: id => Api.tasks.abort(id),
-      scenes: id => Api.motion.scenes(id),
-      regenerate: (id, scene) => Api.motion.regenScene(id, scene),
-      resolveUrl: path => resolveWorkUnitResourceUrl(path),
-      sceneFileUrl: (id, scene) => Api.motion.sceneFileUrl(id, scene),
-      openSlides: (id, page, total) => runtimeScope.openSlidesEditor?.(id, page, total),
-      prefill: message => _wuFillComposer(message),
-      notify: (title, body) => { if (typeof showToast === 'function') showToast('', title, body, 2600); },
-    });
-    retainedCompositionLifecycle.add(() => _workUnitCards?.dispose());
+  if (_workUnitCards) {
+    _workUnitCards.demand();
+    return;
   }
-  _workUnitCards.demand();
+  if (!_workUnitTrackerPromise) {
+    const pending = Promise.resolve(loadWorkUnitTrackerModule()).then(({ createWorkUnitTracker }) => {
+      if (!_workUnitCards) {
+        _workUnitCards = createWorkUnitTracker({
+          document,
+          text: (key, fallback) => t(key, fallback),
+          ownerId: () => runtimeScope._currentUserId,
+          getSnapshot: id => Api.tasks.workUnitSnapshot(id),
+          humanResponse: (id, response) => Api.chat.humanResponse(id, response),
+          abort: id => Api.tasks.abort(id),
+          scenes: id => Api.motion.scenes(id),
+          regenerate: (id, scene) => Api.motion.regenScene(id, scene),
+          resolveUrl: path => resolveWorkUnitResourceUrl(path),
+          sceneFileUrl: (id, scene) => Api.motion.sceneFileUrl(id, scene),
+          openSlides: (id, page, total) => runtimeScope.openSlidesEditor?.(id, page, total),
+          prefill: message => _wuFillComposer(message),
+          notify: (title, body) => { if (typeof showToast === 'function') showToast('', title, body, 2600); },
+        });
+        retainedCompositionLifecycle.add(() => _workUnitCards?.dispose());
+      }
+      _workUnitCards.demand();
+    }).catch((error) => {
+      if (_workUnitTrackerPromise === pending) _workUnitTrackerPromise = null;
+      throw error;
+    });
+    _workUnitTrackerPromise = pending;
+  }
 }
 function _wuFillComposer(message) {
   prefillWorkUnitComposer(document, message, () => updateSendButton());
@@ -8757,456 +8553,128 @@ function updateActiveTurn() {
   const inner = document.getElementById('chatInner');
   if (container && inner) _turnNavigation?.updateActive(container, inner);
 }
-/* ===== migrated source: ui/swarm_live_projection.js ===== */
-/* Ephemeral swarm progress projection for conversation-scoped push frames. */
+/* ===== migrated source: ui/swarm_proxy.js ===== */
+/* Demand-loaded proxy for `swarm-runtime.generated.js` (`streaming_swarm_panel.js`
+ * + `swarm_live_projection.js`, ~88 KiB raw). Non-swarm conversations pay zero
+ * download cost on startup; the first swarm tool round, dock launch, or swarm
+ * SSE frame loads the bundle once and replays/hydrates seamlessly in place. */
+const _SW_RECONCILE_FAST_MS = SWARM_RECONCILIATION_POLICY.fastMs;
+let _swarmLoaded = false;
+let _swarmLoadPromise = null;
+let _swarmPendingSeq = 0;
+const _swarmPendingPanels = new Map();
+const _swarmPendingFrames = [];
 
+function _swarmPresentationRoundKey(round, index) {
+  return String(
+    round?.toolCallId || round?._swarmKey || round?._swarmRunId || round?.taskId
+    || (round?.roundNum != null ? `rn:${round.roundNum}` : `idx:${index}`),
+  );
+}
 
-function _swarmFrameMatchesRound(ev, round) {
-  if (!round || round._swarmSnapshot?.settled || round._swarmEndTime
-      || !swarmFrameMatchesExecution(ev, round)) return false;
-  const swarmId = ev.swarmId || ev.swarm_id;
-  const roundId = swarmRoundRunId(round);
-  return !swarmId || !roundId || swarmId === roundId;
+function _hydratePendingSwarmPanels() {
+  if (typeof document === 'undefined') {
+    _swarmPendingPanels.clear();
+    return;
+  }
+  const nodes = document.querySelectorAll('[data-swarm-pending]');
+  for (const el of nodes) {
+    const id = el.getAttribute('data-swarm-pending');
+    const entry = id ? _swarmPendingPanels.get(id) : null;
+    if (!entry) continue;
+    _swarmPendingPanels.delete(id);
+    const html = runtimeScope._buildSwarmPanelHTML?.(entry.round, entry.allRounds, entry.inspectorAnchorHtml);
+    if (!html) continue;
+    const blockHost = el.closest('.conversation-block');
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    el.replaceWith(tpl.content);
+    if (blockHost && '_tofuRenderedHtml' in blockHost) {
+      delete blockHost._tofuRenderedHtml;
+    }
+  }
+  _swarmPendingPanels.clear();
+}
+
+function _ensureSwarmRuntime() {
+  if (_swarmLoaded) return Promise.resolve();
+  if (!_swarmLoadPromise) {
+    const loader = runtimeScope._loadSwarmRuntime;
+    if (typeof loader !== 'function') {
+      return Promise.reject(new Error('Swarm runtime loader is unavailable'));
+    }
+    _swarmLoadPromise = Promise.resolve(loader()).then(() => {
+      _swarmLoaded = true;
+      const queued = _swarmPendingFrames.splice(0, _swarmPendingFrames.length);
+      for (const frame of queued) {
+        if (frame.kind === 'phase') runtimeScope._handleSwarmPhase?.(frame.ev, frame.c);
+        else runtimeScope._handleSwarmAgent?.(frame.ev, frame.c);
+      }
+      _hydratePendingSwarmPanels();
+      runtimeScope._refreshSwarmDock?.();
+    }, (error) => {
+      _swarmLoadPromise = null;
+      throw error;
+    });
+  }
+  return _swarmLoadPromise;
+}
+
+function _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) {
+  if (_swarmLoaded && typeof runtimeScope._buildSwarmPanelHTML === 'function') {
+    return runtimeScope._buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml);
+  }
+  const id = String(++_swarmPendingSeq);
+  _swarmPendingPanels.set(id, { round, allRounds, inspectorAnchorHtml });
+  void _ensureSwarmRuntime().catch(() => undefined);
+  return `<div class="sw-panel sw-panel-pending" data-swarm-pending="${id}"></div>`;
+}
+
+function _recoverSwarmAgents(round, allRounds) {
+  if (_swarmLoaded && typeof runtimeScope._recoverSwarmAgents === 'function') {
+    return runtimeScope._recoverSwarmAgents(round, allRounds);
+  }
+  void _ensureSwarmRuntime().catch(() => undefined);
+  return [];
 }
 
 function _handleSwarmPhase(ev, c) {
-  const convId = c.convId, taskId = c.taskId;
-  const assistantProjection = c.assistantProjection;
-      /* Master-level swarm lifecycle: planning → spawning → wave_start → complete */
-      if (!assistantProjection.toolRounds) assistantProjection.toolRounds = [];
-      /* The push adapter has already selected the owning Turn. Post-reload,
-         target its most recent UNSETTLED swarm round
-         (no _swarmEndTime). A live event is positive evidence that panel is
-         its addressee — the persisted round lost both the live flags and
-         (usually) the _swarmRoundNum hint, so without this fallback every
-         push-mirrored event was silently dropped and the panel sat
-         "Unconfirmed" for the swarm's whole lifetime. A conversation runs
-         one swarm wave at a time and settled rounds are excluded, so a
-         finished wave can't steal a new wave's events. */
-      const _mostRecentUnsettled = (m) => {
-        const rounds = (m && m.toolRounds) || [];
-        for (let i = rounds.length - 1; i >= 0; i--) {
-          if (_swarmFrameMatchesRound(ev, rounds[i]) && (rounds[i]._swarm || rounds[i].toolName === "spawn_agents") && !rounds[i]._swarmEndTime) return rounds[i];
-        }
-        return null;
-      };
-      const _findSwarmRound = () => {
-        const rn = assistantProjection._swarmRoundNum;
-        /* When _swarmRoundNum is known, match it exactly. When it is NOT
-           known, fall back to an ACTIVE panel only — never the first
-           `_swarm` round, which could be a stale/empty (ghost) spawn round
-           and would steal this swarm's events. */
-        const inCurrent = (assistantProjection.toolRounds || []).find(
-          r => _swarmFrameMatchesRound(ev, r) && !r._swarmEndTime && r._swarm && (rn ? r.roundNum === rn : (r._swarmActive || r._asyncRunning)));
-        if (inCurrent) return inCurrent;
-        return _mostRecentUnsettled(assistantProjection);
-      };
-      if (ev.phase === "spawning" || ev.phase === "planning" || ev.phase === "spawn_more") {
-        /* Upgrade the existing tool_start round into a swarm panel */
-        const launch = swarmLaunchSelection(assistantProjection.toolRounds, ev);
-        if (launch.kind === 'ambiguous' || launch.kind === 'ended') return;
-        let sr = launch.kind === 'matched' ? launch.round : undefined;
-        const agentData = (ev.agents || []).map((a, i) => ({
-          id: a.agentId || a.id || `agent-${i}`,
-          role: a.role || "general",
-          model: a.model || "",
-          objective: a.objective || "",
-          context: a.context || "",
-          dependsOn: a.depends_on || a.dependsOn || [],
-          status: "pending",
-          phase: "waiting",
-          preview: "",
-          tools: [],
-        }));
-        if (sr) {
-          sr.query = "Agent Swarm";
-
-          sr._swarm = true;
-          if (ev.swarmId || ev.swarm_id) sr._swarmRunId = ev.swarmId || ev.swarm_id;
-          sr._swarmActive = true;
-          sr._swarmStartTime = sr._swarmStartTime || Date.now();
-          /* Backend-authoritative session key (conv-scoped). The reconciler
-             probes /api/v4/swarm/status with THIS — never a guessed task id,
-             whose alias may not exist (false-settle root cause). */
-          if (ev.swarmKey) sr._swarmKey = ev.swarmKey;
-          if (ev.phase === "spawn_more" && agentData.length) {
-            /* Append new agents from spawn_more — don't replace existing ones */
-            if (!sr._swarmAgents) sr._swarmAgents = [];
-            const existingIds = new Set(sr._swarmAgents.map(a => a.id));
-            for (const ad of agentData) {
-              if (!existingIds.has(ad.id)) sr._swarmAgents.push(ad);
-            }
-          } else if (agentData.length) {
-            sr._swarmAgents = agentData.map(ad => {
-              const existing = (sr._swarmAgents || []).find(a => a.id === ad.id);
-              return existing ? mergeSwarmAgent(ad, existing) : ad;
-            });
-          }
-        } else {
-          sr = {
-            roundNum: (assistantProjection.toolRounds.length + 1),
-            query: "Agent Swarm",
-            results: null,
-            status: "searching",
-            toolName: "spawn_agents",
-
-            // A legacy mirror may carry only conversation routing and a run ID.
-            // Leave its producer unknown until the durable launch supplies it;
-            // inventing taskId=runId prevents scoped reconciliation to that row.
-            taskId: swarmFrameExecutionTaskId(ev) || undefined,
-            attemptId: ev.attemptId || undefined,
-            _swarmRunId: ev.swarmId || ev.swarm_id || undefined,
-            _swarm: true,
-            _swarmActive: true,
-            _swarmStartTime: Date.now(),
-            _swarmKey: ev.swarmKey || undefined,
-            _swarmAgents: agentData,
-          };
-          assistantProjection.toolRounds.push(sr);
-          assistantProjection._swarmRoundNum = sr.roundNum;
-        }
-      } else if (ev.phase === "error") {
-        /* Driver-level crash (backend swarm_phase:error). This is THE error
-           transparency path: settle the panel as Failed-with-reason instead
-           of letting it drift into the Unconfirmed limbo. The terminal
-           swarm_phase:complete frame follows right behind (it carries the
-           same error field) and must not re-promote agents to a false done. */
-        const sr = _findSwarmRound();
-        if (sr) {
-          sr._swarmError = ev.error || ev.content || "Swarm driver error";
-          sr._swarmActive = false;
-          sr._asyncRunning = false;
-          if (!sr._swarmEndTime) {
-            sr._swarmEndTime = Date.now();
-            if (sr._swarmStartTime) {
-              sr._elapsed = ((sr._swarmEndTime - sr._swarmStartTime) / 1000).toFixed(1) + "s";
-            }
-          }
-          for (const a of (sr._swarmAgents || [])) {
-            if (a.status === "pending" || a.status === "running"
-                || a.status === "thinking" || !a.status) {
-              /* The driver died mid-flight: no result was ever reported for
-                 this agent — honest 'unknown' (无结果), not a fabricated done. */
-              a.status = "unknown";
-              a.phase = "unknown";
-            }
-          }
-        }
-      } else if (ev.phase === 'interrupted') {
-        const sr = _findSwarmRound();
-        if (sr) {
-
-          if (!Array.isArray(sr._swarmAgents) || !sr._swarmAgents.length) {
-            sr._swarmAgents = _recoverSwarmAgents(sr, assistantProjection.toolRounds);
-          }
-          sr._swarmActive = false;
-          sr._asyncRunning = false;
-          for (const agent of sr._swarmAgents || []) {
-            if (['pending', 'running', 'thinking'].includes(agent.status)) {
-              Object.assign(agent, mergeSwarmAgent(agent, {status: 'interrupted', phase: 'interrupted'}));
-            }
-          }
-        }
-      } else if (ev.phase === "complete") {
-        /* Swarm finished — every agent terminated. Drop the async-
-           running badge so the panel reads as truly complete.       */
-        const sr = _findSwarmRound();
-        if (sr) {
-          sr.status = "done";
-          sr._swarmActive = false;
-          sr._asyncRunning = false;
-          /* A driver error rides the terminal frame too (backend emits
-             swarm_phase:error first, then complete with the same field). */
-          if (ev.error) sr._swarmError = ev.error;
-          // Freeze the wall-clock end so _buildSwarmPanelHTML doesn't keep
-          // sliding the header timer forward via Date.now() on later re-renders.
-          sr._swarmEndTime = Date.now();
-          const elapsed = sr._swarmStartTime ? ((sr._swarmEndTime - sr._swarmStartTime) / 1000).toFixed(1) + "s" : "";
-          sr._elapsed = elapsed;
-          sr._swarmStats = {
-            totalTokens: ev.totalTokens || 0,
-            totalCostUsd: ev.totalCost || 0,
-            agentCount: ev.agentCount || 0,
-            failedCount: ev.failedCount || 0,
-          };
-          /* Update agent data from final results */
-          if (ev.agents && sr._swarmAgents) {
-            for (const ea of ev.agents) {
-              const agent = sr._swarmAgents.find(a => a.id === ea.agentId || a.id === ea.id);
-              if (agent) {
-                agent.status = ea.status === "completed" ? "done" : (ea.status || "done");
-                if (ea.model) agent.model = ea.model;
-                if (ea.preview || ea.summary) agent.preview = ea.preview || ea.summary;
-                if (ea.elapsed) agent.elapsed = ea.elapsed;
-                if (ea.tokens) agent.tokens = ea.tokens;
-              }
-            }
-          }
-          for (const a of (sr._swarmAgents || [])) {
-            /* After a driver error, an unreported agent stays 'unknown' —
-               promoting it to done would be a false green over crashed work. */
-            if (a.status === "pending" || a.status === "running") {
-              a.status = "unknown";
-              if (a.status === "unknown") a.phase = "unknown";
-            }
-            /* Advance phase in lockstep with status — otherwise an agent
-               whose per-agent events were routed elsewhere stays frozen at
-               its spawn-time phase ("waiting") and renders a "waiting" pill
-               next to a done checkmark (status/phase desync). */
-            if (a.status === "done" &&
-                (a.phase === "waiting" || a.phase === "starting" ||
-                 a.phase === "pending" || a.phase === "running" ||
-                 a.phase === "thinking" || a.phase === "tool_use" || !a.phase)) {
-              a.phase = "done";
-            }
-          }
-        }
-      }
+  if (_swarmLoaded && typeof runtimeScope._handleSwarmPhase === 'function') {
+    return runtimeScope._handleSwarmPhase(ev, c);
+  }
+  _swarmPendingFrames.push({ kind: 'phase', ev, c });
+  void _ensureSwarmRuntime().catch(() => undefined);
 }
 
 function _handleSwarmAgent(ev, c) {
-  const convId = c.convId, taskId = c.taskId;
-  const assistantProjection = c.assistantProjection;
-      /* The push adapter selects the owning Turn before invoking this reducer. */
-      let _findOwningSwarmRound = () => {
-        /* Strict ownership match: the panel must contain this agent_id.
-           Returning a panel that does NOT own the agent would silently
-           graft the agent onto the wrong panel (B11). Scan ALL `_swarm`
-           rounds, not just the first: a multi-wave turn (spawn_agents
-           called again in the same assistant turn — e.g. after a continued
-           generation) has several swarm panels, and checking only the first
-           one failed ownership for every later-wave agent. tool_call and
-           progress events have no fallback below, so they were silently
-           dropped — the panel showed agent cards but never the tool
-           timeline. */
-        const rounds = (assistantProjection.toolRounds || []).filter(r => _swarmFrameMatchesRound(ev, r) && !r._swarmEndTime);
-        const owner = rounds.find(
-          r => (r._swarmActive || r._swarm || r.toolName === 'spawn_agents')
-            && swarmRoundAgentIds(r).includes(ev.agentId)
-            && (r._swarmAgents || []).some(a => a.id === ev.agentId),
-        );
-        if (owner) return owner;
-        /* Post-reload hydration: `_swarmAgents` is live-only, so after a
-           page reload the durable spawn round has an empty roster while its
-           persisted `_swarmSnapshot` still names every agent. Rebuild the
-           missing cards from THIS round's own snapshot (never another
-           round's — that would be the B11 cross-panel graft) so live
-           tool_call/progress events reattach to real cards instead of
-           vanishing until the agent's next phase event. */
-        if (ev.agentId && typeof _recoverSwarmAgents === "function") {
-          for (const r of rounds) {
-            if (!r || !(r._swarmActive || r._swarm || r.toolName === 'spawn_agents')) continue;
-            if (!swarmRoundAgentIds(r).includes(ev.agentId)) continue;
-            const recovered = _recoverSwarmAgents(r, rounds);
-            const have = new Set((r._swarmAgents || []).map(a => a.id));
-            const missing = recovered.filter(a => a.id && !have.has(a.id));
-            if (!missing.length) continue;
-            r._swarmAgents = (r._swarmAgents || []).concat(missing);
-            return r;
-          }
-        }
-        /* Genuinely new agent (e.g. its phase event raced ahead of the
-           spawning event) — only the swarm_agent_phase handler creates new
-           agent cards. Pick the ACTIVE panel; if none is active yet (the
-           spawning event hasn't landed), fall back to the LAST `_swarm`
-           round — the most recent spawn, i.e. the one this wave belongs to.
-           NEVER the first `_swarm` round, which may be a stale/empty (ghost)
-           spawn round left over from a prior errored spawn_agents — grafting
-           onto it splits one swarm across two panels. progress / complete /
-           error events return null and become no-ops, preventing accidental
-           cross-panel writes. */
-        /* #6: terminal/phase events for an agent whose card doesn't exist yet
-           (its start/phase event raced behind this one) resolve to the ACTIVE
-           panel so the handler can CREATE the card rather than drop the event.
-           progress stays no-op (it only refines an existing card). NEVER the
-           first `_swarm` round — that may be a stale ghost spawn; prefer the
-           active panel, else the most recent spawn (this wave). */
-        if (_swarm_evtype === "swarm_agent_phase"
-            || _swarm_evtype === "swarm_agent_complete"
-            || _swarm_evtype === "swarm_agent_error") {
-          const active = rounds.find(r => r._swarm && (r._swarmActive || r._asyncRunning));
-          if (active) return active;
-          for (let i = rounds.length - 1; i >= 0; i--) {
-            if (rounds[i]._swarm) return rounds[i];
-          }
-          return null;
-        }
-        return null;
-      };
-      const _swarm_evtype = ev.type;
-      /* A live per-agent event is positive liveness evidence: resurrect the
-         panel's active flag so the pill leaves the "Unconfirmed" limbo the
-         moment the first event lands — no waiting for the 20s reconciler
-         sweep. Terminal events (complete/error) don't resurrect; the
-         swarm_phase:complete frame owns the settle. */
-      const _findOwningSwarmRoundLive = _findOwningSwarmRound;
-      _findOwningSwarmRound = () => {
-        const sr = _findOwningSwarmRoundLive();
-        if (sr && !sr._swarmEndTime && !sr._swarmActive
-            && _swarm_evtype !== "swarm_agent_complete"
-            && _swarm_evtype !== "swarm_agent_error") {
-          sr._swarmActive = true;
-        }
-        return sr;
-      };
+  if (_swarmLoaded && typeof runtimeScope._handleSwarmAgent === 'function') {
+    return runtimeScope._handleSwarmAgent(ev, c);
+  }
+  _swarmPendingFrames.push({ kind: 'agent', ev, c });
+  void _ensureSwarmRuntime().catch(() => undefined);
+}
 
-      if (_swarm_evtype === "swarm_agent_phase") {
-      /* An individual agent changed phase (starting, thinking, tool_use, done, error) */
-      const sr = _findOwningSwarmRound();
-      if (sr) {
-        if (!sr._swarmAgents) sr._swarmAgents = [];
-        let agent = sr._swarmAgents.find(a => a.id === ev.agentId);
-        if (!agent && ev.agentId) {
-          /* ID not found — check if there's an existing agent with the same
-             objective that hasn't been matched yet (stale from spawning event).
-             This happens when the spawning event uses placeholder IDs that
-             differ from the actual agent IDs assigned by the scheduler. */
-          if (ev.objective) {
-            const objNorm = ev.objective.trim().toLowerCase();
-            agent = sr._swarmAgents.find(a =>
-              a.id !== ev.agentId &&
-              !a._idConfirmed &&
-              (a.status === "pending" || a.status === "running" || a.phase === "starting" || a.phase === "queued" || !a.phase) &&
-              a.objective && (a.objective.trim().toLowerCase().startsWith(objNorm) || objNorm.startsWith(a.objective.trim().toLowerCase()))
-            );
-          }
-          if (agent) {
-            /* Re-map: update the stale placeholder ID to the real agent ID */
-            agent.id = ev.agentId;
-            agent._idConfirmed = true;
-          } else {
-            /* Genuinely new agent (e.g. from spawn_more) — add dynamically */
-            agent = { id: ev.agentId, role: ev.role || "agent", model: ev.model || "", objective: ev.objective || "",
-                      status: "running", phase: "starting", preview: "", tools: [], _idConfirmed: true };
-            sr._swarmAgents.push(agent);
-          }
-        }
-        if (agent) agent._idConfirmed = true;
-        if (agent) {
-          Object.assign(agent, mergeSwarmAgent(agent, {
-            status: ev.status, phase: ev.phase, round: ev.roundNum, waitReason: ev.waitReason,
-          }));
-          if (ev.model) agent.model = ev.model;
-          if (ev.preview || ev.summary) agent.preview = ev.preview || ev.summary;
-          if (ev.objective) agent.objective = ev.objective;
-          if (ev.error) agent.preview = errorEnvelopeMessage(ev.error) || (typeof ev.error === 'string' ? ev.error : '');
-          if (ev.elapsed) agent.elapsed = ev.elapsed;
-          if (ev.tokens) agent.tokens = ev.tokens;
-          /* Stamp a frontend-side start time on first transition to a
-           * running phase so the agent card can show a live ticking
-           * timer (the backend only sends `elapsed` on completion). */
-          if (!agent._startedAt && (agent.status === "running" || agent.status === "thinking")) {
-            agent._startedAt = Date.now();
-          }
-        }
-      }
-      } else if (_swarm_evtype === "swarm_agent_progress") {
-      /* Agent progress: tool usage, partial results, etc. */
-      const sr = _findOwningSwarmRound();
-      if (sr && sr._swarmAgents) {
-        const agent = sr._swarmAgents.find(a => a.id === ev.agentId);
-        if (agent) {
-          Object.assign(agent, mergeSwarmAgent(agent, {
-            status: ev.status || 'running', phase: ev.phase, round: ev.roundNum,
-          }));
-          if (ev.preview) agent.preview = ev.preview;
-          if (ev.toolNames) {
-            agent.phase = "tool_use";
-            if (!agent.tools) agent.tools = [];
-            for (const tn of ev.toolNames) {
-              if (!agent.tools.includes(tn)) agent.tools.push(tn);
-            }
-            agent.preview = `Using ${ev.toolNames.join(", ")}`;
-          }
-        }
-      }
-      } else if (_swarm_evtype === "swarm_agent_complete") {
-      /* Individual agent finished */
-      const sr = _findOwningSwarmRound();
-      if (sr) {
-        if (!sr._swarmAgents) sr._swarmAgents = [];
-        let agent = sr._swarmAgents.find(a => a.id === ev.agentId);
-        /* Fallback: match by objective if ID doesn't match (ID remap) */
-        if (!agent && ev.objective) {
-          const objNorm = ev.objective.trim().toLowerCase();
-          agent = sr._swarmAgents.find(a =>
-            a.objective && (a.objective.trim().toLowerCase().startsWith(objNorm) || objNorm.startsWith(a.objective.trim().toLowerCase())) &&
-            a.status !== "done" && a.status !== "failed"
-          );
-          if (agent) agent.id = ev.agentId;
-        }
-        /* #6: out-of-order SSE — `complete` arrived before any `start`/`phase`
-           event created this agent's card. Don't drop the terminal result;
-           create the card now so the agent shows its real outcome instead of
-           vanishing until the swarm_phase:complete sweep. Keyed by agentId. */
-        if (!agent && ev.agentId) {
-          agent = { id: ev.agentId, role: ev.role || "agent", model: ev.model || "",
-                    objective: ev.objective || "", status: "running", phase: "running",
-                    preview: "", tools: [], _idConfirmed: true };
-          sr._swarmAgents.push(agent);
-        }
-        if (agent) {
-          agent.status = swarmOutcomeStatus({ ...ev, status: ev.status || 'done' });
-          agent.phase = agent.status === 'failed' ? 'error' : agent.status;
-          if (ev.error) {
-            agent.error = swarmFailureReason(ev.error);
-            agent.failure = ev.error;
-          }
-          if (ev.model) agent.model = ev.model;
-          if (ev.preview || ev.summary) agent.preview = ev.preview || ev.summary;
-          if (ev.elapsed) agent.elapsed = ev.elapsed;
-          if (ev.tokens) agent.tokens = ev.tokens;
-          if (typeof ev.modifiedFiles === "number") agent.modifiedFiles = ev.modifiedFiles;
-          if (ev.error) agent.preview = errorEnvelopeMessage(ev.error) || (typeof ev.error === 'string' ? ev.error : '');
-        }
-      }
-      } else if (_swarm_evtype === "swarm_agent_error") {
-      const sr = _findOwningSwarmRound();
-      if (sr) {
-        if (!sr._swarmAgents) sr._swarmAgents = [];
-        let agent = sr._swarmAgents.find(a => a.id === ev.agentId);
-        /* #6: terminal error raced ahead of start/phase — create the card so
-           the failure is shown, not dropped. */
-        if (!agent && ev.agentId) {
-          agent = { id: ev.agentId, role: ev.role || "agent", model: ev.model || "",
-                    objective: ev.objective || "", status: "failed", phase: "error",
-                    preview: "", tools: [], _idConfirmed: true };
-          sr._swarmAgents.push(agent);
-        }
-        if (agent) {
-          agent.status = "failed";
-          agent.phase = "error";
-          agent.error = swarmFailureReason(ev.error || ev.content);
+function _swDemandReconciliation(delayMs) {
+  if (_swarmLoaded && typeof runtimeScope._swDemandReconciliation === 'function') {
+    return runtimeScope._swDemandReconciliation(delayMs);
+  }
+  void _ensureSwarmRuntime().then(() => {
+    runtimeScope._swDemandReconciliation?.(delayMs);
+  }).catch(() => undefined);
+}
 
-          agent.failure = ev.error || ev.content;
-          agent.preview = agent.error || t('swarm.phase.failed');
-        }
-      }
-      } else if (_swarm_evtype === "swarm_agent_tool_call") {
-      /* Per-tool-call timeline entry from a sub-agent.
-       * callStatus: 'running' (start) | 'done' | 'failed'
-       * Keyed by callId so the start event creates the row and the
-       * finish event updates the same row in place. */
-      const sr = _findOwningSwarmRound();
-      if (sr && sr._swarmAgents && ev.callId) {
-        const agent = sr._swarmAgents.find(a => a.id === ev.agentId);
-        if (agent) {
-          const previous = (agent._toolCalls || []).find(call => call.callId === ev.callId);
-          Object.assign(agent, mergeSwarmAgent(agent, {
-            status: ev.status || "running", phase: "tool_use", model: ev.model, round: ev.roundNum,
-            _toolCalls: [{
-              callId: ev.callId, toolName: ev.toolName || previous?.toolName || "?",
-              argsBrief: ev.argsBrief, status: ev.callStatus || "running",
-              startedAt: previous?.startedAt || Date.now(), elapsed: ev.callElapsed,
-              preview: ev.preview, error: ev.error,
-              previewTruncated: ev.previewTruncated, previewFullChars: ev.previewFullChars,
-              errorTruncated: ev.errorTruncated, errorFullChars: ev.errorFullChars,
-            }],
-          }));
-        }
-      }
-      }  /* end inner _swarm_evtype dispatch */
+function _swarmToggleClass(el, selector, cls) {
+  if (_swarmLoaded && typeof runtimeScope._swarmToggleClass === 'function') {
+    return runtimeScope._swarmToggleClass(el, selector, cls);
+  }
+  void _ensureSwarmRuntime().then(() => {
+    runtimeScope._swarmToggleClass?.(el, selector, cls);
+  }).catch(() => undefined);
+}
 
+async function _swarmCopyAgentId(el, evt) {
+  await _ensureSwarmRuntime();
+  return runtimeScope._swarmCopyAgentId?.(el, evt);
 }
 /* ===== migrated source: ui/send_button.js ===== */
 /* Composer send/stop control derived from authoritative turn state. */
@@ -9714,231 +9182,37 @@ runtimeScope._vlmParseEntry = async function (...args) {
   await _ensureUploadRuntime();
   return runtimeScope._vlmParseEntry?.(...args);
 };
-/* ===== migrated source: upload_preview.js ===== */
-/* ════════════════════════════════════
-   upload_preview.js — attachment preview modals
-   Extracted from upload.js (2026-07). The preview/modal DOM layer:
-   previewPendingImage/PdfText, openImagePreview,
-   openTextPreview, closePreview + the truncation-bar click delegation.
-   (The per-tool-row "model view" button + its delegations were removed on
-   2026-07-28 per owner directive — the round-scoped debug panel covers it.)
-   Plain window-scope concatenation (NOT an
-   IIFE) — called at runtime from action handlers, the composer, and typed
-   ConversationSurface adapters;
-   load order is free (before main.js). Uses global escapeHtml / getActiveConv /
-   getToolRoundsFromMsg / _getToolDisplay / _renderToolGroupsHTML / Icon.
-   ════════════════════════════════════ */
 
-// ══════════════════════════════════════════════════════
-//  Preview functions
-// ══════════════════════════════════════════════════════
-function previewPendingImage(i) {
-  const img = pendingImages[i];
-  if (!img || !img.preview) return;
-  openImagePreview(img.preview);
+async function previewPendingImage(i) {
+  await _ensureUploadRuntime();
+  return runtimeScope.previewPendingImage?.(i);
 }
-// Preview text stays server-side after the unified attachment ingest; fetch
-// the parsed chunks on demand instead of relying on a client-side copy.
-const _PREVIEW_TEXT_CAP = 200000;
+
 async function previewPendingPdfText(i) {
-  const pdf = pendingPdfTexts[i];
-  if (!pdf) return;
-  const _t = (typeof t === "function") ? t : (k, d) => d;
-  // An archive chip has no extracted-text body to preview — its value is the
-  // on-disk tree. Open the project browser at the extracted folder instead.
-  if (pdf._archive) {
-    if (pdf._path) {
-      try {
-        if (typeof runtimeScope.browseDirectory !== 'function'
-            && typeof window !== 'undefined'
-            && typeof window.TofuModules?.prepareFeature === 'function') {
-          await window.TofuModules.prepareFeature('openProjectModal');
-        }
-        if (typeof runtimeScope.openProjectModal === 'function') {
-          runtimeScope.openProjectModal();
-        }
-        if (typeof runtimeScope.browseDirectory === 'function') {
-          runtimeScope.browseDirectory(pdf._path);
-        }
-      } catch (_e) { /* best-effort */ }
-    }
-    return;
-  }
-  const sizeStr =
-    pdf.textLength >= 1024
-      ? `${(pdf.textLength / 1024).toFixed(1)}KB`
-      : `${pdf.textLength} chars`;
-  const title = `📄 ${pdf.name}`;
-  const meta = `${pdf.pages} pages · ${sizeStr}`;
-  let text = pdf.text || "";
-  if (String(text).trim() || !pdf.attachmentId ||
-      !(typeof Api !== "undefined" && Api.knowledge && Api.knowledge.content)) {
-    openTextPreview(title, meta, text);
-    return;
-  }
-  openTextPreview(title, meta, _t("knowledge.contentLoading", "Loading…"));
-  try {
-    const data = await Api.knowledge.content(pdf.attachmentId, 0, 200);
-    const chunks = (data && data.chunks) || [];
-    text = chunks
-      .map((c) => {
-        const section = String((c && c.section) || "").trim();
-        const content = String((c && c.content) || "");
-        return section ? `[${section}]\n${content}` : content;
-      })
-      .filter((part) => part.trim())
-      .join("\n\n");
-    if (text.length > _PREVIEW_TEXT_CAP)
-      text = `${text.slice(0, _PREVIEW_TEXT_CAP)}\n[preview truncated]`;
-  } catch (e) {
-    console.warn("[Preview] content fetch failed:", e && e.message);
-    text = "";
-  }
-  openTextPreview(title, meta, text);
+  await _ensureUploadRuntime();
+  return runtimeScope.previewPendingPdfText?.(i);
 }
 
-/* The overlay is a viewer, not a poster. Fitting the whole bitmap into the
- * viewport made a tall page render SMALLER than the same image in the message
- * body, so "enlarge" read as a zoom-out and there was no way back to 1:1. Two
- * explicit modes now exist:
- *   natural — as wide as the viewport allows, never upscaled above 1:1; a
- *             taller-than-viewport bitmap scrolls instead of shrinking.
- *   whole   — the entire bitmap inside the viewport, for an overview.
- * Click/Enter toggles between them, so the clicked image is always at least
- * as large as the inline render and 1:1 is always reachable. */
-function _previewImageViewport() {
-  return {
-    width: Math.max(120, Math.round((window.innerWidth || 1200) * 0.92)),
-    height: Math.max(120, Math.round((window.innerHeight || 900) * 0.86)),
-  };
-}
-function _previewImageResize(image, scale) {
-  image.style.width = `${Math.round((image.naturalWidth || 0) * scale)}px`;
-  image.style.height = `${Math.round((image.naturalHeight || 0) * scale)}px`;
-}
-function _previewImageNatural(image) {
-  const naturalWidth = image.naturalWidth || 0;
-  if (!naturalWidth || !(image.naturalHeight || 0)) return;
-  const viewport = _previewImageViewport();
-  _previewImageResize(image, Math.min(1, viewport.width / naturalWidth));
-  image.classList.remove("preview-image--whole");
-}
-function _previewImageWhole(image) {
-  const naturalWidth = image.naturalWidth || 0;
-  const naturalHeight = image.naturalHeight || 0;
-  if (!naturalWidth || !naturalHeight) return;
-  const viewport = _previewImageViewport();
-  _previewImageResize(image, Math.min(
-    1, viewport.width / naturalWidth, viewport.height / naturalHeight,
-  ));
-  image.classList.add("preview-image--whole");
-}
-function togglePreviewImageZoom(image) {
-  if (image.classList.contains("preview-image--whole")) _previewImageNatural(image);
-  else _previewImageWhole(image);
-}
 function openImagePreview(src) {
   if (!src) return;
-  const body = document.getElementById("previewBody");
-  const modal = document.getElementById("previewModal");
-  if (!body || !modal) return;
-  /* Reuse the close button across opens. Rebuilding it would remove the
-   * currently focused node, and the browser's focus fixup then lands on the
-   * now-focusable preview image instead of on the close control. */
-  let close = body.querySelector(".preview-close-btn");
-  if (!close) {
-    close = document.createElement("button");
-    close.type = "button";
-    close.className = "preview-close-btn";
-    close.dataset.tofuAction = "closePreview()";
-    close.setAttribute("aria-label", typeof t === 'function' ? t('common.close') : 'Close');
-    close.textContent = "✕";
+  if (_uploadLoaded && typeof runtimeScope.openImagePreview === 'function') {
+    return runtimeScope.openImagePreview(src);
   }
-  const image = document.createElement("img");
-  image.src = String(src);
-  image.alt = "Preview";
-  image.className = "preview-image";
-  image.tabIndex = 0;
-  image.setAttribute("role", "button");
-  image.title = typeof t === 'function' ? t('markdown.previewImage') : 'Enlarge image';
-  _previewImageNatural(image);
-  image.addEventListener("load", () => {
-    if (image.isConnected && !image.classList.contains("preview-image--whole")) {
-      _previewImageNatural(image);
-    }
-  }, { once: true });
-  image.addEventListener("click", () => togglePreviewImageZoom(image));
-  image.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter" && event.key !== " ") return;
-    event.preventDefault();
-    togglePreviewImageZoom(image);
-  });
-  for (const child of Array.from(body.children)) {
-    if (child !== close) child.remove();
-  }
-  if (close.parentElement !== body) body.prepend(close);
-  body.append(image);
-  showAttachmentPreview(document, typeof t === 'function' ? t('markdown.previewTitle') : 'Attachment preview');
-}
-function openTextPreview(title, meta, text) {
-  // Last-line-of-defence: an empty / whitespace-only body would render an
-  //   empty <pre>, collapsing the flex panel to just its header — the "single
-  //   bar" popup bug. ANY caller passing empty text (e.g. an inject row whose
-  //   previews resolved to "") must still show a visible, localized note so the
-  //   modal never degenerates. Row-agnostic on purpose.
-  const _t = (typeof t === "function") ? t : (k, d) => d;
-  const body = (text != null && String(text).trim())
-    ? escapeHtml(text)
-    : `<span class="preview-text-empty">${escapeHtml(_t("tool.noContent", "No content returned."))}</span>`;
-  document.getElementById("previewBody").innerHTML =
-    `<button class="preview-close-btn" data-tofu-action="closePreview()" aria-label="Close">✕</button><div class="preview-text-panel"><div class="preview-text-header"><span class="preview-text-title">${escapeHtml(title)}</span><span class="preview-text-meta">${escapeHtml(meta)}</span></div><pre class="preview-text-body">${body}</pre></div>`;
-  showAttachmentPreview(document, typeof t === 'function' ? t('markdown.previewTitle') : 'Attachment preview');
-}
-function closePreview() {
-  closeAttachmentPreview(document);
+  void _ensureUploadRuntime().then(() => runtimeScope.openImagePreview?.(src));
 }
 
-// Event delegation for ptool-truncated "show all" bars (static render path)
-document.addEventListener('click', function(e) {
-  if (!(e.target instanceof Element)) return;
-  const trunc = e.target.closest('.ptool-truncated');
-  if (!trunc) return;
-  const body = trunc.closest('.ptool-panel-body');
-  if (!body) { trunc.remove(); return; }
-  // Resolve the owning Turn by its stable contract identity.
-  const turnEl = trunc.closest('.message[data-turn-id]');
-  if (turnEl) {
-    const conv = getActiveConv();
-    const state = conv && runtimeScope.ConversationTurnStore
-      ?.readRuntimeState?.(conv.id);
-    const turn = state?.turnsById?.[turnEl.dataset.turnId];
-    if (turn) {
-      const allRounds = turn.projection?.toolRounds || [];
-      if (allRounds.length > 0) {
-        trunc.remove();
-        /* Render the full grouped structure (parallel-batch .ptool-turn
-         * containers) in one shot via the shared helper so the expanded
-         * view matches the streaming/static layout exactly. */
-        if (typeof _renderToolGroupsHTML === 'function') {
-          body.innerHTML = _renderToolGroupsHTML(allRounds, allRounds);
-        } else {
-          body.innerHTML = '';
-          for (const round of allRounds) {
-            const slot = document.createElement('div');
-            slot.setAttribute('data-prn', round.roundNum);
-            slot.innerHTML = typeof _renderUnifiedToolLine === 'function'
-              ? _renderUnifiedToolLine(round, false)
-              : `<div class="ptool-line"><span class="ptool-text">${escapeHtml(round.toolName || round.query || '')}</span></div>`;
-            body.appendChild(slot);
-          }
-        }
-        return;
-      }
-    }
+function openTextPreview(title, meta, text) {
+  if (_uploadLoaded && typeof runtimeScope.openTextPreview === 'function') {
+    return runtimeScope.openTextPreview(title, meta, text);
   }
-  // Fallback: just remove the truncation bar
-  trunc.remove();
-});
+  void _ensureUploadRuntime().then(() => runtimeScope.openTextPreview?.(title, meta, text));
+}
+
+function closePreview() {
+  if (_uploadLoaded && typeof runtimeScope.closePreview === 'function') {
+    return runtimeScope.closePreview();
+  }
+}
 /* ===== migrated source: voice.js ===== */
 /* Voice boot/action bridge. Behavior and disposal live in features/voice-input.
  * Delete this section when retained boot/action composition migrates. */
@@ -10795,7 +10069,7 @@ async function _editNativeTurn(conv, turnId) {
       || projection.pdfTexts?.length || projection.attachments?.length,
   );
   if (typeof openTurnInlineEditor === 'function') {
-    const session = openTurnInlineEditor({
+    const session = await openTurnInlineEditor({
       conversationId: conv.id,
       turnId,
       text: currentText,
@@ -19197,6 +18471,7 @@ let backgroundConversationActivity = new Map();
 
   runtimeScope.updateBackgroundActivity = updateBackgroundActivity;
   runtimeScope.backgroundActivitySwarms = () => _last.swarms || [];
+  runtimeScope._refreshSwarmDock = _updateDock;
 
   // Render/mount only: commits and the rail track pass never start reads.
   runtimeScope.renderBackgroundAgents = _updateDock;
@@ -19249,499 +18524,51 @@ let backgroundConversationActivity = new Map();
     }
   }
 })();
-/* ===== migrated source: presence.js ===== */
-/* Narrow retained adapter for the typed conversation-first project surface.
- * Delete with retained project/catalog navigation; no presentation state here. */
-(function wireProjectProjectionBar() {
-  if (runtimeScope.__presenceWired) return;
-  runtimeScope.__presenceWired = true;
-  function norm(value) { return String(value || '').replace(/[/\\]+$/, ''); }
-  function projectPath() {
-    try {
-      var conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
-      var path = conv
-        ? (typeof _getConvProjectPath === 'function'
-          ? _getConvProjectPath(conv) : conv.projectPath)
-        : '';
-      if (!path && typeof projectState !== 'undefined' && projectState?.active) {
-        path = projectState.path || '';
-      }
-      return norm(path);
-    } catch (_error) { return ''; }
-  }
+/* ===== migrated source: presence_proxy.js ===== */
+/* Thin startup proxy for the lazy `presence` runtime bundle (`presence.js` +
+ * project-coordination-surface, global-router, router-watchdog,
+ * coordinator-conversation-group). Keeps ~114 KiB of coordination/router UI
+ * out of the critical startup bundle while hydrating immediately on first
+ * presence refresh or coordination interaction. */
+let _presenceRuntimePromise = null;
 
-  function sidebarFolder() {
-    return typeof getFolders === 'function' && typeof getActiveFolderId === 'function'
-      ? getFolders().find(function (item) { return item.id === getActiveFolderId(); }) : null;
-  }
-  function sidebarPath() {
-    var folder = sidebarFolder();
-    if (folder) return norm(folder.projectPaths?.[0] || folder.projectPath || '');
-    // The uncategorized view lists only chats outside every folder: an open
-    // chat filed in a project folder must not claim the slot of its card.
-    var conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
-    var filed = !!conv?.folderId && typeof getFolders === 'function'
-      && getFolders().some(function (item) { return item.id === conv.folderId; });
-    return filed ? '' : projectPath();
-  }
-  function scope(sidebarOnly) {
-    var resolvePath = sidebarOnly ? sidebarPath : projectPath;
-    var root = resolvePath();
-    // The router home and the Watchdog location are not projects: the main
-    // coordinator's card stands in that slot instead of a project Coordinator row.
-    if (sidebarOnly && isRouterManaged(root)) return null;
-    return projectScope(root, resolvePath, sidebarOnly);
-  }
-  function projectScope(root, resolvePath, sidebarOnly) {
-    var conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
-    if (root !== projectPath()) conv = null;
-    var api = typeof Api !== 'undefined' ? Api.project : null;
-    if (!root || !api) return null;
-    // Every surface reads through one join: identical reads in one task share a request.
-    // While subscribed to project push invalidations at the same epoch, non-Coordinator
-    // conversation switches inside the same project reuse settled project-level facts
-    // without repeating coordination/reports/progress requests on every click.
-    function sharedRead(endpoint, args, signal) {
-      if (signal && signal.aborted) return Promise.reject(signal.reason);
-      var leader = typeof surface !== 'undefined' && surface ? surface.coordinatorId() : '';
-      var openingCoordinator = !sidebarOnly && !!conv?.id && !!leader && conv.id === leader;
-      var cacheable = projectReadOwnerWired && !!EPOCH_CACHEABLE[endpoint];
-      var cacheKey = cacheable ? JSON.stringify([projectReadEpoch, endpoint].concat(args)) : '';
-      if (cacheable && !openingCoordinator && epochReadCache.has(cacheKey)) {
-        return Promise.resolve(epochReadCache.get(cacheKey));
-      }
-      var epoch = projectReadEpoch;
-      var flight = joinRead([epoch, endpoint].concat(args), signal, function (shared) {
-        return api[endpoint].apply(api, args.concat([shared]));
-      }, projectReadRecovery);
-      if (!cacheable) return flight;
-      return flight.then(function (value) {
-        if (epoch === projectReadEpoch && projectReadOwnerWired) epochReadCache.set(cacheKey, value);
-        return value;
+function _ensurePresenceRuntime() {
+  if (runtimeScope.__presenceWired) return Promise.resolve();
+  if (!_presenceRuntimePromise) {
+    const loader = runtimeScope._loadPresenceRuntime;
+    if (typeof loader !== 'function') return Promise.resolve();
+    _presenceRuntimePromise = Promise.resolve()
+      .then(() => loader())
+      .catch((error) => {
+        _presenceRuntimePromise = null;
+        console.warn('[presence] lazy runtime load failed:', error);
       });
-    }
-    return {
-          path: root, currentConversationId: conv?.id || '', currentPath: resolvePath,
-
-          currentConversation: function () { return root === projectPath() ? (getActiveConv()?.id || '') : ''; },
-          conversations: function () {
-            return conversations.filter(function (item) {
-              return !item._localOnly && !item.archived && !item.readOnly
-                && norm(typeof _getConvProjectPath === 'function' ? _getConvProjectPath(item) : item.projectPath) === root;
-            }).map(function (item) { return { id: item.id, title: item.title || item.id,
-              turnCount: item._serverTurnCount ?? runtimeScope.ConversationTurnRead?.ordered?.(item)?.length ?? null,
-              coordinatorId: item._coordinatorSource || null }; });
-          },
-          subscribe: function (refresh) {
-            wireProjectReadOwner();
-            projectReadListeners.add(refresh);
-            return function () { projectReadListeners.delete(refresh); };
-          },
-          binding: function (path, signal) { return sharedRead('coordination', [path], signal); },
-          followUp: { read: api.projectFollowUp, change: api.changeProjectFollowUp },
-
-          workerConversations: function (path, cursor, signal) { return sharedRead('workerConversations', [path, cursor], signal); },
-          dispatch: {
-            recipients: function () {
-              return conversations.filter(function (item) {
-                return !item._localOnly && !item.archived && !item.readOnly && item.id !== conv?.id
-                  && norm(typeof _getConvProjectPath === 'function' ? _getConvProjectPath(item) : item.projectPath) === root;
-              }).map(function (item) { return { id: item.id, title: item.title || item.id }; });
-            },
-            humanTurns: function () {
-              // Coordinator settings open the workspace from the sidebar, where no conversation of
-              // this project may be open: there is then no human Turn to cite, and the store refuses no id.
-              if (!conv?.id) return [];
-              var state = runtimeScope.ConversationTurnStore?.readRuntimeState?.(conv.id);
-              return entityRecordValues(state?.turnsById || {}).filter(function (turn) {
-                return turn?.actor === 'human' && turn.projectionRevision > 0;
-              }).map(function (turn) {
-                return { actor: 'human', turnId: turn.turnId, projectionRevision: turn.projectionRevision,
-                  promptPreview: typeof turn.projection?.content === 'string' ? turn.projection.content.slice(0, 120) : '' };
-              });
-            },
-            commandId: function () { return api.newAssignmentCommandId(); },
-            list: function (path, commandId, options, signal) { return sharedRead('coordinationAssignments', [path, commandId, options], signal); },
-            grant: function (request, commandId) { return api.grantAssignment(request, commandId); },
-            dispatch: function (request) { return api.dispatchAssignment(request); },
-            revoke: function (request) { return api.revokeAssignment(request); },
-            review: function (request) { return api.reviewAssignment(request); },
-
-            publish: function (request) { return api.publishAssignment(request); },
-          },
-
-          scopeChanges: {
-            list: async function (path) { return (await api.coordinationScopeChanges(path)).scopeChanges; },
-            apply: function (body, key) { return api.applyScopeChange(body, key); },
-            retry: function (body, key) { return api.retryScopeChange(body, key); },
-          },
-          responsibilities: {
-            list: async function (path) { return (await api.coordinationResponsibilities(path)).responsibilities; },
-            create: function (body, key) { return api.createResponsibility(body, key); },
-            pause: function (body, key) { return api.pauseResponsibility(body, key); },
-            cancel: function (body, key) { return api.cancelResponsibility(body, key); },
-            reconcile: function (body, key) { return api.reconcileResponsibility(body, key); },
-          },
-          sharedFiles: {
-            list: function (path, cursor) { return api.coordinationSharedFiles(path, cursor); },
-            read: function (_path, body) { return api.readSharedFile(body, api.newAssignmentCommandId()); },
-
-            register: function (body, key) { return api.registerSharedFile(body, key); },
-            refresh: function (body, key) { return api.refreshSharedFile(body, key); },
-          },
-          memory: isRouterWatchdog(root) ? undefined : {
-            read: function (path, signal) { return api.projectMemory(path, signal); },
-            mutate: function (body) { return api.mutateProjectMemory(body); },
-            sync: function (path, conversationId) { return api.syncProjectMemory(path, conversationId); },
-            exportBundle: function (path) { return api.exportProjectMemory(path); },
-            importBundle: function (path, bundle) { return api.importProjectMemory(path, bundle); },
-          },
-
-          reports: {
-            read: function (path, signal) { return sharedRead('coordinatorReports', [path], signal); },
-            markRead: function (body) { return Promise.resolve(api.markCoordinatorReportRead(body)).then(function (r) { resetProjectReadEpoch(false); return r; }); },
-          },
-          budget: {
-            read: function (path, signal) { return sharedRead('coordinatorBudget', [path], signal); },
-          },
-          // The router home's control lives in the main coordinator's header instead;
-          // the Watchdog never delegates, so it has no Worker model and no task board.
-          workerModel: sidebarOnly || isRouterManaged(root) ? undefined : routerWorkerModelPorts,
-          resourceCharter: sidebarOnly || isRouterManaged(root) ? undefined : routerResourceCharterPorts,
-          progress: isRouterWatchdog(root) ? undefined : {
-            read: function (path, signal) { return sharedRead('coordinatorProgress', [path], signal); },
-          },
-          // The task board expands each task to its reports and files (Lead deliverables).
-          deliverables: isRouterWatchdog(root) ? undefined : {
-            read: function (id, path, query, signal) { return api.leadDeliverables(id, path, query, signal); },
-            subscribe: function (changed) {
-              pushSubscribe('project', '*', changed);
-              var stopReconnect = typeof pushOnReconnect === 'function' ? pushOnReconnect(function () { changed({}); }) : null;
-              return function () { pushUnsubscribe('project', '*', changed); stopReconnect?.(); };
-            },
-          },
-          messages: function (path, id, beforeId) { return api.coordinationMessages(path, id, beforeId); },
-          board: function (path, signal) { return sharedRead('board', [path], signal); },
-          bind: function (path, id, revision) { return Promise.resolve(api.bindCoordinator(path, id, revision)).then(function (r) { resetProjectReadEpoch(false); return r; }); },
-
-          create: function (path, revision) {
-            var folderId = typeof getActiveFolderId === 'function' ? getActiveFolderId() : '';
-            return Promise.resolve(api.createCoordinator(path, folderId, revision)).then(function (r) { resetProjectReadEpoch(false); return r; });
-          },
-          navigate: function (id) { if (typeof loadConversation === 'function') loadConversation(id); },
-
-          diagnose: function (id) {
-            var prepared = _projectConversationNavigation.prepareDraft(
-              t('projectCoordination.diagnosePrompt', { id: id, path: root }), {
-                hasDraft: _hasProjectComposerDraft,
-                startDraft: function () { newChat(); _saveConvProjectPath(root, [], [root]); },
-                writeText: function (text) {
-                  var input = document.getElementById('userInput');
-                  input.value = text;
-                  input.dispatchEvent(new Event('input', { bubbles: true }));
-                  input.focus();
-                },
-              });
-            if (!prepared) showToast(t('projectCoordination.diagnoseDraftConflict'), 'warning');
-          },
-          openEvidence: function () { runtimeScope.openProjectBrain?.({ tab: 'integration' }); },
-
-    };
   }
-  // A conversation is the Global Router when its project is the router home
-  // the Global Router owner last read; the binding there is the identity.
-  function isRouterHome(path) {
-    var home = globalRouter.home();
-    return !!home && norm(home) === norm(path);
-  }
-  function isRouterWatchdog(path) {
-    var location = routerWatchdog.location();
-    return !!location && norm(location) === norm(path);
-  }
-  function isRouterManaged(path) { return isRouterHome(path) || isRouterWatchdog(path); }
-  // Worker model choices are the composer model picker's catalog and policy.
-  var routerWorkerModelPorts = {
-    read: function (path, signal) { return Api.project.routerWorkerModel(path, signal); },
-    write: function (path, model) { return Api.project.setRouterWorkerModel(path, model); },
-    catalog: {
-      models: function () { return (typeof _registeredModels !== 'undefined' && _registeredModels) || []; },
-      visible: function (model) {
-        if (typeof _hiddenModels !== 'undefined' && _hiddenModels.has(model.model_id)) return false;
-        return typeof runtimeScope.isChatModel !== 'function' || runtimeScope.isChatModel(model);
-      },
-      compare: function (left, right) {
-        return typeof _compareModelsByDisplayName === 'function' ? _compareModelsByDisplayName(left, right) : 0;
-      },
-      label: function (id) { return typeof _modelShortName === 'function' ? _modelShortName(id) : id; },
-    },
+  return _presenceRuntimePromise;
+}
+
+if (!runtimeScope.__presenceWired) {
+  runtimeScope.isCoordinatorConversation = () => false;
+  runtimeScope.routerConversationIds = () => [];
+  runtimeScope.presenceRefresh = () => {
+    void _ensurePresenceRuntime();
   };
-  var routerResourceCharterPorts = (typeof Api !== 'undefined' && typeof Api.project?.resourceCharter === 'function' && typeof Api.project?.saveResourceCharter === 'function')
-    ? {
-        read: function (path, signal) { return Api.project.resourceCharter(path, signal); },
-        write: function (payload) { return Api.project.saveResourceCharter(payload); },
-      }
-    : undefined;
-  var host = document.getElementById('presenceStrip');
-  var list = document.getElementById('convList');
-  if (!host || !list) return;
-  var joinRead = createSameTaskReadJoin();
-  var EPOCH_CACHEABLE = { coordination: true, coordinatorReports: true, coordinatorProgress: true };
-  var epochReadCache = new Map();
-  var projectReadEpoch = 0;
-  var projectReadRecovery = false;
-  var projectReadListeners = new Set();
-  var projectReadOwnerWired = false;
-  var projectReadPushHandler = null;
-  var stopProjectReadPush = null, stopProjectReadReconnect = null;
-  function resetProjectReadEpoch(recovery) {
-    projectReadEpoch++;
-    projectReadRecovery = !!recovery;
-    epochReadCache.clear();
-    joinRead.beginEpoch();
-  }
-  function wireProjectReadOwner() {
-    if (projectReadOwnerWired) return;
-    projectReadOwnerWired = true;
-    projectReadPushHandler = function (frame) {
-      // A frame is newer than every read it precedes; do not let a read from
-      // before the frame satisfy one started after it.
-      resetProjectReadEpoch(false);
-      for (var listener of Array.from(projectReadListeners)) listener('frame');
-    };
-    var subscribed = pushSubscribe('project', '*', projectReadPushHandler);
-    stopProjectReadPush = typeof subscribed === 'function' ? subscribed : function () {
-      if (typeof pushUnsubscribe === 'function' && projectReadPushHandler) {
-        pushUnsubscribe('project', '*', projectReadPushHandler);
-      }
-      projectReadPushHandler = null;
-    };
-    stopProjectReadReconnect = typeof pushOnReconnect === 'function' ? pushOnReconnect(function () {
-      // One connection generation for both surfaces: stale joined reads are
-      // retired here, before either surface's synchronous reconnect refresh.
-      resetProjectReadEpoch(true);
-      for (var listener of Array.from(projectReadListeners)) listener('reconnect');
-    }) : null;
-  }
-  var sidebar = document.createElement('div');
-  sidebar.id = 'projectCoordinatorEntry';
-  var column = document.createElement('div');
-  column.className = 'coordination-conversation-column';
-  list.before(column);
-  column.append(sidebar, list);
-  host.hidden = false;
-  function createSurface(sidebarOnly) {
-    return createProjectCoordinationSurface({
-    sidebar: sidebarOnly ? sidebar : document.createElement('div'),
-    canvas: sidebarOnly ? document.createElement('div') : host,
-    mode: sidebarOnly ? 'sidebar' : 'canvas',
-    scope: function () { return scope(sidebarOnly); }, sidebarPath: sidebarPath,
-    // A selected folder that names no directory has no project to bind yet;
-    // its Coordinator row opens that folder's settings, where one is added.
-    folderSetup: sidebarOnly ? function () {
-      var folder = sidebarFolder();
-      if (!folder || sidebarPath()) return null;
-      return function () { if (typeof _promptRenameFolder === 'function') _promptRenameFolder(folder.id); };
-    } : undefined,
-
-    changed: function () { if (typeof renderConversationList === 'function') renderConversationList(); },
-    canCreate: function () { return typeof getActiveFolderId === 'function' && !!getActiveFolderId(); },
-    create: async function (ports, binding) {
-      var folderId = typeof getActiveFolderId === 'function' ? getActiveFolderId() : '';
-
-      var navigationCurrent = _projectConversationNavigation.checkpoint();
-      var created = await Api.project.createCoordinator(ports.path, folderId || '', binding.revision);
-      if (!navigationCurrent() || folderId !== getActiveFolderId()
-          || norm(ports.currentPath()) !== norm(ports.path)) return;
-      if (created.availability === 'available') ports.navigate(created.conversationId);
-    },
-    details: function (ports) {
-      openProjectCoordinationWorkspace(ports).then(function () { resetProjectReadEpoch(false); surface.refresh(true); sidebarSurface.refresh(true); }).catch(function (error) {
-        if (typeof showToast === 'function') showToast(error.message || String(error), 'error');
-      });
-    },
-    history: function (ports, changes) {
-      openCoordinatorTaskHistory({
-        read: function (query, signal) { return Api.project.coordinatorProgressHistory(ports.path, query, signal); },
-        subscribe: changes.subscribe,
-      }).catch(function (error) {
-        if (typeof showToast === 'function') showToast(error.message || String(error), 'error');
-      });
-    },
-  });
-  }
-  var surface = createSurface(false);
-  var sidebarSurface = createSurface(true);
-  // Narrow bridge to the typed Global Router and Watchdog owners
-  // (features/global-router.ts, features/router-watchdog.ts); delete with the
-  // retained sidebar and conversation navigation. The main coordinator's card
-  // takes the leader slot wherever the list has no project of its own.
-  var routerEntryHost = document.createElement('div');
-  routerEntryHost.id = 'globalRouterEntry';
-  column.insertBefore(routerEntryHost, sidebar);
-  var routerHeaderHost = document.createElement('div');
-  var watchdogHeaderHost = document.createElement('div');
-  host.before(routerHeaderHost, watchdogHeaderHost);
-  function openRouterConversation(id) { if (typeof loadConversation === 'function') loadConversation(id); }
-  function activeRouterConversationId() {
-    return String((typeof getActiveConv === 'function' && getActiveConv()?.id)
-      || (typeof activeConvId !== 'undefined' ? activeConvId : '') || '');
-  }
-  function notifyRouterError(message) { if (typeof showToast === 'function') showToast(message, 'error'); }
-  // A new router identity changes which rows the list hides; the list render refreshes presence.
-  function routerIdentityChanged() {
-    if (typeof renderConversationList === 'function') renderConversationList();
-    else runtimeScope.presenceRefresh?.();
-  }
-  var routerWatchdog = createRouterWatchdogEntry({
-    read: function (signal) { return Api.project.routerWatchdog(signal); },
-    ensure: function () { return Api.project.ensureRouterWatchdog(); },
-    open: openRouterConversation,
-    back: function () { if (globalRouter.conversationId()) openRouterConversation(globalRouter.conversationId()); },
-    activeConversationId: activeRouterConversationId,
-    notifyError: notifyRouterError,
-    changed: routerIdentityChanged,
-  }, { header: watchdogHeaderHost });
-  var globalRouter = createGlobalRouterEntry({
-    read: function (signal) { return Api.project.globalRouter(signal); },
-    ensure: function () { return Api.project.ensureGlobalRouter(); },
-    open: openRouterConversation,
-    activeConversationId: activeRouterConversationId,
-    notifyError: notifyRouterError,
-    changed: routerIdentityChanged,
-    // Ensuring the main coordinator also turns its health checks on (docs/ROUTER.md R7).
-    ensured: function () { routerWatchdog.reload(); },
-    workerModel: routerWorkerModelPorts,
-    resourceCharter: routerResourceCharterPorts,
-    instructions: {
-      list: function (cursor, signal) { return Api.project.routerInstructions(cursor, signal); },
-      pause: function (id) { return Api.project.pauseRouterInstruction(id); },
-      resume: function (id) { return Api.project.resumeRouterInstruction(id); },
-      cancel: function (id) { return Api.project.cancelRouterInstruction(id); },
-    },
-  }, { sidebar: routerEntryHost, header: routerHeaderHost,
-    controls: [routerWatchdog.settings] });
-  // Other surfaces (the studio's compute-stall dialog) ensure the Watchdog through its
-  // owner, so the header and composer steering adopt the binding they open.
-  runtimeScope.ensureRouterWatchdogConversation = function () { return routerWatchdog.ensure(); };
-  // A selected folder is a project before it names a directory: its own
-  // Coordinator row, not the main coordinator's card, takes the slot.
-  function sidebarHasProject() {
-    var root = sidebarPath();
-    return root ? !isRouterManaged(root) : !!sidebarFolder();
-  }
-  /* A bound Coordinator's composer steers its live reply without asking
-   * (_promptInjectMode). Each owner names one from a server binding: the open
-   * chat's project, the browsed folder's project, the Global Router and the
-   * Watchdog, so browsing another folder never changes the answer. */
-  runtimeScope.isCoordinatorConversation = function (id) {
-    return !!id && (id === surface.coordinatorId() || id === sidebarSurface.coordinatorId()
-      || id === globalRouter.conversationId() || id === routerWatchdog.conversationId());
+  runtimeScope.observeCoordinatorProgress = (progress) => {
+    void _ensurePresenceRuntime().then(() => {
+      if (runtimeScope.__presenceWired) runtimeScope.observeCoordinatorProgress?.(progress);
+    });
   };
-  // Progress rounds seen in the open conversation (ui/tool_rounds.js) refresh the board.
-  runtimeScope.observeCoordinatorProgress = function (progress) {
-    resetProjectReadEpoch(false);
-    surface.observeProgress(progress); sidebarSurface.observeProgress(progress);
+  runtimeScope.recoverProjectCoordination = () => {
+    void _ensurePresenceRuntime().then(() => {
+      if (runtimeScope.__presenceWired) runtimeScope.recoverProjectCoordination?.();
+    });
   };
-  // The shared revalidation (core/conversation_invalidation.js) retries failed binding reads.
-  runtimeScope.recoverProjectCoordination = function () {
-    resetProjectReadEpoch(false);
-    surface.recover(); sidebarSurface.recover();
-  };
-  // Reached from the main coordinator's card and settings, never as list rows.
-  runtimeScope.routerConversationIds = function () {
-    return [globalRouter.conversationId(), routerWatchdog.conversationId()].filter(Boolean);
-  };
-  runtimeScope.presenceRefresh = function () {
-    // Every sidebar render reaches here; re-hiding still rewrites the attribute.
-    var routerEntryHidden = sidebarHasProject();
-    if (routerEntryHost.hidden !== routerEntryHidden) routerEntryHost.hidden = routerEntryHidden;
-    // The router home and the Watchdog location are internal coordination
-    // homes, not projects the owner attaches, detaches or edits.
-    var projectBar = document.getElementById('projectBar');
-    var projectBarHidden = isRouterManaged(projectPath());
-    if (projectBar && projectBar.hidden !== projectBarHidden) projectBar.hidden = projectBarHidden;
-    surface.refresh(); sidebarSurface.refresh(); globalRouter.refresh(); routerWatchdog.refresh();
-  };
-  // Remove with the retained catalog bridge; grouping policy, rendering and
-  // provenance live in the typed group and existing conversation owners.
-  var coordinatorConversationGroups = createCoordinatorConversationGroups({
-    listHost: list,
-    pinned: function () {
-      var pins = [];
-      // Each group follows its lead's sidebar entry.
-      var project = sidebar.querySelector('[data-coordinator-id]')?.dataset.coordinatorId;
-      if (project) pins.push({ id: project, path: sidebarPath(), host: sidebar });
-      // Both router conversations stay reserved, so neither becomes a replaced
-      // Coordinator's row. Only the main coordinator groups its work, and only
-      // beneath its card while the card is shown; the Watchdog never delegates.
-      if (globalRouter.conversationId()) pins.push({
-        id: globalRouter.conversationId(), path: routerEntryHost.hidden ? '' : globalRouter.home() || '', host: routerEntryHost,
-      });
-      if (routerWatchdog.conversationId()) pins.push({ id: routerWatchdog.conversationId(), path: '', host: routerEntryHost });
-      return pins;
-    },
-    historySettled: function () { return !sidebar.querySelector('.coordination-leader[aria-busy="true"]'); },
-    projectPath: function (c) { return _getConvProjectPath(c); },
-    rows: function () { return conversations; },
-    readPage: function (path, cursor, signal) { return Api.project.workerConversations(path, cursor, signal); },
-    adoptCoordinator: function (id, path) {
-      if (!id || !path) return;
-      mergeConversationCatalogRows([{ id: id, settings: { projectPath: path } }]);
-    },
-    adoptPage: function (page) {
-      for (const item of page.conversations) {
-        mergeConversationCatalogRows([{
-          id: item.conversationId, title: item.title, msgCount: item.turnCount,
-          createdAt: item.createdAt, updatedAt: item.updatedAt, busy: item.busy === true,
-          settings: { _coordinatorSource: item.coordinatorId, folderId: item.folderId },
-        }]);
-        var local = conversations.find(function (row) { return row.id === item.conversationId; });
-        if (local) local._localOnly = false;
-      }
-    },
-    open: function (id) { if (typeof loadConversation === 'function') loadConversation(id); },
-    renderRow: function (c) {
-      return _buildConvItemHTML(c, escapeHtml(_conversationDisplayTitle(c.title, t('chat.newConversation'))), '');
-    },
-    activeConversationId: activeRouterConversationId,
-    // The sidebar list's existing row-window bound: a project can have
-    // thousands of Workers, and this group must not render them all.
-    pageSize: typeof _CONV_WINDOW_PAGE === 'number' ? _CONV_WINDOW_PAGE : undefined,
-    pagePrefetchPx: typeof _CONV_WINDOW_PREFETCH_PX === 'number' ? _CONV_WINDOW_PREFETCH_PX : undefined,
-    refresh: function () { renderConversationList(); },
-    refreshActive: function () {
-      if (_swapActiveConvItem(activeRouterConversationId())) renderConversationList();
-    },
-    isRunning: function (c) {
-      var flags = _convStatusFlags(c);
-      return flags.streaming || flags.waiting || Boolean(flags.background && !flags.background.queuedOnly);
-    },
-    status: function (c) {
-      return coordinatorWorkerStatus(_convStatusFlags(c),
-        !!(runtimeScope.ConversationTurnRead?.ordered?.(c) || []).length);
-    },
-  });
-  runtimeScope.coordinatorConversationGroups = coordinatorConversationGroups;
-  const refreshPresence = runtimeScope.presenceRefresh;
-  /* The list render reconciles the groups against its current view right
-   * after its presence refresh; reconciling them first against the previous
-   * view doubled that work on every render. */
-  runtimeScope.presenceRefresh = function (options) {
-    refreshPresence();
-    if (!options || !options.withoutGroups) coordinatorConversationGroups.refresh();
-  };
-  window.addEventListener('pagehide', function (event) {
-    if (!event.persisted) {
-      delete runtimeScope.recoverProjectCoordination;
-      stopProjectReadReconnect?.(); stopProjectReadPush?.();
-      epochReadCache.clear();
-      projectReadListeners.clear();
-      surface.destroy(); sidebarSurface.destroy(); globalRouter.destroy(); routerWatchdog.destroy();
-      coordinatorConversationGroups.destroy();
-    }
-  });
-  runtimeScope.presenceRefresh();
-})();
+  runtimeScope.ensureRouterWatchdogConversation = () => (
+    _ensurePresenceRuntime().then(() => (
+      runtimeScope.__presenceWired ? runtimeScope.ensureRouterWatchdogConversation?.() : undefined
+    ))
+  );
+}
 /* ===== migrated source: info-rail.js ===== */
 /* ═══════════════════════════════════════════════════════════════════
    info-rail.js — Per-turn context note (a fact card, not a UI snapshot)
@@ -20124,7 +18951,20 @@ let backgroundConversationActivity = new Map();
          * the scroll height, which a track's own extent could feed. */
         const end = Math.max(transcript.getBoundingClientRect().bottom,
           contR.top + cont.clientTop + paneClientH - cont.scrollTop);
-        const railedHosts = new Set(live.map((rail) => rail.parentElement));
+        /* Pre-index the next visible railed sibling per host in one linear pass
+         * (querySelectorAll preserves DOM order), eliminating O(N^2) sibling scans
+         * while preserving exact per-lane sibling boundaries. */
+        const nextHostByHost = new Map();
+        const lastHostByLane = new Map();
+        for (const rail of live) {
+          const host = rail.parentElement;
+          const lane = host?.parentElement;
+          if (!host || !lane) continue;
+          const prev = lastHostByLane.get(lane);
+          if (prev && prev !== host) nextHostByHost.set(prev, host);
+          lastHostByLane.set(lane, host);
+        }
+        const hostTopCache = new Map();
         /* Every .tctx-card inside one container shares the same padding/border
          * tokens, so read computed insets once per container instead of per rail. */
         let sharedInsets = null;
@@ -20135,11 +18975,14 @@ let backgroundConversationActivity = new Map();
            * ends this one. Sibling hosts keep independent lanes from
            * constraining each other. Hidden/empty rails never reserve a
            * boundary. */
-          for (let el = host.nextElementSibling; el; el = el.nextElementSibling) {
-            if (railedHosts.has(el)) {
-              nextTop = el.getBoundingClientRect().top;
-              break;
+          const nextHost = nextHostByHost.get(host);
+          if (nextHost) {
+            let cachedTop = hostTopCache.get(nextHost);
+            if (cachedTop === undefined) {
+              cachedTop = nextHost.getBoundingClientRect().top;
+              hostTopCache.set(nextHost, cachedTop);
             }
+            nextTop = cachedTop;
           }
           const card = rail.querySelector(':scope > .tctx-card');
           let insets = 0;
@@ -20574,283 +19417,66 @@ let backgroundConversationActivity = new Map();
     _scheduleRailTracks();
   }
 })();
-/* ===== migrated source: mobile_panels.js ===== */
-/* ═══════════════════════════════════════════════════════════════════
-   mobile_panels.js — make desktop-anchored popovers usable on phones.
-
-   Two problems this solves on mobile (≤768px):
-
-   1. The Timer (#timerPanel) panel is a DOM CHILD of its topbar badge
-      (#timerBadge), which is `display:none` on mobile. A child of a
-      display:none parent never renders, so toggling `.visible` showed
-      NOTHING. We PORTAL the panel element to <body> and present it as a
-      bottom sheet with a backdrop. The panel's refresh-by-id logic
-      (_refreshTimerPanel looks the content up by id) is untouched, so
-      data still loads correctly wherever the panel lives.
-
-   2. The Orchestration Flow selector (#flowToggle → #flowMenu radio list)
-      is hidden inside the Mode submenu on mobile. We expose a mobile flow
-      picker that reuses the SAME item set as the desktop _populateFlowMenu
-      and the SAME setActiveFlow() state machine — no duplicated logic.
-
-   Loaded after timer.js / main_toolbar_ui.js (it wraps their globals);
-   registered in Vite's module graph the migrated module graph.
-   ═══════════════════════════════════════════════════════════════════ */
-
+/* ===== migrated source: mobile_panels_proxy.js ===== */
+/* Demand-loaded proxy for `mobile-panels-runtime.generated.js`.
+ * Desktop sessions never download mobile sheet/portal wiring; phones load it
+ * on startup or when the viewport crosses into mobile width. */
 (function () {
   "use strict";
 
-  /* Mobile-view predicate: delegate to the shared core.js source of truth
-   * (runtimeScope.isMobileViewport / TOFU_BP.mobile) so this file no longer carries
-   * its own 768 constant. Fallback keeps it self-contained if core is absent. */
-  function _isMobileView() {
-    return (typeof runtimeScope.isMobileViewport === 'function')
-      ? runtimeScope.isMobileViewport()
-      : window.innerWidth <= 768;
-  }
+  let _mobilePanelsPromise = null;
+  let _mobilePanelsLoaded = false;
 
-  // ── Shared backdrop for portaled panels ────────────────────────────
-  function _ensureBackdrop() {
-    var bd = document.getElementById("mobilePanelBackdrop");
-    if (!bd) {
-      bd = document.createElement("div");
-      bd.id = "mobilePanelBackdrop";
-      bd.className = "mobile-panel-backdrop";
-      bd.addEventListener("click", _closeAllMobilePanels);
-      document.body.appendChild(bd);
-    }
-    return bd;
-  }
-
-  /* Remember where a portaled panel came from so we can put it back when
-   * the viewport returns to desktop (resize) — keeps the desktop popover
-   * behaviour intact after a phone rotate / devtools resize. */
-  var _portaled = {};  // panelId → { parent, nextSibling }
-  var _flowPickerGeneration = 0;
-
-  function _portalToBody(panelId) {
-    var panel = document.getElementById(panelId);
-    if (!panel) return null;
-    if (!_portaled[panelId] && panel.parentNode && panel.parentNode.id !== "body-portal-host") {
-      _portaled[panelId] = { parent: panel.parentNode, next: panel.nextSibling };
-    }
-    if (panel.parentNode !== document.body) {
-      document.body.appendChild(panel);
-    }
-    panel.classList.add("mobile-panel-portaled");
-    return panel;
-  }
-
-  function _restoreFromBody(panelId) {
-    var rec = _portaled[panelId];
-    var panel = document.getElementById(panelId);
-    if (!panel) return;
-    panel.classList.remove("mobile-panel-portaled", "visible");
-    if (rec && rec.parent) {
-      try {
-        if (rec.next && rec.next.parentNode === rec.parent) {
-          rec.parent.insertBefore(panel, rec.next);
-        } else {
-          rec.parent.appendChild(panel);
-        }
-      } catch (e) {
-        console.warn("[mobile_panels] restore failed for %s: %s", panelId, e && e.message);
+  function _ensureMobilePanelsRuntime() {
+    if (_mobilePanelsLoaded) return Promise.resolve();
+    if (!_mobilePanelsPromise) {
+      const loader = runtimeScope._loadMobilePanelsRuntime;
+      if (typeof loader !== "function") {
+        return Promise.reject(new Error("Mobile panels runtime loader is unavailable"));
       }
-    }
-    delete _portaled[panelId];
-  }
-
-  function _anyMobilePanelOpen() {
-    return document.querySelector(".mobile-panel-portaled.visible")
-      || document.querySelector("#mobileFlowSheet.open");
-  }
-
-  function _closeAllMobilePanels() {
-    _flowPickerGeneration++;
-    // Timer portaled panel
-    var t = document.getElementById("timerPanel");
-    if (t && t.classList.contains("mobile-panel-portaled")) {
-      t.classList.remove("visible");
-      if (typeof runtimeScope._setTimerPanelOpen === "function") runtimeScope._setTimerPanelOpen(false);
-    }
-    // Flow sheet
-    var fs = document.getElementById("mobileFlowSheet");
-    if (fs) fs.classList.remove("open");
-    var bd = document.getElementById("mobilePanelBackdrop");
-    if (bd) bd.classList.remove("open");
-  }
-
-  // ── Generic "open a portaled panel as a bottom sheet" ───────────────
-  function _openPortaledPanel(panelId, refreshFn) {
-    if (typeof closeMobileSheet === "function") closeMobileSheet();
-    var panel = _portalToBody(panelId);
-    if (!panel) return;
-    _ensureBackdrop().classList.add("open");
-    panel.classList.add("visible");
-    if (typeof refreshFn === "function") {
-      try { refreshFn(); } catch (e) { console.warn("[mobile_panels] refresh failed:", e && e.message); }
-    }
-  }
-
-  // ── Timer: wrap the panel toggle for mobile ─────────────────────────
-  /* The wrap is re-runnable and identity-tracked: timer.js is a retained
-   * runtime island, so at boot the runtime service is the bridge stub.
-   * The domain-loaded event re-captures the real implementation after its
-   * explicit Vite owner has prepared the island. */
-  var _capturedImpl = {};
-  var _installedWrap = {};
-
-  function _wrapOne(name, panelId, refreshName, setOpenName) {
-    var cur = runtimeScope[name];
-    if (typeof cur !== "function") return;
-    if (_capturedImpl[name] === cur || _installedWrap[name] === cur) return;
-    _capturedImpl[name] = cur;
-    var wrapped = function (e) {
-      if (!_isMobileView()) return _capturedImpl[name].call(this, e);
-      if (e && e.stopPropagation) e.stopPropagation();
-      var panel = document.getElementById(panelId);
-      if (!panel) return;
-      var isOpen = panel.classList.contains("visible") && panel.classList.contains("mobile-panel-portaled");
-      if (isOpen) {
-        _closeAllMobilePanels();
-      } else {
-        _openPortaledPanel(panelId,
-          typeof runtimeScope[refreshName] === "function" ? runtimeScope[refreshName] : null);
-        // @ts-expect-error -- string-keyed dynamic window wrap (typeof-guarded above)
-        if (typeof runtimeScope[setOpenName] === "function") runtimeScope[setOpenName](true);
-        // The panel is a required classic island. Ask the Vite bridge to
-        // prepare its explicit owner; there is no all-feature rollback.
-        if (typeof runtimeScope[refreshName] !== "function" && window.TofuModules &&
-            typeof window.TofuModules.prepareFeature === "function") {
-          window.TofuModules.prepareFeature(name).then(function () {
-            // @ts-expect-error -- string-keyed dynamic window wrap (typeof-guarded)
-            if (typeof runtimeScope[refreshName] === "function") runtimeScope[refreshName]();
-          }).catch(function (err) {
-            console.error('[mobile_panels] failed to prepare ' + name + ':', err);
-          });
-        }
-      }
-    };
-    _installedWrap[name] = wrapped;
-    runtimeScope[name] = wrapped;
-  }
-
-  function _wrapPanelToggles() {
-    _wrapOne("toggleTimerPanel", "timerPanel", "_refreshTimerPanel", "_setTimerPanelOpen");
-  }
-  _wrapPanelToggles();
-  document.addEventListener("tofu:feature-domain-loaded", _wrapPanelToggles);
-
-  // ── Mobile entry points (called from the #mobileSheet items) ────────
-  runtimeScope.openMobileTimer = function () {
-    if (typeof closeMobileSheet === "function") closeMobileSheet();
-    runtimeScope.toggleTimerPanel();
-  };
-
-  // ── Mobile saved-workflow picker (Debug-only) ───────────────────────
-  // Reuses the shared item/icon presentation + setActiveFlow() state machine.
-  // Standard / Goal / Autopilot live in the parent Agent Mode sheet, so the
-  // nested picker deliberately contains custom Studio definitions only.
-
-  function _ensureFlowSheet() {
-    var sheet = document.getElementById("mobileFlowSheet");
-    if (!sheet) {
-      sheet = document.createElement("div");
-      sheet.id = "mobileFlowSheet";
-      sheet.className = "mobile-bottom-sheet mobile-flow-sheet";
-      sheet.innerHTML =
-        '<div class="mobile-sheet-header" id="mobileFlowSheetTitle">' + escapeHtml(t("toolbar.savedWorkflows")) + "</div>" +
-        '<div class="flow-catalog-notice" id="mobileFlowSheetStatus" role="status" aria-live="polite" aria-atomic="true" hidden></div>' +
-        '<div class="mobile-sheet-section" id="mobileFlowSheetList" role="radiogroup" aria-labelledby="mobileFlowSheetTitle"></div>' +
-        '<button type="button" class="mobile-workflow-manage" id="mobileManageWorkflows">' + escapeHtml(t("toolbar.manageWorkflows")) + '</button>';
-      document.body.appendChild(sheet);
-      sheet.querySelector('#mobileManageWorkflows').addEventListener(
-        'click', function () {
-          _closeAllMobilePanels();
-          if (typeof openOrchestrationFromAgentMode === 'function') {
-            openOrchestrationFromAgentMode();
-          }
-        });
-    }
-    return sheet;
-  }
-
-  function _renderMobileFlowItems(list, custom, current) {
-    if (!list || typeof projectOrchestrationFlowPickerItems !== "function") {
-      return false;
-    }
-    var catalog = typeof _orchestrationFlowCatalog !== "undefined"
-      ? _orchestrationFlowCatalog : null;
-    var catalogNoticeVisible = false;
-    if (typeof renderOrchestrationFlowCatalogNotice === "function") {
-      catalogNoticeVisible = renderOrchestrationFlowCatalogNotice(
-        document.getElementById("mobileFlowSheetStatus"), catalog, t);
-    }
-    var items = typeof projectOrchestrationFlowPickerItems === 'function'
-      ? projectOrchestrationFlowPickerItems(custom, t, {
-        includeNone: false,
-        includeBuiltins: false,
-      }) : [];
-    list.innerHTML = items.length ? items.map(function (it) {
-      var sel = (it.flow === current) ? " active" : "";
-      var flowAttr = escapeHtml(it.flow);
-      return '<button type="button" class="mobile-sheet-item' + sel + '" role="radio" aria-checked="' + (it.flow === current ? "true" : "false") + '" aria-selected="' + (it.flow === current ? "true" : "false") + '" data-flow="' + flowAttr + '">' +
-        '<span class="mobile-sheet-item-icon">' + orchestrationFlowPickerIcon(it.flow) + '</span>' +
-        '<span class="mobile-sheet-item-text">' +
-        '<span class="mobile-sheet-item-name">' + escapeHtml(it.name) + "</span>" +
-        '<span class="mobile-sheet-item-desc">' + escapeHtml(it.desc) + "</span>" +
-        "</span>" +
-        '<span class="mobile-sheet-item-check">✓</span>' +
-        "</button>";
-    }).join("") : (catalogNoticeVisible ? ''
-      : '<div class="mobile-workflow-empty">' +
-        escapeHtml(t("toolbar.noSavedWorkflows")) + '</div>');
-    if (typeof wireOrchestrationFlowPicker === "function") {
-      wireOrchestrationFlowPicker(list, {
-        onSelect: function (flow) {
-          if (typeof setActiveFlow === "function") setActiveFlow(flow);
-          if (typeof updateMobileSheet === "function") updateMobileSheet();
-          _closeAllMobilePanels();
-        },
-        onEscape: _closeAllMobilePanels,
+      _mobilePanelsPromise = Promise.resolve(loader()).then(function () {
+        _mobilePanelsLoaded = true;
+      }, function (err) {
+        _mobilePanelsPromise = null;
+        throw err;
       });
     }
-    return true;
+    return _mobilePanelsPromise;
   }
 
-  runtimeScope.openMobileFlowPicker = async function () {
-    if (typeof closeMobileSheet === "function") closeMobileSheet();
-    var sheet = _ensureFlowSheet();
-    var list = document.getElementById("mobileFlowSheetList");
-    var cur = (typeof activeFlow !== "undefined" && activeFlow) ? activeFlow : "";
-    var owner = ++_flowPickerGeneration;
-    var catalog = typeof _orchestrationFlowCatalog !== "undefined"
-        && _orchestrationFlowCatalog ? _orchestrationFlowCatalog : null;
-    var request = catalog ? catalog.load() : Promise.resolve([]);
-    _renderMobileFlowItems(list, catalog ? catalog.snapshot() : [], cur);
-    _ensureBackdrop().classList.add("open");
-    sheet.classList.add("open");
-    var custom = await request;
-    if (owner !== _flowPickerGeneration
-        || !sheet.classList.contains("open")) return false;
-    cur = (typeof activeFlow !== "undefined" && activeFlow) ? activeFlow : "";
-    return _renderMobileFlowItems(list, custom, cur);
+  runtimeScope.openMobileTimer = function () {
+    return _ensureMobilePanelsRuntime().then(function () {
+      if (typeof runtimeScope.openMobileTimer === "function" && _mobilePanelsLoaded) {
+        return runtimeScope.openMobileTimer();
+      }
+    });
   };
 
-  // ── Keep desktop behaviour after a resize back to wide ──────────────
-  window.addEventListener("resize", function () {
-    if (_isMobileView()) return;
-    // Returned to desktop — close any mobile presentation and restore the
-    // portaled timer panel to its original badge parent so the desktop
-    // popover positioning works again.
-    _closeAllMobilePanels();
-    _restoreFromBody("timerPanel");
-  });
+  runtimeScope.openMobileFlowPicker = async function () {
+    await _ensureMobilePanelsRuntime();
+    if (typeof runtimeScope.openMobileFlowPicker === "function" && _mobilePanelsLoaded) {
+      return runtimeScope.openMobileFlowPicker();
+    }
+    return false;
+  };
 
-  // ── Escape closes the topmost mobile panel ──────────────────────────
-  document.addEventListener("keydown", function (e) {
-    if (e.key === "Escape" && _anyMobilePanelOpen()) _closeAllMobilePanels();
-  });
+  function _isMobileNow() {
+    return typeof runtimeScope.isMobileViewport === "function"
+      ? runtimeScope.isMobileViewport()
+      : (typeof window !== "undefined" && window.innerWidth <= 768);
+  }
+
+  if (_isMobileNow()) {
+    void _ensureMobilePanelsRuntime().catch(function () {});
+  } else if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    const mq = window.matchMedia("(max-width: 768px)");
+    const onChange = function (e) {
+      if (!e.matches) return;
+      mq.removeEventListener?.("change", onChange);
+      void _ensureMobilePanelsRuntime().catch(function () {});
+    };
+    mq.addEventListener?.("change", onChange);
+  }
 })();
 /* ===== migrated source: core/conversation_invalidation.js ===== */
 /* Cross-tab and cross-device invalidation for Conversation Sync v3.
@@ -21149,1268 +19775,6 @@ function _wireConvSyncPush() {
   }
 }
 runtimeScope._wireConvSyncPush = _wireConvSyncPush;
-/* ===== migrated source: ui/streaming_swarm_panel.js ===== */
-/* ═══════════════════════════════════════════════════════════════════
-   ui/streaming_swarm_panel.js — swarm panel presentation helpers
-
-   Swarm "Parallel Execution" panel rendering + the stuck-panel reconciler.
-   This is a self-contained LEAF cluster: it produces panel HTML and runs a
-   demand-scoped self-healing reconciler. Its public builders are consumed by
-   ui/tool_rounds.js and the typed ConversationSurface adapter.
-
-   Contents:
-     _SW_SVG, _SW_FILE_WRITE_TOOLS,
-     _swAgentModifiedCount, _SW_STATUS_SVG, _SW_STALE_MS, _swStatusIcon,
-     _swElapsedText, _swTokenText,
-     _swarmResultsByAgent, _recoverSwarmAgents, _buildSwarmPanelHTML,
-     _swarmRoundTaskId, _settleStuckSwarmRound,
-     _reconcileStuckSwarmPanelsOnce, _tickSwarmTimers (+ typed scheduler).
-
-   Concatenated through the runtime manifest; symbols share runtime scope.
-   ═══════════════════════════════════════════════════════════════════ */
-
-/* Inline SVG icon set for the swarm panel — no emoji (CLAUDE.md §3.4).
-   `currentColor` lets each icon inherit the surrounding text/status color. */
-const _SW_SVG = {
-  /* hub-and-spoke: one parent forking into parallel agents */
-  hub: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.1"/><circle cx="5" cy="19" r="2.1"/><circle cx="19" cy="19" r="2.1"/><path d="M12 7.1v3.4M12 10.5L6 16.9M12 10.5l6 6.4"/></svg>',
-  /* speech bubble — a message delivered into an agent's input */
-  message: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
-  /* pencil — marks an agent that modified files on disk */
-  pencil: '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
-  chevron: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true"><path d="m4.5 6 3.5 3.5L11.5 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-};
-/* Tool names that mutate files on disk — mirrors packages/tofu-orchestration/src
-   _FILE_WRITE_TOOLS. Used to flag sub-agents that edited the workspace. */
-const _SW_FILE_WRITE_TOOLS = new Set([
-  "write_file", "edit_file", "apply_diff", "apply_diffs", "insert_content", "insert_contents",
-]);
-
-/* How many file-mutating actions did this sub-agent take?
-   Prefers the backend-supplied `modifiedFiles` count (survives reload);
-   falls back to counting write-tool calls in the live `_toolCalls` timeline
-   or the aggregate `tools` name list. Returns 0 when the agent touched no
-   files (the common case — most agents only read). */
-function _swAgentModifiedCount(a) {
-  if (!a) return 0;
-  if (typeof a.modifiedFiles === "number") return a.modifiedFiles;
-  if (Array.isArray(a._toolCalls)) {
-    const n = a._toolCalls.filter(c => _SW_FILE_WRITE_TOOLS.has(c.toolName)).length;
-    if (n > 0) return n;
-  }
-  if (Array.isArray(a.tools)) {
-    return a.tools.filter(t => _SW_FILE_WRITE_TOOLS.has(t)).length;
-  }
-  return 0;
-}
-const _SW_STATUS_SVG = {
-  done: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
-  failed: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
-  running: '<svg viewBox="0 0 24 24" width="9" height="9" fill="currentColor"><circle cx="12" cy="12" r="7"/></svg>',
-  pending: '<svg viewBox="0 0 24 24" width="9" height="9" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="7"/></svg>',
-  stale: '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>',
-};
-/* Offline fallback for an unsettled panel that lost its terminal push. */
-const _SW_STALE_MS = 30 * 60 * 1000;
-/* Fresh backend truth suppresses the age guess across several slow checks. */
-const _SW_ACTIVE_CONFIRM_TTL_MS = 90 * 1000;
-function _swStatusIcon(status) {
-  if (status === 'done' || status === 'completed') return _SW_STATUS_SVG.done;
-  if (status === 'failed' || status === 'error') return _SW_STATUS_SVG.failed;
-  if (status === 'running' || status === 'thinking') return _SW_STATUS_SVG.running;
-  return _SW_STATUS_SVG.pending;
-}
-/* One clock format for the run header, live agent rows and the 1Hz ticker. */
-function _swElapsedText(seconds) {
-  const sec = Math.max(0, seconds);
-  return sec >= 60 ? `${Math.floor(sec / 60)}m${sec % 60}s` : `${sec}s`;
-}
-function _swTokenText(tokens) {
-  return tokens >= 1000000 ? (tokens / 1000000).toFixed(1) + "m"
-    : tokens > 1000 ? (tokens / 1000).toFixed(1) + "k" : String(tokens);
-}
-
-/* After a page reload the live-only `_swarmAgents` array is gone (it is
-   synthesized from swarm_* SSE events and never persisted). Rebuild agent
-   stubs from the persisted `spawn_agents` handle JSON stored in
-   `round.toolContent` so the completed panel's body isn't empty when the
-   user expands it. Returns [] when no handle is recoverable. */
-/* Persisted swarm results are bare (legacy), a full tool-result/v2 envelope,
-   or the sparse {summary, items} model projection — _model_projection in
-   packages/tofu-core-rs/src/tools_catalog intentionally drops contractVersion from that
-   projection, so the marker alone cannot gate unwrapping (conv mtgvz7gyrf3pg2:
-   the spawn handle WAS persisted, but marker-gated recovery found no agents
-   and the reloaded panel rendered 子智能体明细未被持久化). */
-function _swarmUnwrapResultPayload(parsed) {
-  if (!parsed || typeof parsed !== "object") return parsed;
-  /* A bare payload carries its own fields at the top level — never unwrap it. */
-  const barePayload = parsed.agent_id
-    || ["agents", "completed", "results"].some(key => Array.isArray(parsed[key]));
-  const items = !barePayload && Array.isArray(parsed.items)
-    && (parsed.contractVersion === "tofu.tool-result/v2"
-        || (parsed.contractVersion === undefined
-            && typeof parsed.summary === "string"))
-    ? parsed.items : null;
-  if (!items) return parsed;
-  const payload = items.find(item => item && typeof item === "object" && (
-    item.agent_id || ["agents", "completed", "results"].some(
-      key => Array.isArray(item[key])
-    )
-  ));
-  return payload || items.find(item => item && typeof item === "object") || parsed;
-}
-function _swarmResultsByAgent(allRounds) {
-  const map = {};
-  if (!Array.isArray(allRounds)) return map;
-  const _merge = (id, patch) => {
-    if (!id) return;
-    const cur = map[id] || {};
-    for (const k in patch) {
-      // Don't overwrite an existing non-empty value with an empty one.
-      if (patch[k] === "" || patch[k] === undefined || patch[k] === null) continue;
-      cur[k] = patch[k];
-    }
-    map[id] = cur;
-  };
-  for (const r of allRounds) {
-    const tn = r && r.toolName;
-    if (tn !== "await_agents" && tn !== "get_agent_result") continue;
-    let payload;
-    try { payload = _swarmUnwrapResultPayload(JSON.parse(r.toolContent)); } catch (e) { continue; }
-    if (!payload || typeof payload !== "object") continue;
-    if (Array.isArray(payload.completed)) {
-      for (const c of payload.completed) {
-        _merge(c.agent_id, {
-          role: c.role, objective: c.objective, status: c.status,
-          elapsed: c.elapsed, tokens: c.tokens, preview: c.preview,
-          error: c.error,
-        });
-      }
-    }
-    // get_agent_result: single mode carries the agent fields at top level;
-    // batch mode (agent_ids[]) carries a `results` array of the same shape.
-    // Normalise both to a flat list of per-agent entries.
-    const gaEntries = Array.isArray(payload.results)
-      ? payload.results
-      : (payload.agent_id ? [payload] : []);
-    for (const ent of gaEntries) {
-      if (!ent || !ent.agent_id || !(ent.final_answer || ent.found)) continue;
-      // `status:'ok'` is the wrapper status, not the agent status — derive the
-      // agent status from error/final_answer presence.
-      const agentStatus = ent.error
-        ? "failed"
-        : (ent.final_answer ? "completed" : ent.status);
-      _merge(ent.agent_id, {
-        role: ent.role, objective: ent.objective, status: agentStatus,
-        elapsed: ent.elapsed, tokens: ent.tokens,
-        preview: ent.final_answer || "", error: ent.error,
-        toolCallCount: ent.tool_calls,
-      });
-    }
-  }
-  return map;
-}
-
-/* Collect every agentId proven complete by a persisted inbox-inject row.
-   `_handleSwarmInboxInject` (sse_handlers_lifecycle.js) pushes a synthetic
-   `_inboxInject` tool round carrying `inboxAgentIds` into the message's
-   toolRounds — and unlike the live-only `_swarmAgents` map, those rows are
-   persisted (survive reload). An inbox-inject for agent X means the model
-   RECEIVED X's `<swarm-update>` result, so X is definitively done. Returns a
-   Set of such agentIds. */
-function _swarmInjectedAgentIds(allRounds) {
-  const ids = new Set();
-  if (!Array.isArray(allRounds)) return ids;
-  for (const r of allRounds) {
-    if (!r || !r._inboxInject) continue;
-    const list = Array.isArray(r.inboxAgentIds) ? r.inboxAgentIds : [];
-    for (const id of list) if (id) ids.add(id);
-  }
-  return ids;
-}
-
-function _recoverSwarmAgents(round, allRounds) {
-  /* Durable snapshot (root-cause fix) — preferred source after reload.
-     The backend writes `round._swarmSnapshot` onto the spawn round when the
-     swarm settles (and incrementally per agent), carrying each agent's REAL
-     status/preview/tokens/elapsed/modifiedFiles. Unlike the handle + sibling
-     recovery below, it works even when `await_agents` was NEVER called (the
-     fire-and-forget case) — so those agents render with their true outcome,
-     not `unknown` stubs. See packages/tofu-orchestration/src. */
-  const snap = round && round._swarmSnapshot;
-  if (snap && Array.isArray(snap.agents) && (snap.settled || snap.agents.length > 0)) {
-    return snap.agents.map((a) => {
-      const status = a.status || "unknown";
-      /* Restore the tool timeline the backend persisted (see
-         master._snapshot_tool_timeline). Without this the reloaded card
-         showed no tools/timeline even though the agent used them live. */
-      const tools = Array.isArray(a.tools) ? a.tools : [];
-      /* The dock sends normalized snapshot agents back through this adapter;
-         their wire aliases have already become `_toolCalls`/`_toolCallsOmitted`. */
-      const toolCalls = Array.isArray(a.toolCalls) ? a.toolCalls
-        : (Array.isArray(a._toolCalls) ? a._toolCalls : []);
-      const toolCallsOmitted = typeof a.toolCallsOmitted === "number"
-        ? a.toolCallsOmitted : a._toolCallsOmitted;
-      /* Restore the live stopwatch's anchor (backend `startedAt`, epoch ms
-         — see master._build_agent_snapshot). The per-agent timer renders only
-         while the agent is running AND has a `_startedAt`; that field used to
-         be minted client-side from Date.now() and was never persisted, so a
-         reload rebuilt stubs WITHOUT it and the timer node disappeared for an
-         agent that was still working. The `else if (a.elapsed)` fallback
-         cannot cover that case: `elapsed` only exists once the agent has
-         finished. Range-checked so a wrong-magnitude value (epoch seconds, or
-         a double-converted ms) is dropped rather than rendered as a ~50-year
-         / year-58000 elapsed — both fail silently, which is worse than the
-         missing timer this restores. */
-      let startedAt = 0;
-      const rawStart = Number(a.startedAt);
-      /* The server mints startedAt from ITS clock; a client running behind
-         (VM drift, sleep/resume) would see it as "in the future" and the old
-         `<= Date.now()` check dropped the anchor — the running agent's timer
-         disappeared. Within a bounded skew window, clamp to local now so the
-         timer starts at ~0s and counts; only true wrong-magnitude values
-         (epoch seconds, double-converted ms) are still dropped. */
-      const SWARM_START_SKEW_MS = 5 * 60 * 1000;
-      if (Number.isFinite(rawStart) && rawStart > 1e12 &&
-          rawStart <= Date.now() + SWARM_START_SKEW_MS) {
-        startedAt = Math.min(rawStart, Date.now());
-      } else if (a.startedAt != null && a.startedAt !== "") {
-        console.warn("[Swarm] implausible startedAt for agent", a.id,
-          "=", a.startedAt, "— timer anchor dropped");
-      }
-      return {
-        id: a.id || "",
-        executionTaskId: a.executionTaskId,
-        conversationId: a.conversationId,
-        role: a.role || "agent",
-        model: a.model || "",
-        objective: a.objective || "",
-        status,
-        phase: status,
-        waitReason: a.waitReason,
-        dependsOn: a.dependsOn,
-        preview: a.preview || "",
-        elapsed: (a.elapsed === 0 || a.elapsed) ? a.elapsed : "",
-        tokens: (a.tokens === 0 || a.tokens) ? a.tokens : "",
-        /* Model rounds run so far; the background-agent row shows the count. */
-        round: a.round,
-        modifiedFiles: typeof a.modifiedFiles === "number" ? a.modifiedFiles : 0,
-        error: swarmFailureReason(a.error),
-        failure: a.failure || a.error,
-
-        messageReceipts: a.messageReceipts,
-        messageReceiptsVersion: a.messageReceiptsVersion,
-        tools,
-        _toolCalls: toolCalls,
-        _toolCallsOmitted: (typeof toolCallsOmitted === "number" && toolCallsOmitted > 0)
-          ? toolCallsOmitted : 0,
-        _startedAt: startedAt || undefined,
-        /* Stall evidence persisted by the backend (master._build_agent_snapshot)
-           — without carrying it here a reloaded stalled card loses its
-           「静默 Ns」 label and falls back to the bare phase text. */
-        stallSilentSeconds: (a.stallSilentSeconds === 0 || a.stallSilentSeconds)
-          ? a.stallSilentSeconds : undefined,
-        stallNote: a.stallNote || "",
-      };
-    });
-  }
-
-  /* Model receipts omit repeated objectives. Full native launch receipts ride
-     frontend metadata; old persisted rounds keep their toolContent fallback. */
-  const launchMeta = Array.isArray(round?.results)
-    ? round.results.find((item) => item?.swarmLaunchReceipt?.status === "async_launched") : null;
-  let handle = launchMeta?.swarmLaunchReceipt;
-  if (!handle) {
-    const tc = round && round.toolContent;
-    if (!tc || typeof tc !== "string") return [];
-    try {
-      handle = _swarmUnwrapResultPayload(JSON.parse(tc));
-    } catch (e) {
-      return [];  /* tool result wasn't the JSON handle — nothing to recover */
-    }
-  }
-  const list = (handle && Array.isArray(handle.agents)) ? handle.agents : [];
-  /* The live `_swarmAgents` array (synthesized from swarm_* SSE events) is
-     gone after a reload, but the agent RESULTS were persisted on sibling
-     await_agents / get_agent_result rounds. Cross-reference them so the
-     recovered panel shows real status + result, not objective-only stubs. */
-  const results = _swarmResultsByAgent(allRounds);
-  const enriched = Object.keys(results).length > 0;
-  /* Inbox-inject completion proof (root-cause fix — conv mr2ysg473scxv8).
-     A `<swarm-update>` drained into the model's context is DEFINITIVE proof
-     that agent X finished — and unlike the live `_swarmAgents` map it SURVIVES
-     reload, persisted as synthetic `_inboxInject` tool rows (see
-     sse_handlers_lifecycle.js `_handleSwarmInboxInject`, which stamps
-     `inboxAgentIds` onto rounds pushed into `toolRounds`). Without this, a
-     fire-and-forget swarm (no await_agents/get_agent_result sibling rounds,
-     no _swarmSnapshot) recovered every agent as `unknown` → the panel showed
-     0/N + "Unconfirmed" + 无结果 even though the chips proved the agents
-     finished and were injected. Treat an injected agentId as authoritative
-     `done` when no stronger sibling-result status exists. */
-  const injectedDone = _swarmInjectedAgentIds(allRounds);
-  if (list.length === 0) {
-    console.warn("[Swarm] _recoverSwarmAgents: spawn handle had no agents[] — panel body will be empty (round", round && round.roundNum, ")");
-  } else {
-    console.warn("[Swarm] _recoverSwarmAgents: rebuilt", list.length,
-      "agent(s) from persisted handle (results cross-referenced from sibling rounds:", enriched,
-      "; inbox-injected done:", injectedDone.size, "; round",
-      round && round.roundNum, ")");
-  }
-  return list.map((a) => {
-    const id = a.id || "";
-    const res = results[id] || {};
-    // Precedence: an explicit sibling-round result (await/get_agent_result)
-    // wins; else an inbox-inject for this id is authoritative `done`; else it
-    // never reported back → keep it visibly unfinished rather than faking a
-    // green "done".
-    const status = res.status || (injectedDone.has(id) ? "done" : "unknown");
-    return {
-      id,
-      role: res.role || a.role || "agent",
-      ...normalizeSwarmAgent(a),
-      model: res.model || a.model || "",
-      objective: res.objective || a.objective || "",
-      status,
-      phase: status,
-      preview: res.preview || "",
-      elapsed: res.elapsed || "",
-      tokens: res.tokens || "",
-      error: res.error || "",
-      tools: [],
-    };
-  });
-}
-
-/* Build the live swarm panel HTML (used during streaming) */
-/* The action-registry DSL cannot express a method call chained into a
-   property + another method (`this.closest(sel).classList.toggle(cls)`):
-   the receiver `…closest(sel).classList` never resolves, so the click is
-   refused with a console error and the panel never toggles. Route the
-   swarm panel's collapse/expand through this named action instead. */
-function _swarmToggleClass(el, selector, cls) {
-  const target = el && typeof el.closest === "function" ? el.closest(selector) : null;
-  if (target) {
-    /* The debug anchor lives inside the swarm header; a click on it must open
-     * the inspector, not collapse the panel. */
-    if (cls === 'sw-collapsed'
-        && typeof event !== 'undefined' && event && event.target
-        && typeof event.target.closest === 'function'
-        && event.target.closest('.ri-tool-anchor')) return;
-    const open = target.classList.toggle(cls);
-    if (cls === 'sw-a-open') target.setAttribute('data-sw-reader-open', String(open));
-  }
-}
-
-/* Agent-ID chip copy — the inline form needed a parenthesised compound and
-   setTimeout, both refused by the action DSL, so the chip silently did
-   nothing. Named action keeps stopPropagation + clipboard + feedback. */
-async function _swarmCopyAgentId(el, evt) {
-  if (evt && typeof evt.stopPropagation === 'function') evt.stopPropagation();
-  const token = el?.dataset?.grep;
-  if (!el || !token) return;
-  try {
-    await navigator.clipboard.writeText(token);
-    el.classList.add('sw-a-id-copied');
-    el.title = t('timerBlock.idCopied');
-  } catch {
-    el.classList.remove('sw-a-id-copied');
-    el.title = t('convLifecycle.copyFailed');
-  }
-}
-function _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) {
-  /* Live path: `_swarmAgents` is populated from swarm_* SSE events.
-     Reload path: that field is gone, so recover agents from the persisted
-     handle JSON + sibling result rounds — otherwise the completed panel
-     renders an empty body. */
-  const agents = mergeSwarmAgentCards(round, _recoverSwarmAgents(round, allRounds));
-  /* Rendering is a pure read. Derive reload/settlement presentation on a
-     local value rather than stamping the TurnStore projection object. */
-  const launchFailure = swarmLaunchFailure(round);
-  round = { ...round, _swarmAgents: agents, ...(launchFailure ? {
-    _swarmError: launchFailure, _swarmActive: false, _asyncRunning: false,
-    _swarmEndTime: round._swarmEndTime || round._swarmStartTime || Date.now(),
-  } : {}) };
-  /* #9: a durable snapshot marked settled:true is the authoritative "this
-     swarm is over" signal. Stamp the round as settled on reload so the
-     staleness guard and the 1Hz ticker can NEVER mis-fire on it (a round
-     saved mid-flight with _swarmActive:true but a settled snapshot must read
-     as Complete, not tick "Running" toward Stale). Idempotent. */
-  if (round._swarmSnapshot && round._swarmSnapshot.settled
-      && (round._swarmActive || round._asyncRunning || swarmRoundStatusIsActive(round.status)
-          || !round._swarmEndTime)) {
-    round._swarmActive = false;
-    round._asyncRunning = false;
-    if (swarmRoundStatusIsActive(round.status)) round.status = "done";
-    if (!round._swarmEndTime) {
-      round._swarmEndTime = round._swarmStartTime || Date.now();
-    }
-  }
-  /* Wall-clock age is an offline fallback, never settlement authority. A fresh
-     backend `active:true` confirmation suppresses it, so a legitimate long
-     swarm cannot be mislabeled Stale; an unreachable zombie still converges. */
-  const _swStartedAt = round._swarmStartTime || 0;
-  const _backendConfirmedActive = !!round._swActiveConfirmedAt
-    && (Date.now() - round._swActiveConfirmedAt) < _SW_ACTIVE_CONFIRM_TTL_MS;
-  const isStale = !round._swarmEndTime
-    && (round._swarmActive || round._asyncRunning)
-    && _swStartedAt > 0
-    && (Date.now() - _swStartedAt) > _SW_STALE_MS
-    && !_backendConfirmedActive;
-  const isActive = !isStale && swarmRoundIsActive(round, agents);
-  const total = agents.length;
-  const running = agents.filter(a => a.status === "running" || a.status === "thinking").length;
-  const done = agents.filter(a => a.status === "done" || a.status === "completed").length;
-  const failed = agents.filter(a => a.status === "failed" || a.status === "error").length;
-  const aborted = agents.filter(a => ["aborted", "cancelled", "canceled"].includes(a.status)).length;
-
-  const interrupted = agents.filter(a => a.status === 'interrupted').length;
-  const stalled = agents.filter(a => a.status === "stalled").length;
-  const pending = agents.filter(a => ['pending', 'queued', 'waiting'].includes(a.status)).length;
-  const unknown = total - done - failed - aborted - interrupted - stalled - running - pending;
-  const finished = done + failed + aborted;
-
-  /* ── Elapsed timer ── */
-  let elapsed = "";
-  if (round._swarmStartTime && !isStale) {
-    elapsed = _swElapsedText(Math.floor(((round._swarmEndTime || Date.now()) - round._swarmStartTime) / 1000));
-  }
-  /* When the panel is still active, expose the start timestamp so a
-   * 1Hz ticker can update the elapsed text in place without going
-   * through the fingerprint gate (which only fires on real state
-   * changes — see _syncToolRoundsDOM). */
-  const tickerAttr = (isActive && round._swarmStartTime)
-    ? ` data-sw-start="${round._swarmStartTime}"` : "";
-  const hasLiveAgentTimer = agents.some((agent) => agent
-    && (agent.status === "running" || agent.status === "thinking")
-    && agent._startedAt);
-  if (tickerAttr || hasLiveAgentTimer) _swEnsureTicker();
-  /* Rendering is the demand boundary: conversations outside the active
-     surface incur no reconciliation clock. Live/reloaded unresolved panels
-     keep a visibility-aware check armed until backend truth settles them. */
-  if (isActive || round._swarmActive || round._asyncRunning) {
-    _swDemandReconciliation(_SW_RECONCILE_INTERVAL_MS);
-  }
-
-  /* ── Header counts: the run's only quantitative summary (zero buckets
-     omitted). The verdict chip and completion bar carry the rest, so no
-     other line restates progress, totals or elapsed time. ── */
-  let headerSubtitle = "";
-  if (total > 0) {
-    const parts = [];
-    if (isActive && running > 0) parts.push(`<span class="sw-cnt-running">${escapeHtml(t('bgActivity.summaryRunning', { count: running }))}</span>`);
-    if (done > 0) parts.push(`<span class="sw-cnt-done">${escapeHtml(t('swarm.summary.done', { count: done }))}</span>`);
-    if (failed > 0) parts.push(`<span class="sw-cnt-failed">${escapeHtml(t('swarm.summary.failed', { count: failed }))}</span>`);
-    if (aborted > 0) parts.push(escapeHtml(t('swarm.summary.aborted', { count: aborted })));
-
-    if (interrupted > 0) parts.push(escapeHtml(t('swarm.summary.interrupted', { count: interrupted })));
-    if (stalled > 0) parts.push(escapeHtml(t('swarm.summary.stalled', { count: stalled })));
-    if (pending > 0 && isActive) parts.push(escapeHtml(t('bgActivity.summaryWaiting', { count: pending })));
-    if (unknown > 0) parts.push(escapeHtml(t('swarm.summary.unknown', { count: unknown })));
-    headerSubtitle = `<span class="sw-header-subtitle">${parts.join(" · ")}</span>`;
-  }
-
-  /* ── Verdict: ONE chip for the whole run, as [tone, label, tooltip]. The
-     tone also tints the header glyph (data-sw-tone). Async outranks Complete
-     while background agents remain unresolved. ── */
-  const stillRunningAsync = !isStale && !!round._asyncRunning && (running > 0 || pending > 0);
-  let verdict;
-  if (launchFailure) {
-    verdict = ["error", t('swarm.launchFailed')];
-  } else if (failed > 0 && running === 0 && pending === 0 && finished === total) {
-    verdict = ["error", t(done === 0 ? 'swarm.phase.failed' : 'swarm.failure.mixed')];
-  } else if (interrupted > 0 && running === 0 && pending === 0) {
-    verdict = ["stale", t('swarm.phase.interrupted'), t('swarm.restart.continueHint')];
-  } else if (isStale) {
-    verdict = ["stale", t('swarm.status.stale'), t('swarm.status.staleHint')];
-  } else if (total === 0 && isActive) {
-    verdict = ["planning", t('swarm.status.planning')];
-  } else if (isActive && running === 0 && pending > 0 && unknown === 0) {
-    verdict = ["queued", t('swarm.phase.queued')];
-  } else if (isActive && running === 0 && unknown > 0) {
-    verdict = ["stale", t('swarm.status.unconfirmed')];
-  } else if (isActive) {
-    verdict = ["running", t('swarm.phase.running')];
-  } else if (stillRunningAsync) {
-    verdict = ["async", t('swarm.status.background', { count: running + pending }), t('swarm.status.backgroundHint')];
-  } else if (round._swarmError) {
-    /* Explicit driver failure outranks inferred agent counts. */
-    verdict = ["error", t('swarm.phase.failed'), round._swarmError];
-  } else if (aborted > 0) {
-    verdict = ["error", t(aborted === total ? 'swarm.phase.aborted' : 'swarm.status.partlyCancelled')];
-  } else if (stalled > 0) {
-    verdict = ["stale", t('swarm.phase.stalled')];
-  } else if (failed > 0) {
-    verdict = ["error", t(done === 0 ? 'swarm.phase.failed' : 'swarm.failure.mixed')];
-  } else if (finished < total || (total === 0 && !round._swarmSnapshot?.settled)) {
-    /* No terminal agent or settled snapshot is never Complete. Deliberately
-       ignore `_swarmEndTime`: reconciliation freezes it even when truth for
-       every agent remains unknown. */
-    _swScheduleUnconfirmedProbe(round);
-    verdict = ["stale", t('swarm.status.unconfirmed'), t('swarm.status.unconfirmedHint')];
-  } else {
-    verdict = ["done", t('swarm.phase.complete')];
-  }
-  const [tone, verdictLabel, verdictHint] = verdict;
-  const verdictGlyph = (tone === "running" || tone === "planning") ? '<span class="sw-spinner"></span>'
-    : tone === "async" ? '<span class="sw-async-dot"></span>'
-    : tone === "done" ? _SW_STATUS_SVG.done
-    : tone === "error" ? _SW_STATUS_SVG.failed
-    : tone === "queued" ? _SW_STATUS_SVG.pending
-    : _SW_STATUS_SVG.stale;
-  const statusPill = `<span class="sw-status-pill sw-pill-${tone}"`
-    + (verdictHint ? ` title="${escapeHtml(verdictHint)}"` : "")
-    + `>${verdictGlyph} ${escapeHtml(verdictLabel)}</span>`;
-
-  /* ── Completion bar (only when agents exist) ── */
-  let progressBar = "";
-  if (total > 0) {
-    /* Completion matches the label, not admission: running and unresolved
-       agents contribute no fill. Do not round unfinished rosters to 100%.
-       The success color occupies its fraction of the finished portion.
-       The header counts are the visible summary; the bar names its exact
-       fraction to assistive technology instead of repeating it in text. */
-    const hasErrors = failed + aborted > 0;
-    const fillClass = hasErrors ? " has-errors" : "";
-    const fillStyle = `width:${(finished / total) * 100}%;` +
-      (hasErrors ? `--ok-pct:${(done / finished) * 100}%;` : "");
-    const progressLabel = escapeHtml(t('swarm.summary.finished', { finished, total }));
-    progressBar = `<div class="sw-progress" role="progressbar" aria-valuemin="0"` +
-      ` aria-valuemax="${total}" aria-valuenow="${finished}" aria-label="${progressLabel}">` +
-      `<div class="sw-progress-track">` +
-        `<div class="sw-progress-fill${fillClass}" style="${fillStyle}"></div>` +
-      `</div>` +
-    `</div>`;
-  }
-
-  /* ── Agent cards (collapsible) ── */
-  let agentCards = "";
-  if (agents.length > 0) {
-    agentCards = agents.map((a, i) => {
-      const sIcon = _swStatusIcon(a.status);
-      const taskNum = `#${i + 1}`;
-      const objective = escapeHtml(a.objective || "");
-      /* FULL answer — the panel is a debugging surface, so the sub-agent's
-         result is never clipped. The durable snapshot carries the complete
-         text and CSS owns the visual bounding (scroll), not a JS slice. */
-      const preview = a.preview || a.error || "";
-      /* Backend log token — matches `[Agent:%s]` in packages/tofu-orchestration/src
-         (self.agent_id = f'agent-{role}-{spec.id}') so a user copying
-         the chip can grep server logs directly. */
-      const role = (a.role || "general");
-      const canonicalId = (a.id || "");
-      const grepToken = swarmAgentLogId(a);
-      const roleLabel = escapeHtml(role);
-      const idChip = canonicalId
-        ? `<button type="button" class="sw-a-id" title="${escapeHtml(t('swarm.copyAgentId'))}" data-grep="${escapeHtml(grepToken)}" data-tofu-action="_swarmCopyAgentId(this,event)">${escapeHtml(grepToken)}</button>`
-        : "";
-      /* Concrete model this agent runs on (spec override → role tier →
-         parent default), resolved server-side and sent on spawn / start /
-         complete events. */
-      const modelChip = a.model
-        ? `<span class="sw-a-model" title="${escapeHtml(a.model)}">${escapeHtml(a.model)}</span>`
-        : "";
-
-      /* ── Status class ── */
-      let sClass;
-      if (a.status === "done" || a.status === "completed") sClass = "sw-a-done";
-      else if (a.status === "failed" || a.status === "error") sClass = "sw-a-failed";
-      else if (['aborted', 'cancelled', 'canceled'].includes(a.status)) sClass = 'sw-a-failed';
-      else if (a.status === "stalled") sClass = "sw-a-stalled";
-      else if (a.status === "running" || a.status === "thinking") sClass = "sw-a-running";
-      else sClass = "sw-a-pending";
-
-      /* ── Phase pill: one word per state, whichever event vocabulary
-         delivered it (policy in swarm-agent-presentation.ts). ── */
-      const phaseLabel = swarmAgentPhaseLabel(a, (key, _fallback, args) => t(key, args));
-
-      /* ── Agent elapsed ── */
-      let agentTimer = "";
-      const aRunning = a.status === "running" || a.status === "thinking";
-      if (aRunning && a._startedAt) {
-        // Live-ticking timer driven by the 1Hz updater (data-sw-start).
-        const txt = _swElapsedText(Math.floor((Date.now() - a._startedAt) / 1000));
-        agentTimer = `<span class="sw-a-timer" data-sw-start="${a._startedAt}">${txt}</span>`;
-      } else if (Number(a.elapsed) > 0) {
-        agentTimer = `<span class="sw-a-timer">${_swElapsedText(Math.round(Number(a.elapsed)))}</span>`;
-      }
-
-      /* ── Agent body, in reading order: brief → work → result ── */
-      let bodyContent = "";
-
-      /* The brief stays one quiet line (its opening sentence) until the
-         reader opens it; the full instructions are never clipped. */
-      if (objective) {
-        const brief = escapeHtml(swarmAgentBrief(a.objective));
-        bodyContent += `<details class="sw-a-task"><summary>` +
-          `<span class="sw-a-task-label">${escapeHtml(t('swarm.taskInstructions'))}</span>` +
-          `<span class="sw-a-task-brief">${brief}</span></summary>` +
-          `<div class="sw-a-objective">${objective}</div></details>`;
-      }
-
-      /* Prerequisites use the same #N ordinals as the agent rows. */
-      if (a.dependsOn && a.dependsOn.length > 0) {
-        const depHTML = a.dependsOn.map(depId => {
-          const depIndex = agents.findIndex(x => x.id === depId);
-          const depAgent = agents[depIndex];
-          const depLabel = depAgent ? `#${depIndex + 1}` : depId;
-          const depDone = depAgent && (depAgent.status === "done" || depAgent.status === "completed");
-          return `<span class="sw-dep-tag${depDone ? ' sw-dep-done' : ''}">${depDone ? _SW_STATUS_SVG.done + ' ' : ''}${escapeHtml(depLabel)}</span>`;
-        }).join("");
-        bodyContent += `<div class="sw-a-deps"><span class="sw-a-deps-label">${escapeHtml(t('swarm.dependsOn'))}</span>${depHTML}</div>`;
-      }
-
-      /* Per-call timeline in the parent tool panel's glyph language: one
-         tool glyph per row, tinted by the call's state. Earlier calls fold
-         above the latest one, so the body reads chronologically. */
-      const projectedCalls = projectAgentTimeline(a, t);
-      const timelineCalls = projectedCalls.filter(call => call.entryKind !== 'message_receipt');
-      const messageCalls = projectedCalls.filter(call => call.entryKind === 'message_receipt');
-      const omittedToolCalls = Number(a._toolCallsOmitted || 0);
-
-      /* Tool names alone are evidence only when no per-call record exists. */
-      if (timelineCalls.length === 0 && omittedToolCalls === 0 && a.tools && a.tools.length > 0) {
-        const toolHTML = a.tools.slice(-6).map(name => {
-          const td = _TOOL_DISPLAY[name];
-          const label = td ? (td.label || name) : name;
-          return `<span class="sw-a-tool-tag" title="${escapeHtml(name)}">${toolRoundSvg({ toolName: name })}${escapeHtml(label)}</span>`;
-        }).join("");
-        const more = a.tools.length > 6 ? `<span class="sw-a-tool-tag">+${a.tools.length - 6}</span>` : "";
-        bodyContent += `<div class="sw-a-tools">${toolHTML}${more}</div>`;
-      }
-
-      if (timelineCalls.length > 0 || messageCalls.length > 0 || omittedToolCalls > 0) {
-        const renderCall = (c, index) => {
-          const glyph = c.entryKind === 'message_receipt'
-            ? _SW_SVG.message : toolRoundSvg({ toolName: c.toolName });
-          const elapsedStr = (typeof c.elapsed === "number") ? `${c.elapsed.toFixed(1)}s` : "";
-          const detailIsError = !!c.error || !!c.errorTruncated
-            || Number(c.errorFullChars || 0) > 0;
-          const detail = detailIsError ? (c.error || "") : (c.preview || "");
-          const detailTruncated = detailIsError
-            ? !!c.errorTruncated : !!c.previewTruncated;
-          const fullChars = Number(detailIsError
-            ? c.errorFullChars : c.previewFullChars) || detail.length;
-          const omittedChars = Math.max(0, fullChars - detail.length);
-          const truncationNote = detailTruncated
-            ? `<div class="sw-tl-truncated">${escapeHtml(t("swarm.toolPreviewTruncated", { count: omittedChars.toLocaleString() }))}</div>`
-            : "";
-          const expandable = !!detail || detailTruncated;
-          const latest = c.entryKind !== 'message_receipt' && index === timelineCalls.length - 1;
-          const toggle = expandable && (!latest || c.entryKind === 'message_receipt');
-          const rowTag = toggle ? 'details' : 'div';
-          const lineTag = toggle ? 'summary' : 'div';
-          const row = `<${rowTag} class="sw-tl-row sw-tl-${escapeHtml(c.entryKind === 'message_receipt' ? 'receipt' : c.status || 'unknown')}${toggle ? ' sw-tl-expandable' : ''}" data-call-id="${escapeHtml(c.callId || '')}">` +
-              `<${lineTag} class="sw-tl-line">` +
-                `<span class="sw-tl-icon">${glyph}</span>` +
-                `<span class="sw-tl-name">${escapeHtml(c.toolName || "?")}</span>` +
-                (c.argsBrief ? `<span class="sw-tl-args" title="${escapeHtml(c.argsBrief)}">${escapeHtml(c.argsBrief)}</span>` : "") +
-                (elapsedStr ? `<span class="sw-tl-elapsed">${elapsedStr}</span>` : "") +
-                (toggle ? `<span class="sw-tl-chev">${_SW_SVG.chevron}</span>` : "") +
-              `</${lineTag}>` +
-              (expandable
-                ? `<div class="sw-tl-detail${detailIsError ? ' sw-tl-detail-error' : ''}">${escapeHtml(detail)}${truncationNote}</div>`
-                : "") +
-            `</${rowTag}>`;
-          return latest ? `<div class="sw-a-latest"><div class="sw-a-activity-label">${escapeHtml(c.entryKind === 'message_receipt' ? t('tool.agentMessageReceived') : t('swarm.latestTool'))}</div>${row}</div>` : row;
-        };
-        const rowsHTML = timelineCalls.map(renderCall);
-        const messageHTML = messageCalls.length
-          ? `<details class="sw-a-messages"><summary>${escapeHtml(t('swarm.messagesTitle'))} · ${messageCalls.length}</summary>${messageCalls.map(renderCall).join('')}</details>` : '';
-        const omittedHTML = omittedToolCalls > 0
-          ? `<div class="sw-tl-omitted">${escapeHtml(t("swarm.toolCallsOmitted", { count: omittedToolCalls.toLocaleString() }))}</div>`
-          : "";
-        const latestHTML = rowsHTML.pop() || '';
-        const historyHTML = rowsHTML.length || omittedToolCalls > 0
-          ? `<details class="sw-a-tool-history"><summary>${escapeHtml(t('swarm.recentTools', { count: rowsHTML.length + omittedToolCalls }))}</summary>${omittedHTML}${rowsHTML.join('')}</details>` : '';
-        bodyContent += `<div class="sw-a-timeline">${historyHTML}${latestHTML}${messageHTML}</div>`;
-      } else if (aRunning) {
-        bodyContent += `<div class="sw-a-activity-empty">${escapeHtml(t('swarm.awaitingTools'))}</div>`;
-      }
-
-      // Preview — live stream with typing cursor
-      if (preview && (a.status === "running" || a.status === "thinking")) {
-        bodyContent += `<div class="sw-a-preview sw-a-preview-live">${escapeHtml(preview)}<span class="sw-typing-cursor">▍</span></div>`;
-      } else if (preview && (a.status === "done" || a.status === "completed")) {
-        bodyContent += `<div class="sw-a-preview">${escapeHtml(preview)}</div>`;
-      } else if (a.status === "failed" || a.status === "error") {
-        const failure = swarmAgentFailureCard(a.failure || a.error, preview,
-          _swAgentModifiedCount(a), (key) => t(key));
-        bodyContent += `<div class="sw-a-err" role="note">` +
-          `<div class="sw-a-err-title">${escapeHtml(failure.title)}</div>` +
-          `<div>${escapeHtml(failure.recovery)}</div>` +
-          `<details class="sw-a-err-details"><summary>${escapeHtml(t('swarm.failure.details'))}</summary>` +
-          `<div class="sw-a-err-reason">${escapeHtml(failure.detail)}</div></details></div>`;
-
-        if (a.preview && a.preview !== a.error && a.preview !== failure.detail) {
-          bodyContent += `<div class="sw-a-preview">${escapeHtml(a.preview)}</div>`;
-        }
-      }
-
-      /* Elapsed already sits on the agent row; only usage remains. */
-      if (a.tokens) {
-        bodyContent += `<div class="sw-a-meta">${_swTokenText(a.tokens)} tok</div>`;
-      }
-
-      /* Auto-open running agents, collapse done ones */
-      const autoOpen = ["running", "thinking", "failed", "error"].includes(a.status) ? " sw-a-open" : "";
-
-      /* File-modification flag — agents that wrote/edited files warrant
-         closer review, so mark them with a pencil pill + the edit count. */
-      const editCount = _swAgentModifiedCount(a);
-      const editPill = editCount > 0
-        ? `<span class="sw-a-edited" title="${escapeHtml(t('swarm.editedFiles', { count: editCount }))}">${_SW_SVG.pencil}${editCount}</span>`
-        : "";
-
-      return `<div class="sw-agent ${sClass}${autoOpen}" data-agent-id="${escapeHtml(a.id || '')}" data-sw-agent-status="${escapeHtml(a.status || '')}">` +
-        `<div class="sw-a-header" data-tofu-action="_swarmToggleClass(this,'.sw-agent','sw-a-open')">` +
-          `<span class="sw-a-status-icon">${sIcon}</span>` +
-          `<span class="sw-a-num">${taskNum}</span>` +
-          `<span class="sw-a-ident"><span class="sw-a-role-tag">${roleLabel}</span>` +
-            ((idChip || modelChip) ? `<span class="sw-a-ids">${idChip}${modelChip}</span>` : "") +
-          `</span>` +
-          editPill +
-          `<span class="sw-a-phase-pill">${escapeHtml(phaseLabel)}</span>` +
-          agentTimer +
-          `<span class="sw-a-chevron">${_SW_SVG.chevron}</span>` +
-        `</div>` +
-        (bodyContent ? `<div class="sw-a-body">${bodyContent}</div>` : "") +
-      `</div>`;
-    }).join("");
-  }
-
-  /* ── Empty-body note ──
-     A settled panel whose roster is unrecoverable (no durable snapshot and
-     the persisted spawn handle gone or unparseable) used to render
-     header-only: the collapse toggle then hid zero elements and the click
-     read as dead. Render an honest note so the header always has something
-     to expand. */
-  let emptyNote = "";
-  if (agents.length === 0 && !isActive) {
-    emptyNote = launchFailure
-      ? `<div class="sw-agent-grid"><div class="sw-a-err" role="note"><div class="sw-a-err-title">${escapeHtml(t('swarm.launchFailed'))}</div><div>${escapeHtml(t('swarm.launchFailedHint'))}</div><details class="sw-a-err-details"><summary>${escapeHtml(t('swarm.failure.details'))}</summary><pre class="sw-a-err-reason">${escapeHtml(launchFailure)}</pre></details></div></div>`
-      : `<div class="sw-agent-grid"><div class="sw-empty">${escapeHtml(t("swarm.panelEmpty"))}</div></div>`;
-  }
-  /* ── Usage footer: run totals only (count and elapsed live in the header) ── */
-  let statsFooter = "";
-  const stats = round._swarmStats;
-  if (stats && (stats.totalTokens || stats.totalCostUsd)) {
-    const footerParts = [];
-    if (stats.totalTokens) footerParts.push(`${_swTokenText(stats.totalTokens)} tok`);
-    if (stats.totalCostUsd) footerParts.push(`$${stats.totalCostUsd.toFixed(4)}`);
-    statsFooter = `<div class="sw-footer">${footerParts.join('<span class="sw-footer-sep">·</span>')}</div>`;
-  }
-
-  return `<div class="sw-panel${isActive ? ' sw-active' : ' sw-complete'}" data-sw-tone="${tone}">` +
-    `<div class="sw-header" data-tofu-action="_swarmToggleClass(this,'.sw-panel','sw-collapsed')">` +
-      `<div class="sw-header-left">` +
-        `<span class="sw-header-icon" aria-hidden="true">${_SW_SVG.hub}</span>` +
-        `<div class="sw-header-info">` +
-          `<span class="sw-header-title">${escapeHtml(t('swarm.title'))}</span>` +
-          headerSubtitle +
-        `</div>` +
-      `</div>` +
-      `<div class="sw-header-right">` +
-        /* The debug anchor leads the cluster: it is hover-only chrome in the
-           reading surface, so at rest it must not hold a gap before the caret. */
-        (inspectorAnchorHtml || "") +
-        statusPill +
-        (elapsed ? `<span class="sw-header-timer"${tickerAttr}>${elapsed}</span>` : "") +
-        `<span class="sw-chevron">${_SW_SVG.chevron}</span>` +
-      `</div>` +
-    `</div>` +
-    progressBar +
-    (agentCards ? `<div class="sw-agent-grid">${agentCards}</div>` : emptyNote) +
-    statsFooter +
-  `</div>`;
-}
-
-/* ── Stuck swarm-panel reconciler (Option 2) ──
- * The live `_swarmActive` / `_asyncRunning` flags are cleared ONLY by a
- * terminal `swarm_phase:complete` SSE event (sse_handlers_swarm.js) or an
- * inbox-inject that observes all agents terminal (sse_handlers_lifecycle.js).
- * If the server restarts (or the SSE stream drops) after the swarm finished
- * but before that event reaches an open tab, the panel is stuck "Running"
- * forever with no poll loop running to fix it — the exact zombie the user
- * reported. The staleness guard above hides the symptom after _SW_STALE_MS;
- * this reconciler fixes the root state sooner by asking the backend whether
- * the swarm is actually still alive, and settling the panel if not.
- *
- * Runs on a slow, backed-off interval (not per-second) and only while the
- * visible surface has demand. Both live and reloaded unresolved rosters
- * recover through the same bounded merge; parent liveness is not proof that
- * child pushes arrived. Settled snapshots always win over late responses. */
-function _swarmRoundTaskId(msg, conv, round) {
-  /* Probe-key precedence, most-authoritative first:
-     1. ``round._swarmKey`` — the backend-stamped session key (conv-scoped),
-        carried on the spawning event. ALWAYS resolves to the session.
-     2. ``conv.id`` — IS the swarm key for every conv-scoped session
-        (``swarm_key_for`` prefers convId). Covers panels persisted before
-        the _swarmKey stamp existed.
-     3. the SPAWNING task id (``msg._taskId``) — resolves via the server-side
-        alias table. ONLY a fallback: probing with a LATER turn's task id
-        misses the alias table and the route answers active:false for a LIVE
-        swarm — the false-settle
-        that froze panels into Unconfirmed with every agent 无结果. */
-  return (round && round._swarmKey) || (conv && conv.id)
-      || (msg && msg._taskId) || null;
-}
-
-function _applyBackendSwarmAgents(round, backendAgents, beforeProbeFingerprint) {
-  /* Apply the /api/v4/swarm/status per-agent rows onto the panel roster.
-     Shared by the settle path (_settleStuckSwarmRound) and the resurrect
-     path (reconciler active===true): the backend vocabulary maps
-     'completed'→'done' and carries the failure reason, so a panel that
-     re-attaches to a LIVE swarm shows real per-agent progress instead of
-     frozen spawn-time stubs. Agents the panel never heard of (a spawn_more
-     wave launched while this tab was detached) are grafted on. Returns the
-     Set of roster ids that had a backend row (matched + grafted), so the
-     settle path can tell "no authoritative row" apart from "backend row". */
-  backendAgents = swarmStatusAgents(round, backendAgents || []);
-  round._swarmAgents = mergeSwarmAgentCards(round, _recoverSwarmAgents(round, []));
-  // A pending/running response sampled before a push cannot undo that newer
-  // admission transition. Terminal evidence still wins. The baseline exists
-  // only for this bounded probe, never as another agent-state registry.
-  if (beforeProbeFingerprint !== undefined
-      && beforeProbeFingerprint !== swarmStatusFingerprint(round._swarmAgents)) {
-    backendAgents = backendAgents.filter(agent => ['completed', 'done', 'failed',
-      'error', 'aborted', 'cancelled', 'canceled', 'stalled'].includes(agent.status));
-  }
-  const byId = {};
-  for (const ba of (backendAgents || [])) {
-    const id = ba && (ba.id || ba.agentId);
-    if (id) byId[id] = ba;
-  }
-  if (!Array.isArray(round._swarmAgents)) round._swarmAgents = [];
-  const answered = new Set();
-  for (const a of round._swarmAgents) {
-    const ba = a && a.id ? byId[a.id] : null;
-    if (!ba) continue;
-    answered.add(a.id);
-    /* Shared merge below owns all status precedence, including cancellation
-       and stale pending replies; never mutate the base verdict before merging. */
-    /* Error transparency: the backend status carries the failure reason
-       (in-memory get_status AND the durable persisted row) — show WHY, not
-       just THAT. */
-    if (ba.error) {
-      a.failure = ba.error;
-      a.error = swarmFailureReason(ba.error);
-      if (!a.preview) a.preview = a.error;
-    }
-    if (ba.role && !a.role) a.role = ba.role;
-    if (ba.objective && !a.objective) a.objective = ba.objective;
-    Object.assign(a, mergeSwarmAgent(a, ba));
-  }
-  /* Graft agents the panel never heard of (spawn_more while detached). */
-  for (const ba of (backendAgents || [])) {
-    const id = ba && (ba.id || ba.agentId);
-    if (!id || answered.has(id)) continue;
-    if (round._swarmAgents.some(a => a && a.id === id)) continue;
-    const ns = ba.status === "completed" ? "done" : (ba.status || "pending");
-    round._swarmAgents.push({
-      ...normalizeSwarmAgent(ba),
-      id,
-      role: ba.role || "general",
-      objective: ba.objective || "",
-      status: ns,
-      phase: ns === "done" ? "done" : ns === "failed" ? "error" : ns,
-      preview: ba.preview || swarmFailureReason(ba.error),
-      error: swarmFailureReason(ba.error),
-      failure: ba.error,
-      tools: ba.tools || [],
-    });
-    answered.add(id);
-  }
-  return answered;
-}
-
-function _settleStuckSwarmRound(round, backendAgents) {
-  /* Apply backend truth; preserve missing per-agent outcomes as unknown. */
-  round._swarmActive = false;
-  round._asyncRunning = false;
-  if (round.status !== "done") round.status = "done";
-  if (!round._swarmEndTime) {
-    round._swarmEndTime = Date.now();
-    if (round._swarmStartTime) {
-      round._elapsed = ((round._swarmEndTime - round._swarmStartTime) / 1000).toFixed(1) + "s";
-    }
-  }
-  const answered = _applyBackendSwarmAgents(round, backendAgents);
-  for (const a of (round._swarmAgents || [])) {
-    if (a && a.id && answered.has(a.id)) continue;
-    if (a.status === "running" || a.status === "thinking"
-        || a.status === "pending" || !a.status) {
-      /* The swarm ended, but this agent's outcome is not known. */
-      a.status = "unknown";
-      a.phase = "unknown";
-    }
-  }
-}
-
-const _SW_RECONCILE_INTERVAL_MS = SWARM_RECONCILIATION_POLICY.intervalMs;
-const _SW_RECONCILE_FAST_MS = SWARM_RECONCILIATION_POLICY.fastMs;
-const _swFastProbeAtByRoundKey = new Map();
-
-function _swarmPresentationRoundKey(round, index) {
-  /* Provider call ids and model rounds repeat after continue/regenerate.
-     Recovery owns one scoped launch, never an array position or bare call id.
-     A changed roster/run invalidates an in-flight response; fresh discovery
-     will probe that new owner instead of grafting the old reply onto it. */
-  const callId = String(round?.toolCallId || round?.id || '');
-  return JSON.stringify([
-    String(round?.attemptId || ''), String(round?.taskId || ''),
-    swarmRoundRunId(round || {}), callId,
-    round?.llmRound ?? null, round?.roundNum ?? null,
-    swarmRoundAgentIds(round || {}).slice().sort(),
-    callId ? null : round?._swarmStartTime ?? null,
-    callId ? null : index ?? null,
-  ]);
-}
-
-function _swScheduleUnconfirmedProbe(round) {
-  /* First-truth fast path: rendering an Unconfirmed pill advances the shared
-     demand scheduler instead of creating a second, untracked timer class. */
-  const now = Date.now();
-  const key = _swarmPresentationRoundKey(round);
-  const previous = _swFastProbeAtByRoundKey.get(key) || 0;
-  if (now - previous < 15000) return;
-  _swFastProbeAtByRoundKey.set(key, now);
-  if (_swFastProbeAtByRoundKey.size > 256) {
-    for (const [candidate, timestamp] of _swFastProbeAtByRoundKey) {
-      if (now - timestamp > 60000) _swFastProbeAtByRoundKey.delete(candidate);
-    }
-  }
-  _swDemandReconciliation(_SW_RECONCILE_FAST_MS);
-}
-
-const _swReconcileStateByRound = new Map();
-
-function _swReconcileStateKey(convId, turnId, round, index) {
-  return JSON.stringify([convId, turnId, _swarmPresentationRoundKey(round, index)]);
-}
-
-function _swReconcileStateFor(key) {
-  const now = Date.now();
-  let state = _swReconcileStateByRound.get(key);
-  if (!state) {
-    state = {
-      checked: false,
-      unknowns: 0,
-      unchangedActivePolls: 0,
-      activeFingerprint: '',
-      nextProbeAt: 0,
-      at: now,
-    };
-    _swReconcileStateByRound.set(key, state);
-  } else {
-    state.at = now;
-  }
-  /* Mirror _swFastProbeAtByRoundKey's self-pruning so per-round reconcile
-     state cannot grow unbounded once a round settles and stops being swept. */
-  if (_swReconcileStateByRound.size > 256) {
-    for (const [candidate, candidateState] of _swReconcileStateByRound) {
-      if (now - candidateState.at > 60000) {
-        _swReconcileStateByRound.delete(candidate);
-      }
-    }
-  }
-  return state;
-}
-
-function _swFindPresentationRound(projection, identity) {
-  const rounds = Array.isArray(projection?.toolRounds)
-    ? projection.toolRounds : [];
-  const matches = rounds.filter((round, index) =>
-    _swarmPresentationRoundKey(round, index) === identity);
-  /* Absent or ambiguous identity is not permission to mutate a nearby launch. */
-  return matches.length === 1 && swarmRoundNeedsRecovery(matches[0])
-    ? matches[0] : null;
-}
-
-function _swUpdateReconciledRound(entry, updateRound) {
-  const owner = runtimeScope.ConversationSwarmPresentation;
-  return owner?.update?.(entry.conv, entry.turnId, (projection) => {
-    const round = _swFindPresentationRound(
-      projection, entry.roundIdentity,
-    );
-    if (!round) return false;
-    if ((!Array.isArray(round._swarmAgents) || round._swarmAgents.length === 0)
-        && typeof _recoverSwarmAgents === 'function') {
-      const recovered = _recoverSwarmAgents(round, projection.toolRounds || []);
-      if (recovered.length) round._swarmAgents = recovered;
-    }
-    updateRound(round);
-    return true;
-  });
-}
-
-/* The owner's live activity feed lists this run with an unfinished roster
-   agent. A status probe that answers unknown cannot outvote that evidence. */
-function _swLiveActivityHoldsRun(taskId, runId, agentIds) {
-  const swarms = runtimeScope.backgroundActivitySwarms?.() || [];
-  return swarms.some((frame) => {
-    const frameRun = String(frame?.swarm_id || frame?.swarm_run_id || '');
-    if (runId ? frameRun !== runId : frame?.swarm_key !== taskId) return false;
-    return (frame.agents || []).some((agent) => agent
-      && (!agentIds.size || agentIds.has(String(agent.id)))
-      && ['pending', 'running', 'retrying', 'thinking', 'waiting', 'queued']
-        .includes(agent.status));
-  });
-}
-
-async function _reconcileStuckSwarmPanelsOnce() {
-  if (typeof Api === "undefined" || !Api.swarm || !Api.swarm.status) return null;
-  if (typeof conversations === "undefined" || !Array.isArray(conversations)) return null;
-  const owner = runtimeScope.ConversationSwarmPresentation;
-  if (!owner?.candidates || !owner?.update) return null;
-  let nextDelayMs = null;
-  const requestFollowup = (delayMs = _SW_RECONCILE_INTERVAL_MS) => {
-    const boundedDelay = Math.max(0, Number(delayMs) || 0);
-    nextDelayMs = nextDelayMs == null
-      ? boundedDelay : Math.min(nextDelayMs, boundedDelay);
-  };
-  /* Discover immutable Turn identities; probe each backend task once. */
-  const probes = new Map();
-  for (const conv of conversations) {
-    if (!conv?.id) continue;
-    for (const turn of owner.candidates(conv)) {
-      const projection = turn?.projection || {};
-      const rounds = Array.isArray(projection.toolRounds)
-        ? projection.toolRounds : [];
-      const messageView = {
-        ...projection, role: 'assistant', _turnId: turn.turnId,
-      };
-      rounds.forEach((round, roundIndex) => {
-        if (!round || !swarmRoundNeedsRecovery(round)) return;
-        const stateKey = _swReconcileStateKey(
-          conv.id, turn.turnId, round, roundIndex,
-        );
-        const reconcileState = _swReconcileStateFor(stateKey);
-        if (reconcileState.checked) return;
-        const now = Date.now();
-        if (now < Number(reconcileState.nextProbeAt || 0)) {
-          requestFollowup(reconcileState.nextProbeAt - now);
-          return;
-        }
-        /* Parent liveness does not prove child telemetry arrived. The same
-           bounded, monotonic recovery merge heals missed pushes on live Turns. */
-        const agents = mergeSwarmAgentCards(round, _recoverSwarmAgents(round, rounds));
-        if (!(round._swarmActive || round._asyncRunning)) {
-          const settledSnapshot = Boolean(
-            round._swarmSnapshot?.settled,
-          );
-          const unresolved = agents.some((agent) => !agent || !agent.status
-            || ['pending', 'running', 'thinking', 'unknown', 'stalled',
-              'waiting', 'queued'].includes(agent.status));
-          if (settledSnapshot || !agents.length || !unresolved) return;
-        }
-        const taskId = _swarmRoundTaskId(messageView, conv, round);
-        if (!taskId) return;
-        const entry = {
-          conv,
-          turnId: turn.turnId,
-          roundIdentity: _swarmPresentationRoundKey(round, roundIndex),
-          roundIndex,
-          roundNum: round.roundNum,
-          startedAt: Number(round._swarmStartTime || 0),
-          stateKey,
-          agentFingerprint: swarmStatusFingerprint(agents),
-        };
-        /* One probe per run: the conversation's later wave never answers for
-           this launch, and an ended run's roster is answered from its durable
-           run results. A launch without run evidence keeps the session probe. */
-        const runId = swarmRoundExplicitRunId(round);
-        const probeKey = JSON.stringify([taskId, runId]);
-        if (!probes.has(probeKey)) {
-          probes.set(probeKey, { taskId, runId, agentIds: new Set(), entries: [] });
-        }
-        const probe = probes.get(probeKey);
-        for (const agentId of swarmRoundAgentIds(round)) probe.agentIds.add(agentId);
-        probe.entries.push(entry);
-      });
-    }
-  }
-  for (const { taskId, runId, agentIds, entries } of probes.values()) {
-    let status;
-    try {
-      status = await Api.swarm.status(taskId,
-        runId ? { run: runId, agents: [...agentIds] } : undefined);
-    } catch (error) {
-      console.warn('[Swarm] reconcile probe failed task=' +
-        String(taskId).slice(0, 8) + ': ' + (error?.message || error));
-      requestFollowup();
-      continue;
-    }
-    if (!status) {
-      requestFollowup();
-      continue;
-    }
-    if (status.awaitingContinue === true && status.known === true) {
-      for (const entry of entries) {
-        _swUpdateReconciledRound(entry, (round) => {
-          _applyBackendSwarmAgents(round, status.agents, entry.agentFingerprint);
-          round._swarmActive = false;
-          round._asyncRunning = false;
-        });
-      }
-      continue;
-    }
-    if (status.active === false && status.known !== false) {
-      for (const entry of entries) {
-        console.warn('[Swarm] backend reports task=' +
-          String(taskId).slice(0, 8) + ' inactive; settling round ' +
-          String(entry.roundNum || ''));
-        _swUpdateReconciledRound(entry, (round) => {
-          _settleStuckSwarmRound(round, status.agents);
-        });
-        _swReconcileStateFor(entry.stateKey).checked = true;
-      }
-      continue;
-    }
-    if (status.active !== true && _swLiveActivityHoldsRun(taskId, runId, agentIds)) {
-      requestFollowup();
-      continue;
-    }
-    if (status.active !== true) {
-      const now = Date.now();
-      for (const entry of entries) {
-        const reconcileState = _swReconcileStateFor(entry.stateKey);
-        reconcileState.unchangedActivePolls = 0;
-        reconcileState.activeFingerprint = '';
-        reconcileState.nextProbeAt = 0;
-        reconcileState.unknowns += 1;
-        const age = entry.startedAt ? now - entry.startedAt : Infinity;
-        if (reconcileState.unknowns < 3 || age <= 60000) {
-          requestFollowup();
-          continue;
-        }
-        const terminalAgents = (status.agents || []).filter((agent) => agent
-          && ['completed', 'failed', 'done', 'cancelled', 'aborted']
-            .includes(agent.status));
-        _swUpdateReconciledRound(entry, (round) => {
-          _settleStuckSwarmRound(round, terminalAgents);
-        });
-        reconcileState.checked = true;
-      }
-      continue;
-    }
-    const now = Date.now();
-    for (const entry of entries) {
-      const reconcileState = _swReconcileStateFor(entry.stateKey);
-      reconcileState.unknowns = 0;
-      const fingerprint = swarmStatusFingerprint(status.agents || []);
-      if (fingerprint === reconcileState.activeFingerprint) {
-        reconcileState.unchangedActivePolls += 1;
-      } else {
-        reconcileState.activeFingerprint = fingerprint;
-        reconcileState.unchangedActivePolls = 0;
-      }
-      /* A detached live swarm has no SSE owner, so retain status recovery but
-         back off when successive probes report the same facts. The scheduler
-         sleeps directly to the earliest due probe; 20→40→80→120s bounds both
-         browser wakeups, request noise, and terminal-detection delay. */
-      const backoffMs = Math.min(
-        120000,
-        _SW_RECONCILE_INTERVAL_MS
-          * (2 ** Math.min(reconcileState.unchangedActivePolls, 3)),
-      );
-      reconcileState.nextProbeAt = now + backoffMs;
-      requestFollowup(backoffMs);
-      _swUpdateReconciledRound(entry, (round) => {
-        round._swActiveConfirmedAt = now;
-        round._swarmActive = true;
-        if (!round._swarmStartTime && status.created_at) {
-          const createdMs = Number(status.created_at) * 1000;
-          if (Number.isFinite(createdMs) && createdMs > 1e12
-              && createdMs <= now) round._swarmStartTime = createdMs;
-        }
-        _applyBackendSwarmAgents(round, status.agents, entry.agentFingerprint);
-      });
-      if (status.error) {
-        console.warn('[Swarm] reconcile status error task=' +
-          String(taskId).slice(0, 8) + ': ' + status.error);
-      }
-    }
-  }
-  return nextDelayMs;
-}
-
-function _swReconcileDocumentHidden() {
-  return typeof document !== 'undefined'
-    && (document.hidden === true || document.visibilityState === 'hidden'
-      || runtimeScope.nativeVisibility?.isHidden() === true);
-}
-
-function _swResumeTimerTicker() {
-  if (typeof document !== 'undefined'
-      && typeof document.querySelector === 'function'
-      && document.querySelector('.sw-panel [data-sw-start]')) {
-    _swEnsureTicker();
-  }
-}
-
-function _swSubscribeReconcileVisibility(listener) {
-  if (typeof document === 'undefined'
-      || typeof document.addEventListener !== 'function') return () => {};
-  document.addEventListener('visibilitychange', listener);
-  return () => document.removeEventListener('visibilitychange', listener);
-}
-
-const _swReconciliationScheduler = createSwarmReconciliationScheduler({
-  schedule: {
-    now: Date.now,
-    setTimeout: (callback, delayMs) => globalThis.setTimeout(callback, delayMs),
-    clearTimeout: (handle) => globalThis.clearTimeout(handle),
-  },
-  visibility: {
-    isHidden: _swReconcileDocumentHidden,
-    subscribe: _swSubscribeReconcileVisibility,
-  },
-  reconcile: _reconcileStuckSwarmPanelsOnce,
-  onHidden: _swStopTimerTicker,
-  onVisible: _swResumeTimerTicker,
-  onError: (error) => console.warn('[Swarm] reconcile cycle failed: ' +
-    (error?.message || error)),
-});
-
-function _swDemandReconciliation(delayMs = _SW_RECONCILE_INTERVAL_MS) {
-  if (typeof window === 'undefined') return;
-  _swReconciliationScheduler.demand(delayMs);
-}
-
-/* Update elapsed nodes in place without defeating the render fingerprint. */
-function _tickSwarmTimers() {
-  const els = document.querySelectorAll('.sw-panel [data-sw-start]');
-  if (!els.length) {
-    /* A future live render re-arms, so an empty tick stops immediately. */
-    _swStopTimerTicker();
-    return;
-  }
-  const now = Date.now();
-  for (const el of els) {
-    const start = +el.getAttribute('data-sw-start');
-    if (!start) continue;
-    /* Freeze zombie elapsed text at the same offline-staleness boundary. */
-    if (now - start > _SW_STALE_MS) continue;
-    const txt = _swElapsedText(Math.floor((now - start) / 1000));
-    if (el.textContent !== txt) el.textContent = txt;
-  }
-}
-/* Lazy 1Hz ticker: armed only when rendering a live elapsed-time node and
-   stopped on its first empty DOM tick. */
-function _swStopTimerTicker() {
-  if (runtimeScope._swTimerTicker != null
-      && typeof clearInterval === 'function') {
-    clearInterval(runtimeScope._swTimerTicker);
-  }
-  runtimeScope._swTimerTicker = null;
-}
-function _swEnsureTicker() {
-  if (typeof window !== 'undefined' && !_swReconcileDocumentHidden()
-      && runtimeScope._swTimerTicker == null
-      && typeof setInterval === 'function') {
-    runtimeScope._swTimerTicker = setInterval(_tickSwarmTimers, 1000);
-  }
-}
 /* ===== migrated source: execution-interactions.js ===== */
 /* Responsibility: lightweight coding-task interaction presenters.
    Entries: write approvals, subprocess stdin, and apply-code confirmation.
@@ -22841,6 +20205,12 @@ Object.assign(runtimeScope, {
   DebugShellState,
   ProjectPresentationShellState,
   _applyProjectData,
+  _TOOL_DISPLAY,
+  closeMobileSheet,
+  getConvById,
+  openOrchestrationFromAgentMode,
+  toolRoundSvg,
+  updateMobileSheet,
   _applyBrowserUI,
   _applyCodeExecUI,
   _applyFetchEnabledUI,
@@ -22885,15 +20255,24 @@ Object.assign(runtimeScope, {
   // call a compatibility endpoint of its own.
   _applyImageGenUI,
   _applyMemoryUI,
+  _buildConvItemHTML,
   _buildConvSettings,
-  _cacheBreakCulprits,
-  _cacheBreakReason,
-  _cacheBreakState,
+  _CONV_WINDOW_PAGE,
+  _CONV_WINDOW_PREFETCH_PX,
+  _conversationDisplayTitle,
+  _convStatusFlags,
   _costCtxByTurnId,
-  _CP_KEY_SVG,
   _CP_WARN_SVG,
+  _hasProjectComposerDraft,
+  _projectConversationNavigation,
+  _promptRenameFolder,
   _scheduleReflow,
+  _swapActiveConvItem,
   _waitForImageProcessing,
+  getFolders,
+  mergeConversationCatalogRows,
+  openCoordinatorTaskHistory,
+  openProjectCoordinationWorkspace,
   brandLogoImgAttrs,
   calcCostCny,
   captureActiveConversationSettings,

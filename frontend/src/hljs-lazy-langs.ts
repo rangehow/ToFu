@@ -6,6 +6,7 @@
  * total). A single chunk restores the dictionary; the first exotic code block
  * downloads it once and every later grammar registers from the module cache.
  */
+import hljs from 'highlight.js/lib/core';
 import hljsBash from 'highlight.js/lib/languages/bash';
 import hljsC from 'highlight.js/lib/languages/c';
 import hljsCpp from 'highlight.js/lib/languages/cpp';
@@ -16,6 +17,8 @@ import hljsGo from 'highlight.js/lib/languages/go';
 import hljsGraphql from 'highlight.js/lib/languages/graphql';
 import hljsIni from 'highlight.js/lib/languages/ini';
 import hljsJava from 'highlight.js/lib/languages/java';
+import hljsJavascript from 'highlight.js/lib/languages/javascript';
+import hljsJson from 'highlight.js/lib/languages/json';
 import hljsKotlin from 'highlight.js/lib/languages/kotlin';
 import hljsLatex from 'highlight.js/lib/languages/latex';
 import hljsLess from 'highlight.js/lib/languages/less';
@@ -26,6 +29,7 @@ import hljsObjectivec from 'highlight.js/lib/languages/objectivec';
 import hljsPerl from 'highlight.js/lib/languages/perl';
 import hljsPhp from 'highlight.js/lib/languages/php';
 import hljsPhpTemplate from 'highlight.js/lib/languages/php-template';
+import hljsPlaintext from 'highlight.js/lib/languages/plaintext';
 import hljsPython from 'highlight.js/lib/languages/python';
 import hljsPythonRepl from 'highlight.js/lib/languages/python-repl';
 import hljsR from 'highlight.js/lib/languages/r';
@@ -42,6 +46,12 @@ import hljsWasm from 'highlight.js/lib/languages/wasm';
 import hljsXml from 'highlight.js/lib/languages/xml';
 import hljsYaml from 'highlight.js/lib/languages/yaml';
 
+hljs.registerLanguage('javascript', hljsJavascript);
+hljs.registerLanguage('json', hljsJson);
+hljs.registerLanguage('plaintext', hljsPlaintext);
+
+export { hljs };
+
 export const lazyHljsGrammars = {
   bash: hljsBash,
   c: hljsC,
@@ -55,6 +65,9 @@ export const lazyHljsGrammars = {
   html: hljsXml,
   ini: hljsIni,
   java: hljsJava,
+  javascript: hljsJavascript,
+  js: hljsJavascript,
+  json: hljsJson,
   kotlin: hljsKotlin,
   latex: hljsLatex,
   less: hljsLess,
@@ -66,6 +79,7 @@ export const lazyHljsGrammars = {
   perl: hljsPerl,
   php: hljsPhp,
   'php-template': hljsPhpTemplate,
+  plaintext: hljsPlaintext,
   py: hljsPython,
   python: hljsPython,
   'python-repl': hljsPythonRepl,
@@ -79,7 +93,9 @@ export const lazyHljsGrammars = {
   sql: hljsSql,
   svg: hljsXml,
   swift: hljsSwift,
+  text: hljsPlaintext,
   ts: hljsTypescript,
+  txt: hljsPlaintext,
   typescript: hljsTypescript,
   vbnet: hljsVbnet,
   wasm: hljsWasm,

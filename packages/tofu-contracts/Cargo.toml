@@ -7,6 +7,10 @@ license = "MIT"
 description = "Serde types generated from Tofu's machine-readable HTTP and event contracts"
 publish = false
 
+[features]
+default = ["events-v1"]
+events-v1 = []
+
 [dependencies]
 crc32c = "0.6"
 memmap2 = "0.9"

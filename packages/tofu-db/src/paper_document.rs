@@ -229,15 +229,39 @@ pub(crate) fn python_json(value: &Value, maximum: usize) -> io::Result<Vec<u8>> 
             }
         }
     }
+    struct SortedValue<'a>(&'a Value);
+    impl serde::Serialize for SortedValue<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::{SerializeMap, SerializeSeq};
+            match self.0 {
+                Value::Object(map) => {
+                    let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                    if entries.len() > 1 {
+                        entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+                    }
+                    let mut state = serializer.serialize_map(Some(entries.len()))?;
+                    for (k, v) in entries {
+                        state.serialize_entry(k, &SortedValue(v))?;
+                    }
+                    state.end()
+                }
+                Value::Array(items) => {
+                    let mut state = serializer.serialize_seq(Some(items.len()))?;
+                    for item in items {
+                        state.serialize_element(&SortedValue(item))?;
+                    }
+                    state.end()
+                }
+                other => other.serialize(serializer),
+            }
+        }
+    }
     let mut writer = Bounded {
         bytes: Vec::new(),
         maximum,
     };
-    value
-        .serialize(&mut serde_json::Serializer::with_formatter(
-            &mut writer,
-            PythonFormatter,
-        ))
+    let mut serializer = serde_json::Serializer::with_formatter(&mut writer, PythonFormatter);
+    serde::Serialize::serialize(&SortedValue(value), &mut serializer)
         .map_err(|_| invalid("paper JSON exceeds its bound"))?;
     Ok(writer.bytes)
 }

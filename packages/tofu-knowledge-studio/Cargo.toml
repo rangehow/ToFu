@@ -21,11 +21,9 @@ encoding_rs = "0.8"
 fancy-regex = "0.17"
 flate2.workspace = true
 hex.workspace = true
-indexmap = { version = "2", features = ["serde"] }
 memchr.workspace = true
 percent-encoding = "2"
 regex.workspace = true
-serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 serde_yaml = "0.9"
 sha2.workspace = true

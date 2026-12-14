@@ -626,6 +626,7 @@ fn build_http_client(
     route: &EgressRoute,
     http1_only: bool,
 ) -> Result<reqwest::Client, EgressError> {
+    crate::ensure_tls_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())

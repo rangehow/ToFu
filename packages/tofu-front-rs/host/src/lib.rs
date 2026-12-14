@@ -65,6 +65,13 @@ pub(crate) const MAX_NATIVE_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Install the workspace-standard `ring` rustls crypto provider once per process
+/// so `reqwest` (`rustls-no-provider`) and direct `rustls` callers share one TLS
+/// crypto stack without compiling or linking `aws-lc-rs`/`aws-lc-sys`.
+pub fn ensure_tls_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// Canonical process boot identifier shared across `/api/health`,
 /// `/api/v4/conversations/:id/sync`, `/api/v4/conversation-events` heartbeats,
 /// and router/restart diagnostics. Every surface inside one `tofu-server`

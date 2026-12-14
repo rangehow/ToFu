@@ -1074,6 +1074,7 @@ async fn handle_network_proxy_test(
             (String::new(), String::new())
         }
     };
+    crate::ensure_tls_crypto_provider();
     let started = std::time::Instant::now();
     let (verdict, status, error) = match reqwest::Proxy::all(&probe_proxy_url).and_then(|proxy| {
         let proxy = if !auth_user.is_empty() || !auth_pass.is_empty() {

@@ -12,7 +12,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 
 [dev-dependencies]
-tofu-contracts = { path = "../tofu-contracts" }
+tofu-contracts = { path = "../tofu-contracts", default-features = false }
 
 [lints.rust]
 unsafe_code = "deny"

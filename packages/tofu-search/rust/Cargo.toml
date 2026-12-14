@@ -13,14 +13,15 @@ crate-type = ["rlib"]
 
 [features]
 default = ["http-runtime"]
-http-runtime = ["dep:tokio", "dep:reqwest", "dep:futures-util"]
+http-runtime = ["dep:tokio", "dep:reqwest", "dep:futures-util", "dep:rustls"]
 
 [dependencies]
 tofu-bytes-util = { path = "../../tofu-bytes-util" }
 unicode-normalization = "0.1"
 rustc-hash = "2"
 tokio = { workspace = true, optional = true, features = ["rt", "rt-multi-thread", "macros", "time", "sync", "io-util", "io-std", "net"] }
-reqwest = { workspace = true, optional = true, default-features = false, features = ["rustls", "http2", "gzip", "deflate", "brotli", "json", "query", "stream", "socks"] }
+reqwest = { workspace = true, optional = true, default-features = false, features = ["rustls-no-provider", "http2", "gzip", "deflate", "brotli", "json", "query", "stream", "socks"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 idna = "1"

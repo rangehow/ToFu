@@ -439,6 +439,7 @@ fn run_opencode_cli_at(
 /// Vendor cost evidence for free labeling: models whose input price is 0.
 /// Any failure yields an empty set (nothing is labeled free).
 async fn fetch_opencode_free_ids() -> std::collections::BTreeSet<String> {
+    crate::ensure_tls_crypto_provider();
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()

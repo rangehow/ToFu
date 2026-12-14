@@ -136,6 +136,7 @@ fn build_reqwest_client(
     direct_loopback: bool,
     explicit_proxy: Option<&str>,
 ) -> Result<reqwest::Client, String> {
+    crate::ensure_tls_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .redirect(redirect_policy(follow_redirects))
         .retry(reqwest::retry::never())

@@ -7,6 +7,8 @@ import { projectAgentTimeline } from '../conversation/presentation/agent-message
 import { swarmOutcomeStatus, swarmFailureReason, swarmAgentFailureCard } from '../conversation/presentation/swarm-failure-presentation';
 import { mergeSwarmAgent, mergeSwarmAgentCards, normalizeSwarmAgent, swarmRoundAgentIds, swarmStatusAgents, swarmFrameMatchesExecution, swarmFrameExecutionTaskId, swarmLaunchSelection, swarmLaunchFailure, swarmRoundRunId, swarmRoundExplicitRunId, swarmAgentLogId, swarmAgentPhaseLabel, swarmAgentBrief, swarmRoundIsActive, swarmRoundNeedsRecovery, swarmRoundStatusIsActive, swarmStatusFingerprint } from '../conversation/presentation/swarm-agent-presentation';
 import { createSwarmReconciliationScheduler, SWARM_RECONCILIATION_POLICY } from '../conversation/application/swarm-reconciliation-scheduler';
+import { toolRoundSvg } from '../conversation/presentation/tool-round-icons';
+import { explicitToolRoundDisplay } from '../conversation/presentation/tool-round-presentation';
 
 const Api = runtimeScope.Api;
 if (!Api || typeof Api !== 'object') throw new Error('swarm runtime dependency is unavailable: Api');
@@ -20,10 +22,6 @@ const errorEnvelopeMessage = runtimeScope.errorEnvelopeMessage;
 if (typeof errorEnvelopeMessage !== 'function') throw new Error('swarm runtime dependency is unavailable: errorEnvelopeMessage');
 const _safeClipboardWrite = runtimeScope._safeClipboardWrite;
 if (typeof _safeClipboardWrite !== 'function') throw new Error('swarm runtime dependency is unavailable: _safeClipboardWrite');
-const _TOOL_DISPLAY = runtimeScope._TOOL_DISPLAY;
-if (!_TOOL_DISPLAY || typeof _TOOL_DISPLAY !== 'object') throw new Error('swarm runtime dependency is unavailable: _TOOL_DISPLAY');
-const toolRoundSvg = runtimeScope.toolRoundSvg;
-if (typeof toolRoundSvg !== 'function') throw new Error('swarm runtime dependency is unavailable: toolRoundSvg');
 const getActiveConv = runtimeScope.getActiveConv;
 if (typeof getActiveConv !== 'function') throw new Error('swarm runtime dependency is unavailable: getActiveConv');
 const getConvById = runtimeScope.getConvById;
@@ -1102,7 +1100,7 @@ function _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) {
       /* Tool names alone are evidence only when no per-call record exists. */
       if (timelineCalls.length === 0 && omittedToolCalls === 0 && a.tools && a.tools.length > 0) {
         const toolHTML = a.tools.slice(-6).map(name => {
-          const td = _TOOL_DISPLAY[name];
+          const td = explicitToolRoundDisplay(name);
           const label = td ? (td.label || name) : name;
           return `<span class="sw-a-tool-tag" title="${escapeHtml(name)}">${toolRoundSvg({ toolName: name })}${escapeHtml(label)}</span>`;
         }).join("");

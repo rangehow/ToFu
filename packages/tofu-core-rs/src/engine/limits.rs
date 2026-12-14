@@ -326,10 +326,18 @@ mod tests {
         assert_eq!(parsed.deadline, Some(123.5));
 
         let bad_bool = json!({"max_tokens": true, "max_tool_calls": null, "deadline": null});
-        assert!(validate_execution_limits(&bad_bool).is_err());
+        let err_bool = validate_execution_limits(&bad_bool).unwrap_err();
+        assert!(
+            err_bool.contains("max_tokens"),
+            "expected max_tokens rejection, got: {err_bool}"
+        );
 
         let missing = json!({"max_tokens": 10});
-        assert!(validate_execution_limits(&missing).is_err());
+        let err_missing = validate_execution_limits(&missing).unwrap_err();
+        assert!(
+            err_missing.contains("max_tool_calls") || err_missing.contains("missing"),
+            "expected missing key rejection, got: {err_missing}"
+        );
     }
 
     #[test]

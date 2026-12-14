@@ -384,19 +384,28 @@ export function createToolInjectionPresentation(
     const images = arrayField(preview, 'images');
     const tiles: string[] = [];
     for (const imageValue of images) {
-      const preview = safeImageUrl(field(imageValue, 'preview'));
+      const rawUrl = field(imageValue, 'preview') || field(imageValue, 'sourceUrl');
+      const attId = boundedText(field(imageValue, 'attachmentId'), 128).value.trim();
+      const candidate = rawUrl || (attId ? `/api/v4/media/attachments/${encodeURIComponent(attId)}/content` : '');
+      const preview = safeImageUrl(candidate);
       const source = preview && resolveMediaUrl
         ? safeImageUrl(resolveMediaUrl(preview)) : preview;
       if (!source) continue;
       const caption = boundedText(field(imageValue, 'caption'), 200).value;
-      const sizeKB = boundedText(field(imageValue, 'sizeKB'), 32).value;
+      const rawSizeKB = boundedText(field(imageValue, 'sizeKB'), 32).value;
+      const rawSizeBytes = Number(field(imageValue, 'sizeBytes'));
+      const sizeLabel = rawSizeKB
+        ? `${rawSizeKB}KB`
+        : (Number.isFinite(rawSizeBytes) && rawSizeBytes > 0
+          ? `${Math.max(1, Math.round(rawSizeBytes / 1024))}KB`
+          : '');
       const alt = escapeHtmlText(caption || 'Image attachment');
       tiles.push(
         `<button type="button" class="msg-img-thumb sw-inject-img-thumb"`
         + ` data-preview-src="${escapeHtmlText(source)}"`
         + ` title="${alt}" aria-label="${alt}">`
         + `<img src="${escapeHtmlText(source)}" alt="${alt}" width="80" height="80" loading="lazy">`
-        + (sizeKB ? `<span class="msg-img-size">${escapeHtmlText(sizeKB)}KB</span>` : '')
+        + (sizeLabel ? `<span class="msg-img-size">${escapeHtmlText(sizeLabel)}</span>` : '')
         + `</button>`,
       );
     }

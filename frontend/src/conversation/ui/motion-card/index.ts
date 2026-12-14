@@ -2,6 +2,7 @@
  * Content owners never import this facade. No DOM, listener, cache or network work.
  */
 import '../../../styles/application/09-cinema-studio.css';
+import '../../../styles/application/09-tool-project.css';
 import type { MotionRound, MotionPayload, MotionText, MotionCardPorts } from './contracts';
 import { MOTION_CARD_TITLES, MOTION_CARD_PURPOSES, MOTION_CARD_SOURCES } from './labels';
 import { detailRow, escapeValue } from './markup';

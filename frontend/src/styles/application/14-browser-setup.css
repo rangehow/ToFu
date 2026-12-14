@@ -45,6 +45,3 @@
 .step-content code.copyable-url:hover::after { opacity: 1; }
 .step-content code.copyable-url.copied { background: var(--success-bg); color: var(--success-text); box-shadow: 0 0 0 2px var(--success-border); }
 .step-content code.copyable-url.copied::after { background: var(--success-bg); color: var(--success-text); border-color: var(--success-border); }
-
-#browserToggle.active { background: var(--info-bg); color: var(--info-text); border-color: var(--info-border); }
-#desktopToggle.active { background: var(--accent-subtle); color: var(--accent); border-color: var(--accent-border); }

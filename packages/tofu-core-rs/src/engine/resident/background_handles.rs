@@ -39,6 +39,8 @@ pub(super) struct HandoffStopState {
     waiter_exited: bool,
     streams_closed: bool,
     child_exited: Option<io::Result<std::process::ExitStatus>>,
+    #[cfg(test)]
+    pub(super) waiter_entered: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -51,6 +53,8 @@ impl HandoffStopState {
                 waiter_exited: false,
                 streams_closed,
                 child_exited: None,
+                #[cfg(test)]
+                waiter_entered: false,
             }),
             Condvar::new(),
         ))
@@ -272,6 +276,12 @@ pub(super) fn wait_for_handoff_stop(
         return Ok((status, false, false));
     }
     let waiter = spawn_child_waiter(child, Arc::clone(&state));
+    #[cfg(test)]
+    {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.waiter_entered = true;
+        cv.notify_all();
+    }
     loop {
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         while guard.child_exited.is_none()

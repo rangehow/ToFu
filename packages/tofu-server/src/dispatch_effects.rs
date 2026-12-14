@@ -108,6 +108,16 @@ pub trait WorkerConversationPort: Send + Sync {
         None
     }
 
+    fn coordinator_models(
+        &self,
+        owner: i64,
+        conversation: &str,
+    ) -> Result<(String, Option<String>), String> {
+        let model = self.coordinator_model(owner, conversation)?;
+        let fallback = self.fallback_model(owner, conversation);
+        Ok((model, fallback))
+    }
+
     fn prepare_turn(&self, turn: DispatchTurn<'_>) -> Result<PreparedDispatchTurn, String> {
         Ok(PreparedDispatchTurn {
             turn_id: turn.task.to_owned(),
@@ -285,28 +295,30 @@ impl WorkerConversationPort for StorageWorkerConversations {
                 return Ok(WorkerProbe::Active);
             }
         }
-        let page = |sequence| {
-            self.client
-                .query(
-                    "turn.sync.page",
-                    json!({
-                        "conversation_id": conversation, "user_id": owner,
-                        "lane_id":"main", "limit":1, "sync_sequence":sequence,
-                    })
-                    .as_object(),
-                    None,
-                    None,
-                )
-                .map_err(|error| error.message)
-        };
-        let mut result = page(0)?;
-        if result["stale"] == true {
-            let sequence = result["syncSequence"]
-                .as_u64()
-                .ok_or("missing worker sequence")?;
-            result = page(sequence)?;
-        }
-        let turn = &result["turns"][0];
+        let result = self
+            .client
+            .query(
+                "turn.sync.snapshot",
+                json!({
+                    "conversation_id": conversation,
+                    "user_id": owner,
+                    "turn_limit": 1,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .map_err(|error| error.message)?;
+        let turn = result
+            .get("turns")
+            .and_then(Value::as_array)
+            .and_then(|turns| {
+                turns
+                    .iter()
+                    .rev()
+                    .find(|t| t.get("laneId").and_then(Value::as_str).unwrap_or("main") == "main")
+            })
+            .unwrap_or(&Value::Null);
         let mut checkpoint_sha = turn
             .pointer("/projection/checkpointSha")
             .or_else(|| turn.pointer("/metadata/checkpointSha"))
@@ -399,6 +411,15 @@ impl WorkerConversationPort for StorageWorkerConversations {
     }
 
     fn coordinator_model(&self, owner: i64, conversation: &str) -> Result<String, String> {
+        self.coordinator_models(owner, conversation)
+            .map(|(model, _)| model)
+    }
+
+    fn coordinator_models(
+        &self,
+        owner: i64,
+        conversation: &str,
+    ) -> Result<(String, Option<String>), String> {
         let data = self
             .client
             .query(
@@ -409,12 +430,21 @@ impl WorkerConversationPort for StorageWorkerConversations {
                 None,
             )
             .map_err(|error| error.message)?;
-        data.pointer("/settings/model")
+        let model = data
+            .pointer("/settings/model")
             .or_else(|| data.pointer("/metadata/settings/model"))
             .and_then(Value::as_str)
             .filter(|model| !model.is_empty())
             .map(str::to_owned)
-            .ok_or_else(|| "Project coordinator has no selected model".to_owned())
+            .ok_or_else(|| "Project coordinator has no selected model".to_owned())?;
+        let fallback = data
+            .pointer("/settings/fallbackModel")
+            .or_else(|| data.pointer("/metadata/settings/fallbackModel"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned);
+        Ok((model, fallback))
     }
 
     fn prepare_turn(&self, turn: DispatchTurn<'_>) -> Result<PreparedDispatchTurn, String> {
@@ -1033,6 +1063,7 @@ impl NativeDispatchEffects {
         self
     }
 
+    #[cfg(test)]
     fn workspace(
         &self,
         owner: u64,
@@ -1040,13 +1071,24 @@ impl NativeDispatchEffects {
         attempt: &str,
         command: &SpawnWorkerCommand,
     ) -> Result<(String, Option<String>), String> {
+        self.workspace_with_head(owner, project, attempt, command)
+            .map(|(path, branch, _)| (path, branch))
+    }
+
+    fn workspace_with_head(
+        &self,
+        owner: u64,
+        project: &str,
+        attempt: &str,
+        command: &SpawnWorkerCommand,
+    ) -> Result<(String, Option<String>, Option<String>), String> {
         match &command.isolation {
             WriteIsolationMode::ReadOnly | WriteIsolationMode::SharedCheckoutDisjoint => {
-                Ok((project.into(), None))
+                Ok((project.into(), None, None))
             }
             WriteIsolationMode::IsolatedTaskWorktree { lane_branch } => {
                 if command.write_scopes.is_empty() {
-                    return Ok((project.into(), None));
+                    return Ok((project.into(), None, None));
                 }
                 let Some(worktree_root) = &self.worktree_root else {
                     return Err("Dispatch worktree owner unavailable".into());
@@ -1059,7 +1101,7 @@ impl NativeDispatchEffects {
                 let root = worktree_root.join(owner.to_string());
                 let root = root.to_str().ok_or("invalid worktree root")?;
                 let environment = HashMap::new();
-                let find = || -> Result<Option<String>, String> {
+                let find = || -> Result<Option<(String, Option<String>)>, String> {
                     let entries =
                         tofu_project::git_lanes_engine::lanes_checkouts(project, &environment)
                             .map_err(|error| error.to_string())?;
@@ -1068,14 +1110,23 @@ impl NativeDispatchEffects {
                         .into_iter()
                         .flatten()
                         .find(|row| row["branch"].as_str() == Some(branch.as_str()))
-                        .and_then(|row| row["path"].as_str())
-                        .filter(|path| std::path::Path::new(path).starts_with(root))
-                        .map(str::to_owned))
+                        .and_then(|row| {
+                            let path = row["path"].as_str()?;
+                            if !std::path::Path::new(path).starts_with(root) {
+                                return None;
+                            }
+                            let head = row
+                                .get("head")
+                                .and_then(Value::as_str)
+                                .filter(|sha| is_valid_git_sha(sha))
+                                .map(str::to_owned);
+                            Some((path.to_owned(), head))
+                        }))
                 };
                 let branch_lock = self.branch_lock(project, &branch);
                 let _branch_guard = branch_lock.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(path) = find()? {
-                    return Ok((path, Some(branch)));
+                if let Some((path, head)) = find()? {
+                    return Ok((path, Some(branch), head));
                 }
                 let repo_lock = self.repo_lock(project);
                 match tofu_project::git_lanes_engine::lanes_create_with_admin_lock(
@@ -1086,12 +1137,19 @@ impl NativeDispatchEffects {
                     &environment,
                     || repo_lock.lock().unwrap_or_else(|e| e.into_inner()),
                 ) {
-                    Ok(created) => created["path"]
-                        .as_str()
-                        .map(|path| (path.to_owned(), Some(branch.clone())))
-                        .ok_or_else(|| "missing worktree path".into()),
+                    Ok(created) => {
+                        let head = created
+                            .get("head")
+                            .and_then(Value::as_str)
+                            .filter(|sha| is_valid_git_sha(sha))
+                            .map(str::to_owned);
+                        created["path"]
+                            .as_str()
+                            .map(|path| (path.to_owned(), Some(branch.clone()), head))
+                            .ok_or_else(|| "missing worktree path".into())
+                    }
                     Err(error) => find()?
-                        .map(|path| (path, Some(branch.clone())))
+                        .map(|(path, head)| (path, Some(branch.clone()), head))
                         .ok_or_else(|| error.to_string()),
                 }
             }
@@ -1364,8 +1422,7 @@ impl DispatchEffectPort for NativeDispatchEffects {
             .conversations
             .as_ref()
             .ok_or("Dispatch storage unavailable")?;
-        let model = turns.coordinator_model(owner, conversation)?;
-        let fallback_model = turns.fallback_model(owner, conversation);
+        let (model, fallback_model) = turns.coordinator_models(owner, conversation)?;
         let trimmed_project = project.trim();
         let session_role_str: Option<&str> = if trimmed_project.is_empty() {
             None
@@ -1718,8 +1775,8 @@ impl DispatchEffectPort for NativeDispatchEffects {
             &conversation_id,
             command,
         )?;
-        let (workspace, lane_branch) =
-            self.workspace(owner, project_path, &logical_attempt, command)?;
+        let (workspace, lane_branch, resolved_head) =
+            self.workspace_with_head(owner, project_path, &logical_attempt, command)?;
         let fallback_model = conversations.fallback_model(owner_user_id, &conversation_id);
         let isolation_label = match &command.isolation {
             WriteIsolationMode::ReadOnly => "read_only",
@@ -1747,9 +1804,13 @@ impl DispatchEffectPort for NativeDispatchEffects {
             context["dagLaneBranch"] = json!(branch);
         }
         if !command.write_scopes.is_empty() {
-            let base =
-                tofu_project::git_lanes_engine::lanes_head_commit(std::path::Path::new(&workspace))
-                    .map_err(|error| error.to_string())?;
+            let base = match resolved_head {
+                Some(head) => head,
+                None => tofu_project::git_lanes_engine::lanes_head_commit(std::path::Path::new(
+                    &workspace,
+                ))
+                .map_err(|error| error.to_string())?,
+            };
             context["dagWorktreeBase"] = json!(base);
         }
         // Split-process path: route durable DAG workers into `tofu-engine serve`

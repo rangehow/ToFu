@@ -372,7 +372,7 @@ fn py_str(value: &Value) -> String {
     }
 }
 
-/// `_fix_tool_call_wire_shape`.
+/// `_fix_tool_call_wire_shape` (mutates `tool_calls` in-place without cloning).
 fn fix_tool_call_wire_shape(messages: Vec<Msg>) -> Result<Vec<Msg>> {
     let mut out = Vec::with_capacity(messages.len());
     let mut unclaimed: Vec<(String, String)> = Vec::new();
@@ -389,8 +389,8 @@ fn fix_tool_call_wire_shape(messages: Vec<Msg>) -> Result<Vec<Msg>> {
                     continue;
                 }
             };
-            let mut kept = Vec::new();
-            let mut kept_claims = Vec::new();
+            let mut kept = Vec::with_capacity(calls.len());
+            let mut kept_claims = Vec::with_capacity(calls.len());
             for (call_index, call) in calls.into_iter().enumerate() {
                 let Value::Object(mut call) = call else {
                     continue;
@@ -402,10 +402,11 @@ fn fix_tool_call_wire_shape(messages: Vec<Msg>) -> Result<Vec<Msg>> {
                     }
                 }
                 let original = match call.get("id") {
+                    Some(Value::String(s)) if !s.is_empty() => s.clone(),
                     Some(value) if truthy(Some(value)) => py_str(value),
                     _ => String::new(),
                 };
-                if original.is_empty() || claimed.contains(&original) {
+                let effective = if original.is_empty() || claimed.contains(&original) {
                     let base = mint_tool_call_id(index, call_index, &call);
                     let mut candidate = base.clone();
                     let mut occurrence = 1;
@@ -413,9 +414,11 @@ fn fix_tool_call_wire_shape(messages: Vec<Msg>) -> Result<Vec<Msg>> {
                         occurrence += 1;
                         candidate = format!("{base}_{occurrence}");
                     }
-                    call.insert("id".to_owned(), Value::String(candidate));
-                }
-                let effective = py_str(&call["id"]);
+                    call.insert("id".to_owned(), Value::String(candidate.clone()));
+                    candidate
+                } else {
+                    original.clone()
+                };
                 claimed.insert(effective.clone());
                 if call.get("type").and_then(Value::as_str) != Some("function") {
                     call.insert("type".to_owned(), json!("function"));
@@ -462,33 +465,37 @@ fn fix_tool_call_wire_shape(messages: Vec<Msg>) -> Result<Vec<Msg>> {
                 message.shift_remove("tool_calls");
                 unclaimed.clear();
             } else {
-                message.insert("tool_calls".to_owned(), Value::Array(kept));
+                *message
+                    .get_mut("tool_calls")
+                    .expect("tool_calls slot retained") = Value::Array(kept);
                 unclaimed = kept_claims;
             }
             out.push(message);
             continue;
         }
         if role == "tool" {
-            let mut tool_call_id = match message.get("tool_call_id") {
-                None | Some(Value::Null) => None,
-                Some(value) => Some(py_str(value)),
-            };
-            if let Some(id) = &tool_call_id {
-                if !message["tool_call_id"].is_string() {
-                    message.insert("tool_call_id".to_owned(), Value::String(id.clone()));
-                }
+            let needs_stringify = message
+                .get("tool_call_id")
+                .is_some_and(|v| !v.is_null() && !v.is_string());
+            if needs_stringify {
+                let text = py_str(&message["tool_call_id"]);
+                message.insert("tool_call_id".to_owned(), Value::String(text));
             }
-            if tool_call_id.as_deref().is_none_or(str::is_empty) {
+            let id_empty = message
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty);
+            if id_empty {
                 if unclaimed.is_empty() {
                     continue;
                 }
                 let (_, effective) = unclaimed.remove(0);
                 message.insert("tool_call_id".to_owned(), Value::String(effective));
             } else {
-                let id = tool_call_id.take().expect("checked above");
+                let id = message["tool_call_id"].as_str().expect("string id");
                 let Some(position) = unclaimed
                     .iter()
-                    .position(|(original, effective)| *original == id || *effective == id)
+                    .position(|(original, effective)| original == id || effective == id)
                 else {
                     continue;
                 };
@@ -520,31 +527,30 @@ fn survives_tool_call_strip(message: &Msg) -> bool {
         .any(|key| truthy(message.get(*key)))
 }
 
-fn str_field(value: Option<&Value>) -> String {
+fn str_field_cow<'a>(value: Option<&'a Value>) -> Cow<'a, str> {
     match value {
-        Some(value) if truthy(Some(value)) => py_str(value).trim().to_owned(),
-        _ => String::new(),
+        Some(Value::String(s)) => Cow::Borrowed(s.trim()),
+        Some(value) if truthy(Some(value)) => Cow::Owned(py_str(value).trim().to_owned()),
+        _ => Cow::Borrowed(""),
     }
 }
 
-/// `_repair_adjacent_tool_runs`. Consumes owned `messages` in place with zero
-/// redundant message/tool-result cloning.
+/// `_repair_adjacent_tool_runs` (moves messages and tool results in-place with zero cloning).
 fn fix_orphaned_tool_calls(messages: Vec<Msg>) -> Vec<Msg> {
     let mut repaired = Vec::with_capacity(messages.len());
-    let mut slots: Vec<Option<Msg>> = messages.into_iter().map(Some).collect();
-    let mut position = 0;
-    while position < slots.len() {
-        let mut message = slots[position].take().expect("unvisited slot");
-        let role_is_tool = message.get("role").and_then(Value::as_str) == Some("tool");
-        if role_is_tool {
-            position += 1;
+    let mut iter = messages.into_iter().peekable();
+    while let Some(mut message) = iter.next() {
+        let role = message.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "tool" {
             continue;
         }
-        let role_is_assistant = message.get("role").and_then(Value::as_str) == Some("assistant");
-        let has_nonempty_calls = role_is_assistant
-            && matches!(message.get("tool_calls"), Some(Value::Array(c)) if !c.is_empty());
+        let has_nonempty_calls = role == "assistant"
+            && matches!(
+                message.get("tool_calls"),
+                Some(Value::Array(calls)) if !calls.is_empty()
+            );
         if !has_nonempty_calls {
-            if role_is_assistant && truthy(message.get("tool_calls")) {
+            if role == "assistant" && message.get("tool_calls").is_some_and(|v| truthy(Some(v))) {
                 message.shift_remove("tool_calls");
                 if survives_tool_call_strip(&message) {
                     repaired.push(message);
@@ -552,72 +558,63 @@ fn fix_orphaned_tool_calls(messages: Vec<Msg>) -> Vec<Msg> {
             } else {
                 repaired.push(message);
             }
-            position += 1;
             continue;
         }
-        let mut end = position + 1;
-        while end < slots.len()
-            && slots[end]
-                .as_ref()
-                .and_then(|m| m.get("role"))
-                .and_then(Value::as_str)
-                == Some("tool")
+
+        let mut tool_run = Vec::new();
+        while iter
+            .peek()
+            .is_some_and(|next| next.get("role").and_then(Value::as_str) == Some("tool"))
         {
-            end += 1;
+            tool_run.push(iter.next().expect("peeked tool message"));
         }
-        let calls = match message.get_mut("tool_calls") {
-            Some(Value::Array(calls)) => std::mem::take(calls),
-            _ => unreachable!("checked above"),
-        };
-        let orig_calls_len = calls.len();
+
+        let calls_len = message["tool_calls"].as_array().map_or(0, Vec::len);
         let mut positions_by_id: HashMap<String, VecDeque<usize>> =
-            HashMap::with_capacity(orig_calls_len);
-        for (call_position, call) in calls.iter().enumerate() {
-            let id = str_field(call.get("id"));
-            if !id.is_empty() {
-                positions_by_id
-                    .entry(id)
-                    .or_default()
-                    .push_back(call_position);
-            }
-        }
-        let mut matched_calls = HashSet::with_capacity(orig_calls_len);
-        let mut matched_results = Vec::with_capacity(end - position - 1);
-        for slot in &mut slots[position + 1..end] {
-            let result = slot.take().expect("unvisited tool slot");
-            let id = str_field(result.get("tool_call_id"));
-            if let Some(queue) = positions_by_id.get_mut(&id).filter(|_| !id.is_empty()) {
-                if let Some(call_position) = queue.pop_front() {
-                    matched_calls.insert(call_position);
-                    matched_results.push(result);
+            HashMap::with_capacity(calls_len);
+        if let Some(Value::Array(calls)) = message.get("tool_calls") {
+            for (call_position, call) in calls.iter().enumerate() {
+                let id = str_field_cow(call.get("id"));
+                if !id.is_empty() {
+                    positions_by_id
+                        .entry(id.into_owned())
+                        .or_default()
+                        .push_back(call_position);
                 }
             }
         }
-        if matched_calls.len() == orig_calls_len {
-            if let Some(Value::Array(slot)) = message.get_mut("tool_calls") {
-                *slot = calls;
+        let mut matched_calls = HashSet::with_capacity(calls_len);
+        let mut matched_results = Vec::with_capacity(tool_run.len());
+        for result in tool_run {
+            let id = str_field_cow(result.get("tool_call_id"));
+            if !id.is_empty() {
+                if let Some(queue) = positions_by_id.get_mut(id.as_ref()) {
+                    if let Some(call_position) = queue.pop_front() {
+                        matched_calls.insert(call_position);
+                        matched_results.push(result);
+                    }
+                }
             }
-            repaired.push(message);
-            repaired.extend(matched_results);
-        } else if !matched_calls.is_empty() {
-            let kept: Vec<Value> = calls
-                .into_iter()
-                .enumerate()
-                .filter(|(call_position, _)| matched_calls.contains(call_position))
-                .map(|(_, call)| call)
-                .collect();
-            if let Some(Value::Array(slot)) = message.get_mut("tool_calls") {
-                *slot = kept;
-            }
-            repaired.push(message);
-            repaired.extend(matched_results);
-        } else {
+        }
+        if matched_calls.is_empty() {
             message.shift_remove("tool_calls");
             if survives_tool_call_strip(&message) {
                 repaired.push(message);
             }
+        } else {
+            if matched_calls.len() < calls_len {
+                if let Some(Value::Array(calls)) = message.get_mut("tool_calls") {
+                    let mut pos = 0usize;
+                    calls.retain(|_| {
+                        let keep = matched_calls.contains(&pos);
+                        pos += 1;
+                        keep
+                    });
+                }
+            }
+            repaired.push(message);
+            repaired.extend(matched_results);
         }
-        position = end;
     }
     repaired
 }
@@ -681,7 +678,7 @@ fn as_blocks(content: Value) -> Vec<Value> {
     }
 }
 
-/// `_merge_consecutive_same_role` (merge observability is not ported).
+/// `_merge_consecutive_same_role` (merge observability is not ported; moves in-place).
 fn merge_consecutive_same_role(messages: Vec<Msg>) -> Vec<Msg> {
     let mut merged: Vec<Msg> = Vec::with_capacity(messages.len());
     for mut message in messages {
@@ -758,18 +755,42 @@ fn fix_empty_user_messages(messages: &mut [Msg]) {
     }
 }
 
+fn is_canonical_key_order(map: &Msg, order: &[&str]) -> bool {
+    let mut last_rank: Option<usize> = None;
+    let mut in_rest = false;
+    let mut last_rest: Option<&str> = None;
+    for key in map.keys() {
+        if let Some(pos) = order.iter().position(|&k| k == key.as_str()) {
+            if in_rest || last_rank.is_some_and(|prev| pos <= prev) {
+                return false;
+            }
+            last_rank = Some(pos);
+        } else {
+            in_rest = true;
+            if last_rest.is_some_and(|prev| key.as_str() < prev) {
+                return false;
+            }
+            last_rest = Some(key.as_str());
+        }
+    }
+    true
+}
+
 fn reorder_owned(mut map: Msg, order: &[&str]) -> Msg {
+    if is_canonical_key_order(&map, order) {
+        return map;
+    }
     let mut out = Msg::with_capacity(map.len());
     for &key in order {
-        if let Some(value) = map.shift_remove(key) {
-            out.insert(key.to_owned(), value);
+        if let Some((k, v)) = map.shift_remove_entry(key) {
+            out.insert(k, v);
         }
     }
     if !map.is_empty() {
         let mut rest: Vec<(String, Value)> = map.into_iter().collect();
-        rest.sort_by(|(a, _), (b, _)| a.cmp(b));
-        for (key, value) in rest {
-            out.insert(key, value);
+        rest.sort_by(|a, b| a.0.cmp(&b.0));
+        for (k, v) in rest {
+            out.insert(k, v);
         }
     }
     out
@@ -1205,7 +1226,14 @@ mod tests {
         let messages = vec![
             json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}),
         ];
-        assert!(build_body(&messages, &spec()).is_err());
+        let err = build_body(&messages, &spec()).unwrap_err();
+        match err {
+            Error::Unsupported(reason) => assert!(
+                reason.contains("image") || reason.contains("media"),
+                "expected media/image refusal reason, got: {reason}"
+            ),
+            other => panic!("expected Error::Unsupported for unverified image_url, got: {other:?}"),
+        }
     }
 
     #[test]

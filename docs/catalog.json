@@ -222,6 +222,12 @@
       "path": "contracts/browser_site_observation_v1.schema.json"
     },
     {
+      "path": "contracts/browser_command_timeouts_v1.json",
+      "description": "Single-authority browser extension command timeouts and bridge wait slack shared by Rust and the Chrome extension worker.",
+      "doc": "docs/modules/browser_automation.md",
+      "guard": "packages/tofu-xtask/src/policy_and_abi.rs"
+    },
+    {
       "path": "contracts/model_routing_v2.schema.json"
     },
     {

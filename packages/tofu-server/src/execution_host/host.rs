@@ -346,6 +346,42 @@ impl NativeExecutionHost {
         cancelled
     }
 
+    /// Wait for a task's terminal report using its `TaskControl` condition
+    /// variable rather than sleep-polling.
+    pub fn wait_for_terminal(
+        &self,
+        owner_user_id: u64,
+        task_id: &str,
+        timeout: Duration,
+    ) -> Result<Option<SessionReport>, HostError> {
+        if owner_user_id == 0 {
+            return Err(HostError::UnauthorizedOwner);
+        }
+        let control = {
+            let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = active.get(task_id) {
+                if entry.owner_user_id != owner_user_id {
+                    return Err(HostError::TaskNotFound {
+                        task_id: task_id.to_owned(),
+                    });
+                }
+                Some(Arc::clone(&entry.control))
+            } else {
+                None
+            }
+        };
+        if let Some(control) = control {
+            return Ok(control.wait_for_terminal(timeout));
+        }
+        let settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
+        match settled.get(task_id) {
+            Some(entry) if entry.owner_user_id == owner_user_id => Ok(Some(entry.report.clone())),
+            _ => Err(HostError::TaskNotFound {
+                task_id: task_id.to_owned(),
+            }),
+        }
+    }
+
     pub fn observe_settlements(&self, observer: Arc<SettlementObserver>) {
         let _ = self.inner.settlement.set(observer);
     }
@@ -681,11 +717,12 @@ impl ExecutionHostPort for NativeExecutionHost {
         let weak = Arc::downgrade(&self.inner);
         let launcher = Arc::clone(&self.inner.launcher);
         let thread_control = Arc::clone(&control);
-        let thread_request = request.clone();
+        let spawn_err_content = request.content.clone();
         let thread_key = key.clone();
         let thread_attempt = attempt_id.clone();
         let thread_owner = owner_user_id;
         let thread_conversation = request.identity.conversation_id.clone();
+        let thread_request = request;
         let thread_kind = task_kind;
         let thread_meta = meta_extra;
         let thread_created_at_ms = created_at_ms;
@@ -766,8 +803,10 @@ impl ExecutionHostPort for NativeExecutionHost {
             Err(error) => {
                 let mut active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
                 active.remove(&key);
-                control.finish(failed_report_detail(
-                    &request,
+                control.finish(failed_report_fields(
+                    &key,
+                    &attempt_id,
+                    spawn_err_content,
                     "execution_thread_spawn_failed",
                     &error.to_string(),
                 ));
@@ -1181,23 +1220,12 @@ impl Drop for NativeExecutionHost {
 
 /// Wait for a task's terminal report. The caller supplies the wait bound.
 pub fn wait_for_terminal(
-    host: &dyn ExecutionHostPort,
+    host: &NativeExecutionHost,
     owner_user_id: u64,
     task_id: &str,
     timeout: Duration,
 ) -> Result<Option<SessionReport>, HostError> {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        let snapshot = host.status(owner_user_id, task_id)?;
-        if let Some(report) = snapshot.terminal {
-            return Ok(Some(report));
-        }
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            return Ok(None);
-        }
-        std::thread::sleep((deadline - now).min(Duration::from_millis(20)));
-    }
+    host.wait_for_terminal(owner_user_id, task_id, timeout)
 }
 
 fn short_name(task_id: &str) -> String {
@@ -1237,13 +1265,29 @@ fn failed_report(request: &StartRequest, error: &HostError) -> SessionReport {
 }
 
 fn failed_report_detail(request: &StartRequest, code: &str, detail: &str) -> SessionReport {
+    failed_report_fields(
+        &request.identity.task_id,
+        &request.identity.attempt_id,
+        request.content.clone(),
+        code,
+        detail,
+    )
+}
+
+fn failed_report_fields(
+    task_id: &str,
+    attempt_id: &str,
+    content: String,
+    code: &str,
+    detail: &str,
+) -> SessionReport {
     SessionReport {
-        task_id: request.identity.task_id.clone(),
-        attempt_id: request.identity.attempt_id.clone(),
+        task_id: task_id.to_owned(),
+        attempt_id: attempt_id.to_owned(),
         terminal: "error",
         terminal_committed: false,
         finish_reason: None,
-        content: request.content.clone(),
+        content,
         error_kind: Some(code.to_owned()),
         error_detail: Some(detail.to_owned()),
         requests: 0,

@@ -99,6 +99,9 @@ export type ManagedTurnElement = HTMLElement & {
   _tofuTurnPlanDecision?: PlanDecisionViewModel | null;
   _tofuTurnNarrationOpen?: boolean;
   _tofuTurnSurfaceOptions?: unknown;
+  /** Direct refs to managed per-Turn parts for O(1) commit-level visibility checks. */
+  _tofuContextRail?: ManagedTurnContextRailElement;
+  _tofuBlocksLater?: HTMLElement;
 };
 
 export type ManagedLaneHeaderElement = HTMLElement & {

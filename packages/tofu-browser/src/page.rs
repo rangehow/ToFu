@@ -264,7 +264,7 @@ pub fn build_page_command(method: &str, args: &Value) -> Result<Value, BrowserEr
                 .clamp(1, 30);
             params.insert("steps".into(), json!(steps));
             maybe_add_frame_id(&mut params, args);
-            ("page_drag", Some("click"), Some("write"), 25, true)
+            ("page_drag", Some("drag"), Some("write"), 25, true)
         }
         "som_overlay" => {
             let show = args.get("show").and_then(Value::as_bool).unwrap_or(true);
@@ -276,7 +276,13 @@ pub fn build_page_command(method: &str, args: &Value) -> Result<Value, BrowserEr
             params.insert("show".into(), Value::Bool(show));
             params.insert("maxElements".into(), json!(max_el));
             maybe_add_frame_id(&mut params, args);
-            ("page_som_overlay", Some("snapshot"), Some("read"), 20, true)
+            (
+                "page_som_overlay",
+                Some("som_overlay"),
+                Some("read"),
+                20,
+                true,
+            )
         }
         "fill" => {
             params = target_params(args, true)?;
@@ -329,10 +335,16 @@ pub fn build_page_command(method: &str, args: &Value) -> Result<Value, BrowserEr
         }
         "wait" => {
             let t_sec = args.get("timeout").and_then(Value::as_f64).unwrap_or(10.0);
-            params.insert(
-                "selector".into(),
-                Value::String(val_to_str(args.get("selector"))),
-            );
+            let sel = val_to_str(args.get("selector"));
+            if !sel.is_empty() {
+                params.insert("selector".into(), Value::String(sel));
+            } else {
+                params.insert("selector".into(), Value::String(String::new()));
+            }
+            let r = val_to_str(args.get("ref"));
+            if !r.is_empty() {
+                params.insert("ref".into(), Value::String(r));
+            }
             params.insert(
                 "condition".into(),
                 Value::String(
@@ -353,17 +365,27 @@ pub fn build_page_command(method: &str, args: &Value) -> Result<Value, BrowserEr
             )
         }
         "execute" => {
-            params.insert(
-                "expression".into(),
-                Value::String(val_to_str(args.get("expression"))),
-            );
+            let code_str = args
+                .get("code")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    args.get("expression")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .ok_or_else(|| BrowserError::value_error("code or expression is required"))?;
+            params.insert("expression".into(), Value::String(code_str.to_owned()));
+            params.insert("code".into(), Value::String(code_str.to_owned()));
             let js_args = match args.get("args") {
                 Some(v) if !v.is_null() => v.clone(),
                 _ => json!({}),
             };
             params.insert("args".into(), js_args);
             maybe_add_frame_id(&mut params, args);
-            ("page_execute", Some("execute"), Some("write"), 25, true)
+            ("page_execute", Some("execute"), Some("write"), 100, true)
         }
         "upload" => {
             params = target_params(args, true)?;

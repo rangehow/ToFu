@@ -531,18 +531,15 @@ mod tests {
     ) -> (CancelToken, std::thread::JoinHandle<Option<String>>) {
         let cancel = CancelToken::new();
         let guard = registry.register(registration(task, &cancel)).unwrap();
+        let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
+        let hook_guard = cancel.on_cancel(move || {
+            let _ = cancelled_tx.send(());
+        });
         let token = cancel.clone();
         let handle = std::thread::spawn(move || {
-            let mut honoured = false;
-            for _ in 0..400 {
-                if token.is_cancelled() {
-                    honoured = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            let _hook_guard = hook_guard;
+            let honoured = cancelled_rx.recv_timeout(Duration::from_secs(5)).is_ok();
             let reason = token.reason();
-            std::thread::sleep(Duration::from_millis(20));
             drop(guard);
             honoured.then_some(reason).flatten()
         });
@@ -696,9 +693,12 @@ mod tests {
         let guard = registry
             .register(registration("task-finishing", &cancel))
             .unwrap();
-        // The Turn settles on its own (job done); nothing cancels it.
+        // Rendezvous deterministically: wait until `drain_for_planned_restart`
+        // has quiesced, counted `running_at_start == 1`, and recorded the stop
+        // attribution, then settle the Turn cleanly without cancellation.
+        let registry_bg = Arc::clone(&registry);
         let finisher = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(60));
+            registry_bg.wait_until_stop_attribution();
             drop(guard);
         });
         let budget = DrainBudget::with_max_wait_s(2.0)
@@ -745,7 +745,10 @@ mod tests {
 
         let late = CancelToken::new();
         let refused = registry.register(registration("task-after", &late));
-        assert!(refused.is_err());
+        assert_eq!(
+            refused.err(),
+            Some("this host is quiescing for a planned restart; no new attempt is admitted")
+        );
         assert_eq!(registry.active_count(), 0);
     }
 

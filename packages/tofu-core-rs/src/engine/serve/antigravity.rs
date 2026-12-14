@@ -976,13 +976,38 @@ pub(super) fn run(
             "Invalid Antigravity Turn projection",
         )
     })?;
-    let projection = Arc::new(LiveProjection::new(
-        revision,
-        1,
-        String::new(),
-        String::new(),
-        Vec::new(),
-    ));
+    let initial_model = config
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let initial_provider = config
+        .get("externalRuntime")
+        .and_then(|v| v.get("runtime").or_else(|| v.get("subscription")))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            config
+                .get("preferredProviderId")
+                .or_else(|| config.get("providerId"))
+                .or_else(|| config.get("provider_id"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let initial_depth = config
+        .get("thinkingDepth")
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+        .filter(|s| !s.trim().is_empty());
+    let projection = Arc::new(
+        LiveProjection::new(revision, 1, String::new(), String::new(), Vec::new())
+            .with_turn_metadata(initial_model, initial_provider, initial_depth),
+    );
     let store = StorageV2DurableStore::new(
         Arc::clone(&ctx.client),
         identity.clone(),
@@ -1066,22 +1091,117 @@ pub(super) fn run(
         candidate_cfg.insert("model".into(), json!(candidate_model));
 
         let mut event_error = None;
+        let mut active_tool_rounds: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        let mut next_tool_round_num: i64 = 1;
+        let mut emitted_thinking = false;
         let result = execute(ctx, identity, &candidate_cfg, &turn, cancel, &mut |event| {
             if cancel.is_cancelled() || event_error.is_some() {
                 return;
             }
             if matches!(event.kind, EventKind::ToolCall | EventKind::Plan) {
-                let fields = json!({
-                    "toolCallId": event.payload["tool_call_id"].as_str().unwrap_or_default(),
-                    "title": event.payload["title"]
-                        .as_str()
-                        .or_else(|| event.payload["name"].as_str())
-                        .unwrap_or("plan"),
-                    "status": event.payload["status"].as_str().unwrap_or("running"),
+                let raw_cid = event.payload["tool_call_id"]
+                    .as_str()
+                    .or_else(|| event.payload["id"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let title = event.payload["title"]
+                    .as_str()
+                    .or_else(|| event.payload["name"].as_str())
+                    .unwrap_or("plan");
+                let tool_name = event.payload["name"]
+                    .as_str()
+                    .or_else(|| event.payload["tool_name"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(if event.kind == EventKind::Plan {
+                        "plan"
+                    } else {
+                        "external_tool"
+                    });
+                let cid = raw_cid
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("ext-r{round_num}-{next_tool_round_num}"));
+                let raw_status = event.payload["status"]
+                    .as_str()
+                    .unwrap_or("running")
+                    .to_ascii_lowercase();
+                let is_terminal = matches!(
+                    raw_status.as_str(),
+                    "done"
+                        | "completed"
+                        | "success"
+                        | "ok"
+                        | "failed"
+                        | "error"
+                        | "cancelled"
+                        | "aborted"
+                );
+                let is_error = matches!(raw_status.as_str(), "failed" | "error");
+                let ui_status = if is_error {
+                    "error"
+                } else if is_terminal {
+                    "done"
+                } else {
+                    "searching"
+                };
+                let is_new = !active_tool_rounds.contains_key(&cid);
+                let tool_rn = *active_tool_rounds.entry(cid.clone()).or_insert_with(|| {
+                    let n = next_tool_round_num;
+                    next_tool_round_num += 1;
+                    n
                 });
-                if let Err(error) = emit("tool_progress", fields) {
-                    event_error = Some(error);
-                    cancel.cancel("storage_failed");
+                let now_ts = now_unix_ms() as f64;
+                if is_new {
+                    let start_fields = json!({
+                        "roundNum": tool_rn,
+                        "llmRound": i64::from(round_num.saturating_sub(1)),
+                        "toolCallId": cid,
+                        "toolName": tool_name,
+                        "query": title,
+                        "status": ui_status,
+                        "tStart": now_ts,
+                    });
+                    if let Err(error) = emit("tool_start", start_fields) {
+                        event_error = Some(error);
+                        cancel.cancel("storage_failed");
+                        return;
+                    }
+                } else if !is_terminal {
+                    let progress_fields = json!({
+                        "roundNum": tool_rn,
+                        "toolCallId": cid,
+                        "toolName": tool_name,
+                        "query": title,
+                        "title": title,
+                        "status": ui_status,
+                    });
+                    if let Err(error) = emit("tool_progress", progress_fields) {
+                        event_error = Some(error);
+                        cancel.cancel("storage_failed");
+                        return;
+                    }
+                }
+                if is_terminal {
+                    let result_text = event.payload["output"]
+                        .as_str()
+                        .or_else(|| event.payload["result"].as_str())
+                        .or_else(|| event.payload["content"].as_str())
+                        .unwrap_or("");
+                    let complete_fields = json!({
+                        "roundNum": tool_rn,
+                        "llmRound": i64::from(round_num.saturating_sub(1)),
+                        "toolCallId": cid,
+                        "toolName": tool_name,
+                        "query": title,
+                        "status": ui_status,
+                        "toolContent": result_text,
+                        "isError": is_error,
+                        "tEnd": now_ts,
+                    });
+                    if let Err(error) = emit("tool_complete", complete_fields) {
+                        event_error = Some(error);
+                        cancel.cancel("storage_failed");
+                    }
                 }
                 return;
             }
@@ -1102,6 +1222,8 @@ pub(super) fn run(
                 cancel.cancel("storage_failed");
             } else if event.kind == EventKind::AgentMessageDelta {
                 content.push_str(text);
+            } else if event.kind == EventKind::Reasoning {
+                emitted_thinking = true;
             }
         });
         if let Some(error) = event_error {
@@ -1179,6 +1301,16 @@ pub(super) fn run(
             let next_free = candidates.get(idx + 1);
             if wt_status.is_empty() {
                 if let Some(next_model) = next_free {
+                    if !content.is_empty() || emitted_thinking {
+                        let _ = emit(
+                            "delta_reset",
+                            json!({
+                                "roundNum": round_num,
+                                "discard": true,
+                                "contentEpoch": round_num,
+                            }),
+                        );
+                    }
                     let _ = emit(
                         "model_fallback",
                         json!({
@@ -1226,14 +1358,61 @@ pub(super) fn run(
     };
     let usage_fields = |terminal: &mut Value| {
         if let Some(usage) = &usage {
-            terminal["usage"] = json!({
-                "inputTokens": usage.input_tokens,
-                "outputTokens": usage.output_tokens,
-                "totalTokens": usage.total_tokens,
-                "costUsd": usage.cost_usd,
-            });
+            let mut u = serde_json::Map::new();
+            if let Some(v) = usage.input_tokens {
+                u.insert("inputTokens".into(), json!(v));
+                u.insert("prompt_tokens".into(), json!(v));
+            }
+            if let Some(v) = usage.output_tokens {
+                u.insert("outputTokens".into(), json!(v));
+                u.insert("completion_tokens".into(), json!(v));
+            }
+            if let Some(v) = usage.total_tokens {
+                u.insert("totalTokens".into(), json!(v));
+                u.insert("total_tokens".into(), json!(v));
+            }
+            if let Some(v) = usage.cost_usd {
+                u.insert("costUsd".into(), json!(v));
+                u.insert("cost_usd".into(), json!(v));
+            }
+            terminal["usage"] = Value::Object(u);
         }
     };
+    if let Some(ref ext_usage) = usage {
+        let mut usage_obj = serde_json::Map::new();
+        let tok_in = ext_usage.input_tokens.unwrap_or(0);
+        let tok_out = ext_usage.output_tokens.unwrap_or(0);
+        if let Some(v) = ext_usage.input_tokens {
+            usage_obj.insert("prompt_tokens".into(), json!(v));
+            usage_obj.insert("inputTokens".into(), json!(v));
+        }
+        if let Some(v) = ext_usage.output_tokens {
+            usage_obj.insert("completion_tokens".into(), json!(v));
+            usage_obj.insert("outputTokens".into(), json!(v));
+        }
+        if let Some(v) = ext_usage.total_tokens {
+            usage_obj.insert("total_tokens".into(), json!(v));
+            usage_obj.insert("totalTokens".into(), json!(v));
+        }
+        if let Some(v) = ext_usage.cost_usd {
+            usage_obj.insert("cost_usd".into(), json!(v));
+            usage_obj.insert("costUsd".into(), json!(v));
+        }
+        if !usage_obj.is_empty() {
+            let _ = emit(
+                "round_usage",
+                json!({
+                    "usage": Value::Object(usage_obj),
+                    "roundNum": round_num,
+                    "model": model,
+                    "tag": format!("R{round_num}"),
+                    "turn": "",
+                    "tokensIn": tok_in,
+                    "tokensOut": tok_out,
+                }),
+            );
+        }
+    }
     let (terminal, status, settlement_status, reason, error) = match last_result {
         _ if cancel.is_cancelled() || matches!(last_result, Ok((TurnStatus::Cancelled, _, _))) => {
             let done = settlement::stop_done_event(

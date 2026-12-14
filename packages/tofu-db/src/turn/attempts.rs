@@ -1621,6 +1621,7 @@ pub(super) fn compact_timing_trace(
         "running",
         "coverage",
         "coverageReason",
+        "clockSource",
         "tStart",
         "tEnd",
         "totalMs",

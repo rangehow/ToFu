@@ -76,6 +76,10 @@ pub(super) struct Record {
 }
 
 impl Record {
+    pub(super) fn dir(&self) -> &Path {
+        &self.path
+    }
+
     pub(super) fn supervisor_identity(&self) -> &Value {
         &self.source.child
     }

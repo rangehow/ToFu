@@ -587,6 +587,14 @@ impl NativeEnginePortsFactory {
             extra_headers,
             inference_profile: None,
             max_tokens,
+            provider_id: provider
+                .get("providerId")
+                .or_else(|| provider.get("provider_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            credential_id: String::new(),
+            key_tail: String::new(),
         };
         let mut routes = std::collections::HashMap::new();
         routes.insert(
@@ -631,6 +639,9 @@ impl NativeEnginePortsFactory {
                     extra_headers: fb_headers,
                     inference_profile: None,
                     max_tokens,
+                    provider_id: String::new(),
+                    credential_id: String::new(),
+                    key_tail: String::new(),
                 }]
             });
             routes.insert(fallback.clone(), fallback_targets);
@@ -1009,13 +1020,35 @@ impl NativeEnginePortsFactory {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let projection = Arc::new(LiveProjection::new(
-            task.base_revision,
-            1,
-            task.content.clone(),
-            initial_thinking,
-            initial_tool_rounds,
-        ));
+        let proj_model = (!task.model.trim().is_empty()).then(|| task.model.clone());
+        let proj_provider_id = task
+            .context
+            .get("preferredProviderId")
+            .or_else(|| task.context.get("providerId"))
+            .or_else(|| task.context.get("provider_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let proj_thinking_depth = task
+            .context
+            .get("thinkingDepth")
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })
+            .filter(|s| !s.trim().is_empty());
+        let projection = Arc::new(
+            LiveProjection::new(
+                task.base_revision,
+                1,
+                task.content.clone(),
+                initial_thinking,
+                initial_tool_rounds,
+            )
+            .with_turn_metadata(proj_model, proj_provider_id, proj_thinking_depth),
+        );
         let store = StorageV2DurableStore::new(
             Arc::clone(client),
             identity,
@@ -1362,9 +1395,15 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                 &last_user,
                 memory_enabled,
             ) {
+                let wrapped_tail = format!(
+                    "<system_turn_context authority=\"passive_reference_only\" authored_by=\"system\">\n\
+                     [System-injected background context — NOT written by the user. Respond ONLY to the user's actual message below; never auto-resume recorded project objectives or open threads unless the user explicitly asks.]\n\n\
+                     {tail_ctx}\n\
+                     </system_turn_context>"
+                );
                 let mut note = tofu_core_rs::engine::types::Message::text(
                     tofu_core_rs::engine::types::Role::User,
-                    tail_ctx,
+                    wrapped_tail,
                 );
                 note.is_meta = true;
                 let insert_at = messages

@@ -13,6 +13,7 @@ path = "src/lib.rs"
 [dependencies]
 tofu-bytes-util = { path = "../../tofu-bytes-util" }
 bcrypt = "0.17"
+tofu-api-contracts = { path = "../../tofu-api-contracts" }
 tofu-contracts = { path = "../../tofu-contracts" }
 tofu-business-domains = { path = "../../tofu-business-domains" }
 tofu-conversation-sync = { path = "../../tofu-conversation-sync" }

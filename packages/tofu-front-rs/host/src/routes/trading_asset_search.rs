@@ -7,7 +7,7 @@ use super::{
 use crate::{auth::AuthContext, BoxBody};
 use http::{Method, Response, StatusCode};
 use std::{future::Future, pin::Pin};
-use tofu_contracts::generated_api_v1::TradingAssetSearch;
+use tofu_api_contracts::generated_api_v1::TradingAssetSearch;
 
 #[derive(Debug)]
 pub struct AssetSearchUnavailable;

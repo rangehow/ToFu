@@ -9,7 +9,7 @@ use crate::{auth::AuthContext, BoxBody};
 use http::{Method, Response, StatusCode};
 use serde_json::json;
 use std::collections::BTreeMap;
-use tofu_contracts::generated_api_v1::TradingTransaction;
+use tofu_api_contracts::generated_api_v1::TradingTransaction;
 
 const PATH: &str = "/api/v4/trading/transactions";
 // Retain the journal window from the trading API's original response contract.

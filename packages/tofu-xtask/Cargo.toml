@@ -17,7 +17,7 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 serde_yaml = "0.9"
 sha2.workspace = true
 tempfile.workspace = true
-tofu-contracts = { path = "../tofu-contracts" }
+tofu-api-contracts = { path = "../tofu-api-contracts" }
 
 [lints]
 workspace = true

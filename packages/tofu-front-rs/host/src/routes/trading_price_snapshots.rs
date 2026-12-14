@@ -20,7 +20,7 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tofu_contracts::generated_api_v1::{
+use tofu_api_contracts::generated_api_v1::{
     TradingPriceSnapshotAssetProgress as AssetProgress, TradingPriceSnapshotProgress as Progress,
     TradingPriceSnapshotProgressStatus as Status, TradingPriceSnapshotRequest as Plan,
 };

@@ -1,8 +1,7 @@
-//! Serving worker generation spawn and initial front-door attachment.
+//! Serving worker generation spawn.
 
 use super::{merge, obj, value_text, Inner, LifecycleManager, Prepared, SpawnError};
 use crate::envpolicy;
-use crate::front_door::{self, FrontDoorChild, FrontDoorSpec};
 use crate::json::{Object, ObjectExt};
 use crate::mlog;
 use crate::preparation::{self, Parts};
@@ -165,24 +164,6 @@ impl LifecycleManager {
                 )
             }
         };
-        let mut env = env;
-        let front_door_spec =
-            match FrontDoorSpec::from_env(&self.project, &self.source_root, port, &env) {
-                None => None,
-                Some(Ok(spec)) => {
-                    front_door::configure_worker_env(&spec, &mut env);
-                    Some(spec)
-                }
-                Some(Err(error)) => {
-                    return self.replacement_failed(
-                        s,
-                        source,
-                        &format!("front door configuration invalid: {error}"),
-                        retry_inputs,
-                        reset_failed_storage,
-                    );
-                }
-            };
         // The serving process is the Rust composition. Python runtime-replica
         // and bytecode-cache preparation belonged to the retired interpreter
         // worker; report that truth instead of preparing a runtime nobody runs.
@@ -327,46 +308,7 @@ impl LifecycleManager {
             json!({"pid": pid, "host": hostname(), "processStartTime": procfs::start_ticks(pid),
                    "processCwd": self.project.to_string_lossy(), "spawnedAt": now()}),
         );
-        self.stop_front_door(s);
-        if let Some(spec) = front_door_spec {
-            match FrontDoorChild::spawn(
-                spec,
-                &self.project,
-                &self.front_door_log,
-                front_door::FRONT_DOOR_READY_TIMEOUT_SECS,
-            ) {
-                Ok(front_door) => {
-                    mlog!(
-                        Info,
-                        "front door spawned pid={} listen={} upstream={} source={source}",
-                        front_door.pid,
-                        front_door.spec.listen,
-                        front_door.spec.upstream
-                    );
-                    s.state
-                        .insert("frontDoor".into(), front_door.state_record());
-                    s.front_door = Some(front_door);
-                }
-                Err(error) => {
-                    if let Some(mut child) = s.worker_process.take() {
-                        let wpid = child.id() as libc::pid_t;
-                        unsafe {
-                            libc::killpg(wpid, libc::SIGTERM);
-                            libc::kill(wpid, libc::SIGTERM);
-                        }
-                        let _ = child.wait();
-                    }
-                    s.state.remove("frontDoor");
-                    return self.replacement_failed(
-                        s,
-                        source,
-                        &format!("front door failed to start: {error}"),
-                        retry_inputs,
-                        reset_failed_storage,
-                    );
-                }
-            }
-        }
+        s.state.remove("frontDoor");
         s.state.insert("workerReadyLoggedAt".into(), json!(0.0));
         s.state.insert("launchSource".into(), json!(source));
         s.state.insert("lastError".into(), json!(""));

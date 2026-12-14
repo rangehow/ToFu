@@ -19,6 +19,7 @@ mod core;
 mod dispatch;
 mod events;
 pub(crate) mod head;
+pub(crate) mod ledger;
 mod lifecycle;
 pub(crate) mod normalize;
 mod pages;
@@ -128,6 +129,14 @@ pub fn register(registry: &mut Registry) {
     add(registry, "turn.revision", OperationSpec::query(read::turn_revision));
     add(registry, "turn.events.list", OperationSpec::query(read::turn_events));
     add(registry, "turn.events.prune", OperationSpec::command(false, read::turn_events_prune));
+    add(registry, "turn.compaction.load_slice", OperationSpec::query(ledger::turn_compaction_load_slice));
+    add(registry, "turn.compaction.seal_episode", OperationSpec::command(true, ledger::turn_compaction_seal_episode));
+    add(registry, "turn.compaction.seal_era", OperationSpec::command(true, ledger::turn_compaction_seal_era));
+    add(registry, "turn.frame.fold", OperationSpec::command(true, ledger::turn_frame_fold));
+    add(registry, "turn.ledger.append_group", OperationSpec::command(true, ledger::turn_ledger_append_group));
+    add(registry, "turn.ledger.compile_view", OperationSpec::query(ledger::turn_ledger_compile_view));
+    add(registry, "turn.ledger.recall_span", OperationSpec::query(ledger::turn_ledger_recall_span));
+    add(registry, "turn.rule_board.mutate", OperationSpec::command(true, ledger::turn_rule_board_mutate));
 }
 
 /// Inspect only the deleting owner's persistent human Turn projections.

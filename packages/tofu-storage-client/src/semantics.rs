@@ -4,8 +4,123 @@
 
 use serde_json::{Map, Value};
 
+use crate::client::StorageBackend;
 use crate::contract::contract;
 use crate::error::{StorageError, StorageResult};
+
+/// SQL dialect family when the selected authority speaks the `storage.v1` SQL
+/// Sidecar protocol, or `None` for the native `storage.v2` TofuDB authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SqlDialectFamily {
+    Sqlite,
+    Postgres,
+}
+
+/// Declarative backend capabilities derived once from [`StorageBackend`].
+///
+/// Consumers query these explicit capability fields instead of branching on
+/// `StorageBackend::*` across client, server, and engine crates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StorageCapabilities {
+    /// Wire protocol spoken by the authority (`"storage.v2"` or `"storage.v1"`).
+    pub wire_protocol: &'static str,
+    /// Connects through the `storage.v1` SQL Sidecar transport (`SqlConnector`).
+    pub uses_sql_sidecar_transport: bool,
+    /// Supports multiplexed async `storage.v2` transport (`AsyncMuxClient`).
+    pub supports_async_mux: bool,
+    /// Supports native commit-watch / wake notifications (`worker_control.watch`,
+    /// `conversation_control.watch`).
+    pub supports_native_watch_notify: bool,
+    /// Supports cross-replica commit-watch push fanout (PostgreSQL `LISTEN/NOTIFY`).
+    pub supports_cross_replica_notify: bool,
+    /// Supports probing authority health via `StorageV2Client::health()`.
+    pub supports_health_probe: bool,
+    /// Supports native/resident execution (`tofu-engine serve` and `NativeExecution`).
+    pub supports_native_execution: bool,
+    /// Native authority implicitly provides all owner-scoped capabilities without
+    /// requiring SQL Sidecar per-feature health flags.
+    pub implicit_owner_scoped_capabilities: bool,
+    /// Timer-schedule commit watches attach `"timer_schedule": true` on SQL Sidecars.
+    pub uses_sidecar_timer_watch_flag: bool,
+    /// Legacy connection documents omitting `owner_user_id` may fall back to the
+    /// configured expected owner.
+    pub allows_legacy_owner_fallback: bool,
+    /// Supports native vector/hybrid search indexing (TofuDB HNSW + BM25).
+    pub supports_vector_hybrid_index: bool,
+    /// Stores authoritative durable state under a local filesystem data path.
+    pub uses_local_data_path: bool,
+    /// Supports concurrent multi-writer transactions (MVCC / row-level locking).
+    pub supports_concurrent_writers: bool,
+    /// SQL dialect family when backed by `tofu-sql-authority`.
+    pub sql_dialect_family: Option<SqlDialectFamily>,
+}
+
+impl StorageCapabilities {
+    /// Derive the complete declarative capability set once from `backend`.
+    pub fn for_backend(backend: StorageBackend) -> Self {
+        match backend {
+            StorageBackend::TofuDb => Self {
+                wire_protocol: "storage.v2",
+                uses_sql_sidecar_transport: false,
+                supports_async_mux: true,
+                supports_native_watch_notify: true,
+                supports_cross_replica_notify: false,
+                supports_health_probe: true,
+                supports_native_execution: true,
+                implicit_owner_scoped_capabilities: true,
+                uses_sidecar_timer_watch_flag: false,
+                allows_legacy_owner_fallback: true,
+                supports_vector_hybrid_index: true,
+                uses_local_data_path: true,
+                supports_concurrent_writers: false,
+                sql_dialect_family: None,
+            },
+            StorageBackend::Sqlite => Self {
+                wire_protocol: crate::sql_session::protocol(),
+                uses_sql_sidecar_transport: true,
+                supports_async_mux: false,
+                supports_native_watch_notify: true,
+                supports_cross_replica_notify: false,
+                supports_health_probe: true,
+                supports_native_execution: true,
+                implicit_owner_scoped_capabilities: false,
+                uses_sidecar_timer_watch_flag: true,
+                allows_legacy_owner_fallback: false,
+                supports_vector_hybrid_index: false,
+                uses_local_data_path: true,
+                supports_concurrent_writers: false,
+                sql_dialect_family: Some(SqlDialectFamily::Sqlite),
+            },
+            StorageBackend::Postgres => Self {
+                wire_protocol: crate::sql_session::protocol(),
+                uses_sql_sidecar_transport: true,
+                supports_async_mux: false,
+                supports_native_watch_notify: true,
+                supports_cross_replica_notify: true,
+                supports_health_probe: true,
+                supports_native_execution: true,
+                implicit_owner_scoped_capabilities: false,
+                uses_sidecar_timer_watch_flag: true,
+                allows_legacy_owner_fallback: false,
+                supports_vector_hybrid_index: false,
+                uses_local_data_path: false,
+                supports_concurrent_writers: true,
+                sql_dialect_family: Some(SqlDialectFamily::Postgres),
+            },
+        }
+    }
+
+    /// Whether callers must inspect authority health flags to verify optional
+    /// owner-scoped features (true for SQL Sidecars, false for native TofuDB).
+    pub const fn requires_health_capability_probe(self) -> bool {
+        !self.implicit_owner_scoped_capabilities
+    }
+
+    /// Evaluate an owner-scoped authority feature against a probed health payload.
+    pub fn has_owner_scoped_capability(self, health: &Value, capability_field: &str) -> bool {
+        self.implicit_owner_scoped_capabilities || health[capability_field] == 1
+    }
+}
 
 /// `^[a-z][a-z0-9_.:-]{0,191}$` (`packages/tofu-storage-client/src`).
 pub fn validate_operation(operation: &str) -> StorageResult<()> {
@@ -471,5 +586,63 @@ mod tests {
             missing_topic.message,
             "Malformed committed storage notification topic"
         );
+    }
+
+    #[test]
+    fn storage_capabilities_derive_declarative_parity_matrix() {
+        let tofudb = StorageCapabilities::for_backend(StorageBackend::TofuDb);
+        let sqlite = StorageCapabilities::for_backend(StorageBackend::Sqlite);
+        let postgres = StorageCapabilities::for_backend(StorageBackend::Postgres);
+
+        // Every backend supports health probes, native execution, and watch notifications.
+        for caps in [tofudb, sqlite, postgres] {
+            assert!(caps.supports_health_probe);
+            assert!(caps.supports_native_execution);
+            assert!(caps.supports_native_watch_notify);
+        }
+
+        // TofuDB vs SQL Sidecar transport & indexing semantics.
+        assert_eq!(tofudb.wire_protocol, "storage.v2");
+        assert!(!tofudb.uses_sql_sidecar_transport);
+        assert!(tofudb.supports_async_mux);
+        assert!(tofudb.implicit_owner_scoped_capabilities);
+        assert!(!tofudb.requires_health_capability_probe());
+        assert!(tofudb.supports_vector_hybrid_index);
+        assert!(tofudb.uses_local_data_path);
+        assert!(tofudb.allows_legacy_owner_fallback);
+        assert_eq!(tofudb.sql_dialect_family, None);
+
+        // SQLite & Postgres share the SQL Sidecar transport and health-probed capabilities.
+        assert_eq!(sqlite.wire_protocol, "storage.v1");
+        assert_eq!(postgres.wire_protocol, "storage.v1");
+        assert!(sqlite.uses_sql_sidecar_transport);
+        assert!(postgres.uses_sql_sidecar_transport);
+        assert!(sqlite.requires_health_capability_probe());
+        assert!(postgres.requires_health_capability_probe());
+        assert!(sqlite.uses_sidecar_timer_watch_flag);
+        assert!(postgres.uses_sidecar_timer_watch_flag);
+        assert_eq!(sqlite.sql_dialect_family, Some(SqlDialectFamily::Sqlite));
+        assert_eq!(
+            postgres.sql_dialect_family,
+            Some(SqlDialectFamily::Postgres)
+        );
+
+        // PostgreSQL multi-replica and multi-writer capabilities.
+        assert!(!sqlite.supports_cross_replica_notify);
+        assert!(!tofudb.supports_cross_replica_notify);
+        assert!(postgres.supports_cross_replica_notify);
+        assert!(!sqlite.supports_concurrent_writers);
+        assert!(postgres.supports_concurrent_writers);
+        assert!(sqlite.uses_local_data_path);
+        assert!(!postgres.uses_local_data_path);
+
+        // Owner-scoped capability evaluation against health responses.
+        let empty_health = Value::Null;
+        let ready_health = json!({"ownerScopedWorkerClaims": 1});
+        assert!(tofudb.has_owner_scoped_capability(&empty_health, "ownerScopedWorkerClaims"));
+        assert!(!sqlite.has_owner_scoped_capability(&empty_health, "ownerScopedWorkerClaims"));
+        assert!(!postgres.has_owner_scoped_capability(&empty_health, "ownerScopedWorkerClaims"));
+        assert!(sqlite.has_owner_scoped_capability(&ready_health, "ownerScopedWorkerClaims"));
+        assert!(postgres.has_owner_scoped_capability(&ready_health, "ownerScopedWorkerClaims"));
     }
 }

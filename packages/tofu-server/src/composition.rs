@@ -42,6 +42,15 @@ use tofu_front_host::project_dispatch_service::DispatchEffectPort;
 use tofu_front_host::routes::execution::TaskExecutionPort;
 use tofu_storage_client::StorageV2Client;
 
+#[cfg(unix)]
+pub(crate) struct KnowledgeEnrichmentSupervisor {
+    primary_owner: u64,
+    primary_worker: Arc<crate::knowledge_enrichment::KnowledgeEnrichment>,
+    storage: Arc<StorageV2Client>,
+    execution: Arc<NativeExecution>,
+    data_dir: PathBuf,
+}
+
 /// Everything one server process owns, assembled and ready to bind.
 pub struct Composition {
     pub host: Arc<FrontHost>,
@@ -59,10 +68,7 @@ pub struct Composition {
     pub log_file: Option<PathBuf>,
     pub(crate) native_routes: Arc<NativeRoutes>,
     #[cfg(unix)]
-    pub(crate) knowledge_enrichment: Option<(
-        Arc<crate::knowledge_enrichment::KnowledgeEnrichment>,
-        Arc<NativeExecution>,
-    )>,
+    pub(crate) knowledge_enrichment: Option<KnowledgeEnrichmentSupervisor>,
     #[cfg(target_os = "linux")]
     resource_egress_resident_state: Option<PathBuf>,
     _storage: OpenedStorage,
@@ -294,21 +300,27 @@ pub fn compose_with_resident(
     };
     let routes = routes.with_project_root(crate::config::project_root());
     tofu_front_host::routes::update::capture_source_identity(&crate::config::project_root());
-    // TODO(enterprise): fan out knowledge enrichment across all active tenant
-    // owners instead of binding a single storage_owner_id.
     #[cfg(unix)]
     let (routes, knowledge_enrichment) = if let Some(client) = storage.client.as_ref() {
-        let owner = i64::try_from(client.owner_id())
+        let primary_owner_u64 = client.owner_id();
+        let owner = i64::try_from(primary_owner_u64)
             .ok()
             .filter(|owner| *owner > 0);
         if let Some(owner) = owner {
-            let worker = Arc::new(crate::knowledge_enrichment::KnowledgeEnrichment::new(
+            let primary_worker = Arc::new(crate::knowledge_enrichment::KnowledgeEnrichment::new(
                 client.clone(),
                 config.data_dir.clone(),
             ));
+            let supervisor = KnowledgeEnrichmentSupervisor {
+                primary_owner: primary_owner_u64,
+                primary_worker: Arc::clone(&primary_worker),
+                storage: Arc::clone(client),
+                execution: Arc::clone(&execution),
+                data_dir: config.data_dir.clone(),
+            };
             (
-                routes.with_knowledge_enrichment_wake(owner, worker.wake.clone()),
-                Some((worker, execution.clone())),
+                routes.with_knowledge_enrichment_wake(owner, primary_worker.wake.clone()),
+                Some(supervisor),
             )
         } else {
             (routes, None)
@@ -709,18 +721,269 @@ pub fn compose_with_resident(
     })
 }
 
+/// Enumerate active positive owner IDs from the storage owner directory
+/// (`tenant.user.list`), always keeping `primary_owner_id` first and falling
+/// back seamlessly to that single owner in single-user mode with zero extra
+/// overhead.
+pub(crate) async fn enumerate_active_owners(
+    routes: &NativeRoutes,
+    primary_owner_id: Option<u64>,
+    uses_sql_sidecar: bool,
+) -> Vec<u64> {
+    tofu_front_host::project_dispatch_service::enumerate_active_owners(
+        routes,
+        primary_owner_id,
+        uses_sql_sidecar,
+    )
+    .await
+}
+
+/// Advance due timers independently for every active owner, isolating errors
+/// per owner and returning the earliest next due horizon across all owners.
+pub(crate) async fn advance_due_timers_for_owners(
+    routes: &NativeRoutes,
+    owners: &[u64],
+    is_cancelled: &(impl Fn() -> bool + Sync),
+    on_error: &(impl Fn(u64, &str) + Sync),
+) -> (Option<u64>, bool) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tofu_core_rs::engine::serve::FAILURE_BACKOFF_MS;
+    use tofu_front_host::routes::scheduler::advance_due_timers;
+
+    let now_ms = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    };
+
+    let mut min_horizon: Option<u64> = None;
+    let mut had_error = false;
+    for &owner in owners {
+        if is_cancelled() {
+            break;
+        }
+        let owner_had_error = std::sync::atomic::AtomicBool::new(false);
+        let report_owner_error = |code: &str| {
+            owner_had_error.store(true, std::sync::atomic::Ordering::Relaxed);
+            on_error(owner, code);
+        };
+        let owner_horizon =
+            match advance_due_timers(routes, owner, is_cancelled, report_owner_error).await {
+                Ok(horizon) => {
+                    if owner_had_error.load(std::sync::atomic::Ordering::Relaxed) {
+                        had_error = true;
+                    }
+                    horizon
+                }
+                Err(error) => {
+                    had_error = true;
+                    on_error(owner, &error.code);
+                    Some(now_ms().saturating_add(FAILURE_BACKOFF_MS))
+                }
+            };
+        if let Some(when) = owner_horizon {
+            min_horizon = Some(min_horizon.map_or(when, |cur| cur.min(when)));
+        }
+    }
+    (min_horizon, had_error)
+}
+
 impl Composition {
+    pub(crate) fn uses_sql_sidecar(&self) -> bool {
+        self._storage
+            .client
+            .as_ref()
+            .is_some_and(|client| client.capabilities().uses_sql_sidecar_transport)
+    }
+
+    pub(crate) async fn active_owners(&self) -> Vec<u64> {
+        enumerate_active_owners(
+            &self.native_routes,
+            self.storage_owner_id,
+            self.uses_sql_sidecar(),
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn run_knowledge_enrichment(
+        &self,
+        stop: Arc<crate::timer_schedule::Stop>,
+        logger: Arc<crate::logging::Logger>,
+    ) {
+        let Some(supervisor) = self.knowledge_enrichment.as_ref() else {
+            return;
+        };
+        let owners = enumerate_active_owners(
+            &self.native_routes,
+            Some(supervisor.primary_owner),
+            supervisor.storage.capabilities().uses_sql_sidecar_transport,
+        )
+        .await;
+        if owners.len() <= 1 {
+            let exec = Arc::clone(&supervisor.execution);
+            Arc::clone(&supervisor.primary_worker)
+                .run(stop, logger, move || exec.compaction_transport())
+                .await;
+            return;
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for owner in owners {
+            let worker = if owner == supervisor.primary_owner {
+                Arc::clone(&supervisor.primary_worker)
+            } else {
+                match supervisor.storage.for_owner(owner) {
+                    Ok(owner_storage) => {
+                        Arc::new(crate::knowledge_enrichment::KnowledgeEnrichment::new(
+                            owner_storage,
+                            supervisor.data_dir.clone(),
+                        ))
+                    }
+                    Err(err) => {
+                        logger.warn(
+                            "server.knowledge_enrichment.owner_init",
+                            &[("owner", owner.to_string()), ("code", err.code)],
+                        );
+                        continue;
+                    }
+                }
+            };
+            let task_stop = Arc::clone(&stop);
+            let task_logger = Arc::clone(&logger);
+            let exec = Arc::clone(&supervisor.execution);
+            tasks.spawn(async move {
+                worker
+                    .run(task_stop, task_logger, move || exec.compaction_transport())
+                    .await;
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+    }
+
     pub(crate) async fn run_timer_schedule(
         &self,
         logger: &crate::logging::Logger,
         stop: Arc<crate::timer_schedule::Stop>,
     ) {
-        // TODO(enterprise): iterate timer schedules across all active tenant
-        // owners instead of a single storage_owner_id.
-        let (Some(owner), Some(storage)) = (self.storage_owner_id, &self._storage.client) else {
+        use std::sync::Mutex;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use tofu_core_rs::engine::serve::{
+            ACTION_WAIT_MS, FAILURE_BACKOFF_MS, HORIZON_REANCHOR_MS,
+        };
+
+        let Some(storage) = self._storage.client.as_ref() else {
             return;
         };
-        crate::timer_schedule::run(&self.native_routes, owner, storage, stop, logger).await;
+        let initial_owners = self.active_owners().await;
+        if initial_owners.is_empty() {
+            return;
+        }
+        if initial_owners.len() == 1 {
+            crate::timer_schedule::run(
+                &self.native_routes,
+                initial_owners[0],
+                storage,
+                stop,
+                logger,
+            )
+            .await;
+            return;
+        }
+        let now_ms = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64
+        };
+        let last_error: Mutex<Option<(u64, String)>> = Mutex::new(None);
+        let report_error = |owner: u64, code: &str| {
+            let mut slot = last_error.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (owner, code.to_owned());
+            if slot.as_ref() != Some(&key) {
+                *slot = Some(key);
+                logger.warn(
+                    "server.timer_recovery",
+                    &[("owner", owner.to_string()), ("code", code.to_owned())],
+                );
+            }
+        };
+        let reset_warnings = || {
+            *last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        };
+        let cancel_token = Arc::new(tofu_storage_client::Cancellation::new());
+        let watch_cancel = Arc::clone(&cancel_token);
+        let watch_stop = Arc::clone(&stop);
+        let cancel_bridge = tokio::spawn(async move {
+            watch_stop.cancelled().await;
+            watch_cancel.cancel();
+        });
+
+        let mut cursor = storage
+            .timer_schedule_watch_async(
+                Value::Null,
+                now_ms().saturating_add(ACTION_WAIT_MS),
+                &cancel_token,
+            )
+            .await
+            .unwrap_or(Value::Null);
+        let mut first = true;
+        let mut owners = initial_owners;
+
+        while !stop.is_cancelled() {
+            if !first {
+                let refreshed = self.active_owners().await;
+                if !refreshed.is_empty() {
+                    owners = refreshed;
+                }
+            }
+            let (horizon, had_error) = advance_due_timers_for_owners(
+                &self.native_routes,
+                &owners,
+                &|| stop.is_cancelled(),
+                &report_error,
+            )
+            .await;
+            if !had_error {
+                reset_warnings();
+            }
+            if first && !stop.is_cancelled() {
+                first = false;
+                logger.info(
+                    "server.timer_recovery.completed",
+                    &[("owners", owners.len().to_string())],
+                );
+            }
+            if stop.is_cancelled() {
+                break;
+            }
+            let limit = now_ms().saturating_add(HORIZON_REANCHOR_MS);
+            let deadline = horizon.map_or(limit, |when| when.min(limit));
+            match storage
+                .timer_schedule_watch_async(cursor.clone(), deadline, &cancel_token)
+                .await
+            {
+                Ok(next) => {
+                    cursor = next;
+                    reset_warnings();
+                }
+                Err(_) if stop.is_cancelled() => break,
+                Err(error) if error.code == "database_timeout" => {}
+                Err(error) => {
+                    report_error(self.storage_owner_id.unwrap_or(0), &error.code);
+                    let backoff = if error.code == "database_unsupported" {
+                        deadline.saturating_sub(now_ms())
+                    } else {
+                        FAILURE_BACKOFF_MS
+                    };
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
+                        _ = stop.cancelled() => break,
+                    }
+                }
+            }
+        }
+        cancel_bridge.abort();
     }
 
     /// Periodic money-correctness janitor that releases stale billing wallet
@@ -781,28 +1044,39 @@ impl Composition {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn bind_resource_egress(
+    pub(crate) async fn bind_resource_egress(
         &self,
-    ) -> std::io::Result<Option<tofu_front_host::resource_egress::Listener>> {
-        // TODO(enterprise): derive tenant/owner identity per authenticated
-        // egress request instead of binding a single storage_owner_id.
-        let Some(owner) = self.storage_owner_id else {
-            return Ok(None);
-        };
-        let resident_state = self.resource_egress_resident_state.clone();
-        tofu_front_host::resource_egress::Listener::bind(
-            &self.data_dir,
-            owner,
-            Arc::clone(&self.native_routes),
-            move |peer| match &resident_state {
-                Some(state) => {
-                    tofu_core_rs::engine::resident::ControlEndpoint::current_service_pid(state)
-                        .is_ok_and(|pid| pid == peer)
-                }
-                None => peer == std::process::id(),
-            },
-        )
-        .map(Some)
+    ) -> std::io::Result<Vec<tofu_front_host::resource_egress::Listener>> {
+        let owners = self.active_owners().await;
+        if owners.is_empty() {
+            return Ok(Vec::new());
+        }
+        let primary = self.storage_owner_id;
+        let mut listeners = Vec::with_capacity(owners.len());
+        for owner in owners {
+            let bind_dir = if primary == Some(owner) {
+                self.data_dir.clone()
+            } else {
+                let owner_dir = self.data_dir.join("owners").join(owner.to_string());
+                std::fs::create_dir_all(&owner_dir)?;
+                owner_dir
+            };
+            let resident_state = self.resource_egress_resident_state.clone();
+            let listener = tofu_front_host::resource_egress::Listener::bind(
+                &bind_dir,
+                owner,
+                Arc::clone(&self.native_routes),
+                move |peer| match &resident_state {
+                    Some(state) => {
+                        tofu_core_rs::engine::resident::ControlEndpoint::current_service_pid(state)
+                            .is_ok_and(|pid| pid == peer)
+                    }
+                    None => peer == std::process::id(),
+                },
+            )?;
+            listeners.push(listener);
+        }
+        Ok(listeners)
     }
 
     pub(crate) fn integration_storage(&self) -> Option<Arc<StorageV2Client>> {
@@ -1080,5 +1354,114 @@ mod tests {
         assert_eq!(discover_resident_control(&cfg), Some(state_path));
 
         server.close();
+    }
+
+    #[tokio::test]
+    async fn active_owner_enumeration_and_timer_sweeps_isolate_multiple_owners() {
+        use std::sync::Mutex;
+        use tofu_front_host::routes::{ApiStoragePort, RouteStorageError};
+
+        struct MultiOwnerStore {
+            users: Value,
+            queried_timer_owners: Mutex<Vec<u64>>,
+            saw_admin_scope: Mutex<bool>,
+            failing_owner: Option<u64>,
+        }
+
+        impl ApiStoragePort for MultiOwnerStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &serde_json::Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                match operation {
+                    "tenant.user.list" => {
+                        if payload
+                            .contains_key(tofu_contracts::account_read::ADMIN_USER_SCOPE_FIELD)
+                        {
+                            *self.saw_admin_scope.lock().unwrap() = true;
+                        }
+                        Ok(self.users.clone())
+                    }
+                    "timer.index.list" | "timer.list" => {
+                        let owner = payload.get("user_id").and_then(Value::as_u64).unwrap_or(0);
+                        self.queried_timer_owners.lock().unwrap().push(owner);
+                        if self.failing_owner == Some(owner) {
+                            return Err(RouteStorageError::new(
+                                "database_unavailable",
+                                "simulated per-owner failure",
+                                true,
+                                None,
+                                None,
+                            ));
+                        }
+                        Ok(json!([]))
+                    }
+                    _ => Ok(json!([])),
+                }
+            }
+
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &serde_json::Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(json!({}))
+            }
+        }
+
+        // 1. Multi-owner enumeration preserves primary owner first, deduplicates,
+        //    and includes every active owner in the directory.
+        let store = Arc::new(MultiOwnerStore {
+            users: json!([
+                {"id": "u-1", "owner_user_id": 1, "status": "active"},
+                {"id": "u-2", "owner_user_id": 22, "status": "active"},
+                {"id": "u-3", "owner_user_id": 33, "status": "active"},
+                {"id": "u-dup", "owner_user_id": 22, "status": "active"},
+                {"id": "u-zero", "owner_user_id": 0, "status": "active"},
+            ]),
+            queried_timer_owners: Mutex::new(Vec::new()),
+            saw_admin_scope: Mutex::new(false),
+            failing_owner: Some(22),
+        });
+        let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>);
+        let owners = enumerate_active_owners(&routes, Some(1), true).await;
+        assert_eq!(owners, vec![1, 22, 33]);
+        assert!(*store.saw_admin_scope.lock().unwrap());
+
+        // 2. Per-owner timer sweeps visit EVERY active owner with explicit owner_id
+        //    isolation: a failure on owner 22 never prevents owner 33 from running.
+        let errors = Mutex::new(Vec::<(u64, String)>::new());
+        let (horizon, had_error) =
+            advance_due_timers_for_owners(&routes, &owners, &|| false, &|owner, code| {
+                errors.lock().unwrap().push((owner, code.to_owned()));
+            })
+            .await;
+        assert!(had_error);
+        assert!(horizon.is_some());
+        let visited = store.queried_timer_owners.lock().unwrap().clone();
+        assert!(visited.contains(&1));
+        assert!(visited.contains(&22));
+        assert!(visited.contains(&33));
+        assert!(errors
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(owner, code)| *owner == 22 && code == "database_unavailable"));
+
+        // 3. Single-user fallback when directory returns empty / unsupported.
+        let empty_store = Arc::new(MultiOwnerStore {
+            users: json!([]),
+            queried_timer_owners: Mutex::new(Vec::new()),
+            saw_admin_scope: Mutex::new(false),
+            failing_owner: None,
+        });
+        let single_routes =
+            NativeRoutes::with_store(Arc::clone(&empty_store) as Arc<dyn ApiStoragePort>);
+        assert_eq!(
+            enumerate_active_owners(&single_routes, Some(7), false).await,
+            vec![7]
+        );
     }
 }

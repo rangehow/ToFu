@@ -419,6 +419,13 @@ impl NativeExecution {
         ) == DurableJobAvailability::Available
     }
 
+    pub(super) fn sidecar_health_capability(&self, field: &'static str) -> Option<&'static str> {
+        self.compaction_storage
+            .as_ref()
+            .filter(|(client, _)| client.capabilities().requires_health_capability_probe())
+            .map(|_| field)
+    }
+
     pub(super) fn orchestration_job_availability(
         &self,
         owner: i64,
@@ -426,7 +433,6 @@ impl NativeExecution {
         capability: Option<&str>,
         gone: DurableJobAvailability,
     ) -> DurableJobAvailability {
-        use tofu_storage_client::StorageBackend;
         use DurableJobAvailability::{Available, ProbeUnavailable, Unsupported};
         let (Some((client, _)), Some(path), Ok(owner)) = (
             &self.compaction_storage,
@@ -438,12 +444,14 @@ impl NativeExecution {
         if client.owner_id() != owner {
             return Unsupported;
         }
-        let capability = match (client.backend(), capability) {
-            (StorageBackend::TofuDb, capability) => capability,
-            (StorageBackend::Sqlite, capability) => {
-                capability.or(Some("ownerScopedOrchestrationRoleExecution"))
-            }
-            (StorageBackend::Postgres, _) => return Unsupported,
+        let caps = client.capabilities();
+        if !caps.supports_native_execution {
+            return Unsupported;
+        }
+        let capability = if caps.requires_health_capability_probe() {
+            capability.or(Some("ownerScopedOrchestrationRoleExecution"))
+        } else {
+            capability
         };
         let endpoint = match ControlEndpoint::probe_current_service_state(path) {
             Ok(Some(endpoint)) => endpoint,

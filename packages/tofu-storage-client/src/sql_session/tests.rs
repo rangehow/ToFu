@@ -271,10 +271,13 @@ fn project_mailbox_transport_admits_only_the_bound_owner_and_append_slots() {
 fn staging_marker_alone_does_not_enable_sql_consultation_dispatch() {
     use std::{net::TcpListener, thread};
 
-    for (backend, advertise, events) in [
-        ("sqlite", false, 1),
-        ("sqlite", true, 0),
-        ("postgres", true, 1),
+    for (backend, advertise, events, expect_enabled) in [
+        ("sqlite", false, 1, false),
+        ("sqlite", true, 0, false),
+        ("postgres", false, 1, false),
+        ("postgres", true, 0, false),
+        ("sqlite", true, 1, true),
+        ("postgres", true, 1, true),
     ] {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -316,6 +319,11 @@ fn staging_marker_alone_does_not_enable_sql_consultation_dispatch() {
             token: Arc::from("test-sidecar-token"),
             owner: 7,
             backend,
+            capabilities: if backend == "postgres" {
+                crate::StorageBackend::Postgres.capabilities()
+            } else {
+                crate::StorageBackend::Sqlite.capabilities()
+            },
         };
         let mut session = connector.open(Duration::from_secs(10), None).unwrap();
         let response = session
@@ -326,7 +334,20 @@ fn staging_marker_alone_does_not_enable_sql_consultation_dispatch() {
                 unix_ms_after(Duration::from_secs(10)),
             )
             .unwrap();
-        assert_eq!(response.payload_value, Some(json!({"version":43})));
+        let expected = if expect_enabled {
+            json!({
+                "version": 43,
+                "projectConsultationDispatch": 1,
+                "projectConsultationOwnerOnly": true,
+            })
+        } else {
+            json!({"version": 43})
+        };
+        assert_eq!(
+            response.payload_value,
+            Some(expected),
+            "{backend} {advertise} {events}"
+        );
         responder.join().unwrap();
     }
 }

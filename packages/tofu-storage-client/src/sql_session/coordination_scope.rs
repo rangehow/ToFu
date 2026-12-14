@@ -472,7 +472,7 @@ impl SqlSession {
             initial_coordination_binding(self.owner, operation, payload, command_id).is_some()
                 || replacement_coordination_binding(self.owner, operation, payload, command_id)
                     .is_some();
-        let channel_outbox_read = if self.backend == "sqlite" {
+        let channel_outbox_read = if self.capabilities.supports_native_execution {
             channel_outbox_read_scope(self.owner, operation, payload)
         } else {
             None

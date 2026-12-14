@@ -379,6 +379,10 @@ mod tests {
             sources.page(page[0]["id"].as_str().unwrap()).unwrap(),
             (Vec::new(), String::new())
         );
-        assert!(sources.page("never-issued").is_err());
+        let bad_cursor_err = sources.page("never-issued").unwrap_err();
+        assert!(
+            bad_cursor_err.contains("cursor") || bad_cursor_err.contains("never-issued"),
+            "unexpected invalid cursor error: {bad_cursor_err}"
+        );
     }
 }

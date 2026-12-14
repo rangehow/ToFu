@@ -856,6 +856,11 @@ impl Prepared {
         cfg!(target_os = "linux")
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn record_dir(&self) -> &std::path::Path {
+        self.record.dir()
+    }
+
     fn release(self, child: &mut Child, spec: &CommandSpec) -> std::io::Result<Completion> {
         #[cfg(target_os = "linux")]
         let record = {
@@ -1298,5 +1303,551 @@ fn terminate(child: &mut Child) -> std::io::Result<ExitStatus> {
     {
         let _ = child.kill();
         child.wait()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::ports::ToolPort;
+    use crate::engine::resident::{ActiveTurnRegistration, ActiveTurnRegistry};
+    use crate::engine::types::ToolCall;
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    static BG_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    #[cfg(target_os = "linux")]
+    struct BgTestHarness {
+        root: PathBuf,
+        workspace: PathBuf,
+        data_root: PathBuf,
+        lease: Option<std::os::unix::net::UnixStream>,
+        worker: Option<JoinHandle<()>>,
+        port: u16,
+        owner_id: u64,
+    }
+
+    #[cfg(target_os = "linux")]
+    const BG_TEST_SECRET: &[u8] = b"command-bg-unit-test-secret-0123456789";
+
+    #[cfg(target_os = "linux")]
+    impl BgTestHarness {
+        fn start(label: &str, owner_id: u64) -> Self {
+            use tofu_db::daemon::{serve_supervised, DaemonConfig};
+            use tofu_db::engine::Engine;
+
+            let seq = BG_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir()
+                .join(format!("tofu-cmd-bg-{label}-{}-{seq}", std::process::id()));
+            let db_dir = root.join("db");
+            let workspace = root.join("ws");
+            let data_root = root.join("data");
+            fs::create_dir_all(&workspace).unwrap();
+            fs::create_dir_all(&data_root).unwrap();
+            drop(Engine::initialize(&db_dir).unwrap());
+            let config =
+                DaemonConfig::new(&db_dir, owner_id, Some(1), &mut BG_TEST_SECRET.to_vec())
+                    .unwrap();
+            let (lease, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (ready, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let worker = thread::spawn(move || {
+                serve_supervised(config, reader, &mut writer).unwrap();
+            });
+            let mut line = String::new();
+            BufReader::new(ready).read_line(&mut line).unwrap();
+            let readiness: Value = serde_json::from_str(&line).unwrap();
+            Self {
+                root,
+                workspace,
+                data_root,
+                lease: Some(lease),
+                worker: Some(worker),
+                port: readiness["port"].as_u64().unwrap() as u16,
+                owner_id,
+            }
+        }
+
+        fn client_for(&self, owner: u64) -> Arc<StorageV2Client> {
+            use tofu_storage_client::{ClientConfig, KnownCredentialRedactor};
+            let client = Arc::new(
+                StorageV2Client::new(ClientConfig::new(
+                    "127.0.0.1",
+                    self.port,
+                    BG_TEST_SECRET,
+                    owner,
+                    Some(1),
+                ))
+                .unwrap(),
+            );
+            client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+            client
+        }
+
+        fn seed_conversation(&self, client: &StorageV2Client, conv_id: &str) {
+            client
+                .command(
+                    "conversation.create",
+                    json!({
+                        "conv_id": conv_id,
+                        "user_id": self.owner_id,
+                        "title": "bg test",
+                        "created_at": 1_700_000_000_000u64,
+                        "settings": {},
+                    })
+                    .as_object(),
+                    Some(&format!("create-{conv_id}")),
+                    None,
+                )
+                .unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for BgTestHarness {
+        fn drop(&mut self) {
+            self.lease.take();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn specifications_permissions_missing_destination_and_receipt_payload_match_contract() {
+        let kill_spec = kill_specification();
+        assert_eq!(kill_spec["function"]["name"], "kill");
+        assert!(kill_spec["function"]["parameters"]["properties"]["id"].is_object());
+        assert!(kill_spec["function"]["parameters"]["properties"]["ids"].is_object());
+
+        let poll_spec = poll_specification();
+        assert_eq!(poll_spec["function"]["name"], "poll");
+        assert_eq!(
+            poll_spec["function"]["parameters"]["properties"]["wait_s"]["maximum"],
+            json!(BACKGROUND_POLL_WAIT_CAP_S)
+        );
+
+        let empty_ctx = Map::new();
+        assert_eq!(permits_stop(&empty_ctx), cfg!(target_os = "linux"));
+        assert_eq!(permits_poll(&empty_ctx), cfg!(target_os = "linux"));
+
+        let mut disabled_stop = Map::new();
+        disabled_stop.insert("disabledTools".into(), json!(["kill"]));
+        assert!(!permits_stop(&disabled_stop));
+        assert_eq!(permits_poll(&disabled_stop), cfg!(target_os = "linux"));
+
+        let mut disabled_poll = Map::new();
+        disabled_poll.insert("disabled_tools".into(), json!(["check_background_command"]));
+        assert!(!permits_poll(&disabled_poll));
+
+        let mut non_owner_role = Map::new();
+        non_owner_role.insert("sessionRole".into(), json!("task_worker_l2"));
+        assert!(!permits_stop(&non_owner_role));
+        assert!(!permits_poll(&non_owner_role));
+
+        let ToolRun::RefusedBeforeEntry { reason } = missing_destination() else {
+            panic!("missing_destination must refuse before entry");
+        };
+        let parsed: Value = serde_json::from_str(&reason).unwrap();
+        assert_eq!(parsed["error"], "no_saved_conversation");
+
+        let outcome = CommandOutcome {
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+            cancelled: true,
+            backgrounded: false,
+            background_command_id: None,
+            error_kind: None,
+            stdout: "done-line\n".into(),
+            stderr: String::new(),
+            pid: None,
+        };
+        let payload = receipt_payload(7, "conv-1", "bg_123456", "echo hi", &outcome, 9_999);
+        assert_eq!(payload["conv_id"], "conv-1");
+        assert_eq!(payload["user_id"], 7);
+        assert_eq!(payload["queue_id"], "background:bg_123456");
+        assert_eq!(payload["kind"], "background_receipt");
+        assert_eq!(payload["message"]["_backgroundCommand"], "bg_123456");
+        assert_eq!(
+            payload["message"]["_backgroundCommandCompletion"]["interrupted"],
+            json!(true)
+        );
+        assert_eq!(
+            payload["message"]["_backgroundCommandCompletion"]["exitCode"],
+            json!(0)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_bg_port(
+        harness: &BgTestHarness,
+        client: Arc<StorageV2Client>,
+        registry: Arc<ActiveTurnRegistry>,
+        owner_id: u64,
+        task_id: &str,
+        conv_id: &str,
+        shutdown: Arc<AtomicBool>,
+    ) -> ProductionToolPort {
+        let mut ctx = Map::new();
+        ctx.insert("_projectDispatchAdmission".into(), Value::Null);
+        ProductionToolPort::new(
+            harness.workspace.clone(),
+            owner_id,
+            task_id,
+            Some(registry),
+            None,
+        )
+        .with_storage(client, conv_id)
+        .with_owner_command_background(&ctx, &harness.data_root, "att-1", shutdown)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reg_turn(
+        registry: &Arc<ActiveTurnRegistry>,
+        owner: u64,
+        task: &str,
+        conv: &str,
+    ) -> (CancelToken, crate::engine::resident::ActiveTurnGuard) {
+        let cancel = CancelToken::new();
+        let guard = registry
+            .register(ActiveTurnRegistration {
+                owner_user_id: owner,
+                task_id: task.into(),
+                conversation_id: conv.into(),
+                turn_id: format!("turn-{task}"),
+                attempt_id: format!("att-{task}"),
+                status: "running".into(),
+                cancel: cancel.clone(),
+                pid: None,
+            })
+            .unwrap();
+        (cancel, guard)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn background_launch_poll_completion_and_output_drain_succeed_deterministically() {
+        let harness = BgTestHarness::start("complete", 7);
+        let client = harness.client_for(7);
+        harness.seed_conversation(&client, "conv-bg-1");
+        let registry = ActiveTurnRegistry::new();
+        let (_cancel, _guard) = reg_turn(&registry, 7, "task-bg-1", "conv-bg-1");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let port = build_bg_port(
+            &harness,
+            Arc::clone(&client),
+            Arc::clone(&registry),
+            7,
+            "task-bg-1",
+            "conv-bg-1",
+            Arc::clone(&shutdown),
+        );
+
+        // Disjoint `data_root` (outside `workspace`) must STILL permit durable background
+        // record writes (`stdout.log`/`stderr.log`/`exit_code`) under Landlock while continuing
+        // to block writes to sibling files directly under `data_root`!
+        let escape_probe = harness.data_root.join("escape_probe.txt");
+        let ToolRun::Finished {
+            output: launch_out,
+            is_error: false,
+        } = port.run(
+            &ToolCall {
+                id: "call-bg-launch".into(),
+                name: "run_command".into(),
+                arguments: json!({
+                    "command": format!(
+                        "printf 'BG_OUT_OK\\n'; printf 'BG_ERR_OK\\n' >&2; touch {} 2>/dev/null || printf 'LANDLOCK_HELD\\n'",
+                        escape_probe.display()
+                    ),
+                    "background": true
+                })
+                .to_string(),
+            },
+            &CancelToken::new(),
+        )
+        else {
+            panic!("background run_command must finish with handle");
+        };
+        let bg_id = launch_out
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .find(|tok| tok.starts_with("bg_") && tok.len() >= 9)
+            .expect("launch output must include bg_ command id")
+            .to_owned();
+
+        // Event-driven `poll(wait_s: BACKGROUND_POLL_WAIT_CAP_S)` wakes immediately on settlement (zero sleeps).
+        let ToolRun::Finished {
+            output: poll_out,
+            is_error: false,
+        } = poll(
+            &port,
+            "poll",
+            &json!({"id": bg_id, "wait_s": BACKGROUND_POLL_WAIT_CAP_S, "mode": "all"}),
+            &CancelToken::new(),
+        )
+        else {
+            panic!("poll must finish after background command settles");
+        };
+        assert!(poll_out.contains("BG_OUT_OK"), "{poll_out}");
+        assert!(poll_out.contains("BG_ERR_OK"), "{poll_out}");
+        assert!(
+            poll_out.contains("completed") || poll_out.contains(&bg_id),
+            "{poll_out}"
+        );
+        if super::super::os_sandbox::PreparedSandbox::prepare(
+            &super::super::os_sandbox::SandboxPolicy::for_workspace(
+                harness.workspace.clone(),
+                Vec::new(),
+            ),
+        )
+        .landlock_fd()
+        .is_some()
+        {
+            assert!(
+                !escape_probe.exists(),
+                "Landlock must only permit the private per-command record dir, never sibling data_root paths"
+            );
+            assert!(poll_out.contains("LANDLOCK_HELD"), "{poll_out}");
+        }
+
+        // Legacy `check_background_command` reads the same durable completion receipt.
+        let ToolRun::Finished {
+            output: legacy_out,
+            is_error: false,
+        } = poll(
+            &port,
+            "check_background_command",
+            &json!({"command_id": bg_id}),
+            &CancelToken::new(),
+        )
+        else {
+            panic!("legacy check_background_command must succeed");
+        };
+        assert!(legacy_out.contains("BG_OUT_OK"), "{legacy_out}");
+
+        registry.shutdown_background_commands();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn background_kill_reaps_process_group_enforces_owner_and_conversation_isolation_and_is_idempotent(
+    ) {
+        let harness = BgTestHarness::start("kill-iso", 7);
+        let client_owner7 = harness.client_for(7);
+        harness.seed_conversation(&client_owner7, "conv-a");
+        harness.seed_conversation(&client_owner7, "conv-b");
+
+        let registry = ActiveTurnRegistry::new();
+        let (_c1, _g1) = reg_turn(&registry, 7, "task-a", "conv-a");
+        let (_c2, _g2) = reg_turn(&registry, 7, "task-b", "conv-b");
+        let (_c3, _g3) = reg_turn(&registry, 9, "task-foreign", "conv-a");
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let port_a = build_bg_port(
+            &harness,
+            Arc::clone(&client_owner7),
+            Arc::clone(&registry),
+            7,
+            "task-a",
+            "conv-a",
+            Arc::clone(&shutdown),
+        );
+        let port_other_conv = build_bg_port(
+            &harness,
+            Arc::clone(&client_owner7),
+            Arc::clone(&registry),
+            7,
+            "task-b",
+            "conv-b",
+            Arc::clone(&shutdown),
+        );
+        let port_foreign_owner = build_bg_port(
+            &harness,
+            harness.client_for(9),
+            Arc::clone(&registry),
+            9,
+            "task-foreign",
+            "conv-a",
+            Arc::clone(&shutdown),
+        );
+
+        // Create a FIFO readiness sentinel so we know deterministically when the child is live.
+        let ready_fifo = harness.workspace.join("bg_live.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&ready_fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let reader_fifo = ready_fifo.clone();
+        let ready_reader = thread::spawn(move || fs::read_to_string(&reader_fifo).unwrap());
+
+        let ToolRun::Finished {
+            output: launch_out,
+            is_error: false,
+        } = port_a.run(
+            &ToolCall {
+                id: "call-bg-long".into(),
+                name: "run_command".into(),
+                arguments: json!({
+                    "command": format!(
+                        "printf 'started\\n' > {}; exec /bin/sleep 30",
+                        ready_fifo.display()
+                    ),
+                    "background": true
+                })
+                .to_string(),
+            },
+            &CancelToken::new(),
+        )
+        else {
+            panic!("expected background launch");
+        };
+        assert_eq!(ready_reader.join().unwrap().trim(), "started");
+        let bg_id = launch_out
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .find(|tok| tok.starts_with("bg_") && tok.len() >= 9)
+            .expect("launch output must include bg_ handle")
+            .to_owned();
+
+        // Dashboard poll (no ids) lists the running handle in `conv-a`.
+        let ToolRun::Finished {
+            output: dash_a,
+            is_error: false,
+        } = poll(&port_a, "poll", &json!({}), &CancelToken::new())
+        else {
+            panic!("dashboard poll must succeed");
+        };
+        assert!(dash_a.contains(&bg_id), "{dash_a}");
+
+        // Isolation: different conversation (`conv-b`) and different owner (`9`) cannot poll or kill `bg_id`.
+        let ToolRun::Finished {
+            output: poll_b,
+            is_error: true,
+        } = poll(
+            &port_other_conv,
+            "poll",
+            &json!({"id": bg_id}),
+            &CancelToken::new(),
+        )
+        else {
+            panic!("other conversation must not see bg_id");
+        };
+        assert!(
+            poll_b.contains("unavailable in this conversation"),
+            "{poll_b}"
+        );
+
+        let kill_b = kill(&port_other_conv, &json!({"id": bg_id}), &CancelToken::new());
+        assert_eq!(
+            kill_b,
+            ToolRun::RefusedBeforeEntry {
+                reason: "A background command is unavailable in this conversation.".into()
+            }
+        );
+
+        let kill_foreign = kill(
+            &port_foreign_owner,
+            &json!({"id": bg_id}),
+            &CancelToken::new(),
+        );
+        assert_eq!(
+            kill_foreign,
+            ToolRun::RefusedBeforeEntry {
+                reason: "A background command is unavailable in this conversation.".into()
+            }
+        );
+
+        // Owner in originating conversation kills `bg_id` cleanly.
+        let ToolRun::Finished {
+            output: kill_out,
+            is_error: false,
+        } = kill(&port_a, &json!({"id": bg_id}), &CancelToken::new())
+        else {
+            panic!("owner kill must succeed");
+        };
+        assert!(kill_out.contains(&bg_id), "{kill_out}");
+
+        // Event-driven wait observes the killed command settle cleanly.
+        let ToolRun::Finished {
+            output: after_kill,
+            is_error: false,
+        } = poll(
+            &port_a,
+            "poll",
+            &json!({"id": bg_id, "wait_s": BACKGROUND_POLL_WAIT_CAP_S}),
+            &CancelToken::new(),
+        )
+        else {
+            panic!("poll after kill must return settled result");
+        };
+        assert!(
+            after_kill.contains("completed") || after_kill.contains(&bg_id),
+            "{after_kill}"
+        );
+
+        // Second kill on already-reaped handle refuses idempotently (no error crash, no stray signal).
+        let second_kill = kill(&port_a, &json!({"id": bg_id}), &CancelToken::new());
+        assert_eq!(
+            second_kill,
+            ToolRun::RefusedBeforeEntry {
+                reason: "A background command is unavailable in this conversation.".into()
+            }
+        );
+
+        // Argument validation and cancellation edge cases.
+        let mixed = poll(
+            &port_a,
+            "poll",
+            &json!({"ids": ["review-loop-1", "asgn-2"]}),
+            &CancelToken::new(),
+        );
+        let ToolRun::Finished {
+            output: mixed_out,
+            is_error: true,
+        } = mixed
+        else {
+            panic!("mixed ids must fail");
+        };
+        assert!(mixed_out.contains("mixed_poll_ids"), "{mixed_out}");
+
+        let missing_legacy = poll(
+            &port_a,
+            "check_background_command",
+            &json!({}),
+            &CancelToken::new(),
+        );
+        assert_eq!(
+            missing_legacy,
+            ToolRun::RefusedBeforeEntry {
+                reason: "command_id is required.".into()
+            }
+        );
+
+        let bad_kill = kill(&port_a, &json!({"ids": [123]}), &CancelToken::new());
+        assert_eq!(
+            bad_kill,
+            ToolRun::RefusedBeforeEntry {
+                reason: "A background command handle is required.".into()
+            }
+        );
+
+        let cancelled = CancelToken::new();
+        cancelled.cancel("user_abort");
+        assert_eq!(
+            poll(&port_a, "poll", &json!({}), &cancelled),
+            ToolRun::Cancelled { entered: false }
+        );
+        assert_eq!(
+            kill(&port_a, &json!({"id": bg_id}), &cancelled),
+            ToolRun::RefusedBeforeEntry {
+                reason: "Background command stop requires the owning saved conversation.".into()
+            }
+        );
+
+        registry.shutdown_background_commands();
     }
 }

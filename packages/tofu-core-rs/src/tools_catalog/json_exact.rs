@@ -536,9 +536,21 @@ mod tests {
         let raw = r#"{"a":123456789012345678901234567890,"b":-0.0,"c":1e+20}"#;
         let parsed = parse_exact_json(raw).unwrap();
         assert_eq!(parsed.dump_compact(), raw);
-        assert!(parse_exact_json(r#"{"a":1,"a":2}"#).is_err());
-        assert!(parse_exact_json(r#"{"a":NaN}"#).is_err());
-        assert!(parse_exact_json(r#"{"a":-Infinity}"#).is_err());
+        let dup_err = parse_exact_json(r#"{"a":1,"a":2}"#).unwrap_err();
+        assert!(
+            dup_err.contains("duplicate"),
+            "expected duplicate key error, got: {dup_err}"
+        );
+        let nan_err = parse_exact_json(r#"{"a":NaN}"#).unwrap_err();
+        assert!(
+            !nan_err.is_empty(),
+            "expected non-empty NaN rejection error"
+        );
+        let inf_err = parse_exact_json(r#"{"a":-Infinity}"#).unwrap_err();
+        assert!(
+            !inf_err.is_empty(),
+            "expected non-empty -Infinity rejection error"
+        );
     }
 
     #[test]

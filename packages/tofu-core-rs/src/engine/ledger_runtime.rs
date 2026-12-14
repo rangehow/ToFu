@@ -1581,3 +1581,612 @@ pub fn bootstrap_online_coordinator_memory(
         workspace,
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::seal_codec::{EXPECTED_EPISODE_SCHEMA, EXPECTED_ERA_SCHEMA};
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{mpsc, Condvar};
+    use std::thread;
+
+    static LR_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+    const LR_SECRET: &[u8] = b"ledger-runtime-unit-secret-0123456789";
+
+    struct LedgerDb {
+        root: PathBuf,
+        workspace: PathBuf,
+        lease: Option<std::os::unix::net::UnixStream>,
+        worker: Option<JoinHandle<()>>,
+        port: u16,
+        owner_id: u64,
+    }
+
+    impl LedgerDb {
+        fn start(label: &str, owner_id: u64) -> Self {
+            use tofu_db::daemon::{serve_supervised, DaemonConfig};
+            use tofu_db::engine::Engine;
+
+            let seq = LR_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "tofu-ledger-rt-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let db_dir = root.join("db");
+            let workspace = root.join("ws");
+            std::fs::create_dir_all(&workspace).unwrap();
+            drop(Engine::initialize(&db_dir).unwrap());
+            let config =
+                DaemonConfig::new(&db_dir, owner_id, Some(1), &mut LR_SECRET.to_vec()).unwrap();
+            let (lease, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (ready, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let worker = thread::spawn(move || {
+                serve_supervised(config, reader, &mut writer).unwrap();
+            });
+            let mut line = String::new();
+            BufReader::new(ready).read_line(&mut line).unwrap();
+            let readiness: Value = serde_json::from_str(&line).unwrap();
+            Self {
+                root,
+                workspace,
+                lease: Some(lease),
+                worker: Some(worker),
+                port: readiness["port"].as_u64().unwrap() as u16,
+                owner_id,
+            }
+        }
+
+        fn client(&self) -> Arc<StorageV2Client> {
+            use tofu_storage_client::{ClientConfig, KnownCredentialRedactor};
+            let client = Arc::new(
+                StorageV2Client::new(ClientConfig::new(
+                    "127.0.0.1",
+                    self.port,
+                    LR_SECRET,
+                    self.owner_id,
+                    Some(1),
+                ))
+                .unwrap(),
+            );
+            client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+            client
+        }
+    }
+
+    impl Drop for LedgerDb {
+        fn drop(&mut self) {
+            self.lease.take();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn ledger_storage_config_selects_policy_and_enforces_price_cliff_and_coordinator_caps() {
+        // Explicit valid preset wins over role/flags; invalid explicit preset falls through.
+        let explicit = LedgerStorageConfig::select(
+            Some(200_000),
+            8_000,
+            4_000,
+            Some("ordinary_chat"),
+            Some("l1"),
+            0,
+            true,
+            true,
+        );
+        assert_eq!(explicit.policy, "ordinary_chat");
+        assert!(explicit.b_hist_tokens <= DISPATCH_COORDINATOR_HISTORY_CAP_TOKENS as u32);
+
+        // 1M window is clamped to 272K pricing cliff for standard workers.
+        let long_ctx = LedgerStorageConfig::select(
+            Some(1_000_000),
+            16_000,
+            4_000,
+            Some("unknown_preset"),
+            None,
+            0,
+            false,
+            true,
+        );
+        assert_eq!(long_ctx.policy, "coding_react");
+        assert!(
+            u64::from(long_ctx.b_hist_tokens) < LONG_CONTEXT_PRICE_CLIFF_TOKENS,
+            "1M window must stay below 272K cliff: {long_ctx:?}"
+        );
+
+        // Dispatch coordinators clamp at 180K and pick `autopilot_workflow`.
+        let coord = LedgerStorageConfig::select(
+            Some(1_000_000),
+            4_000,
+            2_000,
+            None,
+            Some("project_coordinator_l1"),
+            0,
+            false,
+            true,
+        );
+        assert_eq!(coord.policy, "autopilot_workflow");
+        assert_eq!(
+            coord.b_hist_tokens,
+            DISPATCH_COORDINATOR_HISTORY_CAP_TOKENS as u32
+        );
+
+        // Subframe or L2 worker selects `subagent_swarm`.
+        let sub = LedgerStorageConfig::select(None, 4_000, 0, None, None, 2, false, true);
+        assert_eq!(sub.policy, "subagent_swarm");
+        assert_eq!(
+            sub.b_hist_tokens,
+            LedgerStorageConfig::default().b_hist_tokens
+        );
+
+        // Tiny window floors at 4096; no tools + no autopilot selects `ordinary_chat`.
+        let tiny =
+            LedgerStorageConfig::select(Some(2_000), 1_000, 1_000, None, None, 0, false, false);
+        assert_eq!(tiny.policy, "ordinary_chat");
+        assert_eq!(tiny.b_hist_tokens, 4_096);
+    }
+
+    #[test]
+    fn provider_compaction_summarizer_validates_seals_meters_usage_and_rejects_failures() {
+        struct FixedProvider {
+            outcome: Mutex<Option<ProviderOutcome>>,
+            stream_text: String,
+        }
+        impl ProviderPort for FixedProvider {
+            fn stream(
+                &self,
+                _request: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                if !self.stream_text.is_empty() {
+                    on_item(StreamItem::Text(self.stream_text.clone()));
+                }
+                self.outcome.lock().unwrap().take().unwrap()
+            }
+        }
+
+        let ep_json = json!({
+            "schema_version": EXPECTED_EPISODE_SCHEMA,
+            "covered_seq_start": 1,
+            "covered_seq_end": 4,
+            "objective_narrative": "Implemented ledger runtime tests [seq=2].",
+            "pinned_decisions": ["Use deterministic seals [seq=3]"],
+            "rejected_alternatives": [],
+            "touched_files_and_symbols": ["src/engine/ledger_runtime.rs"],
+            "unresolved_threads": [],
+            "anchor_terms": ["ledger_runtime"]
+        })
+        .to_string();
+        let observed_usage = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let hook_log = Arc::clone(&observed_usage);
+        let provider = Arc::new(FixedProvider {
+            outcome: Mutex::new(Some(ProviderOutcome::Completed {
+                text: String::new(),
+                tool_calls: Vec::new(),
+                finish_reason: "stop".into(),
+                usage: json!({"prompt_tokens": 100, "completion_tokens": 50}),
+                reasoning_blocks: Vec::new(),
+            })),
+            stream_text: ep_json,
+        });
+        let summarizer = ProviderCompactionSummarizer::new(provider, "fast-summarizer")
+            .with_usage_hook(Arc::new(move |model, usage| {
+                hook_log
+                    .lock()
+                    .unwrap()
+                    .push((model.to_owned(), usage.clone()));
+            }));
+        let sealed = summarizer
+            .summarize_episode("summarize slice", (1, 4))
+            .expect("valid streamed episode JSON must succeed");
+        assert_eq!(sealed["schema_version"], EXPECTED_EPISODE_SCHEMA);
+        assert_eq!(sealed["covered_seq_start"], 1);
+        assert_eq!(sealed["covered_seq_end"], 4);
+        assert_eq!(observed_usage.lock().unwrap().len(), 1);
+        assert_eq!(observed_usage.lock().unwrap()[0].0, "fast-summarizer");
+
+        // Era rollup validation succeeds on matching range.
+        let era_json = json!({
+            "schema_version": EXPECTED_ERA_SCHEMA,
+            "covered_episode_start": 1,
+            "covered_episode_end": 16,
+            "macro_summary": "Completed 16 episodes [ep=1..16].",
+            "global_milestones": ["Milestone 1 [ep=1]"],
+            "anchor_terms": ["milestone"]
+        })
+        .to_string();
+        let era_provider = Arc::new(FixedProvider {
+            outcome: Mutex::new(Some(ProviderOutcome::Completed {
+                text: era_json,
+                tool_calls: Vec::new(),
+                finish_reason: "stop".into(),
+                usage: json!({}),
+                reasoning_blocks: Vec::new(),
+            })),
+            stream_text: String::new(),
+        });
+        let era_sum = ProviderCompactionSummarizer::new(era_provider, "fast-summarizer");
+        let era_val = era_sum.summarize_era("era prompt", (1, 16)).unwrap();
+        assert_eq!(era_val["covered_episode_end"], 16);
+
+        // Non-Completed outcome returns None cleanly.
+        let failing_provider = Arc::new(FixedProvider {
+            outcome: Mutex::new(Some(ProviderOutcome::HttpError {
+                status: 503,
+                detail: "busy".into(),
+                partial_text: String::new(),
+            })),
+            stream_text: String::new(),
+        });
+        assert_eq!(
+            ProviderCompactionSummarizer::new(failing_provider, "m").summarize_episode("p", (1, 2)),
+            None
+        );
+    }
+
+    #[test]
+    fn resident_compaction_worker_enforces_single_flight_truncation_chaining_fallback_and_stale_cas(
+    ) {
+        struct ScriptedCompactionStorage {
+            gate: Mutex<bool>,
+            gate_cv: Condvar,
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            done_tx: mpsc::Sender<String>,
+            episode_calls: Mutex<Vec<(String, Map<String, Value>)>>,
+            era_calls: Mutex<Vec<(String, Map<String, Value>)>>,
+            fail_mode: Mutex<Option<StorageError>>,
+        }
+
+        impl CompactionStorage for ScriptedCompactionStorage {
+            fn load_slice(&self, payload: &Map<String, Value>) -> Result<Value, StorageError> {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let mut open = self.gate.lock().unwrap();
+                while !*open {
+                    open = self.gate_cv.wait(open).unwrap();
+                }
+                drop(open);
+
+                if payload.get("kind").and_then(Value::as_str) == Some("era_episodes") {
+                    return Ok(json!({
+                        "episodes": [{
+                            "episode_id": 1,
+                            "covered_seq_range": [1, 4],
+                            "objective_narrative": "Episode 1 narrative",
+                            "pinned_decisions": ["Keep CAS"],
+                            "touched_files_and_symbols": ["src/a.rs"],
+                            "unresolved_threads": [],
+                            "anchor_terms": ["cas"]
+                        }]
+                    }));
+                }
+                let start = payload["seq_start"].as_u64().unwrap();
+                // Simulate 512 KiB truncation on the first slice `[1..=10]` -> actual_seq_end = 4.
+                let actual_end = if start == 1 {
+                    4
+                } else {
+                    payload["seq_end"].as_u64().unwrap()
+                };
+                Ok(json!({
+                    "truncated": start == 1,
+                    "actual_seq_end": actual_end,
+                    "items": [{
+                        "seq_no": start,
+                        "role_tag": "user",
+                        "l1_stub_text": "span content"
+                    }]
+                }))
+            }
+
+            fn seal_episode(
+                &self,
+                payload: &Map<String, Value>,
+                command_id: &str,
+            ) -> Result<Value, StorageError> {
+                if let Some(err) = self.fail_mode.lock().unwrap().take() {
+                    let _ = self.done_tx.send(format!("err:{}", err.code));
+                    return Err(err);
+                }
+                self.episode_calls
+                    .lock()
+                    .unwrap()
+                    .push((command_id.to_owned(), payload.clone()));
+                let end = payload["covered_seq_range"][1].as_u64().unwrap();
+                let _ = self.done_tx.send(format!("ep:{end}"));
+                if end == 4 {
+                    // Chain BOTH a follow-up episode slice and an era rollup ticket!
+                    Ok(json!({
+                        "episode_id": 1,
+                        "soft_seal_ticket": {"seal_seq_range": [5, 8], "expected_prev_sealed_seq": 4},
+                        "era_rollup_ticket": {"episode_range": [1, 1], "expected_prev_era_covered_ep": 0}
+                    }))
+                } else {
+                    Ok(json!({"episode_id": 2}))
+                }
+            }
+
+            fn seal_era(
+                &self,
+                payload: &Map<String, Value>,
+                command_id: &str,
+            ) -> Result<Value, StorageError> {
+                self.era_calls
+                    .lock()
+                    .unwrap()
+                    .push((command_id.to_owned(), payload.clone()));
+                let _ = self.done_tx.send("era:1".into());
+                Ok(json!({"era_id": 1}))
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let storage = Arc::new(ScriptedCompactionStorage {
+            gate: Mutex::new(false),
+            gate_cv: Condvar::new(),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            done_tx,
+            episode_calls: Mutex::new(Vec::new()),
+            era_calls: Mutex::new(Vec::new()),
+            fail_mode: Mutex::new(None),
+        });
+
+        let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let events_bg = Arc::clone(&events);
+        let event_hook: CompactionEventHook = Arc::new(move |kind, payload| {
+            events_bg.lock().unwrap().push((kind.to_owned(), payload));
+        });
+
+        let pool = ResidentCompactionWorker::new_shared(
+            Arc::clone(&storage) as Arc<dyn CompactionStorage>
+        );
+        let ws = std::env::temp_dir().join(format!(
+            "tofu-lr-mem-{}-{}",
+            std::process::id(),
+            LR_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&ws).unwrap();
+        let handle = pool
+            .scoped_handle(
+                Arc::new(NoModelSummarizer),
+                Some(event_hook),
+                LedgerStorageConfig::default(),
+            )
+            .with_project_memory(ws.clone());
+
+        let frame = LedgerFrame {
+            owner_user_id: 7,
+            conversation_id: "conv-comp-1".into(),
+            frame_id: 0,
+        };
+        let ticket = json!({"seal_seq_range": [1, 10], "expected_prev_sealed_seq": 0});
+        assert!(handle.enqueue_soft_episode(&frame, &ticket));
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker must enter load_slice");
+
+        // Single-flight rejects duplicate episode ticket for the same frame while in flight.
+        assert!(
+            !handle.enqueue_soft_episode(&frame, &ticket),
+            "duplicate in-flight episode ticket must be dropped"
+        );
+
+        // Release gate -> seals truncated `[1, 4]` with deterministic fallback,
+        // then automatically chains follow-up episode `[5, 8]` AND era `[1, 1]`!
+        {
+            let mut open = storage.gate.lock().unwrap();
+            *open = true;
+            storage.gate_cv.notify_all();
+        }
+        let mut completions = Vec::new();
+        for _ in 0..3 {
+            completions.push(
+                done_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("expected 3 chained seal completions"),
+            );
+        }
+        completions.sort();
+        assert_eq!(completions, vec!["ep:4", "ep:8", "era:1"]);
+
+        let ep_calls = storage.episode_calls.lock().unwrap();
+        assert_eq!(ep_calls.len(), 2);
+        assert_eq!(ep_calls[0].1["covered_seq_range"], json!([1, 4]));
+        assert_eq!(ep_calls[0].1["fallback_deterministic"], json!(true));
+        assert_eq!(ep_calls[1].1["covered_seq_range"], json!([5, 8]));
+        drop(ep_calls);
+
+        let era_calls = storage.era_calls.lock().unwrap();
+        assert_eq!(era_calls.len(), 1);
+        assert_eq!(era_calls[0].1["covered_episode_range"], json!([1, 1]));
+        assert_eq!(era_calls[0].1["fallback_deterministic"], json!(true));
+        drop(era_calls);
+
+        // Events hook observed both `compaction` and `compaction_done` pairs.
+        assert_eq!(events.lock().unwrap().len(), 6);
+        assert_eq!(pool.last_error(), None);
+
+        // StaleCasRejected is dropped cleanly without populating `last_error`.
+        *storage.fail_mode.lock().unwrap() = Some(StorageError::new(
+            "database_conflict",
+            "StaleCasRejected: watermark already advanced",
+        ));
+        assert!(handle.enqueue_soft_episode(
+            &frame,
+            &json!({"seal_seq_range": [9, 12], "expected_prev_sealed_seq": 8})
+        ));
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "err:database_conflict"
+        );
+        // Wait until worker finishes error handling by testing a real error right after.
+        let mut pool_owned = ResidentCompactionWorker::new(
+            Arc::clone(&storage) as Arc<dyn CompactionStorage>,
+            Arc::new(NoModelSummarizer),
+            None,
+            LedgerStorageConfig::default(),
+        );
+        *storage.fail_mode.lock().unwrap() = Some(StorageError::retryable(
+            "database_unavailable",
+            "storage down",
+            50,
+        ));
+        assert!(pool_owned.enqueue_soft_episode(
+            &frame,
+            &json!({"seal_seq_range": [13, 16], "expected_prev_sealed_seq": 12})
+        ));
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "err:database_unavailable"
+        );
+        pool_owned.shutdown();
+        assert_eq!(
+            pool_owned.last_error().as_deref(),
+            Some("database_unavailable: storage down")
+        );
+        assert!(
+            !pool_owned.enqueue_soft_episode(&frame, &ticket),
+            "shutdown pool must refuse further enqueues"
+        );
+        assert_eq!(
+            pool.last_error(),
+            None,
+            "StaleCasRejected must never record a failure in last_error"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn storage_ledger_port_and_project_memory_sync_roundtrip_and_degrade_on_unavailable_storage() {
+        let db = LedgerDb::start("roundtrip", 7);
+        let client = db.client();
+        let conv_id = "conv-ledger-rt-1";
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": conv_id,
+                    "user_id": 7,
+                    "title": "ledger rt",
+                    "created_at": 1_700_000_000_000u64,
+                    "settings": {},
+                })
+                .as_object(),
+                Some("create-ledger-rt-1"),
+                None,
+            )
+            .unwrap();
+
+        let port = StorageLedgerPort::new(Arc::clone(&client), LedgerStorageConfig::default());
+        let frame = LedgerFrame {
+            owner_user_id: 7,
+            conversation_id: conv_id.into(),
+            frame_id: 0,
+        };
+        let spans = vec![
+            json!({"role": "user", "content_text": "Explain the storage contract."}),
+            json!({"role": "assistant", "content_text": "Every write carries an idempotent command_id.", "reasoning_blocks": [], "tool_calls": []}),
+        ];
+        // Deterministic command_id: appending the same group twice replays cleanly.
+        let t1 = port.append_round_group(&frame, "grp-1", &spans).unwrap();
+        let t2 = port.append_round_group(&frame, "grp-1", &spans).unwrap();
+        assert_eq!(t1.sync_fallback_episodes, t2.sync_fallback_episodes);
+
+        let compiled = port
+            .compile_round_context(&frame, "You are a helpful Rust assistant.")
+            .unwrap();
+        assert!(
+            !compiled.is_empty(),
+            "compiled context must include appended spans"
+        );
+        let combined = Value::Array(compiled).to_string();
+        assert!(
+            combined.contains("Explain the storage contract."),
+            "{combined}"
+        );
+
+        // Cold resume settle & emergency compact both succeed cleanly.
+        port.settle_cold_resume(&frame, "resume-1").unwrap();
+        let compacted = port
+            .emergency_compact_context(&frame, "System", "emerg-1")
+            .unwrap()
+            .expect("compacted view must remain non-empty");
+        assert!(!compacted.is_empty());
+
+        // Seed a standing rule in `.tofu/memory/RULES.md`, then verify
+        // `sync_project_memory_from_ledger` seeds it into the live ledger RuleBoard!
+        let mem_store = ProjectMemoryStore::new(&db.workspace);
+        mem_store
+            .mutate_rule(
+                "no_wall_clock_sleeps",
+                Some("Never sleep in tests"),
+                ActorClass::Owner,
+                Some(conv_id),
+            )
+            .unwrap();
+        let report =
+            sync_project_memory_from_ledger(&client, 7, conv_id, 0, &db.workspace).unwrap();
+        assert_eq!(report.created_ids.len(), 0);
+
+        // Verify rule landed in TofuDB ledger RuleBoard.
+        let snap = client
+            .query(
+                "turn.compaction.load_slice",
+                json!({
+                    "owner_user_id": 7,
+                    "conversation_id": conv_id,
+                    "frame_id": 0,
+                    "kind": "archive_snapshot",
+                    "after_episode_id": 0,
+                    "after_era_id": 0,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            snap["rule_board"]["no_wall_clock_sleeps"],
+            json!("Never sleep in tests")
+        );
+
+        // `bootstrap_online_coordinator_memory` runs safely and deduplicates repeat calls.
+        bootstrap_online_coordinator_memory(&client, 7, conv_id, 0, &db.workspace);
+        bootstrap_online_coordinator_memory(&client, 7, conv_id, 0, &db.workspace);
+        bootstrap_online_coordinator_memory(&client, 7, "", 0, &db.workspace);
+
+        // Unavailable storage propagates typed `StoreError` on `StorageLedgerPort`
+        // and degrades gracefully (`Ok(default)`) in `sync_project_memory_from_ledger`.
+        let closed_port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let dead_client = Arc::new(
+            StorageV2Client::new(tofu_storage_client::ClientConfig::new(
+                "127.0.0.1",
+                closed_port,
+                LR_SECRET,
+                7,
+                Some(1),
+            ))
+            .unwrap(),
+        );
+        let dead_port =
+            StorageLedgerPort::new(Arc::clone(&dead_client), LedgerStorageConfig::default());
+        let err = dead_port.compile_round_context(&frame, "sys").unwrap_err();
+        assert!(
+            err.code == "database_unavailable" || err.transient,
+            "expected unavailable/transient StoreError, got: {err:?}"
+        );
+        let degraded = sync_project_memory_from_ledger(&dead_client, 7, conv_id, 0, &db.workspace)
+            .expect("sync_project_memory_from_ledger must degrade gracefully when storage is down");
+        assert!(degraded.created_ids.is_empty());
+    }
+}

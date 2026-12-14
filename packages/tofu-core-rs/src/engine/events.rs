@@ -106,6 +106,23 @@ mod tests {
 
     #[test]
     fn unknown_event_type_is_refused() {
-        assert!(admit(json!({"type": "not_a_contract_event"})).is_err());
+        let refused = admit(json!({"type": "not_a_contract_event"})).unwrap_err();
+        assert_eq!(refused.event_type, "not_a_contract_event");
+        assert!(
+            refused.reason.contains("unknown variant")
+                || refused.reason.contains("not_a_contract_event"),
+            "unexpected refusal reason: {}",
+            refused.reason
+        );
+
+        let mut emitter = Emitter::new("task-1", "attempt-1");
+        let non_object = emitter.emit("round_start", json!(42)).unwrap_err();
+        assert_eq!(non_object.event_type, "round_start");
+        assert_eq!(non_object.reason, "event fields must be an object, got 42");
+        assert_eq!(
+            emitter.emit("round_start", json!({"roundNum": 1})).unwrap()["seq"],
+            1,
+            "refused non-object event must not advance seq"
+        );
     }
 }

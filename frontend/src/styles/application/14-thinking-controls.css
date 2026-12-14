@@ -1,42 +1,184 @@
-/* Capsule slider: a thick groove with one solid fill, a tick dot at each
- * stop (two-tone — the second dots layer is clipped to the filled width),
- * and a card-colored knob slightly taller than the groove that overlaps it.
- * The fill width tracks the knob center, covering the groove edge-to-edge at
- * "max". The native thumb follows fractional pointer input without easing.
- * The route's declared default rung is a ring instead of a dot. */
-.depth-slider{--depth-track:var(--border);--depth-fill:var(--accent);--depth-thumb-size:26px;--depth-track-height:24px;--depth-dot:color-mix(in srgb,var(--text-secondary) 50%,transparent);--depth-dot-on:color-mix(in srgb,white 82%,var(--depth-fill));--depth-fraction:.4;padding:calc(var(--space-2) + var(--space-1) / 2) var(--space-3) calc(var(--space-2) + var(--space-1) / 4);color:var(--text-secondary);min-width:0}
-.depth-slider-heading{display:flex;align-items:baseline;justify-content:space-between;gap:var(--space-2);font-size:var(--font-size-xs);font-weight:500;line-height:1.4}
-.depth-slider-value{font-size:var(--font-size-xs);font-weight:600;color:var(--depth-fill);white-space:nowrap}
-.depth-slider-rail{--depth-hit-height:44px;position:relative;height:var(--depth-hit-height);user-select:none}
-.depth-slider-rail::before{content:"";position:absolute;left:0;right:0;top:50%;height:var(--depth-track-height);transform:translateY(-50%);border-radius:999px;background:linear-gradient(var(--depth-fill),var(--depth-fill)) left center / calc(var(--depth-thumb-size) / 2 + (100% - var(--depth-thumb-size)) * var(--depth-fraction, .4)) 100% no-repeat,var(--depth-track);box-shadow:inset 0 1px 2px color-mix(in srgb,black 6.67%,transparent);pointer-events:none}
-.depth-slider-dots{position:absolute;inset:0;z-index:1;pointer-events:none}
-.depth-slider-dots span{position:absolute;top:50%;left:calc(var(--depth-thumb-size) / 2 + (100% - var(--depth-thumb-size)) * var(--i) / var(--depth-step-count,5));width:4px;height:4px;border-radius:50%;transform:translate(-50%,-50%);background:var(--depth-dot)}
-.depth-slider-dots span[data-default]{width:8px;height:8px;background:transparent;box-shadow:inset 0 0 0 2px var(--depth-dot)}
+/* Precision notched slider: a sleek 6px recessed rail with crisp accent fill,
+ * aligned step markers (two-tone clipped to the filled span; the declared
+ * default rung wears a ring), and an elevated 18px ringed thumb that stays
+ * luminous across Tofu, Dark, and Light themes. The native thumb tracks
+ * fractional pointer input without easing. */
+.depth-slider{
+  --depth-track:var(--slider-track);
+  --depth-fill:var(--slider-fill);
+  --depth-thumb-size:18px;
+  --depth-track-height:6px;
+  --depth-dot:var(--slider-dot);
+  --depth-dot-on:var(--slider-dot-on);
+  --depth-fraction:.4;
+  padding:var(--space-2) var(--space-3) var(--space-2);
+  color:var(--text-secondary);
+  min-width:0;
+}
+.depth-slider-heading{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:var(--space-2);
+  margin-bottom:var(--space-1);
+  font-size:var(--font-size-xs);
+  font-weight:var(--weight-medium);
+  line-height:1.4;
+}
+.depth-slider-title{
+  color:var(--text-secondary);
+  font-weight:var(--weight-semibold);
+}
+.depth-slider-value{
+  display:inline-flex;
+  align-items:center;
+  padding:calc(var(--space-1) / 2) var(--space-2);
+  border-radius:var(--radius-pill);
+  background:var(--accent-subtle);
+  color:var(--accent);
+  font-size:var(--font-size-xs);
+  font-weight:var(--weight-semibold);
+  font-variant-numeric:tabular-nums;
+  line-height:1.3;
+  white-space:nowrap;
+}
+.depth-slider-rail{
+  --depth-hit-height:32px;
+  position:relative;
+  height:var(--depth-hit-height);
+  user-select:none;
+}
+.depth-slider-rail::before{
+  content:"";
+  position:absolute;
+  left:0;
+  right:0;
+  top:50%;
+  height:var(--depth-track-height);
+  transform:translateY(-50%);
+  border-radius:var(--radius-pill);
+  background:linear-gradient(var(--depth-fill),var(--depth-fill)) left center / calc(var(--depth-thumb-size) / 2 + (100% - var(--depth-thumb-size)) * var(--depth-fraction, .4)) 100% no-repeat,var(--depth-track);
+  box-shadow:var(--slider-track-inset);
+  pointer-events:none;
+}
+.depth-slider-dots{
+  position:absolute;
+  inset:0;
+  z-index:1;
+  pointer-events:none;
+}
+.depth-slider-dots span{
+  position:absolute;
+  top:calc(50% + var(--space-3) - var(--control-edge-inset));
+  left:calc(var(--depth-thumb-size) / 2 + (100% - var(--depth-thumb-size)) * var(--i) / var(--depth-step-count,5));
+  width:4px;
+  height:4px;
+  border-radius:50%;
+  transform:translate(-50%,-50%);
+  background:var(--depth-dot);
+}
+.depth-slider-dots span[data-default]{
+  width:6px;
+  height:6px;
+  background:transparent;
+  box-shadow:inset 0 0 0 1.5px var(--depth-fill);
+}
 .depth-slider-dots span:nth-child(1){--i:0}
 .depth-slider-dots span:nth-child(2){--i:1}
 .depth-slider-dots span:nth-child(3){--i:2}
 .depth-slider-dots span:nth-child(4){--i:3}
 .depth-slider-dots span:nth-child(5){--i:4}
 .depth-slider-dots span:nth-child(6){--i:5}
-.depth-slider-dots-on{--depth-dot:var(--depth-dot-on);clip-path:inset(0 calc(100% - var(--depth-thumb-size) / 2 - (100% - var(--depth-thumb-size)) * var(--depth-fraction, .4)) 0 0)}
-.depth-slider input[type="range"]{appearance:none;-webkit-appearance:none;position:relative;z-index:2;display:block;width:100%;height:var(--depth-hit-height);margin:0;padding:0;border:0;background:transparent;cursor:grab;accent-color:var(--depth-fill);border-radius:999px;touch-action:none;-webkit-tap-highlight-color:transparent}
+.depth-slider-dots-on{
+  --depth-dot:var(--depth-fill);
+  clip-path:inset(0 calc(100% - var(--depth-thumb-size) / 2 - (100% - var(--depth-thumb-size)) * var(--depth-fraction, .4)) 0 0);
+}
+.depth-slider input[type="range"]{
+  appearance:none;
+  -webkit-appearance:none;
+  position:relative;
+  z-index:2;
+  display:block;
+  width:100%;
+  height:var(--depth-hit-height);
+  margin:0;
+  padding:0;
+  border:0;
+  background:transparent;
+  cursor:grab;
+  accent-color:var(--depth-fill);
+  border-radius:var(--radius-pill);
+  touch-action:none;
+  -webkit-tap-highlight-color:transparent;
+}
 .depth-slider input[type="range"]:active{cursor:grabbing}
-.depth-slider input::-webkit-slider-runnable-track{height:var(--depth-thumb-size);border:0;background:transparent}
-.depth-slider input::-moz-range-track,.depth-slider input::-moz-range-progress{height:var(--depth-thumb-size);border:0;background:transparent}
-.depth-slider input::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;box-sizing:border-box;width:var(--depth-thumb-size);height:var(--depth-thumb-size);margin:0;border:0;border-radius:50%;background:var(--bg-primary);box-shadow:0 1px 3px color-mix(in srgb,black 20%,transparent),0 0 0 1px color-mix(in srgb,black 6.67%,transparent)}
-.depth-slider input::-moz-range-thumb{box-sizing:border-box;width:var(--depth-thumb-size);height:var(--depth-thumb-size);border:0;border-radius:50%;background:var(--bg-primary);box-shadow:0 1px 3px color-mix(in srgb,black 20%,transparent),0 0 0 1px color-mix(in srgb,black 6.67%,transparent)}
-.depth-slider input:focus-visible{outline:2px solid var(--depth-fill);outline-offset:2px}
-.depth-slider input:disabled{cursor:default;opacity:.5}
+.depth-slider input::-webkit-slider-runnable-track{
+  height:var(--depth-thumb-size);
+  border:0;
+  background:transparent;
+}
+.depth-slider input::-moz-range-track,
+.depth-slider input::-moz-range-progress{
+  height:var(--depth-thumb-size);
+  border:0;
+  background:transparent;
+}
+.depth-slider input::-webkit-slider-thumb{
+  appearance:none;
+  -webkit-appearance:none;
+  box-sizing:border-box;
+  width:var(--depth-thumb-size);
+  height:var(--depth-thumb-size);
+  margin:0;
+  border:2px solid var(--slider-thumb-border);
+  border-radius:50%;
+  background:var(--slider-thumb-bg);
+  box-shadow:var(--slider-thumb-shadow);
+  transition:transform var(--motion-fast) var(--ease-standard),box-shadow var(--motion-fast) var(--ease-standard);
+}
+.depth-slider input:hover:not(:disabled)::-webkit-slider-thumb{
+  transform:scale(1.1);
+  box-shadow:var(--slider-thumb-halo),var(--slider-thumb-shadow);
+}
+.depth-slider input:active:not(:disabled)::-webkit-slider-thumb{
+  transform:scale(1.14);
+  box-shadow:var(--slider-thumb-halo),var(--slider-thumb-shadow);
+}
+.depth-slider input::-moz-range-thumb{
+  box-sizing:border-box;
+  width:var(--depth-thumb-size);
+  height:var(--depth-thumb-size);
+  border:2px solid var(--slider-thumb-border);
+  border-radius:50%;
+  background:var(--slider-thumb-bg);
+  box-shadow:var(--slider-thumb-shadow);
+  transition:transform var(--motion-fast) var(--ease-standard),box-shadow var(--motion-fast) var(--ease-standard);
+}
+.depth-slider input:hover:not(:disabled)::-moz-range-thumb{
+  transform:scale(1.1);
+  box-shadow:var(--slider-thumb-halo),var(--slider-thumb-shadow);
+}
+.depth-slider input:active:not(:disabled)::-moz-range-thumb{
+  transform:scale(1.14);
+  box-shadow:var(--slider-thumb-halo),var(--slider-thumb-shadow);
+}
+.depth-slider input:focus-visible{
+  outline:none;
+}
+.depth-slider input:focus-visible::-webkit-slider-thumb{
+  box-shadow:var(--focus-ring),var(--slider-thumb-shadow);
+}
+.depth-slider input:focus-visible::-moz-range-thumb{
+  box-shadow:var(--focus-ring),var(--slider-thumb-shadow);
+}
+.depth-slider input:disabled{cursor:default;opacity:.45}
 @media(forced-colors:active){.depth-slider-rail::before{background:Canvas;outline:1px solid CanvasText}.depth-slider-dots{display:none}.depth-slider input[type="range"]{appearance:auto}.depth-slider input:focus-visible{outline-color:Highlight}}
+@media(prefers-reduced-motion:reduce){
+  .depth-slider input::-webkit-slider-thumb,
+  .depth-slider input::-moz-range-thumb{transition:none}
+}
 /* Thinking-depth footer visibility follows the existing model capability gate. */
-/* The depth footer is the LAST child of the scrollable (`max-height:50vh`)
- * model dropdown. On a short viewport (landscape phone/tablet, 50vh ≈ 200px)
- * it was stranded below a long model list and could not be scrolled into view
- * — the "can't adjust thinking depth in landscape" regression. Pin it as a
- * sticky footer so it stays visible while the model list scrolls under it, on
- * every viewport. Its opaque background (dropdown bg) + border-top keep the
- * scrolled list from bleeding through; the negative bottom margin swallows the
- * dropdown's own 5px bottom padding so it sits flush to the rounded edge. */
+/* Sticky footer inside the scrollable model dropdown so depth stays reachable on short viewports. */
 .ps-dd-depth-wrap{margin-top:calc(var(--space-1) * 1.25);padding-top:var(--space-2);border-top:1px solid var(--border);position:sticky;bottom:calc(var(--space-1) * -1.25);margin-bottom:calc(var(--space-1) * -1.25);padding-bottom:calc(var(--space-1) * 1.25);background:var(--bg-secondary);z-index:2}
 
 .depth-slider-notice{margin:calc(var(--space-2) - var(--space-1) / 4) 0 0;font-size:var(--font-size-xs);line-height:1.5;color:var(--text-secondary);white-space:normal}

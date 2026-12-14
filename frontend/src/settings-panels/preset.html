@@ -26,37 +26,38 @@
 
           <div class="settings-divider"></div>
           <div class="settings-section-title" data-i18n="settings.modelDefaults">模型默认</div>
-          <div class="settings-group">
-            <div class="settings-row two-col">
-              <div class="settings-field">
-                <label data-i18n-html="settings.fallbackModelFull">回退模型 <span style="color:var(--text-tertiary);font-weight:normal">（主模型失败时自动切换）</span></label>
-                <select id="settingFallbackModel" class="settings-select">
-                  <option value="" data-i18n="settings.disableFallback">（禁用自动回退）</option>
-                  <!-- JS populates from available models -->
-                </select>
+          <div class="settings-card">
+            <div class="settings-group">
+              <div class="settings-row two-col">
+                <div class="settings-field">
+                  <label data-i18n-html="settings.fallbackModelFull">回退模型 <span style="color:var(--text-tertiary);font-weight:normal">（主模型失败时自动切换）</span></label>
+                  <select id="settingFallbackModel" class="settings-select">
+                    <option value="" data-i18n="settings.disableFallback">（禁用自动回退）</option>
+                    <!-- JS populates from available models -->
+                  </select>
+                </div>
+                <div class="settings-field">
+                  <label data-i18n-html="settings.defaultModelFull">默认模型</label>
+                  <select id="settingDefaultModel" class="settings-select">
+                    <option value="" data-i18n="settings.useEnvVar">（使用环境变量）</option>
+                    <!-- JS populates from available models -->
+                  </select>
+                </div>
               </div>
-              <div class="settings-field">
-                <label data-i18n-html="settings.defaultModelFull">默认模型</label>
-                <select id="settingDefaultModel" class="settings-select">
-                  <option value="" data-i18n="settings.useEnvVar">（使用环境变量）</option>
-                  <!-- JS populates from available models -->
-                </select>
+              <div class="settings-row two-col">
+                <div class="settings-field">
+                  <label data-i18n="settings.fallbackProviderFull">回退服务商</label>
+                  <select id="settingFallbackProvider" class="settings-select">
+                    <option value="" data-i18n="settings.vdProviderAuto">自动服务商（优先 API，独有走 CLI）</option>
+                  </select>
+                </div>
+                <div class="settings-field">
+                  <label data-i18n="settings.defaultProviderFull">默认服务商</label>
+                  <select id="settingDefaultProvider" class="settings-select">
+                    <option value="" data-i18n="settings.vdProviderAuto">自动服务商（优先 API，独有走 CLI）</option>
+                  </select>
+                </div>
               </div>
             </div>
-            <div class="settings-row two-col">
-              <div class="settings-field">
-                <label data-i18n="settings.fallbackProviderFull">回退服务商</label>
-                <select id="settingFallbackProvider" class="settings-select">
-                  <option value="" data-i18n="settings.vdProviderAuto">自动服务商（优先 API，独有走 CLI）</option>
-                </select>
-              </div>
-              <div class="settings-field">
-                <label data-i18n="settings.defaultProviderFull">默认服务商</label>
-                <select id="settingDefaultProvider" class="settings-select">
-                  <option value="" data-i18n="settings.vdProviderAuto">自动服务商（优先 API，独有走 CLI）</option>
-                </select>
-              </div>
-            </div>
-
           </div>
         </div>

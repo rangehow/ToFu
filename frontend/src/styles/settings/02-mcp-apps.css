@@ -24,21 +24,21 @@
   max-width: 320px;
   padding: 7px var(--space-3) 7px 30px;
   font-size: var(--font-size-sm);
-  font-weight: 600;
-  border: var(--s-border);
-  border-radius: var(--s-radius);
-  background: var(--s-white) url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none' stroke='%238a8175' stroke-width='2'><circle cx='7' cy='7' r='5'/><path d='M11 11l3 3' stroke-linecap='round'/></svg>") no-repeat 10px center;
+  font-weight: var(--weight-medium);
+  border: 1px solid var(--s-line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-control) url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none' stroke='%238a8175' stroke-width='1.8'><circle cx='7' cy='7' r='5'/><path d='M11 11l3 3' stroke-linecap='round'/></svg>") no-repeat 10px center;
   color: var(--s-ink);
   font-family: inherit;
-  box-shadow: var(--s-shadow-xs);
-  transition: box-shadow 0.1s, transform 0.1s;
+  box-shadow: none;
+  transition: border-color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard);
 }
 .mcp-search:focus {
   outline: none;
-  border-color: var(--s-gold);
-  box-shadow: 0 0 0 3px var(--s-gold-glow);
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
 }
-.mcp-search::placeholder { color: var(--s-ink-soft); opacity: 0.7; }
+.mcp-search::placeholder { color: var(--text-tertiary); opacity: 1; }
 /* ── Category pills ── */
 .mcp-category-bar {
   display: flex;
@@ -47,34 +47,33 @@
   margin-bottom: 14px;
 }
 .mcp-cat-pill {
-  padding: 5px 11px;
+  padding: 5px 12px;
   font-size: var(--font-size-xs);
-  font-weight: 800;
-  letter-spacing: 0.02em;
-  border: var(--s-border-sm);
-  border-radius: var(--s-radius);
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.01em;
+  border: 1px solid var(--s-line);
+  border-radius: var(--radius-pill);
   background: var(--s-white);
   color: var(--s-ink-soft);
   cursor: pointer;
-  transition: background 0.1s, color 0.1s, transform 0.08s, box-shadow 0.08s;
+  transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
   font-family: inherit;
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
 .mcp-cat-pill:hover {
-  background: var(--s-cream);
+  background: var(--s-card-hover);
+  border-color: var(--s-line-strong);
   color: var(--s-ink);
-  transform: translateY(-1px);
-  box-shadow: var(--s-shadow-sm);
 }
 .mcp-cat-pill.active {
-  background: rgba(201, 153, 63, 0.14);
+  background: var(--accent-subtle);
   color: var(--s-ink);
-  border-color: rgba(201, 153, 63, 0.45);
+  border-color: var(--accent-border);
   box-shadow: none;
 }
-.mcp-cat-pill.active .mcp-cat-count { color: var(--s-gold-dim); opacity: 1; }
+.mcp-cat-pill.active .mcp-cat-count { color: var(--accent); opacity: 1; }
 .mcp-cat-count {
   font-weight: 700;
   font-size: 10px;
@@ -113,37 +112,36 @@
   gap: var(--space-2);
   margin-top: 6px;
   padding: var(--space-2) 2px 2px;
-  border-top: 1px dashed rgba(26, 24, 20, 0.18);
+  border-top: 1px solid var(--s-line);
   font-size: var(--font-size-xs);
   color: var(--s-ink-soft);
 }
-.skills-page-info { opacity: .75; font-weight: 600; }
-.skills-page-ctrls { display: flex; align-items: center; gap: 3px; }
+.skills-page-info { opacity: .8; font-weight: var(--weight-medium); }
+.skills-page-ctrls { display: flex; align-items: center; gap: 4px; }
 .skills-page-btn {
-  min-width: 26px;
-  height: 26px;
+  min-width: 28px;
+  height: 28px;
   padding: 0 7px;
-  border: 1.5px solid rgba(26, 24, 20, 0.25);
+  border: 1px solid var(--s-line-strong);
   background: var(--s-white);
   color: var(--s-ink-soft);
-  border-radius: var(--s-radius);
+  border-radius: var(--radius-sm);
   cursor: pointer;
   font-size: var(--font-size-xs);
-  font-weight: 800;
+  font-weight: var(--weight-semibold);
   line-height: 1;
   font-family: inherit;
-  transition: transform 0.1s, box-shadow 0.1s, border-color 0.1s, color 0.1s;
+  transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 .skills-page-btn:hover:not([disabled]):not(.is-active) {
-  border-color: var(--s-line-strong);
+  border-color: var(--accent);
+  background: var(--s-card-hover);
   color: var(--s-ink);
-  transform: translateY(-1px);
-  box-shadow: var(--s-shadow-sm);
 }
 .skills-page-btn.is-active {
-  background: rgba(201, 153, 63, 0.14);
-  color: var(--s-ink);
-  border-color: rgba(201, 153, 63, 0.45);
+  background: var(--accent-subtle);
+  color: var(--accent);
+  border-color: var(--accent-border);
   cursor: default;
 }
 .skills-page-btn[disabled] { opacity: .35; cursor: not-allowed; }
@@ -153,30 +151,27 @@
   position: relative;
   display: grid;
   grid-template-columns: 44px 1fr;
-  /* No grid-template-rows: rows hug content. When the grid stretches a
-   * shorter card to match its row-mate, space-between spreads the slack
-   * EVENLY across the row gaps instead of pooling one void between the
-   * description and the footer. */
   align-content: space-between;
   column-gap: var(--space-3);
   row-gap: var(--space-1);
   padding: var(--space-3) 14px 10px;
   border: var(--s-border);
-  border-radius: var(--s-radius);
+  border-radius: var(--s-radius-lg);
   background: var(--s-white);
   box-shadow: var(--s-shadow-xs);
-  transition: transform 0.1s, box-shadow 0.1s;
+  transition: border-color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard);
 }
 .mcp-app-card:hover {
-  transform: translateY(-1px);
+  border-color: var(--s-line-strong);
   box-shadow: var(--s-shadow-sm);
 }
 .mcp-app-card.connected {
-  background: linear-gradient(180deg, rgba(201, 153, 63, 0.05) 0%, var(--s-white) 60%);
-  border-color: rgba(201, 153, 63, 0.45);
+  background: color-mix(in srgb, var(--accent) 6%, var(--s-white));
+  border-color: var(--accent-border);
   box-shadow: var(--s-shadow-xs);
 }
 .mcp-app-card.connected:hover {
+  border-color: var(--accent);
   box-shadow: var(--s-shadow-sm);
 }
 .mcp-app-card.installed { background: var(--s-cream); }
@@ -241,40 +236,37 @@
 .mcp-app-status .dot {
   width: 6px; height: 6px; border-radius: 50%;
   background: currentColor;
-  box-shadow: 0 0 0 2px rgba(255,255,255,0.6);
 }
 .mcp-app-status.on {
-  background: var(--s-ink); color: var(--s-gold);
+  background: var(--success-bg); color: var(--success-text);
+  border: 1px solid var(--success-border);
 }
 .mcp-app-status.off {
   background: var(--s-cream); color: var(--s-ink-soft);
-  border: 1px solid var(--s-ink-soft);
+  border: 1px solid var(--s-line-strong);
 }
 .mcp-app-status.reconnecting {
-  background: #7c2d12; color: #fdba74;
+  background: var(--warning-bg); color: var(--warning-text);
+  border: 1px solid var(--warning-border);
   animation: mcp-reconnect-pulse 1.6s ease-in-out infinite;
 }
-/* A subtle amber edge on a card whose server is failing to reconnect. */
 .mcp-app-card.reconnecting {
-  border-color: #b45309;
+  border-color: var(--warning-border);
 }
-/* Credential-expired badge: the server is connected (live subprocess) but its
-   stored cookie/token no longer authenticates. Amber-warning tone, distinct
-   from the green "ON" so it reads as "attention needed, not offline". */
 .mcp-app-status.cred-expired {
-  background: #7c2d12; color: #fdba74;
+  background: var(--warning-bg); color: var(--warning-text);
+  border: 1px solid var(--warning-border);
   display: inline-flex; align-items: center; gap: 3px;
 }
 .mcp-app-status.cred-expired > svg { display: block; }
-/* Amber edge on a connected-but-stale-credentials card. */
 .mcp-app-card.cred-expired {
-  border-color: #b45309;
+  border-color: var(--warning-border);
 }
 .mcp-app-reconnecting-note {
   font-size: 10px;
   font-weight: 700;
-  color: #b45309;
-  font-family: 'JetBrains Mono', monospace;
+  color: var(--warning-text);
+  font-family: var(--font-mono);
   white-space: nowrap;
 }
 /* Description — clamped at 2 lines AND reserved at 2 lines (2 × 1.45em):
@@ -299,13 +291,13 @@
 .mcp-app-note {
   grid-column: 2;
   margin-top: var(--space-1);
-  padding: 5px 7px;
+  padding: 5px 8px;
   font-size: 10.5px;
   line-height: 1.5;
   color: var(--s-ink-soft);
-  background: var(--s-bg-soft, rgba(0, 0, 0, .03));
-  border-left: 2px solid var(--s-border-strong, rgba(0, 0, 0, .12));
-  border-radius: 3px;
+  background: var(--s-cream);
+  border-left: 2px solid var(--s-line-strong);
+  border-radius: var(--radius-xs);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -317,14 +309,14 @@
   justify-self: start;
   gap: 5px;
   margin-top: 3px;
-  padding: 3px 7px;
-  border: 1px solid rgba(180, 83, 9, .35);
-  border-radius: var(--s-radius);
-  background: rgba(245, 158, 11, .08);
-  color: #92400e;
+  padding: 3px 8px;
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius-xs);
+  background: var(--warning-bg);
+  color: var(--warning-text);
   font-size: 10px;
   line-height: 1.35;
-  font-weight: 700;
+  font-weight: var(--weight-semibold);
 }
 .mcp-app-compat-notice { max-width: 100%; }
 .mcp-app-compat-notice > svg { flex: 0 0 auto; }
@@ -339,9 +331,9 @@
   font-size: var(--font-size-xs);
   line-height: 1.55;
   color: var(--s-ink-soft);
-  background: var(--s-bg-soft, rgba(0, 0, 0, .03));
-  border-left: 2px solid var(--s-border-strong, rgba(0, 0, 0, .12));
-  border-radius: 3px;
+  background: var(--s-cream);
+  border-left: 2px solid var(--s-line-strong);
+  border-radius: var(--radius-xs);
 }
 /* "Where do I get this key" — a real link + optional ordered steps, rendered
  * ABOVE the credential input. Replaces cramming a console breadcrumb into the
@@ -417,9 +409,9 @@
   justify-content: space-between;
   gap: var(--space-2);
   margin-top: 6px;
-  padding-top: 6px;
-  min-height: 26px;   /* = compact card .btn-xs height (see action rule below) */
-  border-top: 1px dashed rgba(26, 24, 20, 0.18);
+  padding-top: 8px;
+  min-height: 26px;
+  border-top: 1px solid var(--s-line);
 }
 .mcp-app-repo {
   display: inline-flex;
@@ -456,20 +448,19 @@
 }
 .mcp-tools-toggle:hover {
   opacity: 1;
-  border-color: rgba(26, 24, 20, 0.18);
-  background: rgba(201, 153, 63, 0.08);
+  border-color: var(--s-line-strong);
+  background: var(--accent-subtle);
 }
-/* Recessed paper tray: pinned toolbar on top (live count + bulk actions),
+/* Recessed tray: pinned toolbar on top (live count + bulk actions),
  * multi-column switch grid below — only the grid scrolls, so the toolbar
  * stays put on long lists. */
 .mcp-tool-panel {
   grid-column: 1 / -1;
   margin-top: var(--space-2);
-  border: var(--s-border-sm);
+  border: 1px solid var(--s-line);
   border-radius: var(--s-radius);
   background: var(--s-cream);
-  box-shadow: inset 0 2px 4px rgba(74, 63, 47, 0.07);
-  padding: 7px 10px 9px;
+  padding: 8px 10px 10px;
 }
 .mcp-tool-panel-head {
   display: flex;
@@ -478,7 +469,7 @@
   gap: 10px;
   padding: 0 2px 7px;
   margin-bottom: 7px;
-  border-bottom: 1px dashed rgba(26, 24, 20, 0.18);
+  border-bottom: 1px solid var(--s-line);
 }
 .mcp-tool-panel-count {
   font-size: 10px;
@@ -502,8 +493,8 @@
 }
 .mcp-tool-bulk-btn:hover {
   color: var(--s-ink);
-  background: rgba(201, 153, 63, 0.12);
-  border-color: rgba(26, 24, 20, 0.18);
+  background: var(--accent-subtle);
+  border-color: var(--accent-border);
 }
 .mcp-tool-loading { font-size: var(--font-size-xs); color: var(--s-ink-soft); padding: 6px 2px; }
 .mcp-tool-grid {
@@ -533,7 +524,7 @@
   cursor: pointer;
   transition: background 0.1s;
 }
-.mcp-tool-row:hover { background: rgba(201, 153, 63, 0.10); }
+.mcp-tool-row:hover { background: var(--s-card-hover); }
 /* The switch is the house .stg-toggle component (styles.css): its real
  * input is visually hidden, so the ambient modal/panel input resets
  * (.modal input padding, [data-theme] .modal:not(...) input:not(...)
@@ -558,11 +549,11 @@
   font-size: 10px;
   font-weight: 700;
   color: var(--s-ink-soft);
-  font-family: 'JetBrains Mono', monospace;
-  padding: 2px 5px;
-  border: 1px solid rgba(26, 24, 20, 0.18);
-  border-radius: var(--s-radius);
-  background: rgba(201, 153, 63, 0.08);
+  font-family: var(--font-mono);
+  padding: 2px 6px;
+  border: 1px solid var(--s-line);
+  border-radius: var(--radius-xs);
+  background: var(--s-cream);
   line-height: 1;
   white-space: nowrap;
 }
@@ -615,16 +606,16 @@
  * top/bottom padding so the native browser baseline algorithm
  * keeps the placeholder centered. */
 .mcp-store-header .mcp-search {
-  height: 36px !important;
+  height: 34px !important;
   box-sizing: border-box !important;
   padding-top: 0 !important;
   padding-bottom: 0 !important;
-  line-height: 32px !important;  /* 36 - 2*2 border */
+  line-height: 32px !important;
   margin: 0 !important;
   vertical-align: middle !important;
 }
 .mcp-store-header .mcp-connect-all-btn {
-  height: 36px !important;
+  height: 34px !important;
   box-sizing: border-box !important;
   padding: 0 14px !important;
   margin: 0 !important;
@@ -635,9 +626,9 @@
   justify-content: center !important;
   vertical-align: middle !important;
   flex-shrink: 0;
-  border: var(--s-border) !important;
-  border-radius: var(--s-radius) !important;
-  box-shadow: var(--s-shadow-xs) !important;
+  border: 1px solid var(--s-line-strong) !important;
+  border-radius: var(--radius-sm) !important;
+  box-shadow: none !important;
   transform: none !important;
 }
 /* Advanced toggle */
@@ -661,7 +652,8 @@
 .mcp-install-modal-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.5);
+  background: var(--backdrop);
+  backdrop-filter: blur(4px);
   z-index: 10001;
   display: flex;
   align-items: center;
@@ -669,9 +661,9 @@
 }
 .mcp-install-modal {
   background: var(--s-white);
-  border: 1px solid rgba(26, 24, 20, 0.18);
+  border: 1px solid var(--s-line-strong);
   border-radius: var(--s-radius-lg);
-  box-shadow: 0 24px 70px rgba(26, 24, 20, 0.3), 0 6px 22px rgba(26, 24, 20, 0.14);
+  box-shadow: var(--shadow-modal);
   width: 420px;
   max-width: 90vw;
   max-height: 90vh;
@@ -807,46 +799,36 @@
 /* Featured tag — the catalog sorts featured entries first; the solid gold
  * stamp makes that ranking visible instead of silent. */
 .mcp-app-card .skill-badge-featured{display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border:1px solid var(--s-gold-dim);border-radius:var(--s-radius);background:var(--s-gold);color:var(--text-on-accent);font-size:9px;font-weight:800;text-transform:uppercase;letter-spacing:.05em;flex-shrink:0}
-.mcp-app-card .skill-badge-official{display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border:1px solid rgba(168,125,46,.55);border-radius:var(--s-radius);background:rgba(201,153,63,.1);color:var(--s-gold-dim);font-size:9px;font-weight:800;text-transform:uppercase;letter-spacing:.05em;flex-shrink:0}
-/* One line, ellipsized: requirement warnings can list several bins/env
- * names and were a row-height outlier. Content is a single text node
- * (⚠ + text), so block display makes the ellipsis actually render —
- * text-overflow on a flex container does nothing. */
-.mcp-app-card .skill-badge-warn{grid-column:2;justify-self:start;display:block;padding:2px 7px;margin-top:var(--space-1);border:1px solid rgba(168,125,46,.45);border-radius:var(--s-radius);background:rgba(201,153,63,.12);color:var(--s-gold-dim);font-size:10px;font-weight:700;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.mcp-app-card .skill-author{grid-column:2;font-size:10.5px;color:var(--s-ink-soft);opacity:.8;margin-top:1px}
-.mcp-app-card .skill-card-footer{grid-column:1 / -1;display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);margin-top:6px;padding-top:6px;min-height:26px;border-top:1px dashed rgba(26,24,20,.18)}
+.mcp-app-card .skill-badge-official{display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border:1px solid var(--accent-border);border-radius:var(--radius-xs);background:var(--accent-subtle);color:var(--s-gold-dim);font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;flex-shrink:0}
+.mcp-app-card .skill-badge-warn{grid-column:2;justify-self:start;display:block;padding:2px 7px;margin-top:var(--space-1);border:1px solid var(--warning-border);border-radius:var(--radius-xs);background:var(--warning-bg);color:var(--warning-text);font-size:10px;font-weight:600;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mcp-app-card .skill-author{grid-column:2;font-size:10.5px;color:var(--s-ink-soft);opacity:.85;margin-top:1px}
+.mcp-app-card .skill-card-footer{grid-column:1 / -1;display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);margin-top:6px;padding-top:8px;min-height:26px;border-top:1px solid var(--s-line)}
 .mcp-app-card .skill-card-actions{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
-/* Per-skill env/key bindings (credential-vault backed). One row per variable:
- * name chip + state + actions; the editor unfolds under the row. */
-.skill-env-section{grid-column:1 / -1;display:flex;flex-direction:column;gap:var(--space-1);margin-top:6px;padding-top:6px;border-top:1px dashed rgba(26,24,20,.18)}
+.skill-env-section{grid-column:1 / -1;display:flex;flex-direction:column;gap:var(--space-1);margin-top:6px;padding-top:8px;border-top:1px solid var(--s-line)}
 .skill-env-row{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap}
-.skill-env-name{font-size:10.5px;font-weight:700;padding:1px 7px;border:1px solid rgba(26,24,20,.25);border-radius:var(--s-radius);background:var(--s-cream);color:var(--s-ink)}
+.skill-env-name{font-size:10.5px;font-weight:700;padding:1px 7px;border:1px solid var(--s-line-strong);border-radius:var(--radius-xs);background:var(--s-cream);color:var(--s-ink)}
 .skill-env-state{font-size:10px;font-weight:700;letter-spacing:.02em}
-.skill-env-state.is-ok{color:var(--s-gold-dim)}
-.skill-env-state.is-missing{color:#b3462e}
+.skill-env-state.is-ok{color:var(--success-text)}
+.skill-env-state.is-missing{color:var(--error-text)}
 .skill-env-editor{display:flex;gap:6px;align-items:center;padding:var(--space-1) 0 2px}
-.skill-env-input{flex:1;min-width:0;padding:5px var(--space-2);font-size:var(--font-size-xs);border:var(--s-border-sm);border-radius:var(--s-radius);background:var(--s-white);color:var(--s-ink)}
-.skill-env-input:focus{outline:none;border-color:var(--s-gold);box-shadow:0 0 0 3px var(--s-gold-glow)}
-/* Installed state — same gold language as .mcp-app-card.connected: the
- * card reads 'already yours' without the old green wash. */
-.mcp-app-card.is-installed{background:linear-gradient(180deg,rgba(201,153,63,.06) 0%,var(--s-white) 60%);border-color:rgba(201,153,63,.45);box-shadow:var(--s-shadow-xs)}
-.mcp-app-card.is-installed:hover{box-shadow:var(--s-shadow-sm)}
-.mcp-app-card .skill-installed-tag{display:inline-flex;align-items:center;gap:3px;padding:2px 7px;border:1px solid rgba(201,153,63,.4);border-radius:var(--s-radius);background:rgba(201,153,63,.14);color:var(--s-gold-dim);font-size:9px;font-weight:800;text-transform:uppercase;letter-spacing:.04em;align-self:center;font-family:'JetBrains Mono',monospace}
-/* Skills file browser list */
+.skill-env-input{flex:1;min-width:0;padding:5px var(--space-2);font-size:var(--font-size-xs);border:1px solid var(--s-line-strong);border-radius:var(--radius-sm);background:var(--surface-control);color:var(--s-ink)}
+.skill-env-input:focus{outline:none;border-color:var(--accent);box-shadow:var(--focus-ring)}
+.mcp-app-card.is-installed{background:color-mix(in srgb,var(--accent) 6%,var(--s-white));border-color:var(--accent-border);box-shadow:var(--s-shadow-xs)}
+.mcp-app-card.is-installed:hover{border-color:var(--accent);box-shadow:var(--s-shadow-sm)}
+.mcp-app-card .skill-installed-tag{display:inline-flex;align-items:center;gap:3px;padding:2px 7px;border:1px solid var(--accent-border);border-radius:var(--radius-pill);background:var(--accent-subtle);color:var(--s-gold-dim);font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;align-self:center;font-family:var(--font-mono)}
 .skills-files-modal{max-width:640px;max-height:80vh;max-height:calc(var(--vh100,100vh)*0.8);display:flex;flex-direction:column}
 .skills-files-list{flex:1;overflow-y:auto;margin:var(--space-3) 0;padding:6px 0;border:var(--s-border-sm);border-radius:var(--s-radius);background:var(--s-white);max-height:50vh;max-height:calc(var(--vh100,100vh)*0.5)}
-.skills-file-row{display:flex;align-items:center;gap:10px;padding:6px var(--space-3);font-size:12.5px;color:var(--s-ink);border-bottom:1px solid rgba(26,24,20,.07)}
+.skills-file-row{display:flex;align-items:center;gap:10px;padding:6px var(--space-3);font-size:12.5px;color:var(--s-ink);border-bottom:1px solid var(--s-line)}
 .skills-file-row:last-child{border-bottom:none}
-.skills-file-row:hover{background:var(--s-cream)}
+.skills-file-row:hover{background:var(--s-card-hover)}
 .skills-file-kind{flex:0 0 16px;font-size:var(--font-size-lg);text-align:center;color:var(--s-ink-soft)}
 .skills-file-kind svg{width:14px;height:14px;vertical-align:middle}
 .skills-file-path{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--font-mono,monospace);font-size:11.5px;color:var(--s-ink)}
 .skills-file-size{flex:0 0 auto;font-size:10px;color:var(--s-ink-soft);opacity:.7;font-variant-numeric:tabular-nums}
-.skills-file-row.is-skill{background:rgba(201,153,63,.12);font-weight:600}
-/* Toast used by catalog install */
-.skills-toast{position:fixed;bottom:var(--space-6);left:50%;transform:translateX(-50%);padding:10px 18px;background:var(--s-white);color:var(--s-ink);border:var(--s-border);border-radius:var(--s-radius);font-size:12.5px;font-weight:700;box-shadow:var(--s-shadow-sm);z-index:10020;animation:skillsToastIn .25s cubic-bezier(.2,1,.3,1)}
-.skills-toast.is-error{border-color:var(--s-blocked);background:rgba(248,113,113,.1);color:#b91c1c}
-.skills-toast.is-success{border-color:var(--s-gold-dim);background:rgba(201,153,63,.08)}
+.skills-file-row.is-skill{background:var(--accent-subtle);font-weight:600}
+.skills-toast{position:fixed;bottom:var(--space-6);left:50%;transform:translateX(-50%);padding:10px 18px;background:var(--s-white);color:var(--s-ink);border:1px solid var(--s-line-strong);border-radius:var(--s-radius);font-size:12.5px;font-weight:var(--weight-semibold);box-shadow:var(--shadow-popover);z-index:10020;animation:skillsToastIn .25s var(--ease-spring)}
+.skills-toast.is-error{border-color:var(--error-border);background:var(--error-bg);color:var(--error-text)}
+.skills-toast.is-success{border-color:var(--success-border);background:var(--success-bg);color:var(--success-text)}
 
 
 /* ══ api(access-matrix) / general(system-prompt) / preset(visibility) settings pages (moved from styles.css 2026-07-18) ══ */

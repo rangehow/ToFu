@@ -600,7 +600,6 @@
     {
       "path": "06-settings-modal-shell.css",
       "responsibility": "Settings modal shell and panels, demand-loaded with Settings",
-      "legacyTokenSha256": "88d2715f9833e8063ea24b8c6f719311c4bf8a0f9ede03430e8b8c5243c516bd",
       "featureEntry": "frontend/src/features/settings.ts"
     },
     {

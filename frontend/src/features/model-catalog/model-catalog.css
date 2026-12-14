@@ -73,10 +73,9 @@
   transition: border-color .14s ease, box-shadow .14s ease, background .14s ease, transform .14s ease;
 }
 .stg-mc-vendor-tile:hover {
-  border-color: var(--mc-gold-dim);
-  background: color-mix(in srgb, var(--mc-gold) 8%, var(--mc-white));
+  border-color: var(--accent-border);
+  background: var(--s-card-hover);
   box-shadow: var(--s-shadow-sm);
-  transform: translateY(-1px);
 }
 .stg-mc-vendor-tile:focus-visible {
   outline: 2px solid var(--mc-gold);
@@ -460,10 +459,9 @@
   transition: border-color .14s ease, box-shadow .14s ease, background .14s ease, transform .14s ease;
 }
 .stg-mc-pareto-entry:hover:not(:disabled) {
-  border-color: var(--mc-gold-dim);
-  background: color-mix(in srgb, var(--mc-gold) 7%, var(--mc-white));
+  border-color: var(--accent-border);
+  background: var(--s-card-hover);
   box-shadow: var(--s-shadow-sm);
-  transform: translateY(-1px);
 }
 .stg-mc-pareto-entry:disabled { opacity: .58; cursor: default; }
 .stg-mc-pareto-entry:focus-visible { outline: 2px solid var(--mc-gold); outline-offset: 2px; }

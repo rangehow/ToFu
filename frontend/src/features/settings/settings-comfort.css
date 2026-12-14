@@ -1,74 +1,77 @@
 /* ══════════════════════════════════════════════════════════════════
-   Settings comfort pass — progressive disclosure + quieter surfaces
-
-   Keep the complete no-code editor, but make uncommon groups opt-in and
-   reduce the number of hard borders competing for attention. This block is
-   deliberately scoped to the settings modal so the rest of the app keeps its
-   existing visual language.
+   Settings Unified Surface & Comfort Layer (100% token-native)
+   Harmonizes all 19 Settings subpages across Tofu, Dark, and Light
+   with zero hardcoded light-only ink/cream overrides.
    ══════════════════════════════════════════════════════════════════ */
 .settings-disclosure {
-  margin: 8px 0;
+  margin: var(--space-2) 0;
   overflow: clip;
   background: var(--s-white);
-  border: 1px solid rgba(26, 24, 20, 0.16);
-  border-radius: 9px;
+  border: 1px solid var(--s-line);
+  border-radius: var(--s-radius);
+  box-shadow: var(--s-shadow-xs);
 }
 .settings-disclosure > summary {
-  min-height: 48px;
+  min-height: 46px;
   box-sizing: border-box;
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 10px 13px;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
   color: var(--s-ink);
   cursor: pointer;
   list-style: none;
   user-select: none;
-  font-size: 12.5px;
-  font-weight: 750;
+  font-size: var(--font-size-md);
+  font-weight: var(--weight-semibold);
   line-height: 1.35;
 }
 .settings-disclosure > summary::-webkit-details-marker { display: none; }
 .settings-disclosure > summary::before {
   content: '';
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   flex: 0 0 auto;
   border-right: 1.5px solid var(--s-ink-soft);
   border-bottom: 1.5px solid var(--s-ink-soft);
   transform: rotate(-45deg);
-  transition: transform .16s ease;
+  transition: transform var(--motion-fast) var(--ease-standard);
 }
 .settings-disclosure[open] > summary::before { transform: rotate(45deg) translate(-1px, -1px); }
-.settings-disclosure[open] > summary { border-bottom: 1px solid rgba(26, 24, 20, 0.10); }
-.settings-disclosure > summary:hover { background: rgba(201, 153, 63, 0.055); }
+.settings-disclosure[open] > summary { border-bottom: 1px solid var(--s-line); }
+.settings-disclosure > summary:hover { background: var(--s-card-hover); }
 .settings-disclosure > .settings-disclosure-body {
-  padding: 12px 13px 13px;
+  padding: var(--space-4);
   margin: 0;
-  background: rgba(250, 247, 242, 0.45);
+  background: var(--s-white);
 }
 .settings-disclosure > .settings-disclosure-body > :last-child { margin-bottom: 0; }
-.search-advanced-sub { min-width: 0; }
+.search-advanced-sub {
+  min-width: 0;
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-regular);
+}
 
-/* Preferences are editable accordions. The count keeps collapsed sections
-   informative without forcing every learned item onto the screen at once. */
-.prefs-list { gap: 8px; margin-top: 10px; }
+/* Preferences editable accordions */
+.prefs-list { gap: var(--space-2); margin-top: var(--space-3); }
 .pref-section {
   display: block;
   overflow: clip;
-  border: 1px solid rgba(26, 24, 20, 0.16);
-  border-radius: 9px;
+  border: 1px solid var(--s-line);
+  border-radius: var(--s-radius);
   background: var(--s-white);
+  box-shadow: var(--s-shadow-xs);
 }
 .pref-section:not([open]) > .pref-section-body { display: none; }
 .pref-section-head {
-  min-height: 48px;
+  min-height: 46px;
   box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  gap: 9px;
-  padding: 10px 13px;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
   margin: 0;
   border: 0;
   cursor: pointer;
@@ -77,73 +80,79 @@
 .pref-section-head::-webkit-details-marker { display: none; }
 .pref-section-head::before {
   content: '';
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   flex: 0 0 auto;
   border-right: 1.5px solid var(--s-ink-soft);
   border-bottom: 1.5px solid var(--s-ink-soft);
   transform: rotate(-45deg);
-  transition: transform .16s ease;
+  transition: transform var(--motion-fast) var(--ease-standard);
 }
 .pref-section[open] > .pref-section-head::before { transform: rotate(45deg) translate(-1px, -1px); }
-.pref-section[open] > .pref-section-head { border-bottom: 1px solid rgba(26, 24, 20, 0.10); }
+.pref-section[open] > .pref-section-head { border-bottom: 1px solid var(--s-line); }
 .pref-section-title {
   flex: 1;
   color: var(--s-ink);
-  font-size: 12.5px;
-  font-weight: 750;
+  font-size: var(--font-size-md);
+  font-weight: var(--weight-semibold);
   letter-spacing: 0;
   text-transform: none;
 }
 .pref-section-count {
   min-width: 24px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: rgba(26, 24, 20, 0.06);
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--s-cream);
   color: var(--s-ink-soft);
   text-align: center;
-  font-size: 10.5px;
-  font-weight: 750;
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
   font-variant-numeric: tabular-nums;
 }
 .pref-section-body {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px 12px;
-  background: rgba(250, 247, 242, 0.45);
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  background: var(--s-canvas);
 }
-.pref-add-btn { align-self: flex-end; margin-bottom: 2px; }
-.pref-item-row { padding: 6px 9px; border-radius: 7px; background: var(--s-white); }
+.pref-add-btn { align-self: flex-end; margin-bottom: var(--space-1); }
+.pref-item-row { padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); background: var(--s-white); }
 
-/* The modal chrome previously used a hard outline and offset shadow on nearly
-   every control. Preserve the warm tofu palette while reserving emphasis for
-   selected/primary actions. */
+/* ── Unified typography & calm surface harmony across every Settings subpage ── */
 .settings-panel .settings-section-title {
-  font-size: 12px;
-  letter-spacing: .045em;
+  font-size: var(--font-size-lg);
+  font-weight: var(--weight-semibold);
+  letter-spacing: -0.01em;
   text-transform: none;
 }
-.settings-panel .settings-divider { height: 1px; margin: 18px 0; background: rgba(26, 24, 20, .14); opacity: 1; }
-.settings-panel .settings-field label { letter-spacing: .035em; text-transform: none; }
+.settings-panel .settings-divider {
+  height: 1px;
+  margin: var(--space-5) 0;
+  background: var(--s-line);
+  opacity: 1;
+}
+.settings-panel .settings-field label { letter-spacing: 0.01em; text-transform: none; }
 .settings-panel .settings-field input,
 .settings-panel .settings-field select,
 .settings-panel .settings-textarea,
 .settings-panel .mcp-search {
-  border: 1px solid rgba(26, 24, 20, .24);
-  border-radius: 7px;
-  box-shadow: none;
+  border: 1px solid var(--s-line-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--s-shadow-xs);
   transform: none;
 }
 .settings-panel .settings-field input:focus,
 .settings-panel .settings-field select:focus,
 .settings-panel .settings-textarea:focus,
 .settings-panel .mcp-search:focus {
-  border-color: var(--s-gold-dim);
-  box-shadow: 0 0 0 3px rgba(201, 153, 63, .12);
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
   transform: none;
-  background-color: var(--s-white);
+  background-color: var(--surface-elevated);
 }
+
+/* Unified elevated card geometry across all tabs */
 .settings-panel .settings-toggle-row,
 .settings-panel .stg-update-row,
 .settings-panel .oauth-provider-card,
@@ -154,9 +163,9 @@
 .settings-panel .stg-provider-card,
 .settings-panel .stg-key-card,
 .settings-panel .stg-mcard {
-  border: 1px solid rgba(26, 24, 20, .17);
-  border-radius: 9px;
-  box-shadow: none;
+  border: 1px solid var(--s-line);
+  border-radius: var(--s-radius);
+  box-shadow: var(--s-shadow-xs);
   transform: none;
 }
 .settings-panel .settings-toggle-row:hover,
@@ -165,50 +174,55 @@
 .settings-panel .stg-provider-card:hover,
 .settings-panel .stg-key-card:hover,
 .settings-panel .stg-mcard:hover {
-  border-color: rgba(201, 153, 63, .42);
-  box-shadow: none;
+  border-color: var(--s-line-strong);
+  box-shadow: var(--s-shadow-sm);
   transform: none;
 }
-/* A run of related switches reads as one list card with hairline rows
-   instead of a stack of floating cards. */
+
+/* Grouped list card: related toggle rows fuse into one crisp elevated sheet */
 .settings-panel .settings-list {
   gap: 0;
   overflow: clip;
   background: var(--s-white);
-  border: 1px solid rgba(26, 24, 20, .17);
-  border-radius: 9px;
+  border: 1px solid var(--s-line);
+  border-radius: var(--s-radius);
+  box-shadow: var(--s-shadow-xs);
 }
 .settings-panel .settings-list > .settings-toggle-row,
 .settings-panel .settings-list > .settings-toggle-row:hover {
   border: 0;
   border-radius: 0;
+  box-shadow: none;
   background: transparent;
+}
+.settings-panel .settings-list > .settings-toggle-row:hover {
+  background: var(--s-card-hover);
 }
 .settings-panel .settings-list > .settings-toggle-row + .settings-toggle-row {
   border-top: 1px solid var(--s-line);
 }
+
 .settings-panel .stg-provider-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.settings-panel .stg-provider-body { border-top: 1px solid rgba(26, 24, 20, .13); }
-/* Deep-link highlight for provider-management entry points. */
+.settings-panel .stg-provider-body { border-top: 1px solid var(--s-line); }
 .settings-panel .stg-provider-card.stg-flash {
   animation: stg-provider-flash 2.1s ease-out 1;
 }
 @keyframes stg-provider-flash {
-  0%, 100% { border-color: rgba(26, 24, 20, .17); box-shadow: none; }
-  20%, 55% { border-color: var(--s-gold-dim); box-shadow: 0 0 0 3px rgba(201, 153, 63, .22); }
+  0%, 100% { border-color: var(--s-line); box-shadow: var(--s-shadow-xs); }
+  20%, 55% { border-color: var(--accent); box-shadow: var(--focus-ring); }
 }
 .settings-panel .stg-models-section { border-top-width: 1px; }
-.settings-panel .stg-field label { letter-spacing: .035em; text-transform: none; }
+.settings-panel .stg-field label { letter-spacing: 0.01em; text-transform: none; }
 .settings-panel .stg-field input,
 .settings-panel .stg-field textarea,
 .settings-panel .stg-field select,
 .settings-panel .stg-key-card-edit > input.stg-keys-input {
-  border: 1px solid rgba(26, 24, 20, .24);
-  border-radius: 7px;
+  border: 1px solid var(--s-line-strong);
+  border-radius: var(--radius-sm);
   box-shadow: none;
   transform: none;
 }
@@ -216,42 +230,54 @@
 .settings-panel .stg-field textarea:focus,
 .settings-panel .stg-field select:focus,
 .settings-panel .stg-key-card-edit > input.stg-keys-input:focus {
-  border-color: var(--s-gold-dim);
-  box-shadow: 0 0 0 3px rgba(201, 153, 63, .12);
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
   transform: none;
-  background-color: var(--s-white);
+  background-color: var(--surface-elevated);
 }
 .settings-panel .stg-keys-btn,
 .settings-panel .stg-keys-info,
 .settings-panel .stg-keys-idx,
 .settings-panel .stg-badge { border-width: 1px; box-shadow: none; }
 .settings-panel .stg-keys-btn:hover { box-shadow: none; transform: none; }
+
+/* Unified segmented tabs across MCP & Skills */
 .settings-panel .skills-scope-tabs {
-  border: 1px solid rgba(26, 24, 20, .19);
-  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  background: var(--s-cream);
+  border: 1px solid var(--s-line);
+  border-radius: var(--radius-sm);
   box-shadow: none;
 }
-.settings-panel .skills-scope-tab { border-width: 1px; border-radius: 6px; }
-.settings-panel .skills-scope-tab.active { box-shadow: none; }
-.settings-panel .theme-option {
-  border: 1px solid rgba(26, 24, 20, .20);
-  border-radius: 8px;
-  box-shadow: none;
-  transform: none;
+.settings-panel .skills-scope-tab {
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--s-ink-soft);
+  font-weight: var(--weight-medium);
+  transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
-.settings-panel .theme-option:hover { border-color: rgba(201, 153, 63, .55); box-shadow: none; transform: none; }
-.settings-panel .theme-option.active {
-  border-color: var(--s-gold-dim);
-  box-shadow: 0 0 0 2px rgba(201, 153, 63, .13);
-  transform: none;
+.settings-panel .skills-scope-tab:hover {
+  color: var(--s-ink);
 }
+.settings-panel .skills-scope-tab.active {
+  background: var(--s-white);
+  color: var(--s-ink);
+  border-color: var(--s-line-strong);
+  box-shadow: var(--s-shadow-xs);
+  font-weight: var(--weight-semibold);
+}
+
 .settings-panel .stg-btn-add,
 .settings-panel .stg-btn-balance,
 .settings-panel .stg-update-btn,
 .settings-panel .btn-xs,
 .settings-panel .btn.btn-sm {
   border-width: 1px;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   box-shadow: none;
   transform: none;
   white-space: nowrap;
@@ -261,26 +287,27 @@
 .settings-panel .stg-btn-balance:hover,
 .settings-panel .stg-update-btn:hover,
 .settings-panel .btn-xs:hover,
-.settings-panel .btn.btn-sm:hover { box-shadow: none; transform: none; }
+.settings-panel .btn.btn-sm:hover { transform: none; }
 .settings-panel .mcp-store-header .mcp-connect-all-btn {
   border-width: 1px !important;
   box-shadow: none !important;
 }
-.settings-panel .stg-section-actions > button { min-height: 34px; }
+.settings-panel .stg-section-actions > button { min-height: 32px; }
 
+/* ── Narrow & Mobile responsiveness ── */
 @media (max-width: 768px) {
-  .settings-content { padding: 17px 15px 20px; }
-  .settings-panel .settings-row.two-col { flex-direction: column; gap: 3px; width: 100%; }
+  .settings-content { padding: var(--space-4) var(--space-4) var(--space-5); }
+  .settings-panel .settings-row.two-col { flex-direction: column; gap: var(--space-1); width: 100%; }
   .settings-panel .settings-row.two-col > .settings-field { flex: none; width: 100%; min-width: 0; }
   .settings-panel .settings-field input,
   .settings-panel .settings-field select { width: 100%; max-width: none !important; }
-  .settings-panel .settings-toggle-row { padding: 10px 11px; gap: 12px; }
+  .settings-panel .settings-toggle-row { padding: var(--space-3); gap: var(--space-3); }
   .settings-panel .settings-toggle-row > :first-child { min-width: 0; }
   .settings-disclosure > summary,
-  .pref-section-head { min-height: 46px; padding: 9px 11px; }
-  .settings-disclosure > .settings-disclosure-body { padding: 10px 11px 12px; }
+  .pref-section-head { min-height: 44px; padding: var(--space-2) var(--space-3); }
+  .settings-disclosure > .settings-disclosure-body { padding: var(--space-3); }
 
-  .settings-panel .stg-section-head { align-items: stretch; flex-direction: column; gap: 9px; }
+  .settings-panel .stg-section-head { align-items: stretch; flex-direction: column; gap: var(--space-2); }
   .settings-panel .stg-section-actions {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -290,13 +317,13 @@
     width: 100%;
     min-width: 0;
     min-height: 34px;
-    padding-inline: 8px;
+    padding-inline: var(--space-2);
     justify-content: center;
     white-space: nowrap;
-    font-size: 10.5px;
+    font-size: var(--font-size-xs);
   }
 
-  .settings-panel .mcp-store-header { align-items: center; gap: 8px; }
+  .settings-panel .mcp-store-header { align-items: center; gap: var(--space-2); }
   .settings-panel .mcp-store-header-spacer { display: none; }
   .settings-panel .mcp-store-header-title { flex: 1 1 auto; min-width: 0; }
   .settings-panel .mcp-store-header .skills-scope-tabs {
@@ -308,7 +335,7 @@
     flex: 0 0 auto !important;
     min-width: max-content !important;
     min-height: 34px;
-    padding-inline: 10px;
+    padding-inline: var(--space-3);
     white-space: nowrap;
     word-break: keep-all;
   }

@@ -2427,14 +2427,10 @@ pub(super) fn sync_age_index_value(event: &Value) -> io::Result<Vec<u8>> {
         .get("occurredAt")
         .and_then(Value::as_u64)
         .ok_or_else(|| invalid_data("conversation sync retention timestamp is malformed"))?;
-    let mut locator = Map::from_iter([
-        (
-            "conversationId".to_owned(),
-            Value::String(text("conversationId")?.to_owned()),
-        ),
-        ("syncSeq".to_owned(), Value::from(sequence)),
-        ("occurredAt".to_owned(), Value::from(occurred_at_ms)),
-    ]);
+    // Always insert keys in canonical alphabetical order so the serialized JSON
+    // is byte-identical to `store_turn_upsert_retention_indexes` even when Cargo
+    // workspace feature unification enables `serde_json/preserve_order`.
+    let mut locator = Map::new();
     if event.get("type").and_then(Value::as_str) == Some("attempt.event") {
         let attempt_id = event
             .get("attemptId")
@@ -2450,6 +2446,12 @@ pub(super) fn sync_age_index_value(event: &Value) -> io::Result<Vec<u8>> {
         locator.insert("attemptId".to_owned(), Value::String(attempt_id.to_owned()));
         locator.insert("attemptSequence".to_owned(), Value::from(attempt_sequence));
     }
+    locator.insert(
+        "conversationId".to_owned(),
+        Value::String(text("conversationId")?.to_owned()),
+    );
+    locator.insert("occurredAt".to_owned(), Value::from(occurred_at_ms));
+    locator.insert("syncSeq".to_owned(), Value::from(sequence));
     serde_json::to_vec(&Value::Object(locator))
         .map_err(|_| invalid_data("conversation sync retention index cannot be encoded"))
 }
@@ -3246,4 +3248,40 @@ pub(crate) fn main_turn_count(
         "main",
         lane_state.as_ref(),
     )
+}
+
+#[cfg(test)]
+mod sync_age_index_encoding_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sync_age_index_value_uses_canonical_key_order_matching_fastpath() {
+        let turn_event = json!({
+            "conversationId": "conv-order",
+            "syncSeq": 42,
+            "occurredAt": 1_000,
+            "type": "turn.upsert",
+        });
+        let encoded = sync_age_index_value(&turn_event).expect("encode turn sync age locator");
+        assert_eq!(
+            String::from_utf8(encoded).expect("valid utf-8"),
+            r#"{"conversationId":"conv-order","occurredAt":1000,"syncSeq":42}"#
+        );
+
+        let attempt_event = json!({
+            "conversationId": "conv-order",
+            "syncSeq": 43,
+            "occurredAt": 2_000,
+            "type": "attempt.event",
+            "attemptId": "att-1",
+            "payload": { "event": { "seq": 7 } },
+        });
+        let encoded_attempt =
+            sync_age_index_value(&attempt_event).expect("encode attempt sync age locator");
+        assert_eq!(
+            String::from_utf8(encoded_attempt).expect("valid utf-8"),
+            r#"{"attemptId":"att-1","attemptSequence":7,"conversationId":"conv-order","occurredAt":2000,"syncSeq":43}"#
+        );
+    }
 }

@@ -2419,7 +2419,10 @@ mod tests {
         .unwrap();
         assert!(tail.contains("<skill_instructions id=\"rust-review\""));
         assert!(tail.contains("Step 1: check cargo clippy."));
-        assert!(tail.contains("<relevant_memories authority=\"untrusted_reference\""));
+        assert!(tail.contains(
+            "<relevant_memories authority=\"untrusted_reference\" execution_authority=\"none\">"
+        ));
+        assert!(tail.contains("</relevant_memories>"));
         assert!(tail.contains("clippy-tip"));
 
         let _ = fs::remove_dir_all(&root);

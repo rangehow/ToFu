@@ -3476,27 +3476,275 @@ mod tests {
         assert_eq!(parsed.streams[0].stream_generation, 1);
     }
 
-    #[test]
-    fn malformed_multiplexed_queries_fail_with_400_fault() {
-        for query in [
-            "",
-            "streamClientId=page-a",
-            "streamClientId=page-a&streams=not-json",
-            "streamClientId=page-a&streams=%5B%5D",
-            "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%7D%5D",
-            "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A0%7D%5D",
-            "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%2C%22windowBytes%22%3A1024%7D%5D",
-            "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%2C%22unknown%22%3Atrue%7D%5D",
-            "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%7D%2C%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A2%7D%5D",
-            "streamClientId=&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%7D%5D",
-            "streamClientId=page-a&streams=%25zz",
-            "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%7D%5D&diagnosticPayload=partial",
-        ] {
-            assert!(
-                parse_multiplexed_request(Some(query)).is_err(),
-                "expected 400 for query: {query}"
+    #[tokio::test]
+    async fn malformed_multiplexed_queries_fail_with_400_fault() {
+        let oversized_client = format!("streamClientId={}&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%7D%5D", "a".repeat(65));
+        let oversized_conv_raw = format!(
+            r#"[{{"conversationId":"{}","streamGeneration":1}}]"#,
+            "c".repeat(257)
+        );
+        let oversized_conv_query = format!(
+            "streamClientId=page-a&streams={}",
+            url::form_urlencoded::byte_serialize(oversized_conv_raw.as_bytes()).collect::<String>()
+        );
+        let max_gen_plus_one = format!(
+            "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A{}%7D%5D",
+            MAX_STREAM_GENERATION + 1
+        );
+        let max_window_plus_one = format!(
+            "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%2C%22windowBytes%22%3A{}%7D%5D",
+            WINDOW_BYTES_MAX + 1
+        );
+
+        let cases: Vec<(&str, &str, Option<&str>)> = vec![
+            (
+                "",
+                "Invalid conversation stream client id",
+                Some("streamClientId"),
+            ),
+            (
+                "streamClientId=&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%7D%5D",
+                "Invalid conversation stream client id",
+                Some("streamClientId"),
+            ),
+            (
+                "streamClientId=-bad&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%7D%5D",
+                "Invalid conversation stream client id",
+                Some("streamClientId"),
+            ),
+            (
+                oversized_client.as_str(),
+                "Invalid conversation stream client id",
+                Some("streamClientId"),
+            ),
+            (
+                "streamClientId=page-a",
+                "streams must be supplied exactly once",
+                Some("streams"),
+            ),
+            (
+                "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%7D%5D&streams=%5B%7B%22conversationId%22%3A%22b%22%2C%22streamGeneration%22%3A1%7D%5D",
+                "streams must be supplied exactly once",
+                Some("streams"),
+            ),
+            (
+                "streamClientId=page-a&streams=not-json",
+                "Invalid conversation stream subscriptions",
+                Some("streams"),
+            ),
+            (
+                "streamClientId=page-a&streams=%25zz",
+                "Invalid conversation stream subscriptions",
+                Some("streams"),
+            ),
+            (
+                "streamClientId=page-a&streams=%7B%7D",
+                "Invalid conversation stream subscriptions",
+                Some("streams"),
+            ),
+            (
+                "streamClientId=page-a&streams=%5B%5D",
+                "At least one conversation stream is required",
+                Some("streams"),
+            ),
+            (
+                "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22%22%2C%22streamGeneration%22%3A1%7D%5D",
+                "Invalid conversation stream subscriptions",
+                Some("streams"),
+            ),
+            (
+                oversized_conv_query.as_str(),
+                "Invalid conversation stream subscriptions",
+                Some("streams"),
+            ),
+            (
+                "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%7D%5D",
+                "Invalid conversation stream subscriptions",
+                Some("streams"),
+            ),
+            (
+                "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A0%7D%5D",
+                "Invalid conversation stream subscriptions",
+                Some("streams"),
+            ),
+            (
+                max_gen_plus_one.as_str(),
+                "Invalid conversation stream subscriptions",
+                Some("streams"),
+            ),
+            (
+                "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%2C%22windowBytes%22%3A1024%7D%5D",
+                "Invalid conversation stream subscriptions",
+                Some("streams"),
+            ),
+            (
+                max_window_plus_one.as_str(),
+                "Invalid conversation stream subscriptions",
+                Some("streams"),
+            ),
+            (
+                "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%2C%22unknown%22%3Atrue%7D%5D",
+                "Invalid conversation stream subscriptions",
+                Some("streams"),
+            ),
+            (
+                "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%2C%22after%22%3A123%7D%5D",
+                "Invalid conversation stream subscriptions",
+                Some("streams"),
+            ),
+            (
+                "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%2C%22cursorSource%22%3A%22live%22%7D%5D",
+                "Invalid conversation stream subscriptions",
+                Some("streams"),
+            ),
+            (
+                "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%7D%2C%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A2%7D%5D",
+                "Each conversation may be streamed once per response",
+                Some("streams"),
+            ),
+            (
+                "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%7D%5D&diagnosticPayload=partial",
+                "Invalid conversation diagnostic payload",
+                Some("diagnosticPayload"),
+            ),
+            (
+                "streamClientId=page-a&streams=%5B%7B%22conversationId%22%3A%22a%22%2C%22streamGeneration%22%3A1%7D%5D&providerReplayPayload=partial",
+                "Invalid conversation provider replay payload",
+                Some("providerReplayPayload"),
+            ),
+        ];
+
+        let sse = ConversationSse::new(Arc::new(EmptySyncStore));
+        let principal = AuthContext {
+            key_id: "key-sse".to_owned(),
+            name: "SSE Test".to_owned(),
+            scopes: BTreeSet::from(["chat".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: "acct-sse".to_owned(),
+            tenant_id: None,
+        };
+
+        for (query, expected_message, expected_field) in cases {
+            let fault = parse_multiplexed_request(Some(query))
+                .expect_err(&format!("expected ClientFault for query: {query}"));
+            assert_eq!(
+                fault,
+                ClientFault::new(expected_message, expected_field),
+                "unexpected ClientFault for query: {query}"
+            );
+
+            let response = sse
+                .handle_multiplexed(Some(query), Some(&principal), "req-mux-400")
+                .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 Bad Request for query: {query}"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/json; charset=utf-8")
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).expect("json error body");
+            let mut expected_body = json!({
+                "ok": false,
+                "error": expected_message,
+                "request_id": "req-mux-400",
+            });
+            if let Some(field) = expected_field {
+                expected_body["field"] = json!(field);
+            }
+            assert_eq!(
+                body, expected_body,
+                "unexpected 400 body for query: {query}"
             );
         }
+
+        // Single-stream bad cursor returns HTTP 400 with exact error detail.
+        let single_bad_cursor = sse
+            .handle_single(
+                "conv-1",
+                &HeaderMap::new(),
+                Some("after=not-a-valid-cursor"),
+                Some(&principal),
+                "req-single-cursor-400",
+            )
+            .await;
+        assert_eq!(single_bad_cursor.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            single_bad_cursor
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let single_bytes = single_bad_cursor
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&single_bytes).unwrap(),
+            json!({
+                "ok": false,
+                "error": "Invalid conversation sync cursor",
+                "request_id": "req-single-cursor-400",
+            })
+        );
+
+        // Multiplexed stream with malformed cursor emits a 400 invalid_cursor stream.closed frame.
+        let mux_bad_cursor_raw =
+            r#"[{"conversationId":"conv-1","streamGeneration":1,"after":"not-a-valid-cursor"}]"#;
+        let mux_bad_cursor_query = format!(
+            "streamClientId=page-a&streams={}",
+            url::form_urlencoded::byte_serialize(mux_bad_cursor_raw.as_bytes()).collect::<String>()
+        );
+        let mux_resp = sse
+            .handle_multiplexed(Some(&mux_bad_cursor_query), Some(&principal), "req-mux-cur")
+            .await;
+        assert_eq!(mux_resp.status(), StatusCode::OK);
+        let mux_bytes = mux_resp.into_body().collect().await.unwrap().to_bytes();
+        let mux_text = std::str::from_utf8(&mux_bytes).expect("utf-8 sse frames");
+        assert!(
+            mux_text.contains("event: stream.closed\n"),
+            "expected stream.closed event: {mux_text}"
+        );
+        let data_lines: Vec<&str> = mux_text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .collect();
+        assert_eq!(
+            data_lines.len(),
+            2,
+            "expected index + JSON lines: {mux_text}"
+        );
+        assert_eq!(data_lines[0], "0");
+        let closed_payload: Value = serde_json::from_str(data_lines[1]).expect("json frame data");
+        assert_eq!(
+            closed_payload,
+            json!({
+                "contract": "tofu.conversation-sync.stream-closed/v1",
+                "type": "stream.closed",
+                "conversationId": "conv-1",
+                "status": 400,
+                "code": "invalid_cursor",
+            })
+        );
     }
 
     #[test]

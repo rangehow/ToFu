@@ -55,6 +55,16 @@ export function createMotionEndpoints(ports: EndpointPorts) {
       ),
     cinemaSlidesPatch: (body: JsonObject) =>
       post('/api/v4/motion/cinema/slides/patch', body),
+    cinemaSlidesToVideo: (body: JsonObject) =>
+      post('/api/v4/motion/cinema/slides/to-video', body, { timeout: 0 }),
+    cinemaVideoSubtitles: (convId: string, filePath: string) =>
+      request('/api/v4/motion/cinema/video/subtitles', {
+        method: 'GET',
+        query: { conv_id: convId, path: filePath },
+        onError: 'null',
+      }),
+    cinemaVideoSubtitlesSave: (body: JsonObject) =>
+      post('/api/v4/motion/cinema/video/subtitles', body, { timeout: 0 }),
   };
   return motion;
 }

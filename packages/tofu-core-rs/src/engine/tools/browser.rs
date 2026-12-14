@@ -19,12 +19,12 @@ use tofu_browser::network_evidence::{redact_json, redact_text, redact_url_str};
 use tofu_browser::pdf_print::{managed_chromium, pdf_print};
 use tofu_storage_client::StorageV2Client;
 
-use super::fs_ops::resolve_confined_path;
-use super::web::{self, WebToolConfig};
 use super::super::{
     cancel::CancelToken,
     types::{MessageImage, ToolRun},
 };
+use super::fs_ops::resolve_confined_path;
+use super::web::{self, WebToolConfig};
 
 #[derive(Clone)]
 pub struct BrowserTools {
@@ -316,7 +316,9 @@ fn collect_close_tab_ids(args: &Value) -> Result<Vec<u64>, CommandError> {
     }
     if let Some(arr) = args.get("tab_ids").filter(|v| !v.is_null()) {
         let Some(items) = arr.as_array() else {
-            return Err(refusal("tab_ids must be an array of positive Chrome tab IDs."));
+            return Err(refusal(
+                "tab_ids must be an array of positive Chrome tab IDs.",
+            ));
         };
         for item in items {
             let tid = id(item)?
@@ -435,11 +437,16 @@ pub(crate) fn run_browser_preview_page(
             .unwrap_or("")
             .to_ascii_lowercase();
         if !matches!(ext.as_str(), "html" | "htm") {
-            return refuse("browser_preview_page 'path' must point to a .html or .htm file.".into());
+            return refuse(
+                "browser_preview_page 'path' must point to a .html or .htm file.".into(),
+            );
         }
         if !resolved.is_file() {
             return ToolRun::Finished {
-                output: format!("browser_preview_page file not found: {}", resolved.display()),
+                output: format!(
+                    "browser_preview_page file not found: {}",
+                    resolved.display()
+                ),
                 is_error: true,
             };
         }
@@ -514,18 +521,17 @@ pub(crate) fn run_browser_preview_page(
     match printer.capture_slide(&chromium, html, width, height) {
         Ok(capture) => {
             let data_url = format!("data:image/png;base64,{}", capture.png_base64);
-            let (visually_staged, bytes) =
-                if let Some((img, _mime, len)) =
-                    super::media_inspect::decode_data_url_image(&data_url, "png")
-                {
-                    stage_image(
-                        format!("browser_preview_page({source_label}) {width}x{height}"),
-                        img,
-                    );
-                    (true, len)
-                } else {
-                    (false, 0)
-                };
+            let (visually_staged, bytes) = if let Some((img, _mime, len)) =
+                super::media_inspect::decode_data_url_image(&data_url, "png")
+            {
+                stage_image(
+                    format!("browser_preview_page({source_label}) {width}x{height}"),
+                    img,
+                );
+                (true, len)
+            } else {
+                (false, 0)
+            };
             ToolRun::Finished {
                 output: json!({
                     "ok": true,
@@ -562,7 +568,8 @@ pub(crate) fn run_browser_site(
     cancel: &CancelToken,
 ) -> ToolRun {
     let refuse = |reason: String| ToolRun::RefusedBeforeEntry { reason };
-    if let Err(err) = plan_tool_access_precheck("browser_site", Some(args), &owner.to_string(), "", "")
+    if let Err(err) =
+        plan_tool_access_precheck("browser_site", Some(args), &owner.to_string(), "", "")
     {
         return refuse(err.message);
     }
@@ -598,10 +605,7 @@ pub(crate) fn run_browser_site(
     }
     let Some(spec) = find_site_spec(site_name) else {
         let catalog = site_catalog();
-        let available: Vec<&str> = catalog
-            .iter()
-            .filter_map(|s| s["site"].as_str())
-            .collect();
+        let available: Vec<&str> = catalog.iter().filter_map(|s| s["site"].as_str()).collect();
         return ToolRun::Finished {
             output: format!(
                 "unknown browser_site '{site_name}'; available sites: {}",
@@ -635,7 +639,9 @@ pub(crate) fn run_browser_site(
                         "operation": op,
                         "now_ms": now_ms,
                     });
-                    if let Ok(obs) = client.query("browser.site_observation.get", q.as_object(), None, None) {
+                    if let Ok(obs) =
+                        client.query("browser.site_observation.get", q.as_object(), None, None)
+                    {
                         if !obs.is_null() {
                             observations.insert(op.to_owned(), obs);
                         }
@@ -717,12 +723,18 @@ pub(crate) fn run_browser_site(
         read_urls: vec![origin.to_owned()],
         write_url: None,
     };
-    match bt.command(&device, "site_capability", "read", wire_params, access, cancel) {
+    match bt.command(
+        &device,
+        "site_capability",
+        "read",
+        wire_params,
+        access,
+        cancel,
+    ) {
         Ok(result) => {
-            if let (Some(client), Some(obs)) = (
-                storage,
-                result.get("observation").filter(|v| v.is_object()),
-            ) {
+            if let (Some(client), Some(obs)) =
+                (storage, result.get("observation").filter(|v| v.is_object()))
+            {
                 let rec_payload = json!({
                     "owner_user_id": owner,
                     "origin": origin,
@@ -838,7 +850,9 @@ pub(crate) fn run_browser_download_url_to_server(
             Err(_) => return refuse("Current tab has no HTTP(S) URL.".into()),
         };
         if !bt.bridge.read_allowed(owner, &page_url) {
-            return refuse("access_denied: browser read access is denied for the target tab.".into());
+            return refuse(
+                "access_denied: browser read access is denied for the target tab.".into(),
+            );
         }
         let lookup_res = match bt.command(
             &device,
@@ -885,11 +899,9 @@ pub(crate) fn run_browser_download_url_to_server(
     if let Some(settings_path) = web_config.fetch_quality_settings.as_ref() {
         if let Ok(src) = std::fs::read_to_string(settings_path) {
             if let Ok(parsed) = tofu_search_native::json_lite::parse(&src) {
-                let skips = tofu_search_native::host_search::saved_fetch_skip_domains(
-                    parsed.get("search"),
-                );
-                if let Some(rule) = tofu_search_native::safety::blocked_url(&resolved_url, &skips)
-                {
+                let skips =
+                    tofu_search_native::host_search::saved_fetch_skip_domains(parsed.get("search"));
+                if let Some(rule) = tofu_search_native::safety::blocked_url(&resolved_url, &skips) {
                     return refuse(format!(
                         "browser_download_url_to_server refused URL matching blocked source rule '{rule}'"
                     ));
@@ -933,14 +945,15 @@ pub(crate) fn run_browser_download_url_to_server(
     let http_attempt = (|| -> Result<(u64, String), ServerDownloadErr> {
         let mut file = std::fs::File::create(&tmp_path)
             .map_err(|e| ServerDownloadErr::Failed(e.to_string()))?;
-        let (_, written) =
-            web::download_to(web_config, &resolved_url, &mut file, cancel).map_err(|e| match e {
+        let (_, written) = web::download_to(web_config, &resolved_url, &mut file, cancel).map_err(
+            |e| match e {
                 web::HttpFetchError::Cancelled => ServerDownloadErr::Cancelled,
                 other => ServerDownloadErr::Failed(other.to_string()),
-            })?;
+            },
+        )?;
         drop(file);
-        let mut reader = std::fs::File::open(&tmp_path)
-            .map_err(|e| ServerDownloadErr::Failed(e.to_string()))?;
+        let mut reader =
+            std::fs::File::open(&tmp_path).map_err(|e| ServerDownloadErr::Failed(e.to_string()))?;
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 32 * 1024];
         loop {
@@ -959,24 +972,22 @@ pub(crate) fn run_browser_download_url_to_server(
     })();
 
     match http_attempt {
-        Ok((bytes, sha256)) => {
-            return ToolRun::Finished {
-                output: json!({
-                    "ok": true,
-                    "location": "server_staging",
-                    "path": staged_path.to_string_lossy(),
-                    "bytes": bytes,
-                    "sha256": sha256,
-                    "transport": "server_http",
-                    "url": redact_url_str(&resolved_url),
-                })
-                .to_string(),
-                is_error: false,
-            };
-        }
+        Ok((bytes, sha256)) => ToolRun::Finished {
+            output: json!({
+                "ok": true,
+                "location": "server_staging",
+                "path": staged_path.to_string_lossy(),
+                "bytes": bytes,
+                "sha256": sha256,
+                "transport": "server_http",
+                "url": redact_url_str(&resolved_url),
+            })
+            .to_string(),
+            is_error: false,
+        },
         Err(ServerDownloadErr::Cancelled) => {
             let _ = std::fs::remove_file(&tmp_path);
-            return ToolRun::Cancelled { entered: true };
+            ToolRun::Cancelled { entered: true }
         }
         Err(ServerDownloadErr::Failed(server_err)) => {
             let _ = std::fs::remove_file(&tmp_path);
@@ -1556,7 +1567,11 @@ impl BrowserTools {
         if name == "browser_get_cookies" {
             let mut params = Map::new();
             let mut read_urls = Vec::new();
-            if args.get("url").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+            if args
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
                 let valid = http_url(&args["url"])?;
                 if !self.bridge.read_allowed(owner, valid) {
                     return Err(refusal("Browser read access denied for cookie URL."));
@@ -1615,10 +1630,7 @@ impl BrowserTools {
         }
 
         if name == "browser_get_history" {
-            let query = args
-                .get("query")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let query = args.get("query").and_then(Value::as_str).unwrap_or("");
             let max_results = args
                 .get("max_results")
                 .and_then(Value::as_u64)
@@ -1641,8 +1653,7 @@ impl BrowserTools {
             let filtered: Vec<Value> = raw_rows
                 .into_iter()
                 .filter(|row| {
-                    http_url(&row["url"])
-                        .is_ok_and(|u| self.bridge.read_allowed(owner, u))
+                    http_url(&row["url"]).is_ok_and(|u| self.bridge.read_allowed(owner, u))
                 })
                 .map(|row| redact_json(&row, 2_000))
                 .collect();
@@ -1723,9 +1734,7 @@ impl BrowserTools {
             }
             for &tid in &targets {
                 if !tabs.iter().any(|row| {
-                    row["id"] == json!(tid)
-                        && row["automation"] == true
-                        && row["isClient"] != true
+                    row["id"] == json!(tid) && row["automation"] == true && row["isClient"] != true
                 }) {
                     return Err(refusal("Only automation tabs may be closed by this tool."));
                 }

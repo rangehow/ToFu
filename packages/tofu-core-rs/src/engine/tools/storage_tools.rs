@@ -3334,7 +3334,8 @@ pub fn tool_update_search_settings(
             .iter()
             .any(|existing| tofu_search_native::safety::same_blocklist_entry(existing, entry))
         {
-            applied.push(json!({"op": "block_domain", "value": entry, "status": "already_blocked"}));
+            applied
+                .push(json!({"op": "block_domain", "value": entry, "status": "already_blocked"}));
         } else {
             domains.push(entry.to_owned());
             changed = true;
@@ -3354,7 +3355,8 @@ pub fn tool_update_search_settings(
             });
             if domains.len() < before {
                 changed = true;
-                applied.push(json!({"op": "unblock_domain", "value": entry, "status": "unblocked"}));
+                applied
+                    .push(json!({"op": "unblock_domain", "value": entry, "status": "unblocked"}));
             } else {
                 rejected.push(json!({
                     "op": "unblock_domain",
@@ -3383,12 +3385,10 @@ pub fn tool_update_search_settings(
             put_payload["expected_version"] = json!(ver);
         }
         let cmd_id = ctx.cmd_id("search-settings-put");
-        if let Err(err) = ctx.client.command(
-            "record.put",
-            put_payload.as_object(),
-            Some(&cmd_id),
-            None,
-        ) {
+        if let Err(err) =
+            ctx.client
+                .command("record.put", put_payload.as_object(), Some(&cmd_id), None)
+        {
             return storage_err_run("update_search_settings.put", err);
         }
 
@@ -3452,10 +3452,7 @@ pub fn persist_knowledge_document_upsert(
     let kind = prepared["kind"].as_str().unwrap_or("text");
     let size_bytes = prepared["size_bytes"].as_u64().unwrap_or(0);
     let text_chars = prepared["text_chars"].as_u64().unwrap_or(0);
-    let raw_chunks = prepared["chunks"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let raw_chunks = prepared["chunks"].as_array().cloned().unwrap_or_default();
     let mut storage_chunks = Vec::with_capacity(raw_chunks.len());
     for (idx, chunk) in raw_chunks.iter().enumerate() {
         let content = chunk
@@ -3504,6 +3501,10 @@ pub fn persist_knowledge_document_upsert(
         }
     });
     let cmd_id = ctx.cmd_id("knowledge-upsert");
-    ctx.client
-        .command("knowledge.document.create", payload.as_object(), Some(&cmd_id), None)
+    ctx.client.command(
+        "knowledge.document.create",
+        payload.as_object(),
+        Some(&cmd_id),
+        None,
+    )
 }

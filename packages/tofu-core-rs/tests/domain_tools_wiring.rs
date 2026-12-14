@@ -52,10 +52,7 @@ fn unique_dir(tag: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "tofu-w2b-{tag}-{}-{n}-{ts}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("tofu-w2b-{tag}-{}-{n}-{ts}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -263,10 +260,26 @@ fn registry_surface_and_role_policies_cover_every_newly_wired_tool() {
 
     let expected_routes: &[(&str, ToolRoute, EffectClass)] = &[
         // Motion Video (5 new)
-        ("motion_video_render", ToolRoute::Native, EffectClass::Mutating),
-        ("motion_video_probe", ToolRoute::Native, EffectClass::ReadOnly),
-        ("motion_video_concat", ToolRoute::Native, EffectClass::Mutating),
-        ("motion_video_narrate", ToolRoute::Native, EffectClass::Mutating),
+        (
+            "motion_video_render",
+            ToolRoute::Native,
+            EffectClass::Mutating,
+        ),
+        (
+            "motion_video_probe",
+            ToolRoute::Native,
+            EffectClass::ReadOnly,
+        ),
+        (
+            "motion_video_concat",
+            ToolRoute::Native,
+            EffectClass::Mutating,
+        ),
+        (
+            "motion_video_narrate",
+            ToolRoute::Native,
+            EffectClass::Mutating,
+        ),
         ("motion_video_mux", ToolRoute::Native, EffectClass::Mutating),
         // Slide & Video conversational edits (6)
         (
@@ -392,13 +405,37 @@ fn registry_surface_and_role_policies_cover_every_newly_wired_tool() {
             EffectClass::ReadOnly,
         ),
         // Browser tools (9)
-        ("browser_close_tab", ToolRoute::Browser, EffectClass::Mutating),
+        (
+            "browser_close_tab",
+            ToolRoute::Browser,
+            EffectClass::Mutating,
+        ),
         ("browser_check", ToolRoute::Browser, EffectClass::Mutating),
-        ("browser_devtools", ToolRoute::Browser, EffectClass::Mutating),
-        ("browser_get_cookies", ToolRoute::Browser, EffectClass::ReadOnly),
-        ("browser_get_history", ToolRoute::Browser, EffectClass::ReadOnly),
-        ("browser_preview_page", ToolRoute::Browser, EffectClass::ReadOnly),
-        ("browser_research_page", ToolRoute::Browser, EffectClass::ReadOnly),
+        (
+            "browser_devtools",
+            ToolRoute::Browser,
+            EffectClass::Mutating,
+        ),
+        (
+            "browser_get_cookies",
+            ToolRoute::Browser,
+            EffectClass::ReadOnly,
+        ),
+        (
+            "browser_get_history",
+            ToolRoute::Browser,
+            EffectClass::ReadOnly,
+        ),
+        (
+            "browser_preview_page",
+            ToolRoute::Browser,
+            EffectClass::ReadOnly,
+        ),
+        (
+            "browser_research_page",
+            ToolRoute::Browser,
+            EffectClass::ReadOnly,
+        ),
         ("browser_site", ToolRoute::Browser, EffectClass::Mutating),
         (
             "browser_download_url_to_server",
@@ -406,12 +443,24 @@ fn registry_surface_and_role_policies_cover_every_newly_wired_tool() {
             EffectClass::Mutating,
         ),
         // Integration + settings
-        ("integration_submit", ToolRoute::Native, EffectClass::Mutating),
-        ("update_search_settings", ToolRoute::Storage, EffectClass::Mutating),
+        (
+            "integration_submit",
+            ToolRoute::Native,
+            EffectClass::Mutating,
+        ),
+        (
+            "update_search_settings",
+            ToolRoute::Storage,
+            EffectClass::Mutating,
+        ),
     ];
 
     for (name, route, effect) in expected_routes {
-        assert_eq!(route_for_tool(name).as_ref(), Some(route), "route for {name}");
+        assert_eq!(
+            route_for_tool(name).as_ref(),
+            Some(route),
+            "route for {name}"
+        );
         assert_eq!(effect_class_for_tool(name), *effect, "effect for {name}");
         if *name != "paper_cite_audit" {
             assert!(
@@ -466,7 +515,10 @@ fn registry_surface_and_role_policies_cover_every_newly_wired_tool() {
         "motion_video_probe",
         "browser_preview_page",
     ] {
-        assert!(lead_read_names.contains(lead_tool), "Lead missing {lead_tool}");
+        assert!(
+            lead_read_names.contains(lead_tool),
+            "Lead missing {lead_tool}"
+        );
         assert!(!is_direct_execution_tool(lead_tool));
     }
     for mutating in [
@@ -572,7 +624,9 @@ Second scene shows measured latency gains.
         "storyboard escape",
     );
     assert!(
-        esc_err.contains("escape") || esc_err.contains("outside") || esc_err.contains("confinement"),
+        esc_err.contains("escape")
+            || esc_err.contains("outside")
+            || esc_err.contains("confinement"),
         "unexpected error: {esc_err}"
     );
 
@@ -908,7 +962,9 @@ fn slides_and_video_conversational_edit_tools_execute_real_revisions_and_reverts
         "edit_video invalid subtitle scale",
     );
     assert!(
-        bad_sub.contains("font_scale") || bad_sub.contains("subtitle") || bad_sub.contains("invalid"),
+        bad_sub.contains("font_scale")
+            || bad_sub.contains("subtitle")
+            || bad_sub.contains("invalid"),
         "expected subtitle validation error, got: {bad_sub}"
     );
 
@@ -938,7 +994,10 @@ fn slides_and_video_conversational_edit_tools_execute_real_revisions_and_reverts
         "edit_video foreign owner",
     );
     assert!(
-        foreign_err.contains("not found") || foreign_err.contains("owner") || foreign_err.contains("permission") || foreign_err.contains("denied"),
+        foreign_err.contains("not found")
+            || foreign_err.contains("owner")
+            || foreign_err.contains("permission")
+            || foreign_err.contains("denied"),
         "expected owner refusal, got: {foreign_err}"
     );
 
@@ -963,7 +1022,10 @@ fn paper_tools_full_suite_executes_real_tofu_paper_logic_and_confinement() {
     );
     assert_eq!(scaff["ok"], true);
     assert_eq!(scaff["written"], false);
-    assert!(!ws.join("draft").exists(), "paper_scaffold must not write to disk");
+    assert!(
+        !ws.join("draft").exists(),
+        "paper_scaffold must not write to disk"
+    );
 
     // 2. paper_write writes project-confined sources & validates
     let tex_src = r#"\documentclass{article}
@@ -1235,11 +1297,8 @@ Everything is reproducible.
         ),
         ("refs.bib", b"@misc{a, title={A}}\n"),
     ]);
-    let (arxiv_base, arxiv_srv) = spawn_one_shot_http_server(vec![(
-        200,
-        "application/gzip",
-        good_tar_gz,
-    )]);
+    let (arxiv_base, arxiv_srv) =
+        spawn_one_shot_http_server(vec![(200, "application/gzip", good_tar_gz)]);
     let imported = expect_json_ok(
         call_port(
             &port,
@@ -1278,7 +1337,9 @@ Everything is reproducible.
         "paper_import_arxiv traversal",
     );
     assert!(
-        evil_err.contains("archive_unsafe") || evil_err.contains("..") || evil_err.contains("escape"),
+        evil_err.contains("archive_unsafe")
+            || evil_err.contains("..")
+            || evil_err.contains("escape"),
         "{evil_err}"
     );
     assert!(!ws.join("evil.tex").exists());
@@ -1297,7 +1358,10 @@ Everything is reproducible.
         .as_str()
         .unwrap()
         .contains("Peer-review dossier"));
-    assert!(dossier["dossier"].as_str().unwrap().contains("reproducibility"));
+    assert!(dossier["dossier"]
+        .as_str()
+        .unwrap()
+        .contains("reproducibility"));
 
     // 12. paper_build refuses cleanly when storage/Overleaf binding missing
     let pb_err = expect_error_text(
@@ -1449,7 +1513,10 @@ fn browser_tools_wire_close_tab_alias_access_grants_redaction_site_and_download(
         call_port(&port, "browser_close_tab", json!({"tab_id": 99})),
         "browser_close_tab non-automation",
     );
-    assert!(refuse_user_tab.contains("Only automation tabs"), "{refuse_user_tab}");
+    assert!(
+        refuse_user_tab.contains("Only automation tabs"),
+        "{refuse_user_tab}"
+    );
 
     // 2. browser_check sends page_check with write grant and normalizes snake_case -> camelCase
     let chk = expect_json_ok(
@@ -1543,7 +1610,10 @@ fn browser_tools_wire_close_tab_alias_access_grants_redaction_site_and_download(
     assert!(res_denied.contains("denied"), "{res_denied}");
 
     // 7. browser_site: discover -> inspect (with storage) -> execute -> out-of-scope refusal!
-    let site_disc = expect_json_ok(call_port(&port, "browser_site", json!({})), "browser_site discover");
+    let site_disc = expect_json_ok(
+        call_port(&port, "browser_site", json!({})),
+        "browser_site discover",
+    );
     assert_eq!(site_disc["mode"], "discover");
     assert!(site_disc["sites"].as_array().unwrap().len() >= 5);
 
@@ -1734,7 +1804,8 @@ fn produce_report_integration_submit_search_settings_and_upgraded_domain_cli_ops
         json!(["spam.example:8443/ads"])
     );
     // Verify hot-reloaded settings file on disk!
-    let on_disk: Value = serde_json::from_str(&fs::read_to_string(&settings_file).unwrap()).unwrap();
+    let on_disk: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_file).unwrap()).unwrap();
     assert_eq!(
         on_disk["search"]["fetch_skip_domains"],
         json!(["spam.example:8443/ads"])
@@ -1793,7 +1864,10 @@ fn produce_report_integration_submit_search_settings_and_upgraded_domain_cli_ops
         call_port(&port, "knowledge_upsert", json!({"content": "   "})),
         "knowledge_upsert empty",
     );
-    assert!(empty_kb_err.contains("KnowledgeStudioError"), "{empty_kb_err}");
+    assert!(
+        empty_kb_err.contains("KnowledgeStudioError"),
+        "{empty_kb_err}"
+    );
 
     // 4. skills_manage validates SKILL.md frontmatter, seals package, and installs atomically
     let src_skill = ws.join("src_skill");
@@ -1844,7 +1918,11 @@ fn produce_report_integration_submit_search_settings_and_upgraded_domain_cli_ops
         ]
     });
     let o_plan = expect_json_ok(
-        call_port(&port, "orchestration_plan", json!({"definition": valid_flow})),
+        call_port(
+            &port,
+            "orchestration_plan",
+            json!({"definition": valid_flow}),
+        ),
         "orchestration_plan valid",
     );
     assert_eq!(o_plan["ok"], true);
@@ -1852,7 +1930,11 @@ fn produce_report_integration_submit_search_settings_and_upgraded_domain_cli_ops
     assert!(o_plan["plan"].is_object());
 
     let o_run = expect_json_ok(
-        call_port(&port, "orchestration_run", json!({"definition": valid_flow})),
+        call_port(
+            &port,
+            "orchestration_run",
+            json!({"definition": valid_flow}),
+        ),
         "orchestration_run valid",
     );
     assert_eq!(o_run["ok"], true);
@@ -1860,7 +1942,11 @@ fn produce_report_integration_submit_search_settings_and_upgraded_domain_cli_ops
     assert!(o_run["adapter_state"].is_object());
 
     let invalid_orch = expect_error_text(
-        call_port(&port, "orchestration_plan", json!({"nodes": [], "edges": []})),
+        call_port(
+            &port,
+            "orchestration_plan",
+            json!({"nodes": [], "edges": []}),
+        ),
         "orchestration_plan invalid",
     );
     assert!(

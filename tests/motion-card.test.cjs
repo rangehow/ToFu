@@ -386,4 +386,55 @@ test('unified slides and report cards render download links, QA status, revision
   assert.match(siDom.window.document.body.textContent, /无音轨/);
   assert.match(siDom.window.document.body.textContent, /添加旁白配音与闪避配乐/);
   siDom.window.close();
+
+  // 10. slides_to_video renders inline video + subtitles, contact sheet, LUFS/TrueType/zero-cost pills & incremental cache stats
+  const narrDeckHtml = renderDeliv('slides_to_video', {
+    ok: true,
+    slide_count: 6,
+    duration_s: 28.4,
+    tts_backend: 'local_espeak',
+    budget_mode: 'zero_cost_local',
+    typography_engine: 'chromium_truetype_vector',
+    mp4_path: 'slides/q4_narrated.mp4',
+    subtitle_vtt_path: 'slides/q4_narrated.vtt',
+    subtitle_srt_path: 'slides/q4_narrated.srt',
+    contact_sheet: 'slides/q4_narrated.contact_sheet.jpg',
+    cache: { frame_hits: 6, audio_hits: 5 },
+    av_qa: { ok: true, has_audio: true, audio_codec: 'aac', audio_sample_rate: 48000, sync_delta_s: 0.012 },
+    audio_qa: { ok: true, integrated_lufs: -14.1, is_silent: false, ducked_buses: ['bgm<-voice(-10.0dB)'] },
+  });
+  const ndDom = new JSDOM(narrDeckHtml);
+  const ndVideoBtn = ndDom.window.document.querySelector('[data-cinema-action="zoom-video"]');
+  assert.ok(ndVideoBtn);
+  assert.equal(ndVideoBtn.dataset.videoPath, 'slides/q4_narrated.mp4');
+  assert.ok(ndDom.window.document.querySelector('a[download="q4_narrated.srt"]'));
+  assert.ok(ndDom.window.document.querySelector('img[data-cinema-action="zoom"]'));
+  assert.match(ndDom.window.document.body.textContent, /-14\.1 LUFS/);
+  assert.match(ndDom.window.document.body.textContent, /TrueType 矢量字幕/);
+  assert.match(ndDom.window.document.body.textContent, /零成本本地/);
+  assert.match(ndDom.window.document.body.textContent, /frames 6\/6 · audio 5\/6/);
+  ndDom.window.close();
+
+  // 11. slides_qa renders deck contact sheet zoom & revert_slides renders restored PPTX deliverable card
+  const qaSheetHtml = renderDeliv('slides_qa', {
+    ok: true,
+    out_path: 'slides/q4.pptx',
+    editable: true,
+    contact_sheet: 'slides/q4.contact_sheet.jpg',
+    pptx_qa: { ok: true, slide_count: 6, issues: [] },
+  });
+  const qsDom = new JSDOM(qaSheetHtml);
+  assert.match(qsDom.window.document.querySelector('img[data-cinema-action="zoom"]').getAttribute('src'), /contact_sheet\.jpg/);
+  qsDom.window.close();
+
+  const revHtml = renderDeliv('revert_slides', {
+    ok: true,
+    version: 3,
+    out_path: 'slides/q4.pptx',
+    slide_count: 6,
+  });
+  const rvDom = new JSDOM(revHtml);
+  assert.ok(rvDom.window.document.querySelector('[data-cinema-action="open-slide-studio"]'));
+  assert.match(rvDom.window.document.body.textContent, /v3/);
+  rvDom.window.close();
 });

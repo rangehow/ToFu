@@ -49,6 +49,7 @@ pub mod media_studio_tools;
 pub mod os_sandbox;
 pub(crate) mod paper_build;
 mod paper_domain;
+pub mod paper_studio;
 #[cfg(unix)]
 pub(crate) mod project_files;
 pub mod ptc_runtime;
@@ -1848,6 +1849,32 @@ impl ProductionToolPort {
                         },
                     }
                 }
+                "slides_to_video" => {
+                    let deliverable_ws = self.deliverable_workspace();
+                    let fallback_roots = self.approval_fallback_roots();
+                    match media_studio_tools::run_slides_to_video_with_context(
+                        &deliverable_ws,
+                        self.owner_user_id,
+                        self.session_role,
+                        &fallback_roots,
+                        args,
+                        self.media_provider.as_deref(),
+                    ) {
+                        Ok((output, staged)) => {
+                            if let Some((caption, img)) = staged {
+                                self.stage_tool_image(caption, img);
+                            }
+                            ToolRun::Finished {
+                                output,
+                                is_error: false,
+                            }
+                        }
+                        Err(output) => ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        },
+                    }
+                }
                 "generate_image"
                 | "generate_video"
                 | "generate_audio_stem"
@@ -1944,6 +1971,34 @@ impl ProductionToolPort {
                     }
                 }
                 "paper_build" => self.run_paper_build(call, args, cancel),
+                "paper_frame"
+                | "paper_figure"
+                | "paper_table"
+                | "paper_algorithm"
+                | "paper_compile"
+                | "paper_audit" => {
+                    let deliverable_ws = self.deliverable_workspace();
+                    match paper_studio::run_paper_studio_tool(
+                        &deliverable_ws,
+                        self.owner_user_id,
+                        &call.name,
+                        args,
+                    ) {
+                        Ok((output, staged)) => {
+                            if let Some((caption, img)) = staged {
+                                self.stage_tool_image(caption, img);
+                            }
+                            ToolRun::Finished {
+                                output,
+                                is_error: false,
+                            }
+                        }
+                        Err(output) => ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        },
+                    }
+                }
                 "read_file" | "read_files" => {
                     if args["bind_sources"] == true {
                         return ToolRun::RefusedBeforeEntry {
@@ -3075,6 +3130,74 @@ impl ProductionToolPort {
                     }
                     return run;
                 }
+                if domain == DomainKind::MediaStudio {
+                    if let ToolRun::Finished {
+                        output,
+                        is_error: false,
+                    } = run
+                    {
+                        if let Ok(mut parsed) = serde_json::from_str::<Value>(&output) {
+                            let default_attach = matches!(
+                                resolved_op,
+                                "slides_render"
+                                    | "slides_create"
+                                    | "produce_slides"
+                                    | "slides_qa"
+                                    | "slides_inspect"
+                            );
+                            let want_sheet = args
+                                .get("attach_sheet")
+                                .or_else(|| args.get("render_contact_sheet"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(default_attach);
+                            if want_sheet {
+                                let pptx_opt = parsed
+                                    .get("pptx_path")
+                                    .or_else(|| parsed.get("out_path"))
+                                    .or_else(|| parsed.get("path"))
+                                    .or_else(|| args.get("pptx_path"))
+                                    .or_else(|| args.get("out_path"))
+                                    .or_else(|| args.get("path"))
+                                    .and_then(Value::as_str)
+                                    .map(|raw| {
+                                        let p = PathBuf::from(raw);
+                                        if p.is_absolute() {
+                                            p
+                                        } else {
+                                            self.workspace.join(p)
+                                        }
+                                    });
+                                if let Some(pptx_path) = pptx_opt {
+                                    if let Some((sheet_path, caption, img)) =
+                                        media_studio_tools::attach_deck_contact_sheet_if_possible(
+                                            &pptx_path, true,
+                                        )
+                                    {
+                                        if let Some(obj) = parsed.as_object_mut() {
+                                            obj.insert("contact_sheet".into(), json!(sheet_path));
+                                            obj.insert("sheet_path".into(), json!(sheet_path));
+                                            obj.insert(
+                                                "attached_sheet_for_vision".into(),
+                                                json!(true),
+                                            );
+                                        }
+                                        self.stage_tool_image(caption, img);
+                                    }
+                                }
+                            }
+                            let slimmed = media_studio_tools::slim_tool_receipt(parsed);
+                            return ToolRun::Finished {
+                                output: slimmed.to_string(),
+                                is_error: false,
+                            };
+                        }
+                        return ToolRun::Finished {
+                            output,
+                            is_error: false,
+                        };
+                    }
+                    return run;
+                }
                 run
             }
             ToolRoute::Retired { reason } => ToolRun::RefusedBeforeEntry {
@@ -3167,9 +3290,10 @@ impl ProductionToolPort {
         }
 
         // Record disclosed tools into per-task `_toolDisclosureState` and attach
-        // self-guiding workflow playbooks whenever cinema or slides tools are discovered.
+        // self-guiding workflow playbooks whenever cinema, slides, or paper tools are discovered.
         let mut disclosed_cinema = false;
         let mut disclosed_slides = false;
+        let mut disclosed_paper = false;
         if let Some(items) = res.get("items").and_then(Value::as_array) {
             if let Ok(mut guard) = self.disclosed_tools.lock() {
                 for item in items {
@@ -3178,14 +3302,18 @@ impl ProductionToolPort {
                         match surface::tool_namespace_for_name(name).as_str() {
                             "cinema" => disclosed_cinema = true,
                             "slides" => disclosed_slides = true,
+                            "paper" => disclosed_paper = true,
                             _ => {}
                         }
                     }
                 }
             }
         }
-        if disclosed_cinema || disclosed_slides {
+        if disclosed_cinema || disclosed_slides || disclosed_paper {
             let mut guides = Vec::new();
+            if disclosed_paper {
+                guides.push(surface::PAPER_WORKFLOW_GUIDE);
+            }
             if disclosed_cinema {
                 guides.push(surface::CINEMA_WORKFLOW_GUIDE);
             }

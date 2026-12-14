@@ -100,7 +100,7 @@ export function renderMotionCard(round: MotionRound, svg: string, badgeHtml: str
   const autoOpen = Boolean(
     cinemaMeta
     || deliverableMeta
-    || ((tn === "produce_slides" || tn === "patch_slides" || tn === "restyle_slides") && hasDirectDeliverableFile),
+    || ((tn === "produce_slides" || tn === "patch_slides" || tn === "restyle_slides" || tn === "revert_slides") && hasDirectDeliverableFile),
   );
   const openAttr = autoOpen ? " open" : "";
   return `<details class="ptool-convmeta-block ptool-motion-block${autoOpen ? " ptool-cinema-block" : ""}" data-rn="${escapeValue(String(round.roundNum))}"${openAttr}>

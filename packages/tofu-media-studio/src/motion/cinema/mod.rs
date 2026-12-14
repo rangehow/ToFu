@@ -23,8 +23,10 @@ pub mod cutlist;
 pub mod flow;
 pub mod forensics;
 pub mod image_ops;
+pub mod narrated_deck;
 pub mod retime;
 pub mod score;
+pub mod typography;
 pub mod vfx;
 
 #[cfg(test)]
@@ -73,6 +75,15 @@ pub fn resolve_binary(explicit: Option<&str>, env_var: &str, name: &str) -> Opti
             if cand.is_file() {
                 return Some(cand);
             }
+        }
+    }
+    if let Ok(data_dir) = std::env::var("TOFU_DATA_DIR") {
+        let cand = PathBuf::from(data_dir.trim())
+            .join("motion_video")
+            .join("bin")
+            .join(name);
+        if cand.is_file() {
+            return Some(cand);
         }
     }
     None
@@ -668,6 +679,17 @@ pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
                 &base_dir,
             )
             .map_err(|e| format!("cinema_mux_av failed: {e}"))
+        }
+
+        "slides_to_video" | "narrated_deck" => {
+            let ffmpeg = require_ffmpeg(payload)?;
+            let base_dir = payload
+                .get("base_dir")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let req = narrated_deck::NarratedDeckRequest::from_payload(payload, &base_dir)?;
+            narrated_deck::render_narrated_deck(&req, &ffmpeg, None, None)
         }
 
         "cinema_blender_render" | "blender_render" => {

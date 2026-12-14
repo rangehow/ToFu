@@ -213,7 +213,12 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
                 .unwrap();
             let status = created.status();
             let bytes = created.into_body().collect().await.unwrap().to_bytes();
-            assert!(status.is_success(), "{}", String::from_utf8_lossy(&bytes));
+            assert_eq!(
+                status,
+                StatusCode::CREATED,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
             let draft: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(
                 draft["data"]["preview"]["intent"]["endpoint"],
@@ -820,25 +825,25 @@ async fn request_stream(address: std::net::SocketAddr, url: &str) -> hyper::body
 }
 
 #[tokio::test]
-#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
+#[ignore = "real tofu-node binary certification; set TOFU_TEST_NATIVE_NODE_BINARY or build target/{debug,release}/tofu-node and run with --ignored"]
 async fn paired_nodes_download_a_public_file_through_the_stream() {
     exercise_download(false, false, false).await;
 }
 
 #[tokio::test]
-#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
+#[ignore = "real tofu-node binary certification; set TOFU_TEST_NATIVE_NODE_BINARY or build target/{debug,release}/tofu-node and run with --ignored"]
 async fn paired_nodes_and_home_can_read_an_exact_named_http_endpoint() {
     exercise_download(true, false, false).await;
 }
 
 #[tokio::test]
-#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
+#[ignore = "real tofu-node binary certification; set TOFU_TEST_NATIVE_NODE_BINARY or build target/{debug,release}/tofu-node and run with --ignored"]
 async fn one_owner_review_shares_a_site_through_a_delegated_node() {
     exercise_download(false, true, false).await;
 }
 
 #[tokio::test]
-#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
+#[ignore = "real tofu-node binary certification; set TOFU_TEST_NATIVE_NODE_BINARY or build target/{debug,release}/tofu-node and run with --ignored"]
 async fn approved_site_adopts_a_later_delegated_provider() {
     exercise_download(false, true, true).await;
 }
@@ -856,7 +861,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     use tokio::net::TcpListener;
     use tokio::process::Command;
 
-    let binary = std::env::var_os("TOFU_TEST_NATIVE_NODE_BINARY").unwrap();
+    let binary = super::native_workspace::resolve_native_node_binary();
     let directory = new_temp_dir("streamed-public-file");
     let site = "http://assets.example/";
     let public_file = "http://assets.example/data.bin";
@@ -2601,4 +2606,396 @@ async fn tool_round_reopens_the_same_record_and_refreshes_stale_reviews_explicit
         store.records.lock().unwrap()[&(CONFIG_NAMESPACE.into(), "1".into())].1,
         2
     );
+}
+
+/// Hermetic non-ignored protocol test exercising the named HTTP service
+/// discovery, review/confirm, `Accept: PROTOCOL_MEDIA_TYPE` + `STREAM_MEDIA_TYPE`
+/// streaming over `/api/desktop/public-page` + `/api/desktop/workspace-stream/{id}`,
+/// and immediate revocation using an in-process mock paired provider node.
+#[tokio::test]
+async fn hermetic_mock_node_streams_named_http_endpoint_and_revokes_cleanly() {
+    use super::{send_raw, serve, AuthGate, AuthMode, Config, FrontHost, HashMap, TestValidator};
+    use std::sync::atomic::AtomicBool;
+    use tofu_resource_fabric::{
+        network::{
+            http_service::{address as http_address, HttpService, FEATURE, PROTOCOL_MEDIA_TYPE},
+            public_page::PublicPageHead,
+        },
+        ServiceId,
+    };
+    use tokio::net::TcpListener;
+
+    let directory = new_temp_dir("hermetic-http-stream");
+    let id = ServiceId::parse("files").unwrap();
+    let endpoint = "http://127.0.0.1:18080/data.bin";
+    let service = HttpService::parse(&id, endpoint).unwrap();
+    let logical_url = http_address(&id);
+
+    let store = Wave7MockStore::new();
+    for (node, key) in [
+        ("file-provider", "provider-key"),
+        ("file-consumer", "consumer-key"),
+    ] {
+        store.records.lock().unwrap().insert(
+            ("desktop.node.v1".into(), format!("1:{node}")),
+            (
+                json!({"version":1,"owner":1,"nodeId":node,"state":"active","credentialId":key,"name":node}),
+                1,
+            ),
+        );
+    }
+    store.records.lock().unwrap().insert(
+        ("desktop.device_policy.v1".into(), "1".into()),
+        (
+            json!({
+                "version":1,"owner":1,"defaults":{"computer":null,"server":null,"browser":null},
+                "ceilings":{
+                    "file-provider":{"write":false,"exec":false,"gui":false,"egress":true,"codex_login":false}
+                }
+            }),
+            1,
+        ),
+    );
+    let principal = |key_id, scopes: &[&str]| {
+        let mut p = make_principal(1, key_id, scopes, false);
+        p.tenant_id = None;
+        p
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(directory.0.join("data"));
+    let host = FrontHost::new(Config {
+        listen: address,
+        static_root: directory.0.clone(),
+        index_file: directory.0.join("index.html"),
+    })
+    .unwrap()
+    .with_auth(Arc::new(AuthGate::with_policy(
+        Arc::new(TestValidator {
+            tokens: HashMap::from([
+                ("owner-token".into(), principal("owner", &["admin"])),
+                (
+                    "provider-token".into(),
+                    principal("provider-key", &["agents:bridge"]),
+                ),
+                (
+                    "consumer-token".into(),
+                    principal("consumer-key", &["agents:bridge"]),
+                ),
+            ]),
+        }),
+        AuthMode::MultiUser,
+        false,
+    )))
+    .with_native_routes(routes);
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let _ = serve(listener, host, stopped).await;
+    });
+
+    // 1. Mock provider publishes its named HTTP service offer via `/api/desktop/poll`.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let provider_headers = [
+        ("X-Bridge-Secret", "provider-token"),
+        ("Content-Type", "application/json"),
+    ];
+    let provider_agent = json!({
+        "agent_id": "file-provider",
+        "protocol_version": 3,
+        "execution_slots": 0,
+        "active_command_ids": [],
+        "protocol_features": {
+            "resource_manifest": 1,
+            (PublicWebScope::Page.feature()): 1,
+            (FEATURE): 1,
+            (STREAM_FEATURE): 1,
+        },
+        "capabilities": { "egress": true },
+        "manifest": {
+            "schema": "tofu.node-manifest/v1",
+            "node": {
+                "id": "file-provider",
+                "name": "file-provider",
+                "kind": "server",
+                "platform": "linux",
+                "architecture": "x86_64",
+                "boot_id": "http-boot-1",
+            },
+            "inventory": {
+                "generation": 1,
+                "discovery_state": "complete",
+                "discovery_source": "native",
+                "collected_at": now,
+                "ttl_seconds": 300,
+            },
+            "network": {
+                "exported_services": [{
+                    "service_id": "files",
+                    "target": service.target(),
+                    "protocol": "http",
+                    "bridge_kind": "service_relay",
+                }],
+                "reachability": [{
+                    "source_node_id": "file-provider",
+                    "target": service.target(),
+                    "access_kind": "native",
+                    "protocol": "http",
+                    "state": "reachable",
+                    "evidence_source": "probe",
+                    "observed_at": now,
+                    "ttl_seconds": 300,
+                    "revision": 1,
+                }]
+            }
+        }
+    });
+    let (status, _, first) = send_raw(
+        address,
+        "POST",
+        "/api/desktop/poll",
+        &provider_headers,
+        json!({"agent": provider_agent, "results": [], "streams": []})
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["manifest_resync_required"], false, "{first}");
+
+    let admin = [
+        ("Authorization", "Bearer owner-token"),
+        ("Content-Type", "application/json"),
+    ];
+    let peer_stream_headers = [
+        ("X-Bridge-Secret", "consumer-token"),
+        ("Content-Type", "application/json"),
+        ("Accept", STREAM_MEDIA_TYPE),
+    ];
+    let peer_proto_headers = [
+        ("X-Bridge-Secret", "consumer-token"),
+        ("Content-Type", "application/json"),
+        ("Accept", PROTOCOL_MEDIA_TYPE),
+    ];
+    let peer_body = json!({"node_id": "file-consumer", "url": logical_url}).to_string();
+
+    // 2. Before approval: catalog discovers the service without leaking endpoint,
+    //    private raw URL returns 400, named stream returns 404, protocol probe returns null.
+    let (status, _, catalog) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
+    assert_eq!(status, 200, "{catalog}");
+    assert_eq!(
+        catalog["data"]["resource_center"]["discovered"]["services"],
+        json!([{
+            "id": "files",
+            "address": logical_url,
+            "reviewable": true,
+            "providers": [{"node_id": "file-provider", "protocol": "http"}],
+        }])
+    );
+    assert!(catalog["data"]["resource_center"]["network_resources"].is_null());
+    let route_query = format!(
+        "/api/v4/resources/network-route?{}",
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("network", &logical_url)
+            .finish()
+    );
+    let (route_status, _, route_advice) = send_raw(address, "GET", &route_query, &admin, b"").await;
+    assert_eq!(route_status, 200, "{route_advice}");
+    assert_eq!(
+        route_advice["data"]["network"]["state"],
+        "approval_required"
+    );
+    assert!(!route_advice.to_string().contains(endpoint));
+    assert_eq!(
+        send_raw(
+            address,
+            "POST",
+            PEER_PAGE_PATH,
+            &peer_stream_headers,
+            json!({"node_id": "file-consumer", "url": endpoint})
+                .to_string()
+                .as_bytes(),
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        send_raw(
+            address,
+            "POST",
+            PEER_PAGE_PATH,
+            &peer_stream_headers,
+            peer_body.as_bytes(),
+        )
+        .await
+        .0,
+        404
+    );
+    let (status, _, proto) = send_raw(
+        address,
+        "POST",
+        PEER_PAGE_PATH,
+        &peer_proto_headers,
+        peer_body.as_bytes(),
+    )
+    .await;
+    assert_eq!((status, proto), (200, Value::Null));
+
+    // 3. Owner approves `share_named_service` for paired nodes.
+    let reviews = "/api/v4/resources/changes";
+    let (status, _, draft) = send_raw(
+        address,
+        "POST",
+        reviews,
+        &admin,
+        json!({"operation": "share_named_service", "service_id": "files", "paired_nodes": true})
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 201, "{draft}");
+    let confirm = format!(
+        "{reviews}/{}/confirm",
+        draft["data"]["id"].as_str().unwrap()
+    );
+    let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["data"]["state"], "applied");
+
+    // Protocol probe now reports `"http"`.
+    let (status, _, proto) = send_raw(
+        address,
+        "POST",
+        PEER_PAGE_PATH,
+        &peer_proto_headers,
+        peer_body.as_bytes(),
+    )
+    .await;
+    assert_eq!((status, proto), (200, json!("http")));
+
+    // 4. Spawn in-process mock provider serving `STREAM_COMMAND` via `/api/desktop/workspace-stream/{id}`.
+    let payload: Vec<u8> = (0..64 * 1024 + 13).map(|i| (i % 251) as u8).collect();
+    let head = PublicPageHead {
+        status: 200,
+        content_type: "application/octet-stream".into(),
+        location: None,
+        content_length: Some(payload.len() as u64),
+    };
+    let mut encoded = head.encode().unwrap();
+    encoded.extend_from_slice(&payload);
+
+    let stop_provider = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop_provider);
+    let worker_encoded = encoded.clone();
+    let expected_target = service.target().to_owned();
+    let provider_task = tokio::spawn(async move {
+        let mut steady = provider_agent;
+        steady.as_object_mut().unwrap().remove("manifest");
+        let mut results: Vec<Value> = Vec::new();
+        while !worker_stop.load(Ordering::Acquire) {
+            let batch_results = std::mem::take(&mut results);
+            let (status, _, reply) = send_raw(
+                address,
+                "POST",
+                "/api/desktop/poll",
+                &[
+                    ("X-Bridge-Secret", "provider-token"),
+                    ("Content-Type", "application/json"),
+                ],
+                json!({"agent": steady, "results": batch_results, "streams": []})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .await;
+            assert_eq!(status, 200, "{reply}");
+            let commands = reply["commands"].as_array().cloned().unwrap_or_default();
+            if commands.is_empty() {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            for cmd in commands {
+                assert_eq!(cmd["type"], STREAM_COMMAND);
+                assert_eq!(cmd["params"]["target"], FEATURE);
+                assert_eq!(cmd["params"]["url"], expected_target);
+                let cmd_id = cmd["id"].as_str().unwrap();
+                let upload_path = format!("/api/desktop/workspace-stream/{cmd_id}");
+                let (upload_status, _, _) = send_raw(
+                    address,
+                    "PUT",
+                    &upload_path,
+                    &[("X-Bridge-Secret", "provider-token")],
+                    &worker_encoded,
+                )
+                .await;
+                assert_eq!(upload_status, 204);
+                results.push(json!({"id": cmd_id, "error": null, "result": {"complete": true}}));
+            }
+        }
+    });
+
+    // Consumer requests the named HTTP stream over `/api/desktop/public-page`.
+    let stream_socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream_socket))
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = http::Request::post(PEER_PAGE_PATH)
+        .header("Host", "localhost")
+        .header("Accept", STREAM_MEDIA_TYPE)
+        .header("Content-Type", "application/json")
+        .header("X-Bridge-Secret", "consumer-token")
+        .body(http_body_util::Full::new(Bytes::from(peer_body.clone())))
+        .unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(10), sender.send_request(req))
+        .await
+        .expect("named HTTP stream timed out")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], STREAM_MEDIA_TYPE);
+    let received = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(received.as_ref(), encoded.as_slice());
+
+    // 5. Revoking the named HTTP service immediately closes peer access (404).
+    let (status, _, revoke_draft) = send_raw(
+        address,
+        "POST",
+        reviews,
+        &admin,
+        json!({"operation": "revoke_http_service", "service_id": "files"})
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 201, "{revoke_draft}");
+    let revoke_confirm = format!(
+        "{reviews}/{}/confirm",
+        revoke_draft["data"]["id"].as_str().unwrap()
+    );
+    let (status, _, revoke_receipt) =
+        send_raw(address, "POST", &revoke_confirm, &admin, b"{}").await;
+    assert_eq!(status, 200, "{revoke_receipt}");
+    assert_eq!(revoke_receipt["data"]["state"], "applied");
+    assert_eq!(
+        send_raw(
+            address,
+            "POST",
+            PEER_PAGE_PATH,
+            &peer_stream_headers,
+            peer_body.as_bytes(),
+        )
+        .await
+        .0,
+        404
+    );
+
+    stop_provider.store(true, Ordering::Release);
+    let _ = provider_task.await;
+    let _ = stop.send(());
+    let _ = server.await;
 }

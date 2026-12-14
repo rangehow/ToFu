@@ -321,8 +321,12 @@ fn snapshot_slide_deck(sidecar_path: &Path, reason: &str) -> Result<Vec<Value>, 
 }
 
 fn load_sidecar_deck_json(sidecar_path: &Path) -> Result<Value, String> {
-    let raw = std::fs::read_to_string(sidecar_path)
-        .map_err(|e| format!("editable deck source not found at '{}': {e}", sidecar_path.display()))?;
+    let raw = std::fs::read_to_string(sidecar_path).map_err(|e| {
+        format!(
+            "editable deck source not found at '{}': {e}",
+            sidecar_path.display()
+        )
+    })?;
     let parsed: Value =
         serde_json::from_str(&raw).map_err(|e| format!("invalid .pptd.json sidecar: {e}"))?;
     Ok(parsed
@@ -356,21 +360,31 @@ fn export_deck_and_sidecar_direct(
         "pptx_qa": qa,
     });
     let tmp = sidecar_path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&sidecar_doc).unwrap_or_default())
-        .map_err(|e| format!("failed writing sidecar: {e}"))?;
-    std::fs::rename(&tmp, sidecar_path)
-        .map_err(|e| format!("failed committing sidecar: {e}"))?;
+    std::fs::write(
+        &tmp,
+        serde_json::to_vec_pretty(&sidecar_doc).unwrap_or_default(),
+    )
+    .map_err(|e| format!("failed writing sidecar: {e}"))?;
+    std::fs::rename(&tmp, sidecar_path).map_err(|e| format!("failed committing sidecar: {e}"))?;
     Ok((export_res, qa))
 }
 
 fn extract_page_texts(page: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(title) = page.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(title) = page
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         out.push(title.to_owned());
     }
     if let Some(elements) = page.get("elements").and_then(Value::as_array) {
         for el in elements {
-            if let Some(txt) = el.get("text").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            if let Some(txt) = el
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
                 out.push(txt.to_owned());
             }
         }
@@ -488,7 +502,8 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
         }
         "patch_slides" => {
             let deck_path = resolve_slide_deck_path(payload)?;
-            let sidecar = tofu_media_studio::slides::deck_composer::sidecar_path_for_pptx(&deck_path);
+            let sidecar =
+                tofu_media_studio::slides::deck_composer::sidecar_path_for_pptx(&deck_path);
             let versions = snapshot_slide_deck(&sidecar, "patch_slides").map_err(media_err)?;
             let mut normalized = payload.clone();
             if let Some(obj) = normalized.as_object_mut() {
@@ -516,16 +531,16 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
                     Some(name) if !name.trim().is_empty() => {
                         let found = tofu_media_studio::slides::theme_ops::find_theme_preset(name)
                             .ok_or_else(|| {
-                                let avail: Vec<String> =
-                                    tofu_media_studio::slides::theme_ops::list_theme_presets()
-                                        .iter()
-                                        .filter_map(|t| t["id"].as_str().map(str::to_owned))
-                                        .collect();
-                                media_err(format!(
-                                    "unknown theme_id '{name}'; available: {}",
-                                    avail.join(", ")
-                                ))
-                            })?;
+                            let avail: Vec<String> =
+                                tofu_media_studio::slides::theme_ops::list_theme_presets()
+                                    .iter()
+                                    .filter_map(|t| t["id"].as_str().map(str::to_owned))
+                                    .collect();
+                            media_err(format!(
+                                "unknown theme_id '{name}'; available: {}",
+                                avail.join(", ")
+                            ))
+                        })?;
                         Some(tofu_media_studio::slides::theme_ops::preset_to_theme_tokens(found))
                     }
                     _ => None,
@@ -542,12 +557,10 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
                     );
                 }
                 if let Some(f) = fonts {
-                    errors.extend(
-                        tofu_media_studio::slides::theme_ops::validate_font_roles(
-                            Some(&Value::Object(f.clone())),
-                            true,
-                        ),
-                    );
+                    errors.extend(tofu_media_studio::slides::theme_ops::validate_font_roles(
+                        Some(&Value::Object(f.clone())),
+                        true,
+                    ));
                 }
                 if !errors.is_empty() {
                     return Err(media_err(errors.join("; ")));
@@ -566,7 +579,8 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
             }
 
             let deck_path = resolve_slide_deck_path(payload)?;
-            let sidecar = tofu_media_studio::slides::deck_composer::sidecar_path_for_pptx(&deck_path);
+            let sidecar =
+                tofu_media_studio::slides::deck_composer::sidecar_path_for_pptx(&deck_path);
             let versions = snapshot_slide_deck(&sidecar, "restyle_slides").map_err(media_err)?;
             let mut normalized = payload.clone();
             if let Some(obj) = normalized.as_object_mut() {
@@ -591,9 +605,12 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| media_err("edit_slides requires a non-empty 'instruction'".into()))?;
+                .ok_or_else(|| {
+                    media_err("edit_slides requires a non-empty 'instruction'".into())
+                })?;
             let deck_path = resolve_slide_deck_path(payload)?;
-            let pptx_path = tofu_media_studio::slides::deck_composer::pptx_path_for_deck(&deck_path);
+            let pptx_path =
+                tofu_media_studio::slides::deck_composer::pptx_path_for_deck(&deck_path);
             let sidecar_path =
                 tofu_media_studio::slides::deck_composer::sidecar_path_for_pptx(&deck_path);
             let mut deck = load_sidecar_deck_json(&sidecar_path).map_err(media_err)?;
@@ -610,39 +627,38 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
                     "edit_slides 'page' and 'pages' are mutually exclusive".into(),
                 ));
             }
-            let target_pages: Vec<usize> = if let Some(arr) =
-                payload.get("pages").and_then(Value::as_array)
-            {
-                if arr.is_empty() || arr.len() > 8 {
-                    return Err(media_err(
-                        "edit_slides 'pages' must contain 1..=8 page numbers".into(),
-                    ));
-                }
-                let mut out = Vec::with_capacity(arr.len());
-                for v in arr {
-                    let p = v
-                        .as_u64()
+            let target_pages: Vec<usize> =
+                if let Some(arr) = payload.get("pages").and_then(Value::as_array) {
+                    if arr.is_empty() || arr.len() > 8 {
+                        return Err(media_err(
+                            "edit_slides 'pages' must contain 1..=8 page numbers".into(),
+                        ));
+                    }
+                    let mut out = Vec::with_capacity(arr.len());
+                    for v in arr {
+                        let p = v
+                            .as_u64()
+                            .map(|n| n as usize)
+                            .filter(|&n| n >= 1 && n <= total_pages)
+                            .ok_or_else(|| {
+                                media_err(format!("page {v} out of range (1..={total_pages})"))
+                            })?;
+                        out.push(p);
+                    }
+                    out
+                } else {
+                    let p = payload
+                        .get("page")
+                        .and_then(Value::as_u64)
                         .map(|n| n as usize)
-                        .filter(|&n| n >= 1 && n <= total_pages)
-                        .ok_or_else(|| {
-                            media_err(format!("page {v} out of range (1..={total_pages})"))
-                        })?;
-                    out.push(p);
-                }
-                out
-            } else {
-                let p = payload
-                    .get("page")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize)
-                    .unwrap_or(1);
-                if p == 0 || p > total_pages {
-                    return Err(media_err(format!(
-                        "page {p} out of range (1..={total_pages})"
-                    )));
-                }
-                vec![p]
-            };
+                        .unwrap_or(1);
+                    if p == 0 || p > total_pages {
+                        return Err(media_err(format!(
+                            "page {p} out of range (1..={total_pages})"
+                        )));
+                    }
+                    vec![p]
+                };
 
             let first_idx = target_pages[0] - 1;
             let page_texts = extract_page_texts(&deck["pages"][first_idx]);
@@ -708,11 +724,12 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
             let fonts = payload.get("fonts").and_then(Value::as_object);
             if preset_name.is_some() || colors.is_some() || fonts.is_some() {
                 let tokens = match preset_name {
-                    Some(n) => Some(tofu_media_studio::slides::theme_ops::preset_to_theme_tokens(
-                        tofu_media_studio::slides::theme_ops::find_theme_preset(n).ok_or_else(
-                            || media_err(format!("unknown theme_preset '{n}'")),
-                        )?,
-                    )),
+                    Some(n) => Some(
+                        tofu_media_studio::slides::theme_ops::preset_to_theme_tokens(
+                            tofu_media_studio::slides::theme_ops::find_theme_preset(n)
+                                .ok_or_else(|| media_err(format!("unknown theme_preset '{n}'")))?,
+                        ),
+                    ),
                     None => None,
                 };
                 if let Some(c) = colors {
@@ -796,7 +813,8 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
                             }
                         }
                     }
-                    all_changes.push(json!({"op": "set_title", "page": page_num, "after": new_title}));
+                    all_changes
+                        .push(json!({"op": "set_title", "page": page_num, "after": new_title}));
                 }
                 if let Some(new_notes) = payload.get("notes").and_then(Value::as_str) {
                     if let Some(obj) = page.as_object_mut() {
@@ -807,9 +825,8 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
                 deck["pages"][idx] = page;
             }
 
-            let (export_res, qa) =
-                export_deck_and_sidecar_direct(&pptx_path, &sidecar_path, &deck)
-                    .map_err(media_err)?;
+            let (export_res, qa) = export_deck_and_sidecar_direct(&pptx_path, &sidecar_path, &deck)
+                .map_err(media_err)?;
             Ok(json!({
                 "ok": qa.get("ok").and_then(Value::as_bool).unwrap_or(true),
                 "applied": true,
@@ -825,51 +842,81 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
             }))
         }
         "revert_slides" => {
-            let version = payload
-                .get("version")
-                .and_then(Value::as_u64)
-                .filter(|&v| v >= 1)
-                .ok_or_else(|| {
-                    media_err("revert_slides requires a positive integer 'version'".into())
-                })?;
             let deck_path = resolve_slide_deck_path(payload)?;
-            let pptx_path = tofu_media_studio::slides::deck_composer::pptx_path_for_deck(&deck_path);
+            let action = payload
+                .get("history_action")
+                .or_else(|| payload.get("action"))
+                .and_then(Value::as_str);
+            let restore_version = payload
+                .get("restore_version")
+                .or_else(|| payload.get("version"))
+                .and_then(Value::as_u64);
+
+            // Support undo/redo history navigation via deck_composer's durable .pptd.history/ stack
+            // when history_action/action is specified without a version, or when no local edit snapshot matches.
+            if action.is_some() && restore_version.is_none() {
+                return tofu_media_studio::slides::deck_composer::navigate_deck_history(
+                    &deck_path, action, None,
+                )
+                .map_err(|e| media_err(e.to_string()));
+            }
+            let pptx_path =
+                tofu_media_studio::slides::deck_composer::pptx_path_for_deck(&deck_path);
             let sidecar_path =
                 tofu_media_studio::slides::deck_composer::sidecar_path_for_pptx(&deck_path);
             let existing_versions = read_slide_versions(&sidecar_path);
-            let target_entry = existing_versions
-                .iter()
-                .find(|row| row.get("version").and_then(Value::as_u64) == Some(version))
-                .cloned()
-                .ok_or_else(|| {
-                    let avail: Vec<u64> = existing_versions
-                        .iter()
-                        .filter_map(|r| r.get("version").and_then(Value::as_u64))
-                        .collect();
-                    media_err(format!(
-                        "slide snapshot version {version} not found; available versions: {avail:?}"
-                    ))
-                })?;
-            let snap_file = target_entry["file"]
-                .as_str()
-                .ok_or_else(|| media_err("corrupt version entry missing file name".into()))?;
-            let snap_path = slide_versions_dir(&sidecar_path).join(snap_file);
-            let restored_deck = load_sidecar_deck_json(&snap_path).map_err(media_err)?;
-            // Preserve current state so caller can bounce between versions.
-            let versions = snapshot_slide_deck(&sidecar_path, "pre_revert").map_err(media_err)?;
-            let (export_res, qa) =
-                export_deck_and_sidecar_direct(&pptx_path, &sidecar_path, &restored_deck)
-                    .map_err(media_err)?;
-            Ok(json!({
-                "ok": qa.get("ok").and_then(Value::as_bool).unwrap_or(true),
-                "restored_version": version,
-                "versions": versions,
-                "pptx_path": pptx_path.to_string_lossy(),
-                "source_path": sidecar_path.to_string_lossy(),
-                "theme_preset": restored_deck.get("theme_preset").cloned().unwrap_or(Value::Null),
-                "pptx_qa": qa,
-                "bytes": export_res.get("bytes").cloned().unwrap_or(Value::Null),
-            }))
+            if let Some(version) = restore_version.filter(|&v| v >= 1) {
+                if let Some(target_entry) = existing_versions
+                    .iter()
+                    .find(|row| row.get("version").and_then(Value::as_u64) == Some(version))
+                    .cloned()
+                {
+                    let snap_file = target_entry["file"].as_str().ok_or_else(|| {
+                        media_err("corrupt version entry missing file name".into())
+                    })?;
+                    let snap_path = slide_versions_dir(&sidecar_path).join(snap_file);
+                    let restored_deck = load_sidecar_deck_json(&snap_path).map_err(media_err)?;
+                    // Preserve current state so caller can bounce between versions.
+                    let versions =
+                        snapshot_slide_deck(&sidecar_path, "pre_revert").map_err(media_err)?;
+                    let (export_res, qa) =
+                        export_deck_and_sidecar_direct(&pptx_path, &sidecar_path, &restored_deck)
+                            .map_err(media_err)?;
+                    return Ok(json!({
+                        "ok": qa.get("ok").and_then(Value::as_bool).unwrap_or(true),
+                        "restored_version": version,
+                        "versions": versions,
+                        "pptx_path": pptx_path.to_string_lossy(),
+                        "source_path": sidecar_path.to_string_lossy(),
+                        "theme_preset": restored_deck.get("theme_preset").cloned().unwrap_or(Value::Null),
+                        "pptx_qa": qa,
+                        "bytes": export_res.get("bytes").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+                if let Ok(nav) = tofu_media_studio::slides::deck_composer::navigate_deck_history(
+                    &deck_path,
+                    None,
+                    Some(version),
+                ) {
+                    if nav.get("ok").and_then(Value::as_bool) == Some(true) {
+                        return Ok(nav);
+                    }
+                }
+                let avail: Vec<u64> = existing_versions
+                    .iter()
+                    .filter_map(|r| r.get("version").and_then(Value::as_u64))
+                    .collect();
+                return Err(media_err(format!(
+                    "slide snapshot version {version} not found; available versions: {avail:?}"
+                )));
+            }
+            // Default: undo via deck_composer history stack.
+            tofu_media_studio::slides::deck_composer::navigate_deck_history(
+                &deck_path,
+                Some("undo"),
+                None,
+            )
+            .map_err(|e| media_err(e.to_string()))
         }
         "slides_qa" | "slides_inspect" => {
             if let Some(pptx_path) = payload
@@ -915,6 +962,8 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
                     let review_ctx: Value = serde_json::from_str(&review_ctx_str)
                         .unwrap_or_else(|_| json!(review_ctx_str));
                     if let Some(obj) = qa.as_object_mut() {
+                        obj.insert("path".into(), json!(pptx_path));
+                        obj.insert("pptx_path".into(), json!(pptx_path));
                         obj.insert("editable".into(), manifest["editable"].clone());
                         obj.insert("theme_preset".into(), manifest["theme_preset"].clone());
                         obj.insert("theme_colors".into(), manifest["theme_colors"].clone());
@@ -1385,10 +1434,7 @@ fn dispatch_research(op: &str, payload: &Value) -> Result<Value, DomainCliError>
                             "produce_report depth must be brief, standard, or deep (got '{depth}')"
                         )));
                     }
-                    let lang = payload
-                        .get("lang")
-                        .and_then(Value::as_str)
-                        .unwrap_or("en");
+                    let lang = payload.get("lang").and_then(Value::as_str).unwrap_or("en");
                     let sources: Vec<String> = payload
                         .get("sources")
                         .and_then(Value::as_array)
@@ -1405,7 +1451,11 @@ fn dispatch_research(op: &str, payload: &Value) -> Result<Value, DomainCliError>
                     let default_headings: Vec<&str> = match (depth, lang) {
                         ("brief", "zh") => vec!["执行摘要", "核心发现", "结论与建议"],
                         ("brief", _) => {
-                            vec!["Executive Summary", "Key Findings", "Conclusions & Next Steps"]
+                            vec![
+                                "Executive Summary",
+                                "Key Findings",
+                                "Conclusions & Next Steps",
+                            ]
                         }
                         ("deep", "zh") => vec![
                             "执行摘要",
@@ -1428,7 +1478,13 @@ fn dispatch_research(op: &str, payload: &Value) -> Result<Value, DomainCliError>
                             "References",
                         ],
                         (_, "zh") => {
-                            vec!["执行摘要", "背景与问题定义", "关键发现", "局限与风险", "结论与参考"]
+                            vec![
+                                "执行摘要",
+                                "背景与问题定义",
+                                "关键发现",
+                                "局限与风险",
+                                "结论与参考",
+                            ]
                         }
                         _ => vec![
                             "Executive Summary",
@@ -1492,8 +1548,7 @@ fn dispatch_research(op: &str, payload: &Value) -> Result<Value, DomainCliError>
                                     "Structured synthesis for **{topic}** ({heading}).\n\n"
                                 ));
                                 if !blueprint.trim().is_empty() {
-                                    let first_line =
-                                        blueprint.lines().next().unwrap_or("").trim();
+                                    let first_line = blueprint.lines().next().unwrap_or("").trim();
                                     if !first_line.is_empty() {
                                         markdown.push_str(&format!("> {first_line}\n\n"));
                                     }
@@ -1510,10 +1565,8 @@ fn dispatch_research(op: &str, payload: &Value) -> Result<Value, DomainCliError>
                         markdown.push('\n');
                     }
 
-                    let unsourced = tofu_research::research::document::unsourced_numbers(
-                        &markdown,
-                        &sources,
-                    );
+                    let unsourced =
+                        tofu_research::research::document::unsourced_numbers(&markdown, &sources);
                     let word_count = markdown.split_whitespace().count();
                     let char_count = markdown.chars().count();
                     let sha256 = hex::encode(Sha256::digest(markdown.as_bytes()));
@@ -1524,13 +1577,12 @@ fn dispatch_research(op: &str, payload: &Value) -> Result<Value, DomainCliError>
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        let target = if let Some(ws) =
-                            payload.get("workspace").and_then(Value::as_str)
-                        {
-                            resolve_confined_path(Path::new(ws), out_raw).map_err(res_err)?
-                        } else {
-                            PathBuf::from(out_raw)
-                        };
+                        let target =
+                            if let Some(ws) = payload.get("workspace").and_then(Value::as_str) {
+                                resolve_confined_path(Path::new(ws), out_raw).map_err(res_err)?
+                            } else {
+                                PathBuf::from(out_raw)
+                            };
                         if let Some(parent) = target.parent() {
                             std::fs::create_dir_all(parent).map_err(|e| {
                                 res_err(format!("failed creating report directory: {e}"))
@@ -1908,10 +1960,7 @@ fn dispatch_orchestration(op: &str, payload: &Value) -> Result<Value, DomainCliE
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if !valid || prepared.is_none() {
-                let errors = verdict
-                    .get("errors")
-                    .cloned()
-                    .unwrap_or_else(|| json!([]));
+                let errors = verdict.get("errors").cloned().unwrap_or_else(|| json!([]));
                 return Err(DomainCliError::Remote {
                     error_type: "OrchestrationValidationError".to_owned(),
                     message: format!("orchestration definition is invalid: {errors}"),

@@ -64,10 +64,7 @@ fn resolve_paper_root_and_main(
     if let Some(raw) = path_arg.map(str::trim).filter(|s| !s.is_empty()) {
         let resolved = resolve_confined_path(workspace, raw).map_err(paper_err)?;
         if resolved.is_file() {
-            let parent = resolved
-                .parent()
-                .unwrap_or(workspace)
-                .to_path_buf();
+            let parent = resolved.parent().unwrap_or(workspace).to_path_buf();
             let file_name = resolved
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -75,10 +72,9 @@ fn resolve_paper_root_and_main(
             return Ok((parent, file_name));
         }
         if resolved.is_dir() {
-            let found = tofu_paper::tex_diagnostics::find_compile_root_in_dir(
-                &resolved.to_string_lossy(),
-            )
-            .map_err(|e| paper_err(e.to_string()))?;
+            let found =
+                tofu_paper::tex_diagnostics::find_compile_root_in_dir(&resolved.to_string_lossy())
+                    .map_err(|e| paper_err(e.to_string()))?;
             if found.get("found").and_then(Value::as_bool) == Some(true) {
                 let main_path = PathBuf::from(found["path"].as_str().unwrap_or(""));
                 let rel = main_path
@@ -112,7 +108,8 @@ fn resolve_paper_root_and_main(
 }
 
 fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, DomainCliError> {
-    let parsed = url::Url::parse(url).map_err(|e| paper_err(format!("invalid URL '{url}': {e}")))?;
+    let parsed =
+        url::Url::parse(url).map_err(|e| paper_err(format!("invalid URL '{url}': {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(paper_err(format!(
             "refusing non-HTTP(S) URL scheme '{}'",
@@ -143,8 +140,7 @@ fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, DomainCliError
 
 fn http_get_json(url: &str) -> Result<Value, DomainCliError> {
     let bytes = http_get_bytes(url, MAX_HTTP_METADATA_BYTES)?;
-    serde_json::from_slice(&bytes)
-        .map_err(|e| paper_err(format!("invalid JSON from {url}: {e}")))
+    serde_json::from_slice(&bytes).map_err(|e| paper_err(format!("invalid JSON from {url}: {e}")))
 }
 
 fn url_encode_query(raw: &str) -> String {
@@ -295,7 +291,9 @@ fn extract_tar_bytes(bytes: &[u8], dest: &Path) -> Result<Vec<String>, DomainCli
 }
 
 fn looks_like_tar(bytes: &[u8]) -> bool {
-    bytes.len() >= 512 && (&bytes[257..262] == b"ustar" || parse_tar_octal(&bytes[124..136]).is_some() && bytes[0] != b'\\' && bytes[0] != b'%')
+    bytes.len() >= 512
+        && (&bytes[257..262] == b"ustar"
+            || parse_tar_octal(&bytes[124..136]).is_some() && bytes[0] != b'\\' && bytes[0] != b'%')
 }
 
 fn extract_arxiv_payload(raw_bytes: &[u8], dest: &Path) -> Result<Vec<String>, DomainCliError> {
@@ -327,7 +325,10 @@ fn extract_arxiv_payload(raw_bytes: &[u8], dest: &Path) -> Result<Vec<String>, D
 
     // Fallback: single TeX source file served directly or gzipped by arXiv.
     let text = String::from_utf8_lossy(&decompressed);
-    if text.contains("\\documentclass") || text.contains("\\begin{document}") || text.contains("\\section") {
+    if text.contains("\\documentclass")
+        || text.contains("\\begin{document}")
+        || text.contains("\\section")
+    {
         let main_tex = dest.join("main.tex");
         std::fs::write(&main_tex, &decompressed)
             .map_err(|e| paper_err(format!("failed writing main.tex: {e}")))?;
@@ -351,15 +352,19 @@ fn normalize_work_compat(work: &Value) -> Value {
     tofu_paper::bib_citations::normalize_work(work)
 }
 
-fn fetch_openalex_work(identifier_kind: &str, canonical: &str, api_base: &str) -> Result<Value, DomainCliError> {
+fn fetch_openalex_work(
+    identifier_kind: &str,
+    canonical: &str,
+    api_base: &str,
+) -> Result<Value, DomainCliError> {
     let base = api_base.trim_end_matches('/');
     let url = match identifier_kind {
-        "doi" => format!("{base}/works/https://doi.org/{}", url_encode_query(canonical)),
+        "doi" => format!(
+            "{base}/works/https://doi.org/{}",
+            url_encode_query(canonical)
+        ),
         "openalex" => {
-            let id = canonical
-                .rsplit('/')
-                .next()
-                .unwrap_or(canonical);
+            let id = canonical.rsplit('/').next().unwrap_or(canonical);
             format!("{base}/works/{}", url_encode_query(id))
         }
         "arxiv" => format!(
@@ -423,10 +428,8 @@ fn read_single_paper_file(workspace: &Path, raw_path: &str) -> Result<Value, Dom
             &raw,
             tofu_paper::bib_citations::MAX_BIB_ENTRIES,
         );
-        let detailed = tofu_paper::bib_citations::collect_bib_entries(
-            &raw,
-            &resolved.to_string_lossy(),
-        );
+        let detailed =
+            tofu_paper::bib_citations::collect_bib_entries(&raw, &resolved.to_string_lossy());
         return Ok(json!({
             "ok": true,
             "path": resolved.to_string_lossy(),
@@ -510,8 +513,10 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 )));
             }
             let workspace = workspace_from_payload(payload)?;
-            let (root, main_file) =
-                resolve_paper_root_and_main(&workspace, payload.get("path").and_then(Value::as_str))?;
+            let (root, main_file) = resolve_paper_root_and_main(
+                &workspace,
+                payload.get("path").and_then(Value::as_str),
+            )?;
 
             let mut source_rows: Vec<Value> = Vec::new();
             let mut syntax_issues: Vec<String> = Vec::new();
@@ -559,10 +564,14 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                         if let Ok(out) = Command::new("pdffonts").arg(&pdf_path).output() {
                             if out.status.success() {
                                 let txt = String::from_utf8_lossy(&out.stdout);
-                                pdf_rows.extend(tofu_paper::tex_diagnostics::fonts_rows(Some(&txt)));
+                                pdf_rows
+                                    .extend(tofu_paper::tex_diagnostics::fonts_rows(Some(&txt)));
                             }
                         }
-                        if let Ok(out) = Command::new("pdfimages").arg("-list").arg(&pdf_path).output()
+                        if let Ok(out) = Command::new("pdfimages")
+                            .arg("-list")
+                            .arg(&pdf_path)
+                            .output()
                         {
                             if out.status.success() {
                                 let txt = String::from_utf8_lossy(&out.stdout);
@@ -590,7 +599,8 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 .chain(pdf_rows.iter())
                 .filter(|r| r.get("severity").and_then(Value::as_str) == Some("warning"))
                 .count();
-            let report = tofu_paper::tex_diagnostics::format_quality_report(&source_rows, &pdf_rows);
+            let report =
+                tofu_paper::tex_diagnostics::format_quality_report(&source_rows, &pdf_rows);
 
             Ok(json!({
                 "ok": error_count == 0 && syntax_issues.is_empty(),
@@ -685,8 +695,10 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
 
             // Disk project-directory audit mode (`{path?, cursor?}`).
             let workspace = workspace_from_payload(payload)?;
-            let (root, main_file) =
-                resolve_paper_root_and_main(&workspace, payload.get("path").and_then(Value::as_str))?;
+            let (root, main_file) = resolve_paper_root_and_main(
+                &workspace,
+                payload.get("path").and_then(Value::as_str),
+            )?;
             let cursor = payload.get("cursor").and_then(Value::as_str).unwrap_or("");
             let mut plan_req = json!({
                 "base": root.to_string_lossy(),
@@ -696,8 +708,10 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
             if let Some(me) = payload.get("max_entries") {
                 plan_req["max_entries"] = me.clone();
             }
-            let plan = tofu_paper::bib_citations::plan_citation_audit_page(&plan_req)
-                .map_err(|e| paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string()))?;
+            let plan =
+                tofu_paper::bib_citations::plan_citation_audit_page(&plan_req).map_err(|e| {
+                    paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string())
+                })?;
 
             let verify_remote = payload
                 .get("verify_remote")
@@ -713,12 +727,16 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
             let mut rows = Vec::with_capacity(batch.len());
             for entry in &batch {
                 if verify_remote {
-                    let query_res = if let Some(doi) =
-                        entry.get("doi").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    let query_res = if let Some(doi) = entry
+                        .get("doi")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
                     {
                         fetch_openalex_work("doi", doi, openalex_base)
-                    } else if let Some(title) =
-                        entry.get("title").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    } else if let Some(title) = entry
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
                     {
                         let url = format!(
                             "{}/works?search={}&per-page=3",
@@ -779,7 +797,9 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 "base": root.to_string_lossy(),
                 "main_file": main_file,
             }))
-            .map_err(|e| paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string()))?;
+            .map_err(|e| {
+                paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string())
+            })?;
 
             let duplicates = plan["duplicates"].as_array().cloned().unwrap_or_default();
             let undefined = plan["undefined"].as_array().cloned().unwrap_or_default();
@@ -828,28 +848,27 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                     .map_err(|e| paper_err(e.to_string()))?;
             }
 
-            let raw_candidates: Vec<Value> = if let Some(cands) =
-                payload.get("candidates").and_then(Value::as_array)
-            {
-                cands.iter().map(normalize_work_compat).collect()
-            } else {
-                let api_base = payload
-                    .get("openalex_base")
-                    .or_else(|| payload.get("api_base"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("https://api.openalex.org");
-                let url = format!(
-                    "{}/works?search={}&per-page={}",
-                    api_base.trim_end_matches('/'),
-                    url_encode_query(query),
-                    limit
-                );
-                let resp = http_get_json(&url)?;
-                resp.get("results")
-                    .and_then(Value::as_array)
-                    .map(|arr| arr.iter().map(normalize_work_compat).collect())
-                    .unwrap_or_default()
-            };
+            let raw_candidates: Vec<Value> =
+                if let Some(cands) = payload.get("candidates").and_then(Value::as_array) {
+                    cands.iter().map(normalize_work_compat).collect()
+                } else {
+                    let api_base = payload
+                        .get("openalex_base")
+                        .or_else(|| payload.get("api_base"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("https://api.openalex.org");
+                    let url = format!(
+                        "{}/works?search={}&per-page={}",
+                        api_base.trim_end_matches('/'),
+                        url_encode_query(query),
+                        limit
+                    );
+                    let resp = http_get_json(&url)?;
+                    resp.get("results")
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().map(normalize_work_compat).collect())
+                        .unwrap_or_default()
+                };
 
             let mut reranked = tofu_paper::bib_citations::rerank_by_title(query, &raw_candidates);
             reranked.truncate(limit);
@@ -864,8 +883,10 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
 
         "paper_cite_insert" => {
             let workspace = workspace_from_payload(payload)?;
-            let (root, main_file) =
-                resolve_paper_root_and_main(&workspace, payload.get("path").and_then(Value::as_str))?;
+            let (root, main_file) = resolve_paper_root_and_main(
+                &workspace,
+                payload.get("path").and_then(Value::as_str),
+            )?;
 
             let doi = payload
                 .get("doi")
@@ -980,7 +1001,9 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 tofu_paper::bib_citations::MAX_BIB_ENTRIES,
                 tofu_paper::bib_citations::MAX_BIB_BYTES,
             )
-            .map_err(|e| paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string()))?;
+            .map_err(|e| {
+                paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string())
+            })?;
 
             let addition = append_plan["addition"].as_str().unwrap_or("");
             if !addition.is_empty() {
@@ -990,8 +1013,9 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 }
                 let mut updated_bib = existing_bib;
                 updated_bib.push_str(addition);
-                std::fs::write(&bib_path, updated_bib)
-                    .map_err(|e| paper_err(format!("failed writing {}: {e}", bib_path.display())))?;
+                std::fs::write(&bib_path, updated_bib).map_err(|e| {
+                    paper_err(format!("failed writing {}: {e}", bib_path.display()))
+                })?;
             }
 
             let mut inserted = false;
@@ -1017,8 +1041,9 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                         "paper_cite_insert anchor insertion requires 'tex_file' or a discoverable main .tex file",
                     ));
                 };
-                let tex_raw = std::fs::read_to_string(&tex_path)
-                    .map_err(|e| paper_err(format!("failed reading {}: {e}", tex_path.display())))?;
+                let tex_raw = std::fs::read_to_string(&tex_path).map_err(|e| {
+                    paper_err(format!("failed reading {}: {e}", tex_path.display()))
+                })?;
                 let tex_rel = tex_path
                     .strip_prefix(&workspace)
                     .ok()
@@ -1037,7 +1062,9 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 let insert_plan = tofu_paper::bib_citations::plan_insert_cite(
                     &tex_raw, &tex_rel, anchor, &key, position,
                 )
-                .map_err(|e| paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string()))?;
+                .map_err(|e| {
+                    paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string())
+                })?;
                 already_cited = insert_plan["already_cited"].as_bool().unwrap_or(false);
                 if !already_cited {
                     let replacement = insert_plan["replace"].as_str().unwrap_or("");
@@ -1077,7 +1104,9 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 "settings": {"projectPaths": [workspace.to_string_lossy()]},
                 "project_root": workspace.to_string_lossy(),
             }))
-            .map_err(|e| paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string()))?;
+            .map_err(|e| {
+                paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string())
+            })?;
 
             let arxiv_id = plan["arxiv_id"].as_str().unwrap_or("").to_owned();
             let name_hint = plan["name_hint"].as_str().unwrap_or("arxiv-paper");
@@ -1119,10 +1148,7 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 http_get_bytes(&url, MAX_ARXIV_ARCHIVE_BYTES)?
             };
 
-            let stage_dir = workspace.join(format!(
-                ".{name_hint}.stage.{}",
-                std::process::id()
-            ));
+            let stage_dir = workspace.join(format!(".{name_hint}.stage.{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&stage_dir);
             std::fs::create_dir_all(&stage_dir)
                 .map_err(|e| paper_err(format!("failed creating staging dir: {e}")))?;
@@ -1166,8 +1192,10 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
 
         "paper_layout" => {
             let workspace = workspace_from_payload(payload)?;
-            let (root, main_file) =
-                resolve_paper_root_and_main(&workspace, payload.get("path").and_then(Value::as_str))?;
+            let (root, main_file) = resolve_paper_root_and_main(
+                &workspace,
+                payload.get("path").and_then(Value::as_str),
+            )?;
             if main_file.is_empty() {
                 return Err(paper_err(
                     "no main .tex file with \\documentclass found; pass 'path' explicitly",
@@ -1246,8 +1274,10 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
 
         "paper_propose_edits" => {
             let workspace = workspace_from_payload(payload)?;
-            let (base_dir, _main_file) =
-                resolve_paper_root_and_main(&workspace, payload.get("path").and_then(Value::as_str))?;
+            let (base_dir, _main_file) = resolve_paper_root_and_main(
+                &workspace,
+                payload.get("path").and_then(Value::as_str),
+            )?;
             let edits_raw = payload
                 .get("edits")
                 .and_then(Value::as_array)
@@ -1261,7 +1291,9 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 "edits": edits_raw,
                 "max_edits": 20,
             }))
-            .map_err(|e| paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string()))?;
+            .map_err(|e| {
+                paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string())
+            })?;
 
             let mut file_contents: Map<String, Value> = Map::new();
             let mut file_errors: Map<String, Value> = Map::new();
@@ -1298,7 +1330,9 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 "file_contents": Value::Object(file_contents),
                 "file_errors": Value::Object(file_errors),
             }))
-            .map_err(|e| paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string()))?;
+            .map_err(|e| {
+                paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string())
+            })?;
 
             let status_val = tofu_paper::build_ops::compute_proposal_status(&json!({
                 "edits": validated["edits"],
@@ -1338,10 +1372,11 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                         payload.get("path").and_then(Value::as_str),
                     ) {
                         if !main_file.is_empty() {
-                            let scanned = tofu_paper::tex_diagnostics::scan_tex_sources_dir(&json!({
-                                "root": root.to_string_lossy(),
-                            }))
-                            .map_err(|e| paper_err(e.to_string()))?;
+                            let scanned =
+                                tofu_paper::tex_diagnostics::scan_tex_sources_dir(&json!({
+                                    "root": root.to_string_lossy(),
+                                }))
+                                .map_err(|e| paper_err(e.to_string()))?;
                             let to_pairs = |key: &str| -> Vec<(String, String)> {
                                 scanned
                                     .get(key)
@@ -1382,7 +1417,8 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                             {
-                                dossier.push_str(&format!("\n\n## Requested review focus\n{focus}\n"));
+                                dossier
+                                    .push_str(&format!("\n\n## Requested review focus\n{focus}\n"));
                             }
                             return Ok(json!({
                                 "ok": true,
@@ -1602,7 +1638,9 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 let is_tex_file = target
                     .extension()
                     .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("tex") || e.eq_ignore_ascii_case("ltx"));
+                    .is_some_and(|e| {
+                        e.eq_ignore_ascii_case("tex") || e.eq_ignore_ascii_case("ltx")
+                    });
                 let (dir, main_name) = if is_tex_file {
                     (
                         target.parent().unwrap_or(&workspace).to_path_buf(),
@@ -1709,10 +1747,8 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                             .unwrap_or("main");
                         for (name, bytes) in &explicit.artifacts {
                             if name == "document.pdf" {
-                                let _ = std::fs::write(
-                                    project_root.join(format!("{stem}.pdf")),
-                                    bytes,
-                                );
+                                let _ =
+                                    std::fs::write(project_root.join(format!("{stem}.pdf")), bytes);
                             }
                         }
                         compile_receipt = explicit.receipt;

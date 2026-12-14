@@ -2342,7 +2342,14 @@ impl ProductionToolPort {
                             &self.workspace,
                             env,
                         )
-                        .and_then(|queue| queue.submit(explicit_branch, &self.conversation_id, owner))
+                        .and_then(|queue| {
+                            let mut record =
+                                queue.submit(explicit_branch, &self.conversation_id, owner)?;
+                            // This path only enqueues: nothing here drives the
+                            // queue, so the receipt names who would.
+                            queue.annotate_submission(&mut record)?;
+                            Ok(record)
+                        })
                     } else {
                         tofu_project::git_landing_engine::queue::LandingQueue::checkpoint(
                             &self.workspace,

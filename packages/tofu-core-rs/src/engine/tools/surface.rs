@@ -4720,20 +4720,30 @@ mod tests {
                 None,
                 &[],
             );
-            let prose_bytes = compose_system_prompt(SessionRole::Unspecified, &attended_cfg, None, &[])
-                .map_or(0, |s| s.len());
+            let prose_bytes =
+                compose_system_prompt(SessionRole::Unspecified, &attended_cfg, None, &[])
+                    .map_or(0, |s| s.len());
             (proj.wire_tools, prose_bytes)
         };
 
-        let build_role = |role: SessionRole, can_write: bool, git: bool, conv_in: bool, proj_ws: bool| -> (Vec<Value>, usize) {
+        let build_role = |role: SessionRole,
+                          can_write: bool,
+                          git: bool,
+                          conv_in: bool,
+                          proj_ws: bool|
+         -> (Vec<Value>, usize) {
             let cfg = Map::new();
             let mut specs = Vec::new();
             specs.push(super::super::command_background::poll_specification());
             if role == SessionRole::TaskWorkerL2 && can_write {
                 specs.push(super::super::command_background::kill_specification());
-                super::super::ProductionToolPort::advertise_delegated_resources(&mut specs, true, true);
+                super::super::ProductionToolPort::advertise_delegated_resources(
+                    &mut specs, true, true,
+                );
             } else if role.is_coordination_role() {
-                super::super::ProductionToolPort::advertise_delegated_resources(&mut specs, false, false);
+                super::super::ProductionToolPort::advertise_delegated_resources(
+                    &mut specs, false, false,
+                );
             }
             let opts = ToolSurfaceOptions {
                 role,
@@ -4895,7 +4905,10 @@ mod tests {
         let mut ns_map = Map::new();
         for spec in &proj.executable_catalog {
             if let Some(name) = spec["function"]["name"].as_str() {
-                ns_map.insert(name.to_owned(), Value::String(tool_namespace_for_name(name)));
+                ns_map.insert(
+                    name.to_owned(),
+                    Value::String(tool_namespace_for_name(name)),
+                );
             }
         }
 
@@ -5001,7 +5014,10 @@ mod tests {
             let mut role_ns = Map::new();
             for spec in &role_proj.executable_catalog {
                 if let Some(name) = spec["function"]["name"].as_str() {
-                    role_ns.insert(name.to_owned(), Value::String(tool_namespace_for_name(name)));
+                    role_ns.insert(
+                        name.to_owned(),
+                        Value::String(tool_namespace_for_name(name)),
+                    );
                 }
             }
             for (query, expected_tool) in probes {
@@ -5023,7 +5039,7 @@ mod tests {
                     execution_gateway: "execute",
                     pre_resolved_alias: None,
                 });
-                let found = res["tools"]
+                let found = res["items"]
                     .as_array()
                     .is_some_and(|arr| arr.iter().any(|t| t["name"] == expected_tool));
                 assert!(

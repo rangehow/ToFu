@@ -2928,10 +2928,8 @@ fn send_on_h2(
                         race_cancel(&cancel_body, &cancel_token_body, recv_stream.data()).await
                     else {
                         drop(recv_stream);
-                        let _ = chunk_tx.send(Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "cancelled",
-                        )));
+                        let _ = chunk_tx
+                            .send(Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")));
                         return;
                     };
                     match next {
@@ -2944,9 +2942,8 @@ fn send_on_h2(
                             break;
                         }
                         Some(Err(err)) => {
-                            let _ = chunk_tx.send(Err(io::Error::other(format!(
-                                "h2 body read failed: {err}"
-                            ))));
+                            let _ = chunk_tx
+                                .send(Err(io::Error::other(format!("h2 body read failed: {err}"))));
                             return;
                         }
                         None => {
@@ -3361,8 +3358,7 @@ impl HttpStreamingTransport {
         //    Transparently falls back to HTTP/1.1 keep-alive if ALPN selects
         //    `http/1.1` (or no ALPN) without redoing the TLS handshake.
         let mut fallback_tls_stream: Option<PooledTransportStream> = None;
-        if target.scheme == HttpScheme::Https
-            && self.tls.alpn_protocols.iter().any(|p| p == b"h2")
+        if target.scheme == HttpScheme::Https && self.tls.alpn_protocols.iter().any(|p| p == b"h2")
         {
             for _attempt in 0..2 {
                 match self.h2_pool.acquire_or_claim_dial(&pool_key, cancel)? {
@@ -3442,9 +3438,9 @@ impl HttpStreamingTransport {
         )?;
 
         if let Some(stream) = fallback_tls_stream {
-            let cancel_socket = stream.try_clone_socket().map_err(|err| {
-                TransportFailure::Internal(format!("socket clone failed: {err}"))
-            })?;
+            let cancel_socket = stream
+                .try_clone_socket()
+                .map_err(|err| TransportFailure::Internal(format!("socket clone failed: {err}")))?;
             let guard = cancel.on_cancel(move || {
                 let _ = cancel_socket.shutdown(Shutdown::Both);
             });
@@ -4086,8 +4082,8 @@ pub fn stream_decode(
         Some(request.max_tokens),
         trace_id,
     );
-    let mut openai_billing = (request.protocol == Protocol::OpenAi)
-        .then(OpenAiBillingStreamObserver::default);
+    let mut openai_billing =
+        (request.protocol == Protocol::OpenAi).then(OpenAiBillingStreamObserver::default);
     let mut stream_done = false;
     let mut feed_error: Option<canonical::Error> = None;
 
@@ -4880,10 +4876,7 @@ pub(crate) fn parse_rfc3339_system_time(input: &str) -> Option<SystemTime> {
     let mut rest = &s[19..];
     let mut nanos: u32 = 0;
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let digits_len = after_dot
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
+        let digits_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits_len == 0 {
             return None;
         }
@@ -5070,10 +5063,7 @@ impl GeminiExplicitCacheRegistry {
     }
 
     pub fn len(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -5260,8 +5250,10 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         if target.protocol != Protocol::Gemini || !registry.allows_host(&target.base_url) {
             return None;
         }
-        let min_tokens =
-            gemini_explicit_cache_min_tokens(&target.wire_model_id, target.inference_profile.as_ref())?;
+        let min_tokens = gemini_explicit_cache_min_tokens(
+            &target.wire_model_id,
+            target.inference_profile.as_ref(),
+        )?;
         let archived_prefix_contents = count_gemini_archived_prefix_contents(&request.messages);
         let prefix = wire::gemini_extract_cacheable_prefix_from_payload(
             &target.wire_model_id,
@@ -5286,13 +5278,14 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                     tool_names: Vec::new(),
                 };
                 let create_trace = format!("{attempt_trace}-gcache");
-                let mut stream = match self
-                    .transport
-                    .open_stream(&create_req, &create_trace, cancel)
-                {
-                    Ok(s) => s,
-                    Err(_) => return None,
-                };
+                let mut stream =
+                    match self
+                        .transport
+                        .open_stream(&create_req, &create_trace, cancel)
+                    {
+                        Ok(s) => s,
+                        Err(_) => return None,
+                    };
                 if stream.status != 200 {
                     return None;
                 }
@@ -5645,20 +5638,19 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             }
                         )
                     };
-                    let active_gemini_cache_key = if metered_protocol.is_none()
-                        && !skip_gemini_explicit_cache
-                    {
-                        self.maybe_apply_gemini_explicit_cache(
-                            request,
-                            target,
-                            &mut prepared,
-                            &attempt_trace,
-                            cancel,
-                            gemini_cache,
-                        )
-                    } else {
-                        None
-                    };
+                    let active_gemini_cache_key =
+                        if metered_protocol.is_none() && !skip_gemini_explicit_cache {
+                            self.maybe_apply_gemini_explicit_cache(
+                                request,
+                                target,
+                                &mut prepared,
+                                &attempt_trace,
+                                cancel,
+                                gemini_cache,
+                            )
+                        } else {
+                            None
+                        };
                     if cancel.is_cancelled() {
                         return (
                             ProviderOutcome::Cancelled {

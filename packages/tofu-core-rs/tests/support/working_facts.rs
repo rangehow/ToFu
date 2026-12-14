@@ -108,11 +108,19 @@ fn round_trip(sqlite: bool) {
                 .expect("file fixture in the admitted workspace");
             let tools = request["tools"]
                 .as_array()
-                .expect("native working-fact tools");
-            for name in ["read_files", "read_working_facts", "record_working_fact"] {
+                .expect("tool gateway specs on Round-0 wire");
+            for gateway in ["search_tools", "execute"] {
                 assert!(
-                    tools.iter().any(|tool| tool["function"]["name"] == name),
-                    "{name}"
+                    tools.iter().any(|tool| tool["function"]["name"] == gateway),
+                    "expected {gateway} on Round-0 wire"
+                );
+            }
+            for deferred in ["read_files", "read_working_facts", "record_working_fact"] {
+                assert!(
+                    !tools
+                        .iter()
+                        .any(|tool| tool["function"]["name"] == deferred),
+                    "expected {deferred} deferred off Round-0 wire"
                 );
             }
         }

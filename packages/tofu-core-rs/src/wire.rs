@@ -1406,7 +1406,10 @@ pub fn gemini_apply_cached_content_to_payload(
     }
     obj.remove("systemInstruction");
     obj.remove("tools");
-    obj.insert("cachedContent".to_owned(), Value::String(cache_name.to_owned()));
+    obj.insert(
+        "cachedContent".to_owned(),
+        Value::String(cache_name.to_owned()),
+    );
     Some(compact(&root))
 }
 

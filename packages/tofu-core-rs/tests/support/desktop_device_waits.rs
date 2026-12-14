@@ -1217,7 +1217,47 @@ fn exercise_public_resident_await_device(
         let messages = request["messages"].as_array().unwrap();
         let last = messages.last().unwrap();
         let content = last["content"].to_string();
-        let events = if last["role"] == "tool" {
+        let find_case_and_selector = || {
+            let user_text = messages
+                .iter()
+                .filter(|m| m["role"] == "user")
+                .map(|m| m["content"].to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if user_text.contains("fixture-case-online") {
+                ("online", "ONLINE WORKSTATION")
+            } else if user_text.contains("fixture-case-parked") {
+                ("parked", "parked-node")
+            } else if user_text.contains("fixture-case-selector") {
+                ("selector", "STRASSE-WORKSTATION")
+            } else if user_text.contains("fixture-case-ambiguous") {
+                ("ambiguous", "STRASSE-WORKSTATION")
+            } else {
+                assert!(user_text.contains("fixture-case-denied"), "{user_text}");
+                ("denied", "parked-node")
+            }
+        };
+        let events = if last["role"] == "tool"
+            && last["tool_call_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("discover-wait-"))
+        {
+            let (case, selector) = find_case_and_selector();
+            let discovered = last["content"]
+                .as_str()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|val| val["items"].as_array().cloned())
+                .into_iter()
+                .flatten()
+                .filter(|item| item["name"] == "await_device")
+                .count();
+            observed
+                .send(Probe::Menu(case.to_owned(), discovered))
+                .unwrap();
+            let args = json!({"device":selector,"reason":"Continue the controlled fixture work."});
+            sse_tool_call(&format!("wait-{case}"), "await_device", &args.to_string())
+                + &sse_finish("tool_calls")
+        } else if last["role"] == "tool" {
             observed.send(Probe::Result(content)).unwrap();
             sse_text("I have finished this turn.\n\n[END_TURN: done]") + &sse_finish("stop")
         } else if content.contains("Device online: nonhuman notice") {
@@ -1225,30 +1265,22 @@ fn exercise_public_resident_await_device(
             sse_text("I received the desktop connection notice.\n\n[END_TURN: done]")
                 + &sse_finish("stop")
         } else {
-            let (case, selector) = if content.contains("fixture-case-online") {
-                ("online", "ONLINE WORKSTATION")
-            } else if content.contains("fixture-case-parked") {
-                ("parked", "parked-node")
-            } else if content.contains("fixture-case-selector") {
-                ("selector", "STRASSE-WORKSTATION")
-            } else if content.contains("fixture-case-ambiguous") {
-                ("ambiguous", "STRASSE-WORKSTATION")
-            } else {
-                assert!(content.contains("fixture-case-denied"), "{content}");
-                ("denied", "parked-node")
-            };
-            let advertised = request["tools"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|tool| tool["function"]["name"] == "await_device")
-                .count();
-            observed
-                .send(Probe::Menu(case.to_owned(), advertised))
-                .unwrap();
-            let args = json!({"device":selector,"reason":"Continue the controlled fixture work."});
-            sse_tool_call(&format!("wait-{case}"), "await_device", &args.to_string())
-                + &sse_finish("tool_calls")
+            let (case, _) = find_case_and_selector();
+            // `await_device` is deferred off Round-0 wire behind `search_tools`;
+            // verify Round-0 does not eagerly advertise it and discover via `search_tools`.
+            assert!(
+                !request["tools"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|tool| tool["function"]["name"] == "await_device"),
+                "await_device should stay deferred off Round-0 wire"
+            );
+            sse_tool_call(
+                &format!("discover-wait-{case}"),
+                "search_tools",
+                &json!({"query": "await_device"}).to_string(),
+            ) + &sse_finish("tool_calls")
         };
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
         sse_chunk(&mut socket, &(events + "data: [DONE]\n\n")).unwrap();

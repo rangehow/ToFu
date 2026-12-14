@@ -731,8 +731,12 @@ fn bench_r2a_streaming_tool_args_and_run_command() {
     let mut anthropic_ns = Vec::with_capacity(n_stream_runs);
     for _ in 0..n_stream_runs {
         let t0 = Instant::now();
-        let mut parser =
-            StreamParser::new(Protocol::Anthropic, "claude-sonnet-4-5", Some(4096), "bench-an");
+        let mut parser = StreamParser::new(
+            Protocol::Anthropic,
+            "claude-sonnet-4-5",
+            Some(4096),
+            "bench-an",
+        );
         let mut tool_calls = 0usize;
         for f in &anthropic_frames {
             let res = parser

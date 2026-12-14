@@ -2014,3 +2014,770 @@ fn resilient_provider_retries_without_tools_and_geo_heals_on_location_block() {
         "attempt 3 kept both tools omitted and system folded after geo-heal"
     );
 }
+
+#[test]
+fn stream_decode_zero_buffers_http200_while_capturing_verified_usage_and_response_id() {
+    use std::io::Cursor;
+
+    // 1. OpenAI Chat: 0 bytes retained on HTTP 200, response_id + verified usage captured.
+    let oa_usage = json!({"prompt_tokens": 120, "completion_tokens": 24, "total_tokens": 144});
+    let oa_body = format!(
+        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"id":"chatcmpl-zero-buf","choices":[{"index":0,"delta":{"content":"hello"}}]}),
+        json!({"id":"chatcmpl-zero-buf","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+        json!({"id":"chatcmpl-zero-buf","choices":[],"usage":oa_usage}),
+    );
+    let oa_prepared = prepare(&request(), &options(Protocol::OpenAi)).unwrap();
+    let oa_report = stream_decode(
+        &oa_prepared,
+        StreamingHttpBody {
+            status: 200,
+            retry_after_secs: None,
+            reader: Box::new(Cursor::new(oa_body.into_bytes())),
+        },
+        "trace-oa-zero",
+        &mut |_| {},
+        &CancelToken::new(),
+    );
+    assert!(
+        oa_report.response.body.is_empty(),
+        "HTTP 200 streaming must not buffer raw SSE bytes"
+    );
+    assert_eq!(oa_report.response_id(), Some("chatcmpl-zero-buf"));
+    assert_eq!(
+        oa_report.verified_openai_chat_usage(Protocol::OpenAi),
+        Some(oa_usage)
+    );
+
+    // 2. Anthropic Messages: 0 bytes retained, verified native usage captured, trailing data rejected.
+    let an_start = concat!(
+        "event: message_start\r\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_zero_buf\",\"role\":\"assistant\",",
+        "\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1,",
+        "\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":10}}}\r\n\r\n",
+    );
+    let an_text = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+        event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n\
+        event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
+    let an_delta = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12}}\n\n";
+    let an_stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    let an_req = ProviderRequest::new(
+        "claude-sonnet-4-5".into(),
+        vec![Message::text(Role::User, "hi")],
+        0,
+        false,
+    );
+    let an_prepared = prepare(&an_req, &options(Protocol::Anthropic)).unwrap();
+    let an_report = stream_decode(
+        &an_prepared,
+        StreamingHttpBody {
+            status: 200,
+            retry_after_secs: None,
+            reader: Box::new(Cursor::new(
+                format!("{an_start}{an_text}{an_delta}{an_stop}").into_bytes(),
+            )),
+        },
+        "trace-an-zero",
+        &mut |_| {},
+        &CancelToken::new(),
+    );
+    assert!(
+        an_report.response.body.is_empty(),
+        "HTTP 200 Anthropic streaming must not buffer raw SSE bytes"
+    );
+    assert_eq!(an_report.response_id(), Some("msg_zero_buf"));
+    assert_eq!(
+        an_report.verified_anthropic_messages_usage("claude-sonnet-4-5"),
+        Some(json!({
+            "input_tokens": 50,
+            "output_tokens": 12,
+            "cache_read_input_tokens": 30,
+            "cache_creation_input_tokens": 10,
+        }))
+    );
+    // Trailing garbage in the same chunk after message_stop must still fail billing verification.
+    let poisoned = stream_decode(
+        &an_prepared,
+        StreamingHttpBody {
+            status: 200,
+            retry_after_secs: None,
+            reader: Box::new(Cursor::new(
+                format!("{an_start}{an_text}{an_delta}{an_stop}data: trailing\n\n").into_bytes(),
+            )),
+        },
+        "trace-an-poison",
+        &mut |_| {},
+        &CancelToken::new(),
+    );
+    assert!(poisoned.response.body.is_empty());
+    assert_eq!(
+        poisoned.verified_anthropic_messages_usage("claude-sonnet-4-5"),
+        None
+    );
+
+    // 3. Non-200 error response MUST still retain its error body.
+    let err_report = stream_decode(
+        &oa_prepared,
+        StreamingHttpBody {
+            status: 502,
+            retry_after_secs: None,
+            reader: Box::new(Cursor::new(b"upstream bad gateway".to_vec())),
+        },
+        "trace-502",
+        &mut |_| {},
+        &CancelToken::new(),
+    );
+    assert_eq!(err_report.response.body, b"upstream bad gateway");
+}
+
+#[test]
+fn https_h2_alpn_multiplexes_concurrent_streams_over_single_tls_connection_with_per_stream_cancel()
+{
+    use bytes::Bytes;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    let (base_server_cfg, roots) = test_tls_server_and_roots();
+    let mut h2_server_cfg = (*base_server_cfg).clone();
+    h2_server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(h2_server_cfg));
+
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_count_srv = Arc::clone(&accept_count);
+    let concurrent_in_flight = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+    let peak_srv = Arc::clone(&peak_in_flight);
+    let in_flight_srv = Arc::clone(&concurrent_in_flight);
+    let release_notify = Arc::new(tokio::sync::Notify::new());
+    let release_srv = Arc::clone(&release_notify);
+    let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel(1);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _ = addr_tx.send(addr);
+
+            let mut shutdown_rx = std::pin::pin!(shutdown_rx);
+            loop {
+                let accepted = std::future::poll_fn(|cx| {
+                    if std::future::Future::poll(shutdown_rx.as_mut(), cx).is_ready() {
+                        return std::task::Poll::Ready(None);
+                    }
+                    match listener.poll_accept(cx) {
+                        std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+                        std::task::Poll::Pending => std::task::Poll::Pending,
+                    }
+                })
+                .await;
+                let Some(Ok((tcp, _))) = accepted else {
+                    break;
+                };
+                accept_count_srv.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                let in_flight = Arc::clone(&in_flight_srv);
+                let peak = Arc::clone(&peak_srv);
+                let release = Arc::clone(&release_srv);
+                tokio::spawn(async move {
+                    let tls = match acceptor.accept(tcp).await {
+                        Ok(s) => s,
+                        Err(_) => return,
+                    };
+                    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+                    let mut h2_conn = match h2::server::handshake(tls).await {
+                        Ok(c) => c,
+                        Err(_) => return,
+                    };
+                    while let Some(Ok((req, mut respond))) = h2_conn.accept().await {
+                        let in_flight = Arc::clone(&in_flight);
+                        let peak = Arc::clone(&peak);
+                        let release = Arc::clone(&release);
+                        tokio::spawn(async move {
+                            let mut body = req.into_body();
+                            let mut raw = Vec::new();
+                            while let Some(Ok(chunk)) = body.data().await {
+                                let _ = body.flow_control().release_capacity(chunk.len());
+                                raw.extend_from_slice(&chunk);
+                            }
+                            let parsed: Value = serde_json::from_slice(&raw).unwrap();
+                            let prompt = parsed["messages"][0]["content"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_owned();
+                            let resp = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "text/event-stream")
+                                .body(())
+                                .unwrap();
+                            let Ok(mut send) = respond.send_response(resp, false) else {
+                                return;
+                            };
+                            if prompt == "cancel-me" {
+                                let first = format!(
+                                    "data: {}\n\n",
+                                    json!({"id":"chatcmpl-h2-cancel","choices":[{"index":0,"delta":{"content":"partial-h2"}}]})
+                                );
+                                let _ = send.send_data(Bytes::from(first), false);
+                                // Wait until the client cancels this single stream via RST_STREAM(CANCEL).
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    std::future::poll_fn(|cx| send.poll_reset(cx)),
+                                )
+                                .await;
+                                return;
+                            }
+                            let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(cur, Ordering::SeqCst);
+                            if cur >= 4 {
+                                release.notify_waiters();
+                            } else {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    release.notified(),
+                                )
+                                .await;
+                            }
+                            let sse = format!(
+                                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                                json!({"id":format!("chatcmpl-h2-{prompt}"),"choices":[{"index":0,"delta":{"content":format!("reply-{prompt}")}}]}),
+                                json!({"id":format!("chatcmpl-h2-{prompt}"),"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+                            );
+                            let _ = send.send_data(Bytes::from(sse), true);
+                            in_flight.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                });
+            }
+        });
+    });
+
+    let addr = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let base_url = format!("https://localhost:{}/v1", addr.port());
+    let transport = HttpStreamingTransport::with_root_certificates(roots).unwrap();
+
+    // Launch 4 concurrent streaming LLM calls + 1 mid-stream cancelled call simultaneously.
+    let start_barrier = Arc::new(Barrier::new(5));
+    let mut handles = Vec::new();
+    for i in 0..4usize {
+        let transport = transport.clone();
+        let base_url = base_url.clone();
+        let barrier = Arc::clone(&start_barrier);
+        handles.push(std::thread::spawn(move || {
+            let route = RouteSpec {
+                base_url: &base_url,
+                api_key: "sk-h2",
+                gateway_profiles: &[],
+                inference_profile: None,
+                extended_cache_ttl: false,
+                lineage: "",
+                working_dir: "/",
+            };
+            let provider = StreamingWireProvider {
+                model: "gpt-4.1",
+                transport,
+                options: RequestOptions {
+                    protocol: Protocol::OpenAi,
+                    route,
+                    max_tokens: 128,
+                    temperature: None,
+                    tools: None,
+                    reasoning: None,
+                },
+                trace_id: format!("trace-h2-{i}"),
+            };
+            let req = ProviderRequest::new(
+                "gpt-4.1".into(),
+                vec![Message::text(Role::User, format!("s{i}"))],
+                0,
+                false,
+            );
+            barrier.wait();
+            let report = provider
+                .exchange_streaming(&req, &mut |_| {}, &CancelToken::new())
+                .unwrap();
+            assert!(
+                report.response.body.is_empty(),
+                "HTTP 200 H2 stream must not buffer raw SSE body"
+            );
+            assert_eq!(
+                report.response_id(),
+                Some(format!("chatcmpl-h2-s{i}").as_str())
+            );
+            match report.outcome {
+                ProviderOutcome::Completed { text, .. } => assert_eq!(text, format!("reply-s{i}")),
+                other => panic!("stream {i} failed: {other:?}"),
+            }
+        }));
+    }
+
+    // 5th concurrent stream cancels cleanly mid-stream without disturbing the 4 sibling streams.
+    let cancel_handle = {
+        let transport = transport.clone();
+        let base_url = base_url.clone();
+        let barrier = Arc::clone(&start_barrier);
+        std::thread::spawn(move || {
+            let route = RouteSpec {
+                base_url: &base_url,
+                api_key: "sk-h2",
+                gateway_profiles: &[],
+                inference_profile: None,
+                extended_cache_ttl: false,
+                lineage: "",
+                working_dir: "/",
+            };
+            let provider = StreamingWireProvider {
+                model: "gpt-4.1",
+                transport,
+                options: RequestOptions {
+                    protocol: Protocol::OpenAi,
+                    route,
+                    max_tokens: 128,
+                    temperature: None,
+                    tools: None,
+                    reasoning: None,
+                },
+                trace_id: "trace-h2-cancel".into(),
+            };
+            let req = ProviderRequest::new(
+                "gpt-4.1".into(),
+                vec![Message::text(Role::User, "cancel-me")],
+                0,
+                false,
+            );
+            let cancel = CancelToken::new();
+            let cancel_cb = cancel.clone();
+            barrier.wait();
+            let report = provider
+                .exchange_streaming(
+                    &req,
+                    &mut |item| {
+                        if matches!(item, StreamItem::Text(_)) {
+                            cancel_cb.cancel("cancel_single_h2_stream");
+                        }
+                    },
+                    &cancel,
+                )
+                .unwrap();
+            assert!(
+                matches!(
+                    report.outcome,
+                    ProviderOutcome::Cancelled { ref partial_text } if partial_text == "partial-h2"
+                ),
+                "expected cancelled stream with partial_text, got {:?}",
+                report.outcome
+            );
+        })
+    };
+
+    for h in handles {
+        h.join().unwrap();
+    }
+    cancel_handle.join().unwrap();
+
+    assert_eq!(
+        accept_count.load(Ordering::SeqCst),
+        1,
+        "all 5 concurrent HTTPS streams must multiplex over 1 single TLS connection"
+    );
+    assert_eq!(
+        peak_in_flight.load(Ordering::SeqCst),
+        4,
+        "all 4 normal streams must be simultaneously in flight over HTTP/2"
+    );
+
+    let _ = shutdown_tx.send(());
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn https_alpn_falls_back_transparently_to_http1_when_server_declines_h2() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let (base_server_cfg, roots) = test_tls_server_and_roots();
+    let mut http1_server_cfg = (*base_server_cfg).clone();
+    http1_server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let server_cfg = Arc::new(http1_server_cfg);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+
+    let server = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        accepts_srv.fetch_add(1, Ordering::SeqCst);
+        let conn = rustls::ServerConnection::new(server_cfg).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        for i in 0..2 {
+            let body = read_http_post_over_stream(&mut tls);
+            assert_eq!(body["model"], "gpt-4.1");
+            let sse = format!(
+                "{}{}data: [DONE]\n\n",
+                text_frame(&format!("h1-{i}")),
+                finish_frame("stop")
+            );
+            write!(
+                tls,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                sse.len(),
+                sse
+            )
+            .unwrap();
+            tls.flush().unwrap();
+        }
+    });
+
+    let transport = HttpStreamingTransport::with_root_certificates(roots).unwrap();
+    let base_url = format!("https://localhost:{}/v1", addr.port());
+    for i in 0..2 {
+        let route = RouteSpec {
+            base_url: &base_url,
+            api_key: "sk-h1",
+            gateway_profiles: &[],
+            inference_profile: None,
+            extended_cache_ttl: false,
+            lineage: "",
+            working_dir: "/",
+        };
+        let provider = StreamingWireProvider {
+            model: "gpt-4.1",
+            transport: transport.clone(),
+            options: RequestOptions {
+                protocol: Protocol::OpenAi,
+                route,
+                max_tokens: 64,
+                temperature: None,
+                tools: None,
+                reasoning: None,
+            },
+            trace_id: format!("trace-h1-fallback-{i}"),
+        };
+        let report = provider
+            .exchange_streaming(&request(), &mut |_| {}, &CancelToken::new())
+            .unwrap();
+        match report.outcome {
+            ProviderOutcome::Completed { text, .. } => assert_eq!(text, format!("h1-{i}")),
+            other => panic!("HTTP/1.1 fallback request {i} failed: {other:?}"),
+        }
+    }
+    server.join().unwrap();
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "HTTP/1.1 ALPN fallback must reuse the handshaken connection via keep-alive without extra dials"
+    );
+}
+
+#[test]
+fn gemini_explicit_cached_contents_creates_reuses_and_falls_back_on_404() {
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tofu_core_rs::engine::provider_wire::{
+        gemini_explicit_cache_min_tokens, GeminiExplicitCacheRegistry,
+    };
+    use tofu_core_rs::wire;
+
+    // 1. Verify documented Google Gemini API minimum token floors (NOT tuning knobs).
+    assert_eq!(
+        gemini_explicit_cache_min_tokens("gemini-2.5-flash", None),
+        Some(1_024)
+    );
+    assert_eq!(
+        gemini_explicit_cache_min_tokens("gemini-2.5-pro", None),
+        Some(2_048)
+    );
+    assert_eq!(
+        gemini_explicit_cache_min_tokens("gemini-2.0-flash", None),
+        Some(2_048)
+    );
+    assert_eq!(
+        gemini_explicit_cache_min_tokens("gemini-3-pro-preview", None),
+        Some(4_096)
+    );
+    assert_eq!(
+        gemini_explicit_cache_min_tokens("gemini-4.0-pro", None),
+        None
+    );
+    assert_eq!(
+        gemini_explicit_cache_min_tokens(
+            "gemini-custom",
+            Some(&json!({"caching": {"explicit_min_tokens": 3072}}))
+        ),
+        Some(3_072)
+    );
+    assert_eq!(
+        wire::gemini_cached_contents_url("https://generativelanguage.googleapis.com"),
+        "https://generativelanguage.googleapis.com/v1beta/cachedContents"
+    );
+    assert_eq!(
+        wire::gemini_cached_contents_url("https://generativelanguage.googleapis.com/v1beta"),
+        "https://generativelanguage.googleapis.com/v1beta/cachedContents"
+    );
+
+    // 2. Mock Gemini HTTP transport observing create, warm reuse, and 404 expired-cache fallback.
+    struct MockGeminiTransport {
+        create_calls: AtomicUsize,
+        generate_calls: AtomicUsize,
+        expire_cache_404: AtomicBool,
+        generate_bodies: Mutex<Vec<Vec<u8>>>,
+        create_bodies: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl StreamingTransportPort for MockGeminiTransport {
+        fn open_stream(
+            &self,
+            request: &SealedRequest,
+            _trace_id: &str,
+            _cancel: &CancelToken,
+        ) -> Result<StreamingHttpBody, TransportFailure> {
+            if request.url.ends_with("/cachedContents") {
+                self.create_calls.fetch_add(1, Ordering::SeqCst);
+                self.create_bodies
+                    .lock()
+                    .unwrap()
+                    .push(request.payload.clone());
+                let resp = json!({
+                    "name": "cachedContents/r2a-test-cache-1",
+                    "model": "models/gemini-2.5-pro",
+                    "expireTime": "2099-01-01T00:00:00Z"
+                })
+                .to_string();
+                return Ok(StreamingHttpBody {
+                    status: 200,
+                    retry_after_secs: None,
+                    reader: Box::new(Cursor::new(resp.into_bytes())),
+                });
+            }
+            self.generate_calls.fetch_add(1, Ordering::SeqCst);
+            self.generate_bodies
+                .lock()
+                .unwrap()
+                .push(request.payload.clone());
+            let parsed: Value = serde_json::from_slice(&request.payload).unwrap();
+            if self.expire_cache_404.load(Ordering::SeqCst) && parsed.get("cachedContent").is_some()
+            {
+                return Ok(StreamingHttpBody {
+                    status: 404,
+                    retry_after_secs: None,
+                    reader: Box::new(Cursor::new(
+                        b"{\"error\":{\"code\":404,\"message\":\"CachedContent not found\"}}"
+                            .to_vec(),
+                    )),
+                });
+            }
+            let sse = format!(
+                "data: {}\n\n",
+                json!({
+                    "responseId": "resp_gemini_r2a",
+                    "candidates": [{
+                        "content": {"role": "model", "parts": [{"text": "gemini-ok"}]},
+                        "finishReason": "STOP"
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": 3000,
+                        "cachedContentTokenCount": if parsed.get("cachedContent").is_some() { 2900 } else { 0 },
+                        "candidatesTokenCount": 8,
+                        "totalTokenCount": 3008
+                    }
+                })
+            );
+            Ok(StreamingHttpBody {
+                status: 200,
+                retry_after_secs: None,
+                reader: Box::new(Cursor::new(sse.into_bytes())),
+            })
+        }
+    }
+
+    let transport = Arc::new(MockGeminiTransport {
+        create_calls: AtomicUsize::new(0),
+        generate_calls: AtomicUsize::new(0),
+        expire_cache_404: AtomicBool::new(false),
+        generate_bodies: Mutex::new(Vec::new()),
+        create_bodies: Mutex::new(Vec::new()),
+    });
+    let mut routes = std::collections::HashMap::new();
+    routes.insert(
+        "gemini-2.5-pro".to_owned(),
+        vec![WireEndpointTarget {
+            wire_model_id: "gemini-2.5-pro".into(),
+            base_url: "https://127.0.0.1:19999/v1beta".into(),
+            api_key: "goog-test-key".into(),
+            protocol: Protocol::Gemini,
+            extra_headers: vec![],
+            inference_profile: None,
+            max_tokens: 1024,
+            provider_id: "google".into(),
+            credential_id: "cred-g".into(),
+            key_tail: String::new(),
+        }],
+    );
+    let big_system = "Repository coding rules and system architecture guide. ".repeat(220);
+    let big_archive = "Archived file contents from earlier inspection round. ".repeat(120);
+    let provider = ResilientStreamingProvider {
+        routes,
+        transport: Arc::clone(&transport),
+        retry: RetryBackoffConfig::default(),
+        temperature: None,
+        tools: Some(vec![json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read file contents from the workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }
+            }
+        })]),
+        reasoning: None,
+        lineage: String::new(),
+        working_dir: String::new(),
+        trace_id: "trace-gemini-cache".into(),
+        sleep_fn: None,
+        circuit_breaker: None,
+        wire_extras: None,
+    };
+
+    let registry = GeminiExplicitCacheRegistry::for_test();
+    let mut archived_user = Message::text(Role::User, &big_archive);
+    archived_user.cache_breakpoint = true;
+    let mut archived_asst = Message::text(Role::Assistant, "Acknowledged archived context.");
+    archived_asst.cache_breakpoint = true;
+
+    let req_round1 = ProviderRequest::new(
+        "gemini-2.5-pro".into(),
+        vec![
+            Message::text(Role::System, &big_system),
+            archived_user.clone(),
+            archived_asst.clone(),
+            Message::text(Role::User, "Question 1: summarize module A."),
+        ],
+        1,
+        true,
+    );
+
+    // Measure uncached reference byte size for exact before/after delta.
+    let uncached_prepared = prepare(
+        &req_round1,
+        &RequestOptions {
+            protocol: Protocol::Gemini,
+            route: RouteSpec {
+                base_url: "https://127.0.0.1:19999/v1beta",
+                api_key: "goog-test-key",
+                gateway_profiles: &[],
+                inference_profile: None,
+                extended_cache_ttl: false,
+                lineage: "",
+                working_dir: "/",
+            },
+            max_tokens: 1024,
+            temperature: None,
+            tools: provider.tools.as_deref(),
+            reasoning: None,
+        },
+    )
+    .unwrap();
+    let uncached_bytes = uncached_prepared.sealed.payload.len();
+
+    // Round 1 (cold): creates cachedContents once, sends slim cachedContent generateContent.
+    let (out1, _) = provider.stream_with_gemini_cache_registry(
+        &req_round1,
+        &mut |_| {},
+        &CancelToken::new(),
+        &registry,
+    );
+    assert!(matches!(out1, ProviderOutcome::Completed { ref text, .. } if text == "gemini-ok"));
+    assert_eq!(transport.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(transport.generate_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(registry.len(), 1);
+
+    let create_json: Value =
+        serde_json::from_slice(&transport.create_bodies.lock().unwrap()[0]).unwrap();
+    assert_eq!(create_json["model"], "models/gemini-2.5-pro");
+    assert!(create_json.get("systemInstruction").is_some());
+    assert!(create_json.get("tools").is_some());
+    assert_eq!(create_json["contents"].as_array().unwrap().len(), 2);
+
+    let r1_bytes = transport.generate_bodies.lock().unwrap()[0].len();
+    let r1_json: Value =
+        serde_json::from_slice(&transport.generate_bodies.lock().unwrap()[0]).unwrap();
+    assert_eq!(r1_json["cachedContent"], "cachedContents/r2a-test-cache-1");
+    assert!(r1_json.get("systemInstruction").is_none());
+    assert!(r1_json.get("tools").is_none());
+    assert_eq!(r1_json["contents"].as_array().unwrap().len(), 1);
+    assert!(
+        r1_bytes * 10 < uncached_bytes,
+        "cached generateContent body ({r1_bytes} B) should be >90% smaller than uncached ({uncached_bytes} B)"
+    );
+
+    // Round 2 (warm): reuses cachedContents with ZERO create calls.
+    let req_round2 = ProviderRequest::new(
+        "gemini-2.5-pro".into(),
+        vec![
+            Message::text(Role::System, &big_system),
+            archived_user.clone(),
+            archived_asst.clone(),
+            Message::text(Role::User, "Question 2: explain module B."),
+        ],
+        2,
+        true,
+    );
+    let (out2, _) = provider.stream_with_gemini_cache_registry(
+        &req_round2,
+        &mut |_| {},
+        &CancelToken::new(),
+        &registry,
+    );
+    assert!(matches!(out2, ProviderOutcome::Completed { ref text, .. } if text == "gemini-ok"));
+    assert_eq!(
+        transport.create_calls.load(Ordering::SeqCst),
+        1,
+        "warm round must reuse cachedContents without recreating"
+    );
+    assert_eq!(transport.generate_calls.load(Ordering::SeqCst), 2);
+    let r2_bytes = transport.generate_bodies.lock().unwrap()[1].len();
+    println!(
+        "GEMINI_CACHE_MEASURE uncached_bytes={uncached_bytes} cached_r1_bytes={r1_bytes} cached_r2_bytes={r2_bytes}"
+    );
+
+    // Round 3 (404 expired server-side): transparently evicts & falls back to uncached body.
+    transport.expire_cache_404.store(true, Ordering::SeqCst);
+    let (out3, _) = provider.stream_with_gemini_cache_registry(
+        &req_round2,
+        &mut |_| {},
+        &CancelToken::new(),
+        &registry,
+    );
+    assert!(
+        matches!(out3, ProviderOutcome::Completed { ref text, .. } if text == "gemini-ok"),
+        "404 expired cache must transparently fall back to uncached generateContent: {out3:?}"
+    );
+    assert!(
+        registry.is_empty(),
+        "404 fallback must evict the expired cachedContent key"
+    );
+    let bodies = transport.generate_bodies.lock().unwrap();
+    assert_eq!(
+        bodies.len(),
+        4,
+        "round 3 attempts cached (404) then uncached (200)"
+    );
+    let fallback_json: Value = serde_json::from_slice(&bodies[3]).unwrap();
+    assert!(fallback_json.get("cachedContent").is_none());
+    assert!(fallback_json.get("systemInstruction").is_some());
+    assert!(fallback_json.get("tools").is_some());
+    assert_eq!(fallback_json["contents"].as_array().unwrap().len(), 3);
+}

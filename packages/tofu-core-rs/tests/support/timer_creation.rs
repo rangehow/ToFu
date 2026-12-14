@@ -65,17 +65,10 @@ fn create_and_check(sqlite: bool, workspace_predicate: bool) {
     let provider_phase = Arc::clone(&phase);
     let provider = MockHttpServer::start(move |mut socket| {
         let body = read_http_post_json(&mut socket);
-        let last = body["messages"].as_array().unwrap().last().unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let last = messages.last().unwrap();
         let phase = provider_phase.load(Ordering::Acquire);
-        let output = if last["role"] == "tool" || phase == 4 {
-            sse_text("Timer fixture finished.") + &sse_finish("stop")
-        } else {
-            let advertised = body["tools"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|tool| tool["function"]["name"] == "timer_create");
-            reported.lock().unwrap().push((phase, advertised));
+        let timer_call_for_phase = |phase: usize| {
             let code = if phase == 1 && workspace_predicate {
                 "test -f ../ready.txt"
             } else if phase == 1 {
@@ -85,9 +78,64 @@ fn create_and_check(sqlite: bool, workspace_predicate: bool) {
             } else {
                 "true"
             };
-            sse_tool_call("make-literal-timer", "timer_create", &json!({
-                "condition_command":code,"continuation_message":"Resume the literal timer fixture",
-            }).to_string()) + &sse_finish("tool_calls")
+            sse_tool_call(
+                &format!("make-literal-timer-{phase}"),
+                "timer_create",
+                &json!({
+                    "condition_command":code,"continuation_message":"Resume the literal timer fixture",
+                })
+                .to_string(),
+            ) + &sse_finish("tool_calls")
+        };
+        let last_tool_name = (last["role"] == "tool").then(|| {
+            messages
+                .iter()
+                .rev()
+                .find(|msg| msg["role"] == "assistant")
+                .and_then(|msg| msg["tool_calls"].as_array())
+                .and_then(|calls| calls.last())
+                .and_then(|call| call["function"]["name"].as_str())
+                .unwrap_or("")
+        });
+        let output = if phase == 4
+            || (last["role"] == "tool" && last_tool_name != Some("search_tools"))
+        {
+            sse_text("Timer fixture finished.") + &sse_finish("stop")
+        } else if last["role"] == "tool" && last_tool_name == Some("search_tools") {
+            let discovered = last["content"]
+                .as_str()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|val| val["items"].as_array().cloned())
+                .into_iter()
+                .flatten()
+                .any(|item| item["name"] == "timer_create");
+            reported.lock().unwrap().push((phase, discovered));
+            timer_call_for_phase(phase)
+        } else {
+            let has_search_tools = body["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|tool| tool["function"]["name"] == "search_tools");
+            let directly_advertised = body["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|tool| tool["function"]["name"] == "timer_create");
+            if has_search_tools {
+                assert!(
+                    !directly_advertised,
+                    "timer_create should remain deferred off Round-0 wire when search_tools is active"
+                );
+                sse_tool_call(
+                    &format!("discover-timer-create-{phase}"),
+                    "search_tools",
+                    &json!({"query": "timer_create"}).to_string(),
+                ) + &sse_finish("tool_calls")
+            } else {
+                reported.lock().unwrap().push((phase, directly_advertised));
+                timer_call_for_phase(phase)
+            }
         };
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
         sse_chunk(&mut socket, &(output + "data: [DONE]\n\n")).unwrap();

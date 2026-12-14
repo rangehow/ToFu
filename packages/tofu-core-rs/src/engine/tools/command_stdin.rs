@@ -249,10 +249,13 @@ mod linux {
                 .spawn(move || {
                     while requests.recv().is_ok() {
                         let sample = scan_readers(pid, pipe);
+                        let notify = !matches!(sample, Reader::None);
                         if results.send(sample).is_err() {
                             break;
                         }
-                        on_wake();
+                        if notify {
+                            on_wake();
+                        }
                     }
                 })
                 .ok()?;

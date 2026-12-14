@@ -425,10 +425,11 @@ fn cached_toolchain_registry(
         return Ok(None);
     };
     let entry = Arc::new(map);
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, Arc::clone(&entry));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|existing, _| {
+        !(existing.canonical_path == key.canonical_path && existing.tmp_roots == key.tmp_roots)
+    });
+    guard.insert(key, Arc::clone(&entry));
     Ok(Some(entry))
 }
 
@@ -1807,12 +1808,8 @@ fn execute_prepared_command_with_background(
     #[cfg(target_os = "linux")]
     let mut input = child.stdin.take().and_then(|pipe| {
         let stdin_wake = Arc::clone(&wake);
-        super::command_stdin::CommandInput::start(
-            pipe,
-            pid,
-            Arc::new(move || stdin_wake.notify()),
-        )
-        .ok()
+        super::command_stdin::CommandInput::start(pipe, pid, Arc::new(move || stdin_wake.notify()))
+            .ok()
     });
 
     let interrupt = CancelToken::new();
@@ -1989,7 +1986,9 @@ fn execute_prepared_command_with_background(
         loop {
             let (seen_seq, pipes_closed) = wake.snapshot_seq();
             let mut try_status = child.try_wait();
-            if matches!(try_status, Ok(None)) && pipes_expected > 0 && pipes_closed >= pipes_expected
+            if matches!(try_status, Ok(None))
+                && pipes_expected > 0
+                && pipes_closed >= pipes_expected
             {
                 // Close tiny kernel window between child closing stdout/stderr in
                 // `do_exit()` and becoming waitable by `waitpid(WNOHANG)`.
@@ -2240,10 +2239,9 @@ fn execute_prepared_command_with_background(
             //     is detected lazily without spawning a probe thread for fast commands), or
             // (b) pipes already hit EOF while the child remained alive.
             #[cfg(target_os = "linux")]
-            let needs_periodic_check = (events.is_some()
-                && input.is_some()
-                && pipes_closed < pipes_expected)
-                || (pipes_expected > 0 && pipes_closed >= pipes_expected);
+            let needs_periodic_check =
+                (events.is_some() && input.is_some() && pipes_closed < pipes_expected)
+                    || (pipes_expected > 0 && pipes_closed >= pipes_expected);
             #[cfg(not(target_os = "linux"))]
             let needs_periodic_check = pipes_expected > 0 && pipes_closed >= pipes_expected;
             if needs_periodic_check {
@@ -3402,6 +3400,103 @@ mod stdin_tests {
         assert!(!orphan_rec.exists(), "record must be removed after sweep");
         let status = orphan.wait().unwrap();
         assert!(!status.success());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toolchains_cache_reuses_arc_and_invalidates_on_edit() {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-tc-cache-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = dir.join("proj");
+        let tc_a = dir.join("tc_a");
+        let tc_b = dir.join("tc_b");
+        std::fs::create_dir_all(&proj).unwrap();
+        let manifest = proj.join("tofu.toolchains.json");
+        std::fs::write(
+            &manifest,
+            json!({
+                "version": 1,
+                "toolchains": {
+                    "alpha": {
+                        "location": tc_a.to_str().unwrap(),
+                        "path": ["bin"],
+                        "env": {"ALPHA_VER": "1"},
+                        "provides": ["alpha-bin"],
+                        "install": "true"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let tmp_roots = vec![dir.join("forbidden_tmp").to_string_lossy().into_owned()];
+
+        // 1. Cold parse caches an Arc; second call returns the exact same Arc pointer.
+        let first = cached_toolchain_registry(&proj, &tmp_roots)
+            .unwrap()
+            .expect("cached manifest");
+        let second = cached_toolchain_registry(&proj, &tmp_roots)
+            .unwrap()
+            .expect("cached hit");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "unchanged manifest should hit in-process cache"
+        );
+
+        // 2. Dynamic directory existence is re-checked without invalidating manifest cache.
+        let mut env1 = BTreeMap::new();
+        let missing1 =
+            apply_project_toolchains_with_tmp_roots(&proj, &mut env1, &tmp_roots).unwrap();
+        assert_eq!(missing1.as_deref(), Some("alpha"));
+        assert!(!env1.contains_key("ALPHA_VER"));
+
+        std::fs::create_dir_all(tc_a.join("bin")).unwrap();
+        let mut env2 = BTreeMap::new();
+        let missing2 =
+            apply_project_toolchains_with_tmp_roots(&proj, &mut env2, &tmp_roots).unwrap();
+        assert_eq!(missing2, None);
+        assert_eq!(env2.get("ALPHA_VER").map(String::as_str), Some("1"));
+
+        // 3. Editing tofu.toolchains.json invalidates the witness immediately.
+        std::fs::create_dir_all(tc_b.join("bin")).unwrap();
+        std::fs::write(
+            &manifest,
+            json!({
+                "version": 1,
+                "toolchains": {
+                    "beta": {
+                        "location": tc_b.to_str().unwrap(),
+                        "path": ["bin"],
+                        "env": {"BETA_VER": "22"},
+                        "provides": ["beta-bin"],
+                        "install": "true"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let third = cached_toolchain_registry(&proj, &tmp_roots)
+            .unwrap()
+            .expect("invalidated manifest");
+        assert!(
+            !Arc::ptr_eq(&first, &third),
+            "modified manifest must invalidate cached Arc"
+        );
+        let mut env3 = BTreeMap::new();
+        let missing3 =
+            apply_project_toolchains_with_tmp_roots(&proj, &mut env3, &tmp_roots).unwrap();
+        assert_eq!(missing3, None);
+        assert_eq!(env3.get("BETA_VER").map(String::as_str), Some("22"));
+        assert!(!env3.contains_key("ALPHA_VER"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

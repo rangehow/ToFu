@@ -199,7 +199,11 @@ mod tests {
     fn a_failed_commit_leaves_no_trace_and_the_next_one_lands() {
         let store = MemoryStore::new();
         store.fail_next(OP_TOOL_INTENT, 1, unavailable());
-        assert!(store.commit_tool_intent(&json!({"id": "c1"})).is_err());
+        let err = store.commit_tool_intent(&json!({"id": "c1"})).unwrap_err();
+        assert_eq!(err.code, "storage_unavailable");
+        assert_eq!(err.message, "injected");
+        assert!(err.transient);
+        assert!(err.not_dispatched);
         store.commit_tool_intent(&json!({"id": "c1"})).unwrap();
         let snapshot = store.snapshot();
         assert_eq!(snapshot["toolIntents"], json!([{"id": "c1"}]));

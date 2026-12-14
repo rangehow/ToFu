@@ -282,6 +282,7 @@ struct Loop<'a> {
     /// Recovered presentation and answers vetoed by an intent-stall nudge.
     live_text: String,
     deadline_usage_unconfirmed: bool,
+    interrupted_usage_unconfirmed: bool,
     tool_limit: Option<u64>,
     admitted_tool_calls: u64,
     next_tool_round_num: u32,
@@ -349,6 +350,7 @@ pub fn run_with_runtime(
         stall_nudges: 0,
         live_text: content.clone(),
         deadline_usage_unconfirmed: false,
+        interrupted_usage_unconfirmed: false,
         tool_limit: ports.tools.attended_tool_limit(),
         admitted_tool_calls: 0,
         next_tool_round_num: 1,
@@ -1098,6 +1100,7 @@ impl Loop<'_> {
             self.flush_events();
             let mut streamed = String::new();
             let mut streamed_thinking = String::new();
+            let mut streamed_partial_usage: Option<Value> = None;
             let mut announced: Vec<(ToolCall, Option<AnnouncedToolMeta>)> = Vec::new();
             let provider = self.ports.provider;
             let tools = self.ports.tools;
@@ -1153,6 +1156,11 @@ impl Loop<'_> {
                 let mut saw_mutating = false;
 
                 let mut on_item = |item| match item {
+                    StreamItem::Usage(usage) => {
+                        if usage.as_object().is_some_and(|m| !m.is_empty()) {
+                            streamed_partial_usage = Some(usage);
+                        }
+                    }
                     _ if cancel.is_cancelled() => {}
                     StreamItem::Text(text) => {
                         if text.is_empty() {
@@ -1355,6 +1363,104 @@ impl Loop<'_> {
                         }
                         _ => self.deadline_usage_unconfirmed = true,
                     }
+                } else {
+                    // Preserve confirmed usage if the stream completed right around cancel,
+                    // or record provider-reported partial usage / deterministic estimates
+                    // when tokens actually streamed before interruption (e.g. long thinking
+                    // stopped mid-stream) while marking `usageComplete: false`.
+                    let has_confirmed_completed = matches!(
+                        &outcome,
+                        ProviderOutcome::Completed { usage, .. }
+                            if usage.as_object().is_some_and(|m| !m.is_empty())
+                    );
+                    if let ProviderOutcome::Completed { usage, .. } = &outcome {
+                        if has_confirmed_completed {
+                            self.record_reply_usage(round, &request.model, usage);
+                        }
+                    }
+                    if !has_confirmed_completed
+                        && (streamed_partial_usage.is_some()
+                            || !streamed.is_empty()
+                            || !streamed_thinking.is_empty()
+                            || !announced.is_empty())
+                    {
+                        let mut merged = streamed_partial_usage
+                            .and_then(|v| v.as_object().cloned())
+                            .unwrap_or_default();
+                        let has_provider_input = [
+                            "prompt_tokens",
+                            "input_tokens",
+                            "inputTokens",
+                            "promptTokenCount",
+                        ]
+                        .iter()
+                        .any(|k| merged.get(*k).and_then(Value::as_u64).unwrap_or(0) > 0);
+                        let has_provider_output = [
+                            "completion_tokens",
+                            "output_tokens",
+                            "outputTokens",
+                            "candidatesTokenCount",
+                        ]
+                        .iter()
+                        .any(|k| merged.get(*k).and_then(Value::as_u64).unwrap_or(0) > 0);
+                        let mut estimated_any = false;
+                        if !has_provider_input {
+                            let schema_tokens = self
+                                .runtime
+                                .context_budget
+                                .as_ref()
+                                .map_or(0, |cfg| cfg.tool_schema_tokens);
+                            let est_in =
+                                super::context::estimate_messages_tokens(&request.messages)
+                                    .saturating_add(schema_tokens);
+                            merged.insert("prompt_tokens".into(), json!(est_in));
+                            estimated_any = true;
+                        }
+                        let est_thinking = super::context::estimate_text_tokens(&streamed_thinking);
+                        let est_text = super::context::estimate_text_tokens(&streamed);
+                        if !has_provider_output {
+                            let est_out = est_text.saturating_add(est_thinking);
+                            merged.insert("completion_tokens".into(), json!(est_out));
+                            estimated_any = true;
+                        }
+                        let has_reasoning =
+                            ["reasoning_tokens", "thinking_tokens", "thinkingTokens"]
+                                .iter()
+                                .any(|k| merged.get(*k).and_then(Value::as_u64).unwrap_or(0) > 0);
+                        if !has_reasoning && est_thinking > 0 {
+                            merged.insert("reasoning_tokens".into(), json!(est_thinking));
+                            merged.insert("thinking_tokens".into(), json!(est_thinking));
+                            estimated_any = true;
+                        }
+                        let in_val = [
+                            "prompt_tokens",
+                            "input_tokens",
+                            "inputTokens",
+                            "promptTokenCount",
+                        ]
+                        .iter()
+                        .find_map(|k| merged.get(*k).and_then(Value::as_u64))
+                        .unwrap_or(0);
+                        let out_val = [
+                            "completion_tokens",
+                            "output_tokens",
+                            "outputTokens",
+                            "candidatesTokenCount",
+                        ]
+                        .iter()
+                        .find_map(|k| merged.get(*k).and_then(Value::as_u64))
+                        .unwrap_or(0);
+                        merged
+                            .entry("total_tokens".to_owned())
+                            .or_insert_with(|| json!(in_val.saturating_add(out_val)));
+                        merged.insert("interrupted".into(), json!(true));
+                        merged.insert("partial".into(), json!(true));
+                        if estimated_any {
+                            merged.insert("estimated".into(), json!(true));
+                            self.interrupted_usage_unconfirmed = true;
+                        }
+                        self.record_reply_usage(round, &request.model, &Value::Object(merged));
+                    }
                 }
                 return RoundEnd::Stopped { partial: streamed };
             }
@@ -1369,7 +1475,7 @@ impl Loop<'_> {
                 if let ProviderOutcome::Completed { usage, .. } = &outcome {
                     self.record_reply_usage(round, &request.model, usage);
                 }
-                self.reset_live_text(round, &streamed);
+                self.reset_live_text(round, &streamed, &streamed_thinking);
                 return RoundEnd::Failed {
                     finish_reason: "error".into(),
                     kind: "planning_tool_call".into(),
@@ -1380,7 +1486,7 @@ impl Loop<'_> {
                 announced.is_empty() && streamed_thinking.is_empty() && fact_input.is_none();
             if let ProviderOutcome::Dropped { detail, .. } = outcome {
                 self.discard_announced_tools(round, &announced);
-                self.reset_live_text(round, &streamed);
+                self.reset_live_text(round, &streamed, &streamed_thinking);
                 let kind = "premature_close";
                 let Some(backoff_s) = self.turn_retry(kind) else {
                     return RoundEnd::Failed {
@@ -1396,7 +1502,7 @@ impl Loop<'_> {
             }
             if let ProviderOutcome::ContextOverflow { detail } = outcome {
                 self.discard_announced_tools(round, &announced);
-                self.reset_live_text(round, &streamed);
+                self.reset_live_text(round, &streamed, &streamed_thinking);
                 match self.heal_context_overflow(round, &request.model, attempt) {
                     OverflowHeal::Shrank => {
                         canonical_text_retry = false;
@@ -1469,7 +1575,7 @@ impl Loop<'_> {
                 }
                 FallbackDecision::RetrySameModel { backoff_s, .. } => {
                     self.discard_announced_tools(round, &announced);
-                    self.reset_live_text(round, &streamed);
+                    self.reset_live_text(round, &streamed, &streamed_thinking);
                     (self.ports.pause)(backoff_s);
                     canonical_text_retry &= text_only
                         && matches!(
@@ -1522,7 +1628,7 @@ impl Loop<'_> {
                     canonical_text_retry = false;
                     self.discard_announced_tools(round, &announced);
                     if discard_partial {
-                        self.reset_live_text(round, &streamed);
+                        self.reset_live_text(round, &streamed, &streamed_thinking);
                     }
                     self.trace.billing_labels.push(billing_label);
                     let refusal = event.fallback_kind == super::fallback::CONTENT_FILTER_KIND;
@@ -1535,7 +1641,7 @@ impl Loop<'_> {
                 FallbackDecision::Fail { kind } => {
                     self.discard_announced_tools(round, &announced);
                     if kind == FailureKind::ModelRefusal {
-                        self.reset_live_text(round, &streamed);
+                        self.reset_live_text(round, &streamed, &streamed_thinking);
                     }
                     let (finish_reason, kind, detail) = failure_text(&kind, &outcome);
                     if let Some(backoff_s) = self.turn_retry(&kind) {
@@ -1920,8 +2026,8 @@ impl Loop<'_> {
         }
     }
 
-    fn reset_live_text(&mut self, round: u32, streamed: &str) {
-        if !streamed.is_empty() {
+    fn reset_live_text(&mut self, round: u32, streamed: &str, streamed_thinking: &str) {
+        if !streamed.is_empty() || !streamed_thinking.is_empty() {
             self.emit_reset(round, true);
         }
     }
@@ -3213,7 +3319,10 @@ impl Loop<'_> {
         } else {
             "aborted"
         };
-        let projection = self.projection(status);
+        let mut projection = self.projection(status);
+        if self.interrupted_usage_unconfirmed {
+            projection["usageComplete"] = Value::Bool(false);
+        }
         self.commit_terminal(TerminalCandidate::done(done, projection));
     }
 

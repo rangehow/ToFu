@@ -360,6 +360,7 @@ fn add_fallback_recorded_cost(
 /// without double-counting turns that carry per-round `apiRounds` receipts.
 fn compile_turns_day_cost(
     turns: &[Value],
+    conv_fallback_model: &str,
     pricing_data: &Map<String, Value>,
     usd_to_cny: f64,
 ) -> ConvDayTotals {
@@ -368,7 +369,8 @@ fn compile_turns_day_cost(
         let Some(turn_obj) = turn.as_object() else {
             continue;
         };
-        let turn_model = non_empty_str(turn_obj, &["model", "preset"]).unwrap_or("");
+        let turn_model =
+            non_empty_str(turn_obj, &["model", "preset"]).unwrap_or(conv_fallback_model);
         let turn_provider = non_empty_str(turn_obj, &["providerId", "provider_id"]);
         let mut turn_counted = false;
 
@@ -771,12 +773,22 @@ async fn read_office_payroll(
         match routes.query_many("conversation.turn_usage", payloads).await {
             Ok(projections) => {
                 for ((attr, stamp, _), projection) in chunk.iter().zip(projections) {
+                    let conv_fallback_model = projection
+                        .pointer("/metadata/settings")
+                        .and_then(Value::as_object)
+                        .and_then(|s| non_empty_str(s, &["model", "preset"]))
+                        .unwrap_or("");
                     let turns = projection
                         .get("turns")
                         .and_then(Value::as_array)
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
-                    let totals = compile_turns_day_cost(turns, &pricing_data, usd_to_cny);
+                    let totals = compile_turns_day_cost(
+                        turns,
+                        conv_fallback_model,
+                        &pricing_data,
+                        usd_to_cny,
+                    );
                     if let Some(stamp) = stamp {
                         date_cache.insert(attr.conv_id.clone(), (*stamp, totals.clone()));
                     }
@@ -1056,7 +1068,7 @@ mod tests {
                 }
             }),
         ];
-        let totals = compile_turns_day_cost(&turns, &pricing, 7.0);
+        let totals = compile_turns_day_cost(&turns, "", &pricing, 7.0);
         assert_eq!(totals.turns, 2);
         assert_eq!(totals.api_rounds, 3);
         assert_eq!(totals.input_tokens, 1_003_000);
@@ -1069,6 +1081,28 @@ mod tests {
         assert!(
             totals.cache_savings_cny > 0.0,
             "expected positive cache savings"
+        );
+    }
+
+    #[test]
+    fn compile_turns_day_cost_uses_conversation_fallback_model_for_camel_case_turns() {
+        let pricing = default_pricing();
+        let turns = vec![json!({
+            "usage": {
+                "inputTokens": 1_000_000,
+                "outputTokens": 0,
+                "cacheReadTokens": 0
+            }
+        })];
+        let totals = compile_turns_day_cost(&turns, "deepseek-v3.2", &pricing, 7.0);
+        assert_eq!(totals.turns, 1);
+        assert_eq!(totals.api_rounds, 1);
+        assert_eq!(totals.input_tokens, 1_000_000);
+        // DeepSeek v3.2 input is ~$0.28/M (~2.0 CNY at 7.0), far below legacy $10/M (70 CNY).
+        assert!(
+            totals.cost_cny > 0.5 && totals.cost_cny < 5.0,
+            "expected deepseek fallback pricing, got {} CNY",
+            totals.cost_cny
         );
     }
 

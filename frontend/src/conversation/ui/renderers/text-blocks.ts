@@ -172,7 +172,10 @@ export function renderTextBlock(
     return;
   }
   const turnLive = turn?.status === 'pending' || turn?.status === 'running';
-  const completedText = Boolean(block.terminal) && !turnLive;
+  const terminalAnswer = Boolean(block.terminal) && !turnLive;
+  // Archived pre-tool narration segments (terminal: false) and all prose on
+  // settled turns have completed streaming and must receive full hljs + KaTeX.
+  const completedText = !turnLive || !block.terminal;
   const setBodyHtml = completedText ? setCompletedMarkdownHtml : setStreamingMarkdownHtml;
   const ledger = turn?.actor === 'human' ? null : resolveTurnEvidence(turn?.source.projection);
   const evidenceSig = turn?.actor === 'human' ? '' : evidenceLedgerSignature(turn?.source.projection);
@@ -215,7 +218,7 @@ export function renderTextBlock(
           scope: evidenceScope,
           proseSignature,
           evidenceSignature: evidenceSig,
-          terminal: completedText,
+          terminal: terminalAnswer,
           deliverable: Boolean(block.deliverable),
         },
         {

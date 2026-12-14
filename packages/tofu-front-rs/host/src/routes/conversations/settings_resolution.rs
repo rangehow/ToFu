@@ -433,6 +433,22 @@ pub(super) fn resolve_conv_config_map(
         "workerRuntime".to_owned(),
         worker_runtime.unwrap_or(Value::Null),
     );
+    let disabled_tools: Vec<Value> = pick_val(
+        is_active,
+        ov.get("disabledTools"),
+        conv.get("disabledTools"),
+    )
+    .and_then(Value::as_array)
+    .map(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| Value::String(s.to_owned()))
+            .collect()
+    })
+    .unwrap_or_default();
+    out.insert("disabledTools".to_owned(), Value::Array(disabled_tools));
     out.insert(
         "routing".to_owned(),
         if !preferred_provider_id.is_empty() {
@@ -720,6 +736,29 @@ pub(in crate::routes) fn resolve_conv_settings_map(
         "externalRuntime".to_owned(),
         external_runtime.unwrap_or(Value::Null),
     );
+    let worker_runtime = normalize_external_runtime(
+        conv.get("workerRuntime")
+            .filter(|v| !v.is_null())
+            .or_else(|| ov.get("workerRuntime").filter(|v| !v.is_null())),
+    );
+    out.insert(
+        "workerRuntime".to_owned(),
+        worker_runtime.unwrap_or(Value::Null),
+    );
+    let disabled_tools: Vec<Value> = conv
+        .get("disabledTools")
+        .or_else(|| ov.get("disabledTools"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| Value::String(s.to_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.insert("disabledTools".to_owned(), Value::Array(disabled_tools));
     out.insert("thinkingDepth".to_owned(), thinking_depth);
     out.insert("searchMode".to_owned(), search_mode);
     out.insert(

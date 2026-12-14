@@ -2050,7 +2050,8 @@
     {
      "source": "frontend/src/i18n/index.ts",
      "bindings": [
-      "t"
+      "t",
+      "_i18nLang"
      ]
     },
     {
@@ -2085,18 +2086,6 @@
     {
      "name": "_cacheBreakReason",
      "kind": "function"
-    },
-    {
-     "name": "_cacheBreakState",
-     "kind": "function"
-    },
-    {
-     "name": "_cacheBreakCulprits",
-     "kind": "function"
-    },
-    {
-     "name": "_CP_KEY_SVG",
-     "kind": "value"
     },
     {
      "name": "_CP_WARN_SVG",

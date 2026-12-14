@@ -870,6 +870,9 @@ pub(super) fn build_provider_with_context_window(
             extra_headers: default_headers.clone(),
             inference_profile: None,
             max_tokens: default_max_tokens,
+            provider_id: vendor.as_str().to_owned(),
+            credential_id: String::new(),
+            key_tail: String::new(),
         };
         routes.insert(model.to_owned(), vec![make_target(model)]);
         if let Some(fb) = fallback_model.filter(|s| !s.is_empty() && *s != model) {

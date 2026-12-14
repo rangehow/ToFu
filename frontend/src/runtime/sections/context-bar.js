@@ -92,11 +92,11 @@
    * convention) prompt_tokens already includes cache. Mirrors ui.js:1853. */
   function _promptTokensFromUsage(u) {
     if (!u) return 0;
-    const inp = u.prompt_tokens || u.input_tokens || 0;
-    const cw  = u.cache_write_tokens || u.cache_creation_input_tokens || 0;
-    const cr  = u.cache_read_tokens  || u.cache_read_input_tokens  || 0;
-    if ((cw > 0 || cr > 0) && inp <= cw + cr) return inp + cw + cr;
-    return inp;
+    if (typeof normalizeTokenUsage === 'function') return normalizeTokenUsage(u).totalInputTokens ?? 0;
+    const inp = u.prompt_tokens || u.input_tokens || u.inputTokens || 0;
+    const cw = u.cache_write_tokens || u.cache_creation_input_tokens || u.cacheWriteTokens || 0;
+    const cr = u.cache_read_tokens || u.cache_read_input_tokens || u.cacheReadTokens || 0;
+    return (cw > 0 || cr > 0) && inp < cw + cr ? inp + cw + cr : inp;
   }
 
   /* Estimate the size of the prompt the model JUST received — the

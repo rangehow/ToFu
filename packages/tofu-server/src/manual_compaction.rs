@@ -665,8 +665,14 @@ pub(crate) fn compact(
             .map(|summary| redactor.redact(&summary)),
         quote,
         route: json!({
-            "offeringId":offering_id, "deploymentId":deployment_id,
-            "modelRoutingRevision":route_revision, "providerAttempts":attempts,
+            "modelId": model,
+            "providerId": provider_id,
+            "policy": "manual_compaction",
+            "reason": "manual",
+            "offeringId": offering_id,
+            "deploymentId": deployment_id,
+            "modelRoutingRevision": route_revision,
+            "providerAttempts": attempts,
         }),
         duration_ms: started.elapsed().as_millis() as u64,
         observed_at_ms: SystemTime::now()
@@ -772,17 +778,68 @@ fn publish_response(
                 "blockId": "compaction", "archiveId": archive_id, "trigger": "manual"
             }),
         )]);
+    let quote_usage = &response.quote["usage"];
+    let norm_usage = tofu_core_rs::engine::cost::extract_usage_counts(quote_usage);
+    let usage_details = json!({
+        "inputTokens": norm_usage.input_tokens,
+        "outputTokens": norm_usage.output_tokens,
+        "totalTokens": norm_usage.input_tokens.saturating_add(norm_usage.output_tokens),
+        "cacheReadTokens": norm_usage.cache_read_tokens,
+        "cacheWriteTokens": norm_usage.cache_write_tokens,
+        "thinkingTokens": norm_usage.thinking_tokens,
+    });
+    let quote_cost_usd = response
+        .quote
+        .get("cost_usd")
+        .or_else(|| response.quote.get("costUsd"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .or_else(|| {
+            response
+                .quote
+                .get("billable_micro")
+                .or_else(|| response.quote.get("billableMicro"))
+                .and_then(Value::as_f64)
+                .map(|m| m / 1_000_000.0)
+        });
+    let cost_details = json!({
+        "costUsd": quote_cost_usd,
+        "knownCostUsd": quote_cost_usd,
+        "costBasis": "metered_api_equivalent",
+        "calls": [],
+        "known": quote_cost_usd.is_some(),
+        "callCount": 1,
+        "unknownCallCount": if quote_cost_usd.is_some() { 0 } else { 1 },
+    });
     let mut receipt = build_compaction_receipt(&json!({
         "trigger": "manual", "status": "completed", "strategy": "turns",
         "implementation": "native", "mode": "turns",
-        "summary_generated": true, "summary_text": summary, "summary_usage": response.quote["usage"],
+        "summary_generated": true, "summary_text": summary,
+        "usage_details": usage_details,
+        "cost_details": cost_details,
+        "summary_route": route_evidence,
         "summary_duration_ms": response.duration_ms,
         "summarized_messages": response.source_count,
+        "context_budget": {
+            "tokensBefore": tokens_before as i64,
+            "tokensAfter": tokens_after as i64,
+        },
     }));
     receipt["summary"]["complete"] = Value::Bool(true);
     receipt["summary"]["accepted"] = Value::Bool(true);
-    receipt["summary"]["providerUsage"] = response.quote["usage"].clone();
-    receipt["summary"]["route"] = route_evidence;
+    receipt["summary"]["providerUsage"] = quote_usage.clone();
+    if let (Some(dst), Some(src)) = (
+        receipt
+            .pointer_mut("/summary/route")
+            .and_then(Value::as_object_mut),
+        route_evidence.as_object(),
+    ) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    } else {
+        receipt["summary"]["route"] = route_evidence;
+    }
     let command_id = format!("manual-compaction:{request_id}");
     let mut commit = build_turn_compaction_payload(
         conversation,

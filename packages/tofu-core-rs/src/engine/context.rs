@@ -902,25 +902,47 @@ pub fn enforce_context_before_round(
         // "completed" only on the adoption path. A failed summary settles
         // with an honest failed receipt (below) instead of claiming
         // completion before the outcome is known.
-        let mut receipt_obj = serde_json::Map::new();
+        let receipt_obj;
         let mut failure_code: Option<String> = None;
 
         let adoption_res = match candidate.adoption(verdict, cfg.checklist.as_ref()) {
             Ok(pending) => {
-                receipt_obj.insert("format".into(), json!("tofu.compaction-receipt/v1"));
-                receipt_obj.insert("status".into(), json!("completed"));
-                receipt_obj.insert("trigger".into(), json!(trigger));
-                receipt_obj.insert("model".into(), json!(model));
-                receipt_obj.insert("tokensBefore".into(), json!(tokens_before as i64));
                 let candidate_tokens =
                     estimate_messages_tokens(&pending.view) + cfg.tool_schema_tokens;
                 // A candidate still above the physical ceiling cannot be
                 // admitted after adoption; keep the source view instead of
                 // replacing it with a view the dispatcher must refuse.
                 let fits = candidate_tokens <= budget.hard_ceiling;
-                receipt_obj.insert("tokensAfter".into(), json!(candidate_tokens as i64));
-                receipt_obj.insert("msgsBefore".into(), json!(msgs_before));
-                receipt_obj.insert("msgsAfter".into(), json!(pending.view.len() as i64));
+                let mut built = tofu_compaction::receipt::build_compaction_receipt(&json!({
+                    "trigger": trigger,
+                    "status": "completed",
+                    "strategy": "turns",
+                    "implementation": "native",
+                    "mode": "turns",
+                    "model": model,
+                    "summary_generated": true,
+                    "summary_text": summary_text,
+                    "summary_route": {
+                        "modelId": model,
+                        "policy": "active_conversation_model",
+                        "reason": "auto_compaction",
+                    },
+                    "context_budget": {
+                        "tokensBefore": tokens_before as i64,
+                        "tokensAfter": candidate_tokens as i64,
+                        "hardCeiling": budget.hard_ceiling as i64,
+                    },
+                }))
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+                built.insert("format".into(), json!("tofu.compaction-receipt/v1"));
+                built.insert("model".into(), json!(model));
+                built.insert("tokensBefore".into(), json!(tokens_before as i64));
+                built.insert("tokensAfter".into(), json!(candidate_tokens as i64));
+                built.insert("msgsBefore".into(), json!(msgs_before));
+                built.insert("msgsAfter".into(), json!(pending.view.len() as i64));
+                receipt_obj = built;
                 let mut archive_doc = pending.archive.clone();
                 if let Some(obj) = archive_doc.as_object_mut() {
                     obj.insert("archiveId".into(), json!(archive_id));
@@ -1145,19 +1167,40 @@ pub fn compact_after_context_overflow(
         Ok(text) => text.clone(),
         Err(_) => String::new(),
     };
-    let mut receipt_obj = serde_json::Map::new();
+    let receipt_obj;
     let adoption_res = match candidate.adoption(verdict, checklist) {
         Ok(pending) => {
             let candidate_tokens = estimate_messages_tokens(&pending.view) + tool_schema_tokens;
             let strictly_smaller = candidate_tokens < tokens_before;
-            receipt_obj.insert("format".into(), json!("tofu.compaction-receipt/v1"));
-            receipt_obj.insert("status".into(), json!("completed"));
-            receipt_obj.insert("trigger".into(), json!("context_overflow"));
-            receipt_obj.insert("model".into(), json!(model));
-            receipt_obj.insert("tokensBefore".into(), json!(tokens_before as i64));
-            receipt_obj.insert("tokensAfter".into(), json!(candidate_tokens as i64));
-            receipt_obj.insert("msgsBefore".into(), json!(msgs_before));
-            receipt_obj.insert("msgsAfter".into(), json!(pending.view.len() as i64));
+            let mut built = tofu_compaction::receipt::build_compaction_receipt(&json!({
+                "trigger": "context_overflow",
+                "status": "completed",
+                "strategy": "turns",
+                "implementation": "native",
+                "mode": "turns",
+                "model": model,
+                "summary_generated": true,
+                "summary_text": summary_text,
+                "summary_route": {
+                    "modelId": model,
+                    "policy": "active_conversation_model",
+                    "reason": "context_overflow_recovery",
+                },
+                "context_budget": {
+                    "tokensBefore": tokens_before as i64,
+                    "tokensAfter": candidate_tokens as i64,
+                },
+            }))
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+            built.insert("format".into(), json!("tofu.compaction-receipt/v1"));
+            built.insert("model".into(), json!(model));
+            built.insert("tokensBefore".into(), json!(tokens_before as i64));
+            built.insert("tokensAfter".into(), json!(candidate_tokens as i64));
+            built.insert("msgsBefore".into(), json!(msgs_before));
+            built.insert("msgsAfter".into(), json!(pending.view.len() as i64));
+            receipt_obj = built;
             let mut archive_doc = pending.archive.clone();
             if let Some(obj) = archive_doc.as_object_mut() {
                 obj.insert("archiveId".into(), json!(archive_id));

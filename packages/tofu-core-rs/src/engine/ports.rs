@@ -61,6 +61,9 @@ pub enum StreamItem {
     Thinking(String),
     /// A tool call whose arguments finished streaming (announced live).
     ToolCall(super::types::ToolCall),
+    /// Partial provider-reported usage observed before stream termination
+    /// (e.g. Anthropic `message_start` or Gemini `usageMetadata` prior to abort).
+    Usage(Value),
 }
 
 /// Evidence for one physical metered request. Entering transport means

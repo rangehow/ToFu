@@ -128,18 +128,32 @@ const _COST_CACHE_MAX = 512;
 const _COST_BATCH_MAX = 512;
 let _costBatchScheduled = false;
 
+function _usageCountsForCost(usage) {
+  if (!usage || typeof usage !== 'object') return { inp: 0, out: 0, cw: 0, cr: 0, thk: 0 };
+  if (typeof normalizeTokenUsage === 'function') {
+    const n = normalizeTokenUsage(usage);
+    return {
+      inp: n.totalInputTokens ?? n.inputTokens ?? 0,
+      out: n.outputTokens ?? 0,
+      cw: n.cacheWriteTokens ?? 0,
+      cr: n.cacheReadTokens ?? 0,
+      thk: n.thinkingTokens ?? 0,
+    };
+  }
+  return {
+    inp: usage.prompt_tokens || usage.input_tokens || usage.inputTokens || 0,
+    out: usage.completion_tokens || usage.output_tokens || usage.outputTokens || 0,
+    cw: usage.cache_write_tokens || usage.cache_creation_input_tokens || 0,
+    cr: usage.cache_read_tokens || usage.cache_read_input_tokens || 0,
+    thk: usage.reasoning_tokens || usage.thinking_tokens || 0,
+  };
+}
+
 function _costFingerprint(usage, modelId, providerId) {
   if (!usage) return '';
+  const { inp, out, cw, cr, thk } = _usageCountsForCost(usage);
   // Order-stable, compact key. Token counts uniquely identify the math.
-  return [
-    modelId || '',
-    providerId || '',
-    usage.prompt_tokens || usage.input_tokens || 0,
-    usage.completion_tokens || usage.output_tokens || 0,
-    usage.cache_write_tokens || usage.cache_creation_input_tokens || 0,
-    usage.cache_read_tokens || usage.cache_read_input_tokens || 0,
-    usage.reasoning_tokens || usage.thinking_tokens || 0,
-  ].join('|');
+  return [modelId || '', providerId || '', inp, out, cw, cr, thk].join('|');
 }
 
 function _resolveModelId(modelOrPreset) {
@@ -225,11 +239,7 @@ function _queueCostLookup(fp, usage, modelId, providerId) {
 function calcCostCny(usage, modelOrPreset, providerId) {
   if (!usage) return null;
   // Trivial-zero short-circuit (avoid even a fetch round-trip).
-  const inp = usage.prompt_tokens || usage.input_tokens || 0;
-  const out = usage.completion_tokens || usage.output_tokens || 0;
-  const cw  = usage.cache_write_tokens || usage.cache_creation_input_tokens || 0;
-  const cr  = usage.cache_read_tokens || usage.cache_read_input_tokens || 0;
-  const thk = usage.reasoning_tokens || usage.thinking_tokens || 0;
+  const { inp, out, cw, cr, thk } = _usageCountsForCost(usage);
   if (inp === 0 && out === 0 && cw === 0 && cr === 0 && thk === 0) return null;
 
   const modelId = _resolveModelId(modelOrPreset);

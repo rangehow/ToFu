@@ -67,6 +67,16 @@
       }
     },
     {
+      "key": "subscriptions",
+      "scheme": "setting",
+      "tab": "oauth",
+      "tabLevel": true,
+      "name": {
+        "zh": "订阅登录",
+        "en": "Subscriptions"
+      }
+    },
+    {
       "key": "search",
       "scheme": "setting",
       "tab": "search",
@@ -114,6 +124,26 @@
       "name": {
         "zh": "网络",
         "en": "Network"
+      }
+    },
+    {
+      "key": "database",
+      "scheme": "setting",
+      "tab": "database",
+      "tabLevel": true,
+      "name": {
+        "zh": "数据库",
+        "en": "Database"
+      }
+    },
+    {
+      "key": "devices",
+      "scheme": "setting",
+      "tab": "devices",
+      "tabLevel": true,
+      "name": {
+        "zh": "资源中心",
+        "en": "Resources"
       }
     },
     {
@@ -188,6 +218,16 @@
     },
     {
       "key": "messaging",
+      "scheme": "setting",
+      "tab": "messaging",
+      "tabLevel": true,
+      "name": {
+        "zh": "消息平台",
+        "en": "Messaging"
+      }
+    },
+    {
+      "key": "channels",
       "scheme": "setting",
       "tab": "messaging",
       "tabLevel": true,

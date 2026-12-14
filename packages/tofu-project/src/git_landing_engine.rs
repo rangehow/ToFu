@@ -7,7 +7,7 @@
 //! `landing_ops_core`, `insertion_conflicts`,
 //! `workspace_meta`, `git_lanes_engine`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -23,10 +23,10 @@ use crate::git_lanes_engine;
 use crate::insertion_conflicts;
 use crate::landing_core::{cl_check_staged, cl_parse_changes};
 use crate::landing_ops_core::{
-    bl_blob_defect_check, bl_classify_merge_tree, bl_conflict_advice, bl_conflict_plan,
-    bl_merge_conflict_advice, bl_parse_blobs_batch, bl_sanity_candidates, cl_apply_steps,
-    cl_classify_step, cl_entry_of, cl_filter_plan_changes, cl_finish_generated_steps,
-    cl_index_records, cl_parse_cat_file_batch, cl_parse_ls_tree_entries, cl_read_current,
+    bl_classify_merge_tree, bl_conflict_advice, bl_conflict_plan, bl_has_conflict_triplet,
+    bl_merge_conflict_advice, bl_sanity_candidates, cl_apply_steps, cl_classify_step, cl_entry_of,
+    cl_filter_plan_changes, cl_finish_generated_steps, cl_index_records, cl_parse_ls_tree_entries,
+    cl_read_current,
 };
 use crate::workspace_meta::{wt_has_main_checkout, wt_main_worktree, wt_worktree_with_branch};
 
@@ -899,12 +899,40 @@ pub fn cl_tree_files_rust(
         true,
     )?
     .stdout;
-    let decoded = cl_parse_cat_file_batch(&encode_b64(&raw), &keys)?;
+    let decoded = parse_cat_file_batch_raw_b64(&raw, &keys)?;
     Ok(json!({
         "ok": true,
         "entries": Value::Object(entries),
         "files_b64": decoded,
     }))
+}
+
+fn parse_cat_file_batch_raw_b64(raw: &[u8], keys: &[String]) -> ProjectResult<Value> {
+    let mut out = Map::new();
+    let mut offset = 0usize;
+    for key in keys {
+        let Some(nl_rel) = raw[offset..].iter().position(|&b| b == b'\n') else {
+            return Err(ProjectError::value("truncated cat-file --batch output"));
+        };
+        let end = offset + nl_rel;
+        let header = std::str::from_utf8(&raw[offset..end]).unwrap_or("");
+        let size: usize = header
+            .split_whitespace()
+            .nth(2)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| ProjectError::value("invalid cat-file header size"))?;
+        let data_start = end + 1;
+        let data_end = data_start + size;
+        if data_end > raw.len() {
+            return Err(ProjectError::value("truncated cat-file blob payload"));
+        }
+        out.insert(
+            key.clone(),
+            Value::String(encode_b64(&raw[data_start..data_end])),
+        );
+        offset = (data_end + 1).min(raw.len());
+    }
+    Ok(Value::Object(out))
 }
 
 pub fn cl_generated_tree_rust(
@@ -919,7 +947,6 @@ pub fn cl_generated_tree_rust(
     let idx = tmp.path().join("index");
     let idx_s = idx.to_string_lossy().into_owned();
     let extra = [("GIT_INDEX_FILE", idx_s.as_str())];
-    cl_git(top_p, &["read-tree", tree], env, &extra, None, true)?;
     let mut all_paths: BTreeSet<&str> = BTreeSet::new();
     for k in old_outputs_modes.keys() {
         all_paths.insert(k.as_str());
@@ -927,22 +954,119 @@ pub fn cl_generated_tree_rust(
     for k in outputs_b64.keys() {
         all_paths.insert(k.as_str());
     }
+    let to_hash: Vec<(&str, &str)> = all_paths
+        .iter()
+        .filter_map(|&path| {
+            outputs_b64
+                .get(path)
+                .and_then(Value::as_str)
+                .map(|b64| (path, b64))
+        })
+        .collect();
+
+    let (read_tree_res, hashed_oids_res) = std::thread::scope(|s| {
+        let h_read_tree = s.spawn(|| cl_git(top_p, &["read-tree", tree], env, &extra, None, true));
+        let hashed: ProjectResult<Vec<String>> = if to_hash.is_empty() {
+            Ok(Vec::new())
+        } else {
+            let blob_dir = tmp.path().join("blobs");
+            let can_batch = fs::create_dir(&blob_dir)
+                .ok()
+                .and_then(|()| blob_dir.to_str())
+                .is_some_and(|dir_s| !dir_s.contains('\n') && !dir_s.contains('\r'));
+            if can_batch {
+                let mut stdin_paths = String::with_capacity(to_hash.len() * 64);
+                let mut write_err: Option<ProjectError> = None;
+                for (i, (_, b64_val)) in to_hash.iter().enumerate() {
+                    let bytes = match decode_b64(b64_val) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            write_err = Some(e);
+                            break;
+                        }
+                    };
+                    let file_path = blob_dir.join(i.to_string());
+                    if let Err(e) = fs::write(&file_path, &bytes) {
+                        write_err = Some(ProjectError::os(format!(
+                            "failed to write temp blob {}: {e}",
+                            file_path.display()
+                        )));
+                        break;
+                    }
+                    stdin_paths.push_str(&file_path.to_string_lossy());
+                    stdin_paths.push('\n');
+                }
+                if let Some(err) = write_err {
+                    Err(err)
+                } else {
+                    cl_git(
+                        top_p,
+                        &["hash-object", "-w", "--no-filters", "--stdin-paths"],
+                        env,
+                        &[],
+                        Some(stdin_paths.as_bytes()),
+                        true,
+                    )
+                    .and_then(|out| {
+                        let oids: Vec<String> = out
+                            .stdout_str()
+                            .lines()
+                            .map(|l| l.trim().to_owned())
+                            .filter(|l| !l.is_empty())
+                            .collect();
+                        if oids.len() != to_hash.len() {
+                            Err(ProjectError::value(format!(
+                                "git hash-object returned {} oids for {} blobs",
+                                oids.len(),
+                                to_hash.len()
+                            )))
+                        } else {
+                            Ok(oids)
+                        }
+                    })
+                }
+            } else {
+                let mut oids = Vec::with_capacity(to_hash.len());
+                let mut err: Option<ProjectError> = None;
+                for (_, b64_val) in &to_hash {
+                    match decode_b64(b64_val).and_then(|bytes| {
+                        cl_git(
+                            top_p,
+                            &["hash-object", "-w", "--stdin"],
+                            env,
+                            &[],
+                            Some(&bytes),
+                            true,
+                        )
+                    }) {
+                        Ok(out) => oids.push(out.stdout_str().trim().to_owned()),
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(oids),
+                }
+            }
+        };
+        let rt = h_read_tree
+            .join()
+            .unwrap_or_else(|_| Err(ProjectError::os("read-tree worker panicked")));
+        (rt, hashed)
+    });
+    read_tree_res?;
+    let hashed_oids = hashed_oids_res?;
+    let mut oid_iter = hashed_oids.into_iter();
     let zero = "0".repeat(tree.len());
     let mut records = String::new();
     for path in all_paths {
-        if let Some(b64_val) = outputs_b64.get(path).and_then(Value::as_str) {
-            let bytes = decode_b64(b64_val)?;
-            let oid = cl_git(
-                top_p,
-                &["hash-object", "-w", "--stdin"],
-                env,
-                &[],
-                Some(&bytes),
-                true,
-            )?
-            .stdout_str()
-            .trim()
-            .to_owned();
+        if outputs_b64.get(path).and_then(Value::as_str).is_some() {
+            let oid = oid_iter
+                .next()
+                .ok_or_else(|| ProjectError::value("missing hashed blob oid"))?;
             let mode = old_outputs_modes
                 .get(path)
                 .map(String::as_str)
@@ -1012,7 +1136,19 @@ pub fn cl_prepare_generated_rust(
         }));
     }
     let roots = gi_family_roots(&families)?;
-    let before_res = cl_tree_files_rust(top_p, head, &roots, env)?;
+    let (before_r, merged_r, untracked_r) = std::thread::scope(|s| {
+        let h_before = s.spawn(|| cl_tree_files_rust(top_p, head, &roots, env));
+        let h_merged = s.spawn(|| cl_tree_files_rust(top_p, tree, &roots, env));
+        let untracked = cl_untracked_rust(top_p, &roots, env);
+        let before = h_before
+            .join()
+            .unwrap_or_else(|_| Err(ProjectError::os("before tree_files worker panicked")));
+        let merged = h_merged
+            .join()
+            .unwrap_or_else(|_| Err(ProjectError::os("merged tree_files worker panicked")));
+        (before, merged, untracked)
+    });
+    let before_res = before_r?;
     if !before_res
         .get("ok")
         .and_then(Value::as_bool)
@@ -1036,7 +1172,7 @@ pub fn cl_prepare_generated_rust(
             "",
         ));
     }
-    let merged_res = cl_tree_files_rust(top_p, tree, &roots, env)?;
+    let merged_res = merged_r?;
     if !merged_res
         .get("ok")
         .and_then(Value::as_bool)
@@ -1060,7 +1196,7 @@ pub fn cl_prepare_generated_rust(
             "",
         ));
     }
-    let untracked = cl_untracked_rust(top_p, &roots, env)?;
+    let untracked = untracked_r?;
     let mut all_paths = BTreeSet::new();
     if let Some(m) = before_res.get("files_b64").and_then(Value::as_object) {
         for k in m.keys() {
@@ -1075,9 +1211,33 @@ pub fn cl_prepare_generated_rust(
     for p in &untracked {
         all_paths.insert(p.clone());
     }
+    let ordered_paths: Vec<String> = all_paths.into_iter().collect();
+    let cur_results: Vec<(String, ProjectResult<Value>)> = if ordered_paths.len() <= 1 {
+        ordered_paths
+            .into_iter()
+            .map(|p| {
+                let cur = cl_read_current(top, &p, true);
+                (p, cur)
+            })
+            .collect()
+    } else {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = ordered_paths
+                .iter()
+                .map(|p| {
+                    let path_ref = p.as_str();
+                    s.spawn(move || (path_ref.to_owned(), cl_read_current(top, path_ref, true)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("cl_read_current worker panicked"))
+                .collect()
+        })
+    };
     let mut observed = Map::new();
-    for path in all_paths {
-        let cur = cl_read_current(top, &path, true)?;
+    for (path, cur_res) in cur_results {
+        let cur = cur_res?;
         let kind = cur.get("kind").and_then(Value::as_str).unwrap_or("");
         if !matches!(kind, "file" | "missing") {
             return Ok(refused_json(
@@ -2319,7 +2479,7 @@ pub fn bl_resolve_top_and_label_rust(
     branch: &str,
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
-    let top: PathBuf = if let Some(into_dir) = into {
+    let (top, existing_common): (PathBuf, Option<PathBuf>) = if let Some(into_dir) = into {
         let out = cl_git(
             Path::new(into_dir),
             &["rev-parse", "--show-toplevel"],
@@ -2329,7 +2489,7 @@ pub fn bl_resolve_top_and_label_rust(
             true,
         )?
         .stdout_str();
-        PathBuf::from(out.trim())
+        (PathBuf::from(out.trim()), None)
     } else {
         let common = bl_common_dir(Path::new(cwd), env)?;
         let common_s = common.to_string_lossy();
@@ -2340,42 +2500,60 @@ pub fn bl_resolve_top_and_label_rust(
                 "Pass --into CHECKOUT.",
             ));
         }
-        PathBuf::from(wt_main_worktree(&common_s))
+        let main_wt = PathBuf::from(wt_main_worktree(&common_s));
+        (main_wt, Some(common))
     };
-    let source_ref = cl_git(
-        &top,
-        &["rev-parse", "--symbolic-full-name", branch],
-        env,
-        &[],
-        None,
-        false,
-    )?
-    .stdout_str()
-    .trim()
-    .to_owned();
+    let (source_ref_res, common_res, target_short_res) = std::thread::scope(|s| {
+        let top_ref = &top;
+        let h_src = s.spawn(move || {
+            cl_git(
+                top_ref,
+                &["rev-parse", "--symbolic-full-name", branch],
+                env,
+                &[],
+                None,
+                false,
+            )
+        });
+        let h_common = if existing_common.is_none() {
+            Some(s.spawn(move || bl_common_dir(top_ref, env)))
+        } else {
+            None
+        };
+        let target_short = cl_git(
+            top_ref,
+            &["symbolic-ref", "-q", "--short", "HEAD"],
+            env,
+            &[],
+            None,
+            false,
+        );
+        let src = h_src
+            .join()
+            .unwrap_or_else(|_| Err(ProjectError::os("source_ref worker panicked")));
+        let common = h_common.map(|h| {
+            h.join()
+                .unwrap_or_else(|_| Err(ProjectError::os("common_dir worker panicked")))
+        });
+        (src, common, target_short)
+    });
+    let source_ref = source_ref_res?.stdout_str().trim().to_owned();
     let is_branch = source_ref.starts_with("refs/heads/");
     let label = if let Some(stripped) = source_ref.strip_prefix("refs/heads/") {
         stripped.to_owned()
     } else {
         truncate_chars(branch, 12).to_owned()
     };
-    let common = bl_common_dir(&top, env)?;
+    let common = match existing_common {
+        Some(c) => c,
+        None => common_res.expect("common_dir spawned when into is Some")?,
+    };
     let worktree = if is_branch {
         wt_worktree_with_branch(&common.to_string_lossy(), &source_ref)?
     } else {
         None
     };
-    let target_short = cl_git(
-        &top,
-        &["symbolic-ref", "-q", "--short", "HEAD"],
-        env,
-        &[],
-        None,
-        false,
-    )?
-    .stdout_str()
-    .trim()
-    .to_owned();
+    let target_short = target_short_res?.stdout_str().trim().to_owned();
     Ok(json!({
         "status": "ok",
         "top": top.to_string_lossy(),
@@ -2747,6 +2925,48 @@ pub fn bl_loop_head_state_rust(
     }))
 }
 
+struct RawBlobBatch {
+    raw: Vec<u8>,
+    ranges: HashMap<String, (usize, usize)>,
+}
+
+impl RawBlobBatch {
+    fn get(&self, oid: &str) -> Option<&[u8]> {
+        let &(start, end) = self.ranges.get(oid)?;
+        Some(&self.raw[start..end])
+    }
+}
+
+fn is_jsonc_path(path: &str) -> bool {
+    path == "tsconfig.json" || path == "pyrightconfig.json" || path.starts_with(".vscode/")
+}
+
+fn blob_defect_check_bytes(path: &str, data: &[u8]) -> (Option<String>, bool) {
+    if data.contains(&0u8) {
+        return (None, false);
+    }
+    let is_test = path.starts_with("tests/") || path.contains("/tests/");
+    if !is_test && bl_has_conflict_triplet(data) {
+        return (Some("unresolved merge conflict markers".to_owned()), false);
+    }
+    if path.ends_with(".py") {
+        match std::str::from_utf8(data) {
+            Ok(_) => return (None, true),
+            Err(e) => return (Some(format!("invalid UTF-8: {e}")), false),
+        }
+    } else if path.ends_with(".json") && !is_jsonc_path(path) {
+        match std::str::from_utf8(data) {
+            Err(e) => return (Some(format!("invalid JSON: {e}")), false),
+            Ok(text) => {
+                if let Err(e) = serde_json::from_str::<Value>(text) {
+                    return (Some(format!("invalid JSON: {e}")), false);
+                }
+            }
+        }
+    }
+    (None, false)
+}
+
 pub fn bl_sanity_check_tree_rust(
     top: &str,
     head: &str,
@@ -2776,18 +2996,21 @@ pub fn bl_sanity_check_tree_rust(
     if candidates.is_empty() {
         return Ok(json!({ "status": "ok", "py_candidates": [] }));
     }
-    let read_blobs = |oids: &[String]| -> ProjectResult<BTreeMap<String, String>> {
+    let read_blobs = |oids: &[String]| -> ProjectResult<RawBlobBatch> {
         let mut unique = Vec::new();
         let mut seen = HashSet::new();
         for o in oids {
-            if !o.is_empty() && seen.insert(o.clone()) {
-                unique.push(o.clone());
+            if !o.is_empty() && seen.insert(o.as_str()) {
+                unique.push(o.as_str());
             }
         }
         if unique.is_empty() {
-            return Ok(BTreeMap::new());
+            return Ok(RawBlobBatch {
+                raw: Vec::new(),
+                ranges: HashMap::new(),
+            });
         }
-        let mut stdin_s = String::new();
+        let mut stdin_s = String::with_capacity(unique.len() * 41);
         for o in &unique {
             stdin_s.push_str(o);
             stdin_s.push('\n');
@@ -2801,16 +3024,32 @@ pub fn bl_sanity_check_tree_rust(
             true,
         )?
         .stdout;
-        let val = bl_parse_blobs_batch(&encode_b64(&raw), &unique)?;
-        let mut map = BTreeMap::new();
-        if let Some(obj) = val.as_object() {
-            for (k, v) in obj {
-                if let Some(s) = v.as_str() {
-                    map.insert(k.clone(), s.to_owned());
+        let mut ranges = HashMap::with_capacity(unique.len());
+        let mut offset = 0usize;
+        for oid in unique {
+            if offset >= raw.len() {
+                break;
+            }
+            let Some(nl_rel) = raw[offset..].iter().position(|&b| b == b'\n') else {
+                break;
+            };
+            let end = offset + nl_rel;
+            let header = String::from_utf8_lossy(&raw[offset..end]);
+            let mut parts = header.split_whitespace();
+            let _obj = parts.next();
+            let kind = parts.next();
+            let size_s = parts.next();
+            offset = end + 1;
+            if kind == Some("blob") {
+                if let Some(Ok(size)) = size_s.map(str::parse::<usize>) {
+                    if offset + size <= raw.len() {
+                        ranges.insert(oid.to_owned(), (offset, offset + size));
+                        offset = (offset + size + 1).min(raw.len());
+                    }
                 }
             }
         }
-        Ok(map)
+        Ok(RawBlobBatch { raw, ranges })
     };
     let mut parsed_cands: Vec<(String, String, String)> = Vec::with_capacity(candidates.len());
     let mut new_oids = Vec::with_capacity(candidates.len());
@@ -2829,19 +3068,14 @@ pub fn bl_sanity_check_tree_rust(
     let mut broken: Vec<(String, String, String)> = Vec::new();
     let mut py_cands: Vec<(String, String, String)> = Vec::new();
     for (path, old_oid, new_oid) in &parsed_cands {
-        let Some(data_b64) = new_blobs.get(new_oid) else {
+        let Some(data) = new_blobs.get(new_oid) else {
             continue;
         };
-        let chk = bl_blob_defect_check(path, data_b64)?;
-        let defect = chk.get("defect").and_then(Value::as_str).unwrap_or("");
-        if !defect.is_empty() {
-            broken.push((path.clone(), old_oid.clone(), defect.to_owned()));
-        } else if chk
-            .get("need_py_compile")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            py_cands.push((path.clone(), old_oid.clone(), data_b64.clone()));
+        let (defect, need_py_compile) = blob_defect_check_bytes(path, data);
+        if let Some(defect) = defect {
+            broken.push((path.clone(), old_oid.clone(), defect));
+        } else if need_py_compile {
+            py_cands.push((path.clone(), old_oid.clone(), encode_b64(data)));
         }
     }
     let mut old_oids_needed: Vec<String> = Vec::new();
@@ -2858,13 +3092,9 @@ pub fn bl_sanity_check_tree_rust(
     let old_blobs = read_blobs(&old_oids_needed)?;
     let mut newly_broken: Vec<String> = Vec::new();
     for (path, old_oid, defect) in broken {
-        let already_broken = if let Some(old_b64) = old_blobs.get(&old_oid) {
-            let old_chk = bl_blob_defect_check(&path, old_b64)?;
-            !old_chk
-                .get("defect")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .is_empty()
+        let already_broken = if let Some(old_data) = old_blobs.get(&old_oid) {
+            let (old_defect, _) = blob_defect_check_bytes(&path, old_data);
+            old_defect.is_some()
         } else {
             false
         };
@@ -2875,7 +3105,7 @@ pub fn bl_sanity_check_tree_rust(
     let py_json: Vec<Value> = py_cands
         .into_iter()
         .map(|(path, old_oid, new_b64)| {
-            let old_b64 = old_blobs.get(&old_oid).cloned();
+            let old_b64 = old_blobs.get(&old_oid).map(encode_b64);
             json!({
                 "path": path,
                 "new_b64": new_b64,

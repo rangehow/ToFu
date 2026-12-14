@@ -1,6 +1,16 @@
 //! Resident command-control TCP server, request validation, handler, and storage RPC metrics.
 
 use super::*;
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct WireControlResponse<'a> {
+    format: &'static str,
+    #[serde(rename = "requestId")]
+    request_id: &'a str,
+    result: &'a Value,
+    error: Option<&'a str>,
+}
 
 /// Exact bucket boundaries from `packages/tofu-core-utils/src/key_stats`.
 pub const STORAGE_RPC_BUCKETS: [f64; 13] = [
@@ -1307,15 +1317,20 @@ pub fn validate_request(
     })
 }
 
-pub(super) fn encode_frame(value: &Value) -> io::Result<Vec<u8>> {
-    let payload =
-        serde_json::to_vec(value).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    let len = u32::try_from(payload.len())
+pub(super) fn encode_frame_serializable<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut out, value)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let payload_len = out.len() - 4;
+    let len = u32::try_from(payload_len)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "control frame exceeds u32"))?;
-    let mut out = Vec::with_capacity(4 + payload.len());
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(&payload);
+    out[..4].copy_from_slice(&len.to_be_bytes());
     Ok(out)
+}
+
+pub(super) fn encode_frame(value: &Value) -> io::Result<Vec<u8>> {
+    encode_frame_serializable(value)
 }
 
 pub(super) fn read_frame(stream: &mut TcpStream) -> io::Result<Value> {
@@ -1333,24 +1348,32 @@ pub(super) fn read_frame(stream: &mut TcpStream) -> io::Result<Value> {
     serde_json::from_slice(&body).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
+struct WorkerPoolState {
+    pending: VecDeque<TcpStream>,
+    idle_workers: usize,
+    closing: bool,
+}
+
 struct ServerShared {
     service_id: String,
     token: String,
     closing: AtomicBool,
     active_connections: AtomicUsize,
-    next_conn_id: AtomicU64,
-    conn_handles: Mutex<HashMap<u64, JoinHandle<()>>>,
+    pool: Mutex<WorkerPoolState>,
+    pool_wake: Condvar,
     registry: Option<Arc<ActiveTurnRegistry>>,
     started_at_ms: u64,
 }
 
 /// Loopback-only `command_control_v1` control server.
-/// Spawns one OS thread per connection (no pool cap) and joins every active
-/// handler before `close()` returns.
+/// Keeps the strict one-connection-per-request wire contract (`contracts/command_control_v1.json`)
+/// with an uncapped demand-driven worker executor (no pool cap, no queue wait)
+/// that reuses idle worker threads across sequential connections and joins every
+/// worker cleanly before `close()` returns.
 pub struct CommandControlServer {
     pub(super) endpoint: ControlEndpoint,
     shared: Arc<ServerShared>,
-    acceptor: Option<JoinHandle<()>>,
+    acceptor: Option<JoinHandle<Vec<JoinHandle<()>>>>,
 }
 
 impl CommandControlServer {
@@ -1395,14 +1418,19 @@ impl CommandControlServer {
             token,
             closing: AtomicBool::new(false),
             active_connections: AtomicUsize::new(0),
-            next_conn_id: AtomicU64::new(1),
-            conn_handles: Mutex::new(HashMap::new()),
+            pool: Mutex::new(WorkerPoolState {
+                pending: VecDeque::new(),
+                idle_workers: 0,
+                closing: false,
+            }),
+            pool_wake: Condvar::new(),
             registry,
             started_at_ms: now_unix_ms(),
         });
 
         let accept_shared = Arc::clone(&shared);
         let acceptor = thread::spawn(move || {
+            let mut workers: Vec<JoinHandle<()>> = Vec::new();
             for incoming in listener.incoming() {
                 if accept_shared.closing.load(Ordering::SeqCst) {
                     break;
@@ -1418,38 +1446,29 @@ impl CommandControlServer {
                     let _ = stream.shutdown(Shutdown::Both);
                     break;
                 }
-                let conn_id = accept_shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
-                accept_shared
-                    .active_connections
-                    .fetch_add(1, Ordering::SeqCst);
-                let conn_shared = Arc::clone(&accept_shared);
-                let conn_handler = Arc::clone(&handler);
-                // Reap any already-finished connection handles opportunistically
-                // without capping admission.
-                let handle = thread::spawn(move || {
-                    serve_connection(stream, &conn_shared, conn_handler.as_ref());
-                    conn_shared
-                        .active_connections
-                        .fetch_sub(1, Ordering::SeqCst);
-                });
-                let mut handles = accept_shared
-                    .conn_handles
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let finished_ids: Vec<u64> = handles
-                    .iter()
-                    .filter(|(_, h)| h.is_finished())
-                    .map(|(&id, _)| id)
-                    .collect();
-                for id in finished_ids {
-                    if let Some(done) = handles.remove(&id) {
-                        if done.join().is_err() {
-                            eprintln!("resident: control connection worker {id} panicked");
-                        }
+                let need_spawn = {
+                    let mut pool = accept_shared.pool.lock().unwrap_or_else(|e| e.into_inner());
+                    if pool.closing {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        break;
                     }
+                    pool.pending.push_back(stream);
+                    if pool.pending.len() <= pool.idle_workers {
+                        accept_shared.pool_wake.notify_one();
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if need_spawn {
+                    let worker_shared = Arc::clone(&accept_shared);
+                    let worker_handler = Arc::clone(&handler);
+                    workers.push(thread::spawn(move || {
+                        run_control_worker(worker_shared, worker_handler);
+                    }));
                 }
-                handles.insert(conn_id, handle);
             }
+            workers
         });
 
         Ok(Self {
@@ -1495,29 +1514,64 @@ impl CommandControlServer {
 
     fn shutdown_and_join(&mut self) {
         self.shared.closing.store(true, Ordering::SeqCst);
-        // Best-effort loopback wakeup connect to unblock `listener.incoming()`.
-        let addr: SocketAddr = format!("{}:{}", self.endpoint.host, self.endpoint.port)
-            .parse()
-            .expect("loopback control address parses");
-        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
-        if let Some(acceptor) = self.acceptor.take() {
-            if acceptor.join().is_err() {
-                eprintln!("resident: control server acceptor thread panicked");
-            }
+        {
+            let mut pool = self.shared.pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.closing = true;
+            self.shared.pool_wake.notify_all();
         }
-        let handles: Vec<JoinHandle<()>> = {
-            let mut map = self
-                .shared
-                .conn_handles
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            map.drain().map(|(_, h)| h).collect()
+        // Best-effort loopback wakeup connect to unblock `listener.incoming()`.
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.endpoint.port));
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        let handles = if let Some(acceptor) = self.acceptor.take() {
+            match acceptor.join() {
+                Ok(workers) => workers,
+                Err(_) => {
+                    eprintln!("resident: control server acceptor thread panicked");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
         };
+        // Wake idle workers again in case a worker was spawned right before acceptor exited.
+        {
+            let mut pool = self.shared.pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.closing = true;
+            self.shared.pool_wake.notify_all();
+        }
         for handle in handles {
             if handle.join().is_err() {
                 eprintln!("resident: control connection worker panicked during shutdown");
             }
         }
+    }
+}
+
+fn run_control_worker(shared: Arc<ServerShared>, handler: Arc<dyn ControlHandler>) {
+    loop {
+        let stream = {
+            let mut pool = shared.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(stream) = pool.pending.pop_front() {
+                stream
+            } else if pool.closing {
+                return;
+            } else {
+                pool.idle_workers += 1;
+                pool = shared
+                    .pool_wake
+                    .wait_while(pool, |state| state.pending.is_empty() && !state.closing)
+                    .unwrap_or_else(|e| e.into_inner());
+                pool.idle_workers -= 1;
+                if let Some(stream) = pool.pending.pop_front() {
+                    stream
+                } else {
+                    return;
+                }
+            }
+        };
+        shared.active_connections.fetch_add(1, Ordering::SeqCst);
+        serve_connection(stream, &shared, handler.as_ref());
+        shared.active_connections.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1627,15 +1681,15 @@ fn serve_connection(mut stream: TcpStream, shared: &ServerShared, handler: &dyn 
         }
     };
 
-    let response = json!({
-        "format": FORMAT,
-        "requestId": request_id,
-        "result": result,
-        "error": error,
-    });
-    match encode_frame(&response) {
+    let response = WireControlResponse {
+        format: FORMAT,
+        request_id: &request_id,
+        result: &result,
+        error: error.as_deref(),
+    };
+    match encode_frame_serializable(&response) {
         Ok(encoded) => {
-            if let Err(err) = stream.write_all(&encoded).and_then(|()| stream.flush()) {
+            if let Err(err) = stream.write_all(&encoded) {
                 if !matches!(
                     err.kind(),
                     io::ErrorKind::BrokenPipe

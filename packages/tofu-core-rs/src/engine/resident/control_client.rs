@@ -1,6 +1,25 @@
 //! Resident command-control TCP client and per-method reply budgets.
 
 use super::*;
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct WireControlRequest<'a> {
+    format: &'static str,
+    #[serde(rename = "serviceId")]
+    service_id: &'a str,
+    token: &'a str,
+    #[serde(rename = "requestId")]
+    request_id: &'a str,
+    #[serde(rename = "ownerId")]
+    owner_id: u64,
+    method: &'a str,
+    #[serde(rename = "taskId")]
+    task_id: &'a str,
+    params: &'a Value,
+    #[serde(rename = "deadlineUnixMs")]
+    deadline_unix_ms: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlClientError {
@@ -178,18 +197,25 @@ impl CommandControlClient {
                 now_unix_ms() + budget_ms
             }
         });
-        let payload = json!({
-            "format": FORMAT,
-            "serviceId": endpoint.service_id,
-            "token": endpoint.token,
-            "requestId": request_id,
-            "ownerId": owner_id,
-            "method": method,
-            "taskId": task_id,
-            "params": params,
-            "deadlineUnixMs": deadline,
-        });
-        let response = Self::send_json(endpoint, &payload, cancel)?;
+        let wire_request = WireControlRequest {
+            format: FORMAT,
+            service_id: &endpoint.service_id,
+            token: &endpoint.token,
+            request_id: &request_id,
+            owner_id,
+            method,
+            task_id,
+            params: &params,
+            deadline_unix_ms: deadline,
+        };
+        let encoded =
+            super::control_server::encode_frame_serializable(&wire_request).map_err(|err| {
+                ControlClientError {
+                    code: "control_failed".into(),
+                    detail: format!("encode failed: {err}"),
+                }
+            })?;
+        let response = Self::send_encoded(endpoint, method, deadline, &encoded, cancel)?;
         let obj = response.as_object().ok_or_else(|| ControlClientError {
             code: "control_unavailable".into(),
             detail: "response is not a JSON object".into(),
@@ -217,24 +243,42 @@ impl CommandControlClient {
         endpoint: &ControlEndpoint,
         payload: &Value,
     ) -> Result<Value, ControlClientError> {
-        Self::send_json(endpoint, payload, None)
+        let method = payload["method"].as_str().unwrap_or("");
+        let deadline_unix_ms = payload["deadlineUnixMs"].as_u64().unwrap_or(0);
+        let encoded = encode_frame(payload).map_err(|err| ControlClientError {
+            code: "control_failed".into(),
+            detail: format!("encode failed: {err}"),
+        })?;
+        Self::send_encoded(endpoint, method, deadline_unix_ms, &encoded, None)
     }
 
-    fn send_json(
+    fn send_encoded(
         endpoint: &ControlEndpoint,
-        payload: &Value,
+        method: &str,
+        deadline_unix_ms: u64,
+        encoded: &[u8],
         cancel: Option<&CancelToken>,
     ) -> Result<Value, ControlClientError> {
-        let addr: SocketAddr = format!("{}:{}", endpoint.host, endpoint.port)
-            .parse()
-            .map_err(|err| ControlClientError {
-                code: "control_unavailable".into(),
-                detail: format!("invalid endpoint address: {err}"),
-            })?;
+        let addr: SocketAddr = if endpoint.host == "127.0.0.1" {
+            SocketAddr::from(([127, 0, 0, 1], endpoint.port))
+        } else {
+            format!("{}:{}", endpoint.host, endpoint.port)
+                .parse()
+                .map_err(|err| ControlClientError {
+                    code: "control_unavailable".into(),
+                    detail: format!("invalid endpoint address: {err}"),
+                })?
+        };
         if !addr.ip().is_loopback() {
             return Err(ControlClientError {
                 code: "control_unavailable".into(),
                 detail: "command_control_v1 client connects to loopback only".into(),
+            });
+        }
+        if method == "browser_poll" && encoded.len().saturating_sub(4) > MAX_CONTROL_FRAME_BYTES {
+            return Err(ControlClientError {
+                code: "browser_poll_too_large".into(),
+                detail: "browser poll exceeds the private frame limit".into(),
             });
         }
         let timeout = Duration::from_millis(ACKNOWLEDGEMENT_MS);
@@ -243,8 +287,6 @@ impl CommandControlClient {
                 code: "control_unavailable".into(),
                 detail: format!("connect failed: {err}"),
             })?;
-        let method = payload["method"].as_str().unwrap_or("");
-        let deadline_unix_ms = payload["deadlineUnixMs"].as_u64().unwrap_or(0);
         stream
             .set_read_timeout(reply_read_timeout(method, deadline_unix_ms))
             .map_err(|err| ControlClientError {
@@ -259,21 +301,8 @@ impl CommandControlClient {
             })?;
         // Best-effort TCP_NODELAY latency hint for small loopback control frames.
         let _ = stream.set_nodelay(true);
-        let encoded = encode_frame(payload).map_err(|err| ControlClientError {
-            code: "control_failed".into(),
-            detail: format!("encode failed: {err}"),
-        })?;
-        if payload["method"] == "browser_poll"
-            && encoded.len().saturating_sub(4) > MAX_CONTROL_FRAME_BYTES
-        {
-            return Err(ControlClientError {
-                code: "browser_poll_too_large".into(),
-                detail: "browser poll exceeds the private frame limit".into(),
-            });
-        }
         stream
-            .write_all(&encoded)
-            .and_then(|()| stream.flush())
+            .write_all(encoded)
             .map_err(|err| ControlClientError {
                 code: "control_unavailable".into(),
                 detail: format!("write failed: {err}"),

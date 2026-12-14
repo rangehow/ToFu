@@ -265,27 +265,41 @@ impl CandidateTransaction {
 
     pub fn require_unchanged_checkout(&self, checkout: &Path, target: &str) -> ProjectResult<()> {
         checked_oid(target)?;
-        let entries = git(checkout, &["ls-files", "-v", "-z"], true)?;
+        let (entries_res, diff_res, head_res) = std::thread::scope(|s| {
+            let h_entries = s.spawn(|| git(checkout, &["ls-files", "-v", "-z"], true));
+            let h_diff = s.spawn(|| {
+                git(
+                    checkout,
+                    &[
+                        "-c",
+                        "core.fileMode=true",
+                        "diff",
+                        "--quiet",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "HEAD",
+                        "--",
+                    ],
+                    false,
+                )
+            });
+            let head = revision(checkout, "HEAD");
+            let entries = h_entries
+                .join()
+                .unwrap_or_else(|_| Err(lane_err("ls-files worker panicked")));
+            let diff = h_diff
+                .join()
+                .unwrap_or_else(|_| Err(lane_err("diff worker panicked")));
+            (entries, diff, head)
+        });
+        let entries = entries_res?;
         let hidden = entries
             .stdout
             .split(|byte| *byte == 0)
             .filter_map(|entry| entry.first())
             .any(|tag| *tag == b'S' || tag.is_ascii_lowercase());
-        let diff = git(
-            checkout,
-            &[
-                "-c",
-                "core.fileMode=true",
-                "diff",
-                "--quiet",
-                "--no-ext-diff",
-                "--no-textconv",
-                "HEAD",
-                "--",
-            ],
-            false,
-        )?;
-        if hidden || diff.code != 0 || revision(checkout, "HEAD")?.as_deref() != Some(target) {
+        let diff = diff_res?;
+        if hidden || diff.code != 0 || head_res?.as_deref() != Some(target) {
             return Err(lane_err(
                 "The project gate changed tracked candidate sources",
             ));

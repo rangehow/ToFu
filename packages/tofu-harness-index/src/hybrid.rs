@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::bm25::{Bm25Index, LightDocMeta, SearchFilter};
+use crate::bm25::{Bm25Index, SearchFilter};
 use crate::cache::HybridReadCache;
 use crate::kv::{KvRead, KvWrite};
 use crate::vector::{
@@ -262,6 +262,62 @@ impl HybridIndex {
         Ok(())
     }
 
+    /// Atomically batch-upserts a slice of documents into both the BM25 inverted index and
+    /// the HNSW vector graph.
+    ///
+    /// Pre-validates every document ID, vector finiteness, dimensionality, and metric BEFORE
+    /// mutating any KV keys so invalid inputs never leave partial index state. Reuses a single
+    /// contiguous vector slab, in-memory HNSW adjacency lists, and accumulated BM25 `df` deltas
+    /// across the batch, flushing each dirty `vnode`, `df`, and metadata key ONCE at batch end
+    /// while producing 100% bit-for-bit identical KV entries and recall to sequential [`Self::upsert`].
+    pub fn upsert_batch<K: KvWrite + ?Sized>(
+        &self,
+        kv: &mut K,
+        docs: &[HybridDoc],
+    ) -> Result<(), IndexError> {
+        if docs.is_empty() {
+            return Ok(());
+        }
+
+        for doc in docs {
+            validate_doc_id(&doc.id)?;
+        }
+
+        let initial_vmeta = self.vector.metadata(kv)?;
+        let mut expected_dim = initial_vmeta.map(|m| m.dim as usize);
+        for doc in docs {
+            if let Some(ref emb) = doc.embedding {
+                validate_vector(emb)?;
+                u32::try_from(emb.len()).map_err(|_| {
+                    IndexError::InvalidVector("vector length exceeds u32::MAX".to_string())
+                })?;
+                if let Some(existing) = initial_vmeta {
+                    if existing.metric != self.vector.metric() {
+                        return Err(IndexError::MetricMismatch {
+                            expected: existing.metric,
+                            actual: self.vector.metric(),
+                        });
+                    }
+                }
+                if let Some(edim) = expected_dim {
+                    if emb.len() != edim {
+                        return Err(IndexError::DimensionMismatch {
+                            expected: edim,
+                            actual: emb.len(),
+                        });
+                    }
+                } else {
+                    expected_dim = Some(emb.len());
+                }
+            }
+        }
+
+        self.bm25.upsert_documents_batch_validated(kv, docs)?;
+        self.vector
+            .upsert_vectors_batch_validated(kv, docs, initial_vmeta)?;
+        Ok(())
+    }
+
     /// Deletes a document from both the BM25 inverted index and the HNSW vector graph.
     ///
     /// Returns `Ok(true)` if the document existed in either sub-index.
@@ -333,23 +389,28 @@ impl HybridIndex {
             vector_rank: Option<usize>,
             matched_terms: Vec<String>,
             doc_loaded: bool,
+            has_created_at: bool,
             namespace: String,
             metadata: Value,
             created_at_ms: u64,
         }
 
-        let defer_doc_meta = filter.is_empty() && query.temporal_boost.is_none();
         let mut merged: HashMap<String, Accumulator> = HashMap::new();
+        let mut doc_key_buf = self.bm25.doc_prefix();
+        let doc_prefix_len = doc_key_buf.len();
 
-        // 1. BM25 retrieval leg (defers DocMeta JSON decodes when unfiltered + no temporal boost).
+        // 1. BM25 retrieval leg: always defers full `LightDocMeta` materialization until
+        //    after RRF + TemporalBoost ranking & truncation to `query.limit`.
         if let Some(text) = text_query {
-            if defer_doc_meta {
+            if filter.is_empty() {
                 let bm25_hits = self.bm25.search_bm25_deferred(kv, text, candidate_limit)?;
                 for (idx, hit) in bm25_hits.into_iter().enumerate() {
                     let rank = idx + 1;
-                    let (doc_loaded, namespace, metadata, created_at_ms) = match hit.loaded_doc {
-                        Some(doc) => (true, doc.namespace, doc.metadata, doc.created_at_ms),
-                        None => (false, String::new(), Value::Null, 0),
+                    let (doc_loaded, has_created_at, namespace, metadata, created_at_ms) = match hit
+                        .loaded_doc
+                    {
+                        Some(doc) => (true, true, doc.namespace, doc.metadata, doc.created_at_ms),
+                        None => (false, false, String::new(), Value::Null, 0),
                     };
                     merged.insert(
                         hit.doc_id,
@@ -361,6 +422,7 @@ impl HybridIndex {
                             vector_rank: None,
                             matched_terms: hit.matched_terms,
                             doc_loaded,
+                            has_created_at,
                             namespace,
                             metadata,
                             created_at_ms,
@@ -368,9 +430,15 @@ impl HybridIndex {
                     );
                 }
             } else {
-                let bm25_hits = self.bm25.search_bm25(kv, text, &filter, candidate_limit)?;
+                let bm25_hits =
+                    self.bm25
+                        .search_bm25_filtered_deferred(kv, text, &filter, candidate_limit)?;
                 for (idx, hit) in bm25_hits.into_iter().enumerate() {
                     let rank = idx + 1;
+                    let (doc_loaded, namespace, metadata, created_at_ms) = match hit.loaded_doc {
+                        Some(doc) => (true, doc.namespace, doc.metadata, doc.created_at_ms),
+                        None => (false, String::new(), Value::Null, hit.created_at_ms),
+                    };
                     merged.insert(
                         hit.doc_id,
                         Accumulator {
@@ -380,10 +448,11 @@ impl HybridIndex {
                             vector_distance: None,
                             vector_rank: None,
                             matched_terms: hit.matched_terms,
-                            doc_loaded: true,
-                            namespace: hit.namespace,
-                            metadata: hit.metadata,
-                            created_at_ms: hit.created_at_ms,
+                            doc_loaded,
+                            has_created_at: true,
+                            namespace,
+                            metadata,
+                            created_at_ms,
                         },
                     );
                 }
@@ -391,26 +460,30 @@ impl HybridIndex {
         }
 
         // 2. Vector HNSW / exact-scan retrieval leg.
-        // Fast-path unfiltered search avoids per-visited-node DocMeta JSON decodes during traversal.
+        //    Uses O(1) binary header filtering when `!filter.is_empty()` and always defers
+        //    full `LightDocMeta` decode to the final top-`query.limit` returned hits.
         if let Some(emb) = vec_query {
-            let mut doc_cache: HashMap<String, Option<LightDocMeta>> = HashMap::new();
+            let mut filter_cache: HashMap<String, Option<(bool, u64)>> = HashMap::new();
             let vec_hits = if filter.is_empty() {
                 self.vector.search_vectors(kv, emb, candidate_limit)?
             } else {
                 self.vector
                     .search_vectors_filtered(kv, emb, candidate_limit, |doc_id| {
-                        let doc_opt = match doc_cache.get(doc_id) {
-                            Some(cached) => cached.as_ref(),
+                        let cached = match filter_cache.get(doc_id) {
+                            Some(&entry) => entry,
                             None => {
-                                let loaded = self.bm25.get_document_light(kv, doc_id)?;
-                                doc_cache.insert(doc_id.to_string(), loaded);
-                                doc_cache.get(doc_id).and_then(Option::as_ref)
+                                let entry = self.bm25.check_document_filter_scratch(
+                                    kv,
+                                    &mut doc_key_buf,
+                                    doc_prefix_len,
+                                    doc_id,
+                                    &filter,
+                                )?;
+                                filter_cache.insert(doc_id.to_string(), entry);
+                                entry
                             }
                         };
-                        match doc_opt {
-                            Some(doc) => Ok(filter.matches(&doc.namespace, &doc.metadata)),
-                            None => Ok(false),
-                        }
+                        Ok(matches!(cached, Some((true, _))))
                     })?
             };
 
@@ -420,8 +493,15 @@ impl HybridIndex {
                     acc.vector_score = Some(vhit.score);
                     acc.vector_distance = Some(vhit.distance);
                     acc.vector_rank = Some(rank);
-                } else if defer_doc_meta {
-                    // Defer DocMeta JSON decode until AFTER RRF ranking & truncation!
+                } else {
+                    let (has_created_at, created_at_ms) = if filter.is_empty() {
+                        (false, 0)
+                    } else {
+                        match filter_cache.get(&vhit.doc_id).copied().flatten() {
+                            Some((_, ts)) => (true, ts),
+                            None => (true, 0),
+                        }
+                    };
                     merged.insert(
                         vhit.doc_id,
                         Accumulator {
@@ -432,32 +512,9 @@ impl HybridIndex {
                             vector_rank: Some(rank),
                             matched_terms: Vec::new(),
                             doc_loaded: false,
+                            has_created_at,
                             namespace: String::new(),
                             metadata: Value::Null,
-                            created_at_ms: 0,
-                        },
-                    );
-                } else {
-                    let doc_opt = match doc_cache.remove(&vhit.doc_id) {
-                        Some(cached) => cached,
-                        None => self.bm25.get_document_light(kv, &vhit.doc_id)?,
-                    };
-                    let (namespace, metadata, created_at_ms) = match doc_opt {
-                        Some(doc) => (doc.namespace, doc.metadata, doc.created_at_ms),
-                        None => (String::new(), Value::Null, 0),
-                    };
-                    merged.insert(
-                        vhit.doc_id,
-                        Accumulator {
-                            bm25_score: None,
-                            bm25_rank: None,
-                            vector_score: Some(vhit.score),
-                            vector_distance: Some(vhit.distance),
-                            vector_rank: Some(rank),
-                            matched_terms: Vec::new(),
-                            doc_loaded: true,
-                            namespace,
-                            metadata,
                             created_at_ms,
                         },
                     );
@@ -466,8 +523,10 @@ impl HybridIndex {
         }
 
         // 3. Reciprocal Rank Fusion + optional temporal recency boost.
+        //    When `TemporalBoost` is active on an unfiltered query, reads `created_at_ms`
+        //    in O(1) directly from the 24-byte binary header with zero JSON parsing.
         let mut ranked: Vec<(String, f64, f64, Accumulator)> = Vec::with_capacity(merged.len());
-        for (doc_id, acc) in merged {
+        for (doc_id, mut acc) in merged {
             let mut rrf_score = 0.0_f64;
             if let Some(r) = acc.bm25_rank {
                 rrf_score += 1.0 / (k + r as f64);
@@ -478,7 +537,31 @@ impl HybridIndex {
 
             let score = match query.temporal_boost {
                 None => rrf_score,
-                Some(tb) => apply_temporal_boost(rrf_score, acc.created_at_ms, tb),
+                Some(tb) => {
+                    if !acc.has_created_at {
+                        match self.bm25.get_document_created_at_ms_scratch(
+                            kv,
+                            &mut doc_key_buf,
+                            doc_prefix_len,
+                            &doc_id,
+                        )? {
+                            Some(ts) => {
+                                acc.created_at_ms = ts;
+                                acc.has_created_at = true;
+                            }
+                            None if acc.bm25_rank.is_some() => {
+                                return Err(IndexError::Codec(format!(
+                                    "dangling posting references missing DocMeta '{doc_id}'"
+                                )));
+                            }
+                            None => {
+                                acc.created_at_ms = 0;
+                                acc.has_created_at = true;
+                            }
+                        }
+                    }
+                    apply_temporal_boost(rrf_score, acc.created_at_ms, tb)
+                }
             };
 
             ranked.push((doc_id, score, rrf_score, acc));
@@ -496,7 +579,12 @@ impl HybridIndex {
             let (namespace, metadata, created_at_ms) = if acc.doc_loaded {
                 (acc.namespace, acc.metadata, acc.created_at_ms)
             } else {
-                match self.bm25.get_document_light(kv, &doc_id)? {
+                match self.bm25.get_document_light_scratch(
+                    kv,
+                    &mut doc_key_buf,
+                    doc_prefix_len,
+                    &doc_id,
+                )? {
                     Some(doc) => (doc.namespace, doc.metadata, doc.created_at_ms),
                     None if acc.bm25_rank.is_some() => {
                         return Err(IndexError::Codec(format!(
@@ -731,5 +819,154 @@ mod tests {
         ));
         assert_eq!(idx.bm25().corpus_stats(&kv).unwrap().doc_count, 1);
         assert!(idx.bm25().get_document(&kv, "d2").unwrap().is_none());
+    }
+
+    #[test]
+    fn upsert_batch_is_bit_identical_to_sequential_upsert_and_atomic_on_error() {
+        use crate::vector::VectorQuantization;
+
+        for quant in [VectorQuantization::Fp32, VectorQuantization::Sq8] {
+            let scope = IndexScope::for_owner("acme", "batch", "mem").unwrap();
+            let idx = HybridIndex::with_quantization(scope, DistanceMetric::Cosine, quant);
+
+            // 1. Fresh batch > EXACT_SCAN_THRESHOLD (300 docs) + duplicates + updates + None drops!
+            let mut docs: Vec<HybridDoc> = (0..300usize)
+                .map(|i| {
+                    let mut emb = vec![0.0_f32; 16];
+                    emb[i % 16] = 0.85;
+                    emb[(i * 3 + 1) % 16] += 0.35;
+                    HybridDoc {
+                        id: format!("doc_{i:04}"),
+                        text: format!(
+                            "batch parity test topic_{} parseHttpResponse_v{} 事务索引_{}",
+                            i % 11,
+                            i % 7,
+                            i % 5
+                        ),
+                        embedding: Some(emb),
+                        namespace: if i % 2 == 0 { "work" } else { "infra" }.into(),
+                        metadata: json!({"idx": i, "bucket": i % 4}),
+                        created_at_ms: 100_000 + i as u64 * 100,
+                    }
+                })
+                .collect();
+
+            // Include an in-batch update and an in-batch embedding drop.
+            docs.push(HybridDoc {
+                id: "doc_0005".into(),
+                text: "updated in batch with brand new terms alpha_omega".into(),
+                embedding: Some(vec![0.25_f32; 16]),
+                namespace: "work".into(),
+                metadata: json!({"idx": 5, "updated": true}),
+                created_at_ms: 999_000,
+            });
+            docs.push(HybridDoc {
+                id: "doc_0010".into(),
+                text: "dropped vector embedding kept lexical only".into(),
+                embedding: None,
+                namespace: "infra".into(),
+                metadata: json!({"idx": 10, "vec": false}),
+                created_at_ms: 999_500,
+            });
+
+            let mut kv_single = MemKv::new();
+            for doc in &docs {
+                idx.upsert(&mut kv_single, doc.clone()).unwrap();
+            }
+
+            let mut kv_batch = MemKv::new();
+            idx.upsert_batch(&mut kv_batch, &docs).unwrap();
+
+            assert_eq!(
+                kv_batch.as_btree(),
+                kv_single.as_btree(),
+                "fresh upsert_batch KV must be bit-for-bit identical to sequential upsert ({quant:?})"
+            );
+
+            // 2. Incremental second batch over an existing non-empty index (mix of new, updated, None).
+            let delta_docs = vec![
+                HybridDoc {
+                    id: "doc_0000".into(),
+                    text: "second wave update replacing doc_0000".into(),
+                    embedding: Some(vec![0.5_f32; 16]),
+                    namespace: "work".into(),
+                    metadata: json!({"wave": 2}),
+                    created_at_ms: 1_500_000,
+                },
+                HybridDoc {
+                    id: "doc_0020".into(),
+                    text: "second wave drop vector".into(),
+                    embedding: None,
+                    namespace: "work".into(),
+                    metadata: json!({"wave": 2}),
+                    created_at_ms: 1_500_100,
+                },
+                HybridDoc {
+                    id: "doc_new_1".into(),
+                    text: "brand new doc_new_1 事务索引".into(),
+                    embedding: Some(vec![0.1_f32; 16]),
+                    namespace: "infra".into(),
+                    metadata: json!({"wave": 2}),
+                    created_at_ms: 1_500_200,
+                },
+            ];
+            for doc in &delta_docs {
+                idx.upsert(&mut kv_single, doc.clone()).unwrap();
+            }
+            idx.upsert_batch(&mut kv_batch, &delta_docs).unwrap();
+
+            assert_eq!(
+                kv_batch.as_btree(),
+                kv_single.as_btree(),
+                "incremental upsert_batch KV must be bit-for-bit identical to sequential upsert ({quant:?})"
+            );
+
+            // 3. Search parity (uncached + cached + TemporalBoost + SearchFilter).
+            let mut q = HybridQuery::hybrid("topic_3 事务索引", vec![0.25_f32; 16], 10);
+            q.temporal_boost = Some(TemporalBoost {
+                reference_time_ms: 2_000_000,
+                half_life_ms: 100_000,
+                weight: 0.25,
+            });
+            let h_single = idx.search(&kv_single, &q).unwrap();
+            let h_batch = idx.search(&kv_batch, &q).unwrap();
+            assert_eq!(h_batch, h_single);
+
+            let cache = HybridReadCache::new();
+            let h_cached = idx
+                .search_cached(&kv_batch, &cache, kv_batch.root_fingerprint(), &q)
+                .unwrap();
+            assert_eq!(h_cached, h_single);
+        }
+
+        // 4. Atomicity: invalid vector in second doc mutates ZERO KV keys!
+        let mut kv = MemKv::new();
+        let idx = test_hybrid();
+        let bad_batch = vec![
+            HybridDoc {
+                id: "good".into(),
+                text: "valid doc".into(),
+                embedding: Some(vec![1.0, 0.0, 0.0]),
+                namespace: "ns".into(),
+                metadata: json!({}),
+                created_at_ms: 1,
+            },
+            HybridDoc {
+                id: "bad_dim".into(),
+                text: "wrong dim".into(),
+                embedding: Some(vec![1.0, 0.0]),
+                namespace: "ns".into(),
+                metadata: json!({}),
+                created_at_ms: 2,
+            },
+        ];
+        assert!(matches!(
+            idx.upsert_batch(&mut kv, &bad_batch),
+            Err(IndexError::DimensionMismatch {
+                expected: 3,
+                actual: 2
+            })
+        ));
+        assert!(kv.is_empty(), "failed upsert_batch must leave KV untouched");
     }
 }

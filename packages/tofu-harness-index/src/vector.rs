@@ -555,6 +555,589 @@ impl HnswPruneScratch {
     }
 }
 
+/// Contiguous vector storage slab used across an entire [`VectorIndex::upsert_vectors_batch_validated`]
+/// call so HNSW graph construction and Algorithm-4 heuristic pruning run over L1/L2-resident slices.
+enum BatchVecSlab {
+    Fp32 {
+        norms: Vec<f32>,
+        data: Vec<f32>,
+    },
+    Sq8 {
+        params: Vec<Sq8Params>,
+        code_sums: Vec<u32>,
+        codes: Vec<u8>,
+    },
+    Mixed {
+        vectors: Vec<Option<StoredVector>>,
+    },
+}
+
+impl BatchVecSlab {
+    fn new(quantization: VectorQuantization, dim: usize, reserve_nodes: usize) -> Self {
+        match quantization {
+            VectorQuantization::Fp32 => Self::Fp32 {
+                norms: Vec::with_capacity(reserve_nodes),
+                data: Vec::with_capacity(reserve_nodes.saturating_mul(dim)),
+            },
+            VectorQuantization::Sq8 => Self::Sq8 {
+                params: Vec::with_capacity(reserve_nodes),
+                code_sums: Vec::with_capacity(reserve_nodes),
+                codes: Vec::with_capacity(reserve_nodes.saturating_mul(dim)),
+            },
+        }
+    }
+
+    fn convert_to_mixed(&mut self, present: &[bool], dim: usize) -> &mut Vec<Option<StoredVector>> {
+        let prev = std::mem::replace(
+            self,
+            Self::Mixed {
+                vectors: Vec::new(),
+            },
+        );
+        let vectors = match prev {
+            Self::Mixed { vectors } => vectors,
+            Self::Fp32 { norms, data } => {
+                let mut out = Vec::with_capacity(norms.len() + 1);
+                for (i, &is_present) in present.iter().enumerate() {
+                    if is_present {
+                        out.push(Some(StoredVector::Fp32 {
+                            norm: norms[i],
+                            values: data[i * dim..(i + 1) * dim].to_vec(),
+                        }));
+                    } else {
+                        out.push(None);
+                    }
+                }
+                out
+            }
+            Self::Sq8 {
+                params,
+                code_sums,
+                codes,
+            } => {
+                let mut out = Vec::with_capacity(params.len() + 1);
+                for (i, &is_present) in present.iter().enumerate() {
+                    if is_present {
+                        out.push(Some(StoredVector::Sq8 {
+                            params: params[i],
+                            code_sum: code_sums[i],
+                            codes: codes[i * dim..(i + 1) * dim].to_vec(),
+                        }));
+                    } else {
+                        out.push(None);
+                    }
+                }
+                out
+            }
+        };
+        *self = Self::Mixed { vectors };
+        match self {
+            Self::Mixed { vectors } => vectors,
+            _ => unreachable!(),
+        }
+    }
+
+    fn push_absent(&mut self, dim: usize) {
+        match self {
+            Self::Fp32 { norms, data } => {
+                norms.push(0.0);
+                data.resize(data.len() + dim, 0.0);
+            }
+            Self::Sq8 {
+                params,
+                code_sums,
+                codes,
+            } => {
+                params.push(Sq8Params {
+                    min_val: 0.0,
+                    scale: 0.0,
+                    norm: 0.0,
+                });
+                code_sums.push(0);
+                codes.resize(codes.len() + dim, 0);
+            }
+            Self::Mixed { vectors } => {
+                vectors.push(None);
+            }
+        }
+    }
+
+    fn push_fp32(&mut self, present: &[bool], dim: usize, norm: f32, values: &[f32]) {
+        match self {
+            Self::Fp32 { norms, data } => {
+                norms.push(norm);
+                data.extend_from_slice(values);
+            }
+            _ => {
+                let vectors = self.convert_to_mixed(present, dim);
+                vectors.push(Some(StoredVector::Fp32 {
+                    norm,
+                    values: values.to_vec(),
+                }));
+            }
+        }
+    }
+
+    fn push_sq8(&mut self, present: &[bool], dim: usize, p: Sq8Params, code_sum: u32, c: &[u8]) {
+        match self {
+            Self::Sq8 {
+                params,
+                code_sums,
+                codes,
+            } => {
+                params.push(p);
+                code_sums.push(code_sum);
+                codes.extend_from_slice(c);
+            }
+            _ => {
+                let vectors = self.convert_to_mixed(present, dim);
+                vectors.push(Some(StoredVector::Sq8 {
+                    params: p,
+                    code_sum,
+                    codes: c.to_vec(),
+                }));
+            }
+        }
+    }
+
+    fn push_stored(&mut self, present: &[bool], dim: usize, stored: StoredVector) {
+        match (self, stored) {
+            (Self::Fp32 { norms, data }, StoredVector::Fp32 { norm, values }) => {
+                norms.push(norm);
+                data.extend_from_slice(&values);
+            }
+            (
+                Self::Sq8 {
+                    params,
+                    code_sums,
+                    codes,
+                },
+                StoredVector::Sq8 {
+                    params: p,
+                    code_sum,
+                    codes: c,
+                },
+            ) => {
+                params.push(p);
+                code_sums.push(code_sum);
+                codes.extend_from_slice(&c);
+            }
+            (this, other) => {
+                let vectors = this.convert_to_mixed(present, dim);
+                vectors.push(Some(other));
+            }
+        }
+    }
+
+    #[inline]
+    fn distance_to_query(
+        &self,
+        metric: DistanceMetric,
+        dim: usize,
+        qv: &QueryVector<'_>,
+        slot: usize,
+    ) -> f32 {
+        match self {
+            Self::Fp32 { norms, data } => {
+                let start = slot * dim;
+                metric_distance(
+                    metric,
+                    qv.values,
+                    qv.norm,
+                    &data[start..start + dim],
+                    norms[slot],
+                )
+            }
+            Self::Sq8 { params, codes, .. } => {
+                let start = slot * dim;
+                sq8_distance(metric, qv, params[slot], &codes[start..start + dim])
+            }
+            Self::Mixed { vectors } => {
+                let stored = vectors[slot]
+                    .as_ref()
+                    .expect("present slot must hold vector");
+                stored_distance(metric, qv, stored)
+            }
+        }
+    }
+
+    #[inline]
+    fn pair_distance(&self, metric: DistanceMetric, dim: usize, a: usize, b: usize) -> f32 {
+        match self {
+            Self::Fp32 { norms, data } => {
+                let sa = a * dim;
+                let sb = b * dim;
+                metric_distance(
+                    metric,
+                    &data[sa..sa + dim],
+                    norms[a],
+                    &data[sb..sb + dim],
+                    norms[b],
+                )
+            }
+            Self::Sq8 {
+                params,
+                code_sums,
+                codes,
+            } => {
+                let sa = a * dim;
+                let sb = b * dim;
+                sq8_pair_distance(
+                    metric,
+                    params[a],
+                    code_sums[a],
+                    &codes[sa..sa + dim],
+                    params[b],
+                    code_sums[b],
+                    &codes[sb..sb + dim],
+                )
+            }
+            Self::Mixed { vectors } => {
+                let va = vectors[a].as_ref().expect("present slot must hold vector");
+                let vb = vectors[b].as_ref().expect("present slot must hold vector");
+                stored_pair_distance(metric, va, vb)
+            }
+        }
+    }
+}
+
+/// Reusable scratch buffers for batch HNSW pruning with dense slot indices.
+struct BatchPruneScratch {
+    scored: Vec<(f32, u64, u32)>,
+    selected: Vec<(f32, u64, u32)>,
+    discarded: Vec<(f32, u64, u32)>,
+}
+
+impl BatchPruneScratch {
+    fn new() -> Self {
+        Self {
+            scored: Vec::with_capacity(HNSW_M_MAX0 + 1),
+            selected: Vec::with_capacity(HNSW_M_MAX0),
+            discarded: Vec::with_capacity(HNSW_M_MAX0),
+        }
+    }
+}
+
+/// In-memory working graph + contiguous vector slab reused across an entire batch insert so
+/// HNSW search, heuristic pruning, and bidirectional linking run directly in RAM and flush
+/// each dirty `vnode` KV entry at most ONCE at batch end.
+struct BatchVectorState {
+    dim: usize,
+    slab: BatchVecSlab,
+    present: Vec<bool>,
+    slot_to_id: Vec<u64>,
+    fast_base_id: u64,
+    fast_slots: Vec<u32>,
+    id_to_slot: HashMap<u64, u32>,
+    l0_adj: Vec<Option<Vec<u64>>>,
+    l0_dirty: Vec<bool>,
+    dirty_l0_slots: Vec<u32>,
+    upper_adj: HashMap<(u64, u8), Vec<u64>>,
+    dirty_upper: HashSet<(u64, u8)>,
+    visited_stamps: Vec<u32>,
+    visited_stamp: u32,
+    seen_stamps: Vec<u32>,
+    seen_stamp: u32,
+}
+
+impl BatchVectorState {
+    fn new(
+        dim: usize,
+        quantization: VectorQuantization,
+        fast_base_id: u64,
+        reserve_nodes: usize,
+    ) -> Self {
+        Self {
+            dim,
+            slab: BatchVecSlab::new(quantization, dim, reserve_nodes),
+            present: Vec::with_capacity(reserve_nodes),
+            slot_to_id: Vec::with_capacity(reserve_nodes),
+            fast_base_id,
+            fast_slots: Vec::with_capacity(reserve_nodes),
+            id_to_slot: HashMap::new(),
+            l0_adj: Vec::with_capacity(reserve_nodes),
+            l0_dirty: Vec::with_capacity(reserve_nodes),
+            dirty_l0_slots: Vec::with_capacity(reserve_nodes),
+            upper_adj: HashMap::new(),
+            dirty_upper: HashSet::new(),
+            visited_stamps: Vec::with_capacity(reserve_nodes),
+            visited_stamp: 0,
+            seen_stamps: Vec::with_capacity(reserve_nodes),
+            seen_stamp: 0,
+        }
+    }
+
+    #[inline]
+    fn lookup_slot(&self, id: u64) -> Option<u32> {
+        if let Some(delta) = id.checked_sub(self.fast_base_id) {
+            if let Ok(idx) = usize::try_from(delta) {
+                if let Some(&slot) = self.fast_slots.get(idx) {
+                    return (slot != u32::MAX).then_some(slot);
+                }
+            }
+        }
+        self.id_to_slot.get(&id).copied()
+    }
+
+    fn register_slot(&mut self, id: u64, slot: u32) {
+        if id == self.fast_base_id.wrapping_add(self.fast_slots.len() as u64) {
+            self.fast_slots.push(slot);
+        } else {
+            self.id_to_slot.insert(id, slot);
+        }
+    }
+
+    fn push_slot_meta(&mut self, id: u64, is_present: bool) -> Result<u32, IndexError> {
+        let slot = u32::try_from(self.present.len()).map_err(|_| {
+            IndexError::Codec("batch vector slot count exceeds u32::MAX".to_string())
+        })?;
+        self.present.push(is_present);
+        self.slot_to_id.push(id);
+        self.l0_adj.push(None);
+        self.l0_dirty.push(false);
+        self.visited_stamps.push(0);
+        self.seen_stamps.push(0);
+        self.register_slot(id, slot);
+        Ok(slot)
+    }
+
+    fn insert_fresh_fp32(&mut self, id: u64, norm: f32, values: &[f32]) -> Result<u32, IndexError> {
+        self.slab.push_fp32(&self.present, self.dim, norm, values);
+        self.push_slot_meta(id, true)
+    }
+
+    fn insert_fresh_sq8(&mut self, id: u64, qv: &QuantizedVector) -> Result<u32, IndexError> {
+        let params = Sq8Params {
+            min_val: qv.min_val,
+            scale: qv.scale,
+            norm: qv.norm,
+        };
+        let code_sum = sum_u8(&qv.codes);
+        self.slab
+            .push_sq8(&self.present, self.dim, params, code_sum, &qv.codes);
+        self.push_slot_meta(id, true)
+    }
+
+    #[inline]
+    fn ensure_slot_loaded<K: KvRead + ?Sized>(
+        &mut self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        id: u64,
+    ) -> Result<u32, IndexError> {
+        if let Some(slot) = self.lookup_slot(id) {
+            return Ok(slot);
+        }
+        self.load_slot_from_kv(kv, scratch, id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn load_slot_from_kv<K: KvRead + ?Sized>(
+        &mut self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        id: u64,
+    ) -> Result<u32, IndexError> {
+        let mut decoded: Option<StoredVector> = None;
+        let dim = self.dim;
+        kv.get_with(scratch.vvec_key(id), &mut |bytes| {
+            decoded = Some(decode_stored_vector(bytes, dim)?);
+            Ok(())
+        })?;
+        match decoded {
+            Some(stored) => {
+                self.slab.push_stored(&self.present, self.dim, stored);
+                self.push_slot_meta(id, true)
+            }
+            None => {
+                self.slab.push_absent(self.dim);
+                self.push_slot_meta(id, false)
+            }
+        }
+    }
+
+    #[inline]
+    fn next_visited_stamp(&mut self) -> u32 {
+        self.visited_stamp = self.visited_stamp.wrapping_add(1);
+        if self.visited_stamp == 0 {
+            self.visited_stamps.fill(0);
+            self.visited_stamp = 1;
+        }
+        self.visited_stamp
+    }
+
+    #[inline]
+    fn next_seen_stamp(&mut self) -> u32 {
+        self.seen_stamp = self.seen_stamp.wrapping_add(1);
+        if self.seen_stamp == 0 {
+            self.seen_stamps.fill(0);
+            self.seen_stamp = 1;
+        }
+        self.seen_stamp
+    }
+
+    #[inline]
+    fn try_append_neighbor_in_place(
+        &mut self,
+        slot: u32,
+        id: u64,
+        level: u8,
+        new_id: u64,
+        m_max: usize,
+    ) -> Option<bool> {
+        if level == 0 {
+            let idx = slot as usize;
+            let links = self.l0_adj[idx].as_mut()?;
+            if links.contains(&new_id) {
+                return Some(true);
+            }
+            if links.len() < m_max {
+                links.push(new_id);
+                if !self.l0_dirty[idx] {
+                    self.l0_dirty[idx] = true;
+                    self.dirty_l0_slots.push(slot);
+                }
+                return Some(true);
+            }
+            Some(false)
+        } else {
+            let links = self.upper_adj.get_mut(&(id, level))?;
+            if links.contains(&new_id) {
+                return Some(true);
+            }
+            if links.len() < m_max {
+                links.push(new_id);
+                self.dirty_upper.insert((id, level));
+                return Some(true);
+            }
+            Some(false)
+        }
+    }
+
+    fn read_neighbors_into<K: KvRead + ?Sized>(
+        &mut self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        id: u64,
+        level: u8,
+        out: &mut Vec<u64>,
+    ) -> Result<(), IndexError> {
+        out.clear();
+        if level == 0 {
+            let slot = self.ensure_slot_loaded(kv, scratch, id)? as usize;
+            if let Some(ref cached) = self.l0_adj[slot] {
+                out.extend_from_slice(cached);
+                return Ok(());
+            }
+            let mut loaded = Vec::new();
+            kv.get_with(scratch.vnode_key(id, 0), &mut |bytes| {
+                decode_neighbors_into(bytes, &mut loaded)
+            })?;
+            out.extend_from_slice(&loaded);
+            self.l0_adj[slot] = Some(loaded);
+            Ok(())
+        } else {
+            if let Some(cached) = self.upper_adj.get(&(id, level)) {
+                out.extend_from_slice(cached);
+                return Ok(());
+            }
+            let mut loaded = Vec::new();
+            kv.get_with(scratch.vnode_key(id, level), &mut |bytes| {
+                decode_neighbors_into(bytes, &mut loaded)
+            })?;
+            out.extend_from_slice(&loaded);
+            self.upper_adj.insert((id, level), loaded);
+            Ok(())
+        }
+    }
+
+    fn set_neighbors(&mut self, slot: u32, id: u64, level: u8, neighbors: Vec<u64>) {
+        if level == 0 {
+            let idx = slot as usize;
+            if let Some(ref mut existing) = self.l0_adj[idx] {
+                existing.clear();
+                existing.extend_from_slice(&neighbors);
+            } else {
+                let mut buf = Vec::with_capacity(HNSW_M_MAX0.max(neighbors.len()));
+                buf.extend_from_slice(&neighbors);
+                self.l0_adj[idx] = Some(buf);
+            }
+            if !self.l0_dirty[idx] {
+                self.l0_dirty[idx] = true;
+                self.dirty_l0_slots.push(slot);
+            }
+        } else {
+            self.upper_adj.insert((id, level), neighbors);
+            self.dirty_upper.insert((id, level));
+        }
+    }
+
+    fn set_neighbors_from_slice(&mut self, slot: u32, id: u64, level: u8, neighbors: &[u64]) {
+        if level == 0 {
+            let idx = slot as usize;
+            if let Some(ref mut existing) = self.l0_adj[idx] {
+                existing.clear();
+                existing.extend_from_slice(neighbors);
+            } else {
+                let mut buf = Vec::with_capacity(HNSW_M_MAX0.max(neighbors.len()));
+                buf.extend_from_slice(neighbors);
+                self.l0_adj[idx] = Some(buf);
+            }
+            if !self.l0_dirty[idx] {
+                self.l0_dirty[idx] = true;
+                self.dirty_l0_slots.push(slot);
+            }
+        } else {
+            let entry = self
+                .upper_adj
+                .entry((id, level))
+                .or_insert_with(|| Vec::with_capacity(HNSW_M.max(neighbors.len())));
+            entry.clear();
+            entry.extend_from_slice(neighbors);
+            self.dirty_upper.insert((id, level));
+        }
+    }
+
+    fn flush_dirty<K: KvWrite + ?Sized>(
+        &mut self,
+        kv: &mut K,
+        scratch: &mut KeyScratch,
+    ) -> Result<(), IndexError> {
+        for slot in self.dirty_l0_slots.drain(..) {
+            let idx = slot as usize;
+            self.l0_dirty[idx] = false;
+            let id = self.slot_to_id[idx];
+            if let Some(ref links) = self.l0_adj[idx] {
+                kv.put(scratch.vnode_key(id, 0).to_vec(), encode_neighbors(links))?;
+            }
+        }
+        for (id, lc) in self.dirty_upper.drain() {
+            if let Some(links) = self.upper_adj.get(&(id, lc)) {
+                kv.put(scratch.vnode_key(id, lc).to_vec(), encode_neighbors(links))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Invalidates cached adjacency lists and tombstones `del_id` after an in-batch
+    /// `delete_vector` repaired neighbor edges in KV, while keeping surviving vectors in RAM.
+    fn invalidate_after_delete(&mut self, del_id: Option<u64>) {
+        if let Some(id) = del_id {
+            if let Some(slot) = self.lookup_slot(id) {
+                self.present[slot as usize] = false;
+            }
+        }
+        for adj in &mut self.l0_adj {
+            *adj = None;
+        }
+        self.l0_dirty.fill(false);
+        self.dirty_l0_slots.clear();
+        self.upper_adj.clear();
+        self.dirty_upper.clear();
+    }
+}
+
 /// Reusable stack-owned KV key buffers eliminating per-hop heap allocations during HNSW traversal.
 struct KeyScratch {
     vvec_buf: Vec<u8>,
@@ -996,6 +1579,287 @@ impl VectorIndex {
             .checked_add(1)
             .ok_or_else(|| IndexError::Codec("vector count overflow".to_string()))?;
         kv.put(self.vmeta_key(), meta.encode())?;
+        Ok(())
+    }
+
+    /// Batch-upserts (or removes when `embedding` is `None`) pre-validated documents,
+    /// reusing ONE contiguous [`BatchVecSlab`], in-memory HNSW adjacency lists, and
+    /// stamp-array visited tracking across the entire batch, flushing each dirty `vnode`
+    /// and `vmeta` entry ONCE at batch end.
+    ///
+    /// Produces 100% bit-for-bit identical KV state to sequential `upsert_vector` /
+    /// `delete_vector` calls.
+    pub(crate) fn upsert_vectors_batch_validated<K: KvWrite + ?Sized>(
+        &self,
+        kv: &mut K,
+        docs: &[crate::hybrid::HybridDoc],
+        initial_meta: Option<VectorIndexMeta>,
+    ) -> Result<(), IndexError> {
+        if docs.is_empty() {
+            return Ok(());
+        }
+
+        let mut meta_opt = initial_meta;
+        let mut initial_empty = meta_opt.is_none_or(|m| m.count == 0);
+        let mut seen_in_batch: HashSet<&str> = if initial_empty {
+            HashSet::with_capacity(docs.len())
+        } else {
+            HashSet::new()
+        };
+        let mut scratch = KeyScratch::new(&self.scope);
+        let mut state_opt: Option<BatchVectorState> = None;
+        let mut meta_dirty = false;
+
+        let mut neighbors_buf: Vec<u64> = Vec::with_capacity(HNSW_M_MAX0 + 1);
+        let mut selected_neighbors: Vec<u64> = Vec::with_capacity(HNSW_M_MAX0);
+        let mut pruned_buf: Vec<u64> = Vec::with_capacity(HNSW_M_MAX0);
+        let mut layer_candidates: Vec<(f32, u64)> = Vec::with_capacity(HNSW_EF_CONSTRUCTION);
+        let mut search_candidates: BinaryHeap<MinCand> =
+            BinaryHeap::with_capacity(HNSW_EF_CONSTRUCTION.saturating_mul(2));
+        let mut search_results: BinaryHeap<MaxCand> =
+            BinaryHeap::with_capacity(HNSW_EF_CONSTRUCTION + 1);
+        let mut prune_scratch = BatchPruneScratch::new();
+
+        for doc in docs {
+            let doc_id = doc.id.as_str();
+            let Some(ref vector) = doc.embedding else {
+                if initial_empty && !seen_in_batch.contains(doc_id) {
+                    continue;
+                }
+                let vid_key = self.vid_key(doc_id);
+                let mut existing_id = None;
+                kv.get_with(&vid_key, &mut |bytes| {
+                    existing_id = Some(decode_u64_le(bytes, "vid")?);
+                    Ok(())
+                })?;
+                if existing_id.is_some() {
+                    if let Some(ref mut state) = state_opt {
+                        state.flush_dirty(kv, &mut scratch)?;
+                    }
+                    if meta_dirty {
+                        if let Some(meta) = meta_opt {
+                            kv.put(self.vmeta_key(), meta.encode())?;
+                        }
+                        meta_dirty = false;
+                    }
+                    self.delete_vector(kv, doc_id)?;
+                    meta_opt = self.metadata(kv)?;
+                    if meta_opt.is_none_or(|m| m.count == 0) {
+                        initial_empty = true;
+                        seen_in_batch.clear();
+                        state_opt = None;
+                    } else if let Some(ref mut state) = state_opt {
+                        state.invalidate_after_delete(existing_id);
+                    }
+                }
+                continue;
+            };
+
+            let dim = u32::try_from(vector.len()).map_err(|_| {
+                IndexError::InvalidVector("vector length exceeds u32::MAX".to_string())
+            })?;
+            let vid_key = self.vid_key(doc_id);
+
+            let existing_id = if initial_empty && seen_in_batch.insert(doc_id) {
+                None
+            } else {
+                let mut found = None;
+                kv.get_with(&vid_key, &mut |bytes| {
+                    found = Some(decode_u64_le(bytes, "vid")?);
+                    Ok(())
+                })?;
+                found
+            };
+
+            if existing_id.is_some() {
+                let prev_next = meta_opt.map(|m| m.next_internal_id);
+                if let Some(ref mut state) = state_opt {
+                    state.flush_dirty(kv, &mut scratch)?;
+                }
+                if meta_dirty {
+                    if let Some(meta) = meta_opt {
+                        kv.put(self.vmeta_key(), meta.encode())?;
+                    }
+                }
+                self.delete_vector(kv, doc_id)?;
+                meta_opt = match self.metadata(kv)? {
+                    Some(m) => Some(m),
+                    None => Some(VectorIndexMeta {
+                        dim,
+                        metric: self.metric,
+                        entry_point: None,
+                        max_level: 0,
+                        next_internal_id: prev_next.unwrap_or(1),
+                        count: 0,
+                        quantization: self.quantization,
+                    }),
+                };
+                if let Some(ref mut state) = state_opt {
+                    state.invalidate_after_delete(existing_id);
+                }
+            }
+
+            let meta = meta_opt.get_or_insert_with(|| VectorIndexMeta {
+                dim,
+                metric: self.metric,
+                entry_point: None,
+                max_level: 0,
+                next_internal_id: 1,
+                count: 0,
+                quantization: self.quantization,
+            });
+            meta.quantization = self.quantization;
+
+            let new_id = meta.next_internal_id;
+            meta.next_internal_id = meta.next_internal_id.checked_add(1).ok_or_else(|| {
+                IndexError::Codec("vector internal ID counter overflow".to_string())
+            })?;
+
+            let node_level = Self::level_for_doc_id(doc_id);
+            let qv = QueryVector::new(vector);
+            let state = state_opt.get_or_insert_with(|| {
+                BatchVectorState::new(meta.dim as usize, self.quantization, new_id, docs.len())
+            });
+
+            let (encoded_vec, new_slot) = match self.quantization {
+                VectorQuantization::Fp32 => {
+                    let bytes = encode_fp32_vector(qv.norm, vector);
+                    let slot = state.insert_fresh_fp32(new_id, qv.norm, vector)?;
+                    (bytes, slot)
+                }
+                VectorQuantization::Sq8 => {
+                    let quantized = QuantizedVector::from_validated(vector, qv.norm);
+                    let bytes = quantized.to_bytes();
+                    let slot = state.insert_fresh_sq8(new_id, &quantized)?;
+                    (bytes, slot)
+                }
+            };
+
+            kv.put(vid_key, new_id.to_le_bytes().to_vec())?;
+            kv.put(
+                scratch.vdoc_key(new_id).to_vec(),
+                doc_id.as_bytes().to_vec(),
+            )?;
+            kv.put(scratch.vvec_key(new_id).to_vec(), encoded_vec)?;
+
+            let Some(entry_point) = meta.entry_point else {
+                for lc in 0..=node_level {
+                    state.set_neighbors(new_slot, new_id, lc, Vec::new());
+                }
+                meta.entry_point = Some(new_id);
+                meta.max_level = node_level;
+                meta.count = 1;
+                meta_dirty = true;
+                continue;
+            };
+
+            // Phase 1: Greedy descent from top layer down to `node_level + 1`.
+            let mut curr_ep = entry_point;
+            if meta.max_level > node_level {
+                curr_ep = self.greedy_descend_batch(
+                    kv,
+                    &mut scratch,
+                    &mut neighbors_buf,
+                    state,
+                    meta.metric,
+                    &qv,
+                    curr_ep,
+                    meta.max_level,
+                    node_level + 1,
+                )?;
+            }
+
+            // Phase 2: Beam search and heuristic bidirectional linking on layers `min(L, max_level)..=0`.
+            let connect_top = node_level.min(meta.max_level);
+            for lc in (0..=connect_top).rev() {
+                self.search_layer_batch_into(
+                    kv,
+                    &mut scratch,
+                    &mut neighbors_buf,
+                    state,
+                    &mut search_candidates,
+                    &mut search_results,
+                    meta.metric,
+                    &qv,
+                    curr_ep,
+                    HNSW_EF_CONSTRUCTION,
+                    lc,
+                    &mut layer_candidates,
+                )?;
+
+                let m_max = max_links_for_level(lc);
+                self.select_neighbors_heuristic_batch_into(
+                    kv,
+                    &mut scratch,
+                    state,
+                    &mut prune_scratch,
+                    meta.metric,
+                    &layer_candidates,
+                    m_max,
+                    &mut selected_neighbors,
+                )?;
+
+                state.set_neighbors_from_slice(new_slot, new_id, lc, &selected_neighbors);
+
+                for &nb_id in &selected_neighbors {
+                    let nb_slot = state.ensure_slot_loaded(kv, &mut scratch, nb_id)?;
+                    if state.try_append_neighbor_in_place(nb_slot, nb_id, lc, new_id, m_max)
+                        == Some(true)
+                    {
+                        continue;
+                    }
+                    state.read_neighbors_into(kv, &mut scratch, nb_id, lc, &mut neighbors_buf)?;
+                    if !neighbors_buf.contains(&new_id) {
+                        neighbors_buf.push(new_id);
+                    }
+                    if neighbors_buf.len() > m_max {
+                        self.prune_neighbors_for_node_batch_into(
+                            kv,
+                            &mut scratch,
+                            state,
+                            &mut prune_scratch,
+                            meta.metric,
+                            nb_id,
+                            nb_slot,
+                            &neighbors_buf,
+                            m_max,
+                            &mut pruned_buf,
+                        )?;
+                        state.set_neighbors_from_slice(nb_slot, nb_id, lc, &pruned_buf);
+                    } else {
+                        state.set_neighbors_from_slice(nb_slot, nb_id, lc, &neighbors_buf);
+                    }
+                }
+
+                if let Some(&(_, closest_id)) = layer_candidates.first() {
+                    curr_ep = closest_id;
+                }
+            }
+
+            // Phase 3: Promote `new_id` if its deterministic level exceeds the current graph height.
+            if node_level > meta.max_level {
+                for lc in (meta.max_level + 1)..=node_level {
+                    state.set_neighbors(new_slot, new_id, lc, Vec::new());
+                }
+                meta.entry_point = Some(new_id);
+                meta.max_level = node_level;
+            }
+
+            meta.count = meta
+                .count
+                .checked_add(1)
+                .ok_or_else(|| IndexError::Codec("vector count overflow".to_string()))?;
+            meta_dirty = true;
+        }
+
+        if let Some(ref mut state) = state_opt {
+            state.flush_dirty(kv, &mut scratch)?;
+        }
+        if meta_dirty {
+            if let Some(meta) = meta_opt {
+                kv.put(self.vmeta_key(), meta.encode())?;
+            }
+        }
         Ok(())
     }
 
@@ -1571,6 +2435,208 @@ impl VectorIndex {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn greedy_descend_batch<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        neighbors_buf: &mut Vec<u64>,
+        state: &mut BatchVectorState,
+        metric: DistanceMetric,
+        qv: &QueryVector<'_>,
+        start_ep: u64,
+        from_level: u8,
+        to_level: u8,
+    ) -> Result<u64, IndexError> {
+        let mut curr_id = start_ep;
+        let curr_slot = state.ensure_slot_loaded(kv, scratch, curr_id)? as usize;
+        let mut curr_dist = if state.present[curr_slot] {
+            state
+                .slab
+                .distance_to_query(metric, state.dim, qv, curr_slot)
+        } else {
+            f32::INFINITY
+        };
+
+        for lc in (to_level..=from_level).rev() {
+            loop {
+                state.read_neighbors_into(kv, scratch, curr_id, lc, neighbors_buf)?;
+                let mut best_id = curr_id;
+                let mut best_dist = curr_dist;
+                for &nb_id in neighbors_buf.iter() {
+                    let nb_slot = state.ensure_slot_loaded(kv, scratch, nb_id)? as usize;
+                    if !state.present[nb_slot] {
+                        continue;
+                    }
+                    let d = state.slab.distance_to_query(metric, state.dim, qv, nb_slot);
+                    if d.total_cmp(&best_dist) == Ordering::Less
+                        || (d.total_cmp(&best_dist) == Ordering::Equal && nb_id < best_id)
+                    {
+                        best_dist = d;
+                        best_id = nb_id;
+                    }
+                }
+                if best_id == curr_id {
+                    break;
+                }
+                curr_id = best_id;
+                curr_dist = best_dist;
+            }
+        }
+
+        Ok(curr_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_layer_batch_into<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        neighbors_buf: &mut Vec<u64>,
+        state: &mut BatchVectorState,
+        candidates: &mut BinaryHeap<MinCand>,
+        results: &mut BinaryHeap<MaxCand>,
+        metric: DistanceMetric,
+        qv: &QueryVector<'_>,
+        entry_point: u64,
+        ef: usize,
+        level: u8,
+        out: &mut Vec<(f32, u64)>,
+    ) -> Result<(), IndexError> {
+        candidates.clear();
+        results.clear();
+        out.clear();
+        let stamp = state.next_visited_stamp();
+
+        let ep_slot = state.ensure_slot_loaded(kv, scratch, entry_point)? as usize;
+        if state.present[ep_slot] {
+            let ep_dist = state.slab.distance_to_query(metric, state.dim, qv, ep_slot);
+            state.visited_stamps[ep_slot] = stamp;
+            candidates.push(MinCand {
+                dist: ep_dist,
+                id: entry_point,
+            });
+            results.push(MaxCand {
+                dist: ep_dist,
+                id: entry_point,
+            });
+        }
+
+        while let Some(curr) = candidates.pop() {
+            let farthest = results.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
+            if curr.dist > farthest && results.len() >= ef {
+                break;
+            }
+
+            state.read_neighbors_into(kv, scratch, curr.id, level, neighbors_buf)?;
+            for &nb_id in neighbors_buf.iter() {
+                let nb_slot = state.ensure_slot_loaded(kv, scratch, nb_id)? as usize;
+                if state.visited_stamps[nb_slot] == stamp {
+                    continue;
+                }
+                state.visited_stamps[nb_slot] = stamp;
+                if !state.present[nb_slot] {
+                    continue;
+                }
+                let d = state.slab.distance_to_query(metric, state.dim, qv, nb_slot);
+                let farthest = results.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
+                if d < farthest || results.len() < ef {
+                    candidates.push(MinCand { dist: d, id: nb_id });
+                    results.push(MaxCand { dist: d, id: nb_id });
+                    if results.len() > ef {
+                        results.pop();
+                    }
+                }
+            }
+        }
+
+        out.extend(results.drain().map(|c| (c.dist, c.id)));
+        out.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_neighbors_heuristic_batch_into<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        state: &mut BatchVectorState,
+        prune: &mut BatchPruneScratch,
+        metric: DistanceMetric,
+        sorted_candidates: &[(f32, u64)],
+        max_m: usize,
+        out: &mut Vec<u64>,
+    ) -> Result<(), IndexError> {
+        out.clear();
+        if sorted_candidates.is_empty() || max_m == 0 {
+            return Ok(());
+        }
+
+        prune.scored.clear();
+        for &(cand_dist, cand_id) in sorted_candidates {
+            let cand_slot = state.ensure_slot_loaded(kv, scratch, cand_id)?;
+            if state.present[cand_slot as usize] {
+                prune.scored.push((cand_dist, cand_id, cand_slot));
+            }
+        }
+
+        prune.selected.clear();
+        prune.discarded.clear();
+        run_diversity_heuristic_on_slab(&state.slab, metric, state.dim, max_m, prune);
+        out.extend(prune.selected.iter().map(|&(_, id, _)| id));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prune_neighbors_for_node_batch_into<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        state: &mut BatchVectorState,
+        prune: &mut BatchPruneScratch,
+        metric: DistanceMetric,
+        owner_id: u64,
+        owner_slot: u32,
+        candidate_ids: &[u64],
+        max_m: usize,
+        out: &mut Vec<u64>,
+    ) -> Result<(), IndexError> {
+        out.clear();
+        if !state.present[owner_slot as usize] {
+            return Ok(());
+        }
+
+        let seen_stamp = state.next_seen_stamp();
+        prune.scored.clear();
+        let dim = state.dim;
+        for &cid in candidate_ids {
+            if cid == owner_id {
+                continue;
+            }
+            let cslot = state.ensure_slot_loaded(kv, scratch, cid)?;
+            let cidx = cslot as usize;
+            if state.seen_stamps[cidx] == seen_stamp {
+                continue;
+            }
+            state.seen_stamps[cidx] = seen_stamp;
+            if state.present[cidx] {
+                let d = state
+                    .slab
+                    .pair_distance(metric, dim, owner_slot as usize, cidx);
+                prune.scored.push((d, cid, cslot));
+            }
+        }
+        prune
+            .scored
+            .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        prune.selected.clear();
+        prune.discarded.clear();
+        run_diversity_heuristic_on_slab(&state.slab, metric, dim, max_m, prune);
+        out.extend(prune.selected.iter().map(|&(_, id, _)| id));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn search_layer_zerocopy<K: KvRead + ?Sized>(
         &self,
         kv: &K,
@@ -2082,6 +3148,182 @@ fn max_links_for_level(level: u8) -> usize {
     }
 }
 
+/// Exact, division-free-on-fast-path evaluation of `cosine_distance(a, na, b, nb) < threshold`.
+///
+/// For any finite positive norms, `1.0 - clamp(dot / (na * nb), -1, 1) < threshold` is
+/// equivalent to `dot > (1.0 - threshold) * (na * nb)` outside an 8-ULP rounding band
+/// around the boundary; inside that band (or on degenerate/zero norms) it evaluates the
+/// exact [`cosine_distance`] formula so results are 100% bit-for-bit identical.
+#[inline]
+fn cosine_distance_lt_exact(a: &[f32], na: f32, b: &[f32], nb: f32, threshold: f32) -> bool {
+    let denom = na * nb;
+    if denom > 0.0 && denom.is_finite() && threshold > 0.0 && threshold < 2.0 {
+        let dot = dot_product(a, b);
+        let target = (1.0_f32 - threshold) * denom;
+        let band = 8.0_f32 * f32::EPSILON * denom;
+        if dot > target + band {
+            return true;
+        }
+        if dot < target - band {
+            return false;
+        }
+        return 1.0_f32 - (dot / denom).clamp(-1.0, 1.0) < threshold;
+    }
+    cosine_distance(a, na, b, nb) < threshold
+}
+
+/// Executes Malkov & Yashunin Algorithm 4 diversity heuristic with `BatchVecSlab` and
+/// `DistanceMetric` dispatched ONCE outside the O(M^2) inner pair-distance loop.
+fn run_diversity_heuristic_on_slab(
+    slab: &BatchVecSlab,
+    metric: DistanceMetric,
+    dim: usize,
+    max_m: usize,
+    prune: &mut BatchPruneScratch,
+) {
+    match (slab, metric) {
+        (BatchVecSlab::Fp32 { norms, data }, DistanceMetric::Cosine) => {
+            for &(cand_dist, cand_id, cand_slot) in &prune.scored {
+                if prune.selected.len() >= max_m {
+                    break;
+                }
+                let ca = cand_slot as usize;
+                let sa = ca * dim;
+                let va = &data[sa..sa + dim];
+                let na = norms[ca];
+                let mut diverse = true;
+                for &(_, _, sel_slot) in &prune.selected {
+                    let cb = sel_slot as usize;
+                    let sb = cb * dim;
+                    if cosine_distance_lt_exact(va, na, &data[sb..sb + dim], norms[cb], cand_dist) {
+                        diverse = false;
+                        break;
+                    }
+                }
+                if diverse {
+                    prune.selected.push((cand_dist, cand_id, cand_slot));
+                } else {
+                    prune.discarded.push((cand_dist, cand_id, cand_slot));
+                }
+            }
+        }
+        (BatchVecSlab::Fp32 { data, .. }, DistanceMetric::DotProduct) => {
+            for &(cand_dist, cand_id, cand_slot) in &prune.scored {
+                if prune.selected.len() >= max_m {
+                    break;
+                }
+                let sa = (cand_slot as usize) * dim;
+                let va = &data[sa..sa + dim];
+                let mut diverse = true;
+                for &(_, _, sel_slot) in &prune.selected {
+                    let sb = (sel_slot as usize) * dim;
+                    if -dot_product(va, &data[sb..sb + dim]) < cand_dist {
+                        diverse = false;
+                        break;
+                    }
+                }
+                if diverse {
+                    prune.selected.push((cand_dist, cand_id, cand_slot));
+                } else {
+                    prune.discarded.push((cand_dist, cand_id, cand_slot));
+                }
+            }
+        }
+        (BatchVecSlab::Fp32 { data, .. }, DistanceMetric::L2) => {
+            for &(cand_dist, cand_id, cand_slot) in &prune.scored {
+                if prune.selected.len() >= max_m {
+                    break;
+                }
+                let sa = (cand_slot as usize) * dim;
+                let va = &data[sa..sa + dim];
+                let mut diverse = true;
+                for &(_, _, sel_slot) in &prune.selected {
+                    let sb = (sel_slot as usize) * dim;
+                    if l2_squared(va, &data[sb..sb + dim]) < cand_dist {
+                        diverse = false;
+                        break;
+                    }
+                }
+                if diverse {
+                    prune.selected.push((cand_dist, cand_id, cand_slot));
+                } else {
+                    prune.discarded.push((cand_dist, cand_id, cand_slot));
+                }
+            }
+        }
+        (
+            BatchVecSlab::Sq8 {
+                params,
+                code_sums,
+                codes,
+            },
+            metric,
+        ) => {
+            for &(cand_dist, cand_id, cand_slot) in &prune.scored {
+                if prune.selected.len() >= max_m {
+                    break;
+                }
+                let ca = cand_slot as usize;
+                let sa = ca * dim;
+                let va = &codes[sa..sa + dim];
+                let pa = params[ca];
+                let sum_a = code_sums[ca];
+                let mut diverse = true;
+                for &(_, _, sel_slot) in &prune.selected {
+                    let cb = sel_slot as usize;
+                    let sb = cb * dim;
+                    if sq8_pair_distance(
+                        metric,
+                        pa,
+                        sum_a,
+                        va,
+                        params[cb],
+                        code_sums[cb],
+                        &codes[sb..sb + dim],
+                    ) < cand_dist
+                    {
+                        diverse = false;
+                        break;
+                    }
+                }
+                if diverse {
+                    prune.selected.push((cand_dist, cand_id, cand_slot));
+                } else {
+                    prune.discarded.push((cand_dist, cand_id, cand_slot));
+                }
+            }
+        }
+        (BatchVecSlab::Mixed { .. }, metric) => {
+            for &(cand_dist, cand_id, cand_slot) in &prune.scored {
+                if prune.selected.len() >= max_m {
+                    break;
+                }
+                let mut diverse = true;
+                for &(_, _, sel_slot) in &prune.selected {
+                    if slab.pair_distance(metric, dim, cand_slot as usize, sel_slot as usize)
+                        < cand_dist
+                    {
+                        diverse = false;
+                        break;
+                    }
+                }
+                if diverse {
+                    prune.selected.push((cand_dist, cand_id, cand_slot));
+                } else {
+                    prune.discarded.push((cand_dist, cand_id, cand_slot));
+                }
+            }
+        }
+    }
+
+    for &(cand_dist, cand_id, cand_slot) in &prune.discarded {
+        if prune.selected.len() >= max_m {
+            break;
+        }
+        prune.selected.push((cand_dist, cand_id, cand_slot));
+    }
+}
+
 /// Validates that `v` is non-empty and contains exclusively finite `f32` values.
 pub(crate) fn validate_vector(v: &[f32]) -> Result<(), IndexError> {
     if v.is_empty() {
@@ -2204,8 +3446,31 @@ pub fn dot_f32_u8(query: &[f32], codes: &[u8]) -> f32 {
 
 #[inline]
 pub(crate) fn sum_u8(codes: &[u8]) -> u32 {
-    let mut total = 0u32;
-    for &c in codes {
+    let chunks = codes.chunks_exact(8);
+    let rem = chunks.remainder();
+    let mut a0 = 0u32;
+    let mut a1 = 0u32;
+    let mut a2 = 0u32;
+    let mut a3 = 0u32;
+    let mut a4 = 0u32;
+    let mut a5 = 0u32;
+    let mut a6 = 0u32;
+    let mut a7 = 0u32;
+    for c in chunks {
+        a0 = a0.wrapping_add(u32::from(c[0]));
+        a1 = a1.wrapping_add(u32::from(c[1]));
+        a2 = a2.wrapping_add(u32::from(c[2]));
+        a3 = a3.wrapping_add(u32::from(c[3]));
+        a4 = a4.wrapping_add(u32::from(c[4]));
+        a5 = a5.wrapping_add(u32::from(c[5]));
+        a6 = a6.wrapping_add(u32::from(c[6]));
+        a7 = a7.wrapping_add(u32::from(c[7]));
+    }
+    let mut total = a0
+        .wrapping_add(a1)
+        .wrapping_add(a2.wrapping_add(a3))
+        .wrapping_add(a4.wrapping_add(a5).wrapping_add(a6.wrapping_add(a7)));
+    for &c in rem {
         total = total.wrapping_add(u32::from(c));
     }
     total
@@ -2213,36 +3478,54 @@ pub(crate) fn sum_u8(codes: &[u8]) -> u32 {
 
 #[inline]
 fn dot_u8_u8(a: &[u8], b: &[u8]) -> u64 {
-    let chunks_a = a.chunks_exact(8);
-    let chunks_b = b.chunks_exact(8);
-    let rem_a = chunks_a.remainder();
-    let rem_b = chunks_b.remainder();
+    // Accumulate 8 u32 lanes in blocks of up to 8192 chunks (65,536 elements):
+    // max per lane = 8192 * 255 * 255 = 532,676,608 < u32::MAX, so zero overflow
+    // while enabling 2x wider packed 32-bit SIMD lanes than u64 accumulation.
+    let n = a.len().min(b.len());
+    let mut total = 0u64;
+    let mut offset = 0usize;
+    while offset < n {
+        let block_end = (offset + 65_536).min(n);
+        let chunks_a = a[offset..block_end].chunks_exact(8);
+        let chunks_b = b[offset..block_end].chunks_exact(8);
+        let rem_a = chunks_a.remainder();
+        let rem_b = chunks_b.remainder();
 
-    let mut acc0 = 0u64;
-    let mut acc1 = 0u64;
-    let mut acc2 = 0u64;
-    let mut acc3 = 0u64;
-    let mut acc4 = 0u64;
-    let mut acc5 = 0u64;
-    let mut acc6 = 0u64;
-    let mut acc7 = 0u64;
+        let mut acc0 = 0u32;
+        let mut acc1 = 0u32;
+        let mut acc2 = 0u32;
+        let mut acc3 = 0u32;
+        let mut acc4 = 0u32;
+        let mut acc5 = 0u32;
+        let mut acc6 = 0u32;
+        let mut acc7 = 0u32;
 
-    for (ca, cb) in chunks_a.zip(chunks_b) {
-        acc0 += u64::from(u16::from(ca[0]) * u16::from(cb[0]));
-        acc1 += u64::from(u16::from(ca[1]) * u16::from(cb[1]));
-        acc2 += u64::from(u16::from(ca[2]) * u16::from(cb[2]));
-        acc3 += u64::from(u16::from(ca[3]) * u16::from(cb[3]));
-        acc4 += u64::from(u16::from(ca[4]) * u16::from(cb[4]));
-        acc5 += u64::from(u16::from(ca[5]) * u16::from(cb[5]));
-        acc6 += u64::from(u16::from(ca[6]) * u16::from(cb[6]));
-        acc7 += u64::from(u16::from(ca[7]) * u16::from(cb[7]));
+        for (ca, cb) in chunks_a.zip(chunks_b) {
+            acc0 += u32::from(ca[0]) * u32::from(cb[0]);
+            acc1 += u32::from(ca[1]) * u32::from(cb[1]);
+            acc2 += u32::from(ca[2]) * u32::from(cb[2]);
+            acc3 += u32::from(ca[3]) * u32::from(cb[3]);
+            acc4 += u32::from(ca[4]) * u32::from(cb[4]);
+            acc5 += u32::from(ca[5]) * u32::from(cb[5]);
+            acc6 += u32::from(ca[6]) * u32::from(cb[6]);
+            acc7 += u32::from(ca[7]) * u32::from(cb[7]);
+        }
+
+        let mut block_sum = u64::from(acc0)
+            + u64::from(acc1)
+            + u64::from(acc2)
+            + u64::from(acc3)
+            + u64::from(acc4)
+            + u64::from(acc5)
+            + u64::from(acc6)
+            + u64::from(acc7);
+        for (&x, &y) in rem_a.iter().zip(rem_b.iter()) {
+            block_sum += u64::from(u32::from(x) * u32::from(y));
+        }
+        total += block_sum;
+        offset = block_end;
     }
-
-    let mut sum = ((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7));
-    for (&x, &y) in rem_a.iter().zip(rem_b.iter()) {
-        sum += u64::from(u16::from(x) * u16::from(y));
-    }
-    sum
+    total
 }
 
 /// Chunked 8-way unrolled squared Euclidean distance (`sum((a_i - b_i)^2)`).
@@ -2610,15 +3893,40 @@ fn decode_sq8_params(bytes: &[u8]) -> Result<Sq8Params, IndexError> {
 }
 
 pub(crate) fn decode_fp32_slice_into(bytes: &[u8], out: &mut Vec<f32>) -> Result<(), IndexError> {
+    let prev_len = out.len();
     out.reserve(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
-        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        if !v.is_finite() {
-            return Err(IndexError::Codec(
-                "corrupted non-finite f32 in stored vector".to_string(),
-            ));
-        }
+    let chunks = bytes.chunks_exact(32);
+    let rem = chunks.remainder();
+    let mut any_non_finite = false;
+    for cb in chunks {
+        let v0 = f32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]);
+        let v1 = f32::from_le_bytes([cb[4], cb[5], cb[6], cb[7]]);
+        let v2 = f32::from_le_bytes([cb[8], cb[9], cb[10], cb[11]]);
+        let v3 = f32::from_le_bytes([cb[12], cb[13], cb[14], cb[15]]);
+        let v4 = f32::from_le_bytes([cb[16], cb[17], cb[18], cb[19]]);
+        let v5 = f32::from_le_bytes([cb[20], cb[21], cb[22], cb[23]]);
+        let v6 = f32::from_le_bytes([cb[24], cb[25], cb[26], cb[27]]);
+        let v7 = f32::from_le_bytes([cb[28], cb[29], cb[30], cb[31]]);
+        any_non_finite |= !(v0.is_finite()
+            & v1.is_finite()
+            & v2.is_finite()
+            & v3.is_finite()
+            & v4.is_finite()
+            & v5.is_finite()
+            & v6.is_finite()
+            & v7.is_finite());
+        out.extend_from_slice(&[v0, v1, v2, v3, v4, v5, v6, v7]);
+    }
+    for cb in rem.chunks_exact(4) {
+        let v = f32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]);
+        any_non_finite |= !v.is_finite();
         out.push(v);
+    }
+    if any_non_finite {
+        out.truncate(prev_len);
+        return Err(IndexError::Codec(
+            "corrupted non-finite f32 in stored vector".to_string(),
+        ));
     }
     Ok(())
 }
@@ -2708,6 +4016,20 @@ pub(crate) fn parse_raw_vvec_header(
     )))
 }
 
+#[cold]
+#[inline(never)]
+fn validate_fp32_le_bytes(raw_b: &[u8]) -> Result<(), IndexError> {
+    for cb in raw_b.chunks_exact(4) {
+        let y = f32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]);
+        if !y.is_finite() {
+            return Err(IndexError::Codec(
+                "corrupted non-finite f32 in stored vector".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[inline]
 fn dot_product_f32_le_bytes(a: &[f32], raw_b: &[u8]) -> Result<f32, IndexError> {
     let chunks_a = a.chunks_exact(8);
@@ -2733,19 +4055,6 @@ fn dot_product_f32_le_bytes(a: &[f32], raw_b: &[u8]) -> Result<f32, IndexError> 
         let b5 = f32::from_le_bytes([cb[20], cb[21], cb[22], cb[23]]);
         let b6 = f32::from_le_bytes([cb[24], cb[25], cb[26], cb[27]]);
         let b7 = f32::from_le_bytes([cb[28], cb[29], cb[30], cb[31]]);
-        if !(b0.is_finite()
-            && b1.is_finite()
-            && b2.is_finite()
-            && b3.is_finite()
-            && b4.is_finite()
-            && b5.is_finite()
-            && b6.is_finite()
-            && b7.is_finite())
-        {
-            return Err(IndexError::Codec(
-                "corrupted non-finite f32 in stored vector".to_string(),
-            ));
-        }
         acc0 += ca[0] * b0;
         acc1 += ca[1] * b1;
         acc2 += ca[2] * b2;
@@ -2759,12 +4068,14 @@ fn dot_product_f32_le_bytes(a: &[f32], raw_b: &[u8]) -> Result<f32, IndexError> 
     let mut sum = ((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7));
     for (&x, cb) in rem_a.iter().zip(rem_b.chunks_exact(4)) {
         let y = f32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]);
-        if !y.is_finite() {
-            return Err(IndexError::Codec(
-                "corrupted non-finite f32 in stored vector".to_string(),
-            ));
-        }
         sum += x * y;
+    }
+    // Since `a` is guaranteed finite, any NaN or +/-Inf in `raw_b` forces `sum`
+    // to be NaN or +/-Inf (even 0.0 * Inf == NaN). Validating once after the loop
+    // lets LLVM emit branchless packed SIMD FMA/mul+add instructions while keeping
+    // 100% identical error semantics (including finite overflow returning Ok(Inf)).
+    if !sum.is_finite() {
+        validate_fp32_le_bytes(raw_b)?;
     }
     Ok(sum)
 }
@@ -2794,19 +4105,6 @@ fn l2_squared_f32_le_bytes(a: &[f32], raw_b: &[u8]) -> Result<f32, IndexError> {
         let b5 = f32::from_le_bytes([cb[20], cb[21], cb[22], cb[23]]);
         let b6 = f32::from_le_bytes([cb[24], cb[25], cb[26], cb[27]]);
         let b7 = f32::from_le_bytes([cb[28], cb[29], cb[30], cb[31]]);
-        if !(b0.is_finite()
-            && b1.is_finite()
-            && b2.is_finite()
-            && b3.is_finite()
-            && b4.is_finite()
-            && b5.is_finite()
-            && b6.is_finite()
-            && b7.is_finite())
-        {
-            return Err(IndexError::Codec(
-                "corrupted non-finite f32 in stored vector".to_string(),
-            ));
-        }
         let d0 = ca[0] - b0;
         let d1 = ca[1] - b1;
         let d2 = ca[2] - b2;
@@ -2828,13 +4126,11 @@ fn l2_squared_f32_le_bytes(a: &[f32], raw_b: &[u8]) -> Result<f32, IndexError> {
     let mut sum = ((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7));
     for (&x, cb) in rem_a.iter().zip(rem_b.chunks_exact(4)) {
         let y = f32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]);
-        if !y.is_finite() {
-            return Err(IndexError::Codec(
-                "corrupted non-finite f32 in stored vector".to_string(),
-            ));
-        }
         let d = x - y;
         sum += d * d;
+    }
+    if !sum.is_finite() {
+        validate_fp32_le_bytes(raw_b)?;
     }
     Ok(sum)
 }
@@ -3341,5 +4637,81 @@ mod tests {
             decode_stored_vector(&sq8, 4),
             Err(IndexError::Codec(_))
         ));
+    }
+
+    #[test]
+    fn fp32_le_bytes_auto_simd_preserves_nan_inf_and_finite_overflow_semantics() {
+        let encode_f32s = |vals: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+
+        // Valid vector across multiple 8-wide chunks + remainder matches slice kernels bit-for-bit.
+        let a: Vec<f32> = (0..19).map(|i| (i as f32) * 0.125 - 1.0).collect();
+        let b: Vec<f32> = (0..19).map(|i| ((18 - i) as f32) * 0.0625 - 0.5).collect();
+        let raw_b = encode_f32s(&b);
+        assert_eq!(
+            dot_product_f32_le_bytes(&a, &raw_b).unwrap().to_bits(),
+            dot_product(&a, &b).to_bits()
+        );
+        assert_eq!(
+            l2_squared_f32_le_bytes(&a, &raw_b).unwrap().to_bits(),
+            l2_squared(&a, &b).to_bits()
+        );
+
+        // Non-finite component at every lane (chunk + remainder), even when query lane is 0.0.
+        let zero_query = vec![0.0_f32; 19];
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for pos in [0usize, 3, 7, 8, 15, 16, 18] {
+                let mut corrupted = b.clone();
+                corrupted[pos] = bad_val;
+                let raw = encode_f32s(&corrupted);
+                assert!(matches!(
+                    dot_product_f32_le_bytes(&a, &raw),
+                    Err(IndexError::Codec(_))
+                ));
+                assert!(matches!(
+                    dot_product_f32_le_bytes(&zero_query, &raw),
+                    Err(IndexError::Codec(_))
+                ));
+                assert!(matches!(
+                    l2_squared_f32_le_bytes(&a, &raw),
+                    Err(IndexError::Codec(_))
+                ));
+                let mut dst = vec![42.0_f32];
+                assert!(matches!(
+                    decode_fp32_slice_into(&raw, &mut dst),
+                    Err(IndexError::Codec(_))
+                ));
+                assert_eq!(dst, vec![42.0_f32], "failed decode must roll back output");
+            }
+        }
+
+        // Opposite infinities in different lanes still produce NaN -> rejected!
+        let mut canceling_inf = b.clone();
+        canceling_inf[0] = f32::INFINITY;
+        canceling_inf[1] = f32::NEG_INFINITY;
+        let ones = vec![1.0_f32; 19];
+        let raw_cancel = encode_f32s(&canceling_inf);
+        assert!(matches!(
+            dot_product_f32_le_bytes(&ones, &raw_cancel),
+            Err(IndexError::Codec(_))
+        ));
+
+        // Legitimate finite overflow returns Ok(INFINITY) just like previous validator.
+        let huge = vec![1e30_f32; 11];
+        let raw_huge = encode_f32s(&huge);
+        assert_eq!(
+            dot_product_f32_le_bytes(&huge, &raw_huge).unwrap(),
+            f32::INFINITY
+        );
+        let neg_huge = vec![-1e30_f32; 11];
+        assert_eq!(
+            l2_squared_f32_le_bytes(&neg_huge, &raw_huge).unwrap(),
+            f32::INFINITY
+        );
     }
 }

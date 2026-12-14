@@ -611,6 +611,19 @@ impl ProductionToolPort {
         }
     }
 
+    pub(super) fn live_swarm_sessions(
+        &self,
+    ) -> Option<&crate::engine::resident::SwarmSessionRegistry> {
+        #[cfg(target_os = "linux")]
+        {
+            self.swarm_sessions.as_deref()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     pub fn with_storage(
         mut self,
         client: Arc<StorageV2Client>,
@@ -1319,6 +1332,121 @@ impl ToolPort for ProductionToolPort {
                     .and_then(Value::as_str)?;
                 out.push(resolve(src)?);
                 out.push(resolve(dst)?);
+            }
+            // Parallelizable project coordination & Swarm tools: return disjoint
+            // synthetic resource keys so independent delegations, cross-project
+            // routes/messages/landings, and disjoint assignment controls execute
+            // concurrently in one causal wave while conflicting operations serialize.
+            "delegate_project_work" => {
+                let idem = args
+                    .get("idempotency_key")
+                    .or_else(|| args.get("idempotencyKey"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let key = match idem {
+                    Some(k) => format!("__delegate_idem__/{k}"),
+                    None => format!("__delegate_call__/{}", call.id),
+                };
+                out.push(PathBuf::from(key));
+            }
+            "dispatch_project_assignment" | "cancel_project_work" => {
+                let target = args
+                    .get("assignment_id")
+                    .or_else(|| args.get("worker_conversation_id"))
+                    .or_else(|| args.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                out.push(PathBuf::from(format!("__assignment__/{target}")));
+            }
+            "review_project_work" => {
+                let target = args
+                    .get("assignment_id")
+                    .or_else(|| args.get("worker_conversation_id"))
+                    .or_else(|| args.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                out.push(PathBuf::from(format!("__assignment__/{target}")));
+                let landing = args.get("land").and_then(Value::as_bool).unwrap_or(false)
+                    || matches!(
+                        args.get("action").and_then(Value::as_str),
+                        Some("accept_and_land" | "land")
+                    );
+                if landing {
+                    let proj = args
+                        .get("project_path")
+                        .or_else(|| args.get("projectPath"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(coordination_runtime::normalize_project_path)
+                        .unwrap_or_else(|| {
+                            coordination_runtime::normalize_project_path(
+                                &self.workspace.to_string_lossy(),
+                            )
+                        });
+                    out.push(PathBuf::from(format!("__project_land__/{proj}")));
+                }
+            }
+            "spawn_agents" | "spawn_subagent" => {
+                let scope = if self.conversation_id.is_empty() {
+                    self.task_id.as_str()
+                } else {
+                    self.conversation_id.as_str()
+                };
+                out.push(PathBuf::from(format!("__swarm_conv__/{scope}")));
+            }
+            "manage_agents" => {
+                let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+                let single_agent = args
+                    .get("agent_id")
+                    .or_else(|| args.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if matches!(action, "stop" | "cleanup") && args.get("agent_ids").is_none() {
+                    if let Some(aid) = single_agent {
+                        out.push(PathBuf::from(format!("__swarm_agent__/{aid}")));
+                    } else {
+                        out.push(PathBuf::from(format!(
+                            "__swarm_conv__/{}",
+                            self.conversation_id
+                        )));
+                    }
+                } else {
+                    out.push(PathBuf::from(format!(
+                        "__swarm_conv__/{}",
+                        self.conversation_id
+                    )));
+                }
+            }
+            "send_project_message" => {
+                let target = args
+                    .get("project_path")
+                    .or_else(|| args.get("projectPath"))
+                    .or_else(|| args.get("recipient"))
+                    .or_else(|| args.get("to"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                out.push(PathBuf::from(format!(
+                    "__mailbox__/{}",
+                    coordination_runtime::normalize_project_path(target)
+                )));
+            }
+            "route_to_project" | "router_route" => {
+                let target = args
+                    .get("project_path")
+                    .or_else(|| args.get("projectPath"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                out.push(PathBuf::from(format!(
+                    "__route_project__/{}",
+                    coordination_runtime::normalize_project_path(target)
+                )));
             }
             _ => return None,
         }
@@ -2612,14 +2740,28 @@ impl ProductionToolPort {
                         },
                     }
                 }),
-                swarm_archive::NAME if args.get("swarm_run_id").is_some() => self
-                    .run_storage_tool(call, |ctx| swarm_archive::run(ctx, args, cancel)),
-                "get_agent_result" | "list_agents" | "subagent_status" => self
-                    .run_storage_tool(call, |ctx| {
-                        storage_tools::tool_get_agent_result(ctx, args, cancel)
-                    }),
+                swarm_archive::NAME if args.get("swarm_run_id").is_some() => self.run_storage_tool(
+                    call,
+                    |ctx| swarm_archive::run_with_live(ctx, self.live_swarm_sessions(), args, cancel),
+                ),
+                "get_agent_result" | "list_agents" | "subagent_status" => {
+                    self.run_storage_tool(call, |ctx| {
+                        storage_tools::tool_get_agent_result_with_live(
+                            ctx,
+                            self.live_swarm_sessions(),
+                            args,
+                            cancel,
+                        )
+                    })
+                }
                 "manage_agents" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_manage_agents(ctx, args, cancel)
+                    storage_tools::tool_manage_agents_with_runtime(
+                        ctx,
+                        self.live_swarm_sessions(),
+                        self.data_root.as_deref(),
+                        args,
+                        cancel,
+                    )
                 }),
                 "terminate_subagent" => {
                     let mut normalized = args.clone();
@@ -2628,7 +2770,13 @@ impl ProductionToolPort {
                             .or_insert_with(|| Value::String("terminate".into()));
                     }
                     self.run_storage_tool(call, |ctx| {
-                        storage_tools::tool_manage_agents(ctx, &normalized, cancel)
+                        storage_tools::tool_manage_agents_with_runtime(
+                            ctx,
+                            self.live_swarm_sessions(),
+                            self.data_root.as_deref(),
+                            &normalized,
+                            cancel,
+                        )
                     })
                 }
                 response_documents::NAME => {

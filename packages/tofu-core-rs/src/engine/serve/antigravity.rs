@@ -926,6 +926,50 @@ fn execute(
     Ok((outcome.status, outcome.usage, outcome.text))
 }
 
+/// Dispatch one Swarm sub-agent turn through the shared [`ExternalSessionCoordinator`]
+/// (`codex_app_server`, `claude_code`, or `opencode_acp`) inside the sub-agent's
+/// isolated workspace/worktree.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_swarm_external_turn(
+    driver: &str,
+    subscription: &str,
+    owner_user_id: u64,
+    conversation_id: &str,
+    task_id: &str,
+    cwd: &str,
+    model: &str,
+    system_prompt: &str,
+    objective: &str,
+    allow_writes: bool,
+    cancel: &CancelToken,
+) -> Result<(TurnStatus, Option<RuntimeUsage>, String), StoreError> {
+    let options = if allow_writes {
+        BTreeMap::from([("approval_mode".to_owned(), json!("allow"))])
+    } else {
+        BTreeMap::new()
+    };
+    let req = ExternalDispatchRequest {
+        driver,
+        subscription,
+        owner_id: owner_user_id.to_string(),
+        conversation_id,
+        turn_id: task_id,
+        attempt_id: task_id,
+        cwd,
+        model,
+        prompt_only: objective,
+        full_handoff_text: objective,
+        system_prompt,
+        approval_policy: "never",
+        executable: "",
+        options,
+        turn_metadata: BTreeMap::new(),
+    };
+    let mut noop = |_: &RuntimeEvent| {};
+    let outcome = default_external_coordinator().dispatch_turn(&req, cancel, &mut noop)?;
+    Ok((outcome.status, outcome.usage, outcome.text))
+}
+
 /// Outcome of executing an external runtime attempt (`antigravity` or `opencode_acp`).
 /// When a free OpenCode worker fails operationally (429 / quota / crash / empty output)
 /// and `autoFallbackOnFreeFailure` is enabled with a `nativeFallbackModel`, returns
@@ -963,13 +1007,24 @@ pub(super) fn run(
     claim: &WorkerClaim,
     config: &Map<String, Value>,
     cancel: &CancelToken,
+    preloaded_turn: Option<&Value>,
+    attempt_created_at_ms: u64,
+    attempt_started_at_ms: u64,
+    attempt_started_instant: std::time::Instant,
 ) -> Result<ExternalRunOutcome, StoreError> {
-    let turn = read_turn_record(
-        &ctx.client,
-        identity.owner_user_id,
-        &identity.conversation_id,
-        &identity.turn_id,
-    )?;
+    let owned_turn;
+    let turn = match preloaded_turn {
+        Some(turn) => turn,
+        None => {
+            owned_turn = read_turn_record(
+                &ctx.client,
+                identity.owner_user_id,
+                &identity.conversation_id,
+                &identity.turn_id,
+            )?;
+            &owned_turn
+        }
+    };
     let revision = turn["projectionRevision"].as_u64().ok_or_else(|| {
         failure(
             "external_runtime_unavailable",
@@ -1006,6 +1061,11 @@ pub(super) fn run(
         .filter(|s| !s.trim().is_empty());
     let projection = Arc::new(
         LiveProjection::new(revision, 1, String::new(), String::new(), Vec::new())
+            .with_timing_origin(
+                attempt_created_at_ms,
+                attempt_started_at_ms,
+                attempt_started_instant,
+            )
             .with_turn_metadata(initial_model, initial_provider, initial_depth),
     );
     let store = StorageV2DurableStore::new(
@@ -1095,7 +1155,7 @@ pub(super) fn run(
             std::collections::HashMap::new();
         let mut next_tool_round_num: i64 = 1;
         let mut emitted_thinking = false;
-        let result = execute(ctx, identity, &candidate_cfg, &turn, cancel, &mut |event| {
+        let result = execute(ctx, identity, &candidate_cfg, turn, cancel, &mut |event| {
             if cancel.is_cancelled() || event_error.is_some() {
                 return;
             }

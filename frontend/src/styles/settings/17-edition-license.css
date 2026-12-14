@@ -9,9 +9,10 @@
 #settingsTab_edition [hidden] { display: none; }
 
 .ed-title {
-  margin: 0 0 var(--space-5);
-  font-size: var(--font-size-3xl);
+  margin: 0 0 var(--space-4);
+  font-size: var(--font-size-2xl);
   font-weight: var(--weight-semibold);
+  letter-spacing: -0.015em;
   line-height: var(--leading-tight);
 }
 .ed-overview, .ed-directory {
@@ -19,6 +20,7 @@
   border: var(--s-border);
   border-radius: var(--s-radius-lg);
   background: var(--s-white);
+  box-shadow: var(--s-shadow-xs);
 }
 .ed-directory > .ed-fold + .ed-fold, .ed-overview > .ed-fold {
   border-block-start: var(--control-edge-inset) solid var(--edition-line);

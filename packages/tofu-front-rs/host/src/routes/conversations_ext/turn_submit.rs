@@ -1740,6 +1740,15 @@ pub(super) async fn submit(
             {
                 return unavailable();
             }
+            let rev = result.get("conversationRevision").and_then(Value::as_i64);
+            routes.notify_conv_changed(owner, conversation_id, rev, false);
+            if !aborted {
+                if let Some(port) = routes.dispatch_effects() {
+                    drop(tokio::task::spawn_blocking(move || {
+                        let _ = port.wake_resident(owner);
+                    }));
+                }
+            }
             result.remove("_needsStart");
             result.insert("conversationId".into(), json!(conversation_id));
             if aborted && !result.contains_key("conversationRevision") {
@@ -2800,6 +2809,40 @@ mod tests {
             1
         );
         drop(writes);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn turn_create_pair_wakes_resident_engine_without_blocking_http_response() {
+        let store = Arc::new(SteerQueueStore {
+            tenant: 37,
+            active_jobs: json!([]),
+            reject_steer: false,
+            busy_turn_in_progress: false,
+            writes: Mutex::default(),
+        });
+        let port = Arc::new(RecordingSteerPort {
+            steers: Mutex::default(),
+            wakes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let data_dir = std::env::temp_dir().join(format!("tofu-turn-wake-{}", std::process::id()));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let routes = NativeRoutes::with_store(store)
+            .with_data_dir(&data_dir)
+            .with_dispatch_effects(port.clone());
+
+        let (status, resp) =
+            request(&routes, "conv-fast", "chat", Some("37"), browser_body()).await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["data"]["attempt"]["attemptId"], "att-new");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while port.wakes.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(port.wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 }

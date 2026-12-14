@@ -718,6 +718,17 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
     for (const name of CONVERSATION_STREAM_EVENT_NAMES) {
       scope.listen(source, name, ingest as EventListener);
     }
+    scope.listen(source, 'suspend', () => {
+      if (sourceGeneration !== this.generation) return;
+      if (this.silenceTimer) {
+        clearTimeout(this.silenceTimer);
+        this.silenceTimer = null;
+      }
+    });
+    scope.listen(source, 'resume', () => {
+      if (sourceGeneration !== this.generation || this.closed || this.suspended) return;
+      this.armSilenceTimer(true);
+    });
     source.onerror = () => {
       if (this.closed || sourceGeneration !== this.generation) return;
       if (source.readyState === 2 /* EventSource.CLOSED */) {
@@ -924,7 +935,8 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
   private armSilenceTimer(reset = true): void {
     if (!reset && this.silenceTimer) return;
     if (this.silenceTimer) clearTimeout(this.silenceTimer);
-    if (!this.source || this.closed) return;
+    this.silenceTimer = null;
+    if (!this.source || this.closed || this.source.suspended) return;
     this.silenceTimer = setTimeout(() => {
       this.silenceTimer = null;
       if (this.closed || !this.shouldConnect) return;

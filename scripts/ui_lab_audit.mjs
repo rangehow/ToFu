@@ -201,13 +201,19 @@ class CdpClient {
 
 function collectArchitectureTelemetry() {
   const stylesPath = path.join(ROOT, 'static/styles.css');
-  const settingsPath = path.join(ROOT, 'static/settings.css');
   const runtimePath = path.join(ROOT, 'frontend/src/runtime/app-runtime.js');
   const appManifest = JSON.parse(readFileSync(path.join(ROOT, 'frontend/src/styles/application/manifest.json'), 'utf8'));
+  const settingsRoot = path.join(ROOT, 'frontend/src/styles/settings');
+  const settingsManifest = JSON.parse(readFileSync(path.join(settingsRoot, 'manifest.json'), 'utf8'));
   const stylesText = existsSync(stylesPath) ? readFileSync(stylesPath, 'utf8') : '';
-  const settingsText = existsSync(settingsPath) ? readFileSync(settingsPath, 'utf8') : '';
+  const settingsText = (settingsManifest.sections || [])
+    .map((sec) => {
+      const p = path.join(settingsRoot, sec.path);
+      return existsSync(p) ? readFileSync(p, 'utf8') : '';
+    })
+    .join('');
   const appCssSize = existsSync(stylesPath) ? statSync(stylesPath).size : 0;
-  const settingsCssSize = existsSync(settingsPath) ? statSync(settingsPath).size : 0;
+  const settingsCssSize = Buffer.byteLength(settingsText, 'utf8');
   const runtimeSize = existsSync(runtimePath) ? statSync(runtimePath).size : 0;
   const themeOverrides = (stylesText.match(/\[data-theme=/g) || []).length;
   const importantCount = (stylesText.match(/!important/g) || []).length + (settingsText.match(/!important/g) || []).length;

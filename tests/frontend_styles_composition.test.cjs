@@ -17,7 +17,7 @@ function fixture(t) {
     deferredSections: [{ path: 'late.css', featureEntry: 'frontend/src/features/late.ts' }],
   };
   const settings = {
-    version: 1, output: 'static/settings.css',
+    version: 1,
     sections: [{ path: 'second.css' }, { path: 'first.css' }],
     sourceEntry: 'settings.generated.css', featureEntry: 'frontend/src/features/settings.ts',
   };
@@ -26,7 +26,7 @@ function fixture(t) {
     write('frontend/src/styles/settings/manifest.json', JSON.stringify(settings));
   };
   manifest();
-  write('frontend/src/styles/application/core.css', '.core{color:blue}');
+  write('frontend/src/styles/application/core.css', '/* critical comment */\n.core {\n  color: #112233;\n}\n');
   write('frontend/src/styles/application/late.css', '.late{color:red}');
   write('frontend/src/styles/settings/first.css', '.settings{color:blue}');
   write('frontend/src/styles/settings/second.css', '.settings{color:red}');
@@ -38,11 +38,11 @@ function fixture(t) {
 
 async function composer() { return (await import('../scripts/compose_frontend_styles.mjs')).composeStyles; }
 
-test('keeps deferred rules out of critical CSS and preserves declared lazy cascade order', async t => {
+test('keeps deferred rules out of critical CSS, minifies critical CSS, and preserves declared lazy cascade order', async t => {
   const f = fixture(t); const compose = await composer();
   await compose({ projectRoot: f.root });
-  assert.equal(readFileSync(join(f.root, 'static/styles.css'), 'utf8'), '.core{color:blue}');
-  assert.equal(readFileSync(join(f.root, 'static/settings.css'), 'utf8'), '.settings{color:red}.settings{color:blue}');
+  assert.equal(readFileSync(join(f.root, 'static/styles.css'), 'utf8'), '.core{color:#123}\n');
+  assert.throws(() => readFileSync(join(f.root, 'static/settings.css')), /ENOENT/);
   const entry = readFileSync(join(f.root, 'frontend/src/styles/settings/settings.generated.css'), 'utf8');
   assert.ok(entry.indexOf('second.css') < entry.indexOf('first.css'));
   await compose({ check: true, projectRoot: f.root });
